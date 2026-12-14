@@ -116,15 +116,17 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// meets a daemon without them as a mismatch with a restart hint rather
 /// than as an undecodable page or a refused read.
 ///
-/// Capacity requests did not change it: an older daemon answers one with a
-/// decodable `invalid_request`, a newer client reads an older daemon's
-/// engine status without the probe, and an older client ignores it. A bump
-/// would instead refuse every request between a new client and an older
-/// daemon. Model install jobs (`Models`, [`ModelCommand`]) did not change
-/// it for the same reason: an older daemon's `invalid_request` is shown as
-/// the state [`models::older_service_state`], and an older client never
-/// sends the request.
-pub const PROTOCOL_VERSION: u32 = 12;
+/// Version 13 distinguishes an explicit local 1M window from automatic
+/// sizing even when both offer the same number of tokens. A version 12
+/// daemon can discard that pin as the default. A version 12 client treats
+/// the largest local choice as automatic even when the default is smaller.
+///
+/// Capacity requests and model install jobs (`Models`, [`ModelCommand`])
+/// needed no version change of their own. An older daemon on the same
+/// protocol answers an unknown command with `invalid_request`. A client
+/// can show [`models::older_service_state`] for an unknown install request,
+/// and an older client ignores the new probe field in engine status.
+pub const PROTOCOL_VERSION: u32 = 13;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

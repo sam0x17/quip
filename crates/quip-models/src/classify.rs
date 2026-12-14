@@ -229,6 +229,17 @@ pub(crate) fn backend(
     if matches!(status, Some(401 | 403)) {
         return (ErrorKind::Authentication, None);
     }
+    // The shared pool can run out even though this request is within
+    // its own window. A fixed slot overflow has a different, typed 400.
+    if protocol == ProviderProtocol::LlamaCpp
+        && status == Some(500)
+        && body
+            .message
+            .trim()
+            .eq_ignore_ascii_case("Context size has been exceeded.")
+    {
+        return (ErrorKind::PoolExhausted, None);
+    }
     // oMLX answers 507 when the model cannot load, or stay loaded, in the
     // memory free now: other processes hold it, as a build does. That
     // passes, and a shorter prompt would not help, so it is waited for. A
@@ -400,6 +411,26 @@ mod tests {
         assert_eq!(
             omlx(Some(401), &message("server overloaded")),
             (Authentication, None)
+        );
+    }
+
+    #[test]
+    fn only_llama_pool_exhaustion_has_a_distinct_capacity_failure() {
+        let exhausted = message("Context size has been exceeded.");
+        assert_eq!(llama(Some(500), &exhausted), (PoolExhausted, None));
+        assert_eq!(
+            omlx(Some(500), &exhausted),
+            (Backend, Some(Cause::ServerError))
+        );
+        assert_eq!(llama(Some(400), &exhausted), (InvalidRequest, None));
+        assert_eq!(
+            omlx(
+                Some(507),
+                &message(
+                    "Request aborted before scheduling because process memory pressure requested this model to unload. Retry with a shorter context or after memory pressure drops."
+                )
+            ),
+            (MemoryAdmission, Some(Cause::Memory))
         );
     }
 

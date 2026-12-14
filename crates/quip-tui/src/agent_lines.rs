@@ -624,6 +624,7 @@ mod tests {
     fn an_agent_paused_because_its_chat_cannot_run_shows_the_problem() {
         let id = SessionId::new();
         let mut agent = AgentRecord {
+            context: None,
             id,
             parent_id: SessionId::new(),
             root_id: SessionId::new(),

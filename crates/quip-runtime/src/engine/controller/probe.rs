@@ -117,6 +117,7 @@ impl ProbeHandle {
     /// The run as it is now.
     pub fn run(&self) -> CapacityRun {
         let progress = self.progress.borrow().clone();
+        let eta_seconds = progress.remaining_seconds(std::time::Instant::now());
         let step = progress.step;
         CapacityRun {
             run_id: self.run_id.clone(),
@@ -125,11 +126,11 @@ impl ProbeHandle {
             updated_at: crate::now_ms(),
             detail: None,
             deferred: None,
-            progress: (step.steps > 0 || !step.detail.is_empty()).then(|| CapacityProgress {
+            progress: (step.steps > 0 || !step.detail.is_empty()).then_some(CapacityProgress {
                 step: step.step,
                 steps: step.steps,
                 detail: step.detail,
-                eta_seconds: step.eta.map(|eta| eta.as_secs()),
+                eta_seconds,
                 notice: step.notice,
             }),
             before: self.before.clone(),
@@ -193,12 +194,14 @@ pub(crate) fn hold_message(progress: Option<&ProbeProgress>) -> String {
         Some(ProbePhase::Stopping) => "is stopping the engine".to_owned(),
         Some(ProbePhase::Measuring | ProbePhase::Deciding) => {
             let mut text = "is measuring the engine".to_owned();
-            if let Some(step) = progress.map(|progress| &progress.step)
-                && step.steps > 0
+            if let Some(progress) = progress
+                && progress.step.steps > 0
             {
+                let step = &progress.step;
                 text.push_str(&format!(" (step {} of {}", step.step, step.steps));
-                match step.eta.map(|eta| eta.as_secs().div_ceil(60)) {
-                    Some(0) | None => {}
+                let remaining = progress.remaining_seconds(std::time::Instant::now());
+                match remaining.map(|seconds| seconds.div_ceil(60)) {
+                    None => {}
                     Some(1) => text.push_str(", about a minute left"),
                     Some(minutes) => text.push_str(&format!(", about {minutes} minutes left")),
                 }
@@ -590,7 +593,9 @@ impl EngineController {
                 let measurement =
                     engines::DaemonMeasurement::new(plan, paths, &run_id, &target, &request, gpus)
                         .await;
-                let mode = if request.dry_run {
+                let mode = if request.full_context {
+                    ProbeMode::FullContext
+                } else if request.dry_run {
                     ProbeMode::DryRun
                 } else {
                     ProbeMode::Apply
@@ -849,7 +854,7 @@ impl ProbeHost for DaemonHost {
             CapacityStart::Idle => loop {
                 routes.idle().await;
                 routes.close_dispatch();
-                if routes.is_idle() {
+                if routes.drain_ready() {
                     break;
                 }
                 routes.open_dispatch();
@@ -864,6 +869,13 @@ impl ProbeHost for DaemonHost {
         let (wait, cancel) = (self.wait, self.cancel.clone());
         let managed = self.managed();
         let routes = managed.routes.clone();
+        // The controller cannot reload the engine for a queued turn
+        // while this probe holds it. Recheck under the transition lock.
+        if routes.window_check().is_some() {
+            return Err(ProductionError::Busy(
+                "A chat needs the 1M profile. Retry the probe after it finishes.".into(),
+            ));
+        }
         if managed.process.is_none() {
             routes.revoke();
             return Ok(());

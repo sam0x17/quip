@@ -138,6 +138,7 @@ fn window(family: &Family) -> Vec<ConversationNode> {
 
 fn record(id: SessionId, parent: SessionId) -> AgentRecord {
     AgentRecord {
+        context: None,
         id,
         parent_id: parent,
         root_id: parent,

@@ -1,0 +1,358 @@
+//! A measured 1M profile can require a different backend process. Keep
+//! the normal profile for the model picker and restore it after the one
+//! assignment. Only the server's existing transition task changes engines.
+
+use super::*;
+use std::sync::atomic::AtomicU64;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+struct Request {
+    session: SessionId,
+    run: Option<RunId>,
+    private: bool,
+    model: String,
+    reply: oneshot::Sender<Routing>,
+}
+
+pub(super) struct Windows {
+    /// Serialize route selection, never ordinary inference. A request
+    /// awaiting a different profile stays at the head while it drains.
+    order: Arc<Semaphore>,
+    waiters: AtomicU64,
+    pub(super) switching: AtomicBool,
+    pub(super) stale: AtomicBool,
+    pending: Mutex<Option<Request>>,
+    retry: Mutex<Option<Instant>>,
+    restore_by: Mutex<Option<Instant>>,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            order: Arc::new(Semaphore::new(1)),
+            waiters: AtomicU64::new(0),
+            switching: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
+            pending: Mutex::default(),
+            retry: Mutex::default(),
+            restore_by: Mutex::default(),
+        }
+    }
+}
+
+struct Waiting<'a>(&'a AtomicU64);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Windows {
+    pub(super) fn waiting(&self) -> impl Drop + '_ {
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        Waiting(&self.waiters)
+    }
+
+    pub(super) async fn enter(&self) -> (OwnedSemaphorePermit, quip_agent::executor::QueuePlace) {
+        // The head is still waiting while it drains a profile or waits
+        // for restoration. Keep its ticket until it gets its route.
+        let place = quip_agent::executor::queue_place(&self.order);
+        if let Ok(turn) = self.order.clone().try_acquire_owned() {
+            return (turn, place);
+        }
+        let acquire = self.order.clone().acquire_owned();
+        tokio::pin!(acquire);
+        loop {
+            name_route_wait(TurnWait::Queued {
+                ahead: place.ahead(),
+            });
+            tokio::select! {
+                biased;
+                turn = &mut acquire => return (turn.expect("window queue stays open"), place),
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    }
+
+    pub(super) fn request(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+        model: &str,
+    ) -> oneshot::Receiver<Routing> {
+        let (reply, receive) = oneshot::channel();
+        let replaced = self.pending.lock().expect("window queue").replace(Request {
+            session,
+            run,
+            private,
+            model: model.into(),
+            reply,
+        });
+        debug_assert!(replaced.is_none_or(|request| request.reply.is_closed()));
+        receive
+    }
+
+    pub(super) fn cancel_pending(&self) {
+        self.pending.lock().expect("window queue").take();
+        *self.retry.lock().expect("window retry") = None;
+        *self.restore_by.lock().expect("window restoration") = None;
+    }
+
+    fn pending(&self) -> bool {
+        let mut pending = self.pending.lock().expect("window queue");
+        if pending
+            .as_ref()
+            .is_some_and(|request| request.reply.is_closed())
+        {
+            pending.take();
+        }
+        pending.is_some()
+    }
+}
+
+impl EngineRoutes {
+    pub(crate) fn offers_full_window(&self, model: &str) -> bool {
+        let capacity = self.capacity();
+        capacity.full_window
+            && !self.windows.stale.load(Ordering::Acquire)
+            && (model.is_empty() || (capacity.serves(model) && capacity.is_configured(model)))
+            && self.health.cap().is_none()
+            && self.is_available()
+    }
+
+    // A manual ceiling alone does not prove the ordinary worker can
+    // serve this window without the trial's offload settings.
+    pub(super) fn serves_full_window(&self, model: &str) -> bool {
+        let current = self.capacity();
+        (model.is_empty() || current.serves(model))
+            && !current.requires_full_window_swap(model)
+            && self
+                .health_cap(&current, model)
+                .is_none_or(|cap| cap >= FULL_CONTEXT_TOKENS)
+    }
+
+    pub(super) fn temporary_window(&self) -> bool {
+        self.current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .is_some_and(|generation| generation.temporary)
+    }
+
+    // Count unassigned requests for status and ordinary shutdown, but
+    // never make a profile change wait for its own queue to drain.
+    pub(super) fn requested_activity(&self) -> (u64, u64) {
+        let (active, queued) = self.local_activity();
+        (
+            active,
+            queued.saturating_add(self.windows.waiters.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// A non-forced stop must refuse pending work before it interrupts a
+    /// swap or tells a probe to leave production inhibited. The later
+    /// controller check alone cannot restore a withdrawn route.
+    pub(crate) fn stop_would_interrupt(&self) -> bool {
+        self.requested_activity() != (0, 0)
+    }
+
+    pub(super) fn window_check(&self) -> Option<SwapCheck> {
+        if !self.temporary_window() && !self.windows.pending() {
+            return None;
+        }
+        let deferred = self
+            .windows
+            .retry
+            .lock()
+            .expect("window retry")
+            .is_some_and(|at| Instant::now() < at);
+        Some(if deferred || self.local_activity() != (0, 0) {
+            SwapCheck::Waiting
+        } else {
+            SwapCheck::Due
+        })
+    }
+}
+
+impl EnginePlan {
+    // Check before disrupting the ordinary engine. Launch checks again
+    // against the inventory it will actually use.
+    async fn still_valid(&self, paths: &RuntimePaths) -> bool {
+        match self {
+            Self::Omlx(plan) => plan.full_window_available(&paths.state),
+            Self::Llama(plan) => plan.full_window_available(&paths.state).await,
+        }
+    }
+
+    async fn launch_full(&self, paths: &RuntimePaths) -> Result<(ExecutionConfig, ManagedEngine)> {
+        match self {
+            Self::Omlx(plan) => {
+                let (config, process) = plan.start_profile(paths, None, true).await?;
+                Ok((config, ManagedEngine::Omlx(Box::new(process))))
+            }
+            Self::Llama(plan) => {
+                let (config, process) = plan.start_profile(paths, true).await?;
+                Ok((config, ManagedEngine::Llama(Box::new(process))))
+            }
+        }
+    }
+}
+
+impl Managed {
+    /// The transition lock is held. No route can slip in after the idle
+    /// check. A cancellation before stop saves the reload, one during
+    /// startup releases the unclaimed route and schedules restoration.
+    pub(super) async fn switch_window(&mut self, paths: &RuntimePaths) -> Result<SwapEnd> {
+        let routes = self.routes.clone();
+        if routes.window_check() != Some(SwapCheck::Due) || routes.swap_stop_requested() {
+            return Ok(SwapEnd::Unchanged);
+        }
+        let restore = routes.temporary_window();
+        let Some(process) = self.process.as_mut() else {
+            if restore {
+                // The temporary worker exited on its own. Its route
+                // has now been released, and waiters still need a wake.
+                routes.current.lock().expect("engine routes mutex").take();
+                routes.windows.cancel_pending();
+                return self.restore_window(paths, true).await;
+            }
+            routes.windows.cancel_pending();
+            return Ok(SwapEnd::Unchanged);
+        };
+        // Once its sole assignment is gone, a cancelled load or a hung
+        // status read on the private 1M worker must not strand the queue.
+        // The ordinary engine still requires a successful drain.
+        let permit = if restore {
+            let deadline = *routes
+                .windows
+                .restore_by
+                .lock()
+                .expect("window restoration")
+                .get_or_insert_with(|| Instant::now() + SWITCH_MAX_WAIT);
+            match tokio::time::timeout_at(deadline, process.prepare_stop()).await {
+                Ok(Ok(permit)) => Some(permit),
+                _ if Instant::now() < deadline => {
+                    *routes.windows.retry.lock().expect("window retry") =
+                        Some((Instant::now() + SWAP_RETRY).min(deadline));
+                    return Ok(SwapEnd::Deferred);
+                }
+                _ => None,
+            }
+        } else {
+            match process.prepare_stop().await {
+                Ok(permit) => Some(permit),
+                Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Busy => {
+                    *routes.windows.retry.lock().expect("window retry") =
+                        Some(Instant::now() + SWAP_RETRY);
+                    return Ok(SwapEnd::Deferred);
+                }
+                Err(error) => {
+                    routes.windows.cancel_pending();
+                    *routes.windows.retry.lock().expect("window retry") =
+                        Some(Instant::now() + SWAP_RETRY);
+                    return Err(error);
+                }
+            }
+        };
+        if routes.swap_stop_requested() {
+            return Ok(SwapEnd::Unchanged);
+        }
+        let pending = routes.windows.pending.lock().expect("window queue").take();
+        let request = match pending {
+            Some(waiting) if waiting.reply.is_closed() => return Ok(SwapEnd::Unchanged),
+            Some(waiting) => {
+                if !self.plan.still_valid(paths).await {
+                    routes.windows.stale.store(true, Ordering::Release);
+                }
+                if !routes.offers_full_window(&waiting.model) {
+                    let _ = waiting.reply.send(Routing::Blocked(
+                        "The 1M window is no longer available. Check engine health and run quip probe --full-context.".into()
+                    ));
+                    return Ok(SwapEnd::Unchanged);
+                }
+                if waiting.reply.is_closed() || routes.swap_stop_requested() {
+                    return Ok(SwapEnd::Unchanged);
+                }
+                Some(waiting)
+            }
+            None if restore => None,
+            None => return Ok(SwapEnd::Unchanged),
+        };
+        // There are no assignments. Earlier runs in retry backoff must
+        // survive this planned reload.
+        routes.current.lock().expect("engine routes mutex").take();
+        routes.windows.cancel_pending();
+        let stopped = match permit {
+            Some(permit) => process.stop_prepared(permit).await.is_ok(),
+            None => false,
+        };
+        if !stopped && let Err(error) = process.force_stop().await {
+            routes.revoke();
+            return Err(error);
+        }
+        self.process = None;
+        if routes.swap_stop_requested() {
+            routes.revoke();
+            self.relaunch_pending = true;
+            return Ok(SwapEnd::Stopped);
+        }
+        if let Some(request) = request.filter(|request| !request.reply.is_closed()) {
+            match self.plan.launch_full(paths).await {
+                Ok((mut config, process)) => {
+                    self.process = Some(process);
+                    let capacity = Arc::new(GenerationCapacity::new(&config));
+                    let inference = config.managed_inference.take().expect("managed inference");
+                    *routes.current.lock().expect("engine routes mutex") = Some(Generation {
+                        temporary: true,
+                        inference,
+                        capacity,
+                        revoked: Cancellation::new(),
+                        runs: Arc::default(),
+                    });
+                    if !routes.swap_stop_requested() {
+                        let route = routes.route_current(
+                            request.session,
+                            request.run,
+                            request.private,
+                            &request.model,
+                            Some(FULL_CONTEXT_TOKENS),
+                        );
+                        let _ = request.reply.send(route.into());
+                    }
+                    return Ok(SwapEnd::WindowChanged);
+                }
+                Err(error) => {
+                    let _ = request.reply.send(Routing::Blocked(format!(
+                        "Could not launch the 1M profile. {error}"
+                    )));
+                }
+            }
+        }
+        self.restore_window(paths, restore).await
+    }
+
+    async fn restore_window(&mut self, paths: &RuntimePaths, restore: bool) -> Result<SwapEnd> {
+        let routes = self.routes.clone();
+        if routes.swap_stop_requested() {
+            routes.revoke();
+            self.relaunch_pending = true;
+            return Ok(SwapEnd::Stopped);
+        }
+        if let Err(error) = self.relaunch(paths).await {
+            // No request may fall through to the previous endpoint.
+            routes.revoke();
+            self.show_next_capacity(paths).await;
+            return Err(error);
+        }
+        Ok(if restore {
+            SwapEnd::WindowChanged
+        } else {
+            SwapEnd::Reverted
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

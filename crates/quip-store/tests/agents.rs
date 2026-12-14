@@ -9,6 +9,8 @@ use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::
 mod answers;
 #[path = "agents/comms.rs"]
 mod comms;
+#[path = "agents/context.rs"]
+mod context;
 #[path = "agents/environment.rs"]
 mod environment;
 #[path = "agents/external.rs"]
@@ -133,6 +135,7 @@ fn child_request(parent: SessionId) -> AgentRequest {
     AgentRequest {
         id: CommandId::new(),
         command: AgentCommand::Spawn(Box::new(SpawnAgent {
+            context: None,
             id: SessionId::new(),
             parent_id: parent,
             branch_id: BranchId::new(),
@@ -485,6 +488,7 @@ fn restart_recovers_a_spawn_that_named_only_some_permissions() {
                 &AgentRequest {
                     id: CommandId(id.0),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        context: None,
                         id: SessionId(id.0),
                         parent_id: root,
                         branch_id: BranchId(id.0),
@@ -1569,6 +1573,7 @@ fn restart_recovers_committed_coordinated_calls_without_redispatch() {
             &AgentRequest {
                 id: CommandId(spawn.0),
                 command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    context: None,
                     id: child,
                     parent_id: root,
                     branch_id: BranchId(spawn.0),
@@ -1737,6 +1742,7 @@ fn restart_requires_a_matching_executor_and_intent_even_when_the_receipt_id_matc
             &AgentRequest {
                 id: CommandId(spawn.0),
                 command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    context: None,
                     id: SessionId(spawn.0),
                     parent_id: root,
                     branch_id: BranchId(spawn.0),

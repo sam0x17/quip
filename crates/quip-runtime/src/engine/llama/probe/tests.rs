@@ -174,6 +174,38 @@ fn the_probe_router_s_vram_key_is_production_s() {
     assert_eq!(digest(true).len(), 64);
 }
 
+#[test]
+fn cpu_projector_trial_stages_the_same_worker_for_probe_and_dispatch() {
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    config.allow_partial_offload = true;
+    config.context_tokens = 1_048_576;
+    config.output_tokens = 32_768;
+    config.kv_cache = crate::capacity::elastic::KvCache::Q8;
+    config.model_id = "qwen4-abliterated".into();
+    let gpu = device(unreadable_gpu());
+    let state = config.working_directory.parent().unwrap().to_owned();
+    let staged = config.prepare_blocking(Some(&gpu)).unwrap().preset_digest;
+    let text = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+    assert!(text.contains("ctx-size = 1048576\npredict = 32768\n"));
+    assert!(text.ends_with(
+        "flash-attn = on\nmmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n"
+    ));
+    let probe = probe_generations(&state, "cpu-projector");
+    config.working_directory = generation(&probe);
+    let measured = config
+        .prepare_as(Some(&gpu), Launch::Probe(ProbePreset::new(&probe).unwrap()))
+        .unwrap();
+    assert_eq!(staged, measured.preset_digest);
+    assert_eq!(
+        text,
+        fs::read_to_string(config.working_directory.join("models.ini")).unwrap()
+    );
+    drop(measured);
+    probe.finish().unwrap();
+}
+
 /// The router's priority reaches every process of its group, including a
 /// child it started before the change. Children start at the test runner's
 /// own priority; under `nice -n 19` the change cannot be seen, and the test
@@ -885,6 +917,18 @@ fn measured(compute: u64, free: u64, host_compute: u64) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn the_probe_waits_for_memory_measurement_without_retrying_the_load() {
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.fake.with(|state| {
+        state.measurement_delay =
+            crate::engine::llama::CONTROL_TIMEOUT + Duration::from_millis(250);
+    });
+    harness.oracle.ready_to_count().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.status(), "loaded");
+}
+
+#[tokio::test]
 async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked() {
     let mut harness = Harness::new(FULL_RSS_KIB).await;
     harness.oracle.ready_to_count().await.unwrap();
@@ -1225,14 +1269,54 @@ async fn a_probe_session_loads_the_model_before_it_sizes_the_warmup() {
     let mut session = RecallSession::new(oracle, spec());
     let loaded = session.load().await.unwrap();
     assert!(loaded.warmup.passed(), "{:?}", loaded.warmup);
+    assert_eq!(loaded.effective_context_tokens, Some(184_320));
     assert_eq!(
         loaded.placement.map(|placement| placement.verdict),
         Some(PlacementVerdict::Full)
     );
     assert_eq!(fake.load_requests(), 1);
-    let answer = session.ask(40_000).await.unwrap();
+    let answer = session
+        .ask(40_000, crate::capacity::probe::RecallMode::Benchmark)
+        .await
+        .unwrap();
     assert!(answer.passed(), "{answer:?}");
     assert_eq!(fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn full_context_sends_the_real_budget_and_requires_a_natural_stop() {
+    use crate::capacity::probe::RecallMode;
+    use quip_types::{FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_TOKENS};
+
+    let Harness {
+        fake,
+        _proc,
+        oracle,
+    } = Harness::new(FULL_RSS_KIB).await;
+    // Leave the estimate at 184,320. The session must use the running
+    // worker's allocation even when the two figures disagree.
+    fake.with(|state| {
+        let (_, effective) = state.margin.as_mut().unwrap();
+        effective["n_ctx"] = FULL_CONTEXT_TOKENS.into();
+    });
+    let mut session = RecallSession::new(oracle, spec());
+    let loaded = session.load().await.unwrap();
+    assert_eq!(loaded.effective_context_tokens, Some(FULL_CONTEXT_TOKENS));
+    let answer = session
+        .ask(FULL_CONTEXT_MAX_INPUT, RecallMode::FullContext)
+        .await
+        .unwrap();
+    assert!(answer.passed(), "{answer:?}");
+    assert!((FULL_CONTEXT_MIN_INPUT..=FULL_CONTEXT_MAX_INPUT).contains(&answer.counted_tokens));
+    assert_eq!(answer.output_tokens, Some(26));
+    assert_eq!(
+        fake.with(|s| s.chats.clone()),
+        [(Some(true), Some(256)), (None, Some(32_768))]
+    );
+
+    fake.with(|s| s.recall = RecallScript::Truncate);
+    let truncated = session.ask(40_000, RecallMode::FullContext).await;
+    assert!(!truncated.is_ok_and(|a| a.passed()));
 }
 
 #[test]

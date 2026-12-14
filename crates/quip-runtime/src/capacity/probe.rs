@@ -63,7 +63,7 @@ pub use measure::{
 };
 pub use recall::{
     CALIBRATION_SAMPLE_TOKENS, Calibration, MAX_SIZING_COUNTS, Markers, RECALL_OUTPUT_TOKENS,
-    RecallPrompt, RecallSpec, SIZING_WINDOW_TOKENS,
+    RecallMode, RecallPrompt, RecallSpec, SIZING_WINDOW_TOKENS,
 };
 pub use recovery::{RecoveryPlan, recover, recovery_plan};
 pub use sample::{LinuxSample, LinuxSampler, MacSample, MacSampler, SampledGpu, Sampler};
@@ -352,6 +352,8 @@ impl From<ModelError> for OracleError {
             ErrorKind::Cancelled => return Self::Cancelled,
             ErrorKind::Unsupported => "an unsupported request",
             ErrorKind::ContextOverflow => "a context overflow",
+            ErrorKind::PoolExhausted => "an exhausted context pool",
+            ErrorKind::PoolPressure => "memory pressure from concurrent requests",
             ErrorKind::InvalidRequest => "an invalid request",
             ErrorKind::Authentication => "an authentication failure",
             ErrorKind::QuotaExhausted => "an exhausted quota",
@@ -385,7 +387,8 @@ pub(crate) async fn collect(
             // The provider refuses a response cut at its output limit, which
             // is how every probe response ends once the model keeps counting.
             Err(error)
-                if error.kind == ErrorKind::Truncated
+                if !prompt.full_context()
+                    && error.kind == ErrorKind::Truncated
                     && stream.partial().finish_reason == Some(FinishReason::Length) =>
             {
                 break;
@@ -398,10 +401,8 @@ pub(crate) async fn collect(
     let reported = |tokens: u64| (tokens > 0).then_some(tokens);
     Ok(Answer {
         recalled: prompt.recalled(&response.text),
-        complete: matches!(
-            response.finish_reason,
-            Some(FinishReason::Stop | FinishReason::Length)
-        ),
+        complete: response.finish_reason == Some(FinishReason::Stop)
+            || (!prompt.full_context() && response.finish_reason == Some(FinishReason::Length)),
         prompt_tokens: reported(response.usage.input),
         counted_tokens: prompt.counted_tokens(),
         output_tokens: reported(response.usage.output),

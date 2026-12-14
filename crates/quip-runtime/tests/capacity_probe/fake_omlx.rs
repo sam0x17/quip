@@ -47,8 +47,11 @@ pub struct Script {
     pub recall_limit: Option<u64>,
     /// Cut the next stream off after its first chunk.
     pub disconnect: bool,
+    /// Fail the next generation as an oMLX process under pressure would.
+    pub pressure: bool,
     /// Unload the model after the next response.
     pub evict: bool,
+    pub token_limit: u64,
     pub loaded: bool,
     pub token_counts: usize,
     pub chats: usize,
@@ -69,7 +72,9 @@ impl Default for Script {
             reported_ceiling: None,
             recall_limit: None,
             disconnect: false,
+            pressure: false,
             evict: false,
+            token_limit: 1_048_576,
             loaded: false,
             token_counts: 0,
             chats: 0,
@@ -173,7 +178,8 @@ impl FakeOmlx {
                     prompt_tokens(script, &request)
                 });
                 let tokens = vec![0; count as usize];
-                let reply = json!({"count": count, "max_model_len": 1_048_576, "tokens": tokens});
+                let limit = self.with(|script| script.token_limit);
+                let reply = json!({"count": count, "max_model_len": limit, "tokens": tokens});
                 ("200 OK", "application/json", reply.to_string())
             }
             ("POST", "/v1/chat/completions") => {
@@ -194,16 +200,21 @@ impl FakeOmlx {
 
     async fn chat(&self, mut stream: TcpStream, request: &Value) {
         enum Reply {
-            Refuse(String),
+            Refuse(&'static str, String),
             Stream { answer: String, cut: bool },
         }
         let reply = self.with(|script| {
             script.chats += 1;
+            if std::mem::take(&mut script.pressure) {
+                script.loaded = false;
+                let error = json!({"error": {"message": "Request aborted before scheduling because process memory pressure requested this model to unload. Retry with a shorter context or after memory pressure drops."}});
+                return Reply::Refuse("507 Insufficient Storage", error.to_string());
+            }
             let prompt = prompt_tokens(script, request) + images(request) * IMAGE_TOKENS;
             let estimated = script.resident_bytes + script.guard_bytes_per_token * prompt;
             let limit = script.ceiling_bytes - script.margin_bytes;
             if estimated > limit {
-                return Reply::Refuse(guard_refusal(script, prompt, estimated, limit));
+                return Reply::Refuse("400 Bad Request", guard_refusal(script, prompt, estimated, limit));
             }
             script.loaded = true;
             script.admitted.push(prompt);
@@ -218,9 +229,9 @@ impl FakeOmlx {
             }
         });
         match reply {
-            Reply::Refuse(body) => {
+            Reply::Refuse(status, body) => {
                 let head = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
@@ -339,16 +350,25 @@ fn recall_stream(request: &Value, prompt: u64, reorder: bool) -> String {
         json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
         Value::Null,
     );
-    for number in 1..limit {
+    let bounded = request["messages"]
+        .to_string()
+        .contains("Stop after the fourth code.");
+    if bounded {
+        assert_eq!(limit, 32_768);
+        assert!(request["ignore_eos"].is_null());
+    }
+    let generated = if bounded { 26 } else { limit };
+    for number in 1..if bounded { 1 } else { limit } {
         stream.push_str(&chunk(
             json!({"content": format!("{number}\n")}),
             Value::Null,
         ));
     }
-    stream.push_str(&chunk(json!({}), json!("length")));
+    let finish = if bounded { "stop" } else { "length" };
+    stream.push_str(&chunk(json!({}), json!(finish)));
     stream.push_str(&format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": limit}})
+        json!({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": generated}})
     ));
     stream
 }

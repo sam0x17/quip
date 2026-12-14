@@ -223,6 +223,7 @@ pub use environment::BindingProblem;
 
 use crate::*;
 use delivery::MailLimits;
+use quip_types::ContextRequest;
 use std::num::NonZeroU16;
 
 const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -239,8 +240,93 @@ pub enum AgentActor {
     Controller,
 }
 
+/// The local windows available to an agent at registration. These are
+/// policy inputs, not part of the caller's command or its replay hash.
+#[derive(Clone, Debug)]
+pub enum ContextGrantTable {
+    Ready {
+        offered: Vec<u64>,
+        default: u64,
+        full: u64,
+        minimum: u64,
+        model_limit: u64,
+    },
+    Stopped {
+        model_limit: u64,
+    },
+}
+
+impl ContextGrantTable {
+    fn resolve(&self, requested: ContextRequest) -> Result<(ContextGrant, Option<u64>)> {
+        use ContextRequest::{Default, Full, Tokens};
+        let (window_tokens, preference) = match self {
+            Self::Stopped { model_limit } if *model_limit > 0 => match requested {
+                Default => (None, None),
+                Full => (None, Some(*model_limit)),
+                Tokens(count) => {
+                    return Err(StoreError::Invalid(format!(
+                        "Not started: the local engine is stopped, so Quip cannot size a {count}-token window now. Use default or full, or start the engine. Nothing was changed."
+                    )));
+                }
+            },
+            Self::Ready {
+                offered,
+                default,
+                full,
+                minimum,
+                model_limit,
+            } if *minimum > 0 && minimum <= default && default <= full && full <= model_limit => {
+                match requested {
+                    Default => (Some(*default), None),
+                    Full => (Some(*full), Some(*model_limit)),
+                    Tokens(count) if count < *minimum => {
+                        return Err(StoreError::Invalid(format!(
+                            "context {count} is below the smallest usable window, {minimum}"
+                        )));
+                    }
+                    Tokens(count) => {
+                        let limit = count.min(*full);
+                        let window = offered
+                            .iter()
+                            .copied()
+                            .filter(|value| (*minimum..=limit).contains(value))
+                            .max()
+                            .ok_or_else(|| {
+                                StoreError::Invalid(
+                                    "no available child window fits the requested context".into(),
+                                )
+                            })?;
+                        (Some(window), Some(window))
+                    }
+                }
+            }
+            _ => {
+                return Err(StoreError::Invalid(
+                    "the local engine has no usable child context window".into(),
+                ));
+            }
+        };
+        Ok((
+            ContextGrant {
+                requested,
+                window_tokens,
+            },
+            // The grant records the requested size. Only an explicit
+            // chat preference may trigger an exclusive 1M reload. At
+            // that ceiling the child follows the ordinary plan until
+            // the user chooses a window, even after a relaunch.
+            preference.filter(|tokens| *tokens != FULL_CONTEXT_TOKENS),
+        ))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentPolicy {
+    /// For a child using the daemon's current default model.
+    pub context_grants: Option<ContextGrantTable>,
+    /// An inherited selection can point to a different local model or
+    /// an external provider. Never size it against the default.
+    pub context_by_model: std::collections::BTreeMap<String, ContextGrantTable>,
     pub max_fan_out: NonZeroU16,
     pub max_depth: NonZeroU16,
     pub max_pending_mail: NonZeroU16,
@@ -260,6 +346,8 @@ pub struct AgentPolicy {
 impl AgentPolicy {
     pub fn new(model: String) -> Self {
         Self {
+            context_grants: None,
+            context_by_model: Default::default(),
             max_fan_out: NonZeroU16::new(4).unwrap(),
             max_depth: NonZeroU16::new(2).unwrap(),
             max_pending_mail: NonZeroU16::new(DEFAULT_PENDING_MAIL).unwrap(),
@@ -725,6 +813,7 @@ fn spawn(
     now: TimestampMs,
 ) -> Result<AgentRecord> {
     let SpawnAdmission {
+        context,
         parent,
         parent_goal,
         depth,
@@ -745,15 +834,17 @@ fn spawn(
         },
         now,
     )?;
-    // A child that names no model runs on its parent's selection; one that
-    // names the daemon's model runs on it: naming a model drops the
-    // parent's choice.
-    if spec.model.is_none() {
-        chat_models::inherit(tx, parent.id, spec.id)?;
-    }
+    // Activating agents includes chat preferences. Do it once, so
+    // a new journal needs only one migration backup inside this write.
     if !active_schema {
         schema::activate_agents(tx, path)?;
     }
+    chat_models::for_child(
+        tx,
+        spec.model.is_none().then_some(parent.id),
+        spec.id,
+        context.map(|(_, preference)| preference),
+    )?;
     // A child working in its parent's directory also runs where the parent
     // does; a worktree child has a directory of its own.
     if matches!(
@@ -767,6 +858,7 @@ fn spawn(
         environment_binding::inherit_override(tx, path, spec.id, parent.id, cwd_override, now)?;
     }
     let agent = AgentRecord {
+        context: context.map(|(grant, _)| grant),
         id: spec.id,
         parent_id: parent.id,
         root_id: parent.root_id,
@@ -805,6 +897,7 @@ fn spawn(
 }
 
 struct SpawnAdmission {
+    context: Option<(ContextGrant, Option<u64>)>,
     parent: Session,
     parent_goal: Option<GoalId>,
     depth: u16,
@@ -905,7 +998,31 @@ fn check_spawn(
             "agent identity is already used by a session".into(),
         ));
     }
+    let inherited = if spec.model.is_none() && !policy.context_by_model.is_empty() {
+        chat_models::load(tx, parent.id)?.model
+    } else {
+        None
+    };
+    let grants = match inherited {
+        Some(id) => policy.context_by_model.get(&id),
+        None => policy.context_grants.as_ref(),
+    };
+    let context = match grants {
+        Some(table) => Some(table.resolve(spec.context.unwrap_or_default())?),
+        None if spec
+            .context
+            .is_none_or(|request| request == ContextRequest::Default) =>
+        {
+            None
+        }
+        None => {
+            return Err(StoreError::Invalid(
+                "this model has no child context choices".into(),
+            ));
+        }
+    };
     Ok(SpawnAdmission {
+        context,
         parent,
         parent_goal,
         depth,

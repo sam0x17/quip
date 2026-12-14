@@ -23,6 +23,7 @@ pub use probe::{
 };
 
 use crate::capacity::{
+    elastic::KvCache,
     host::DetectedGpus,
     plan::{
         OverheadEstimate, VramModel,
@@ -100,6 +101,7 @@ pub struct LlamaConfig {
     /// free GPU memory, putting what does not fit on the CPU, and a load
     /// that does so is kept with a notice instead of unloaded.
     pub allow_partial_offload: bool,
+    pub kv_cache: KvCache,
     /// Where production loads report placements that were not full. A
     /// probe router reports none.
     pub health: Option<Arc<crate::capacity::health::HealthMonitor>>,
@@ -128,6 +130,21 @@ pub(crate) enum Compute {
     PartialOffload,
 }
 
+/// The separate fitted profile carries these exact placement options in
+/// its identity. Ordinary full-offload receipts keep their existing digest.
+pub(crate) const FULL_FIT: &str = "fit-target = 1280\nfit-ctx = 1048576\n";
+
+pub(crate) const Q8_FULL_KEYS: &str = "cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\n";
+
+/// Private comparison for the measured one-card model only. The
+/// larger batch needs a separate fit. Keep the F16 projector loaded.
+pub(crate) fn cpu_projector_trial(model: &str, cache: KvCache) -> bool {
+    model == "qwen4-abliterated" && cache == KvCache::Q8
+}
+
+pub(crate) const CPU_PROJECTOR_KEYS: &str =
+    "mmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n";
+
 impl Compute {
     fn of(gpu: bool, allow_partial_offload: bool) -> Self {
         match (gpu, allow_partial_offload) {
@@ -138,12 +155,12 @@ impl Compute {
     }
 
     /// The preset's placement keys on the GPUs of `layout` (design section
-    /// 2.4). One GPU keeps its keys byte for byte. Several list every GPU;
+    /// 2.4). Several GPUs list every GPU;
     /// full offload adds the layer split and, with pipeline parallelism
     /// off, a tensor override that matches nothing, which turns it off.
     /// Partial offload leaves the split to llama.cpp's fit, which an
     /// override would abort, so it never carries either.
-    fn keys(self, layout: &GpuLayout) -> String {
+    fn keys(self, layout: &GpuLayout, context: u32) -> String {
         let gpus = layout.gpus;
         let devices = (0..gpus)
             .map(|index| format!("CUDA{index}"))
@@ -154,7 +171,6 @@ impl Compute {
             Self::FullOffload if gpus <= 1 => {
                 "device = CUDA0\nn-gpu-layers = all\nfit = off\n".into()
             }
-            Self::PartialOffload if gpus <= 1 => "device = CUDA0\nfit-target = 1024\n".into(),
             Self::FullOffload => {
                 let counts = layout
                     .counts
@@ -170,6 +186,12 @@ impl Compute {
                     "device = {devices}\nsplit-mode = layer\ntensor-split = {counts}\n\
                      n-gpu-layers = all\nfit = off\n{pipeline}"
                 )
+            }
+            // A fitted 1M load left as little as 946 MiB free despite a
+            // 1,024 MiB target. Budget extra room for runtime allocations
+            // on every GPU and forbid shrinking the slot to make it fit.
+            Self::PartialOffload if u64::from(context) == quip_types::FULL_CONTEXT_TOKENS => {
+                format!("device = {devices}\n{FULL_FIT}")
             }
             Self::PartialOffload => format!("device = {devices}\nfit-target = 1024\n"),
         }
@@ -711,6 +733,29 @@ impl Router {
         self.verify()?;
         self.control.model_state(&self.model_id).await
     }
+
+    /// The worker reports its per-slot context in /props. The model list
+    /// only exposes the training limit without the probe's memory flag.
+    async fn full_slot(&self) -> Result<bool, LlamaError> {
+        #[derive(Deserialize)]
+        struct Properties {
+            total_slots: u32,
+            default_generation_settings: Generation,
+        }
+        #[derive(Deserialize)]
+        struct Generation {
+            n_ctx: u64,
+        }
+        self.verify()?;
+        let bytes = self
+            .control
+            .get(&format!("/props?model={}&autoload=false", self.model_id))
+            .await?;
+        let props: Properties =
+            serde_json::from_slice(&bytes).map_err(|_| LlamaError::InvalidStatus)?;
+        Ok(props.total_slots == 1
+            && props.default_generation_settings.n_ctx == quip_types::FULL_CONTEXT_TOKENS)
+    }
 }
 
 impl LlamaEngine {
@@ -720,6 +765,29 @@ impl LlamaEngine {
     }
 
     async fn launch(config: LlamaConfig, device: Option<GpuSet>) -> Result<Self, LlamaError> {
+        let host_floor = if device.is_some()
+            && config.allow_partial_offload
+            && u64::from(config.context_tokens) == quip_types::FULL_CONTEXT_TOKENS
+        {
+            let overhead = config
+                .overhead
+                .ok_or(LlamaError::Invalid("missing 1M memory estimate"))?;
+            let files = fs::metadata(&config.weights)?
+                .len()
+                .checked_add(fs::metadata(&config.projector)?.len())
+                .ok_or(LlamaError::Invalid("invalid 1M model file sizes"))?;
+            Some(
+                crate::capacity::probe::measure::full_window_host_bytes(
+                    files,
+                    overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
+                    device.as_ref().is_some_and(|set| set.gpus.len() > 1),
+                    cpu_projector_trial(&config.model_id, config.kv_cache),
+                )
+                .map_err(LlamaError::Invalid)?,
+            )
+        } else {
+            None
+        };
         let Prepared {
             command,
             api_key,
@@ -751,7 +819,8 @@ impl LlamaEngine {
         let offload = device
             .zip(reports.clone())
             .map(|(device, reports)| load::Offload {
-                placement: placement::PlacementCheck::expecting(expected, reports),
+                placement: placement::PlacementCheck::expecting(expected, reports)
+                    .with_cache(config.kv_cache),
                 gpu: device.read,
                 expected: vram::ExpectedVram::open(
                     &lease_directory,
@@ -776,7 +845,8 @@ impl LlamaEngine {
             offload,
             load::LOAD_TIMING,
         )
-        .with_health(config.health.clone(), config.allow_partial_offload);
+        .with_health(config.health.clone(), config.allow_partial_offload)
+        .with_host_floor(host_floor);
         let mut engine = Self {
             child,
             gate: Arc::new(LlamaGate {
@@ -1134,6 +1204,18 @@ impl LlamaConfig {
             }
         }
         let layout = self.layout(device)?;
+        if self.kv_cache == KvCache::Q8
+            && (self.compute(device.is_some()) != Compute::PartialOffload
+                || layout.gpus != 1
+                || device.is_none_or(|set| set.gpus.iter().any(|gpu| !gpu.qualified))
+                || u64::from(self.context_tokens) != quip_types::FULL_CONTEXT_TOKENS
+                || self.output_tokens != quip_types::FULL_CONTEXT_OUTPUT
+                || self.overhead != Some(crate::capacity::plan::QWEN4_B13085_OVERHEAD)
+                || self.placement.gpu_bytes != 17_157_345_792
+                || self.placement.projector_bytes != 899_263_424)
+        {
+            return Err(LlamaError::Invalid("unsupported q8_0 full-context profile"));
+        }
         let root = self.working_directory.canonicalize()?;
         private_directory(&root)?;
         if fs::read_dir(&root)?.next().is_some() {
@@ -1202,7 +1284,7 @@ impl LlamaConfig {
 
         symlink(parent, root.join("weights"))?;
         symlink(&projector, root.join("projector.gguf"))?;
-        let preset = PresetText::new(
+        let mut preset = PresetText::new(
             &self.model_id,
             weight_name,
             self.context_tokens,
@@ -1210,6 +1292,12 @@ impl LlamaConfig {
             self.compute(device.is_some()),
             &layout,
         );
+        if self.kv_cache == KvCache::Q8 {
+            preset.runtime.push_str(Q8_FULL_KEYS);
+            if cpu_projector_trial(&self.model_id, self.kv_cache) {
+                preset.runtime.push_str(CPU_PROJECTOR_KEYS);
+            }
+        }
         private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
         let projector_name = projector
             .file_name()
@@ -1337,7 +1425,7 @@ impl PresetText {
         compute: Compute,
         layout: &GpuLayout,
     ) -> Self {
-        let compute = compute.keys(layout);
+        let compute = compute.keys(layout, context);
         // Sleep keeps the child process and its CUDA context resident. Quip's
         // idle controller unloads the model through the router instead.
         Self {
@@ -1556,9 +1644,18 @@ impl Control {
     }
 
     async fn load(&self, model_id: &str) -> Result<load::LoadRequest, LlamaError> {
+        self.load_with_timeout(model_id, CONTROL_TIMEOUT).await
+    }
+
+    async fn load_with_timeout(
+        &self,
+        model_id: &str,
+        timeout: Duration,
+    ) -> Result<load::LoadRequest, LlamaError> {
         let response = self
             .client
             .post(format!("http://{}/models/load", self.address))
+            .timeout(timeout)
             .bearer_auth(&self.api_key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "model": model_id }).to_string())

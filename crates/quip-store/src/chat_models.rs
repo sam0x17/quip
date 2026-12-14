@@ -51,11 +51,19 @@ pub(super) fn copy(c: &Connection, source: SessionId, target: SessionId) -> Resu
     Ok(())
 }
 
-/// A spawned child runs on its parent's selected model (EP §7.5), with the
-/// parent's thinking, effort and context ceiling for that model. Model
-/// cycling stays the parent's.
-pub(super) fn inherit(c: &Connection, parent: SessionId, child: SessionId) -> Result<()> {
-    let parent = load(c, parent)?;
+/// Initialize the child in its registration transaction. A child naming
+/// the daemon model inherits no selection. A grant overrides only the
+/// local ceiling, including clearing a parent pin for automatic sizing.
+pub(super) fn for_child(
+    c: &Connection,
+    inherit: Option<SessionId>,
+    child: SessionId,
+    grant: Option<Option<u64>>,
+) -> Result<()> {
+    let parent = inherit
+        .map(|id| load(c, id))
+        .transpose()?
+        .unwrap_or_default();
     let context_by_model = parent
         .model
         .as_ref()
@@ -66,7 +74,7 @@ pub(super) fn inherit(c: &Connection, parent: SessionId, child: SessionId) -> Re
         revision: 0,
         model: parent.model,
         thinking: parent.thinking,
-        context_tokens: parent.context_tokens,
+        context_tokens: grant.unwrap_or(parent.context_tokens),
         scoped_models: Vec::new(),
         scoped_thinking: Default::default(),
         effort: parent.effort,
@@ -78,7 +86,7 @@ pub(super) fn inherit(c: &Connection, parent: SessionId, child: SessionId) -> Re
     Ok(())
 }
 
-fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences> {
+pub(super) fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences> {
     if schema::version(c)? < schema::CHAT_MODELS_SCHEMA_VERSION {
         return Ok(ChatModelPreferences::default());
     }

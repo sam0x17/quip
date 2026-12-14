@@ -163,6 +163,7 @@ fn setup(bench: &Bench) -> Result<Chats, Error> {
         id: CommandId::new(),
         session_id: root,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            context: None,
             name: Some("Mail recipient".into()),
             objective: "Report when the fixture has been read.".into(),
             model: None,

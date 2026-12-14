@@ -1156,6 +1156,68 @@ run until it ends and prints the context and instances before and after:
   client's running probe would not honor, 4 for a cancelled run, 130 when a
   second Ctrl-C stops the wait, and 1 for a failure, an interrupted run, an
   unknown phase, a missing daemon or a refused request.
+- `quip probe --full-context` checks one 1,048,576-token window without
+  repeating the ordinary search. It uses one SSD-backed oMLX instance on
+  the Mac and allows llama.cpp to place part of the model on the CPU on
+  Linux. Linux checks that available RAM covers the model files, estimated
+  cache and compute buffers, the host graph mask and an 8 GiB reserve.
+  For a fitted 1M window Quip requests 1,280 MiB of headroom on each
+  GPU, pins the minimum fit context and checks the worker's actual slot.
+  Every GPU must keep at least 1,024 MiB free during load and recall.
+  With the pinned Qwen4 Q3_K_M model on one qualified RTX 4090, the
+  fitted trial and temporary worker use q8_0 keys and values with flash
+  attention. Quip verifies the worker's cache allocation before warmup
+  and before serving a chat. This profile runs image projection on
+  the CPU and uses a logical batch of 1,920 with physical batches of
+  640. It requires at least 70 GiB of available host memory.
+  The two-card trial and ordinary workers keep F16. Both cache types
+  use the conservative host memory check. A 64 GiB host cannot
+  currently meet that check for the full window.
+  Allow for a load, a warmup and a long prompt. The explicit trial has
+  a 40-minute measurement limit on Linux, even on one GPU, and 45 minutes
+  on Mac.
+  Ctrl-C cancels the trial. The ordinary probe keeps its own time limits.
+- The trial counts text, tools and framing with the backend tokenizer.
+  It targets 1,015,808 input tokens and asks for a short reply with room
+  for 32,768 tokens. Success requires four fresh markers in order, a
+  normal stop and matching usage. When the backend reports the time to
+  first token, the success message shows it alongside the input count
+  from the final recall check. This excludes the earlier engine load and
+  warmup. A chat that fills the window can spend minutes reading input
+  before it starts answering. Shorter prompts can return sooner.
+  The report includes the short reply's speed. Only the ordinary
+  benchmark compares fixed-length decode rates.
+  A smaller window, a truncated reply or
+  a missing report fails the check. The private `capacity/full-report-`
+  file records the counts for the latest trial. Quip keeps the successful
+  report for each hardware and model profile under `capacity/full-profile-`.
+  Switching between one and two GPUs preserves each result. The device order,
+  fitted memory settings, backend and weights must match on the next launch.
+  A manual context pin alone cannot qualify a 1M request. With a manual
+  1M pin and no matching ordinary 1M measurement, automatic chats use
+  524,288 tokens or a higher measured ordinary limit. The backend keeps
+  the pin. A successful trial adds the full window as an explicit choice.
+  A temporary limit after repeated capacity errors also applies to the
+  model picker and new chats until the engine starts again.
+  The trial leaves the normal report,
+  active receipt and pins alone and creates no candidate for `--apply`.
+  Installed qualification also checks a cold chat, compaction and
+  recovery of waiting requests.
+- In `/model`, focus **Context** and press **End** to pin 1M to this chat.
+  **Home** goes back to automatic sizing, which can be smaller. If a
+  matching trial qualifies a larger window, the picker warns about the
+  reload. Quip stops assigning new work, lets current requests finish,
+  starts the measured profile for one request and restores the normal
+  engine before serving the queue. The owner can cancel a waiting turn.
+  A changed GPU, model or backend makes the earlier trial inapplicable.
+  Use `quip probe --full-context` again on that configuration.
+- A pinned request never triggers automatic summarization. A text and
+  tools count from the backend can use part of the automatic reserve
+  when there is room for the reply. The prompt count on that reply must
+  agree before Quip accepts text or runs any tools. An explicit reserve
+  still applies. Ordinary automatic sizing keeps its compaction trigger.
+  A child asking for `full` receives the largest window of its current
+  plan. Only selecting 1M in the chat requests a temporary engine change.
 - `--allow-partial-offload`, on managed llama.cpp only, measures one more
   context after the ceiling: a third more than the ceiling, rounded up to a
   multiple of 65,536 tokens and at most the model limit, so 262,144 above
@@ -1672,11 +1734,13 @@ by `quip engine stop` refuses setup's and automatic probes with a conflict.
   process group when it leads one, SIGKILL after 10 seconds. It then removes
   the engine's directory when that lies inside a `probe-*` directory, and
   reports the recovered run as the last one.
-- Protocol. The capacity requests do not change `PROTOCOL_VERSION`. An
-  older daemon answers the new action with a decodable invalid-request error
-  that names `quip restart`, and older clients ignore the new `probe` field
-  of `EngineStatus`; a version bump would refuse every request between a new
-  client and an older daemon.
+- Capacity requests alone require no protocol change. A daemon on the same
+  protocol answers an unknown command with `invalid_request` and a hint
+  to run `quip restart`. The 1M trial uses `full_context` as a separate
+  command because an older daemon could ignore a new field on `start` and
+  run a normal probe. Protocol 13 protects the meaning of the chat's 1M
+  choice. A protocol 12 daemon refuses the opening status request with a
+  version mismatch before the client can start the trial.
   A run phase this client does not know, from a later daemon, reads as
   `unknown`, so engine status still decodes during that daemon's probes.
 
@@ -4843,9 +4907,12 @@ Current limits:
   sections stored as blobs and reads of the nodes after a shown one
   (`ReadBranchAfter`), of many picker cards in one request
   (`ListSessionCards`) and of the chat `quip continue` opens
-  (`LatestSessionAt`) use protocol 11; this build uses protocol 12. Older
-  daemons still accept lifecycle requests such as `quip restart`. A
-  protocol 3 to 11 daemon answers every other request from this client, new
+  (`LatestSessionAt`) use protocol 11. Protocol 12 treats the largest local
+  context choice as automatic. This build uses protocol 13 so an explicit
+  1M choice stays pinned even when the default is also 1M, and a terminal
+  can show the automatic size below a separate 1M choice. Older daemons
+  still accept lifecycle requests such as `quip restart`. A
+  protocol 3 to 12 daemon answers every other request from this client, new
   actions included, with a version mismatch, which the client reports with
   a hint to run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
@@ -12757,8 +12824,8 @@ as there, the journal's summary alone. The picker
 waits for each request as long as for any other, 2 s. A refusal, other
 than that of a daemon draining to stop, and a reply that is not a card list
 or leaves every chat for later make the picker read the cards it has not
-read one chat at a time, as before, so a daemon at protocol 12 that cannot
-read the request (`invalid_request`) still opens the picker. A request
+read one chat at a time, as before, so a daemon on the same protocol that
+cannot read the request (`invalid_request`) still opens the picker. A request
 that gets no reply in time, loses its connection or meets a daemon that
 drains to stop fails the picker as a failed read of the chat list does,
 since the picker's connection is gone or the daemon takes no more

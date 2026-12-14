@@ -108,6 +108,7 @@ fn the_request_follows_the_flags() {
             include_offload: true,
             trigger: CapacityTrigger::Explicit,
             allow_partial_offload: false,
+            full_context: false,
         }
     );
     let CapacityCommand::Start(request) =
@@ -116,6 +117,35 @@ fn the_request_follows_the_flags() {
         panic!("a start");
     };
     assert!(request.allow_partial_offload);
+    assert!(!request.full_context);
+    let args = parse(&["--full-context"]).unwrap();
+    assert_eq!(
+        start_command(&args),
+        CapacityCommand::FullContext {
+            start: CapacityStart::TurnBoundary,
+            wait_seconds: None,
+        }
+    );
+    assert_eq!(
+        start_command(&parse(&["--full-context", "--when-idle", "--wait", "2m"]).unwrap()),
+        CapacityCommand::FullContext {
+            start: CapacityStart::Idle,
+            wait_seconds: Some(120),
+        }
+    );
+    assert_eq!(specific_request(&args), Some("`--full-context`"));
+    for option in [
+        "--context-only",
+        "--allow-partial-offload",
+        "--include-offload",
+        "--status",
+        "--plan",
+        "--unpin",
+        "--resume",
+        "--instances-only",
+    ] {
+        assert!(parse(&["--full-context", option]).is_err());
+    }
     assert_eq!(
         start_command(&parse(&["--apply", "r7", "--at-request-boundary"]).unwrap()),
         CapacityCommand::Apply(CapacityApplyRequest {
@@ -400,13 +430,13 @@ async fn json_prints_one_event_per_change_and_the_final_status_last() {
 }
 
 /// Without a terminal a step is written when it starts and repeated every
-/// 30 seconds while it runs with an ETA, however often the daemon is asked.
+/// 30 seconds even after its estimate expires, however often the daemon is asked.
 #[tokio::test]
 async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
     let validating = |eta| {
         status(Some(run(
             CapacityPhase::Measuring,
-            Some((5, "Validating 589,824 tokens", Some(eta))),
+            Some((5, "Validating 589,824 tokens", eta)),
         )))
     };
     let mut replies = vec![
@@ -417,8 +447,8 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
             Some((1, "Loading the model", None)),
         ))),
     ];
-    // 70 seconds of half-second polls on one step.
-    replies.extend((0..140).map(|poll| validating(170 - poll / 2)));
+    // 100 seconds of half-second polls. The last 30 have no estimate.
+    replies.extend((0..200).map(|poll| validating((poll < 140).then_some(170 - poll / 2))));
     replies.push(ended(
         CapacityPhase::Applied,
         "applied 589,824 tokens with 1 instance",
@@ -434,6 +464,7 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
             "probe: step 5/5 validating 589,824 tokens (ETA 2:50)",
             "probe: step 5/5 validating 589,824 tokens (ETA 2:20)",
             "probe: step 5/5 validating 589,824 tokens (ETA 1:50)",
+            "probe: step 5/5 validating 589,824 tokens",
             "probe: Context ceiling: 589,824 tokens (measured on 2026-12-09); was 262,144 \
              (conservative automatic limit; not measured on this host).",
             "probe: Instances: 1.",
@@ -591,6 +622,62 @@ async fn a_running_probe_is_followed_and_cancel_needs_one() {
     );
 }
 
+#[tokio::test]
+async fn the_trial_never_advertises_an_installable_candidate() {
+    let replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+        ended(CapacityPhase::Proposed, "ordinary proposal"),
+    ];
+    let trial = follow(
+        &["--full-context", "--dry-run"],
+        replies,
+        Mode::Lines,
+        Presses(0),
+    )
+    .await;
+    assert!(
+        !trial
+            .lines
+            .iter()
+            .any(|line| line.contains("--apply") || line.contains("ordinary proposal"))
+    );
+}
+
+/// An older daemon refuses the opening status. Even if the status works
+/// and only the trial is unknown, never retry it as an ordinary probe.
+#[tokio::test]
+async fn full_context_keeps_the_restart_hint_and_never_falls_back_to_start() {
+    let message = "The daemon is older. Run `quip restart`.";
+    for code in [ErrorCode::VersionMismatch, ErrorCode::InvalidRequest] {
+        let mut replies = Vec::new();
+        let mut expected = vec![CapacityCommand::Status];
+        if code == ErrorCode::InvalidRequest {
+            replies.push(Ok(status(None)));
+            expected.push(CapacityCommand::FullContext {
+                start: CapacityStart::Idle,
+                wait_seconds: Some(120),
+            });
+        }
+        replies.push(Err(Refused {
+            code,
+            message: message.into(),
+        }));
+        let followed = attempt(
+            &["--full-context", "--when-idle", "--wait", "2m", "--json"],
+            replies,
+            Mode::Json,
+            Presses(0),
+        )
+        .await;
+        assert_eq!(followed.sent, expected);
+        assert!(followed.lines.is_empty());
+        let error = followed.result.unwrap_err();
+        assert_eq!(error.downcast_ref::<Refused>().unwrap().code, code);
+        assert_eq!(error.to_string(), message);
+    }
+}
+
 /// The daemon's refusal of a start while another probe runs.
 fn busy() -> Refused {
     Refused {
@@ -613,6 +700,7 @@ async fn another_clients_probe_is_followed_only_when_it_does_what_was_asked() {
         &["--context-only"],
         &["--include-offload"],
         &["--allow-partial-offload"],
+        &["--full-context"],
     ] {
         let followed = attempt(args, vec![Ok(measuring())], Mode::Lines, Presses(0)).await;
         assert_eq!(exit_status(&followed.result), Some(3), "{args:?}");
@@ -885,39 +973,7 @@ async fn partial_offload_is_for_llama_and_its_result_says_how_to_use_it() {
         reason: Some(reason.into()),
         resident_bytes: None,
     };
-    let mut report: quip_runtime::capacity::CapacityProbeReport =
-        serde_json::from_value(serde_json::json!({
-            "schema_version": quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
-            "run_id": "r1",
-            "probe_version": 1,
-            "build": "quip 0.1.0 (unknown)",
-            "measured_at_ms": 1,
-            "duration_ms": 1,
-            "profile": {
-                "host": "sha256:host",
-                "backend": "llama.cpp",
-                "backend_revision": "b13085",
-                "model": "qwen4-abliterated",
-                "weights": "Q3_K_M",
-                "instances": 1,
-                "ple_ssd_offload": false,
-            },
-            "host_facts": [],
-            "conditions": {},
-            "steps": [],
-            "decision": {
-                "context_tokens": 184_320,
-                "output_tokens": 23_040,
-                "instances": 1,
-                "parallel": 1,
-                "ple_ssd_offload": false,
-                "limited_by": "GPU memory",
-                "reasons": [],
-            },
-            "alternatives": [],
-            "quantizations": [],
-        }))
-        .unwrap();
+    let mut report = sample_probe_report();
     assert_eq!(partial_offload_text(&report), None);
     report.alternatives.push(alternative(
         "with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at depth (−40%)",
@@ -1075,4 +1131,147 @@ fn probe_plan_reports_the_supplied_host_without_a_daemon_or_engine() {
         }
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
     }
+}
+
+fn sample_probe_report() -> quip_runtime::capacity::CapacityProbeReport {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+        "run_id": "r1",
+        "probe_version": 1,
+        "build": "quip 0.1.0 (unknown)",
+        "measured_at_ms": 1,
+        "duration_ms": 1,
+        "profile": {
+            "host": "sha256:host",
+            "backend": "llama.cpp",
+            "backend_revision": "b13085",
+            "model": "qwen4-abliterated",
+            "weights": "Q3_K_M",
+            "instances": 1,
+            "ple_ssd_offload": false,
+        },
+        "host_facts": [],
+        "conditions": {},
+        "steps": [],
+        "decision": {
+            "context_tokens": 184_320,
+            "output_tokens": 23_040,
+            "instances": 1,
+            "parallel": 1,
+            "ple_ssd_offload": false,
+            "limited_by": "GPU memory",
+            "reasons": [],
+        },
+        "alternatives": [],
+        "quantizations": [],
+    }))
+    .unwrap()
+}
+
+#[test]
+fn full_context_requires_exact_input_and_the_entire_reply_budget() {
+    let mut report = sample_probe_report();
+    // An older daemon can propose a perfectly valid ordinary receipt
+    // after ignoring the trial flag. Only a deep validation can succeed.
+    use quip_runtime::capacity::{ProbeStep, ProbeStepKind, ProbeStepOutcome};
+    report.profile.host = quip_runtime::capacity::fingerprint(&report.host_facts);
+    assert!(check_full_context(&report).is_err());
+    let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
+    load.context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    load.effective_context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    load.min_gpu_free_bytes = Some(1 << 30);
+    load.min_host_available_bytes = Some(8 << 30);
+    load.placement = Some(quip_runtime::capacity::PlacementFacts {
+        verdict: quip_runtime::capacity::PlacementVerdict::Spilled,
+        signals: vec![quip_runtime::capacity::PlacementSignal::MemoryReport],
+        worker_vram_bytes: None,
+        expected_vram_bytes: None,
+        rss_file_bytes: None,
+        gpu_free_bytes: load.min_gpu_free_bytes,
+    });
+    report.steps.push(load.clone());
+    let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+    step.context_tokens = Some(1_048_576);
+    step.min_gpu_free_bytes = load.min_gpu_free_bytes;
+    step.min_host_available_bytes = load.min_host_available_bytes;
+    step.prompt_tokens = Some(32_768);
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_err());
+    report.decision.context_tokens = quip_types::FULL_CONTEXT_TOKENS;
+    report.decision.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
+    step.prompt_tokens = Some(1_047_552);
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_err());
+    for (input, output, received, generated, pass) in [
+        (1_047_552, 256, 1_047_552, 256, false),
+        (1_015_809, 32_768, 1_015_809, 31, false),
+        (1_014_926, 32_768, 1_014_926, 31, false),
+        (1_014_927, 32_768, 1_014_926, 31, false),
+        (1_014_927, 32_768, 1_014_927, 0, false),
+        (1_014_927, 32_768, 1_014_927, 31, true),
+        (1_015_808, 32_768, 1_015_808, 31, true),
+    ] {
+        step.prompt_tokens = Some(input);
+        step.full_context = Some(quip_runtime::capacity::FullContextUsage {
+            backend_input: received,
+            output_limit: output,
+            generated,
+        });
+        report.steps.push(step.clone());
+        assert_eq!(check_full_context(&report).is_ok(), pass);
+    }
+    let mut missing = load.clone();
+    missing.placement = None;
+    report.steps.push(missing);
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_err());
+    report.steps.push(load.clone());
+    report.steps.push(step.clone());
+    assert!(check_full_context(&report).is_ok());
+    for mode in [Mode::Lines, Mode::Terminal, Mode::Json] {
+        let buffer = Buffer::default();
+        let mut output = Output::to(mode, Box::new(buffer.clone()));
+        output.finish_full_context(&report).unwrap();
+        let lines = buffer.lines();
+        if mode == Mode::Json {
+            assert!(lines.is_empty());
+        } else {
+            assert_eq!(lines.len(), 2);
+            assert!(lines[1].contains("/model, select Context and press End then Enter"));
+            assert!(lines[1].contains("may queue"));
+        }
+    }
+    report.steps.last_mut().unwrap().first_token_ms = Some(1_290_104);
+    for mode in [Mode::Lines, Mode::Terminal, Mode::Json] {
+        let buffer = Buffer::default();
+        let mut output = Output::to(mode, Box::new(buffer.clone()));
+        output.finish_full_context(&report).unwrap();
+        let lines = buffer.lines();
+        if mode == Mode::Json {
+            assert!(lines.is_empty());
+        } else {
+            assert_eq!(lines.len(), 3);
+            assert!(lines[1].ends_with(
+                "The first token took 21:30 for 1,015,808 input tokens during the recall check."
+            ));
+            assert!(lines[2].contains("may queue"));
+        }
+    }
+    report.profile.host.push('0');
+    let buffer = Buffer::default();
+    let mut output = Output::to(Mode::Lines, Box::new(buffer.clone()));
+    assert!(output.finish_full_context(&report).is_err());
+    assert!(buffer.lines().is_empty());
+    report.profile.host = quip_runtime::capacity::fingerprint(&report.host_facts);
+    for effective in [None, Some(1_020_000)] {
+        load.effective_context_tokens = effective;
+        report.steps.push(load.clone());
+        report.steps.push(step.clone());
+        assert!(check_full_context(&report).is_err());
+    }
+    load.effective_context_tokens = Some(quip_types::FULL_CONTEXT_TOKENS);
+    report.steps.push(load);
+    step.outcome = ProbeStepOutcome::RecallFailed;
+    report.steps.push(step);
+    assert!(check_full_context(&report).is_err());
 }

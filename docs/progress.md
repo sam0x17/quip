@@ -113,6 +113,97 @@ The next [two-card trial](linux-feasibility.md#managed-split-probes) on `1a2d3a0
 
 On December 14, `238f90d1` passed both [ordinary two-card probes](linux-feasibility.md#managed-split-probes) at 929,792 and 925,696 tokens. The warm run rejected 929,792 on speed and passed one step lower by 19 ms over 255 timed tokens. Both probes used cached weights. [Switching to one card](linux-feasibility.md#gpu-switching-and-recovery) measured 180,224 tokens. Switching back restored 925,696 without a new probe and kept the single-card result. The test service stopped, both GPUs returned to idle and the production service remained unchanged.
 
+Separate 1M capacity trials preserve earlier results for other GPU selections. Each Linux trial identifies the fitted preset and all selected devices, including the default card. Tests exercise switching from a manual 1M ceiling, refusing a stale choice before dispatch, cancellation before publication, and reporting a failed engine restart. The full-window fit asks for 1,280 MiB free on each GPU. Both load and recall still require at least 1,024 MiB free per device and 8 GiB available on the host. The single-card installed chat check remains open.
+
+### On-demand context checks
+
+On 13 December 2026, a real client and a simulated endpoint exercised
+a 4,032,230-byte input, four markers and a reported count of 1,014,927
+input tokens with a 32,768-token output allowance. Cancelling the first
+waiter let the next chat finish. The executor tests cover the exact
+1,015,808-token input boundary, a smaller generation, a count mismatch
+and missing usage before tool calls. An automatically sized chat still
+compacts at its usual threshold.
+
+CPU-only router tests exercise profile changes, cancellation, stale
+trial evidence, failed launch and failed restoration. A normal stop during
+launch or restoration returns busy and preserves both chats. The Linux trial
+also checks the worker's effective allocation. The installed tests below used private
+builds and separate model profiles.
+
+On December 13, 2026, the installed build at `0ef340b8` on a 256 GiB M3
+Ultra passed the SSD-backed oMLX 0.8.5 trial with Qwen4 35B oQ8e. The
+probe and backend both counted 1,015,774 input tokens. The probe reserved
+32,768 for output, recalled four markers and recorded a 91.8 GB peak.
+
+A separate cold RPC chat selected 1,048,576 tokens from an ordinary
+262,144-token profile. The backend counted 1,015,355 uncached input
+tokens including the tool schema and framing. With automatic compaction
+enabled, the original message stayed intact and all four fresh markers
+came back in order. The first output arrived after 501.2 seconds and
+the turn ended after 502.0 seconds. One queued request cancelled in
+0.26 seconds. Another answered after the ordinary engine returned.
+Both queues emptied, the saved capacity stayed unchanged and the
+private daemon and workers exited cleanly.
+
+On the same day, the managed Linux probe at `7ac35b75` passed on two
+24 GiB RTX 4090s with Qwen4 35B Q3_K_M, a fitted F16 cache and part of
+the model on the CPU. The worker confirmed one 1,048,576-token slot.
+The tokenizer and server counted 1,015,776 input tokens and the answer
+recalled all four markers. The reply limit was 32,768 tokens. Validation
+took 649.6 seconds. The lowest observed GPU reserve was 1,258 MiB and
+the hottest card reached 78 °C. The ordinary context stayed unchanged.
+
+The separate cold RPC chat on that Linux build sent 4,058,020 bytes.
+The backend counted 1,015,380 uncached input tokens. The 1,048,576-token
+worker returned all four markers in order in a 35-token reply. No
+compaction or retry occurred. First output took 621.7 seconds and the
+turn settled in 622.4 seconds. The GPUs kept at least 2,435 and 1,260 MiB
+free respectively. One queued turn cancelled without output in 0.255
+seconds. The next one answered on the restored 32,768-token generation.
+The ordinary capacity records stayed unchanged.
+
+When restricted to one RTX 4090, the same build reached validation
+at the full size and ran out of time at 20 minutes. The card kept at
+least 3,143 MiB free. The two-card report was preserved. The one-card
+probe recorded no success and the client test did not run. The
+dedicated Linux trial now has the same 40-minute measurement limit
+on one or two GPUs. Ordinary probe budgets are unchanged.
+
+A separate one-card llama.cpp b13085 diagnostic loaded one full slot
+with q8_0 keys and values and flash attention. All 14,332,202,752 bytes
+of context were on the GPU. This includes the attention cache, indexer,
+recurrent state, rotation matrices and CUDA padding. The worker recalled
+four markers on 32,735 uncached input tokens. At least 1,189 MiB of GPU
+memory stayed free. The diagnostic ended with no workers.
+
+On the same host, the managed one-card probe at `40ec9aea` passed with
+a q8_0 cache. The backend counted 1,015,785 input tokens with 32,768
+reserved for output. All four markers came back. First output took
+1,290.1 seconds. At least 1,085 MiB of GPU memory stayed free.
+
+A separate installed chat on that build processed 1,015,383 input
+tokens and generated 93 tokens. It stopped normally but missed the
+required marker sequence. The ordinary profile returned.
+
+On 14 December 2026, a new one-card profile at `81be2c6f` passed
+both the probe and an independent installed chat on the same host.
+It used q8_0 keys and values, CPU image projection, a batch size of
+1,920 and a physical batch of 640. The probe recalled all four markers
+on 1,015,802 input tokens with 32,768 tokens reserved for output.
+The first token took 1,101.7 seconds.
+
+The separate chat sent 1,015,380 uncached input tokens to one
+1,048,576-token slot. First output took 997.0 seconds.
+All four markers came back in order in a 35-token reply. A queued
+turn cancelled in 0.258 seconds. The next chat recovered
+4.972 seconds after the long turn settled. The image check also
+passed. The GPU kept at least 1,227 MiB free and swap use did not grow.
+
+The Linux tests used 128 GiB of host memory. The one-card profile
+requires at least 70 GiB available. The fitted F16 profile also
+requires more than 64 GiB. A smaller host needs separate proof.
+
 ### Daemon crashes and storage errors
 
 The journal checker follows final responses, node parents, nested run

@@ -66,7 +66,7 @@ use super::{
 use crate::capacity::{
     PlacementVerdict, grouped,
     health::HealthMonitor,
-    host::eligibility::and_list,
+    host::{LinuxRoot, eligibility::and_list},
     plan::{
         split::LayerLayout,
         vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, VramModel, required_free_bytes},
@@ -357,6 +357,7 @@ pub(super) struct Loader {
     /// `allow_partial_offload`: keep a degraded load instead of unloading
     /// it.
     keep_partial: bool,
+    host_floor: Option<(u64, LinuxRoot)>,
 }
 
 impl Loader {
@@ -378,7 +379,13 @@ impl Loader {
             state: Mutex::default(),
             health: None,
             keep_partial: false,
+            host_floor: None,
         }
+    }
+
+    pub fn with_host_floor(mut self, floor: Option<u64>) -> Self {
+        self.host_floor = floor.map(|required| (required, LinuxRoot::system()));
+        self
     }
 
     /// Report degraded loads to `health`, and with `keep_partial` keep
@@ -524,9 +531,32 @@ impl Loader {
                     }
                     // Even a loaded model never competes with another
                     // compute job.
+                    let full_window =
+                        u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS;
                     return Ok(match self.admit(None, false, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
-                        Admit::Go(_) => Pass::Ready,
+                        Admit::Go(gpu) => {
+                            if full_window
+                                && let Some(state) = gpu
+                                && let Some(device) = state
+                                    .devices
+                                    .iter()
+                                    .find(|device| device.free_mib < RESERVE_MIB)
+                            {
+                                return Err(LoadError::Host(format!(
+                                    "The 1M window needs {RESERVE_MIB} MiB free on the GPU after loading. Only {} MiB remain on {}.",
+                                    device.free_mib, device.uuid
+                                )));
+                            }
+                            // Recheck even a previously verified worker. The
+                            // profile was qualified by a separate process.
+                            if full_window && !self.router.full_slot().await.unwrap_or(false) {
+                                return Err(LoadError::Host(
+                                    "The loaded llama.cpp worker did not confirm one 1,048,576-token slot. Run quip probe --full-context before retrying.".into(),
+                                ));
+                            }
+                            Pass::Ready
+                        }
                     });
                 }
                 Some(ModelState::Failed { exit_code }) if requested.is_some() => {
@@ -562,6 +592,16 @@ impl Loader {
                     {
                         Admit::Wait(message) => return Ok(Pass::Wait(message)),
                         Admit::Go(gpu) => admitted = gpu,
+                    }
+                    if let Some((floor, linux)) = &self.host_floor {
+                        crate::capacity::probe::measure::admit_full_window_load(
+                            *floor,
+                            admitted.as_ref().map(|gpu| gpu.available_ram_kib),
+                            linux,
+                            self.router_pid,
+                        )
+                        .await
+                        .map_err(LoadError::Host)?;
                     }
                     requests += 1;
                     state.worker = None;
@@ -822,6 +862,14 @@ impl Loader {
             Some(mark) => placement.report_after(mark).await,
             None => placement.current_report().await,
         };
+        if !placement.cache_matches(report.as_ref()) {
+            state.worker = None;
+            state.kept = None;
+            let _ = self.unload().await;
+            return Err(LoadError::Host(
+                "The worker did not confirm the expected q8_0 context allocation.".into(),
+            ));
+        }
         let resident = match worker {
             Some(worker) => placement.rss_file(worker).await,
             None => None,

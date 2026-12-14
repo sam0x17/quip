@@ -331,6 +331,23 @@ impl ManagedOmlxPlan {
         paths: &RuntimePaths,
         only: Option<&[String]>,
     ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
+        self.start_profile(paths, only, false).await
+    }
+
+    pub(crate) fn full_window_available(&self, state: &Path) -> bool {
+        self.ready_weights().is_ok()
+            && self
+                .capacity_target()
+                .and_then(|target| target.full_window(state))
+                .is_some()
+    }
+
+    pub(crate) async fn start_profile(
+        &self,
+        paths: &RuntimePaths,
+        only: Option<&[String]>,
+        full: bool,
+    ) -> RuntimeResult<(ExecutionConfig, OmlxEngine)> {
         if paths.config != self.config_dir {
             return Err(RuntimeError::State(
                 "managed oMLX preflight belongs to another config directory".into(),
@@ -347,8 +364,24 @@ impl ManagedOmlxPlan {
         ));
         owned_directory(&cache).map_err(engine_error)?;
         // A pinned count ignores the receipt's; an automatic one adopts it.
-        let (capacity, launched) = self.resolve_launch(&paths.state);
-        let mut others = self.others(&paths.state);
+        let validated = self
+            .capacity_target()
+            .and_then(|target| target.full_window(&paths.state));
+        let (capacity, launched) = if full {
+            (
+                validated.clone().ok_or_else(|| {
+                    engine_error("Run quip probe --full-context on this Mac before requesting 1M.")
+                })?,
+                None,
+            )
+        } else {
+            self.resolve_launch(&paths.state)
+        };
+        let mut others = if full {
+            Vec::new()
+        } else {
+            self.others(&paths.state)
+        };
         if let Some(only) = only {
             others.retain(|other| only.iter().any(|id| id == other.id()));
         }
@@ -385,7 +418,7 @@ impl ManagedOmlxPlan {
                 Staging::Production {
                     cache: Some(&cache),
                 },
-                self.managed.qwen4_ple_ssd_offload,
+                full || self.managed.qwen4_ple_ssd_offload,
                 &self.reviewed,
                 &reviewed,
             );
@@ -425,6 +458,7 @@ impl ManagedOmlxPlan {
         let mut execution =
             self.execution_serving(first.endpoint_config().map_err(engine_error)?, &others)?;
         execution.capacity = capacity;
+        execution.full_window = validated.is_some();
         execution.launched = launched.map(|applied| {
             applied.serving(
                 others
@@ -786,6 +820,7 @@ impl Unload for OmlxUnloader {
 /// unload. The admission lasts as long as the slot's lease. A loaded model
 /// that would not unload refuses the dispatch with the residency's state.
 struct ResidencyGate {
+    exclusive: bool,
     gate: Arc<dyn InferenceGate>,
     residency: Arc<Residency>,
     model: String,
@@ -813,7 +848,10 @@ impl InferenceGate for ResidencyGate {
         &self,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
         Box::pin(async move {
-            let admission = self.residency.admit(&self.model, self.session).await?;
+            let admission = self
+                .residency
+                .admit_window(&self.model, self.session, self.exclusive)
+                .await?;
             let replaced = self
                 .admission
                 .lock()
@@ -977,7 +1015,17 @@ impl ManagedInference {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn route_model(&self, session: SessionId, model_id: &str) -> Option<ManagedRoute> {
+        self.route_window(session, model_id, false)
+    }
+
+    pub(crate) fn route_window(
+        &self,
+        session: SessionId,
+        model_id: &str,
+        exclusive: bool,
+    ) -> Option<ManagedRoute> {
         // Stable preference preserves the common single-chat prefix cache. When
         // it is occupied, distribute otherwise concurrent runs across slots.
         let start = (session.0.as_u128() % self.slots.len() as u128) as usize;
@@ -991,6 +1039,7 @@ impl ManagedInference {
             provider: slot.provider.clone(),
             permit: slot.permit.clone(),
             gate: Arc::new(ResidencyGate {
+                exclusive,
                 gate: slot.gate.clone(),
                 residency: self.residency.clone(),
                 model: model_id.to_owned(),

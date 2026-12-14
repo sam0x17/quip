@@ -40,6 +40,7 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         working_directory: directory(&state.join("generation-1")),
         gpu_reading: None,
         allow_partial_offload: false,
+        kv_cache: KvCache::F16,
         health: None,
         layer_layout: quip_models::catalog::linux_model_files(
             quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap(),
@@ -477,6 +478,98 @@ fn split_layout() -> GpuLayout {
     .unwrap()
 }
 
+#[test]
+fn q8_calibration_keys_change_the_worker_cache_key_and_require_a_fitted_full_slot() {
+    let stage = |model: &str, cache| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.model_id = model.into();
+        fs::write(&config.executable, []).unwrap();
+        config.context_tokens = 1_048_576;
+        config.output_tokens = 32_768;
+        config.allow_partial_offload = true;
+        config.kv_cache = cache;
+        let prepared = config
+            .prepare_blocking(Some(&device(unreadable_gpu())))
+            .unwrap();
+        let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+        (preset, prepared.preset_digest)
+    };
+    let (old, old_key) = stage("qwen4-abliterated", KvCache::F16);
+    let (new, new_key) = stage("qwen4-abliterated", KvCache::Q8);
+    let (control, _) = stage("qwen4-standard", KvCache::Q8);
+    assert!(control.ends_with(Q8_FULL_KEYS));
+    assert!(!control.contains("mmproj-offload"));
+    assert!(old.ends_with(FULL_FIT));
+    assert!(!old.contains("cache-type-"));
+    assert_eq!(
+        new,
+        format!(
+            "{old}cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\nmmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n"
+        )
+    );
+    assert_ne!(old_key, new_key);
+    assert!(!old.contains("mmproj-offload"));
+    assert_eq!(new.matches("mmproj = projector.gguf\n").count(), 1);
+    assert_eq!(new.matches("batch-size").count(), 2);
+    let root = private_temp();
+    let mut config = fixture(root.path());
+    fs::write(&config.executable, []).unwrap();
+    config.allow_partial_offload = true;
+    config.context_tokens = 1_048_576;
+    config.output_tokens = 32_768;
+    config.kv_cache = KvCache::Q8;
+    let mut unqualified = device(unreadable_gpu());
+    unqualified.gpus[0].qualified = false;
+    for forbidden in [unqualified, two_gpus(unreadable_gpu())] {
+        assert!(matches!(
+            config.prepare_blocking(Some(&forbidden)),
+            Err(LlamaError::Invalid("unsupported q8_0 full-context profile"))
+        ));
+    }
+    for (context, partial) in [(32_768, true), (1_048_576, false)] {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        fs::write(&config.executable, []).unwrap();
+        config.kv_cache = KvCache::Q8;
+        config.context_tokens = context;
+        config.output_tokens = 16_384;
+        config.allow_partial_offload = partial;
+        assert!(matches!(
+            config.prepare_blocking(Some(&device(unreadable_gpu()))),
+            Err(LlamaError::Invalid("unsupported q8_0 full-context profile"))
+        ));
+    }
+}
+
+#[test]
+fn full_context_fit_keeps_one_entire_slot_and_leaves_headroom_on_each_gpu() {
+    for (layout, devices) in [(GpuLayout::one(), "CUDA0"), (split_layout(), "CUDA0,CUDA1")] {
+        let preset = |compute| {
+            PresetText::new(
+                "local-qwen4",
+                "model.gguf",
+                1_048_576,
+                32_768,
+                compute,
+                &layout,
+            )
+            .text()
+        };
+        let fit = preset(Compute::PartialOffload);
+        assert!(fit.contains("ctx-size = 1048576\npredict = 32768\n"));
+        assert!(fit.contains(&format!(
+            "device = {devices}\nfit-target = 1280\nfit-ctx = 1048576\n"
+        )));
+        assert!(!fit.contains("override-tensor"));
+        assert!(!fit.contains("tensor-split"));
+        let full = preset(Compute::FullOffload);
+        assert!(full.contains("fit = off"));
+        assert!(!full.contains("fit-ctx"));
+        assert!(!full.contains("fit-target"));
+    }
+}
+
 /// Several GPUs list every GPU. Full offload splits the layers in the
 /// planned counts and, with pipeline parallelism off, adds a tensor
 /// override that matches nothing; partial offload leaves both to
@@ -496,22 +589,25 @@ fn several_gpus_split_the_layers_in_the_preset() {
         pipeline: PipelineMode::On,
         ..off.clone()
     };
-    let full = Compute::FullOffload.keys(&on);
+    let full = Compute::FullOffload.keys(&on, 32_768);
     assert_eq!(
         full,
         "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\nn-gpu-layers = all\n\
          fit = off\n"
     );
     assert_eq!(
-        Compute::FullOffload.keys(&off),
+        Compute::FullOffload.keys(&off, 32_768),
         format!("{full}override-tensor = ^quip-no-match$=CUDA0\n")
     );
     for layout in [&on, &off] {
         assert_eq!(
-            Compute::PartialOffload.keys(layout),
+            Compute::PartialOffload.keys(layout, 32_768),
             "device = CUDA0,CUDA1\nfit-target = 1024\n"
         );
-        assert_eq!(Compute::Cpu.keys(layout), "device = none\nngl = 0\n");
+        assert_eq!(
+            Compute::Cpu.keys(layout, 32_768),
+            "device = none\nngl = 0\n"
+        );
     }
     let three = GpuLayout {
         gpus: 3,
@@ -519,7 +615,7 @@ fn several_gpus_split_the_layers_in_the_preset() {
         ..off.clone()
     };
     assert!(
-        Compute::FullOffload.keys(&three).starts_with(
+        Compute::FullOffload.keys(&three, 32_768).starts_with(
             "device = CUDA0,CUDA1,CUDA2\nsplit-mode = layer\ntensor-split = 15,13,14\n"
         )
     );
@@ -1232,7 +1328,7 @@ pub(crate) mod linux {
         ProbeRouter::launch(config, preset, Some(device(idle_gpu()))).await
     }
 
-    /// Start `config` on the fixture router without a GPU, as a managed
+    /// Start `config` on the fixture router without a physical GPU, as a managed
     /// plan's launch would start `llama-server`. The router script goes into
     /// `runtime`, a private directory, so the provisioned environment the
     /// plan verifies stays unchanged.
@@ -1243,7 +1339,8 @@ pub(crate) mod linux {
         config.executable = runtime.join("llama-server");
         config.library_directory = runtime;
         write_fixture_router(&config);
-        LlamaEngine::launch(config, None).await
+        let devices = (config.kv_cache == KvCache::Q8).then(|| device(idle_gpu()));
+        LlamaEngine::launch(config, devices).await
     }
 
     /// Start `config` on a router that exits at once, as a launch whose
@@ -1255,7 +1352,8 @@ pub(crate) mod linux {
         config.executable = runtime.join("llama-server");
         config.library_directory = runtime;
         crate::test_support::write_executable(&config.executable, "#!/bin/sh\nexit 1\n");
-        LlamaEngine::launch(config, None).await
+        let devices = (config.kv_cache == KvCache::Q8).then(|| device(idle_gpu()));
+        LlamaEngine::launch(config, devices).await
     }
 
     #[tokio::test]

@@ -41,11 +41,11 @@ fn the_mcp_controls_bump_the_local_protocol() {
     // The MCP controls took version 8, the next number above main's 7,
     // which added environment bindings. Version 9, for the Claude and Codex
     // effort choice, 10, for the transports' notices, 11, for saved tool
-    // selections and the environment pause cause, and 12, for system
-    // sections stored as blobs and for reads of the nodes after a shown one,
-    // the picker's cards and the chat `quip continue` opens, keep them; a
-    // later bump renumbers this test with it.
-    assert_eq!(PROTOCOL_VERSION, 12);
+    // selections and the environment pause cause, 12, for system sections
+    // stored as blobs and for reads of the nodes after a shown one, the
+    // picker's cards and the chat `quip continue` opens, and 13, for explicit
+    // local 1M windows, keep them.
+    assert_eq!(PROTOCOL_VERSION, 13);
 }
 
 #[test]

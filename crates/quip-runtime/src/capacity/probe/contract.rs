@@ -964,6 +964,7 @@ pub struct LinuxWatch {
     contract: LinuxContract,
     recent: Recent<LinuxSample>,
     gpu_free_mib: Option<Summary>,
+    min_device_free_mib: Option<u64>,
     available_kib: Option<Summary>,
     some_avg10_max: Option<f64>,
     full_avg10_max: Option<f64>,
@@ -1001,6 +1002,7 @@ impl LinuxWatch {
             contract,
             recent: Recent::new(),
             gpu_free_mib: None,
+            min_device_free_mib: None,
             available_kib: None,
             some_avg10_max: None,
             full_avg10_max: None,
@@ -1025,7 +1027,19 @@ impl LinuxWatch {
         linux_abort(&self.contract, self.recent.as_slice())
     }
 
+    /// Lowest observed free memory on any single GPU across the step.
+    /// Other devices cannot provide the reserve for that GPU.
+    pub(crate) fn min_device_free_mib(&self) -> Option<u64> {
+        self.min_device_free_mib
+    }
+
     fn record(&mut self, sample: LinuxSample) {
+        self.min_device_free_mib = sample
+            .gpu_samples()
+            .iter()
+            .filter_map(|gpu| gpu.free_mib)
+            .chain(self.min_device_free_mib)
+            .min();
         Summary::track(&mut self.gpu_free_mib, sample.free_mib());
         Summary::track(&mut self.available_kib, sample.available_kib());
         if let Some(pressure) = sample.pressure {

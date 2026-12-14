@@ -76,6 +76,7 @@ async fn with_auto_compaction_off_a_request_over_the_trigger_is_sent_uncompacted
             "Continue the report.",
         )));
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            full_context: false,
             provider: fixture.executor.provider.clone(),
             ceiling: Some(65_536),
             limit: None,

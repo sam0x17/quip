@@ -157,6 +157,14 @@ the most recently updated chat stored in a directory that is neither deleted
 nor a sub-agent's, in `ServerResult::SessionMatch`, with directories compared
 by their components.
 
+Protocol 13 distinguishes `ChatModelChange::Context(Some(1_048_576))` on a
+local model from `Context(None)`. The first pins 1M even when the automatic
+window is also 1M. The second follows `ModelContext.default`, which can be
+smaller than the largest choice. A protocol 12 daemon can clear the pin,
+and a protocol 12 terminal can mistake the largest choice for the default.
+Mixed versions get a version mismatch. The lifecycle protocol stays at 1
+so `quip restart` still works.
+
 `fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
 lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,
 ties and orderings match the captured reference outputs exactly. `ThinkingLevel` names the seven thinking

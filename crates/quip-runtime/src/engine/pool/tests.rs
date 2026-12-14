@@ -1,0 +1,643 @@
+use super::*;
+use std::{
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
+
+fn llama(n: usize, pool: u64) -> Ledger {
+    Ledger::new(Plan::Llama {
+        devices: vec![pool.saturating_add(4096), pool],
+        sequences: n,
+        layout: Layout::Unified { margin: 0 },
+        host_cache: false,
+    })
+    .unwrap()
+}
+
+fn mac(n: usize) -> MacCopy {
+    MacCopy {
+        weights: 1_000,
+        sequences: n,
+        bytes_per_token: 10,
+        attention_bytes_per_token: 4,
+        bytes_per_row: 100,
+        window: 65_536,
+        store_fixed: Duration::from_secs(1),
+        store_per_token: Duration::from_micros(10),
+    }
+}
+
+fn request(tokens: u64) -> Request {
+    let session = SessionId::new();
+    Request {
+        root: session,
+        session,
+        tokens,
+        copy: 0,
+        exclusive: false,
+    }
+}
+
+fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
+    future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn granted<F: Future<Output = Result<Reservation, Refusal>>>(
+    future: &mut Pin<Box<F>>,
+) -> Reservation {
+    let Poll::Ready(Ok(held)) = poll(future) else {
+        panic!("expected a grant")
+    };
+    held
+}
+
+#[tokio::test]
+async fn fixed_slots_and_a_split_copy_never_add_the_two_devices_or_slots() {
+    for n in [0, 17] {
+        assert!(matches!(
+            Ledger::new(Plan::Llama {
+                devices: vec![1_048_576],
+                sequences: n,
+                layout: Layout::Fixed,
+                host_cache: false,
+            }),
+            Err(Refusal::InvalidPlan)
+        ));
+    }
+    let fixed = Ledger::new(Plan::Llama {
+        devices: vec![2_000_000, 1_048_576],
+        sequences: 16,
+        layout: Layout::Fixed,
+        host_cache: false,
+    })
+    .unwrap();
+    assert!(matches!(
+        fixed.acquire(request(65_537)).await,
+        Err(Refusal::ContextOverflow)
+    ));
+    let mut rows = Vec::new();
+    for _ in 0..16 {
+        rows.push(fixed.acquire(request(65_536)).await.unwrap());
+    }
+    let mut ids: Vec<_> = rows.iter().map(Reservation::slot).collect();
+    ids.sort();
+    assert_eq!(ids, (0..16).collect::<Vec<_>>());
+    let mut later = Box::pin(fixed.acquire(request(1)));
+    assert!(poll(&mut later).is_pending());
+    drop(rows);
+    drop(granted(&mut later));
+    assert!(fixed.activity().drained());
+
+    let split = llama(4, 933_888);
+    assert!(matches!(
+        split.acquire(request(1_048_576)).await,
+        Err(Refusal::ContextOverflow)
+    ));
+    let row = split.acquire(request(933_888)).await.unwrap();
+    let mut next = Box::pin(split.acquire(request(1)));
+    assert!(poll(&mut next).is_pending());
+    drop(row);
+    drop(granted(&mut next));
+}
+
+#[tokio::test]
+async fn full_context_is_a_barrier_and_cancelling_it_restores_normal_admission() {
+    for cancel in [true, false] {
+        let domain = llama(4, 1_048_576);
+        let earlier = domain.acquire(request(32_768)).await.unwrap();
+        let mut large = Box::pin(domain.acquire(Request {
+            exclusive: true,
+            ..request(1_048_576)
+        }));
+        let mut small = Box::pin(domain.acquire(request(32_768)));
+        assert!(poll(&mut large).is_pending());
+        assert!(poll(&mut small).is_pending());
+        assert_eq!(domain.activity().queued, 2);
+        if cancel {
+            drop(large);
+            let next = granted(&mut small);
+            assert_eq!(domain.activity().in_flight, 2);
+            drop((earlier, next));
+        } else {
+            drop(earlier);
+            let mut held = granted(&mut large);
+            held.dispatched();
+            assert!(poll(&mut small).is_pending());
+            held.finish(1_014_927);
+            drop(granted(&mut small));
+        }
+        assert_eq!(domain.activity(), Activity::default());
+    }
+}
+
+#[tokio::test]
+async fn cancellation_before_poll_while_queued_and_after_grant_never_leaks() {
+    for n in 1..=16 {
+        for point in 0..=3 {
+            let ledger = llama(n, 128);
+            let first = ledger.acquire(request(128)).await.unwrap();
+            let mut waiter = Box::pin(ledger.acquire(request(64)));
+            if point == 0 {
+                drop(waiter);
+                drop(first);
+            } else {
+                assert!(poll(&mut waiter).is_pending());
+                if point == 1 {
+                    drop(waiter);
+                    drop(first);
+                } else {
+                    drop(first);
+                    if point == 3 {
+                        drop(granted(&mut waiter));
+                    }
+                    drop(waiter);
+                }
+            }
+            assert_eq!(ledger.activity(), Activity::default());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_larger_count_requeues_without_holding_tokens_and_keeps_the_original_ticket() {
+    let ledger = llama(2, 100);
+    let a = ledger.acquire(request(50)).await.unwrap();
+    let b = ledger.acquire(request(50)).await.unwrap();
+    assert!(!a.overlapped() && !b.overlapped());
+    let mut c = Box::pin(ledger.acquire(request(100)));
+    assert!(poll(&mut c).is_pending());
+    let mut growing = Box::pin(a.settle(90));
+    assert!(poll(&mut growing).is_pending());
+    assert_eq!(ledger.activity().in_flight, 1);
+    let mut second = Box::pin(b.settle(100));
+    assert!(poll(&mut second).is_pending());
+    let a = granted(&mut growing);
+    drop(a);
+    drop(granted(&mut second));
+    let c = granted(&mut c);
+    assert!(matches!(c.settle(101).await, Err(Refusal::ContextOverflow)));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn shrinking_wakes_waiters_and_cancelling_a_grower_gives_back_its_grant() {
+    let ledger = llama(2, 100);
+    let a = ledger.acquire(request(100)).await.unwrap();
+    let mut b = Box::pin(ledger.acquire(request(25)));
+    assert!(poll(&mut b).is_pending());
+    let a = a.settle(75).await.unwrap();
+    let mut b = Box::pin(granted(&mut b).settle(90));
+    assert!(poll(&mut b).is_pending());
+    drop(a);
+    drop(b);
+    assert_eq!(ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
+async fn a_root_with_no_slot_precedes_a_second_child_and_backfill_has_a_deadline() {
+    let ledger = llama(2, 100);
+    let parent = request(40);
+    let a = ledger.acquire(parent).await.unwrap();
+    let b = ledger.acquire(request(60)).await.unwrap();
+    let mut child = Box::pin(ledger.acquire(Request {
+        root: parent.root,
+        ..request(40)
+    }));
+    let mut another = Box::pin(ledger.acquire(request(40)));
+    assert!(poll(&mut child).is_pending());
+    assert!(poll(&mut another).is_pending());
+    drop(b);
+    let other = granted(&mut another);
+    assert!(poll(&mut child).is_pending());
+    drop(other);
+    drop(granted(&mut child));
+
+    let mut long = Box::pin(ledger.acquire(request(100)));
+    assert!(poll(&mut long).is_pending());
+    let short = ledger.acquire(request(50)).await.unwrap();
+    drop(short);
+    ledger
+        .lock()
+        .waiting
+        .values_mut()
+        .next()
+        .unwrap()
+        .order
+        .since -= MAX_BACKFILL;
+    let mut late = Box::pin(ledger.acquire(request(50)));
+    assert!(poll(&mut late).is_pending());
+    drop(a);
+    drop(granted(&mut long));
+    drop(granted(&mut late));
+}
+
+#[tokio::test]
+async fn draining_and_orphaned_slots_are_charged_but_do_not_prevent_restart() {
+    let ledger = llama(2, 100);
+    let mut a = ledger.acquire(request(100)).await.unwrap();
+    a.dispatched();
+    drop(a);
+    assert_eq!(ledger.activity().draining, 1);
+    let drain = ledger.drains()[0];
+    assert!(!drain.orphaned);
+    let mut b = Box::pin(ledger.acquire(request(100)));
+    assert!(poll(&mut b).is_pending());
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    assert!(ledger.drains()[0].orphaned);
+    assert!(poll(&mut b).is_pending());
+    ledger.confirm_idle(drain);
+    let mut b = granted(&mut b);
+    b.dispatched();
+    drop(b);
+    ledger.confirm_idle(drain);
+    assert_eq!(ledger.activity().draining, 1);
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    let mut waiting = Box::pin(ledger.acquire(request(10)));
+    assert!(poll(&mut waiting).is_pending());
+    ledger.close();
+    assert!(matches!(
+        poll(&mut waiting),
+        Poll::Ready(Err(Refusal::Draining))
+    ));
+    assert_eq!(ledger.activity().orphaned, 1);
+    assert!(ledger.activity().drained());
+    assert!(matches!(
+        ledger.acquire(request(10)).await,
+        Err(Refusal::Draining)
+    ));
+}
+
+#[tokio::test]
+async fn single_sequence_copies_always_release_immediately() {
+    for ledger in [
+        llama(1, 65_536),
+        Ledger::new(Plan::Mac {
+            bytes: 700_000,
+            copies: vec![mac(1)],
+        })
+        .unwrap(),
+    ] {
+        for success in [true, false] {
+            let mut held = ledger.acquire(request(65_536)).await.unwrap();
+            held.dispatched();
+            if success {
+                held.finish(65_536);
+            } else {
+                drop(held);
+            }
+            assert_eq!(ledger.activity(), Activity::default());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_short_mac_row_is_padded_to_the_longest_rows_growth_rung() {
+    let model = mac(4);
+    let tokens = 32_769;
+    let cost = 1_000 + 2 * (tokens * 6 + 65_536 * 6 + 100);
+    for budget in [cost - 1, cost] {
+        let ledger = Ledger::new(Plan::Mac {
+            bytes: budget,
+            copies: vec![model.clone()],
+        })
+        .unwrap();
+        let long = ledger.acquire(request(tokens)).await.unwrap();
+        let mut tiny = Box::pin(ledger.acquire(request(1)));
+        assert_eq!(poll(&mut tiny).is_ready(), budget == cost);
+        drop((long, tiny));
+        assert!(ledger.activity().drained());
+    }
+}
+
+#[tokio::test]
+async fn only_resident_mac_weights_remain_charged_between_calls() {
+    let model = MacCopy {
+        weights: 700_000,
+        ..mac(1)
+    };
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 1_360_000,
+        copies: vec![model.clone(), model],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    a.dispatched();
+    a.finish(100);
+    let mut b = Box::pin(ledger.acquire(Request {
+        copy: 1,
+        ..request(65_536)
+    }));
+    assert!(poll(&mut b).is_pending());
+    assert!(ledger.unloaded(0));
+    drop(granted(&mut b));
+    // B never dispatched, so a new A can run without unloading B.
+    drop(ledger.acquire(request(65_536)).await.unwrap());
+}
+
+#[tokio::test]
+async fn simultaneous_stores_keep_their_tokens_until_the_single_writer_finishes() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 700_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut first = ledger.acquire(request(16_384)).await.unwrap();
+    let mut second = ledger.acquire(request(16_384)).await.unwrap();
+    first.dispatched();
+    second.dispatched();
+    first.finish(16_384);
+    second.finish(16_384);
+    assert_eq!(ledger.activity().storing, 2);
+    let mut big = Box::pin(ledger.acquire(request(65_536)));
+    assert!(poll(&mut big).is_pending());
+    let now = Instant::now();
+    ledger.lock().expire(now + Duration::from_millis(1500));
+    assert_eq!(ledger.activity().storing, 1);
+    assert!(poll(&mut big).is_pending());
+    ledger.lock().expire(now + Duration::from_secs(3));
+    drop(granted(&mut big));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn root_and_child_slot_order_protects_the_roots_cache() {
+    let ledger = llama(3, 100);
+    let parent = request(20);
+    let child = Request {
+        root: parent.root,
+        ..request(20)
+    };
+    let mut a = ledger.acquire(parent).await.unwrap();
+    let mut b = ledger.acquire(child).await.unwrap();
+    assert_eq!((a.slot(), b.slot()), (2, 0));
+    a.dispatched();
+    b.dispatched();
+    a.finish(20);
+    b.finish(20);
+    let same = ledger.acquire(child).await.unwrap();
+    assert_eq!(same.slot(), 0);
+    drop(same);
+    ledger.cached(0, child.session, 0);
+    let next = ledger.acquire(request(1)).await.unwrap();
+    assert_ne!(next.slot(), 2);
+}
+
+#[tokio::test]
+async fn a_timed_out_sibling_stops_backfill_even_for_a_root_with_no_active_requests() {
+    let ledger = llama(2, 100);
+    let root = request(20);
+    let a = ledger.acquire(root).await.unwrap();
+    let mut old = Box::pin(ledger.acquire(Request {
+        root: root.root,
+        ..request(100)
+    }));
+    assert!(poll(&mut old).is_pending());
+    ledger
+        .lock()
+        .waiting
+        .values_mut()
+        .next()
+        .unwrap()
+        .order
+        .since -= MAX_BACKFILL;
+    let mut later = Box::pin(ledger.acquire(request(10)));
+    assert!(poll(&mut later).is_pending());
+    drop(a);
+    let first = granted(&mut old);
+    assert!(poll(&mut later).is_pending());
+    drop(first);
+    drop(granted(&mut later));
+}
+
+#[tokio::test]
+async fn only_live_backend_work_sets_overlap_and_a_finished_neighbor_still_counts() {
+    let ledger = llama(2, 100);
+    let mut a = ledger.acquire(request(50)).await.unwrap();
+    let b = ledger.acquire(request(50)).await.unwrap();
+    a.dispatched();
+    assert!(!a.overlapped());
+    drop(b);
+    assert!(!a.overlapped());
+    let mut c = ledger.acquire(request(50)).await.unwrap();
+    assert!(!a.overlapped());
+    c.dispatched();
+    assert!(c.overlapped());
+    c.finish(0);
+    assert!(a.overlapped());
+    a.finish(0);
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn a_pressure_retry_keeps_its_ticket_runs_alone_and_can_be_cancelled() {
+    for cancel in [false, true] {
+        let ledger = llama(2, 100);
+        let mut a = ledger.acquire(request(50)).await.unwrap();
+        let mut b = ledger.acquire(request(50)).await.unwrap();
+        a.dispatched();
+        b.dispatched();
+        let mut late = Box::pin(ledger.acquire(request(50)));
+        assert!(poll(&mut late).is_pending());
+        let mut retry = Box::pin(a.retry(true));
+        assert!(poll(&mut retry).is_pending());
+        assert!(poll(&mut late).is_pending());
+        if cancel {
+            drop(retry);
+            drop(granted(&mut late));
+            b.finish(0);
+        } else {
+            b.finish(0);
+            let mut exclusive = granted(&mut retry);
+            exclusive.dispatched();
+            assert!(!exclusive.overlapped());
+            assert!(poll(&mut late).is_pending());
+            exclusive.finish(0);
+            drop(granted(&mut late));
+        }
+        assert_eq!(ledger.activity(), Activity::default());
+    }
+}
+
+#[tokio::test]
+async fn a_parent_waiting_for_a_full_child_never_needs_a_second_slot() {
+    let ledger = llama(1, 1_048_576);
+    let parent = request(65_536);
+    let mut first = ledger.acquire(parent).await.unwrap();
+    first.dispatched();
+    let child = Request {
+        root: parent.root,
+        exclusive: true,
+        ..request(1_048_576)
+    };
+    let mut waiting = Box::pin(ledger.acquire(child));
+    assert!(poll(&mut waiting).is_pending());
+    first.finish(65_536);
+    let mut active = granted(&mut waiting);
+    active.dispatched();
+    let mut continuation = Box::pin(ledger.acquire(parent));
+    assert!(poll(&mut continuation).is_pending());
+    active.finish(1_048_576);
+    drop(granted(&mut continuation));
+    assert!(ledger.activity().drained());
+}
+
+/// Check the accounting from the live rows independently of admission.
+fn check_budget(state: &State) {
+    let mut slots = std::collections::BTreeSet::new();
+    let mut sum = 0u128;
+    for (&ticket, row) in &state.rows {
+        let request = row.order.request;
+        assert_eq!(ticket, row.order.ticket);
+        assert!(!state.waiting.contains_key(&ticket));
+        assert!(row.slot < state.copies[request.copy].slots.len());
+        assert!(slots.insert((request.copy, row.slot)));
+        assert!(!request.exclusive || state.rows.len() == 1);
+        sum += u128::from(request.tokens);
+    }
+    match &state.plan {
+        Plan::Llama {
+            devices,
+            layout,
+            sequences,
+            ..
+        } => {
+            let pool = *devices.iter().min().unwrap();
+            match layout {
+                Layout::Fixed => assert!(
+                    state
+                        .rows
+                        .values()
+                        .all(|row| row.order.request.tokens <= pool / *sequences as u64)
+                ),
+                Layout::Unified { margin } => {
+                    assert!(sum + u128::from(*margin) <= u128::from(pool))
+                }
+            }
+        }
+        Plan::Mac { copies, bytes } => {
+            let mut used = 0u128;
+            for (index, model) in copies.iter().enumerate() {
+                let mut longest = 0;
+                let mut count = 0;
+                let mut growth = false;
+                let mut loaded = state.copies[index].resident;
+                for row in state
+                    .rows
+                    .values()
+                    .filter(|row| row.order.request.copy == index)
+                {
+                    loaded = true;
+                    let tokens = row.order.request.tokens;
+                    if matches!(row.phase, Phase::Storing(_)) {
+                        used += u128::from(tokens * model.bytes_per_token);
+                    } else {
+                        count += 1;
+                        longest = longest.max(tokens);
+                        growth |= row.growth;
+                    }
+                }
+                if loaded {
+                    used += u128::from(model.weights);
+                }
+                let padded = if growth {
+                    longest.max(8192).next_power_of_two() * 3 / 2
+                } else {
+                    longest
+                };
+                let cost = model.bytes_per_row
+                    + (model.bytes_per_token - model.attention_bytes_per_token) * longest
+                    + model.attention_bytes_per_token * padded;
+                used += u128::from(cost) * count;
+            }
+            assert!(used <= u128::from(*bytes), "{used} exceeds {bytes}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_arrivals_counts_cancellations_and_completions_never_leak_or_overbook() {
+    for ledger in [
+        llama(8, 147_456),
+        Ledger::new(Plan::Llama {
+            devices: vec![262_144],
+            layout: Layout::Fixed,
+            sequences: 4,
+            host_cache: true,
+        })
+        .unwrap(),
+        Ledger::new(Plan::Mac {
+            bytes: 870_000,
+            copies: vec![mac(4), mac(2)],
+        })
+        .unwrap(),
+    ] {
+        let copies = ledger.lock().copies.len();
+        let roots = [SessionId::new(), SessionId::new(), SessionId::new()];
+        let mut seed = 0xABCD_1234_u64;
+        let mut sample = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as usize) % limit
+        };
+        type Pending<'a> = Pin<Box<dyn Future<Output = Result<Reservation, Refusal>> + 'a>>;
+        let mut waiting: Vec<Pending<'_>> = Vec::new();
+        let mut live: Vec<Reservation> = Vec::new();
+        for _ in 0..2000 {
+            let tokens = (1 + sample(64) as u64) * 1024;
+            match sample(9) {
+                0..=2 if waiting.len() < 12 => {
+                    waiting.push(Box::pin(ledger.acquire(Request {
+                        copy: sample(copies),
+                        root: roots[sample(3)],
+                        exclusive: sample(12) == 0,
+                        ..request(tokens)
+                    })));
+                }
+                3 if !waiting.is_empty() => drop(waiting.swap_remove(sample(waiting.len()))),
+                4 if !live.is_empty() => {
+                    let call = live.swap_remove(sample(live.len()));
+                    waiting.push(Box::pin(call.settle(tokens)));
+                }
+                5..=7 if !live.is_empty() => {
+                    let mut call = live.swap_remove(sample(live.len()));
+                    if sample(4) != 0 {
+                        call.dispatched();
+                        if sample(3) != 0 {
+                            call.finish(512);
+                        }
+                    }
+                }
+                _ => {
+                    for drain in ledger.drains() {
+                        ledger.confirm_idle(drain);
+                    }
+                    ledger
+                        .lock()
+                        .expire(Instant::now() + Duration::from_secs(60));
+                }
+            }
+            for i in (0..waiting.len()).rev() {
+                if let Poll::Ready(result) = waiting[i]
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    drop(waiting.swap_remove(i));
+                    live.push(result.unwrap());
+                }
+            }
+            check_budget(&ledger.lock());
+        }
+        drop(waiting);
+        drop(live);
+        for drain in ledger.drains() {
+            ledger.confirm_idle(drain);
+        }
+        ledger
+            .lock()
+            .expire(Instant::now() + Duration::from_secs(60));
+        assert_eq!(ledger.activity(), Activity::default());
+    }
+}

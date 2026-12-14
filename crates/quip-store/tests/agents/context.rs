@@ -1,0 +1,257 @@
+use super::*;
+use ContextRequest::{Default as Automatic, Full, Tokens};
+use quip_store::ContextGrantTable;
+
+fn windows() -> ContextGrantTable {
+    ContextGrantTable::Ready {
+        offered: vec![32_768, 65_536, 84_992, 131_072, 170_496],
+        default: 84_992,
+        full: 170_496,
+        minimum: 32_768,
+        model_limit: FULL_CONTEXT_TOKENS,
+    }
+}
+
+fn request(parent: SessionId, context: Option<ContextRequest>) -> AgentRequest {
+    let mut request = child_request(parent);
+    let AgentCommand::Spawn(spec) = &mut request.command else {
+        unreachable!()
+    };
+    spec.context = context;
+    request
+}
+
+fn start(fixture: &mut Fixture, request: &AgentRequest) -> AgentRecord {
+    let result = fixture
+        .operation(AgentActor::User, request)
+        .unwrap()
+        .outcome
+        .result;
+    let AgentCommandResult::Agent(agent) = result else {
+        unreachable!()
+    };
+    *agent
+}
+
+fn parent_pin(fixture: &mut Fixture, model: Option<&str>) {
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                model: model.map(str::to_owned),
+                context_tokens: Some(32_768),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+}
+
+#[test]
+fn grants_ignore_parent_ceiling_preserve_other_preferences_and_reopen() {
+    for (context, window, stored) in [
+        (None, 84_992, None),
+        (Some(Automatic), 84_992, None),
+        (Some(Full), 170_496, None),
+        (Some(Tokens(82_000)), 65_536, Some(65_536)),
+        (Some(Tokens(84_992)), 84_992, Some(84_992)),
+        (Some(Tokens(900_000)), 170_496, Some(170_496)),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.policy.context_grants = Some(windows());
+        fixture
+            .policy
+            .context_by_model
+            .insert("another-local".into(), windows());
+        parent_pin(&mut fixture, Some("another-local"));
+        let request = request(fixture.root, context);
+        let child = start(&mut fixture, &request);
+        fixture.reopen();
+        assert_eq!(fixture.store.get_agent(child.id).unwrap(), child);
+        assert_eq!(
+            child.context,
+            Some(ContextGrant {
+                requested: context.unwrap_or_default(),
+                window_tokens: Some(window)
+            })
+        );
+        let preferences = fixture.store.chat_model_preferences(child.id).unwrap();
+        assert_eq!(preferences.revision, 0);
+        assert_eq!(preferences.model.as_deref(), Some("another-local"));
+        assert_eq!(preferences.context_tokens, stored);
+        assert_eq!(
+            fixture
+                .store
+                .chat_model_preferences(fixture.root)
+                .unwrap()
+                .context_tokens,
+            Some(32_768)
+        );
+    }
+}
+
+#[test]
+fn a_child_grant_cannot_trigger_a_reload_but_a_later_user_pin_can() {
+    for context in [Full, Tokens(FULL_CONTEXT_TOKENS)] {
+        let mut fixture = Fixture::new();
+        fixture.policy.context_grants = Some(ContextGrantTable::Ready {
+            offered: vec![32_768, FULL_CONTEXT_TOKENS],
+            default: 32_768,
+            full: FULL_CONTEXT_TOKENS,
+            minimum: 32_768,
+            model_limit: FULL_CONTEXT_TOKENS,
+        });
+        let request = request(fixture.root, Some(context));
+        let child = start(&mut fixture, &request);
+        assert_eq!(
+            child.context.unwrap().window_tokens,
+            Some(FULL_CONTEXT_TOKENS)
+        );
+        let mut preferences = fixture.store.chat_model_preferences(child.id).unwrap();
+        assert_eq!(preferences.context_tokens, None);
+        preferences.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        fixture
+            .store
+            .set_chat_model_preferences(child.id, preferences, 2)
+            .unwrap();
+        fixture.reopen();
+        assert_eq!(
+            fixture
+                .store
+                .chat_model_preferences(child.id)
+                .unwrap()
+                .context_tokens,
+            Some(FULL_CONTEXT_TOKENS)
+        );
+    }
+}
+
+#[test]
+fn receipt_replays_original_grant_after_a_plan_change_and_rejects_changed_intent() {
+    let mut fixture = Fixture::new();
+    fixture.policy.context_grants = Some(windows());
+    let mut request = request(fixture.root, Some(Full));
+    let child = start(&mut fixture, &request);
+    fixture.reopen();
+    fixture.policy.context_grants = None;
+    assert_eq!(start(&mut fixture, &request), child);
+    let AgentCommand::Spawn(ref mut spec) = request.command else {
+        unreachable!()
+    };
+    spec.context = Some(Automatic);
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &request),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn old_spawn_commands_and_records_omit_context() {
+    let mut fixture = Fixture::new();
+    let request = request(fixture.root, None);
+    let AgentCommand::Spawn(spec) = &request.command else {
+        unreachable!()
+    };
+    assert!(serde_json::to_value(spec).unwrap().get("context").is_none());
+    let child = start(&mut fixture, &request);
+    let wire = serde_json::to_value(&child).unwrap();
+    assert!(wire.get("context").is_none());
+    assert_eq!(serde_json::from_value::<AgentRecord>(wire).unwrap(), child);
+    fixture.policy.context_grants = Some(windows());
+    assert_eq!(start(&mut fixture, &request), child);
+}
+
+#[test]
+fn stopped_engine_defers_full_and_automatic_to_first_use() {
+    for context in [Automatic, Full] {
+        let mut fixture = Fixture::new();
+        fixture.policy.context_grants = Some(ContextGrantTable::Stopped {
+            model_limit: FULL_CONTEXT_TOKENS,
+        });
+        let request = request(fixture.root, Some(context));
+        let child = start(&mut fixture, &request);
+        assert_eq!(
+            child.context,
+            Some(ContextGrant {
+                requested: context,
+                window_tokens: None
+            })
+        );
+        assert_eq!(
+            fixture
+                .store
+                .chat_model_preferences(child.id)
+                .unwrap()
+                .context_tokens,
+            None
+        );
+    }
+}
+
+#[test]
+fn invalid_grants_fail_in_preflight_and_registration_without_partial_writes() {
+    for (table, context, expected) in [
+        (Some(windows()), Tokens(12_000), "32768"),
+        (
+            Some(ContextGrantTable::Stopped {
+                model_limit: FULL_CONTEXT_TOKENS,
+            }),
+            Tokens(65_536),
+            "engine is stopped",
+        ),
+        (None, Full, "no child context choices"),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.policy.context_grants = table;
+        let request = request(fixture.root, Some(context));
+        let AgentCommand::Spawn(spec) = &request.command else {
+            unreachable!()
+        };
+        let error = fixture
+            .store
+            .preflight_agent_spawn(AgentActor::User, &fixture.policy, spec)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(matches!(
+            fixture.operation(AgentActor::User, &request),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(fixture.store.get_session(spec.id).is_err());
+        assert!(fixture.store.get_agent(spec.id).is_err());
+        assert!(
+            fixture
+                .store
+                .replay_agent(request.id, &request.command, AgentActor::User)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn external_model_cannot_borrow_a_local_grant() {
+    let mut fixture = Fixture::new();
+    parent_pin(&mut fixture, Some("external/model"));
+    fixture.policy.context_grants = Some(windows());
+    fixture
+        .policy
+        .context_by_model
+        .insert("local".into(), windows());
+    let explicit = request(fixture.root, Some(Full));
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &explicit),
+        Err(StoreError::Invalid(_))
+    ));
+    let child = fixture.spawn(fixture.root);
+    assert_eq!(child.context, None);
+    assert_eq!(
+        fixture
+            .store
+            .chat_model_preferences(child.id)
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("external/model")
+    );
+}

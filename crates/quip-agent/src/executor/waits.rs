@@ -21,43 +21,42 @@ const GRACE: Duration = Duration::from_millis(TURN_WAIT_GRACE_MS);
 /// How often a queued turn recounts the turns ahead of it.
 const QUEUE_RECOUNT: Duration = Duration::from_millis(500);
 
-/// Awaits `future`. Once it has taken longer than the grace, the preview
-/// names `wait` until it completes.
-pub(super) async fn named<F: Future>(
-    progress: &mut Progress,
-    wait: TurnWait,
-    future: F,
-) -> F::Output {
-    tokio::pin!(future);
-    tokio::select! {
-        biased;
-        output = &mut future => return output,
-        () = tokio::time::sleep(GRACE) => {}
-    }
-    progress.wait(Some(wait));
-    let output = future.await;
-    progress.wait(None);
-    output
-}
-
 tokio::task_local! {
     /// What a request waiting for its route waits for, which the router
     /// may name while it routes.
     static ROUTE_WAIT: watch::Sender<TurnWait>;
 }
 
-/// Name what the route being resolved waits for, when it is not the engine:
+/// Name what a route or dispatch check waits for. For example,
 /// a router whose request waits for the engine to load the model calls it
-/// with [`TurnWait::Model`]. Outside a turn's routing it does nothing.
+/// with [`TurnWait::Model`]. Outside routing or dispatch it does nothing.
 pub fn name_route_wait(wait: TurnWait) {
-    let _ = ROUTE_WAIT.try_with(|named| named.send_replace(wait));
+    let _ = ROUTE_WAIT.try_with(|named| {
+        named.send_if_modified(|current| {
+            if *current == wait {
+                return false;
+            }
+            *current = wait;
+            true
+        });
+    });
 }
 
 /// Awaits `route`, a router's future. Once it has taken longer than the
 /// grace, the preview names the engine, or what the router names with
 /// [`name_route_wait`], until it completes.
 pub(super) async fn routed<F: Future>(progress: &mut Progress, route: F) -> F::Output {
-    let (named, mut wait) = watch::channel(TurnWait::Engine);
+    named(progress, TurnWait::Engine, route).await
+}
+
+/// A dispatch check can first queue for the whole engine and then
+/// wait for its model. Keep the same grace period across the change.
+pub(super) async fn named<F: Future>(
+    progress: &mut Progress,
+    initial: TurnWait,
+    route: F,
+) -> F::Output {
+    let (named, mut wait) = watch::channel(initial);
     let route = ROUTE_WAIT.scope(named, route);
     tokio::pin!(route);
     tokio::select! {
@@ -115,13 +114,20 @@ pub(super) async fn queued<'a>(
 /// turn queued behind it counts it among those ahead. Take it before
 /// acquiring the slot and drop it once the wait ends, however it ends.
 pub struct QueuePlace {
-    _ticket: Ticket,
+    ticket: Ticket,
+}
+
+impl QueuePlace {
+    /// Requests that entered this queue earlier and still wait.
+    pub fn ahead(&self) -> u32 {
+        self.ticket.ahead()
+    }
 }
 
 /// Enters the queue for `semaphore`'s slots; see [`QueuePlace`].
 pub fn queue_place(semaphore: &Semaphore) -> QueuePlace {
     QueuePlace {
-        _ticket: Ticket::enter(semaphore),
+        ticket: Ticket::enter(semaphore),
     }
 }
 

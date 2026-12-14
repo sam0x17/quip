@@ -129,7 +129,9 @@ Agents have full access by default. `/permissions` switches all chats between th
 
 ### Models and context
 
-Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, or a conservative default until `quip probe` records one. `quip doctor` reports the limit and why it has that value, and `quip status` shows it with any running probe.
+Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Automatic sizing follows the ordinary limit for the model, backend and host. Quip uses a conservative default until `quip probe` records a measurement. `quip doctor` explains the limit and `quip status` shows it with any running probe.
+
+**For a 1M local chat**, run `quip probe --full-context` in your terminal to check the current model and hardware. Allow several minutes for a real recall test. Quip leaves the ordinary limit in place. After a successful check, open `/model`, move to **Context** and press **End** then **Enter**. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
 
 At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints an error and exits before the chat opens. `--list-models [SEARCH]` prints a table of the available models, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 

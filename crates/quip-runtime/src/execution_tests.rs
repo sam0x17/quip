@@ -1130,6 +1130,7 @@ async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
                 &AgentRequest {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        context: None,
                         id: SessionId::new(),
                         parent_id: parent,
                         branch_id: BranchId::new(),
@@ -1251,6 +1252,7 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
                 "research spawn",
                 ToolInvocationId::new(),
                 CoordinatedCall::Spawn(AgentSpawnArgs {
+                    context: None,
                     name: None,
                     objective: String::new(),
                     model: None,
@@ -1479,6 +1481,7 @@ async fn coordination_calls_stopped_before_they_run_are_not_run() {
         let held = fixture.supervisor.coordination.hold_spawn_lock().await;
         let stopping = Cancellation::new();
         let spawn = CoordinatedCall::Spawn(AgentSpawnArgs {
+            context: None,
             name: None,
             objective: "Read the other fixture.".into(),
             model: None,

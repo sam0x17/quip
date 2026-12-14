@@ -149,6 +149,7 @@ impl<'a> StoreSink<'a> {
             return Err(mismatch("CreateSession returned another result".into()));
         }
         let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
+            context: None,
             id: SessionId(clock.uuid()),
             parent_id: id,
             branch_id: BranchId(clock.uuid()),

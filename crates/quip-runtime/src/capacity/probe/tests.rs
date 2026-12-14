@@ -258,3 +258,26 @@ fn a_spec_s_debug_output_keeps_its_text_out() {
     assert!(debug.contains("seed: 7"), "{debug}");
     assert!(debug.contains("ProbeImage"), "{debug}");
 }
+
+#[test]
+fn a_late_follower_sees_only_the_remaining_step_time() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut progress = super::ProbeProgress {
+        step: super::StepProgress {
+            eta: Some(Duration::from_secs(155)),
+            ..Default::default()
+        },
+        step_started: Some(start),
+        ..Default::default()
+    };
+    let after = |seconds| start + Duration::from_secs(seconds);
+    assert_eq!(progress.remaining_seconds(start), Some(155));
+    assert_eq!(progress.remaining_seconds(after(30)), Some(125));
+    assert_eq!(progress.remaining_seconds(after(155)), None);
+    assert_eq!(progress.remaining_seconds(after(500)), None);
+    progress.step_started = Some(after(500));
+    assert_eq!(progress.remaining_seconds(after(502)), Some(153));
+    progress.step.eta = None;
+    assert_eq!(progress.remaining_seconds(after(503)), None);
+}

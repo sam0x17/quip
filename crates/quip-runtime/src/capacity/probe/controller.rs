@@ -71,6 +71,8 @@ pub enum ProbeMode {
     Apply,
     /// Write the receipt as a candidate only.
     DryRun,
+    /// Report only. No candidate or active receipt may be written.
+    FullContext,
     /// Measure nothing and apply this receipt, a dry run's candidate that
     /// still matches the profile (`quip probe --apply`), with the same
     /// drain, stop, relaunch and rollback as a measured one.
@@ -101,6 +103,22 @@ pub struct ProbeProgress {
     pub run_id: String,
     pub phase: Option<ProbePhase>,
     pub step: StepProgress,
+    /// Monotonic clock at publication, shared by all followers of a step.
+    pub step_started: Option<Instant>,
+}
+
+impl ProbeProgress {
+    /// Once the estimate has elapsed the finish time is unknown.
+    pub(crate) fn remaining_seconds(&self, now: Instant) -> Option<u64> {
+        let elapsed = self
+            .step_started
+            .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+        self.step
+            .eta?
+            .as_secs()
+            .checked_sub(elapsed.as_secs())
+            .filter(|seconds| *seconds > 0)
+    }
 }
 
 /// How a run ended.
@@ -160,7 +178,10 @@ impl MeasureRecorder for Recorder<'_> {
     }
 
     fn progress(&mut self, step: StepProgress) {
-        self.progress.send_modify(|progress| progress.step = step);
+        self.progress.send_modify(|progress| {
+            progress.step_started = Some(Instant::now());
+            progress.step = step;
+        });
     }
 }
 
@@ -246,7 +267,7 @@ impl<H: ProbeHost> ProbeController<H> {
         self.progress.send_replace(ProbeProgress {
             run_id: run.run_id.clone(),
             phase: Some(ProbePhase::Pending),
-            step: StepProgress::default(),
+            ..ProbeProgress::default()
         });
         let outcome = self
             .drive(
@@ -354,6 +375,12 @@ impl<H: ProbeHost> ProbeController<H> {
                 run_id: &request.run_id,
                 trigger: request.trigger,
                 profile,
+                full_context: request.mode == ProbeMode::FullContext,
+                kv_cache: if request.mode == ProbeMode::FullContext {
+                    request.target.full_context_cache()
+                } else {
+                    crate::capacity::elastic::KvCache::F16
+                },
                 cancel: cancel.clone(),
                 reusable,
                 recorder: &mut recorder,
@@ -392,18 +419,42 @@ impl<H: ProbeHost> ProbeController<H> {
                 .finish(run, ProbePhase::Failed, outcome.record(error))
                 .await;
         }
+        let trial = request.mode == ProbeMode::FullContext;
+        let mut target = request.target.clone();
+        if trial {
+            target.profile = target.full_context_profile();
+        }
         let decision = decide(
-            &request.target,
+            &target,
             &request.host_facts,
             &result,
             &request.run_id,
             crate::now_ms(),
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
-        outcome.proposal = decision.proposal.clone();
-        let written = write_report(&self.state_dir, &decision.report);
-        // A cancel that arrived while deciding is seen before applying.
-        tokio::task::yield_now().await;
+        let written = if trial {
+            if !decision.report.full_context_passed() {
+                return self
+                    .finish(
+                        run,
+                        ProbePhase::Failed,
+                        outcome.detail("No complete 1M validation was recorded."),
+                    )
+                    .await;
+            }
+            // The report itself enables the 1M profile. Honor cancellation
+            // before publishing it, leaving any earlier result in place.
+            tokio::task::yield_now().await;
+            if cancel.is_cancelled() {
+                return self
+                    .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
+                    .await;
+            }
+            crate::capacity::records::write_full_context_report(&self.state_dir, &decision.report)
+        } else {
+            outcome.proposal = decision.proposal.clone();
+            write_report(&self.state_dir, &decision.report)
+        };
         match written {
             Ok(path) => outcome.report = Some(path),
             Err(error) => {
@@ -416,6 +467,17 @@ impl<H: ProbeHost> ProbeController<H> {
                     .await;
             }
         }
+        if trial {
+            return self
+                .finish(
+                    run,
+                    ProbePhase::Proposed,
+                    outcome.detail("The 1M recall trial passed. The applied context is unchanged."),
+                )
+                .await;
+        }
+        // A cancel that arrived while deciding is seen before applying.
+        tokio::task::yield_now().await;
         if cancel.is_cancelled() {
             return self
                 .finish(run, ProbePhase::Cancelled, outcome.detail("cancelled"))
@@ -595,6 +657,9 @@ impl<H: ProbeHost> ProbeController<H> {
                         "; production did not relaunch: {error}. Run `quip engine start` to retry"
                     ),
                 ));
+                if phase == ProbePhase::Proposed {
+                    return self.record_end(run, ProbePhase::Failed, outcome);
+                }
             }
         }
         self.record_end(run, phase, outcome)

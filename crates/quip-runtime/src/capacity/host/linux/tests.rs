@@ -161,6 +161,64 @@ fn a_container_limit_at_the_cgroup_namespace_root_caps_its_processes() {
 }
 
 #[test]
+fn cgroup_headroom_counts_siblings_at_the_level_that_limits_them() {
+    use CgroupLimit::{Bytes, Unlimited};
+    let tmp = tempfile::tempdir().unwrap();
+    let linux = LinuxRoot::at(tmp.path());
+    let membership = tmp.path().join("proc/1/cgroup");
+    fs::create_dir_all(membership.parent().unwrap()).unwrap();
+    let root = tmp.path().join("sys/fs/cgroup");
+    let parent = root.join("users");
+    let leaf = parent.join("worker");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(&membership, "0::/users/worker\n").unwrap();
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), Unlimited);
+    let write = |dir: &Path, max: &str, high: &str, used: &str| {
+        fs::write(dir.join("memory.max"), max).unwrap();
+        fs::write(dir.join("memory.high"), high).unwrap();
+        fs::write(dir.join("memory.current"), used).unwrap();
+    };
+    write(&leaf, "64", "max", "5");
+    write(&parent, "120", "90", "87");
+    write(&root, "300", "max", "292");
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), Bytes(3));
+    write(&parent, "max", "max", "75");
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), Bytes(8));
+    write(&root, "max", "max", "100");
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), Bytes(59));
+    write(&leaf, "64", "4", "5");
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), Bytes(0));
+    fs::write(&membership, "1:name=systemd:/users/worker\n").unwrap();
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), Unlimited);
+}
+
+#[test]
+fn a_visible_limit_needs_its_own_valid_usage_counter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let linux = LinuxRoot::at(tmp.path());
+    let membership = tmp.path().join("proc/1/cgroup");
+    fs::create_dir_all(membership.parent().unwrap()).unwrap();
+    fs::write(&membership, "0::/worker\n").unwrap();
+    let root = tmp.path().join("sys/fs/cgroup");
+    fs::create_dir_all(root.join("worker")).unwrap();
+    fs::write(root.join("memory.max"), "100").unwrap();
+    fs::write(root.join("memory.high"), "max").unwrap();
+    assert!(linux.cgroup_headroom(1).is_err());
+    for invalid in ["", "max", "-1", "18446744073709551616"] {
+        fs::write(root.join("memory.current"), invalid).unwrap();
+        assert!(linux.cgroup_headroom(1).is_err());
+    }
+    fs::write(root.join("memory.current"), "17").unwrap();
+    assert_eq!(linux.cgroup_headroom(1).unwrap(), CgroupLimit::Bytes(83));
+    fs::write(root.join("memory.high"), "broken").unwrap();
+    assert!(linux.cgroup_headroom(1).is_err());
+    fs::remove_file(root.join("memory.high")).unwrap();
+    assert!(linux.cgroup_headroom(1).is_err());
+    fs::write(&membership, "0::/../elsewhere\n").unwrap();
+    assert!(linux.cgroup_headroom(1).is_err());
+}
+
+#[test]
 fn vmstat_reads_swap_in_and_out_pages() {
     let text = "nr_free_pages 123\npswpin 4567\npswpout 891011\npswpin_extra 1\n";
     assert_eq!(

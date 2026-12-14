@@ -538,6 +538,7 @@ pub fn prepare_request_from(
         reasoning: options.reasoning,
         sampling: None,
         max_output_tokens: options.max_output_tokens,
+        id_slot: None,
         ignore_eos: false,
     };
     if let Some(tokens) = options.control_tokens {
@@ -980,6 +981,7 @@ async fn summarize(
         reasoning: provider.summary_reasoning(),
         sampling: None,
         max_output_tokens: Some(max_output_tokens),
+        id_slot: None,
         ignore_eos: false,
     };
     if let Some(tokens) = control_tokens {

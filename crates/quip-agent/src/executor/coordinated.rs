@@ -202,8 +202,9 @@ impl ModelTool {
         };
         let mut definition = match self {
             Self::Spawn => schema(
-                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Its messages, questions and result arrive automatically and wake you; do not poll. Omit permissions to give the child your own; Quip settings limits apply to it automatically and lift when the user changes them. Set permissions only to restrict the child on purpose; an omitted field keeps yours, within the workspace's limits, and a field that only repeats a settings limit lifts with it.",
+                "Start a child agent with a fresh context and an explicit objective. Omit context or use default for the standard window. On a managed local model, full gives the largest window on the current plan, even if yours is smaller. Use it for large cold reads. Other agents may wait. A decimal token count rounds down to an offered size. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Its messages, questions and result arrive automatically and wake you; do not poll. Omit permissions to give the child your own; Quip settings limits apply to it automatically and lift when the user changes them. Set permissions only to restrict the child on purpose; an omitted field keeps yours, within the workspace's limits, and a field that only repeats a settings limit lifts with it.",
                 json!({"objective": text(), "name": text(), "model": text(),
+                    "context": {"type": "string", "pattern": "^(default|full|[1-9][0-9]{4,6})$"},
                     "workspace": {"enum": ["worktree", "research", "shared"]},
                     "permissions": {"type": "object", "properties": {
                         "files": {"enum": ["none", "read", "read_write"]},

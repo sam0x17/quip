@@ -10,6 +10,14 @@ journal format or the library APIs.
 
 ### Added
 
+- The local context picker can pin a 1,048,576-token window to one chat.
+  Run `quip probe --full-context` to test a separate single-request
+  profile on the current host. Press End on the Context row of `/model`
+  to select 1M, or Home to return to automatic sizing. When a reload is
+  needed, other local requests queue until the usual engine returns.
+- The `agent_spawn` tool accepts `context` set to `default`, `full` or
+  a token count. The child receives a window on the current plan.
+
 - [Session RPC](docs/rpc.md) lets a host run a chat over JSONL with
   `quip rpc` or `quip --mode rpc`. Follow live messages, queue input,
   cancel work and reconnect to saved chats. Use `quip rpc --raw-ipc`
@@ -868,7 +876,7 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 12, for turns that wait while `settings.toml`
+- The local protocol is now 13, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for the per-chat MCP view,
   `/reload`, project trust, skill commands and the resource listing, for the
   Claude and Codex effort choice and `/login`'s Recheck, for the Claude and
@@ -876,10 +884,11 @@ journal format or the library APIs.
   tool selection, for the pause of an agent whose chat cannot run, for a
   turn that replaces a paused one, for system prompt sections stored as
   blobs, for reading only the messages after those a terminal shows, for
-  reading the picker's chats 100 at a time and for finding the chat
-  `quip continue` opens in one request. Run
-  `quip restart` after updating; until then the client reports a version
-  mismatch with the running daemon.
+  reading the picker's chats 100 at a time, for finding the chat
+  `quip continue` opens in one request and for keeping an explicit 1M
+  window pinned even when the automatic size matches it. Run `quip restart`
+  after updating if the client reports a version mismatch. Reopen terminals
+  that still run an older build.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.

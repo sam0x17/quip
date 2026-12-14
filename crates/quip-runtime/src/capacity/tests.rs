@@ -61,6 +61,150 @@ fn llama_target_with_offload(context: Option<u32>, allow_partial_offload: bool) 
     CapacityTarget::llama(&managed, setup_tier(), &host, allow_partial_offload, &gpus).unwrap()
 }
 
+#[test]
+fn full_context_binds_the_legacy_gpu_even_if_the_normal_profile_omits_it() {
+    use host::gpu::tests::{FIRST, SECOND};
+    let mut trial_profiles = Vec::new();
+    for id in [FIRST, SECOND] {
+        let host = validations::tests::host_on(&[id], "595.91.07");
+        let gpus = GpuFacts::Known(GpuSetFacts {
+            listed: 1,
+            legacy: Some(id.into()),
+            used: vec![id.into()],
+            memory_total_mib: vec![Some(24_564)],
+        });
+        let target = CapacityTarget::llama(
+            &ManagedLlamaSettings::default(),
+            setup_tier(),
+            &host,
+            false,
+            &gpus,
+        )
+        .unwrap();
+        assert!(target.gpus.token().is_none());
+        let profile = target.full_context_profile();
+        assert!(profile.backend_revision.contains(" fit:"));
+        assert!(profile.backend_revision.contains(" gpus:1-"));
+        trial_profiles.push(profile);
+    }
+    assert_ne!(trial_profiles[0], trial_profiles[1]);
+}
+
+#[test]
+fn one_gpu_q8_is_separate_from_f16_and_bound_to_the_pin() {
+    use elastic::KvCache;
+    use host::gpu::tests::{FIRST, SECOND};
+    let mut target = llama_target(None);
+    let host = validations::tests::host_on(&[FIRST, SECOND], "595.91.07");
+    let on = |gpus| {
+        CapacityTarget::llama(
+            &ManagedLlamaSettings::default(),
+            setup_tier(),
+            &host,
+            false,
+            &gpus,
+        )
+        .unwrap()
+    };
+    assert_eq!(on(GpuFacts::Unknown).full_context_cache(), KvCache::F16);
+    let selected = on(GpuFacts::Known(GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: vec![FIRST.into()],
+        memory_total_mib: vec![Some(24_564)],
+    }));
+    assert_eq!(selected.full_context_cache(), KvCache::Q8);
+    assert_eq!(
+        selected.full_context_profile().backend_revision,
+        target.full_context_profile().backend_revision
+    );
+    assert_ne!(
+        selected.profile.backend_revision,
+        target.profile.backend_revision
+    );
+    let split = on(GpuFacts::Known(GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: vec![FIRST.into(), SECOND.into()],
+        memory_total_mib: vec![Some(24_564), Some(24_564)],
+    }));
+    assert_eq!(split.full_context_cache(), KvCache::F16);
+    assert!(
+        split
+            .full_context_profile()
+            .backend_revision
+            .contains(" fit:83097ed8 ")
+    );
+    let ordinary = target.profile.clone();
+    let profile = target.full_context_profile();
+    assert_eq!(target.profile, ordinary);
+    assert_eq!(target.full_context_cache(), KvCache::Q8);
+    assert!(profile.backend_revision.contains(" fit:31298933 "));
+    for previous in ["fit:c64c7129", "fit:5310081f", "fit:83097ed8"] {
+        let mut old = profile.clone();
+        old.backend_revision = old.backend_revision.replace("fit:31298933", previous);
+        assert_ne!(old.digest(), profile.digest());
+    }
+    let managed = ManagedLlamaSettings {
+        model: "qwen4-standard".into(),
+        ..ManagedLlamaSettings::default()
+    };
+    let entry = quip_models::catalog::catalog_entry(&managed.model).unwrap();
+    let control = CapacityTarget::llama(
+        &managed,
+        GgufTier::setup(entry),
+        &validations::tests::host_on(&[FIRST], "595.91.07"),
+        false,
+        &target.gpus,
+    )
+    .unwrap();
+    assert_eq!(control.full_context_cache(), KvCache::Q8);
+    assert!(
+        control
+            .full_context_profile()
+            .backend_revision
+            .contains(" fit:5310081f ")
+    );
+    target.profile.weights.push('x');
+    assert_eq!(target.full_context_cache(), KvCache::F16);
+    assert!(
+        target
+            .full_context_profile()
+            .backend_revision
+            .contains(" fit:83097ed8 ")
+    );
+    target.profile = ordinary;
+    target.profile.backend_revision.push('x');
+    assert_eq!(target.full_context_cache(), KvCache::F16);
+}
+
+#[test]
+fn full_window_keeps_the_f16_host_floor() {
+    use super::probe::measure::{check_full_window_memory, full_window_host_bytes};
+    let context = quip_types::FULL_CONTEXT_TOKENS;
+    let overhead = plan::QWEN4_B13085_OVERHEAD.bytes(context);
+    for (split, required) in [(false, 69_337_022_067_u64), (true, 70_215_083_571)] {
+        let bytes =
+            full_window_host_bytes(29_715_747_104 + 899_283_168, overhead, split, false).unwrap();
+        assert_eq!(required, bytes);
+        assert!(check_full_window_memory(bytes, Some(required.div_ceil(1024))).is_ok());
+        assert!(check_full_window_memory(bytes, Some(required.div_ceil(1024) - 1)).is_err());
+        assert!(check_full_window_memory(bytes, Some(64 * 1024 * 1024)).is_err());
+        assert!(check_full_window_memory(bytes, None).is_err());
+    }
+    let trial =
+        full_window_host_bytes(29_715_747_712 + 899_283_680, overhead, false, true).unwrap();
+    assert_eq!(trial, 71_680 * plan::MIB);
+    assert!(check_full_window_memory(trial, Some(trial / 1024)).is_ok());
+    assert!(check_full_window_memory(trial, Some(trial / 1024 - 1)).is_err());
+    let big = 80 * plan::GIB;
+    assert_eq!(
+        full_window_host_bytes(big, overhead, false, true),
+        full_window_host_bytes(big, overhead, false, false)
+    );
+    assert!(full_window_host_bytes(u64::MAX, 1, false, true).is_err());
+}
+
 /// The tier setup installs for the default Linux model.
 fn setup_tier() -> GgufTier {
     GgufTier::setup(

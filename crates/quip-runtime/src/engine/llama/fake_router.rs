@@ -67,6 +67,8 @@ pub(super) enum RecallScript {
     Echo,
     /// The prompt's first two markers swapped.
     Reorder,
+    /// Even the short, bounded reply hits the generation limit.
+    Truncate,
 }
 
 /// Prompt tokens the fake charges: a token per four characters of message
@@ -125,18 +127,27 @@ fn recall_stream(body: &Value, script: RecallScript) -> String {
         json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
         Value::Null,
     );
-    for number in 1..limit {
+    let bounded = body["messages"]
+        .to_string()
+        .contains("Stop after the fourth code.");
+    let generated = if bounded { 26 } else { limit };
+    for number in 1..if bounded { 1 } else { limit } {
         stream.push_str(&chunk(
             json!({"content": format!("{number}\n")}),
             Value::Null,
         ));
     }
-    stream.push_str(&chunk(json!({}), json!("length")));
+    let finish = if bounded && script != RecallScript::Truncate {
+        "stop"
+    } else {
+        "length"
+    };
+    stream.push_str(&chunk(json!({}), json!(finish)));
     stream.push_str(&format!(
         "data: {}\n\ndata: [DONE]\n\n",
         json!({"choices": [], "usage": {
             "prompt_tokens": prompt_tokens(body),
-            "completion_tokens": limit,
+            "completion_tokens": generated,
         }})
     ));
     stream
@@ -263,6 +274,7 @@ pub(super) struct RouterState {
     pub processing: u64,
     pub deferred: u64,
     pub metrics: MetricsScript,
+    pub properties: Value,
     /// The worker's work counters. A new worker starts at zero, and each
     /// request it answers adds to all of them.
     pub prompt_tokens: u64,
@@ -273,6 +285,7 @@ pub(super) struct RouterState {
     pub unload_requests: usize,
     pub unload_delay: Duration,
     pub load_requests: usize,
+    pub measurement_delay: Duration,
     pub load: LoadScript,
     pub load_delay: Duration,
     /// The `memory` object of the next `status_change` event for a load.
@@ -325,6 +338,7 @@ impl Default for RouterState {
             processing: 0,
             deferred: 0,
             metrics: MetricsScript::Counters,
+            properties: Value::Null,
             prompt_tokens: 0,
             predicted_tokens: 0,
             prompt_seconds: 0.0,
@@ -333,6 +347,7 @@ impl Default for RouterState {
             unload_requests: 0,
             unload_delay: Duration::ZERO,
             load_requests: 0,
+            measurement_delay: Duration::ZERO,
             load: LoadScript::Succeed,
             load_delay: Duration::from_millis(50),
             memory: None,
@@ -646,6 +661,12 @@ impl FakeRouter {
             // Drop the connection without an answer.
             return;
         }
+        if method == "POST" && path == "/models/load" {
+            let delay = self.with(|state| state.measurement_delay);
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
+        }
         if method == "POST" && path == "/v1/chat/completions/input_tokens" {
             // Like chat requests, b13085 without autoload refuses a count for
             // a model that is not loaded, with HTTP 400 "model is not loaded",
@@ -766,6 +787,9 @@ impl FakeRouter {
                     "200 OK",
                     json!({"data": [model], "object": "list"}).to_string(),
                 )
+            }
+            ("GET", "/props?model=local-qwen4&autoload=false") => {
+                ("200 OK", state.properties.to_string())
             }
             ("GET", "/metrics?model=local-qwen4&autoload=false") => {
                 let requests = format!(

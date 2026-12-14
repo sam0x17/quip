@@ -130,6 +130,7 @@ async fn spawned(fixture: &Fixture, parent: SessionId, id: AgentId, workspace: A
                 &AgentRequest {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        context: None,
                         id,
                         parent_id: parent,
                         branch_id: BranchId::new(),

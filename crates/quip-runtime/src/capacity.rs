@@ -21,6 +21,7 @@
 //! [`probe`].
 
 pub mod auto_probe;
+pub mod elastic;
 mod fingerprint;
 pub mod gguf;
 pub mod health;
@@ -28,6 +29,8 @@ pub mod host;
 pub mod plan;
 pub mod probe;
 mod records;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use records::write_full_context_report;
 mod stale;
 pub mod validations;
 
@@ -38,14 +41,15 @@ pub use records::{
     APPLIED_CAPACITY_SCHEMA_VERSION, AppliedCapacity, AppliedModel, CANDIDATE_LIFETIME_MS,
     CAPACITY_HISTORY_ENTRIES, CAPACITY_RECORD_SCHEMA_VERSION, CalibrationPoint, CapacityCandidate,
     CapacityEvent, CapacityEventKind, CapacityHistory, CapacityLimits, CapacityProbeReport,
-    MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
+    FullContextUsage, MAX_APPLIED_CAPACITY_BYTES, MAX_CANDIDATE_BYTES, MAX_CAPACITY_HISTORY_BYTES,
     MAX_CAPACITY_REPORT_BYTES, MAX_PROBE_RUN_BYTES, MemoryModel, OverheadPoint,
     PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementSignal, PlacementVerdict, PredictedLoad,
     ProbeAlternative, ProbeConditions, ProbeDecision, ProbeDevice, ProbeDeviceMemory, ProbeEngine,
     ProbeLoad, ProbeMeasurements, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome,
     QuantizationCandidate, RESUME_LIFETIME_MS, VramFit, VramPoint, alternative_candidate_id,
-    append_capacity_event, read_applied, read_candidate, read_capacity_history, read_probe_run,
-    read_report, report_path, write_applied, write_candidate, write_probe_run, write_report,
+    append_capacity_event, read_applied, read_candidate, read_capacity_history,
+    read_full_context_report, read_probe_run, read_report, report_path, write_applied,
+    write_candidate, write_probe_run, write_report,
 };
 pub use stale::{StaleChange, StaleField, staleness, staleness_with_facts};
 
@@ -469,6 +473,99 @@ impl CapacityTarget {
             allow_partial_offload,
             gpus,
         })
+    }
+
+    /// Use the smaller cache for a fitted Q3 trial on one GPU only.
+    /// A lower admission threshold requires new, separately keyed evidence.
+    pub(crate) fn full_context_cache(&self) -> elastic::KvCache {
+        use elastic::KvCache;
+        let Some(gpus) = self.gpus.known() else {
+            return KvCache::F16;
+        };
+        let Some(entry) = quip_models::catalog::catalog_entry(&self.profile.model) else {
+            return KvCache::F16;
+        };
+        let candidate = entry.linux_candidate;
+        let artifact = candidate.model_artifact;
+        if self.profile.backend != "llama.cpp"
+            || candidate.backend_source_revision != "aa16847d7c49c1094d076dc8e1cdd2413b485a98"
+            || candidate.gguf_architecture != "qwen4exp"
+            || self.profile.weights
+                != format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision)
+            || gpus.used.len() != 1
+            || self
+                .llama_set(gpus)
+                .is_none_or(|set| set.backend_revision != self.profile.backend_revision)
+        {
+            return KvCache::F16;
+        }
+        KvCache::Q8
+    }
+
+    /// The trial always uses one slot. Fitted Linux loads include their
+    /// placement options and even a legacy single GPU in the identity.
+    pub(crate) fn full_context_profile(&self) -> CapacityProfile {
+        let mut profile = self.profile.clone();
+        profile.instances = 1;
+        profile.ple_ssd_offload = profile.backend == "omlx";
+        if !profile.ple_ssd_offload {
+            let (base, previous) = host::inventory::split_gpu_token(&profile.backend_revision);
+            let devices = self
+                .gpus
+                .known()
+                .filter(|set| !set.used.is_empty())
+                .map(|set| host::inventory::set_token(&set.used));
+            use crate::engine::llama::{
+                CPU_PROJECTOR_KEYS, FULL_FIT, Q8_FULL_KEYS, cpu_projector_trial,
+            };
+            let cache = self.full_context_cache();
+            let fit = match cache {
+                elastic::KvCache::F16 => digest(&[FULL_FIT]),
+                elastic::KvCache::Q8 if cpu_projector_trial(&profile.model, cache) => {
+                    digest(&[FULL_FIT, Q8_FULL_KEYS, "q8-rotation-v1", CPU_PROJECTOR_KEYS])
+                }
+                elastic::KvCache::Q8 => digest(&[FULL_FIT, Q8_FULL_KEYS, "q8-rotation-v1"]),
+            };
+            let mut revision = format!("{base} fit:{}", short_digest(&fit));
+            if let Some(token) = devices.as_deref().or(previous) {
+                revision.push(' ');
+                revision.push_str(token);
+            }
+            profile.backend_revision = revision;
+        }
+        profile
+    }
+
+    /// A separate 1M validation applies only to the exact backend, weights
+    /// and host that passed it. The ordinary instance count and memory
+    /// mode can differ. No ordinary receipt is changed by this lookup.
+    pub(crate) fn full_window(&self, state: &Path) -> Option<ContextCapacity> {
+        use quip_types::FULL_CONTEXT_TOKENS;
+
+        if self.model_limit? < FULL_CONTEXT_TOKENS || self.gpus == GpuFacts::Unknown {
+            return None;
+        }
+        let profile = self.full_context_profile();
+        let report = records::read_full_context_profile(state, &profile).ok()??;
+        if report.profile != profile
+            || !report.facts_match_profile()
+            || report.probe_version != probe::search::PROBE_VERSION
+            || report.decision.ple_ssd_offload != profile.ple_ssd_offload
+            || !report.full_context_passed()
+        {
+            return None;
+        }
+        let measured = CapacityReceipt::new(
+            profile,
+            FULL_CONTEXT_TOKENS,
+            report.measured_at_ms,
+            "full-window validation",
+        );
+        Some(ContextCapacity::resolve(
+            FULL_CONTEXT_TOKENS,
+            self.model_limit,
+            ReceiptLookup::Matched(measured),
+        ))
     }
 
     /// What this build writes for a launch of this managed llama.cpp

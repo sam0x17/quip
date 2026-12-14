@@ -395,6 +395,7 @@ async fn a_widening_during_threshold_compaction_reaches_the_request_after_it() {
         "Continue the report.",
     )));
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+        full_context: false,
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
         limit: None,
@@ -756,6 +757,7 @@ impl InferenceRouter for SmallContext {
                 context_limit: None,
                 model: None,
                 policy: None,
+                full_context: false,
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),

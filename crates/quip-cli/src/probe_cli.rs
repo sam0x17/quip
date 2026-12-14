@@ -86,6 +86,14 @@ pub(crate) struct ProbeArgs {
     /// for a context pin with `capacity.allow_partial_offload`.
     #[arg(long, conflicts_with = "include_offload")]
     allow_partial_offload: bool,
+    /// Check a 1,048,576-token window with 32,768 tokens for output.
+    /// Runs one long trial with SSD backing on managed oMLX or CPU spill
+    /// allowed on managed llama.cpp. Leaves settings and receipts unchanged.
+    #[arg(long, conflicts_with_all = [
+        "plan", "apply", "context_only", "instances_only", "include_offload", "allow_partial_offload",
+        "status", "cancel", "resume", "unpin",
+    ])]
+    full_context: bool,
     /// Start only once no turn runs and no inference is active.
     #[arg(long, conflicts_with_all = ["at_turn_boundary", "at_request_boundary"])]
     when_idle: bool,
@@ -283,8 +291,14 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
         _ if args.cancel => 0,
         run => run.map_or(1, |run| exit_code(run.phase)),
     };
+    if args.full_context && code == 0 {
+        let report = run.and_then(|run| probe_report(paths, run, true))
+            .ok_or("The 1M trial produced no matching report. Check the daemon version and run the trial again.")?;
+        return output.finish_full_context(&report);
+    }
     if let Some(proposal) = run.and_then(|run| run.proposal.clone())
         && !args.json
+        && !args.full_context
     {
         output.line(&proposal)?;
         // Only pins an earlier setup wrote are removed for the user; one
@@ -330,20 +344,37 @@ fn runs_llama(settings: &Settings) -> bool {
 /// What `--allow-partial-offload` measured, from the report of `run`: the
 /// context a load partly on the CPU held, and how to use it.
 fn partial_offload_line(paths: &RuntimePaths, run: &CapacityRun) -> Option<String> {
+    partial_offload_text(&probe_report(paths, run, false)?)
+}
+
+fn probe_report(
+    paths: &RuntimePaths,
+    run: &CapacityRun,
+    trial: bool,
+) -> Option<quip_runtime::capacity::CapacityProbeReport> {
     if !matches!(run.phase, CapacityPhase::Applied | CapacityPhase::Proposed) {
         return None;
     }
     let settings = load_settings(paths).ok()?;
     let target = CapacityTarget::for_installation(&settings, paths)?;
-    let report = quip_runtime::capacity::read_report(
-        &paths.state,
-        &target.profile.backend,
-        &target.profile.model,
-    )
-    .ok()
-    .flatten()
-    .filter(|report| report.run_id == run.run_id)?;
-    partial_offload_text(&report)
+    let read = if trial {
+        quip_runtime::capacity::read_full_context_report
+    } else {
+        quip_runtime::capacity::read_report
+    };
+    read(&paths.state, &target.profile.backend, &target.profile.model)
+        .ok()
+        .flatten()
+        .filter(|report| report.run_id == run.run_id)
+}
+
+/// A proposed normal ceiling says nothing about the separate trial. A
+/// compatible older daemon may have ignored the new request entirely.
+fn check_full_context(report: &quip_runtime::capacity::CapacityProbeReport) -> Result<()> {
+    if report.full_context_passed() {
+        return Ok(());
+    }
+    Err("1M trial incomplete. The report lacks an exact recall check with the full output budget. The applied context is unchanged.".into())
 }
 
 /// The line for the partial-offload alternative of `report`, if it has
@@ -378,7 +409,9 @@ fn partial_offload_text(report: &quip_runtime::capacity::CapacityProbeReport) ->
 
 /// What a run does while `quip engine stop` keeps production stopped.
 fn inhibited_line(args: &ProbeArgs) -> &'static str {
-    if args.apply.is_some() {
+    if args.full_context {
+        "The engine is stopped. The 1M trial uses a private engine and leaves production stopped with the same settings."
+    } else if args.apply.is_some() {
         "The engine is stopped (quip engine stop). Installing the candidate starts no engine \
          and leaves production stopped; it applies at the next `quip engine start`."
     } else {
@@ -713,6 +746,10 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
             start,
             wait_seconds: args.wait,
         }),
+        None if args.full_context => CapacityCommand::FullContext {
+            start,
+            wait_seconds: args.wait,
+        },
         None => CapacityCommand::Start(CapacityProbeRequest {
             scope: if args.context_only {
                 CapacityScope::ContextOnly
@@ -724,6 +761,7 @@ fn start_command(args: &ProbeArgs) -> CapacityCommand {
             wait_seconds: args.wait,
             include_offload: args.include_offload,
             allow_partial_offload: args.allow_partial_offload,
+            full_context: false,
             trigger: if args.setup {
                 CapacityTrigger::Setup
             } else {
@@ -759,6 +797,7 @@ pub(crate) async fn follow_command(
     mut interrupts: impl Interrupts,
 ) -> Result<Option<CapacityStatus>> {
     output.dry_run = args.dry_run;
+    output.full_context = args.full_context;
     let current = client.request(CapacityCommand::Status).await?;
     let running = current
         .run
@@ -871,6 +910,8 @@ fn join(
 fn specific_request(args: &ProbeArgs) -> Option<&'static str> {
     if args.apply.is_some() {
         Some("`--apply`")
+    } else if args.full_context {
+        Some("`--full-context`")
     } else if args.dry_run {
         Some("`--dry-run`")
     } else if args.context_only {
@@ -896,6 +937,8 @@ pub(crate) struct Output {
     spinner: Option<indicatif::ProgressBar>,
     /// Draw the terminal spinner on standard error.
     draw_spinner: bool,
+    /// The client verifies the trial report before announcing success.
+    full_context: bool,
     /// The run keeps a candidate for `--apply`.
     dry_run: bool,
 }
@@ -908,6 +951,25 @@ enum Mode {
 }
 
 impl Output {
+    fn finish_full_context(
+        &mut self,
+        report: &quip_runtime::capacity::CapacityProbeReport,
+    ) -> Result<()> {
+        check_full_context(report)?;
+        self.line("The 1,048,576-token recall check passed with 32,768 tokens reserved for the reply. The applied context is unchanged.")?;
+        if let Some(step) = report.steps.last()
+            && let (Some(usage), Some(ms)) = (&step.full_context, step.first_token_ms)
+        {
+            self.line(&format!(
+                "The first token took {} for {} input tokens during the recall check.",
+                clock(ms / 1_000),
+                grouped(usage.backend_input)
+            ))?;
+        }
+        self.line("For a 1M chat, open /model, select Context and press End then Enter. Other requests may queue.")?;
+        Ok(())
+    }
+
     fn new(json: bool, terminal: bool) -> Self {
         let mode = if json {
             Mode::Json
@@ -933,6 +995,7 @@ impl Output {
             spinner: None,
             draw_spinner: false,
             dry_run: false,
+            full_context: false,
         }
     }
 
@@ -1086,10 +1149,10 @@ impl Output {
             None => true,
             Some((last, at)) => {
                 *last != key
-                    || (run
-                        .progress
-                        .as_ref()
-                        .is_some_and(|p| p.eta_seconds.is_some())
+                    // A long prefill can outlast the initial estimate.
+                    // Continue to show activity after the ETA disappears.
+                    || ((run.phase == CapacityPhase::Measuring
+                        || run.progress.as_ref().is_some_and(|p| p.eta_seconds.is_some()))
                         && now.saturating_sub(*at) >= LINE_INTERVAL)
             }
         };
@@ -1155,6 +1218,7 @@ impl Output {
                     self.line("It applies at the next `quip engine start`.")?;
                 }
             }
+            CapacityPhase::Proposed if self.full_context => {}
             CapacityPhase::Proposed if self.dry_run => {
                 self.line(&format!("Dry run {}: {detail}.", run.run_id))?;
                 self.line(&format!(

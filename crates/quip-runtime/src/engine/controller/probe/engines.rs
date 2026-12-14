@@ -76,6 +76,14 @@ impl DaemonMeasurement {
         request: &CapacityProbeRequest,
         gpus: Option<Arc<DetectedGpus>>,
     ) -> Result<Self, String> {
+        if request.full_context
+            && (!request.dry_run
+                || request.include_offload
+                || request.allow_partial_offload
+                || request.trigger != quip_types::CapacityTrigger::Explicit)
+        {
+            return Err("A full-context trial requires a separate explicit dry run.".into());
+        }
         let config = plan
             .unbound_execution()
             .map_err(|error| error.to_string())?;
@@ -87,6 +95,9 @@ impl DaemonMeasurement {
                     .into(),
             ),
             EnginePlan::Omlx(omlx) => {
+                if request.full_context && omlx.model_limit() < quip_types::FULL_CONTEXT_TOKENS {
+                    return Err("This model cannot serve a 1,048,576-token window.".into());
+                }
                 let spec = config.probe_recall_spec(
                     seed,
                     Some(ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
@@ -148,6 +159,9 @@ impl DaemonMeasurement {
                 let launched =
                     llama::probe_gpus(gpus.as_deref()).map_err(|error| error.to_string())?;
                 let model_limit = target.model_limit.unwrap_or(target.configured);
+                if request.full_context && model_limit < quip_types::FULL_CONTEXT_TOKENS {
+                    return Err("This model cannot serve a 1,048,576-token window.".into());
+                }
                 let uuids: Vec<String> = launched.iter().map(|gpu| gpu.uuid.clone()).collect();
                 // Every GPU's free memory, or nothing when one is unknown.
                 let free_bytes: Option<Vec<u64>> = tokio::task::spawn_blocking(move || {
@@ -179,6 +193,9 @@ impl DaemonMeasurement {
                 .ok()
                 .flatten()
                 .ok_or("the verified weights are missing")?;
+                if request.full_context {
+                    verify_full_window_bytes(tier, prediction.file_bytes)?;
+                }
                 let last_swap_out_bytes =
                     read_report(&paths.state, &target.profile.backend, &target.profile.model)
                         .ok()
@@ -235,6 +252,17 @@ struct ProbeGpus {
     qualified_gpu: bool,
     /// The planner's table of every tier, from each GPU's free memory.
     quantizations: Vec<QuantizationCandidate>,
+}
+
+/// LoadPrediction gives a missing metadata reading zero bytes. An unknown
+/// page residency is fine, but both pinned files must be in the host floor.
+fn verify_full_window_bytes(tier: GgufTier, file_bytes: u64) -> Result<(), String> {
+    let weights = tier.files.weights_bytes.size;
+    let projector = tier.files.projector_bytes.size;
+    if weights == 0 || projector == 0 || weights.checked_add(projector) != Some(file_bytes) {
+        return Err("The 1M window needs the verified weights and projector sizes.".into());
+    }
+    Ok(())
 }
 
 /// [`ProbeGpus`] for the installed `tier` of `entry` on `launched`, the
@@ -429,6 +457,7 @@ impl ProbeEngines for LlamaProbeEngines {
                 probe,
                 u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
                 spec.partial_offload,
+                spec.kv_cache,
                 self.gpus.clone(),
             )
             .await
@@ -467,6 +496,22 @@ impl ProbeEngines for LlamaProbeEngines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_full_window_needs_both_pinned_file_sizes() {
+        let entry =
+            quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+        let mut tier = GgufTier::setup(entry);
+        let weights = tier.files.weights_bytes.size;
+        let projector = tier.files.projector_bytes.size;
+        let sum = weights + projector;
+        assert!(verify_full_window_bytes(tier, sum).is_ok());
+        for partial in [0, weights, projector, sum - 1, sum + 1] {
+            assert!(verify_full_window_bytes(tier, partial).is_err());
+        }
+        tier.files.weights_bytes.size = u64::MAX;
+        assert!(verify_full_window_bytes(tier, u64::MAX).is_err());
+    }
 
     fn rtx_4090(index: u32, uuid: &str, qualified: bool) -> LaunchedGpu {
         LaunchedGpu {

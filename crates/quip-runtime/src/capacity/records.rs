@@ -193,6 +193,16 @@ pub enum ProbeStepOutcome {
     Error,
 }
 
+/// Backend accounting on the dedicated full-context trial. The requested
+/// limit is the budget for generation. Only the short reply is generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullContextUsage {
+    pub backend_input: u64,
+    pub output_limit: u32,
+    pub generated: u64,
+}
+
 /// One load, calibration or validation. Fields a step does not measure stay
 /// absent. Durations are milliseconds and rates are tokens per second.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,8 +212,15 @@ pub struct ProbeStep {
     pub outcome: ProbeStepOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
+    /// The loaded llama.cpp worker's allocation for the 1M trial, from
+    /// `memory.effective.n_ctx`. A preset or estimate cannot prove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
+    /// Only the separate full-context report carries this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_context: Option<FullContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +231,11 @@ pub struct ProbeStep {
     pub peak_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_percent: Option<u8>,
+    /// Lowest sampled GPU and host headroom during a Linux 1M trial step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gpu_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_tokens_per_second: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,17 +267,33 @@ pub struct ProbeStep {
 }
 
 impl ProbeStep {
+    /// The lowest reading on any one card and the lowest available RAM
+    /// during a Linux trial step must both cover their reserves.
+    fn linux_headroom(&self) -> bool {
+        use super::{plan::GPU_RESERVE_BYTES, probe::contract::LINUX_ABORT_AVAILABLE_KIB};
+
+        self.min_gpu_free_bytes
+            .is_some_and(|bytes| bytes >= GPU_RESERVE_BYTES)
+            && self
+                .min_host_available_bytes
+                .is_some_and(|bytes| bytes >= LINUX_ABORT_AVAILABLE_KIB * 1024)
+    }
+
     pub fn new(kind: ProbeStepKind, outcome: ProbeStepOutcome) -> Self {
         Self {
             kind,
             outcome,
             context_tokens: None,
+            effective_context_tokens: None,
             prompt_tokens: None,
+            full_context: None,
             duration_ms: None,
             first_token_ms: None,
             resident_bytes: None,
             peak_bytes: None,
             min_free_percent: None,
+            min_gpu_free_bytes: None,
+            min_host_available_bytes: None,
             prefill_tokens_per_second: None,
             decode_tokens_per_second: None,
             estimated_bytes: None,
@@ -473,6 +511,85 @@ pub struct QuantizationCandidate {
 }
 
 impl CapacityProbeReport {
+    /// A fit trial lets llama.cpp choose the split. The profile still
+    /// identifies the GPUs in CUDA order, even without a fixed layer plan.
+    fn linux_load_headroom(&self, load: &ProbeStep) -> bool {
+        use super::{
+            host::inventory::{split_gpu_token, token_gpu_count},
+            plan::GPU_RESERVE_BYTES,
+            probe::LinuxContract,
+        };
+
+        let (_, token) = split_gpu_token(&self.profile.backend_revision);
+        let Some(count) = token_gpu_count(token) else {
+            return false;
+        };
+        if !load.linux_headroom() || count == 0 {
+            return false;
+        }
+        if count == 1 {
+            return load.device_memory.is_empty()
+                && load
+                    .placement
+                    .as_ref()
+                    .and_then(|placement| placement.gpu_free_bytes)
+                    .is_some_and(|bytes| bytes >= GPU_RESERVE_BYTES);
+        }
+        load.device_memory.len() == count as usize
+            && load.device_memory.iter().enumerate().all(|(index, row)| {
+                row.cuda_index as usize == index
+                    && row
+                        .free_mib
+                        .is_some_and(|free| free >= LinuxContract::V1.reserve_mib)
+            })
+    }
+
+    /// The last attempt must have served the exact input and allowed
+    /// the full output budget on a single sequence.
+    pub fn full_context_passed(&self) -> bool {
+        use quip_types::{
+            FULL_CONTEXT_MAX_INPUT, FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_OUTPUT,
+            FULL_CONTEXT_TOKENS,
+        };
+        // A short natural reply can succeed even if llama.cpp fitted a
+        // smaller cache. Only the worker used for the final recall counts.
+        let ssd = self.profile.backend == "omlx";
+        let window_confirmed = ssd
+            || self
+                .steps
+                .iter()
+                .rev()
+                .find(|step| step.kind == ProbeStepKind::Load)
+                .is_some_and(|load| {
+                    load.outcome == ProbeStepOutcome::Passed
+                        && load.context_tokens == Some(FULL_CONTEXT_TOKENS)
+                        && load.effective_context_tokens == Some(FULL_CONTEXT_TOKENS)
+                        && self.linux_load_headroom(load)
+                });
+        window_confirmed
+            && self.profile.ple_ssd_offload == ssd
+            && self.decision.ple_ssd_offload == ssd
+            && self.facts_match_profile()
+            && self.decision.instances == 1
+            && self.profile.instances == 1
+            && self.decision.parallel == 1
+            && self.decision.output_tokens == FULL_CONTEXT_OUTPUT
+            && self.decision.context_tokens == FULL_CONTEXT_TOKENS
+            && self.steps.last().is_some_and(|step| {
+                step.kind == ProbeStepKind::Validate
+                    && step.outcome == ProbeStepOutcome::Passed
+                    && step.context_tokens == Some(FULL_CONTEXT_TOKENS)
+                    && (ssd || step.linux_headroom())
+                    && step.full_context.is_some_and(|usage| {
+                        usage.output_limit == FULL_CONTEXT_OUTPUT
+                            && (1..=u64::from(usage.output_limit)).contains(&usage.generated)
+                            && (FULL_CONTEXT_MIN_INPUT..=FULL_CONTEXT_MAX_INPUT)
+                                .contains(&usage.backend_input)
+                            && step.prompt_tokens == Some(usage.backend_input)
+                    })
+            })
+    }
+
     /// The instance count the probe recommends. The decision holds the
     /// count it measured, which a pin chose; the recommended count is the
     /// largest one its alternatives allow with nothing against it, which an
@@ -1115,6 +1232,59 @@ fn report_name(backend: &str, model: &str) -> String {
     format!("report-{}.json", profile_file_stem(backend, model))
 }
 
+fn full_profile_name(profile: &CapacityProfile) -> String {
+    let key = profile.digest();
+    format!("full-profile-{}.json", key.trim_start_matches("sha256:"))
+}
+
+pub(super) fn read_full_context_profile(
+    state_dir: &Path,
+    profile: &CapacityProfile,
+) -> io::Result<Option<CapacityProbeReport>> {
+    let report = read_named_report(
+        state_dir,
+        &profile.backend,
+        &profile.model,
+        &full_profile_name(profile),
+    )?;
+    Ok(report.filter(|report| &report.profile == profile))
+}
+
+/// Keep trial reports apart from ordinary measurements. A user can inspect
+/// the trial without losing the evidence for the active receipt.
+pub(crate) fn write_full_context_report(
+    state_dir: &Path,
+    report: &CapacityProbeReport,
+) -> io::Result<PathBuf> {
+    let name = format!(
+        "full-{}",
+        report_name(&report.profile.backend, &report.profile.model)
+    );
+    let directory = state_dir.join(RECEIPT_DIRECTORY);
+    // The CLI checks the latest report against its run ID. Admission only
+    // reads the exact profile, published last. A later trial on one GPU
+    // therefore leaves the evidence for a two-GPU launch intact.
+    for file in [&name, &full_profile_name(&report.profile)] {
+        write_record(
+            &directory,
+            file,
+            report,
+            MAX_CAPACITY_REPORT_BYTES,
+            CapacityProbeReport::validate,
+        )?;
+    }
+    Ok(directory.join(name))
+}
+
+pub fn read_full_context_report(
+    state_dir: &Path,
+    backend: &str,
+    model: &str,
+) -> io::Result<Option<CapacityProbeReport>> {
+    let name = format!("full-{}", report_name(backend, model));
+    read_named_report(state_dir, backend, model, &name)
+}
+
 /// Replace the report for its profile's backend and model.
 pub fn write_report(state_dir: &Path, report: &CapacityProbeReport) -> io::Result<PathBuf> {
     let name = report_name(&report.profile.backend, &report.profile.model);
@@ -1140,9 +1310,18 @@ pub fn read_report(
     backend: &str,
     model: &str,
 ) -> io::Result<Option<CapacityProbeReport>> {
+    read_named_report(state_dir, backend, model, &report_name(backend, model))
+}
+
+fn read_named_report(
+    state_dir: &Path,
+    backend: &str,
+    model: &str,
+    name: &str,
+) -> io::Result<Option<CapacityProbeReport>> {
     let report: Option<CapacityProbeReport> = read_record(
         &state_dir.join(RECEIPT_DIRECTORY),
-        &report_name(backend, model),
+        name,
         MAX_CAPACITY_REPORT_BYTES,
         CapacityProbeReport::validate,
     )?;
@@ -1487,6 +1666,91 @@ mod tests {
         }
     }
 
+    fn linux_full_report() -> CapacityProbeReport {
+        use quip_types::{FULL_CONTEXT_MIN_INPUT, FULL_CONTEXT_OUTPUT, FULL_CONTEXT_TOKENS};
+
+        let mut trial = report();
+        trial.host_facts = vec![HostFact::new("os", "linux")];
+        trial.profile.host = fingerprint(&trial.host_facts);
+        trial.profile.backend = "llama.cpp".into();
+        trial.profile.backend_revision = "b13085".into();
+        trial.decision.context_tokens = FULL_CONTEXT_TOKENS;
+        trial.decision.output_tokens = FULL_CONTEXT_OUTPUT;
+        let mut load = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
+        load.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        load.effective_context_tokens = Some(FULL_CONTEXT_TOKENS);
+        load.placement = trial.steps[0].placement.clone();
+        load.min_gpu_free_bytes = Some(1 << 30);
+        load.min_host_available_bytes = Some(8 << 30);
+        let mut recall = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+        recall.min_gpu_free_bytes = load.min_gpu_free_bytes;
+        recall.min_host_available_bytes = load.min_host_available_bytes;
+        recall.context_tokens = Some(FULL_CONTEXT_TOKENS);
+        recall.prompt_tokens = Some(FULL_CONTEXT_MIN_INPUT);
+        recall.full_context = Some(FullContextUsage {
+            backend_input: FULL_CONTEXT_MIN_INPUT,
+            output_limit: FULL_CONTEXT_OUTPUT,
+            generated: 17,
+        });
+        trial.steps = vec![load, recall];
+        trial
+    }
+
+    #[test]
+    fn linux_full_context_needs_both_reserves_during_load_and_recall() {
+        let mut trial = linux_full_report();
+        assert!(trial.full_context_passed());
+        for index in [0, 1] {
+            for gpu in [None, Some((1 << 30) - 1)] {
+                let mut missing = trial.clone();
+                missing.steps[index].min_gpu_free_bytes = gpu;
+                assert!(!missing.full_context_passed());
+            }
+            for host in [None, Some((8 << 30) - 1)] {
+                let mut missing = trial.clone();
+                missing.steps[index].min_host_available_bytes = host;
+                assert!(!missing.full_context_passed());
+            }
+        }
+        trial.steps[0].placement = None;
+        assert!(!trial.full_context_passed());
+        // A separate post-load reading can be lower than the watch saw.
+        let mut placement = report().steps[0].placement.clone().unwrap();
+        placement.gpu_free_bytes = Some((1 << 30) - 1);
+        trial.steps[0].placement = Some(placement);
+        assert!(!trial.full_context_passed());
+    }
+
+    #[test]
+    fn a_full_context_fit_needs_a_post_load_reserve_for_each_gpu_in_the_profile() {
+        let mut trial = linux_full_report();
+        trial.profile.backend_revision.push_str(" gpus:2-01234567");
+        assert!(!trial.full_context_passed());
+        let reading = |cuda_index, free_mib| ProbeDeviceMemory {
+            cuda_index,
+            model: None,
+            context: None,
+            compute: None,
+            worker_mib: None,
+            free_mib,
+        };
+        let first = reading(0, Some(16_384));
+        let second = reading(1, Some(1_024));
+        trial.steps[0].device_memory = vec![first, second];
+        assert!(trial.full_context_passed());
+        for rows in [
+            vec![first],
+            vec![first, first],
+            vec![second, first],
+            vec![first, reading(1, None)],
+            vec![first, reading(1, Some(1_023))],
+            vec![first, second, reading(2, Some(1_024))],
+        ] {
+            trial.steps[0].device_memory = rows;
+            assert!(!trial.full_context_passed());
+        }
+    }
+
     fn receipt(tokens: u64) -> CapacityReceipt {
         CapacityReceipt::new(profile(), tokens, AT, "quip-probe v1 fixture")
     }
@@ -1715,6 +1979,25 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn full_context_reports_survive_another_device_selection() {
+        let (_root, state) = super::super::tests::state();
+        let first = linux_full_report();
+        let mut other = first.clone();
+        other.profile.backend_revision.push_str(" gpus:1-01234567");
+        write_full_context_report(&state, &first).unwrap();
+        write_full_context_report(&state, &other).unwrap();
+        for trial in [&first, &other] {
+            let saved = read_full_context_profile(&state, &trial.profile)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&saved, trial);
+        }
+        let latest =
+            read_full_context_report(&state, &other.profile.backend, &other.profile.model).unwrap();
+        assert_eq!(latest, Some(other));
     }
 
     #[test]

@@ -1672,6 +1672,82 @@ async fn allow_partial_offload_keeps_a_spilled_load_with_a_notice() {
     assert_eq!(monitor.status(), None);
 }
 
+#[tokio::test]
+async fn full_window_checks_host_memory_before_loading_and_gpu_reserve_afterwards() {
+    let mut harness = Harness::gpu_sized(
+        SPILLED_RSS_KIB,
+        Some(full_offload_memory()),
+        timing(),
+        private_temp(),
+        quip_types::FULL_CONTEXT_TOKENS as u32,
+        Some(ESTIMATE),
+    )
+    .await;
+    harness.gate.loader.keep_partial = true;
+    let cgroups = private_temp();
+    let proc = cgroups.path().join(format!("proc/{ROUTER_PID}"));
+    std::fs::create_dir_all(&proc).unwrap();
+    std::fs::write(proc.join("cgroup"), "0::/router\n").unwrap();
+    let group = cgroups.path().join("sys/fs/cgroup/router");
+    std::fs::create_dir_all(&group).unwrap();
+    let required = 55 * 1024 * MIB;
+    std::fs::write(group.join("memory.max"), (required + 1).to_string()).unwrap();
+    std::fs::write(group.join("memory.high"), "max").unwrap();
+    harness.gate.loader.host_floor = Some((required, LinuxRoot::at(cgroups.path())));
+    harness
+        .fake
+        .with(|state| state.gpu.available_ram_kib = 54 * 1024 * 1024);
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("available host memory"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 0);
+    harness.fake.with(|state| {
+        state.gpu.available_ram_kib = 56 * 1024 * 1024;
+        state.gpu.idle_free_mib = WORKER_MIB + RESERVE_MIB - 1;
+    });
+    // Unreadable usage and then a one-byte shortfall both stop the load.
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("cgroup"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 0);
+    std::fs::write(group.join("memory.current"), "2").unwrap();
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(
+        error.contains("cgroup") && error.contains("8 GiB reserve"),
+        "{error}"
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+    // On the next admission exactly enough room permits the worker to start.
+    std::fs::write(group.join("memory.current"), "1").unwrap();
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("1024 MiB free on the GPU"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 1);
+    harness.fake.with(|state| state.gpu.idle_free_mib += 1);
+    let expected = quip_types::FULL_CONTEXT_TOKENS;
+    let properties = |slots: u32, window: u64| {
+        serde_json::json!({
+            "total_slots": slots,
+            "default_generation_settings": {"n_ctx": window}
+        })
+    };
+    for invalid in [
+        serde_json::Value::Null,
+        properties(1, expected - 1),
+        properties(2, expected),
+    ] {
+        harness.fake.with(|state| state.properties = invalid);
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("1,048,576-token slot"), "{error}");
+    }
+    harness
+        .fake
+        .with(|state| state.properties = properties(1, expected));
+    harness.dispatch().await.unwrap();
+    harness
+        .fake
+        .with(|state| state.properties = properties(1, 8192));
+    assert!(harness.dispatch().await.is_err());
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
 /// With pipeline parallelism on, a split load that fit only after
 /// llama.cpp turned it off, as at the receipt's context once free memory
 /// shrank below what it measured, has the model entirely on the GPUs, so
@@ -1735,7 +1811,13 @@ async fn a_partial_offload_split_that_moved_tensors_to_the_host_is_kept_naming_t
     let mut harness = Harness::split_partial(context).await;
     let monitor = health();
     harness.gate.loader.health = Some(monitor.clone());
-    harness.fake.with(|state| state.memory = Some(fit()));
+    harness.fake.with(|state| {
+        state.memory = Some(fit());
+        state.properties = serde_json::json!({
+            "total_slots": 1,
+            "default_generation_settings": {"n_ctx": context}
+        });
+    });
     harness.dispatch().await.unwrap();
     harness.dispatch().await.unwrap();
     assert_eq!(harness.fake.load_requests(), 1);
@@ -1891,6 +1973,36 @@ async fn a_split_waits_for_each_gpus_share_and_names_a_way_around_only_while_a_g
         })
         .await
         .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_resident_full_window_checks_the_worker_even_without_partial_offload() {
+    let expected = quip_types::FULL_CONTEXT_TOKENS;
+    let harness = Harness::gpu_sized(
+        FULL_RSS_KIB,
+        Some(full_offload_memory()),
+        timing(),
+        private_temp(),
+        expected as u32,
+        Some(ESTIMATE),
+    )
+    .await;
+    assert!(harness.gate.loader.host_floor.is_none());
+    harness.fake.with(|state| {
+        state.gpu.total_mib = Some(64 * 1024);
+        state.gpu.idle_free_mib = 63 * 1024;
+    });
+    assert!(!harness.gate.loader.keep_partial);
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("1,048,576-token slot"), "{error}");
+    harness.fake.with(|state| {
+        state.properties = serde_json::json!({
+            "total_slots": 1,
+            "default_generation_settings": {"n_ctx": expected}
+        });
+    });
+    harness.dispatch().await.unwrap();
     assert_eq!(harness.fake.load_requests(), 1);
 }
 

@@ -1319,6 +1319,7 @@ impl ExternalProviders {
                 context_limit: None,
                 model: Some(model.row.id.clone()),
                 policy: Some(policy),
+                full_context: false,
                 larger_policies: model
                     .larger_policies(ceiling)
                     .into_iter()
@@ -1396,6 +1397,7 @@ impl ExternalProviders {
             context_limit: None,
             model: Some(model.row.id.clone()),
             policy: Some(policy),
+            full_context: false,
             larger_policies: model
                 .larger_policies(ceiling)
                 .into_iter()

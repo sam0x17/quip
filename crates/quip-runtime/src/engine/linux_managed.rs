@@ -12,6 +12,7 @@ use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
     capacity::{
         AppliedCapacity, CapacityTarget, ContextCapacity,
+        elastic::KvCache,
         health::HealthMonitor,
         host::{
             DetectedGpus, Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory,
@@ -462,6 +463,7 @@ impl ManagedLlamaPlan {
             working_directory: work,
             gpu_reading,
             allow_partial_offload: self.settings.capacity.allow_partial_offload,
+            kv_cache: KvCache::F16,
             health: self.health.clone(),
             layer_layout: files.weights_bytes.layer_layout,
             model_limit: u64::from(self.catalog.mac_profile.context_tokens),
@@ -474,11 +476,40 @@ impl ManagedLlamaPlan {
         &self,
         paths: &RuntimePaths,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
+        self.start_profile(paths, false).await
+    }
+
+    pub(crate) async fn full_window_available(&self, state: &Path) -> bool {
+        let Ok(weights) = self.verified_weights() else {
+            return false;
+        };
+        let gpus = self.read_gpus().await;
+        self.full_window(state, weights.tier, &gpus).is_some()
+    }
+
+    fn full_window(
+        &self,
+        state: &Path,
+        tier: GgufTier,
+        gpus: &LaunchGpus,
+    ) -> Option<(ContextCapacity, KvCache)> {
+        gpus.reading.as_ref()?.selection.launched().first()?;
+        let target = self.capacity_target_on(tier, &gpus.host, &gpus.facts())?;
+        Some((target.full_window(state)?, target.full_context_cache()))
+    }
+
+    pub(crate) async fn start_profile(
+        &self,
+        paths: &RuntimePaths,
+        full: bool,
+    ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
         #[cfg(test)]
         if let Some(launch) = self.launch.clone() {
-            return self.start_with(paths, move |config| launch(config)).await;
+            return self
+                .start_with(paths, full, move |config| launch(config))
+                .await;
         }
-        self.start_with(paths, LlamaEngine::start).await
+        self.start_with(paths, full, LlamaEngine::start).await
     }
 
     /// [`Self::start`], with `launch` starting the router from its staged
@@ -487,6 +518,7 @@ impl ManagedLlamaPlan {
     async fn start_with<Started>(
         &self,
         paths: &RuntimePaths,
+        full: bool,
         launch: impl FnOnce(LlamaConfig) -> Started,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)>
     where
@@ -505,16 +537,33 @@ impl ManagedLlamaPlan {
         // files do, and the GPUs of one inventory reading, on every used
         // GPU of which the router loads.
         let gpus = self.read_gpus().await;
-        let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier, &gpus, true);
-        let engine = launch(self.launch_config(
+        let validated = self.full_window(&paths.state, weights.tier, &gpus);
+        let has_full_window = validated.is_some();
+        let (capacity, launched, cache) = if full {
+            let (capacity, cache) = validated.ok_or_else(|| super::state_error(
+                "The selected GPU or model has no matching 1M trial. Run quip probe --full-context."
+            ))?;
+            (capacity, None, cache)
+        } else {
+            let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier, &gpus, true);
+            (capacity, launched, KvCache::F16)
+        };
+        let mut router = self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
             &capacity,
             work.clone(),
             gpus.reading,
-        ))
-        .await
-        .map_err(super::state_error)?;
+        );
+        if full {
+            // Stage the allocation tested by the trial. Chat requests
+            // still respect a smaller saved output preference.
+            router.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
+            router.allow_partial_offload = true;
+            router.kv_cache = cache;
+            router.health = None;
+        }
+        let engine = launch(router).await.map_err(super::state_error)?;
         // The healthy router holds the lease, so no earlier router can still
         // use an earlier generation, and no probe can be running.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
@@ -522,6 +571,7 @@ impl ManagedLlamaPlan {
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
         config.capacity = capacity;
         config.launched = launched;
+        config.full_window = has_full_window;
         // The router's idle release unloads the model once no request has
         // run for the idle timeout, and the route's residency follows it.
         let idle = (self.managed.idle_timeout_seconds > 0)
@@ -572,6 +622,7 @@ impl ManagedLlamaPlan {
         probe: &ProbeGenerations,
         context_tokens: u32,
         partial_offload: bool,
+        kv_cache: KvCache,
         gpus: Option<Arc<DetectedGpus>>,
     ) -> Result<ProbeRouter, ProbeStartError> {
         self.start_probe_with(
@@ -579,7 +630,10 @@ impl ManagedLlamaPlan {
             context_tokens,
             partial_offload,
             gpus,
-            ProbeRouter::start,
+            |mut config, preset| {
+                config.kv_cache = kv_cache;
+                ProbeRouter::start(config, preset)
+            },
         )
         .await
     }
@@ -612,6 +666,9 @@ impl ManagedLlamaPlan {
         config.idle_timeout_seconds = 0;
         // The probe judges its own loads; production's health is not its.
         config.allow_partial_offload = partial_offload;
+        if partial_offload && u64::from(context_tokens) == quip_types::FULL_CONTEXT_TOKENS {
+            config.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
+        }
         config.health = None;
         launch(config, preset).await.map_err(|error| match error {
             LlamaError::GpuRefused(refusal) => ProbeStartError::Refused(refusal),
@@ -1458,7 +1515,7 @@ mod tests {
     async fn staged_start(plan: &ManagedLlamaPlan, paths: &RuntimePaths) -> u32 {
         let mut staged = None;
         let started = plan
-            .start_with(paths, |config| {
+            .start_with(paths, false, |config| {
                 staged = Some(config.context_tokens);
                 async { Err(LlamaError::Invalid("the test starts no router")) }
             })
@@ -1595,7 +1652,7 @@ mod tests {
             starts += 1;
             let runtime = private(root.path().join(format!("router-{starts}")));
             let (mut config, mut engine) = plan
-                .start_with(&paths, |config| {
+                .start_with(&paths, false, |config| {
                     super::super::llama::tests::linux::launch_fixture_router(config, runtime)
                 })
                 .await
@@ -1857,9 +1914,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(probe.directory()).unwrap().count(), 1);
         let production = private(root.path().join("production router"));
         assert!(
-            plan.start_with(&paths, |config| launch_fixture_router(config, production))
-                .await
-                .is_err()
+            plan.start_with(&paths, false, |config| launch_fixture_router(
+                config, production
+            ))
+            .await
+            .is_err()
         );
         // Once it has stopped, the next probe router starts.
         router.stop().await.unwrap();
@@ -1905,7 +1964,7 @@ mod tests {
                     .collect()
             };
             let mut presets = Vec::new();
-            for (context, partial) in [(184_320, false), (262_144, true)] {
+            for (context, partial) in [(184_320, false), (262_144, true), (1_048_576, true)] {
                 let before = generations();
                 let runtime = private(root.path().join(format!("router {setting} {context}")));
                 let mut router = plan
@@ -1921,8 +1980,8 @@ mod tests {
                 };
                 presets.push(std::fs::read_to_string(generation.join("models.ini")).unwrap());
             }
-            let [search, spill] = presets.as_slice() else {
-                unreachable!("two probe routers")
+            let [search, spill, trial] = presets.as_slice() else {
+                unreachable!("three probe routers")
             };
             assert!(
                 search.contains("device = CUDA0\nn-gpu-layers = all\nfit = off\n")
@@ -1933,6 +1992,11 @@ mod tests {
                 spill.contains("device = CUDA0\nfit-target = 1024\n")
                     && !spill.contains("fit = off"),
                 "setting {setting}: {spill}"
+            );
+            assert!(
+                trial.contains("ctx-size = 1048576\npredict = 32768\n")
+                    && trial.contains("device = CUDA0\nfit-target = 1280\nfit-ctx = 1048576\n"),
+                "setting {setting}: {trial}"
             );
             probe.finish().unwrap();
         }

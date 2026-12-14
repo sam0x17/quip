@@ -35,6 +35,7 @@ use tokio::{
 };
 
 mod probe;
+mod window;
 
 #[cfg(test)]
 pub(crate) use probe::ProbeScript;
@@ -229,6 +230,7 @@ impl EnginePlan {
 
 pub(crate) struct EngineRoutes {
     current: Mutex<Option<Generation>>,
+    windows: window::Windows,
     /// What chats see of the engine's capacity: the current generation's,
     /// or while none is published, the last launched or resolved one.
     capacity: Mutex<Arc<GenerationCapacity>>,
@@ -369,6 +371,8 @@ pub(crate) enum SwapCheck {
 pub(crate) enum SwapEnd {
     /// The new generation serves them.
     Swapped,
+    /// A temporary context profile started or the normal one returned.
+    WindowChanged,
     /// Nothing changed: nothing was to be added, the drain point passed
     /// before the swap began, or the requests that waited for the added
     /// models went away while it waited for the others to finish.
@@ -444,6 +448,7 @@ struct Dispatch {
 }
 
 struct Generation {
+    temporary: bool,
     inference: ManagedInference,
     /// The context capacity, per-chat ceilings and display profile this
     /// generation launched with.
@@ -456,6 +461,7 @@ impl EngineRoutes {
     fn new(capacity: Arc<GenerationCapacity>, health: Arc<HealthMonitor>) -> Self {
         Self {
             current: Mutex::default(),
+            windows: window::Windows::default(),
             capacity: Mutex::new(capacity),
             health,
             inventory: Mutex::new(Inventory::new()),
@@ -479,6 +485,7 @@ impl EngineRoutes {
     pub fn is_available(&self) -> bool {
         self.current.lock().expect("engine routes mutex").is_some()
             || self.dispatch.probing.load(Ordering::Acquire)
+            || self.windows.switching.load(Ordering::Acquire)
     }
 
     /// A capacity probe holds new turns, goal continuations, agent turns
@@ -533,13 +540,17 @@ impl EngineRoutes {
         *self.dispatch.owners.borrow() == 0 && self.local_activity() == (0, 0)
     }
 
-    /// Resolve once no turn or summary runs and no local inference is
-    /// active or queued.
+    /// A probe owns the controller while draining. Give it back when
+    /// a waiting chat needs a profile switch to finish its turn.
+    fn drain_ready(&self) -> bool {
+        self.is_idle() || self.window_check().is_some()
+    }
+
     async fn idle(&self) {
         let mut owners = self.dispatch.owners.subscribe();
         loop {
             owners.borrow_and_update();
-            if self.is_idle() {
+            if self.drain_ready() {
                 return;
             }
             tokio::select! {
@@ -567,18 +578,21 @@ impl EngineRoutes {
             .lock()
             .expect("engine routes mutex")
             .replace(Generation {
+                temporary: false,
                 inference,
                 capacity,
                 revoked: Cancellation::new(),
                 runs: Arc::default(),
             });
         assert!(replaced.is_none(), "engine generation still published");
+        self.windows.stale.store(false, Ordering::Release);
         // A launch serves every model installed by then.
         self.inventory().clear();
         self.generations.send_modify(|count| *count += 1);
     }
 
     fn revoke(&self) -> Vec<RunId> {
+        self.windows.cancel_pending();
         let affected = {
             let mut routes = self.current.lock().expect("engine routes mutex");
             routes.take().map_or_else(Vec::new, |generation| {
@@ -611,6 +625,36 @@ impl EngineRoutes {
         served.iter().chain(added).cloned().collect()
     }
 
+    /// Capture all local grants from one generation and the same health
+    /// limit that applies to inference on the configured model.
+    pub(crate) fn child_grants(&self, policy: &mut quip_store::AgentPolicy, default: Option<&str>) {
+        // A temporary profile serves one request. It must never change
+        // the default inherited by a child, even during its launch.
+        let capacity = self.capacity();
+        let available = self.is_available();
+        let health = self.health.cap();
+        for model in capacity.models.iter() {
+            let (limits, choices) = capacity.of(&model.id);
+            let model_limit = limits.model_limit.unwrap_or(limits.configured);
+            let grants = if !available {
+                quip_store::ContextGrantTable::Stopped { model_limit }
+            } else {
+                let cap = health.filter(|_| capacity.is_configured(&model.id));
+                choices.child_grants(cap, model_limit)
+            };
+            if policy.context_grants.is_none() || default == Some(&model.id) {
+                policy.context_grants = Some(grants.clone());
+            }
+            policy.context_by_model.insert(model.id.clone(), grants);
+        }
+    }
+
+    /// Only the configured model of the ordinary generation contributes
+    /// to this health record. Use the same cap for selection and dispatch.
+    fn health_cap(&self, capacity: &GenerationCapacity, model: &str) -> Option<u64> {
+        self.health.cap().filter(|_| capacity.is_configured(model))
+    }
+
     /// The per-chat ceilings of `model`: the current generation's, or for a
     /// model only the next generation serves, the next one's.
     pub(crate) fn choices_of(&self, model: &str) -> crate::execution::ContextChoices {
@@ -621,7 +665,10 @@ impl EngineRoutes {
         {
             return next.of(model).1.clone();
         }
-        current.of(model).1.clone()
+        current
+            .of(model)
+            .1
+            .with_health_cap(self.health_cap(&current, model))
     }
 
     /// Note that a turn's saved default model is `model`. One that is not
@@ -680,6 +727,9 @@ impl EngineRoutes {
     /// bound, when the swap takes a request boundary. Only a request that
     /// still waits counts: one whose turn was cancelled does not.
     pub(crate) fn swap_check(&self) -> SwapCheck {
+        if let Some(check) = self.window_check() {
+            return check;
+        }
         let (wanted_since, swap_wait) = {
             let inventory = self.inventory();
             if inventory.added.is_empty()
@@ -884,18 +934,34 @@ impl EngineRoutes {
         // Counts this request among those waiting for the next generation
         // until it stops waiting, also when its turn is cancelled.
         let mut waiter = None;
-        let _transition = loop {
+        let _queued = self.windows.waiting();
+        let (turn, transition) = loop {
+            let turn = self.windows.enter().await;
             // Subscribed before looking, so a generation published in
             // between is not missed.
             let mut generations = self.generations.subscribe();
-            let transition = self.transition.lock().await;
+            let transition = loop {
+                let transition = self.transition.lock().await;
+                if !self.temporary_window() {
+                    break transition;
+                }
+                // The original profile is restored before any other
+                // request receives a route. Keep FIFO order across reload.
+                name_route_wait(TurnWait::Queued { ahead: 0 });
+                drop(transition);
+                self.wanted.notify_one();
+                if generations.changed().await.is_err() {
+                    return None.into();
+                }
+            };
             if let Some(reason) = self.refusal(model) {
                 return Routing::Blocked(reason);
             }
             if !self.waits_for_next(model) {
-                break transition;
+                break (turn, transition);
             }
             drop(transition);
+            drop(turn);
             if waiter.is_none() {
                 waiter = Some(Waiter::enter(self));
                 // The turn says it waits for the model to load, as it does
@@ -908,8 +974,35 @@ impl EngineRoutes {
             }
         };
         drop(waiter);
-        self.route_current(session, run, private, model, requested)
-            .into()
+        if requested == Some(FULL_CONTEXT_TOKENS)
+            && self.offers_full_window(model)
+            && self.capacity().requires_full_window_swap(model)
+        {
+            let answer = self.windows.request(session, run, private, model);
+            drop(transition);
+            name_route_wait(TurnWait::Model);
+            self.wanted.notify_one();
+            return answer.await.unwrap_or_else(|_| None.into());
+        }
+        if requested == Some(FULL_CONTEXT_TOKENS) && !self.serves_full_window(model) {
+            if !self.is_available() {
+                return None.into();
+            }
+            return Routing::Blocked(
+                "The 1M window is unavailable. Run quip probe --full-context or select a smaller context in /model.".into(),
+            );
+        }
+        let mut route = self.route_current(session, run, private, model, requested);
+        // When the current generation already supports 1M, a later
+        // request on another alias could take a slot first. Keep the
+        // ticket with this assignment until release, including cancellation.
+        if let Some(route) = &mut route
+            && route.full_context
+        {
+            let assignment = std::mem::replace(&mut route.assignment, Box::new(()));
+            route.assignment = Box::new((assignment, turn));
+        }
+        route.into()
     }
 
     /// [`Self::routing`], with a refusal as `None`.
@@ -940,7 +1033,10 @@ impl EngineRoutes {
     ) -> Option<InferenceRoute> {
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
-        let route = generation.inference.route_model(session, model)?;
+        let full_context = requested == Some(FULL_CONTEXT_TOKENS);
+        let route = generation
+            .inference
+            .route_window(session, model, full_context)?;
         let health_run = run;
         let run = run.map(|run| {
             generation
@@ -962,12 +1058,14 @@ impl EngineRoutes {
         // below a lower ceiling until the engine launches again. The health
         // record is that model's, measured against its ceiling, so another
         // model's requests neither add to it nor take its cap.
-        let (capacity, choices) = generation.capacity.of(model);
-        let configured = generation.capacity.is_configured(model);
-        let limit = match self.health.cap() {
-            Some(cap) if configured => cap.min(capacity.limit),
-            _ => capacity.limit,
+        let (_, choices) = generation.capacity.of(model);
+        let configured = !generation.temporary && generation.capacity.is_configured(model);
+        let cap = if generation.temporary {
+            None
+        } else {
+            self.health_cap(&generation.capacity, model)
         };
+        let limit = choices.effective(cap);
         let gate: Arc<dyn InferenceGate> = if configured {
             Arc::new(HealthGate {
                 gate: route.gate,
@@ -987,6 +1085,7 @@ impl EngineRoutes {
             context_limit: Some(limit),
             model: None,
             policy: None,
+            full_context,
             larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
@@ -1153,7 +1252,22 @@ impl EngineController {
 
     pub fn exited(&mut self) {
         if let Some(managed) = &mut self.managed {
-            managed.routes.revoke();
+            if managed.routes.temporary_window() {
+                // Keep the window closed to new routes until the regular
+                // engine is restored. Cancel only the interrupted request.
+                if let Some(active) = managed
+                    .routes
+                    .current
+                    .lock()
+                    .expect("engine routes mutex")
+                    .as_ref()
+                {
+                    active.revoked.cancel();
+                }
+                managed.routes.wanted.notify_one();
+            } else {
+                managed.routes.revoke();
+            }
             managed.process = None;
         }
     }
@@ -1236,6 +1350,12 @@ impl EngineController {
         };
         let routes = managed.routes.clone();
         let _transition = routes.transition.lock().await;
+        if routes.window_check().is_some() {
+            routes.windows.switching.store(true, Ordering::Release);
+            let result = managed.switch_window(paths).await;
+            routes.windows.switching.store(false, Ordering::Release);
+            return result;
+        }
         // The requests that made it due may have gone away while the swap
         // waited for the transition.
         if routes.swap_check() == SwapCheck::None
@@ -1470,7 +1590,7 @@ impl Managed {
     }
 
     async fn stop(&mut self, force: bool) -> Result<Vec<RunId>> {
-        if !force && self.routes.local_activity() != (0, 0) {
+        if !force && self.routes.stop_would_interrupt() {
             let wait = self.process.as_ref().and_then(ManagedEngine::gpu_wait);
             return Err(protocol(ErrorCode::Busy, busy(wait.as_deref())).into());
         }
@@ -1497,7 +1617,7 @@ impl Managed {
             Some(process) => process.status().await?,
             None => None,
         };
-        let (active, queued) = self.routes.local_activity();
+        let (active, queued) = self.routes.requested_activity();
         Ok(EngineStatus {
             backend: self.plan.backend(),
             inhibited: self.inhibited,
@@ -1655,6 +1775,7 @@ mod tests {
                 run_id: "run".into(),
                 phase: Some(phase),
                 step,
+                ..ProbeProgress::default()
             }))
         };
         assert_eq!(

@@ -2,7 +2,7 @@ use crate::{
     ExecutionConfig,
     context_page::read_context,
     engine::{
-        EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
+        EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, ManagedLlamaPlan,
         PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, SwapEnd,
         omlx::ManagedOmlxPlan,
         transitions::{self, InventoryWatch, Transition},
@@ -53,6 +53,27 @@ enum ChangeEnd {
     Relaunch(std::result::Result<EngineStatus, ProtocolError>),
     /// A swap to a generation that serves the models installed since.
     Inventory(Result<SwapEnd>),
+}
+
+/// Return true when the stop must run after the interrupted transition.
+/// Refuse before signalling either kind of transition. A waiting chat
+/// still owns its place even while no engine process is published.
+pub(crate) fn hold_engine_stop(
+    force: bool,
+    routes: Option<&EngineRoutes>,
+    probe: Option<&ProbeHandle>,
+) -> std::result::Result<bool, ProtocolError> {
+    if !force && routes.is_some_and(EngineRoutes::stop_would_interrupt) {
+        return Err(protocol(
+            ErrorCode::Busy,
+            "the engine has active or queued inference; use --force to interrupt it",
+        ));
+    }
+    if let Some(handle) = probe {
+        handle.stop(ProbeStop::Inhibit);
+        return Ok(true);
+    }
+    Ok(routes.is_some_and(EngineRoutes::stop_swap))
 }
 
 /// Run `command` as the engine's transition, answering `control` when it
@@ -134,10 +155,14 @@ fn settle_change(
                 ),
                 // The controller's log says why a swap waits.
                 Ok(
-                    SwapEnd::Unchanged | SwapEnd::Deferred | SwapEnd::Stopped | SwapEnd::Reverted,
+                    SwapEnd::Unchanged
+                    | SwapEnd::Deferred
+                    | SwapEnd::Stopped
+                    | SwapEnd::Reverted
+                    | SwapEnd::WindowChanged,
                 ) => {}
                 Err(error) => eprintln!(
-                    "quip: could not start the engine again with the models installed since: \
+                    "quip: could not change the managed engine profile: \
                      {error}. Run `quip engine start` to retry."
                 ),
             }
@@ -568,6 +593,14 @@ async fn serve_inner(
                     // swap. Production stays stopped when the daemon will
                     // stop: a forced stop, or one with no work to refuse it.
                     // A refused stop relaunches it.
+                    if let LifecycleCommand::Prepare { ticket } = &control.command
+                        && !ticket.force
+                        && engine_change.is_some()
+                        && engine_routes.as_deref().is_some_and(EngineRoutes::stop_would_interrupt)
+                    {
+                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the engine has active or queued inference")));
+                        continue;
+                    }
                     let stopping = match &control.command {
                         LifecycleCommand::Prepare { ticket } => {
                             ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
@@ -607,6 +640,21 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = engine_controls.recv() => {
+                    if let EngineRequest::Engine(command @ EngineCommand::Stop { force }) = control.request
+                        && engine_change.is_some()
+                    {
+                        match hold_engine_stop(force, engine_routes.as_deref(), probe.as_ref()) {
+                            Err(error) => {
+                                let _ = control.reply.send(Err(error));
+                                continue;
+                            }
+                            Ok(true) => {
+                                held_stops.push_back((control, command));
+                                continue;
+                            }
+                            Ok(false) => {}
+                        }
+                    }
                     if let Some(handle) = &probe {
                         // A probe answers from its progress; `quip engine
                         // stop` ends it first and then inhibits the engine.
@@ -630,35 +678,16 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
                             }
                             EngineRequest::Capacity(CapacityCommand::Cancel) => {
                                 handle.stop(ProbeStop::Cancel);
                                 Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
                             }
-                            EngineRequest::Engine(EngineCommand::Stop { .. }) => {
-                                handle.stop(ProbeStop::Inhibit);
-                                Err(handle.busy())
-                            }
                             EngineRequest::Engine(_) => Err(handle.busy()),
                         };
-                        let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request else {
-                            let _ = control.reply.send(reply);
-                            continue;
-                        };
-                        // The stop runs once the probe has ended, however
-                        // long its engine takes to stop; the probe leaves
-                        // production stopped and inhibited meanwhile.
-                        held_stops.push_back((control, command));
-                        continue;
-                    }
-                    // `quip engine stop` ends an inventory swap early and
-                    // runs once it has ended.
-                    if let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request
-                        && engine_routes.as_ref().is_some_and(|routes| routes.stop_swap())
-                    {
-                        held_stops.push_back((control, command));
+                        let _ = control.reply.send(reply);
                         continue;
                     }
                     if engine_change.is_some() {
@@ -681,7 +710,7 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
@@ -690,6 +719,16 @@ async fn serve_inner(
                             let begun = match command {
                                 CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
                                 CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::FullContext { start, wait_seconds } => {
+                                    let request = CapacityProbeRequest {
+                                        start,
+                                        wait_seconds,
+                                        full_context: true,
+                                        dry_run: true,
+                                        ..Default::default()
+                                    };
+                                    controller.begin_probe(&paths, request).await
+                                }
                                 CapacityCommand::Status | CapacityCommand::Cancel => unreachable!("matched above"),
                             };
                             match begun {

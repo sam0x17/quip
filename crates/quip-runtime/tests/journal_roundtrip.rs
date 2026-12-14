@@ -552,8 +552,9 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// sections stored as blobs, reads of the nodes after a shown one
 /// (`ReadBranchAfter`), the picker's cards in one request
 /// (`ListSessionCards`) and the chat `quip continue` opens
-/// (`LatestSessionAt`). A client of any protocol
-/// from 3 up to the current one is refused with a mismatch, even for a
+/// (`LatestSessionAt`). Protocol 13 keeps an explicit local 1M window
+/// distinct from automatic sizing. A client of any earlier protocol
+/// from 3 onward is refused with a mismatch, even for a
 /// request every version knows, and a current client reads the catalog,
 /// which is empty without an inference backend. The range and the message
 /// follow `PROTOCOL_VERSION`; the one exact assertion below is the test's
@@ -561,11 +562,25 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    assert_eq!(PROTOCOL_VERSION, 12);
+    assert_eq!(PROTOCOL_VERSION, 13);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
+    // Protocol 12 uses the same wire form for both choices, but understands
+    // the maximum as automatic. Refuse the edit before looking up the chat.
+    let context = |tokens| {
+        ClientAction::SetChatModels(ChatModelUpdate {
+            session_id: SessionId::new(),
+            expected_revision: 0,
+            change: ChatModelChange::Context(tokens),
+        })
+    };
     for version in 3..PROTOCOL_VERSION {
-        for action in [ClientAction::Status, ClientAction::ListChatModels] {
+        for action in [
+            ClientAction::Status,
+            ClientAction::ListChatModels,
+            context(None),
+            context(Some(FULL_CONTEXT_TOKENS)),
+        ] {
             let request_id = CommandId::new();
             let response = bounded(client.exchange(ClientRequest {
                 version,
@@ -586,6 +601,7 @@ async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
             );
         }
     }
+    assert_eq!(last_event(&mut client).await, 0);
     let catalog = ask(&mut client, ClientAction::ListChatModels).await;
     assert!(
         matches!(&catalog, ServerResult::ChatModelCatalog(catalog) if *catalog == ChatModelCatalog::default()),

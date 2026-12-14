@@ -110,6 +110,8 @@ pub struct ExecutionConfig {
     /// What a managed launch applied, for `capacity/applied.json`. Only a
     /// launched generation has one.
     pub(crate) launched: Option<crate::capacity::AppliedCapacity>,
+    /// The configured model passed the separate single-request trial.
+    pub(crate) full_window: bool,
     /// The capacity of each other model a managed generation serves beside
     /// the configured one, whose capacity is `capacity`. Empty while the
     /// engine serves one model.
@@ -309,6 +311,7 @@ impl ExecutionConfig {
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
             launched: None,
+            full_window: false,
             other_capacity: Vec::new(),
             system_tokens: SystemTokenCache::default(),
         };
@@ -516,6 +519,7 @@ impl Supervisor {
             tools.clone(),
             &config,
             &settings,
+            live_settings.clone(),
         ));
         let trust = Arc::new(ProjectTrust::new(paths));
         let external = Arc::new(external::ExternalProviders::with_state(&paths.state));
@@ -937,10 +941,15 @@ impl Supervisor {
             ClientAction::GetChatModels { session_id } => {
                 self.chat_models(session_id, None, control.ephemeral).await
             }
-            ClientAction::ListChatModels => Ok(ServerResult::ChatModelCatalog(
-                self.config
-                    .chat_model_catalog(self.turn_settings().default_model.as_deref()),
-            )),
+            ClientAction::ListChatModels => {
+                let turn = self.turn_settings();
+                Ok(ServerResult::ChatModelCatalog(
+                    self.config.chat_model_catalog(
+                        turn.default_model.as_deref(),
+                        &self.context_choices(&turn),
+                    ),
+                ))
+            }
             ClientAction::CheckProvider {
                 session_id,
                 provider,

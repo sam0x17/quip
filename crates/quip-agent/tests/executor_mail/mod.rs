@@ -44,6 +44,7 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
         let AgentCommandResult::Agent(child_record) = agent_op(
             AgentActor::User,
             AgentCommand::Spawn(Box::new(SpawnAgent {
+                context: None,
                 id: child,
                 parent_id: parent,
                 branch_id: child_branch,
@@ -237,6 +238,7 @@ pub(super) fn child_of(fixture: &Fixture) -> SessionId {
             &AgentRequest {
                 id: CommandId::new(),
                 command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    context: None,
                     id: child,
                     parent_id: fixture.run.session_id,
                     branch_id: BranchId::new(),

@@ -606,6 +606,7 @@ fn record_finished_worktree_child(fixture: &Fixture, root: SessionId) -> (Sessio
     let blobs = quip_store::BlobStore::open(fixture.paths.state.join("blobs")).unwrap();
     let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
     let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
+        context: None,
         id: child,
         parent_id: root,
         branch_id: BranchId::new(),

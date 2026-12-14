@@ -1,0 +1,749 @@
+//! Admission for one managed memory domain. A split llama.cpp copy spans
+//! all its GPUs. Mac aliases share a byte budget, even across model copies.
+//! Reservations cover a single inference call. A caller must release its
+//! reservation before running tools, reading mail or waiting for a child.
+
+use quip_types::SessionId;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+const MAX_SEQUENCES: usize = 16;
+const MAX_BACKFILL: Duration = Duration::from_secs(30);
+const ORPHAN_AFTER: Duration = Duration::from_secs(10);
+
+/// A measured plan, including the memory kept free by the probe.
+#[derive(Clone, Debug)]
+pub enum Plan {
+    /// Usable token capacity on each participating GPU, before the margin.
+    Llama {
+        devices: Vec<u64>,
+        sequences: usize,
+        layout: Layout,
+        host_cache: bool,
+    },
+    /// The byte budget excludes the system reserve and the probe's margin.
+    Mac { bytes: u64, copies: Vec<MacCopy> },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Layout {
+    Unified { margin: u64 },
+    Fixed,
+}
+
+#[derive(Clone, Debug)]
+pub struct MacCopy {
+    pub sequences: usize,
+    pub weights: u64,
+    pub bytes_per_token: u64,
+    pub attention_bytes_per_token: u64,
+    pub bytes_per_row: u64,
+    /// The largest window validated for this copy.
+    pub window: u64,
+    pub store_fixed: Duration,
+    pub store_per_token: Duration,
+}
+
+impl MacCopy {
+    /// oMLX pads every row to the longest. With overlapping dispatches
+    /// attention can grow to a power-of-two rung while the old cache still
+    /// lives. Charge the old half-rung until the batch is gone.
+    pub(crate) fn charge(&self, rows: usize, longest: u64, growth: bool) -> u128 {
+        let n = u128::from(longest);
+        let mut row = n * u128::from(self.bytes_per_token);
+        if growth && rows > 0 {
+            let rung = n.max(8192).next_power_of_two();
+            row = row.saturating_add(
+                (rung + rung / 2 - n).saturating_mul(u128::from(self.attention_bytes_per_token)),
+            );
+        }
+        row.saturating_add(u128::from(self.bytes_per_row))
+            .saturating_mul(rows as u128)
+    }
+
+    fn store_time(&self, tokens: u64) -> Duration {
+        self.store_fixed.saturating_add(
+            self.store_per_token
+                .saturating_mul(u32::try_from(tokens).unwrap_or(u32::MAX)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub root: SessionId,
+    pub session: SessionId,
+    /// Index of the resident model copy. Zero on Linux.
+    pub copy: usize,
+    pub tokens: u64,
+    /// A full-window chat or a retry after pressure may need the domain
+    /// alone. Do not let later requests keep it waiting indefinitely.
+    pub exclusive: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    InvalidPlan,
+    UnknownCopy,
+    ContextOverflow,
+    /// Admission has closed for an engine transition. Re-route after it.
+    Draining,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Activity {
+    pub queued: usize,
+    pub in_flight: usize,
+    pub storing: usize,
+    pub draining: usize,
+    pub orphaned: usize,
+}
+
+impl Activity {
+    /// A restart is itself a way to clear orphaned backend reservations.
+    pub fn drained(self) -> bool {
+        self.queued + self.in_flight + self.storing + self.draining == 0
+    }
+}
+
+/// For backend cleanup. The ticket fences replies from an earlier poll
+/// after a slot has been reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Drain {
+    ticket: u64,
+    pub copy: usize,
+    pub slot: usize,
+    pub orphaned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Cache {
+    session: Option<SessionId>,
+    tokens: u64,
+    last_used: u64,
+}
+
+struct CopyState {
+    resident: bool,
+    slots: Vec<Cache>,
+}
+
+#[derive(Clone, Copy)]
+struct Order {
+    ticket: u64,
+    since: Instant,
+    request: Request,
+}
+
+struct Waiting {
+    order: Order,
+    ready: oneshot::Sender<Result<usize, Refusal>>,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Reserved,
+    Streaming,
+    Draining(Instant),
+    Orphaned,
+    Storing(Instant),
+}
+
+struct Row {
+    order: Order,
+    slot: usize,
+    phase: Phase,
+    overlap: bool,
+    growth: bool,
+}
+
+struct State {
+    plan: Plan,
+    copies: Vec<CopyState>,
+    next: u64,
+    accepting: bool,
+    waiting: BTreeMap<u64, Waiting>,
+    rows: BTreeMap<u64, Row>,
+}
+
+impl Plan {
+    fn validate(&self) -> Result<Vec<CopyState>, Refusal> {
+        let copy = |n| {
+            if !(1..=MAX_SEQUENCES).contains(&n) {
+                return Err(Refusal::InvalidPlan);
+            }
+            Ok(CopyState {
+                resident: false,
+                slots: vec![Cache::default(); n],
+            })
+        };
+        match self {
+            Self::Llama {
+                devices,
+                sequences,
+                layout,
+                ..
+            } => {
+                let pool = devices.iter().min().copied().unwrap_or(0);
+                let state = copy(*sequences)?;
+                let usable = match layout {
+                    Layout::Unified { margin } => pool.saturating_sub(*margin),
+                    Layout::Fixed => pool / *sequences as u64,
+                };
+                if usable == 0 {
+                    return Err(Refusal::InvalidPlan);
+                }
+                Ok(vec![state])
+            }
+            Self::Mac { bytes, copies } if !copies.is_empty() => copies
+                .iter()
+                .map(|model| {
+                    if model.window == 0
+                        || model.window > u64::from(u32::MAX)
+                        || model.bytes_per_token == 0
+                        || model.attention_bytes_per_token > model.bytes_per_token
+                        || model.weights >= *bytes
+                        || model.charge(1, model.window, false) > u128::from(bytes - model.weights)
+                    {
+                        return Err(Refusal::InvalidPlan);
+                    }
+                    copy(model.sequences)
+                })
+                .collect(),
+            Self::Mac { .. } => Err(Refusal::InvalidPlan),
+        }
+    }
+
+    fn window(&self, copy: usize) -> Option<u64> {
+        match self {
+            Self::Llama {
+                devices,
+                sequences,
+                layout,
+                ..
+            } if copy == 0 => {
+                let pool = *devices.iter().min()?;
+                Some(match layout {
+                    Layout::Unified { margin } => pool.saturating_sub(*margin),
+                    Layout::Fixed => pool / *sequences as u64,
+                })
+            }
+            Self::Mac { copies, .. } => copies.get(copy).map(|model| model.window),
+            _ => None,
+        }
+    }
+}
+
+impl State {
+    fn validate(&self, request: Request) -> Result<(), Refusal> {
+        if !self.accepting {
+            return Err(Refusal::Draining);
+        }
+        let window = self.plan.window(request.copy).ok_or(Refusal::UnknownCopy)?;
+        if request.tokens == 0 || request.tokens > window {
+            return Err(Refusal::ContextOverflow);
+        }
+        Ok(())
+    }
+
+    /// Price the *resulting* batch, including all existing rows whose
+    /// padding would grow. Storing rows hold their own linear cache cost.
+    fn fits(&self, request: Request) -> bool {
+        if (request.exclusive && !self.rows.is_empty())
+            || self.rows.values().any(|row| row.order.request.exclusive)
+        {
+            return false;
+        }
+        match &self.plan {
+            Plan::Llama {
+                layout: Layout::Fixed,
+                ..
+            } => true,
+            Plan::Llama {
+                layout: Layout::Unified { .. },
+                ..
+            } => {
+                let Some(limit) = self.plan.window(0) else {
+                    return false;
+                };
+                self.rows
+                    .values()
+                    .try_fold(limit - request.tokens, |free, row| {
+                        free.checked_sub(row.order.request.tokens)
+                    })
+                    .is_some()
+            }
+            Plan::Mac { bytes, copies } => {
+                let mut free = u128::from(*bytes);
+                for (index, model) in copies.iter().enumerate() {
+                    let here = request.copy == index;
+                    if !here
+                        && !self.copies[index].resident
+                        && !self
+                            .rows
+                            .values()
+                            .any(|row| row.order.request.copy == index)
+                    {
+                        continue;
+                    }
+                    let mut cost = u128::from(model.weights);
+                    let mut longest = if here { request.tokens } else { 0 };
+                    let mut rows = usize::from(here);
+                    let mut growth = here && !self.rows.is_empty();
+                    for row in self
+                        .rows
+                        .values()
+                        .filter(|row| row.order.request.copy == index)
+                    {
+                        let tokens = row.order.request.tokens;
+                        if matches!(row.phase, Phase::Storing(_)) {
+                            cost = cost.saturating_add(
+                                u128::from(tokens) * u128::from(model.bytes_per_token),
+                            );
+                        } else {
+                            rows += 1;
+                            longest = longest.max(tokens);
+                            growth |= row.growth;
+                        }
+                    }
+                    let charge = cost.saturating_add(model.charge(rows, longest, growth));
+                    let Some(left) = free.checked_sub(charge) else {
+                        return false;
+                    };
+                    free = left;
+                }
+                true
+            }
+        }
+    }
+
+    fn slot(&self, request: Request) -> Option<usize> {
+        let slots = &self.copies[request.copy].slots;
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| {
+                !self
+                    .rows
+                    .values()
+                    .any(|row| row.order.request.copy == request.copy && row.slot == *slot)
+            })
+            .min_by_key(|(slot, cache)| {
+                let order = if request.root == request.session {
+                    slots.len() - slot
+                } else {
+                    *slot
+                };
+                (
+                    cache.session != Some(request.session),
+                    cache.tokens > 0,
+                    cache.last_used,
+                    order,
+                )
+            })
+            .map(|(slot, _)| slot)
+    }
+
+    fn next_grant(&self, now: Instant) -> Option<(u64, usize)> {
+        let mut candidates: Vec<_> = self.waiting.values().map(|wait| wait.order).collect();
+        // An exclusive request is a queue barrier. Earlier callers keep
+        // their places even if another root has fewer active reservations.
+        // Freeze the prefix before sorting by root. A later root with
+        // no running request must not bypass a timed-out sibling.
+        if let Some(index) = candidates.iter().position(|order| {
+            order.request.exclusive || now.saturating_duration_since(order.since) >= MAX_BACKFILL
+        }) {
+            candidates.truncate(index.max(1));
+        }
+        candidates.sort_by_key(|order| {
+            let active = self
+                .rows
+                .values()
+                .filter(|row| row.order.request.root == order.request.root)
+                .count();
+            (active, order.ticket)
+        });
+        for order in candidates {
+            if let Some(slot) = self.slot(order.request)
+                && self.fits(order.request)
+            {
+                return Some((order.ticket, slot));
+            }
+        }
+        None
+    }
+
+    fn grant(&mut self, now: Instant) {
+        while let Some((ticket, slot)) = self.next_grant(now) {
+            let wait = self.waiting.remove(&ticket).expect("selected waiter");
+            let index = wait.order.request.copy;
+            let growth = !self.rows.is_empty();
+            if wait.ready.send(Ok(slot)).is_err() {
+                continue;
+            }
+            for row in self.rows.values_mut() {
+                row.growth |= row.order.request.copy == index;
+            }
+            self.rows.insert(
+                ticket,
+                Row {
+                    order: wait.order,
+                    slot,
+                    phase: Phase::Reserved,
+                    overlap: false,
+                    growth,
+                },
+            );
+        }
+    }
+
+    fn enqueue(&mut self, order: Order) -> oneshot::Receiver<Result<usize, Refusal>> {
+        let (ready, receive) = oneshot::channel();
+        self.waiting.insert(order.ticket, Waiting { order, ready });
+        self.grant(Instant::now());
+        receive
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.rows.retain(|_, row| {
+            match row.phase {
+                Phase::Storing(until) if until <= now => return false,
+                Phase::Draining(since) if now.saturating_duration_since(since) >= ORPHAN_AFTER => {
+                    row.phase = Phase::Orphaned
+                }
+                _ => {}
+            }
+            true
+        });
+        self.grant(now);
+    }
+}
+
+/// One ledger per backend generation and memory domain.
+#[derive(Clone)]
+pub struct Ledger(Arc<Mutex<State>>);
+
+impl Ledger {
+    pub fn new(plan: Plan) -> Result<Self, Refusal> {
+        let copies = plan.validate()?;
+        Ok(Self(Arc::new(Mutex::new(State {
+            plan,
+            copies,
+            next: 0,
+            accepting: true,
+            waiting: BTreeMap::new(),
+            rows: BTreeMap::new(),
+        }))))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn activity(&self) -> Activity {
+        let mut state = self.lock();
+        state.expire(Instant::now());
+        let mut activity = Activity {
+            queued: state.waiting.len(),
+            ..Default::default()
+        };
+        for row in state.rows.values() {
+            match row.phase {
+                Phase::Reserved | Phase::Streaming => activity.in_flight += 1,
+                Phase::Storing(_) => activity.storing += 1,
+                Phase::Draining(_) => activity.draining += 1,
+                Phase::Orphaned => activity.orphaned += 1,
+            }
+        }
+        activity
+    }
+
+    /// First stop admission, then let accepted streams finish. Waiting
+    /// callers re-route on the replacement generation with no tokens held.
+    pub fn close(&self) {
+        let mut state = self.lock();
+        state.accepting = false;
+        for (_, waiter) in std::mem::take(&mut state.waiting) {
+            let _ = waiter.ready.send(Err(Refusal::Draining));
+        }
+    }
+
+    /// Update an idle slot after reading the backend's prompt cache size.
+    /// A reply for a different chat cannot invalidate an active binding.
+    pub fn cached(&self, slot: usize, session: SessionId, tokens: u64) {
+        let mut state = self.lock();
+        if matches!(state.plan, Plan::Llama { .. })
+            && !state.rows.values().any(|row| row.slot == slot)
+            && let Some(cache) = state.copies[0].slots.get_mut(slot)
+            && cache.session == Some(session)
+        {
+            cache.tokens = tokens;
+            if tokens == 0 {
+                cache.session = None;
+            }
+        }
+    }
+
+    /// Call only after the backend confirmed that this alias was unloaded.
+    pub fn unloaded(&self, copy: usize) -> bool {
+        let mut state = self.lock();
+        if copy >= state.copies.len()
+            || state
+                .rows
+                .values()
+                .any(|row| row.order.request.copy == copy)
+        {
+            return false;
+        }
+        state.copies[copy].resident = false;
+        state.copies[copy].slots.fill(Cache::default());
+        state.grant(Instant::now());
+        true
+    }
+
+    pub fn drains(&self) -> Vec<Drain> {
+        let mut state = self.lock();
+        state.expire(Instant::now());
+        state
+            .rows
+            .iter()
+            .filter_map(|(&ticket, row)| {
+                matches!(row.phase, Phase::Draining(_) | Phase::Orphaned).then_some(Drain {
+                    ticket,
+                    copy: row.order.request.copy,
+                    slot: row.slot,
+                    orphaned: matches!(row.phase, Phase::Orphaned),
+                })
+            })
+            .collect()
+    }
+
+    pub fn confirm_idle(&self, drain: Drain) {
+        let mut state = self.lock();
+        if state.rows.get(&drain.ticket).is_some_and(|row| {
+            row.slot == drain.slot
+                && row.order.request.copy == drain.copy
+                && matches!(row.phase, Phase::Draining(_) | Phase::Orphaned)
+        }) {
+            state.rows.remove(&drain.ticket);
+            state.grant(Instant::now());
+        }
+    }
+
+    pub async fn acquire(&self, request: Request) -> Result<Reservation, Refusal> {
+        let (order, receive) = {
+            let mut state = self.lock();
+            state.validate(request)?;
+            let now = Instant::now();
+            state.expire(now);
+            let order = Order {
+                ticket: state.next,
+                since: now,
+                request,
+            };
+            state.next = state.next.checked_add(1).expect("ticket space");
+            (order, state.enqueue(order))
+        };
+        Reservation::wait(self.clone(), order, receive).await
+    }
+}
+
+/// The guard exists before the first await. Dropping an unanswered wait
+/// and dropping a grant its task has not polled yet both give room back.
+pub struct Reservation {
+    ledger: Ledger,
+    order: Order,
+    slot: usize,
+}
+
+impl Reservation {
+    async fn wait(
+        ledger: Ledger,
+        order: Order,
+        receive: oneshot::Receiver<Result<usize, Refusal>>,
+    ) -> Result<Self, Refusal> {
+        let mut held = Self {
+            ledger,
+            order,
+            slot: 0,
+        };
+        held.slot = receive.await.map_err(|_| Refusal::Draining)??;
+        Ok(held)
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn overlapped(&self) -> bool {
+        self.ledger.lock().rows[&self.order.ticket].overlap
+    }
+
+    /// Before sending any model bytes, adjust for the measured count.
+    /// Growth that needs more space releases the old reservation and waits
+    /// with its original ticket. Two growers cannot deadlock each other.
+    pub async fn settle(mut self, tokens: u64) -> Result<Self, Refusal> {
+        let ticket = self.order.ticket;
+        let receive = {
+            let mut state = self.ledger.lock();
+            self.order.request.tokens = tokens;
+            state.validate(self.order.request)?;
+            let row = state.rows.get_mut(&ticket).expect("held reservation");
+            assert!(matches!(row.phase, Phase::Reserved));
+            if tokens <= row.order.request.tokens {
+                row.order = self.order;
+                state.grant(Instant::now());
+                None
+            } else {
+                state.rows.remove(&ticket);
+                Some(state.enqueue(self.order))
+            }
+        };
+        if let Some(receive) = receive {
+            self.slot = receive.await.map_err(|_| Refusal::Draining)??;
+        }
+        Ok(self)
+    }
+
+    /// Retry a terminal pool error with the original queue position.
+    /// Only a completed backend response can free the slot this way.
+    /// A cancelled stream instead drains through Drop.
+    pub async fn retry(mut self, exclusive: bool) -> Result<Self, Refusal> {
+        let receive = {
+            let mut state = self.ledger.lock();
+            let ticket = self.order.ticket;
+            self.order.request.exclusive |= exclusive;
+            state.validate(self.order.request)?;
+            let row = state.rows.remove(&ticket).expect("held reservation");
+            debug_assert!(matches!(row.phase, Phase::Streaming));
+            state.copies[self.order.request.copy].slots[self.slot] = Cache::default();
+            state.enqueue(self.order)
+        };
+        self.slot = receive.await.map_err(|_| Refusal::Draining)??;
+        Ok(self)
+    }
+
+    /// A dropped stream now has to drain. Until dispatch cancellation
+    /// releases its reservation immediately.
+    pub fn dispatched(&mut self) {
+        let mut state = self.ledger.lock();
+        state.copies[self.order.request.copy].resident = true;
+        // Reservations awaiting a count haven't sent any model bytes.
+        // Only dispatched work can explain a pressure error. Preserve the
+        // overlap on both streams even after one has left the ledger.
+        let mut overlap = false;
+        for row in state.rows.values_mut() {
+            if !matches!(row.phase, Phase::Reserved) {
+                row.overlap = true;
+                overlap = true;
+            }
+        }
+        let row = state
+            .rows
+            .get_mut(&self.order.ticket)
+            .expect("held reservation");
+        debug_assert!(matches!(row.phase, Phase::Reserved));
+        row.phase = Phase::Streaming;
+        row.overlap = overlap;
+        if matches!(
+            state.plan,
+            Plan::Llama {
+                host_cache: true,
+                layout: Layout::Unified { .. },
+                ..
+            }
+        ) {
+            let copy = self.order.request.copy;
+            for slot in 0..state.copies[copy].slots.len() {
+                if !state.rows.values().any(|row| row.slot == slot) {
+                    state.copies[copy].slots[slot] = Cache::default();
+                }
+            }
+        }
+    }
+
+    /// A completed response can leave a prompt cache in the slot. The
+    /// backend's reported token count also covers eviction of that cache.
+    pub fn finish(self, cached_tokens: u64) {
+        let mut state = self.ledger.lock();
+        let request = self.order.request;
+        let copy = request.copy;
+        let slot = self.slot;
+        let ticket = self.order.ticket;
+        let now = Instant::now();
+        let store = match &state.plan {
+            Plan::Mac { copies, .. } if copies[copy].sequences > 1 => {
+                Some(copies[copy].store_time(request.tokens))
+            }
+            _ => None,
+        };
+        if let Some(duration) = store {
+            // A single cache writer serializes simultaneous completions.
+            let start = state
+                .rows
+                .values()
+                .filter_map(|row| match row.phase {
+                    Phase::Storing(end) => Some(end),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(now)
+                .max(now);
+            let Some(until) = start.checked_add(duration) else {
+                // A nonsensical bound cannot justify releasing live memory.
+                state.rows.get_mut(&ticket).expect("held reservation").phase = Phase::Orphaned;
+                return;
+            };
+            state.rows.get_mut(&ticket).expect("held reservation").phase = Phase::Storing(until);
+            let ledger = Arc::downgrade(&self.ledger.0);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(until.into()).await;
+                if let Some(ledger) = ledger.upgrade() {
+                    Ledger(ledger).lock().expire(Instant::now());
+                }
+            });
+        } else {
+            state.copies[copy].slots[slot] = Cache {
+                session: (cached_tokens > 0).then_some(request.session),
+                tokens: cached_tokens,
+                last_used: ticket,
+            };
+            state.rows.remove(&ticket);
+        }
+        state.grant(now);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut state = self.ledger.lock();
+        let ticket = self.order.ticket;
+        state.waiting.remove(&ticket);
+        let copy = self.order.request.copy;
+        let single = state.copies[copy].slots.len() == 1;
+        let now = Instant::now();
+        if let Some(row) = state.rows.get_mut(&ticket) {
+            match row.phase {
+                Phase::Streaming if !single => {
+                    row.phase = Phase::Draining(now);
+                    state.copies[copy].slots[self.slot] = Cache::default();
+                }
+                Phase::Streaming | Phase::Reserved => {
+                    if matches!(row.phase, Phase::Streaming) {
+                        state.copies[copy].slots[self.slot] = Cache::default();
+                    }
+                    state.rows.remove(&ticket);
+                }
+                _ => {}
+            }
+        }
+        state.grant(now);
+    }
+}
+
+#[cfg(test)]
+mod tests;

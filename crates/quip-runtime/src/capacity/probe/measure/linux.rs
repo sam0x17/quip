@@ -11,7 +11,7 @@ use crate::capacity::{
     OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, ProbeAlternative,
     ProbeConditions, ProbeDevice, ProbeDeviceMemory, ProbeMeasurements, ProbeStep, ProbeStepKind,
     ProbeStepOutcome, QuantizationCandidate, VramFit, grouped,
-    host::eligibility::and_list,
+    host::{LinuxRoot, eligibility::and_list, linux::CgroupLimit},
     plan::{
         GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances,
         split::{LayerLayout, PipelineMode},
@@ -140,12 +140,102 @@ pub(super) fn validation_failure(mut message: String, steps: &[ProbeStep]) -> St
     message
 }
 
+/// Host floor shared by the trial and each real worker load. Assume the
+/// entire model, cache and compute buffers might need host memory.
+pub(crate) fn full_window_host_bytes(
+    files: u64,
+    overhead: u64,
+    split: bool,
+    cpu_projector: bool,
+) -> Result<u64, &'static str> {
+    use crate::capacity::plan::split::PipelineMode;
+    use crate::capacity::probe::contract::LINUX_ABORT_AVAILABLE_KIB;
+    if files == 0 {
+        return Err("The 1M window needs verified model file sizes.");
+    }
+    // A partial fit cannot force pipeline parallelism off. Budget the
+    // pinned graph inputs for all four copies on a split, just as the
+    // loader does, even when the ordinary preset turns it off.
+    let pipeline = if split {
+        PipelineMode::On
+    } else {
+        PipelineMode::Off
+    };
+    let required = files
+        .checked_add(overhead)
+        .and_then(|total| total.checked_add(pipeline.host_bytes(quip_types::FULL_CONTEXT_TOKENS)))
+        .and_then(|total| total.checked_add(LINUX_ABORT_AVAILABLE_KIB * 1024))
+        .ok_or("The 1M host memory estimate is too large.")?;
+    // Keep the CPU projector screen's host and cgroup floor, including
+    // staging room. Never reduce a larger model estimate to this floor.
+    Ok(if cpu_projector {
+        required.max(71_680 * MIB)
+    } else {
+        required
+    })
+}
+
+pub(crate) fn check_full_window_memory(
+    required: u64,
+    available_kib: Option<u64>,
+) -> Result<(), String> {
+    let available = available_kib
+        .and_then(|value| value.checked_mul(1024))
+        .ok_or("The 1M window needs a valid MemAvailable reading.")?;
+    if available < required {
+        return Err(format!(
+            "The 1M window needs at least {} MiB of available host memory including the 8 GiB reserve. Only {} MiB are available",
+            required.div_ceil(MIB),
+            available / MIB
+        ));
+    }
+    Ok(())
+}
+
+/// The trial router inherits the probe's cgroup. Each production worker
+/// inherits the running router's group, which may have changed since launch.
+pub(crate) async fn admit_full_window_load(
+    required: u64,
+    available_kib: Option<u64>,
+    root: &LinuxRoot,
+    pid: u32,
+) -> Result<(), String> {
+    check_full_window_memory(required, available_kib)?;
+    let root = root.clone();
+    let room = tokio::task::spawn_blocking(move || root.cgroup_headroom(pid))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("The 1M window needs readable Linux cgroup memory limits and usage.")?;
+    if let CgroupLimit::Bytes(available) = room
+        && available < required
+    {
+        return Err(format!(
+            "The 1M window needs at least {} MiB including the 8 GiB reserve. The Linux cgroup has only {} MiB available.",
+            required.div_ceil(MIB),
+            available / MIB
+        ));
+    }
+    Ok(())
+}
+
+/// Preserve the lowest sampled headroom separately from idle and post-load
+/// memory. A worker can use more during warmup or prefill.
+fn record_headroom(step: &mut ProbeStep, watch: &LinuxWatch) {
+    let summary = watch.summary();
+    step.min_gpu_free_bytes = watch
+        .min_device_free_mib()
+        .map(|mib| mib.saturating_mul(MIB));
+    step.min_host_available_bytes = summary.available_kib.map(|s| s.min.saturating_mul(1024));
+}
+
 /// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
 pub struct LinuxMeasurement<E: ProbeEngines, S> {
     engines: E,
     sampler: Arc<Mutex<S>>,
     clock: Arc<dyn Clock>,
     inputs: LinuxProbeInputs,
+    pub(super) linux: LinuxRoot,
     state: LinuxState<E::Session>,
 }
 
@@ -200,6 +290,7 @@ where
             sampler: Arc::new(Mutex::new(sampler)),
             clock,
             inputs,
+            linux: LinuxRoot::system(),
             state: LinuxState::new(),
         }
     }
@@ -266,7 +357,8 @@ where
     }
 
     fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
-        self.state.progress = (self.state.progress + 1).min(self.steps());
+        let steps = if cx.full_context { 3 } else { self.steps() };
+        self.state.progress = (self.state.progress + 1).min(steps);
         self.update_progress(cx, detail, eta);
     }
 
@@ -278,7 +370,7 @@ where
     ) {
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
-            steps: self.steps(),
+            steps: if cx.full_context { 3 } else { self.steps() },
             detail,
             eta,
             notice: self.state.notice.take(),
@@ -343,6 +435,7 @@ where
                 instances: 1,
                 ple_ssd_offload: false,
                 partial_offload: partial,
+                kv_cache: cx.kv_cache,
             })
             .await
             .map_err(|error| refused_start(error, self.gpus()))?;
@@ -354,8 +447,14 @@ where
 
         let baseline = stepper.sample().await;
         let meter = LoadMeter::start(prediction, baseline.clone());
-        // A load is judged by the free memory it leaves, after it.
-        let mut watch = LinuxWatch::new(LinuxContract { reserve_mib: 0 }, baseline);
+        // The ordinary search judges the free memory left after a load.
+        // A 1M trial must keep the reserve through loading and warmup too.
+        let contract = if cx.full_context {
+            LinuxContract::V1
+        } else {
+            LinuxContract { reserve_mib: 0 }
+        };
+        let mut watch = LinuxWatch::new(contract, baseline);
         let Some(session) = self.state.session.as_mut() else {
             return Ok(LinuxLoad::Failed);
         };
@@ -412,8 +511,36 @@ where
                 }
                 let verdict = placement.verdict;
                 step.placement = Some(placement);
+                if cx.full_context {
+                    record_headroom(&mut step, &watch);
+                    step.effective_context_tokens = loaded.effective_context_tokens;
+                    if loaded.effective_context_tokens != Some(context) {
+                        let actual = match loaded.effective_context_tokens {
+                            Some(n) => format!("{} tokens", grouped(n)),
+                            None => "no context size".into(),
+                        };
+                        return Err(End::Failed(format!(
+                            "The llama.cpp worker reported {actual}. The 1M trial needs {} tokens including room for a 32,768-token reply.",
+                            grouped(context)
+                        )));
+                    }
+                }
+                if partial
+                    && cx.full_context
+                    && readings
+                        .iter()
+                        .any(|(free, _)| free.is_none_or(|free| free < GPU_RESERVE_BYTES))
+                {
+                    step.outcome = ProbeStepOutcome::Error;
+                    step.detail =
+                        Some("The 1M trial could not confirm 1,024 MiB of free GPU memory.".into());
+                    self.state.steps.push(step);
+                    self.stop_engine(cx).await;
+                    return Ok(LinuxLoad::Failed);
+                }
                 if partial {
                     // Placement is what this step measures, not a failure.
+                    step.prefill_tokens_per_second = rate(prefill_rate(&loaded.warmup));
                     step.first_token_ms = loaded.warmup.first_token.map(millis);
                     step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
                     self.state.steps.push(step);
@@ -546,20 +673,39 @@ where
     /// Validate the running load at `context`: a prompt of `C - 1,024`
     /// tokens that recalls the markers, meets this load's decode floor
     /// and keeps the reserve throughout.
+    /// The separate 1M trial measures a short natural reply. Its rate
+    /// is recorded but cannot be compared to a fixed-length benchmark.
     async fn validate(
         &mut self,
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
         context: u64,
     ) -> Result<bool, End> {
-        let prompt = context - VALIDATION_MARGIN_TOKENS;
-        // The qualified pair prefilled about 4,200 tokens/s near its ceiling.
-        let prefill = if self.state.decode == decode::Rule::Split {
-            4_200.0
+        let prompt = if cx.full_context {
+            quip_types::FULL_CONTEXT_MAX_INPUT
         } else {
-            7_000.0
+            context - VALIDATION_MARGIN_TOKENS
         };
-        let eta = Duration::from_secs_f64(prompt as f64 / prefill + 10.0);
+        // CPU placement can make the GPU-only prefill estimate several
+        // times too fast. Use the fitted worker's own warmup for this
+        // trial. An unmeasured worker has no useful time estimate.
+        let prefill = if cx.full_context {
+            self.state
+                .steps
+                .last()
+                .filter(|step| step.kind == ProbeStepKind::Load)
+                .and_then(|step| step.prefill_tokens_per_second)
+                .filter(|speed| *speed > 0)
+        } else if self.state.decode == decode::Rule::Split {
+            Some(4_200)
+        } else {
+            Some(7_000)
+        };
+        // A CPU-heavy warmup can be much slower than the sustained
+        // prefill. Omit estimates beyond the trial's hard deadline.
+        let eta = prefill
+            .map(|speed| Duration::from_secs_f64(prompt as f64 / f64::from(speed) + 10.0))
+            .filter(|eta| !cx.full_context || *eta <= stepper.budget.remaining());
         let validating = format!("Validating {} tokens", grouped(context));
         if let Some((step, retry)) = self
             .state
@@ -570,11 +716,7 @@ where
             if !retry {
                 return Ok(false);
             }
-            self.progress(
-                cx,
-                "Retrying short recall with fresh markers".into(),
-                Some(eta),
-            );
+            self.progress(cx, "Retrying short recall with fresh markers".into(), eta);
             let Some((mut step, answer)) = self
                 .validation_request(stepper, cx, context, ProbeStepKind::Calibrate, 0)
                 .await?
@@ -587,9 +729,9 @@ where
                 return Ok(false);
             }
             self.state.shallow = Some(answer);
-            self.update_progress(cx, validating, Some(eta));
+            self.update_progress(cx, validating, eta);
         } else {
-            self.progress(cx, validating, Some(eta));
+            self.progress(cx, validating, eta);
         }
 
         for attempt in 0..2 {
@@ -607,15 +749,18 @@ where
                     self.update_progress(
                         cx,
                         format!("Retrying recall at {} tokens", grouped(context)),
-                        Some(eta),
+                        eta,
                     );
                 }
                 continue;
             }
-            let holds =
-                self.state
-                    .decode
-                    .check(&mut step, self.state.shallow.as_ref(), &answer, context);
+            let holds = cx.full_context
+                || self.state.decode.check(
+                    &mut step,
+                    self.state.shallow.as_ref(),
+                    &answer,
+                    context,
+                );
             self.state.steps.push(step);
             return Ok(holds);
         }
@@ -636,7 +781,12 @@ where
         let Some(session) = self.state.session.as_mut() else {
             return Ok(None);
         };
-        let stepped = stepper.step(&mut watch, session.ask(prompt)).await;
+        let mode = if cx.full_context {
+            super::RecallMode::FullContext
+        } else {
+            super::RecallMode::Benchmark
+        };
+        let stepped = stepper.step(&mut watch, session.ask(prompt, mode)).await;
         let mut step = ProbeStep::new(kind, ProbeStepOutcome::Passed);
         step.context_tokens = Some(context);
         step.prompt_tokens = (prompt != 0).then_some(prompt);
@@ -644,6 +794,10 @@ where
         match stepped {
             Stepped::Done(Ok(answer)) => {
                 record_answer(&mut step, &answer);
+                if cx.full_context {
+                    record_headroom(&mut step, &watch);
+                    step.full_context = Some(super::full_context_usage(&answer)?);
+                }
                 Ok(Some((step, answer)))
             }
             Stepped::Done(Err(error)) => {
@@ -685,7 +839,7 @@ where
     }
 
     /// With `--allow-partial-offload`, load the context above the
-    /// full-offload `ceiling` that [`partial_offload_context`] names with
+    /// full-offload `ceiling` that `partial_offload_context` names with
     /// llama.cpp's fit and validate it as the ceiling was. The result is an
     /// alternative the receipt does not apply; whatever stops the step
     /// other than a cancel is said in it instead of ending the run, whose
@@ -825,6 +979,66 @@ where
         }
         self.state.free_idle = free_idle;
 
+        if cx.full_context {
+            // The explicit trial is independent of the normal VRAM search.
+            // A smaller load cannot qualify this request.
+            let context = quip_types::FULL_CONTEXT_TOKENS;
+            if self.inputs.model_limit < context {
+                return Err(End::Failed(
+                    "This model cannot serve a 1,048,576-token window.".into(),
+                ));
+            }
+            if cx.kv_cache == crate::capacity::elastic::KvCache::Q8 && !self.inputs.qualified_gpu {
+                return Err(End::Failed(
+                    "The q8_0 full-context trial needs a qualified GPU.".into(),
+                ));
+            }
+            let required = full_window_host_bytes(
+                self.inputs.prediction.file_bytes,
+                self.inputs.model.overhead.bytes(context),
+                gpus > 1,
+                crate::engine::llama::cpu_projector_trial(&cx.profile.model, cx.kv_cache),
+            )
+            .map_err(|reason| End::Failed(reason.into()))?;
+            admit_full_window_load(
+                required,
+                stepper.sample().await.available_kib(),
+                &self.linux,
+                std::process::id(),
+            )
+            .await
+            .map_err(End::Failed)?;
+            let load = self
+                .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
+                .await?;
+            if !matches!(load, LinuxLoad::Measured(_))
+                || !self.validate(stepper, cx, context).await?
+            {
+                let detail = self
+                    .state
+                    .steps
+                    .last()
+                    .and_then(|s| s.detail.as_deref())
+                    .unwrap_or("load or recall failed");
+                return Err(End::Failed(format!("The 1M trial failed. {detail}")));
+            }
+            // A completed answer can win the select before the next
+            // budget tick. Never qualify an answer past the hard limit.
+            if stepper.budget.exhausted() {
+                return Err(End::OutOfTime);
+            }
+            // The fit determines actual placement. Keep measured memory
+            // per GPU, without claiming the ordinary preset's layer split.
+            return Ok(ProbeResult::full_context(
+                false,
+                Some(self.inputs.quantization.clone()),
+                std::mem::take(&mut self.state.steps),
+                ProbeConditions {
+                    gpu_free_bytes: (gpus == 1).then_some(self.state.free_idle[0]),
+                    ..Default::default()
+                },
+            ));
+        }
         let inputs = LinuxSearchInputs {
             model: self.inputs.model,
             model_limit: self.inputs.model_limit,
@@ -1123,11 +1337,13 @@ where
         // An engine left by a run that was dropped mid-way stops first.
         self.stop_engine(cx).await;
         self.state = LinuxState::new();
-        let stepper = Stepper::new(
-            Arc::clone(&self.sampler),
-            cx.cancel.clone(),
-            TimeBudget::linux_on(Arc::clone(&self.clock), self.gpus()),
-        );
+        let clock = Arc::clone(&self.clock);
+        let budget = if cx.full_context {
+            TimeBudget::linux_full_context(clock)
+        } else {
+            TimeBudget::linux_on(clock, self.gpus())
+        };
+        let stepper = Stepper::new(Arc::clone(&self.sampler), cx.cancel.clone(), budget);
         let result = self.run(&stepper, cx).await;
         self.stop_engine(cx).await;
         stepper.watch(Watched::default());

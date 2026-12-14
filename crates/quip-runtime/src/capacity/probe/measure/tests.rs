@@ -278,13 +278,18 @@ impl ProbeSession for MacSession {
             warmup: answer(11_264, true, script.prefill, script.decode),
             guard_ceiling_bytes: Some(99 * GIB),
             worker_pid: None,
+            effective_context_tokens: None,
             placement: None,
             device_memory: Vec::new(),
             host_compute: None,
         })
     }
 
-    async fn ask(&mut self, prompt: u64) -> Result<Answer, OracleError> {
+    async fn ask(&mut self, prompt: u64, mode: super::RecallMode) -> Result<Answer, OracleError> {
+        assert_eq!(
+            mode == super::RecallMode::FullContext,
+            prompt == quip_types::FULL_CONTEXT_MAX_INPUT
+        );
         let (twist, clock, cancel) = {
             let mut world = lock(&self.0);
             world.asks.push(prompt);
@@ -379,6 +384,7 @@ struct LinuxScript {
     idle_free_mib: u64,
     /// The worker's real VRAM as a share of the planning prediction.
     truth_percent: u64,
+    spilled_prefill: f64,
     shallow_decode: f64,
     /// Decode at depth as a share of shallow decode.
     deep_percent: u64,
@@ -392,6 +398,13 @@ struct LinuxScript {
     /// `--allow-partial-offload`: a router started for it fits a load
     /// that does not fit the GPU with part of the model on the CPU.
     partial_offload: bool,
+    available_gib: u64,
+    /// What the loaded worker reports when asked for the model limit.
+    full_window: Option<u64>,
+    /// Free GPU memory at warmup, before the post-load sample.
+    warmup_free_mib: Option<u64>,
+    short_spill: bool,
+    miss_markers: bool,
     /// Decode of a load partly on the CPU, near the start and at depth, as
     /// a share of the same on the GPU.
     spilled_decode_percent: u64,
@@ -503,6 +516,7 @@ impl Default for LinuxScript {
             replies: Vec::new(),
             idle_free_mib: 24_066,
             truth_percent: 100,
+            spilled_prefill: 1_600.0,
             shallow_decode: 120.0,
             deep_percent: 90,
             foreign_at_load: None,
@@ -515,6 +529,11 @@ impl Default for LinuxScript {
             load_twists: Vec::new(),
             ask_twists: Vec::new(),
             partial_offload: false,
+            available_gib: 48,
+            full_window: Some(MODEL_LIMIT),
+            warmup_free_mib: None,
+            short_spill: false,
+            miss_markers: false,
             spilled_decode_percent: 60,
             split: None,
             start_refusals: Vec::new(),
@@ -532,6 +551,7 @@ fn q3() -> VramModel {
 
 struct LinuxWorld {
     script: LinuxScript,
+    caches: Vec<crate::capacity::elastic::KvCache>,
     clock: Arc<ManualClock>,
     cancel: ProbeCancel,
     running: Option<u64>,
@@ -559,8 +579,13 @@ impl Sampler for LinuxSampler {
     }
 
     fn sample(&mut self) -> LinuxSample {
-        let world = lock(&self.0);
+        let mut world = lock(&self.0);
         world.clock.advance(Duration::from_secs(1));
+        let warmup = if world.worker_vram.is_some() || world.shares.is_some() {
+            world.script.warmup_free_mib.take()
+        } else {
+            None
+        };
         let foreign = |gpu: Option<&str>| {
             if world.foreign {
                 vec![GpuProcess {
@@ -581,10 +606,10 @@ impl Sampler for LinuxSampler {
                     let share = world.shares.as_ref().map(|shares| shares[index]);
                     GpuSample {
                         label: Some(label.into()),
-                        free_mib: Some(
+                        free_mib: warmup.filter(|_| index == 1).or(Some(
                             (two.idle_free_mib[index] * MIB).saturating_sub(share.unwrap_or(0))
                                 / MIB,
-                        ),
+                        )),
                         utilization_percent: Some(0),
                         owned: share
                             .map(|vram| {
@@ -609,7 +634,7 @@ impl Sampler for LinuxSampler {
             let used = world.worker_vram.unwrap_or(0);
             vec![GpuSample {
                 label: None,
-                free_mib: Some(idle.saturating_sub(used) / MIB),
+                free_mib: Some(warmup.unwrap_or(idle.saturating_sub(used) / MIB)),
                 utilization_percent: Some(0),
                 owned: world
                     .worker_vram
@@ -629,8 +654,8 @@ impl Sampler for LinuxSampler {
             at: world.clock.now(),
             gpus: Some(gpus),
             memory: Some(MemInfo {
-                total_kib: Some(64 * 1024 * 1024),
-                available_kib: Some(48 * 1024 * 1024),
+                total_kib: Some(64_u64.max(world.script.available_gib) * 1024 * 1024),
+                available_kib: Some(world.script.available_gib * 1024 * 1024),
                 swap_total_kib: Some(0),
                 swap_free_kib: Some(0),
             }),
@@ -655,6 +680,7 @@ impl ProbeEngines for Routers {
 
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
         let mut world = lock(&self.0);
+        world.caches.push(spec.kv_cache);
         world.starts += 1;
         let start = world.starts - 1;
         if let Some((_, refusal)) = world
@@ -700,6 +726,11 @@ impl ProbeSession for Router {
         apply(twist, &clock, &cancel).await;
         let mut world = lock(&self.0);
         let context = world.running.expect("a router runs");
+        let effective_context_tokens = if context == MODEL_LIMIT {
+            world.script.full_window
+        } else {
+            Some(context)
+        };
         if world.script.foreign_at_load == Some(world.loads.len()) {
             world.foreign = true;
         }
@@ -713,7 +744,7 @@ impl ProbeSession for Router {
                 *placed
             });
         if let Some(two) = world.script.split {
-            return split_load(&mut world, two, context, placed);
+            return split_load(&mut world, two, context, placed, effective_context_tokens);
         }
         let vram = q3().predict(context) / 100 * world.script.truth_percent;
         let fits = vram <= world.script.idle_free_mib * MIB;
@@ -726,9 +757,10 @@ impl ProbeSession for Router {
                 world.script.shallow_decode * world.script.spilled_decode_percent as f64 / 100.0;
             return Ok(Loaded {
                 load_time: Duration::from_secs(3),
-                warmup: answer(11_264, true, 7_000.0, shallow),
+                warmup: answer(11_264, true, world.script.spilled_prefill, shallow),
                 guard_ceiling_bytes: None,
                 worker_pid: Some(WORKER_PID),
+                effective_context_tokens,
                 placement: Some(placement(PlacementVerdict::Spilled)),
                 device_memory: Vec::new(),
                 host_compute: None,
@@ -755,13 +787,18 @@ impl ProbeSession for Router {
             warmup: answer(11_264, true, 7_000.0, shallow),
             guard_ceiling_bytes: None,
             worker_pid: Some(WORKER_PID),
+            effective_context_tokens,
             placement,
             device_memory: Vec::new(),
             host_compute: None,
         })
     }
 
-    async fn ask(&mut self, prompt: u64) -> Result<Answer, OracleError> {
+    async fn ask(&mut self, prompt: u64, mode: super::RecallMode) -> Result<Answer, OracleError> {
+        assert_eq!(
+            mode == super::RecallMode::FullContext,
+            prompt == quip_types::FULL_CONTEXT_MAX_INPUT
+        );
         let (twist, clock, cancel) = {
             let mut world = lock(&self.0);
             world.asks.push(prompt);
@@ -783,7 +820,12 @@ impl ProbeSession for Router {
             1.0
         };
         let deep = world.script.shallow_decode * spilled * world.script.deep_percent as f64 / 100.0;
-        Ok(answer(prompt, true, 7_000.0, deep))
+        let counted = if world.spilled && world.script.short_spill {
+            32_768
+        } else {
+            prompt
+        };
+        Ok(answer(counted, !world.script.miss_markers, 7_000.0, deep))
     }
 }
 
@@ -794,6 +836,7 @@ fn split_load(
     two: TwoGpus,
     context: u64,
     placed: Placed,
+    effective_context_tokens: Option<u64>,
 ) -> Result<Loaded, OracleError> {
     let shares = split_shares(two, context);
     let fits = shares
@@ -826,6 +869,7 @@ fn split_load(
             .unwrap_or_else(|| answer(11_264, true, 7_000.0, world.script.shallow_decode)),
         guard_ceiling_bytes: None,
         worker_pid: Some(WORKER_PID),
+        effective_context_tokens,
         placement,
         device_memory: shares
             .iter()
@@ -846,6 +890,7 @@ fn split_load(
 struct LinuxProbe {
     world: Shared<LinuxWorld>,
     measurement: LinuxMeasurement<Routers, LinuxSampler>,
+    cgroups: tempfile::TempDir,
 }
 
 fn linux_probe(script: LinuxScript) -> LinuxProbe {
@@ -858,6 +903,7 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
     let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
     let world = Arc::new(Mutex::new(LinuxWorld {
         script: script.clone(),
+        caches: Vec::new(),
         clock: Arc::clone(&clock),
         cancel: ProbeCancel::new(),
         running: None,
@@ -870,7 +916,7 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
         asks: Vec::new(),
         starts: 0,
     }));
-    let measurement = LinuxMeasurement::new(
+    let mut measurement = LinuxMeasurement::new(
         Routers(Arc::clone(&world)),
         LinuxSampler(Arc::clone(&world)),
         clock,
@@ -886,7 +932,17 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
             split: script.split.map(|_| two_gpu_split()),
         },
     );
-    LinuxProbe { world, measurement }
+    let cgroups = tempfile::tempdir().unwrap();
+    let proc = cgroups.path().join(format!("proc/{}", std::process::id()));
+    std::fs::create_dir_all(&proc).unwrap();
+    std::fs::write(proc.join("cgroup"), "0::/\n").unwrap();
+    std::fs::create_dir_all(cgroups.path().join("sys/fs/cgroup")).unwrap();
+    measurement.linux = crate::capacity::host::LinuxRoot::at(cgroups.path());
+    LinuxProbe {
+        world,
+        measurement,
+        cgroups,
+    }
 }
 
 // Production, the profiles and the controller.
@@ -4642,4 +4698,691 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
     assert_eq!(plan.restore_receipt, Some(None));
     recover(&state, &mut applying, &plan).unwrap();
     assert_eq!(current_receipt(&state, &target.profile), None);
+}
+
+#[test]
+fn full_window_needs_measured_backend_usage_within_both_bounds() {
+    let original = answer(quip_types::FULL_CONTEXT_MAX_INPUT, true, 1_500., 40.);
+    assert!(full_context_usage(&original).is_ok());
+    for input in [None, Some(0), Some(32_768), Some(1_015_809)] {
+        assert!(
+            full_context_usage(&Answer {
+                prompt_tokens: input,
+                ..original.clone()
+            })
+            .is_err()
+        );
+    }
+    for output in [None, Some(0), Some(32_769)] {
+        assert!(
+            full_context_usage(&Answer {
+                output_tokens: output,
+                ..original.clone()
+            })
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_temporary_gpu_reserve_shortfall_during_warmup_stops_the_full_context_trial() {
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        warmup_free_mib: Some(1_023),
+        ..Default::default()
+    });
+    let mut trial = request("worker-reserve", linux_target());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &state,
+        Production::default(),
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert!(run.outcome.detail.unwrap().contains("1,024 MiB reserve"));
+    assert!(lock(&probe.world).asks.is_empty());
+    assert!(run.outcome.report.is_none());
+}
+
+#[test]
+fn full_context_budget_covers_pipeline_copies_for_a_split_fit() {
+    use crate::capacity::plan::split::PipelineMode;
+    let single = full_window_host_bytes(12, 34, false, false).unwrap();
+    let split = full_window_host_bytes(12, 34, true, false).unwrap();
+    assert!(split > single);
+    assert_eq!(
+        split - single,
+        PipelineMode::On.host_bytes(MODEL_LIMIT) - PipelineMode::Off.host_bytes(MODEL_LIMIT)
+    );
+    assert!(full_window_host_bytes(u64::MAX, 1, true, false).is_err());
+}
+
+#[tokio::test]
+async fn full_context_reports_the_weakest_gpu_and_rejects_one_short_reserve() {
+    for free in [1_023, 1_024] {
+        let (_root, state) = state();
+        let mut target = linux_target();
+        let devices: Vec<_> = two_gpu_split()
+            .devices
+            .into_iter()
+            .map(|gpu| gpu.uuid)
+            .collect();
+        let token = crate::capacity::host::inventory::set_token(&devices);
+        target
+            .profile
+            .backend_revision
+            .push_str(&format!(" {token}"));
+        let mut probe = linux_probe(LinuxScript {
+            available_gib: 64,
+            warmup_free_mib: Some(free),
+            ..two_gpus([850, 850])
+        });
+        let mut trial = request("split-full-context", target);
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        if free < 1_024 {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(run.outcome.detail.unwrap().contains("1,024 MiB reserve"));
+            assert!(lock(&probe.world).asks.is_empty());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            let report =
+                crate::capacity::read_full_context_report(&state, "llama", "qwen4-abliterated")
+                    .unwrap()
+                    .unwrap();
+            assert!(report.full_context_passed());
+            assert!(report.devices.is_empty());
+            assert!(report.tensor_split.is_empty());
+            assert_eq!(report.pipeline, None);
+            assert_eq!(report.conditions.gpu_free_bytes, None);
+            let load = report
+                .steps
+                .iter()
+                .find(|step| step.kind == ProbeStepKind::Load)
+                .unwrap();
+            assert_eq!(load.min_gpu_free_bytes, Some(1_024 * MIB));
+            assert_eq!(load.device_memory.len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_full_context_trial_requires_the_running_workers_entire_window_before_recall() {
+    // Even 1,020,000 tokens would fit this prompt and the short marker
+    // reply, while leaving too little room for the promised output.
+    for full_window in [None, Some(1_020_000), Some(MODEL_LIMIT + 1)] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let mut probe = linux_probe(LinuxScript {
+            available_gib: 60,
+            full_window,
+            ..Default::default()
+        });
+        let mut trial = request("worker-window", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        assert!(run.outcome.detail.unwrap().contains("llama.cpp worker"));
+        let world = lock(&probe.world);
+        assert_eq!(world.loads, [(MODEL_LIMIT, false)]);
+        assert!(world.asks.is_empty());
+        assert!(world.running.is_none());
+        assert!(target.full_window(&state).is_none());
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_full_context_decision_does_not_publish_the_report() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        ..Default::default()
+    });
+    let mut trial = request("full-cancel", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let cancel = trial.cancel.clone();
+    let mut controller = ProbeController::new(&state, Production::default());
+    let mut updates = controller.progress();
+    let watcher = tokio::spawn(async move {
+        while updates.changed().await.is_ok() {
+            if updates.borrow_and_update().phase == Some(ProbePhase::Deciding) {
+                cancel.cancel();
+                break;
+            }
+        }
+    });
+    let outcome = controller.run(trial, &mut probe.measurement).await.unwrap();
+    watcher.abort();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled, "{outcome:?}");
+    assert!(outcome.report.is_none());
+    assert!(target.full_window(&state).is_none());
+    assert_eq!(
+        controller.host().events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+}
+
+#[tokio::test]
+async fn full_context_keeps_recall_evidence_but_reports_a_failed_production_restart() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let previous = previous_receipt(&state, &target);
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        ..Default::default()
+    });
+    let mut trial = request("full-relaunch-fails", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            ..Production::default()
+        },
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(record.phase, ProbePhase::Failed);
+    assert_eq!(record.detail, run.outcome.detail);
+    let detail = run.outcome.detail.unwrap();
+    assert!(detail.contains("1M recall trial passed"));
+    assert!(detail.contains("production did not relaunch"));
+    assert!(detail.contains("quip engine start"));
+    assert!(run.outcome.report.is_some());
+    assert_eq!(target.full_window(&state).unwrap().limit, MODEL_LIMIT);
+    assert_eq!(applied_receipt(&state, &target, 1), previous);
+}
+
+#[tokio::test]
+async fn pinned_full_trial_calibrates_q8_only_with_the_original_host_reserve() {
+    use crate::capacity::{
+        elastic::KvCache,
+        host::{GpuFacts, GpuSetFacts},
+        records,
+    };
+
+    let mut target = linux_target();
+    let entry = quip_models::catalog::catalog_entry(&target.profile.model).unwrap();
+    let candidate = entry.linux_candidate;
+    let artifact = candidate.model_artifact;
+    target.profile.backend = candidate.backend.into();
+    target.profile.weights = format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision);
+    let uuid = "GPU-00000000-0000-0000-0000-000000000001";
+    let gpus = GpuSetFacts {
+        listed: 1,
+        legacy: Some(uuid.into()),
+        used: vec![uuid.into()],
+        memory_total_mib: vec![Some(24_564)],
+    };
+    target.profile.backend_revision = target.llama_set(&gpus).unwrap().backend_revision;
+    target.gpus = GpuFacts::Known(gpus);
+    let files = quip_models::catalog::linux_model_files(entry);
+    let file_bytes = files.weights_bytes.size + files.projector_bytes.size;
+    for (available_gib, mode, qualified) in [
+        (60, ProbeMode::FullContext, true),
+        (69, ProbeMode::FullContext, true),
+        (80, ProbeMode::FullContext, false),
+        (80, ProbeMode::FullContext, true),
+        (80, ProbeMode::Apply, true),
+    ] {
+        let (_root, dir) = state();
+        let mut probe = linux_probe_on(
+            LinuxScript {
+                available_gib,
+                prediction: LoadPrediction {
+                    file_bytes,
+                    resident_bytes: Some(file_bytes),
+                    unknown: None,
+                },
+                ..Default::default()
+            },
+            qualified,
+        );
+        let mut trial = request("calibration", target.clone());
+        let full = mode == ProbeMode::FullContext;
+        trial.mode = mode;
+        let run = probe_run(
+            &dir,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let world = lock(&probe.world);
+        if !full {
+            assert!(!world.caches.is_empty());
+            assert!(world.caches.iter().all(|cache| *cache == KvCache::F16));
+            assert!(target.full_window(&dir).is_none());
+        } else if available_gib < 70 || !qualified {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed);
+            assert!(world.caches.is_empty());
+            assert!(target.full_window(&dir).is_none());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            assert_eq!(world.caches, [KvCache::Q8]);
+            assert_eq!(target.full_window(&dir).unwrap().limit, MODEL_LIMIT);
+            for previous in ["fit:c64c7129", "fit:5310081f", "fit:83097ed8"] {
+                let mut old = target.full_context_profile();
+                assert!(old.backend_revision.contains(" fit:31298933 "));
+                old.backend_revision = old.backend_revision.replace("fit:31298933", previous);
+                assert!(
+                    records::read_full_context_profile(&dir, &old)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_single_gpu_full_trial_can_run_past_twenty_minutes_but_still_stops() {
+    // The fake adds 145 seconds at completion for the full prompt.
+    // With 38 minutes of extra delay the answer itself crosses the
+    // deadline. At 41 minutes the sampler sees it while still waiting.
+    for (minutes, cancel, expected) in [
+        (25, false, ProbePhase::Proposed),
+        (38, false, ProbePhase::Failed),
+        (41, false, ProbePhase::Failed),
+        (25, true, ProbePhase::Cancelled),
+    ] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let delay = Twist {
+            cancel,
+            slow: Some(Duration::from_secs(minutes * 60)),
+        };
+        let mut probe = linux_probe(LinuxScript {
+            // This warmup would predict nearly 100 minutes for a
+            // validation whose entire trial stops after 40 minutes.
+            spilled_prefill: 170.0,
+            available_gib: 60,
+            ask_twists: vec![(0, delay)],
+            ..Default::default()
+        });
+        let mut trial = request("single-long-recall", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        lock(&probe.world).cancel = trial.cancel.clone();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let validation = run
+            .progress
+            .iter()
+            .find(|progress| progress.step.detail.starts_with("Validating"))
+            .unwrap();
+        assert_eq!(validation.step.eta, None);
+        assert_eq!(run.outcome.phase, expected, "{:?}", run.outcome);
+        if expected == ProbePhase::Failed {
+            assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+        }
+        assert_eq!(
+            target.full_window(&state).is_some(),
+            expected == ProbePhase::Proposed
+        );
+        assert_eq!(applied_receipt(&state, &target, 1), previous);
+        assert_eq!(
+            lock(&probe.world).asks,
+            [quip_types::FULL_CONTEXT_MAX_INPUT]
+        );
+        assert_eq!(lock(&probe.world).running, None);
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_full_context_recall_miss_retries_once_and_reports_the_reason() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let previous = previous_receipt(&state, &target);
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 60,
+        miss_markers: true,
+        ..Default::default()
+    });
+    let mut trial = request("missed-markers", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &state,
+        Production::default(),
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    let detail = run.outcome.detail.as_deref().unwrap();
+    assert!(
+        detail.contains("the reply did not match all four markers"),
+        "{detail}"
+    );
+    assert_eq!(
+        lock(&probe.world).asks,
+        [quip_types::FULL_CONTEXT_MAX_INPUT; 2]
+    );
+    assert!(run.outcome.report.is_none() && run.outcome.candidate.is_none());
+    assert!(target.full_window(&state).is_none());
+    assert_eq!(applied_receipt(&state, &target, 1), previous);
+}
+
+#[tokio::test]
+async fn the_full_context_trial_checks_the_container_before_starting_a_router() {
+    let (_root, dir) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        available_gib: 80,
+        ..Default::default()
+    });
+    let root = probe.cgroups.path().join("sys/fs/cgroup");
+    std::fs::write(root.join("memory.max"), "max").unwrap();
+    std::fs::write(root.join("memory.high"), (70 * GIB).to_string()).unwrap();
+    std::fs::write(root.join("memory.current"), (30 * GIB).to_string()).unwrap();
+    let mut trial = request("cgroup-cap", target.clone());
+    trial.mode = ProbeMode::FullContext;
+    let run = probe_run(
+        &dir,
+        Production::default(),
+        trial,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert!(run.outcome.detail.unwrap().contains("cgroup"));
+    assert_eq!(lock(&probe.world).starts, 0);
+    assert!(target.full_window(&dir).is_none());
+}
+
+#[tokio::test]
+async fn the_full_context_trial_checks_host_memory_and_keeps_the_normal_receipt_separate() {
+    for (available_gib, fits, short_spill) in
+        [(48, false, false), (60, true, false), (60, true, true)]
+    {
+        let (_root, state) = state();
+        let target = linux_target();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = linux_probe(LinuxScript {
+            available_gib,
+            short_spill,
+            // A short, exact 1M reply can be slower than the ordinary
+            // benchmark. Keep the speed in the report for comparison.
+            deep_percent: 50,
+            ..Default::default()
+        });
+        let mut trial = request("one-card-trial", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(applied_receipt(&state, &target, 1), previous);
+        assert!(
+            read_report(&state, "llama", "qwen4-abliterated")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::capacity::read_candidate(&state, "one-card-trial")
+                .unwrap()
+                .is_none()
+        );
+        let report =
+            crate::capacity::read_full_context_report(&state, "llama", "qwen4-abliterated")
+                .unwrap();
+        if short_spill {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(
+                run.outcome
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("32768 prompt tokens")
+            );
+            assert!(report.is_none());
+        } else if fits {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            assert_eq!(loads(&probe.world), [(1_048_576, false)]);
+            assert_eq!(
+                lock(&probe.world).asks,
+                [quip_types::FULL_CONTEXT_MAX_INPUT]
+            );
+            let mut report = report.unwrap();
+            assert!(report.full_context_passed());
+            for step in &report.steps {
+                assert_eq!(step.min_gpu_free_bytes, Some(GIB));
+                assert_eq!(step.min_host_available_bytes, Some(60 * GIB));
+            }
+            assert_eq!(report.steps[0].prefill_tokens_per_second, Some(1_600));
+            let validation = run
+                .progress
+                .iter()
+                .find(|progress| progress.step.detail.starts_with("Validating"))
+                .unwrap();
+            assert_eq!(validation.step.eta.unwrap().as_secs(), 644);
+            assert_eq!(report.steps[0].decode_tokens_per_second, Some(72));
+            assert_eq!(report.steps[1].decode_tokens_per_second, Some(36));
+            assert_eq!(report.steps[0].effective_context_tokens, Some(MODEL_LIMIT));
+            report.steps[0].effective_context_tokens = None;
+            assert!(!report.full_context_passed());
+            report.steps[0].effective_context_tokens = Some(1_020_000);
+            assert!(!report.full_context_passed());
+            assert_eq!(target.full_window(&state).unwrap().limit, MODEL_LIMIT);
+            let mut changed = target.clone();
+            changed.profile.host = fingerprint(&facts("other"));
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.profile.weights = "Q4_K_M".into();
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.profile.backend_revision.push_str(" updated");
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.gpus = crate::capacity::host::GpuFacts::Unknown;
+            assert!(changed.full_window(&state).is_none());
+            let mut changed = target.clone();
+            changed.model_limit = Some(131_072);
+            assert!(changed.full_window(&state).is_none());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(
+                run.outcome
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("available host memory")
+            );
+            assert!(loads(&probe.world).is_empty());
+            assert!(report.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_installable_candidate()
+ {
+    for refuse in [false, true] {
+        let (_root, state) = state();
+        let target = mac_target(InstancePolicy::Pinned(2), Some(262_144));
+        let previous = previous_receipt(&state, &target);
+        let script = MacScript {
+            guard: refuse.then_some((64 * 1024, 75 * GIB)),
+            // Below the ordinary benchmark floor. A short exact answer
+            // still establishes that one on-demand window works.
+            decode: 4.0,
+            ..Default::default()
+        };
+        let mut probe = mac_probe(script, target.instances, false);
+        let mut trial = request("mac-full", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(applied_receipt(&state, &target, 2), previous);
+        assert!(
+            read_report(&state, "omlx", "qwen4-abliterated")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            crate::capacity::read_candidate(&state, "mac-full")
+                .unwrap()
+                .is_none()
+        );
+        let report =
+            crate::capacity::read_full_context_report(&state, "omlx", "qwen4-abliterated").unwrap();
+        assert_eq!(
+            lock(&probe.world).starts,
+            [EngineSpec {
+                instances: 1,
+                context_tokens: MODEL_LIMIT,
+                ple_ssd_offload: true,
+                partial_offload: false,
+                kv_cache: crate::capacity::elastic::KvCache::F16,
+            }]
+        );
+        assert_eq!(
+            lock(&probe.world).asks,
+            [quip_types::FULL_CONTEXT_MAX_INPUT]
+        );
+        if refuse {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert!(
+                run.outcome
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("memory guard")
+            );
+            assert!(report.is_none());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            let report = report.unwrap();
+            assert!(report.full_context_passed());
+            assert!(report.profile.ple_ssd_offload);
+            assert_eq!(
+                report.steps.last().unwrap().decode_tokens_per_second,
+                Some(4)
+            );
+            let capacity = target.full_window(&state).unwrap();
+            assert_eq!((capacity.limit, capacity.instances), (MODEL_LIMIT, 1));
+            assert!(run.outcome.candidate.is_none());
+            assert!(run.outcome.proposal.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_full_window_reopens_dispatch_without_publishing_a_candidate() {
+    for mac in [true, false] {
+        let (_root, state) = state();
+        let target = if mac {
+            mac_target(InstancePolicy::Pinned(1), None)
+        } else {
+            linux_target()
+        };
+        let previous = previous_receipt(&state, &target);
+        let mut trial = request("cancel-full", target.clone());
+        trial.mode = ProbeMode::FullContext;
+        let ask_twists = vec![(
+            0,
+            Twist {
+                cancel: true,
+                ..Default::default()
+            },
+        )];
+        let run = if mac {
+            let mut probe = mac_probe(
+                MacScript {
+                    ask_twists,
+                    ..Default::default()
+                },
+                target.instances,
+                false,
+            );
+            lock(&probe.world).cancel = trial.cancel.clone();
+            let run = probe_run(
+                &state,
+                Production::default(),
+                trial,
+                &mut probe.measurement,
+                None,
+            )
+            .await;
+            assert!(lock(&probe.world).running.is_none());
+            run
+        } else {
+            let mut probe = linux_probe(LinuxScript {
+                ask_twists,
+                available_gib: 60,
+                ..Default::default()
+            });
+            lock(&probe.world).cancel = trial.cancel.clone();
+            let run = probe_run(
+                &state,
+                Production::default(),
+                trial,
+                &mut probe.measurement,
+                None,
+            )
+            .await;
+            assert!(lock(&probe.world).running.is_none());
+            run
+        };
+        assert_eq!(
+            run.outcome.phase,
+            ProbePhase::Cancelled,
+            "{:?}",
+            run.outcome
+        );
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert_eq!(applied_receipt(&state, &target, 1), previous);
+        assert!(run.outcome.report.is_none() && run.outcome.candidate.is_none());
+        let record = read_probe_run(&state).unwrap().unwrap();
+        assert!(record.engine.is_none() && record.candidate.is_none());
+    }
 }
