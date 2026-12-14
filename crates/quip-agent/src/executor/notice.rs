@@ -560,7 +560,7 @@ impl Executor {
                     display: false,
                 };
                 self.append(lease, &loaded.branch, payload).await?;
-                *loaded = self.load_context(loaded.branch.id).await?;
+                self.reload_context(loaded).await?;
                 if let Some(node) = Tail::of(&loaded.projection).node() {
                     notice.placed = Some(Placed {
                         node,
@@ -589,7 +589,7 @@ impl Executor {
             replacement,
         };
         self.append(lease, &loaded.branch, edit).await?;
-        *loaded = self.load_context(loaded.branch.id).await?;
+        self.reload_context(loaded).await?;
         Ok(())
     }
 

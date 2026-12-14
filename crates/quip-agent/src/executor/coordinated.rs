@@ -375,7 +375,7 @@ impl Executor {
         if patch != SystemPatch::default() {
             self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                 .await?;
-            *loaded = self.load_context(loaded.branch.id).await?;
+            self.reload_context(loaded).await?;
         }
         Ok(Recheck::Ready(latest, filter))
     }

@@ -275,7 +275,7 @@ impl Executor {
         &self,
         branch: BranchId,
     ) -> Result<Vec<ActiveSkill>, ExecutorError> {
-        let loaded = self.load_context(branch).await?;
+        let loaded = self.load_context(branch, None).await?;
         Ok(loaded
             .projection
             .messages

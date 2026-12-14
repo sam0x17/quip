@@ -178,11 +178,10 @@ pub(super) fn running_in_session(c: &Connection, id: SessionId) -> Result<bool> 
     if !available(c)? {
         return Ok(false);
     }
-    Ok(c.query_row(
+    Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM user_shells WHERE session_id = ?1 AND state = 'running')",
-        [id.to_string()],
-        |row| row.get(0),
-    )?)
+    )?
+    .query_row([id.to_string()], |row| row.get(0))?)
 }
 
 fn available(c: &Connection) -> Result<bool> {

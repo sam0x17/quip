@@ -1,6 +1,9 @@
 //! Fullscreen chat layout. The transcript scrolls independently of the editor.
 
+mod document;
 mod rotating_logo;
+
+pub(super) use document::DocumentView;
 
 pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 
@@ -44,12 +47,29 @@ struct Preview {
     sources: Vec<RowSource>,
 }
 
-struct Surface {
-    document: Vec<Line<'static>>,
+struct Surface<D = DocumentView> {
+    document: D,
     /// Document rows where a user prompt or tool-free reply starts.
     prompts: Vec<usize>,
     dock: Vec<Line<'static>>,
     cursor: Option<(u16, u16)>,
+}
+
+impl Surface {
+    fn owned(self, focus: Option<std::ops::Range<usize>>) -> Surface<Vec<Line<'static>>> {
+        let mut document = self.document.into_lines();
+        if let Some(range) = focus {
+            for line in &mut document[range] {
+                super::focus::select(line, role("selectedBg"));
+            }
+        }
+        Surface {
+            document,
+            prompts: self.prompts,
+            dock: self.dock,
+            cursor: self.cursor,
+        }
+    }
 }
 
 /// What the last frame showed besides the viewport itself.
@@ -77,9 +97,10 @@ pub(super) struct TranscriptView {
     /// to document rows through it.
     pub area: Rect,
     /// Every document row of the frame, which mouse selections read.
-    pub document: Vec<Line<'static>>,
+    pub document: DocumentView,
+    pub generation: u64,
     /// Where the text of each document row comes from, which mouse selections copy.
-    pub sources: Vec<RowSource>,
+    pub sources: DocumentView<RowSource>,
     /// Where the frame drew the editor's text, which mouse clicks move the cursor in.
     pub composer: Option<super::selection::ComposerArea>,
     /// The editor's text rows in the dock the surface built, before the frame placed them:
@@ -145,32 +166,40 @@ impl App {
         self.scroll.layout(rows, height);
         self.reveal_focus(height);
         if let Some(search) = &mut self.search {
-            search.refresh(&surface.document, &mut self.scroll);
+            if !surface.document.same_generation(&self.view.document) {
+                self.view.generation = self.view.generation.wrapping_add(1);
+            }
+            search.refresh_document(
+                &surface.document,
+                self.view.generation,
+                &mut self.scroll,
+                self.clock.since(self.started),
+            );
         }
         let top = self.scroll.top();
         // Quip keeps the scrollbar while the view is not following output.
         let scrollbar = rows > height && !self.scroll.following();
 
         self.logo_visible = document_height > 0 && self.logo_in_view(area.width, top);
-        let document = if document_height == 0 {
-            Vec::new()
-        } else {
-            self.visible_document(&surface.document, area.width, height, top, scrollbar)
-        };
+        if document_height > 0 {
+            self.visible_document(frame, &surface.document, height, top, scrollbar);
+        }
         self.view.prompts = std::mem::take(&mut surface.prompts);
         self.view.jump_button = None;
         self.view.shown = top.min(rows)..(top + height).min(rows);
         (self.view.width, self.view.scrollbar) = (area.width, scrollbar);
         // The selection remembers its text on the document it was made on, then finds it in
         // the new one.
-        self.selection.hold(&super::selection::Rows::new(
+        self.selection.hold(&super::selection::Rows::view(
             &self.view.document,
+            None,
             usize::from(self.view.area.width),
         ));
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
-        self.selection.follow(&super::selection::Rows::new(
+        self.selection.follow(&super::selection::Rows::view(
             &self.view.document,
+            None,
             usize::from(area.width),
         ));
         // A dialog, the picker or the focus that replaced the editor ends its selection.
@@ -178,7 +207,6 @@ impl App {
             self.editor.clear_selection();
             self.composer_pointer.release();
         }
-        render_rows(frame, area, 0, document);
         // The cells of links, as drawn before overlays draw over some of them.
         let linked = links::link_cells(
             frame.buffer_mut(),
@@ -295,51 +323,64 @@ impl App {
     /// column when `scrollbar` is set.
     fn visible_document(
         &self,
-        document: &[Line<'static>],
-        width: u16,
+        frame: &mut Frame,
+        document: &DocumentView,
         height: usize,
         top: usize,
         scrollbar: bool,
-    ) -> Vec<Line<'static>> {
-        let end = (top + height).min(document.len());
-        if !scrollbar {
-            return document[top.min(end)..end].to_vec();
+    ) {
+        let area = frame.area();
+        let width = area.width - u16::from(scrollbar);
+        let thumb = if scrollbar {
+            let size = (height * height)
+                .div_ceil(document.len())
+                .clamp(height.min(2), height);
+            let start = top * (height - size) / (document.len() - height);
+            start..start + size
+        } else {
+            0..0
+        };
+        for (index, row) in (top..(top + height).min(document.len())).enumerate() {
+            let rect = Rect::new(area.x, area.y + index as u16, width, 1);
+            let line = &document[row];
+            frame.render_widget(line, rect);
+            let mut style = line.style;
+            if self
+                .view
+                .focus
+                .as_ref()
+                .is_some_and(|focus| focus.contains(&row))
+            {
+                let highlight = match role("selectedBg").bg {
+                    Some(background) => Style::default().bg(background),
+                    None => Style::default().add_modifier(Modifier::REVERSED),
+                };
+                frame.buffer_mut().set_style(rect, highlight);
+                style = style.patch(highlight);
+            }
+            if scrollbar {
+                let (glyph, bar) = if thumb.contains(&index) {
+                    ("█", role("scrollbarThumb"))
+                } else {
+                    ("│", role("scrollbarTrack"))
+                };
+                frame.render_widget(
+                    Span::styled(glyph, style.patch(bar)),
+                    Rect::new(rect.right(), rect.y, 1, 1),
+                );
+            }
         }
-        let thumb_height = (height * height)
-            .div_ceil(document.len())
-            .clamp(height.min(2), height);
-        let thumb_top = top * (height - thumb_height) / (document.len() - height);
-        document[top..end]
-            .iter()
-            .enumerate()
-            .map(|(index, line)| {
-                let width = usize::from(width);
-                let style = line.style;
-                let mut spans = clip_line(line.clone(), width.saturating_sub(1)).spans;
-                let occupied: usize = spans.iter().map(Span::width).sum();
-                spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
-                let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
-                spans.push(Span::styled(
-                    if thumb { "█" } else { "│" },
-                    role(if thumb {
-                        "scrollbarThumb"
-                    } else {
-                        "scrollbarTrack"
-                    }),
-                ));
-                Line::from(spans).style(style)
-            })
-            .collect()
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.composer = None;
         self.view.composer_dock = None;
         self.view.editor_keys = false;
+        self.view.focus = None;
         // Before any chat is shown, the trust question is the whole screen.
         if self.trust_startup() {
             return Surface {
-                document: Vec::new(),
+                document: DocumentView::default(),
                 prompts: Vec::new(),
                 dock: self.trust_startup_rows(width),
                 cursor: None,
@@ -347,13 +388,13 @@ impl App {
         }
         if self.startup_surface() {
             return Surface {
-                document: Vec::new(),
+                document: DocumentView::default(),
                 prompts: Vec::new(),
                 dock: self.startup_rows(width),
                 cursor: None,
             };
         }
-        let (document, prompts) = self.document(width);
+        let (document, prompts) = self.document_view(width);
         if self.screen == Screen::Picker {
             let (dock, cursor) = self.picker(width, height);
             return Surface {
@@ -679,7 +720,13 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
+        let (document, prompts) = self.document_view(width);
+        (document.into_lines(), prompts)
+    }
+
+    fn document_view(&mut self, width: u16) -> (DocumentView, Vec<usize>) {
         let mut lines = header(
             width,
             self.startup_expanded,
@@ -738,22 +785,19 @@ impl App {
             elapsed: &elapsed,
         };
         let overlay = self.transcript.live_rows(width, &live);
-        let rows = self.transcript.rows(width);
-        lines.extend_from_slice(&rows[..at]);
         let shift = overlay.len();
-        lines.extend(overlay);
-        lines.extend_from_slice(&rows[at..]);
-        // Rows without a source of their own, such as the header's, are copied as they are
-        // drawn.
-        let mut sources = std::mem::take(&mut self.view.sources);
-        sources.clear();
-        sources.resize(offset, RowSource::default());
-        let transcript = self.transcript.row_sources();
-        sources.extend_from_slice(&transcript[..at.min(transcript.len())]);
-        sources.extend_from_slice(self.transcript.live_row_sources());
-        sources.resize(offset + at + shift, RowSource::default());
-        sources.extend_from_slice(&transcript[at.min(transcript.len())..]);
-        self.view.transcript = offset..lines.len();
+        let mut document = DocumentView::new(lines, self.transcript.shared_rows(), at, overlay);
+        let mut live_sources = self.transcript.live_row_sources().to_vec();
+        live_sources.resize(shift, RowSource::default());
+        let mut sources = DocumentView::new(
+            vec![RowSource::default(); offset],
+            self.transcript.shared_sources(),
+            at,
+            live_sources,
+        );
+        let tail_start = document.len();
+        self.view.transcript = offset..tail_start;
+        let lines = &mut document.tail;
         self.view.width = width;
         let mut drawn: HashMap<String, (usize, Duration)> = self
             .transcript
@@ -774,21 +818,21 @@ impl App {
                 calls,
                 sources: preview_sources,
             } = self.preview_rows(width, &live);
-            sources.resize(lines.len(), RowSource::default());
-            sources.extend(preview_sources);
-            prompts.extend(mark.map(|row| row + lines.len()));
+            sources.tail.resize(lines.len(), RowSource::default());
+            sources.tail.extend(preview_sources);
+            prompts.extend(mark.map(|row| row + tail_start));
             drawn.extend(
                 calls
                     .into_iter()
-                    .map(|(id, row)| (id.clone(), (lines.len() + row, time(Some(&id))))),
+                    .map(|(id, row)| (id.clone(), (tail_start + row, time(Some(&id))))),
             );
             lines.extend(preview);
             for shell in &self.shells {
                 let (rows, shell_sources) =
                     self.transcript
                         .shell_preview_sourced(shell, self.spinner(), width);
-                sources.resize(lines.len(), RowSource::default());
-                sources.extend(shell_sources);
+                sources.tail.resize(lines.len(), RowSource::default());
+                sources.tail.extend(shell_sources);
                 lines.extend(rows);
             }
         }
@@ -850,10 +894,10 @@ impl App {
             }
         }
         self.live_drawn = drawn;
-        self.draw_focus(&mut lines, offset);
-        sources.resize(lines.len(), RowSource::default());
+        self.draw_focus(tail_start + lines.len(), offset);
+        sources.tail.resize(lines.len(), RowSource::default());
         self.view.sources = sources;
-        (lines, prompts)
+        (document, prompts)
     }
 
     /// The context the chat's last saved request used, its prompt and
@@ -897,7 +941,7 @@ impl App {
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
         self.note_size(width, height);
         let top_on_screen = self.inline_top_on_screen();
-        let mut surface = self.surface(width, height);
+        let mut surface = self.surface(width, height).owned(self.view.focus.clone());
         self.hold_highlight(&mut surface.document, (width, height));
         let first_visible = (surface.document.len() + surface.dock.len())
             .saturating_sub(usize::from(height.saturating_sub(1)));
@@ -938,7 +982,7 @@ impl App {
     /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
     /// mode writes these rows, and `/debug` records them.
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
-        let surface = self.surface(width, height);
+        let surface = self.surface(width, height).owned(self.view.focus.clone());
         compose(self.dock_only(), surface)
     }
 
@@ -954,8 +998,10 @@ impl App {
             .iter()
             .rposition(|source| source.links.is_some())
             .map_or(0, |last| last + 1);
-        self.view.sources[..linked]
+        self.view
+            .sources
             .iter()
+            .take(linked)
             .map(|source| source.links.clone())
             .collect()
     }
@@ -1008,7 +1054,7 @@ impl App {
         }
         self.input.close_hint_until = None;
         self.lay_out_images_for_exit();
-        let mut surface = self.surface(width, height);
+        let mut surface = self.surface(width, height).owned(self.view.focus.clone());
         if !self.fullscreen {
             // Rows in scrollback keep the highlight they were printed with.
             self.hold_highlight(&mut surface.document, (width, height));
@@ -1641,7 +1687,10 @@ impl App {
 
 /// The document, then the dock with the editor cursor drawn in, or only the dock for the
 /// standalone picker.
-fn compose(standalone_picker: bool, mut surface: Surface) -> Vec<Line<'static>> {
+fn compose(
+    standalone_picker: bool,
+    mut surface: Surface<Vec<Line<'static>>>,
+) -> Vec<Line<'static>> {
     if let Some((column, row)) = surface.cursor
         && let Some(line) = surface.dock.get_mut(usize::from(row))
     {

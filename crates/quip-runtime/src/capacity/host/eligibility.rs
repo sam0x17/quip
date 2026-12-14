@@ -6,7 +6,7 @@
 
 pub use super::choice::GpuChoice;
 use super::{
-    HostFacts,
+    DetectedGpus, HostFacts,
     gpu::{ComputeMode, GpuDetails, GpuDevice, GpuInventory, driver_version},
 };
 use crate::capacity::{HostFact, grouped};
@@ -680,6 +680,17 @@ impl Eligibility {
         options: EligibilityOptions,
         choice: &GpuChoice,
     ) -> Self {
+        Self::llama_with_inventory(facts, gpus, options, choice).0
+    }
+
+    /// Return the inventory used for eligibility so a probe plan can
+    /// explain the receipt and the predicted layout from one reading.
+    pub(crate) fn llama_with_inventory(
+        facts: &HostFacts,
+        gpus: &dyn GpuInventory,
+        options: EligibilityOptions,
+        choice: &GpuChoice,
+    ) -> (Self, Option<DetectedGpus>) {
         let mut eligibility = Self {
             machine: Machine::Other,
             unmet: Vec::new(),
@@ -694,7 +705,7 @@ impl Eligibility {
             });
         }
         let Some(linux) = facts.linux() else {
-            return eligibility;
+            return (eligibility, None);
         };
         let memory = linux.memory_total_kib.map(|kib| kib.saturating_mul(1024));
         if !memory.is_some_and(|bytes| bytes >= LLAMA_SYSTEM_MEMORY_BYTES) {
@@ -703,8 +714,8 @@ impl Eligibility {
                 found_bytes: memory,
             });
         }
-        eligibility.check_gpu(gpus, options, choice);
-        eligibility
+        let detected = eligibility.check_gpu(gpus, options, choice);
+        (eligibility, detected)
     }
 
     fn check_gpu(
@@ -712,10 +723,10 @@ impl Eligibility {
         gpus: &dyn GpuInventory,
         options: EligibilityOptions,
         choice: &GpuChoice,
-    ) {
+    ) -> Option<DetectedGpus> {
         let need = LLAMA_GPU;
-        let devices = match gpus.devices() {
-            Ok(devices) => devices,
+        let (detected, warning) = match DetectedGpus::read(gpus, options, choice) {
+            Ok(reading) => reading,
             Err(error) => {
                 let reason = if error.kind() == io::ErrorKind::NotFound {
                     "nvidia-smi was not found; install the NVIDIA driver".to_owned()
@@ -726,54 +737,52 @@ impl Eligibility {
                     need,
                     found: GpuFound::Unreadable(reason),
                 });
-                return;
+                return None;
             }
         };
-        let details = match gpus.details() {
-            Ok(details) => Some(details),
-            Err(error) => {
-                if !devices.is_empty() {
-                    self.notices.push(format!(
-                        "Could not read the GPU's compute mode, MIG mode and display state \
-                         ({error}), so they were not checked."
-                    ));
-                }
-                None
-            }
-        };
-        let selection = need.select_all(&devices, details.as_deref(), options, choice);
+        if let Some(error) = warning
+            && !detected.devices.is_empty()
+        {
+            self.notices.push(format!(
+                "Could not read the GPU's compute mode, MIG mode and display state \
+                 ({error}), so they were not checked."
+            ));
+        }
+        let selection = &detected.selection;
         let unusable = selection.unusable_choice(choice);
         let selected = selection.used.first().cloned();
-        self.gpus = Some(selection);
+        self.gpus = Some(selection.clone());
         let Some(selected) = selected else {
             self.unmet.push(match unusable {
                 Some(reason) => Requirement::ChosenGpus(reason),
                 None => Requirement::Gpu {
                     need,
                     found: GpuFound::Devices(
-                        devices
-                            .into_iter()
+                        detected
+                            .devices
+                            .iter()
                             .map(|device| {
-                                let details = details
+                                let details = detected
+                                    .details
                                     .iter()
                                     .flatten()
                                     .find(|details| details.uuid == device.uuid)
                                     .cloned();
-                                need.verdict(device, details)
+                                need.verdict(device.clone(), details)
                             })
                             .collect(),
                     ),
                 },
             });
-            return;
+            return Some(detected);
         };
-        if devices.len() > 1 {
-            let selection = self.gpus.as_ref().expect("the selection was just kept");
+        if detected.devices.len() > 1 {
             self.notices.extend(several_gpu_notices(selection));
         } else {
             self.notices.extend(one_gpu_notices(&selected));
         }
         self.gpu = Some(selected);
+        Some(detected)
     }
 
     /// Add a disk requirement: `purpose` needs `need_bytes` in `directory`,

@@ -543,11 +543,9 @@ fn row_images(source: &RowSource) -> impl Iterator<Item = &BlobRef> {
 
 /// The images with rows in `window` of the document whose rows come from `sources`, or marked
 /// on them, which the cache keeps whatever its bounds.
-fn wanted(sources: &[RowSource], window: Range<usize>) -> HashSet<&str> {
-    sources
-        .get(window)
-        .unwrap_or_default()
-        .iter()
+fn wanted(sources: &super::render::DocumentView<RowSource>, window: Range<usize>) -> HashSet<&str> {
+    window
+        .filter_map(|row| sources.get(row))
         .flat_map(row_images)
         .map(|image| image.sha256.as_str())
         .collect()

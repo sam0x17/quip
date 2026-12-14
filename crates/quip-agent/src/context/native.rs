@@ -20,7 +20,7 @@ pub struct NodeContribution {
     pub message_count: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeProjection {
     pub selected_node_ids: Vec<NodeId>,
     pub sources: Vec<NodeContribution>,
@@ -84,6 +84,14 @@ pub struct UnreadMail {
 }
 
 impl NativeProjection {
+    /// A final open tool group can be completed by a later result. Any
+    /// other issue requires rebuilding all diagnostics from the journal.
+    pub(crate) fn can_extend(&self) -> bool {
+        self.issues.is_empty()
+            || (matches!(self.issues.as_slice(), [issue] if issue.kind == IssueKind::IncompleteToolGroup)
+                && self.tool_groups.last().is_some_and(|group| !group.complete))
+    }
+
     pub fn message_source_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.sources
             .iter()
@@ -110,11 +118,32 @@ impl ProjectionBuilder {
         self.nodes.push(node.clone());
     }
 
+    pub(crate) fn from_selected(nodes: Vec<ConversationNode>) -> Self {
+        Self { nodes }
+    }
+
     /// The caller must establish canonical branch selection before using this
     /// result for inference. Omitted ancestors cannot be checked from selected
     /// pages alone. This checks local IDs/semantics, not branch membership;
     /// `project_native` is the checked entry point for arbitrary input paths.
     pub fn finish_unchecked(self) -> Result<NativeProjection, ProjectionError> {
+        let mut result = NativeProjection::default();
+        self.extend_projection(&mut result, false)?;
+        Ok(result)
+    }
+
+    /// Apply a selected path or its append-only suffix, returning whether
+    /// an import span is still open. Only the executor's checked parent
+    /// walk can supply a suffix. Edits and compactions start a new path.
+    pub(crate) fn extend_projection(
+        mut self,
+        result: &mut NativeProjection,
+        mut importing: bool,
+    ) -> Result<bool, ProjectionError> {
+        debug_assert!(result.can_extend());
+        if self.nodes.is_empty() {
+            return Ok(importing);
+        }
         let mut seen = BTreeSet::new();
         let mut session = None;
         for node in &self.nodes {
@@ -125,57 +154,46 @@ impl ProjectionBuilder {
             }
             session = Some(node.session_id);
         }
-        let edits: BTreeMap<_, _> = self
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.payload {
-                NodePayload::ContextEdit {
-                    target,
-                    replacement,
-                } => Some((*target, replacement)),
-                _ => None,
-            })
-            .collect();
-        let editors: BTreeMap<_, _> = self
-            .nodes
-            .iter()
-            .filter_map(|node| match &node.payload {
-                NodePayload::ContextEdit { target, .. } => Some((*target, node.id)),
-                _ => None,
-            })
-            .collect();
-        let mut result = NativeProjection {
-            selected_node_ids: self.nodes.iter().map(|node| node.id).collect(),
-            sources: Vec::new(),
-            messages: Vec::new(),
-            checkpoint_summary: None,
-            system: SystemState::default(),
-            tool_groups: Vec::new(),
-            issues: Vec::new(),
-            unread_mail: None,
-            excerpted_mail: None,
-            import_notices: Vec::new(),
-            import_ends: Vec::new(),
-            provenance: Vec::new(),
-            mail_bodies: BTreeMap::new(),
+        // Move the last edit for each target and the message bodies into
+        // the projection. The caller no longer needs the selected records.
+        let mut edits = BTreeMap::new();
+        for node in &mut self.nodes {
+            if let NodePayload::ContextEdit {
+                target,
+                replacement,
+            } = &mut node.payload
+            {
+                edits.insert(*target, (node.id, replacement.take()));
+            }
+        }
+        // Only a final incomplete group can gain more tool results.
+        // Earlier groups and their strings remain in place.
+        let group_start = if result.issues.is_empty() {
+            result.messages.len()
+        } else {
+            result.issues.clear();
+            result.tool_groups.pop().expect("open tool group").start
         };
-        // Whether the nodes are inside an import span: between an import
-        // start notice and the end notice.
-        let mut importing = false;
-        // A checkpoint that kept a mail node too large to keep whole shows
-        // its messages as excerpts.
-        let excerpted = match self.nodes.first().map(|node| &node.payload) {
-            Some(NodePayload::Compaction {
+        let fresh = result.selected_node_ids.is_empty();
+        result
+            .selected_node_ids
+            .extend(self.nodes.iter().map(|node| node.id));
+        if fresh
+            && let NodePayload::Compaction {
                 controller_notes: Some(notes),
                 ..
-            }) => notes.excerpted_mail,
-            _ => None,
-        };
-        result.excerpted_mail = excerpted;
+            } = &self.nodes[0].payload
+        {
+            result.excerpted_mail = notes.excerpted_mail;
+        }
+        let excerpted = result.excerpted_mail;
         let mut unread = None;
-        let mut system = SystemAccumulator::default();
-        for (index, node) in self.nodes.iter().enumerate() {
-            let mut message = match &node.payload {
+        let mut system = None;
+        let current = |result: &mut NativeProjection| {
+            SystemAccumulator::from(std::mem::take(&mut result.system))
+        };
+        for (index, node) in self.nodes.iter_mut().enumerate() {
+            let mut message = match &mut node.payload {
                 NodePayload::Message(message) if message.role == Role::System => {
                     if message
                         .content
@@ -197,17 +215,25 @@ impl ProjectionBuilder {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    system.apply(&SystemPatch {
-                        text: Some(text),
-                        ..SystemPatch::default()
-                    });
+                    system
+                        .get_or_insert_with(|| current(result))
+                        .apply(&SystemPatch {
+                            text: Some(text),
+                            ..SystemPatch::default()
+                        });
                     None
                 }
-                NodePayload::Message(message) => Some(message.clone()),
+                NodePayload::Message(message) => Some(Message {
+                    role: message.role,
+                    content: std::mem::take(&mut message.content),
+                    tool_call_id: message.tool_call_id.take(),
+                    model: message.model.take(),
+                    usage: message.usage.take(),
+                }),
                 NodePayload::UserShell(result) => user_shell_message(result),
                 NodePayload::InterruptedAssistant { .. } | NodePayload::ImportedMetadata(_) => None,
                 NodePayload::SystemPatch(patch) => {
-                    system.apply(patch);
+                    system.get_or_insert_with(|| current(result)).apply(patch);
                     None
                 }
                 NodePayload::ContextEdit { .. } => None,
@@ -216,7 +242,7 @@ impl ProjectionBuilder {
                     system_checkpoint,
                     controller_notes,
                     ..
-                } if index == 0 => {
+                } if fresh && index == 0 => {
                     result.checkpoint_summary = Some(summary.clone());
                     let kept = split_import_notices(summary);
                     let kept_open = !kept.starts.is_empty() && !kept.end;
@@ -230,8 +256,9 @@ impl ProjectionBuilder {
                         result.import_ends.push(None);
                     }
                     importing = kept_open;
-                    system = SystemAccumulator::default();
-                    system.apply(system_checkpoint);
+                    system
+                        .get_or_insert_with(SystemAccumulator::default)
+                        .apply(system_checkpoint);
                     if summary.trim().is_empty() {
                         result.issues.push(ProjectionIssue::new(
                             IssueKind::InvalidContent,
@@ -253,7 +280,7 @@ impl ProjectionBuilder {
                 )),
                 NodePayload::CustomMessage { content, .. } => {
                     let mut message = Message::text(Role::User, "");
-                    message.content = content.clone();
+                    message.content = std::mem::take(content);
                     Some(message)
                 }
                 NodePayload::AgentMail {
@@ -266,7 +293,6 @@ impl ProjectionBuilder {
                     } else {
                         Shown::Whole
                     };
-                    unread = Some((result.messages.len(), node));
                     let (messages, bodies) = mailbox_messages_with_bodies(
                         node.id,
                         items,
@@ -274,6 +300,7 @@ impl ProjectionBuilder {
                         envelope.as_deref(),
                         shown,
                     )?;
+                    unread = Some((result.messages.len(), &*node));
                     if !bodies.is_empty() {
                         result.mail_bodies.insert(result.messages.len() + 1, bodies);
                     }
@@ -305,19 +332,21 @@ impl ProjectionBuilder {
             // Whether an edit put an agent permissions note at the end of a
             // tool result's own content, outside an import.
             let mut permissions_note = false;
+            let mut edited_by = None;
             if matches!(
                 node.payload,
                 NodePayload::Message(_) | NodePayload::CustomMessage { .. }
-            ) && let Some(replacement) = edits.get(&node.id)
+            ) && let Some((editor, replacement)) = edits.remove(&node.id)
             {
+                edited_by = Some(editor);
                 match replacement {
                     None => message = None,
                     Some(content) => {
                         if let Some(message) = &mut message {
                             permissions_note = !importing
                                 && message.role == Role::Tool
-                                && crate::executor::appends_note(&message.content, content);
-                            message.content = content.clone();
+                                && crate::executor::appends_note(&message.content, &content);
+                            message.content = content;
                         }
                     }
                 }
@@ -327,6 +356,7 @@ impl ProjectionBuilder {
                 // A model response reads all the mail before it.
                 if message.role == Role::Assistant {
                     unread = None;
+                    result.unread_mail = None;
                 }
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
                     && kind == IMPORT_BOUNDARY_KIND
@@ -344,15 +374,8 @@ impl ProjectionBuilder {
             }
             if let Some(message) = &message {
                 let mut provenance = Provenance::new(origin_of(node, message, importing));
-                if let Some(editor) = editors.get(&node.id)
-                    && matches!(
-                        node.payload,
-                        NodePayload::Message(_) | NodePayload::CustomMessage { .. }
-                    )
-                {
-                    provenance.edited_by = Some(*editor);
-                    provenance.permissions_note = permissions_note;
-                }
+                provenance.edited_by = edited_by;
+                provenance.permissions_note = permissions_note;
                 result.provenance.push(provenance);
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
                     && kind == IMPORT_BOUNDARY_KIND
@@ -392,7 +415,9 @@ impl ProjectionBuilder {
                 excerpt: (excerpt != result.messages[start + 1]).then_some(excerpt),
             });
         }
-        result.system = system.finish();
+        if let Some(system) = system {
+            result.system = system.finish();
+        }
         if result
             .system
             .tools
@@ -405,25 +430,33 @@ impl ProjectionBuilder {
                 "tool schemas require a nonempty name and object parameters",
             ));
         }
-        let (groups, issues) = group_messages(result.messages.iter().map(|message| MessageShape {
-            calls: if message.role == Role::Assistant {
-                message
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::ToolCall { call_id, .. } => Some(call_id.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
+        let (groups, issues) = group_messages(result.messages[group_start..].iter().map(
+            |message| MessageShape {
+                calls: if message.role == Role::Assistant {
+                    message
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::ToolCall { call_id, .. } => Some(call_id.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                is_tool: message.role == Role::Tool,
+                result: message.tool_call_id.clone(),
             },
-            is_tool: message.role == Role::Tool,
-            result: message.tool_call_id.clone(),
-        }));
-        result.tool_groups = groups;
+        ));
+        result
+            .tool_groups
+            .extend(groups.into_iter().map(|mut group| {
+                group.start += group_start;
+                group.end_exclusive += group_start;
+                group
+            }));
         result.issues.extend(issues);
-        Ok(result)
+        Ok(importing)
     }
 }
 

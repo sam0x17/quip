@@ -2,18 +2,15 @@
 //! them, and the inventory cache that lets a caller name them without
 //! running `nvidia-smi`.
 //!
-//! A receipt's profile carries the set in its backend revision as
-//! ` gpus:<count>-<8 hex>` exactly when the launch does not use the single
-//! GPU [`GpuRequirements::legacy_pick`] names, so a host that uses that GPU
-//! keeps the receipts it measured before the setting existed.
+//! A receipt names its GPU set with a ` gpus:<count>-<8 hex>` word.
+//! Only a host with one GPU can identify that card by its fingerprint
+//! alone.
 //!
 //! [`GpuSetFacts::detect`] reads the inventory with `nvidia-smi` and, on a
 //! host that lists more than one GPU, writes `<state>/capacity/gpus.json`.
 //! [`GpuSetFacts::cached`] reads only `/proc` facts and that file, so the
 //! terminal and every other synchronous receipt lookup can key a receipt
 //! without waiting for `nvidia-smi`.
-//!
-//! [`GpuRequirements::legacy_pick`]: super::GpuRequirements::legacy_pick
 
 use super::{
     EligibilityOptions, GpuChoice, GpuInventory, GpuSelection, HostFacts, LLAMA_GPU,
@@ -47,7 +44,8 @@ const GPU_TOKEN_PREFIX: &str = "gpus:";
 pub struct GpuSetFacts {
     /// How many GPUs the driver lists.
     pub listed: usize,
-    /// The UUID of [`GpuRequirements::legacy_pick`]'s GPU.
+    /// The UUID of [`GpuRequirements::legacy_pick`]'s GPU. A capacity target
+    /// clears it if the host facts leave the identity ambiguous.
     ///
     /// [`GpuRequirements::legacy_pick`]: super::GpuRequirements::legacy_pick
     pub legacy: Option<String>,
@@ -96,13 +94,13 @@ impl GpuSetFacts {
     /// The backend revision word for this set, such as `gpus:1-3f9a1c0e`:
     /// the count and the first 8 hexadecimal digits of SHA-256 over
     /// `quip-gpu-set-v1\n` and `uuid\n` for each used GPU in CUDA order.
-    /// `None` when the launch uses the legacy GPU alone, or nothing.
+    /// `None` for a launch on the only listed GPU or for an empty set.
     pub fn token(&self) -> Option<String> {
         let legacy_alone = matches!(
             self.used.as_slice(),
             [only] if self.legacy.as_deref().is_some_and(|legacy| legacy.eq_ignore_ascii_case(only))
         );
-        if self.used.is_empty() || legacy_alone {
+        if self.used.is_empty() || (self.listed == 1 && legacy_alone) {
             return None;
         }
         Some(set_token(&self.used))
@@ -119,31 +117,16 @@ impl GpuSetFacts {
         options: EligibilityOptions,
         choice: &GpuChoice,
     ) -> io::Result<DetectedGpus> {
-        let devices = inventory.devices()?;
-        let details = inventory.details().ok();
-        let selection = LLAMA_GPU.select_all(&devices, details.as_deref(), options, choice);
-        if devices.len() > 1 {
-            let record = InventoryRecord::new(host, &devices, details.as_deref());
-            let _ = write_record(
-                &state_dir.join(GPU_INVENTORY_DIRECTORY),
-                GPU_INVENTORY_FILE,
-                &record,
-                MAX_GPU_INVENTORY_BYTES,
-                InventoryRecord::validate,
-            );
-        }
-        Ok(DetectedGpus {
-            devices,
-            details,
-            selection,
-            choice: choice.clone(),
-        })
+        let (detected, _) = DetectedGpus::read(inventory, options, choice)?;
+        detected.cache(state_dir, host);
+        Ok(detected)
     }
 
     /// The set a launch on this host would use, from `host`'s `/proc` facts
     /// and the inventory cache, without running `nvidia-smi`. A host that
-    /// lists at most one GPU reads nothing more and uses no set token. On
-    /// one that lists several, the cache must name exactly the GPUs `/proc`
+    /// lists one GPU reads nothing more and can use an untagged receipt
+    /// only if the choice includes its UUID. On a host that lists several,
+    /// the cache must name exactly the GPUs `/proc`
     /// lists and the same driver; otherwise the set is
     /// [`GpuFacts::Unknown`] until [`GpuSetFacts::detect`] runs.
     pub fn cached(
@@ -152,6 +135,15 @@ impl GpuSetFacts {
         options: EligibilityOptions,
         choice: &GpuChoice,
     ) -> GpuFacts {
+        if let Some(linux) = host.linux()
+            && let [gpu] = linux.gpus.as_slice()
+            && !gpu
+                .uuid
+                .as_deref()
+                .is_some_and(|uuid| choice.includes(uuid))
+        {
+            return GpuFacts::Unknown;
+        }
         let linux = match (GpuFacts::unread(host), host.linux()) {
             (GpuFacts::Unknown, Some(linux)) => linux,
             (unread, _) => return unread,
@@ -193,9 +185,9 @@ pub enum GpuFacts {
     /// The set is known. Hosts without NVIDIA GPUs, and hosts that list
     /// one, know it without reading anything.
     Known(GpuSetFacts),
-    /// The host lists several GPUs and the set is not known: the
-    /// inventory cache is missing or outdated, or `nvidia-smi` could not be
-    /// read. A profile then carries no set token, and
+    /// The launch has no usable GPU, or the set is unknown because
+    /// the cache is missing or outdated or the device query failed.
+    /// A profile then carries no set token, and
     /// [`CapacityTarget::lookup`](crate::capacity::CapacityTarget::lookup)
     /// finds no receipt for it, since the legacy GPU's could have been
     /// measured on other GPUs than the launch uses.
@@ -238,6 +230,29 @@ impl GpuFacts {
         }
     }
 
+    /// Bind a live or cached choice to the host facts behind a receipt.
+    /// On hosts with several cards even the legacy pick needs a token.
+    /// A missing device reading can change which GPU qualifies without
+    /// changing the host fingerprint. A successful read with no usable
+    /// card must not recover an older, untagged measurement either.
+    pub(crate) fn for_receipt(&self, host: &HostFacts) -> Self {
+        let Self::Known(mut set) = self.clone() else {
+            return Self::Unknown;
+        };
+        let listed = host.linux().map_or(&[][..], |linux| linux.gpus.as_slice());
+        if set.used.is_empty() && (set.listed > 1 || listed.len() > 1) {
+            return Self::Unknown;
+        }
+        if let [only] = set.used.as_slice() {
+            let matches = matches!(listed, [gpu]
+                if gpu.uuid.as_deref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(only)));
+            if !matches || set.listed != 1 {
+                set.legacy = None;
+            }
+        }
+        Self::Known(set)
+    }
+
     /// The backend revision word for the set, if it needs one.
     pub fn token(&self) -> Option<String> {
         match self {
@@ -268,9 +283,59 @@ pub struct DetectedGpus {
 }
 
 impl DetectedGpus {
+    /// One inventory snapshot. Eligibility also shows the reason for
+    /// missing optional fields when the detail query failed.
+    pub(super) fn read(
+        inventory: &dyn GpuInventory,
+        options: EligibilityOptions,
+        choice: &GpuChoice,
+    ) -> io::Result<(Self, Option<io::Error>)> {
+        let devices = inventory.devices()?;
+        let (details, warning) = match inventory.details() {
+            Ok(details) => (Some(details), None),
+            Err(error) => (None, Some(error)),
+        };
+        let selection = LLAMA_GPU.select_all(&devices, details.as_deref(), options, choice);
+        Ok((
+            Self {
+                devices,
+                details,
+                selection,
+                choice: choice.clone(),
+            },
+            warning,
+        ))
+    }
+
+    /// Save this reading for synchronous lookups without another query.
+    pub(crate) fn cache(&self, state_dir: &Path, host: &HostFacts) {
+        // Replace a previous complete cache even on a partial reading.
+        // A mismatch with /proc then leaves cached lookups unknown.
+        if self.devices.len() > 1 || host.linux().is_some_and(|linux| linux.gpus.len() > 1) {
+            let record = InventoryRecord::new(host, &self.devices, self.details.as_deref());
+            let _ = write_record(
+                &state_dir.join(GPU_INVENTORY_DIRECTORY),
+                GPU_INVENTORY_FILE,
+                &record,
+                MAX_GPU_INVENTORY_BYTES,
+                InventoryRecord::validate,
+            );
+        }
+    }
+
     /// The set the selection launches on.
     pub fn facts(&self) -> GpuSetFacts {
         GpuSetFacts::of(&self.selection)
+    }
+
+    /// A successful inventory with no usable GPU must not match an
+    /// earlier measurement, even if the driver lists only one card.
+    pub(crate) fn receipt_facts(&self) -> GpuFacts {
+        if self.selection.launched().is_empty() {
+            GpuFacts::Unknown
+        } else {
+            GpuFacts::Known(self.facts())
+        }
     }
 }
 
@@ -410,7 +475,8 @@ impl InventoryRecord {
             .iter()
             .map(|device| &device.uuid)
             .chain(self.details.iter().flatten().map(|details| &details.uuid));
-        if self.devices.is_empty() || !uuids.into_iter().all(|uuid| valid_uuid(uuid)) {
+        // An empty reading cannot match any multi-GPU host.
+        if !uuids.into_iter().all(|uuid| valid_uuid(uuid)) {
             return Err("GPU inventory names a malformed GPU");
         }
         Ok(())

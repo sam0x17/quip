@@ -24,7 +24,7 @@ const METHOD: &str = "quip-probe v1 llama.cpp k=1: fixture; run r1";
 
 /// A Linux host whose NVIDIA kernel module lists `uuids` as RTX 4090s
 /// under `driver`.
-fn host_on(uuids: &[&str], driver: &str) -> HostFacts {
+pub(in crate::capacity) fn host_on(uuids: &[&str], driver: &str) -> HostFacts {
     HostFacts {
         os: "linux".into(),
         arch: "x86_64".into(),
@@ -272,6 +272,155 @@ fn a_newer_validations_file_is_left_alone_and_an_unreadable_one_is_replaced() {
             assert_eq!(error.to_string(), "capacity validation entry is malformed");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn changing_only_the_gpu_list_cannot_transfer_a_measurement() {
+    let pair = [FIRST, SECOND];
+    for (measured, changed) in [
+        (launch(&pair, &pair), &[SECOND, FIRST][..]),
+        (launch(&pair, &pair), &[][..]),
+        (launch(&pair, &[SECOND]), &[FIRST][..]),
+        (launch(&pair, &[FIRST]), &[SECOND][..]),
+        (untagged(&host_on(&pair, DRIVER)), &[SECOND][..]),
+    ] {
+        let (_root, state) = temp_state();
+        measured.record(&state, &measured.receipt(184_320));
+        assert_eq!(entries(&state).len(), 1);
+        let mut value: Value =
+            serde_json::from_slice(&std::fs::read(file(&state)).unwrap()).unwrap();
+        value["entries"][0]["used_gpus"] = serde_json::json!(changed);
+        std::fs::write(file(&state), serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            read_validations(&state, "llama.cpp", "qwen4-abliterated"),
+            Stored::Unreadable(_)
+        ));
+        let next = launch(&[FIRST, SECOND, THIRD], &[FIRST]);
+        assert_eq!(next.earlier(&state).restored(), None);
+    }
+}
+
+#[test]
+fn a_temporary_device_query_gap_cannot_move_a_receipt_between_cards() {
+    use crate::capacity::host::{
+        EligibilityOptions, GpuChoice,
+        gpu::tests::{FakeGpus, device},
+    };
+    let (_root, state) = temp_state();
+    let host = host_on(&[FIRST, SECOND], DRIVER);
+    let read = |missing: bool| {
+        let mut first = device(FIRST, RTX_4090, "8.9", 24_564, DRIVER);
+        if missing {
+            first.compute_capability = None;
+        }
+        let inventory = FakeGpus {
+            devices: vec![first, device(SECOND, RTX_4090, "8.9", 24_564, DRIVER)],
+            details: Some(Vec::new()),
+            ..FakeGpus::default()
+        };
+        let choice = if missing {
+            GpuChoice::All
+        } else {
+            GpuChoice::listed([FIRST])
+        };
+        let options = EligibilityOptions::default();
+        let live = GpuSetFacts::detect(&state, &host, &inventory, options, &choice).unwrap();
+        let cached = GpuSetFacts::cached(&state, &host, options, &choice);
+        assert_eq!(cached, GpuFacts::Known(live.facts()));
+        let managed = ManagedLlamaSettings::default();
+        let entry = quip_models::catalog::catalog_entry(&managed.model).unwrap();
+        Launch {
+            target: CapacityTarget::llama(&managed, GgufTier::setup(entry), &host, false, &cached)
+                .unwrap(),
+            facts: host.fingerprint_facts(),
+        }
+    };
+    let second = read(true);
+    let measured = second.measure(&state, 184_320);
+    second.record(&state, &measured);
+    assert_eq!(entries(&state)[0].used_gpus, [SECOND]);
+    let first = read(false);
+    assert_ne!(first.target.profile, second.target.profile);
+    assert!(matches!(
+        first.target.lookup(&state),
+        ReceiptLookup::Stale { .. }
+    ));
+    assert_eq!(first.earlier(&state).restored(), None);
+    std::fs::remove_file(receipt_path(&state, &measured.profile)).unwrap();
+    assert_eq!(first.earlier(&state).restored(), None);
+    assert!(second.earlier(&state).restored().is_some());
+}
+
+/// An older build chose the second card and left its identity out.
+fn untagged(host: &HostFacts) -> Launch {
+    let mut old = launch_on(host, &[FIRST, SECOND], &[SECOND], None);
+    let revision = &mut old.target.profile.backend_revision;
+    *revision = split_gpu_token(revision).0;
+    old
+}
+
+#[test]
+fn a_single_device_read_must_agree_with_the_host_uuid() {
+    let (_root, state) = temp_state();
+    let host = host_on(&[FIRST], DRIVER);
+    let original = launch(&[FIRST], &[FIRST]);
+    original.measure(&state, 184_320);
+    let other = launch_on(&host, &[SECOND], &[SECOND], None);
+    assert!(matches!(
+        other.target.lookup(&state),
+        ReceiptLookup::Stale { .. }
+    ));
+    assert_eq!(other.earlier(&state).restored(), None);
+}
+
+#[test]
+fn an_old_measurement_cannot_identify_the_card_by_model_alone() {
+    let pair = [FIRST, SECOND];
+    let mut host = host_on(&pair, DRIVER);
+    let PlatformFacts::Linux(linux) = &mut host.platform else {
+        unreachable!()
+    };
+    linux.gpus[1].model = "NVIDIA RTX 6000 Ada Generation".into();
+    let old = untagged(&host);
+    let (_root, state) = temp_state();
+    let receipt = old.measure(&state, 184_320);
+    old.record(&state, &receipt);
+    assert!(legacy_fact(&old.facts).is_none());
+    for used in [&[FIRST][..], &[][..]] {
+        let now = launch_on(&host, &pair, used, None);
+        assert!(!matches!(
+            now.target.lookup(&state),
+            ReceiptLookup::Matched(_)
+        ));
+        assert_eq!(now.earlier(&state).restored(), None);
+    }
+}
+
+#[test]
+fn ambiguous_old_measurements_do_not_restore_carry_or_floor() {
+    let pair = [FIRST, SECOND];
+    let old = untagged(&host_on(&pair, DRIVER));
+    for historical in [false, true] {
+        let (_root, state) = temp_state();
+        let receipt = old.measure(&state, 184_320);
+        if historical {
+            old.record(&state, &receipt);
+            assert!(entries(&state)[0].used_gpus.is_empty());
+            std::fs::remove_file(receipt_path(&state, &receipt.profile)).unwrap();
+        }
+        let more = [FIRST, SECOND, THIRD];
+        for now in [
+            launch(&pair, &[FIRST]),
+            launch(&pair, &[SECOND]),
+            launch(&pair, &[]),
+            launch(&more, &[FIRST]),
+            launch(&more, &[FIRST, THIRD]),
+        ] {
+            let prior = now.earlier(&state);
+            assert!(!matches!(prior.lookup, ReceiptLookup::Matched(_)));
+            assert_eq!((prior.restored(), prior.floor), (None, None));
+        }
     }
 }
 

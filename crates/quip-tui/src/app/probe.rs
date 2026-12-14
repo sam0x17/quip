@@ -1013,7 +1013,7 @@ impl ProbeTime {
     fn of(backend: EngineBackend, gpus: usize) -> Self {
         match backend {
             EngineBackend::LlamaCpp if gpus > 1 => Self {
-                typical_minutes: 7,
+                typical_minutes: 5,
                 bounds: "80 seconds more if the weights are read from disk, at most 40 minutes",
             },
             EngineBackend::LlamaCpp => Self {

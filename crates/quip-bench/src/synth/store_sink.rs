@@ -451,6 +451,111 @@ mod tests {
         synth::generate(profile, seed, &mut sink).unwrap()
     }
 
+    // Recreate the executor's original selection from public history
+    // pages. Unlike a complete raw path, the selection omits excluded
+    // commands and any older checkpoints in the retained range.
+    async fn paged_projection(
+        reader: &dyn quip_agent::executor::Journal,
+        branch: BranchId,
+    ) -> quip_agent::context::NativeProjection {
+        use quip_types::{MAX_QUERY_ITEMS, Message, Role};
+        let before = reader.get_branch(branch).await.unwrap();
+        let mut cursor = None;
+        let mut checkpoint = None;
+        let mut keep = None;
+        let mut tail = Vec::new();
+        let mut retained = Vec::new();
+        let mut bytes = 0;
+        'pages: loop {
+            let page = reader
+                .read_branch(branch, cursor, MAX_QUERY_ITEMS)
+                .await
+                .unwrap();
+            let Some(last) = page.last() else { break };
+            cursor = Some(last.id);
+            for node in page {
+                let boundary = keep == Some(node.id);
+                if !node.payload.is_excluded_user_shell() {
+                    bytes += serde_json::to_vec(&node).unwrap().len();
+                    if checkpoint.is_none() {
+                        if let NodePayload::Compaction { first_kept, .. } = node.payload {
+                            checkpoint = Some(node);
+                            keep = first_kept;
+                            if keep.is_none() {
+                                break 'pages;
+                            }
+                        } else {
+                            tail.push(node);
+                        }
+                    } else if !matches!(
+                        node.payload,
+                        NodePayload::SystemPatch(_)
+                            | NodePayload::Compaction { .. }
+                            | NodePayload::Message(Message {
+                                role: Role::System,
+                                ..
+                            })
+                    ) {
+                        retained.push(node);
+                    }
+                }
+                if boundary {
+                    break 'pages;
+                }
+            }
+        }
+        assert!(bytes <= quip_agent::bridge::RequestOptions::default().max_text_bytes);
+        let mut builder = quip_agent::context::ProjectionBuilder::new();
+        for node in checkpoint
+            .iter()
+            .chain(retained.iter().rev())
+            .chain(tail.iter().rev())
+        {
+            builder.push_selected(node);
+        }
+        let expected = builder.finish_unchecked().unwrap();
+        assert_eq!(reader.get_branch(branch).await.unwrap(), before);
+        expected
+    }
+
+    async fn assert_snapshot_matches_pages(profile: Profile) {
+        let mut fixture = journal();
+        let target = build(profile, synth::DEFAULT_SEED, &mut fixture).target;
+        drop(fixture.store);
+        let (reader, worker) =
+            quip_runtime::bench::journal(&fixture.state.join("journal.sqlite3")).unwrap();
+        let expected = paged_projection(reader.as_ref(), target.branch_id).await;
+        let loaded = quip_agent::executor::load_context(
+            reader.as_ref(),
+            target.branch_id,
+            &quip_agent::bridge::RequestOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            loaded.projection == expected,
+            "projection differs for {profile}"
+        );
+        drop(reader);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn snapshot_matches_paged_projection_with_a_checkpoint() {
+        assert_snapshot_matches_pages(Profile::Medium).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "builds all full-size journal fixtures, including the ten-million-token history"]
+    async fn snapshot_matches_paged_projection_for_every_profile() {
+        for profile in Profile::FIXED
+            .into_iter()
+            .chain([Profile::Active(1_000_000), Profile::Host(7)])
+        {
+            assert_snapshot_matches_pages(profile).await;
+        }
+    }
+
     #[test]
     fn the_journal_holds_exactly_the_generated_history() {
         let mut journal = journal();

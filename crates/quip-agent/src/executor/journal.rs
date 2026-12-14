@@ -1,13 +1,22 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 impl Executor {
     pub(super) async fn load_context(
         &self,
         branch_id: BranchId,
+        previous: Option<&mut LoadedContext>,
     ) -> Result<LoadedContext, ExecutorError> {
         let mut span = perf::span(perf::Kind::LoadContext);
-        let mut loaded =
-            load_context(self.journal.as_ref(), branch_id, &self.request_options).await?;
+        let mut loaded = load_projected(
+            self.journal.as_ref(),
+            branch_id,
+            &self.request_options,
+            previous,
+        )
+        .await?;
         span.items(loaded.projection.messages.len());
         span.finish();
         // A section whose blob is missing or corrupt stays unread and
@@ -20,6 +29,14 @@ impl Executor {
             .system
             .resolve(&self.blobs, Some(&self.section_texts));
         Ok(loaded)
+    }
+
+    pub(super) async fn reload_context(
+        &self,
+        loaded: &mut LoadedContext,
+    ) -> Result<(), ExecutorError> {
+        *loaded = self.load_context(loaded.branch.id, Some(loaded)).await?;
+        Ok(())
     }
 
     pub(super) async fn command(
@@ -131,6 +148,41 @@ impl Executor {
     }
 }
 
+/// The paged Journal fallback can race a branch write. Check the revision
+/// even on a failed page, so a new head is a conflict, not corrupt history.
+pub(super) async fn read_context_pages(
+    journal: &(impl Journal + ?Sized),
+    request: quip_store::ContextRequest,
+) -> quip_store::Result<quip_store::ContextRead> {
+    let id = request.branch_id;
+    let branch = journal.get_branch(id).await?;
+    let mut reader = quip_store::ContextReader::new(request, branch.clone())?;
+    let result = async {
+        let mut before = None;
+        while reader.next_id().is_some() {
+            let page = journal.read_branch(id, before, MAX_QUERY_ITEMS).await?;
+            if page.is_empty() {
+                break;
+            }
+            before = page.last().map(|node| node.id);
+            for node in page {
+                if reader.next_id().is_none() {
+                    break;
+                }
+                reader.push(node)?;
+            }
+        }
+        reader.finish()
+    }
+    .await;
+    if journal.get_branch(id).await? != branch {
+        return Err(StoreError::Conflict(
+            "branch changed while projecting context".into(),
+        ));
+    }
+    result
+}
+
 /// Project the current checkpoint and retained history from a stable branch.
 /// System sections stored as blobs are not read; a caller that needs their
 /// text calls [`SystemState::resolve`](crate::context::SystemState::resolve).
@@ -139,102 +191,102 @@ pub async fn load_context(
     branch_id: BranchId,
     options: &RequestOptions,
 ) -> Result<LoadedContext, ExecutorError> {
-    let branch = journal.get_branch(branch_id).await?;
-    let mut before = None;
-    let mut tail = Vec::new();
-    let mut retained = Vec::new();
-    let mut checkpoint = None;
-    let mut first_kept = None;
-    let mut initialized = false;
-    let mut bytes = 0;
-    'pages: loop {
-        let page = journal
-            .read_branch(branch_id, before, MAX_QUERY_ITEMS)
-            .await?;
-        if page.is_empty() {
-            break;
+    load_projected(journal, branch_id, options, None).await
+}
+
+async fn load_projected(
+    journal: &dyn Journal,
+    branch_id: BranchId,
+    options: &RequestOptions,
+    previous: Option<&mut LoadedContext>,
+) -> Result<LoadedContext, ExecutorError> {
+    use quip_store::{ContextRead, ContextRequest};
+    let after = previous
+        .as_deref()
+        .filter(|context| context.projection.can_extend())
+        .map(|context| context.cursor.clone());
+    let request = ContextRequest {
+        branch_id,
+        max_messages: options.max_messages,
+        max_text_bytes: options.max_text_bytes,
+        after,
+    };
+    match journal.read_context_pages(request).await? {
+        ContextRead::Complete(pages) => project_pages(pages, previous),
+        ContextRead::TextLimit => Err(ExecutorError::Invariant(
+            "active context exceeds the projection memory bound".into(),
+        )),
+        ContextRead::MessageLimit => Err(ExecutorError::Invariant(
+            "active context exceeds the message bound".into(),
+        )),
+    }
+}
+
+fn project_pages(
+    pages: quip_store::ContextPages,
+    previous: Option<&mut LoadedContext>,
+) -> Result<LoadedContext, ExecutorError> {
+    let (mut projection, mut initialized, importing) = if pages.appended {
+        let previous = previous.ok_or_else(|| {
+            ExecutorError::Invariant("context suffix without a matching projection".into())
+        })?;
+        (
+            std::mem::take(&mut previous.projection),
+            previous.initialized,
+            previous.importing,
+        )
+    } else {
+        if let Some(previous) = previous {
+            // Release abandoned history before materializing the new projection.
+            previous.projection = NativeProjection::default();
         }
-        before = page.last().map(|node| node.id);
-        for node in page {
-            if node.payload.is_excluded_user_shell() {
-                if first_kept == Some(node.id) {
-                    break 'pages;
-                }
-                continue;
-            }
-            bytes = serialized_size(&node, options.max_text_bytes.saturating_sub(bytes))
-                .and_then(|length| bytes.checked_add(length))
-                .ok_or_else(|| {
-                    ExecutorError::Invariant(
-                        "active context exceeds the projection memory bound".into(),
-                    )
-                })?;
-            if tail.len() + retained.len() >= options.max_messages {
-                return Err(ExecutorError::Invariant(
-                    "active context exceeds the message bound".into(),
-                ));
-            }
-            // A compaction that recorded no system state, as in an imported
-            // chat, leaves the local system prompt to be applied.
-            initialized |= match &node.payload {
+        (NativeProjection::default(), false, false)
+    };
+
+    let mut nodes = pages.nodes;
+    // An imported checkpoint without system state leaves the local
+    // system prompt to be applied.
+    initialized |= nodes.iter().any(|node| match &node.payload {
+        NodePayload::SystemPatch(_)
+        | NodePayload::Message(Message {
+            role: Role::System, ..
+        }) => true,
+        NodePayload::Compaction {
+            system_checkpoint, ..
+        } => *system_checkpoint != SystemPatch::default(),
+        _ => false,
+    });
+    // Ordinary loads and deltas only reverse the journal's vector.
+    // When there is a checkpoint, it replaces the earlier system state
+    // and comes first in the selection, ahead of retained messages.
+    if let Some(index) = nodes
+        .iter()
+        .position(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+    {
+        let checkpoint = nodes.remove(index);
+        let retained = nodes.split_off(index);
+        nodes.extend(retained.into_iter().filter(|node| {
+            !matches!(
+                node.payload,
                 NodePayload::SystemPatch(_)
-                | NodePayload::Message(Message {
-                    role: Role::System, ..
-                }) => true,
-                NodePayload::Compaction {
-                    system_checkpoint, ..
-                } => *system_checkpoint != SystemPatch::default(),
-                _ => false,
-            };
-            if checkpoint.is_none() {
-                if let NodePayload::Compaction {
-                    first_kept: keep, ..
-                } = &node.payload
-                {
-                    first_kept = *keep;
-                    checkpoint = Some(node);
-                    if first_kept.is_none() {
-                        break 'pages;
-                    }
-                } else {
-                    tail.push(node);
-                }
-            } else {
-                let at_boundary = Some(node.id) == first_kept;
-                if !matches!(
-                    &node.payload,
-                    NodePayload::SystemPatch(_)
-                        | NodePayload::Compaction { .. }
-                        | NodePayload::Message(Message {
-                            role: Role::System,
-                            ..
-                        })
-                ) {
-                    retained.push(node);
-                }
-                if at_boundary {
-                    break 'pages;
-                }
-            }
-        }
+                    | NodePayload::Compaction { .. }
+                    | NodePayload::Message(Message {
+                        role: Role::System,
+                        ..
+                    })
+            )
+        }));
+        nodes.push(checkpoint);
     }
-    let mut builder = ProjectionBuilder::new();
-    if let Some(checkpoint) = checkpoint {
-        builder.push_selected(&checkpoint);
-    }
-    for node in retained.iter().rev().chain(tail.iter().rev()) {
-        builder.push_selected(node);
-    }
-    let projection = builder
-        .finish_unchecked()
+    nodes.reverse();
+    let importing = ProjectionBuilder::from_selected(nodes)
+        .extend_projection(&mut projection, importing)
         .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
-    let current = journal.get_branch(branch_id).await?;
-    if current.context_revision != branch.context_revision {
-        return Err(StoreError::Conflict("branch changed while projecting context".into()).into());
-    }
     Ok(LoadedContext {
-        branch,
+        branch: pages.cursor.branch().clone(),
         projection,
         initialized,
+        cursor: pages.cursor,
+        importing,
     })
 }

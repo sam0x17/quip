@@ -106,7 +106,7 @@ impl LaunchGpus {
     pub(crate) fn facts(&self) -> GpuFacts {
         self.reading.as_ref().map_or_else(
             || GpuFacts::unread(&self.host),
-            |reading| GpuFacts::Known(reading.facts()),
+            |reading| reading.receipt_facts(),
         )
     }
 
@@ -701,7 +701,20 @@ impl ManagedLlamaPlan {
             host: std::sync::Arc::new(HostFacts::detect),
             health: None,
             gpu_choice: Arc::new(GpuChoiceReader::new(None, GpuChoice::All)),
-            inventory: Arc::new(crate::capacity::host::gpu::tests::FakeGpus::default()),
+            inventory: {
+                use crate::capacity::host::gpu::tests::{FIRST, FakeGpus, device};
+                Arc::new(FakeGpus {
+                    devices: vec![device(
+                        FIRST,
+                        "NVIDIA GeForce RTX 4090",
+                        "8.9",
+                        24_564,
+                        "595.91.07",
+                    )],
+                    details: Some(Vec::new()),
+                    ..FakeGpus::default()
+                })
+            },
             launch: None,
         };
         (plan, settings)
@@ -1143,8 +1156,8 @@ mod tests {
     /// written the cache, a probe of a GPU other than the legacy one
     /// measures and keys the GPU its routers load on, so choosing the
     /// legacy GPU, or every GPU, which splits the model across both, finds
-    /// no receipt. The legacy GPU alone adds no set token, so receipts
-    /// measured before the setting stay current.
+    /// no receipt. Either of the two 4090s can be the one-card pick, so
+    /// each has its own token.
     #[tokio::test]
     async fn the_daemon_keys_receipts_by_the_gpus_it_reads_not_the_cache() {
         use crate::capacity::host::gpu::tests::{FIRST, SECOND};
@@ -1152,7 +1165,8 @@ mod tests {
         let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
         let legacy = plan.capacity_target(plan.tier).unwrap().profile;
-        assert!(!legacy.backend_revision.contains("gpus:"));
+        let (base, first) = legacy.backend_revision.rsplit_once(" gpus:").unwrap();
+        assert!(first.starts_with("1-"));
         // The read wrote the cache; remove it, as on a fresh state or one
         // whose cache could not be written.
         let cache = plan.state_dir.join("capacity/gpus.json");
@@ -1162,7 +1176,7 @@ mod tests {
         let (target, gpus) = plan.probe_target().await.unwrap();
         assert_eq!(
             target.profile.backend_revision,
-            format!("{} gpus:1-152447ce", legacy.backend_revision)
+            format!("{base} gpus:1-152447ce")
         );
         let reading = gpus.reading.unwrap();
         assert_eq!(reading.selection.launched()[0].device.uuid, SECOND);
@@ -1935,7 +1949,7 @@ mod tests {
                 cpu: Some("AMD Ryzen 9 7950X 16-Core Processor".into()),
                 gpus: vec![KernelGpu {
                     model: "NVIDIA GeForce RTX 4090".into(),
-                    uuid: Some("GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192".into()),
+                    uuid: Some(crate::capacity::host::gpu::tests::FIRST.into()),
                 }],
                 driver: Some(driver.into()),
             }),

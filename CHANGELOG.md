@@ -132,7 +132,11 @@ journal format or the library APIs.
   daemon restart. With several eligible GPUs selected, Quip splits one
   model across them by layer. Each GPU must have room for its share and
   the memory reserve. The probe checks recall and speed on that split.
-  A change of GPUs invalidates the old set's measurement for the new set.
+  Quip remembers measurements for each GPU choice. Switching back to
+  a matching configuration restores its measured context without
+  another probe. On hosts with several GPUs, run a new probe once
+  if an older measurement left out which GPU it used. A probe
+  interrupted by another GPU job keeps the previous limits.
   Builds from before this key refuse it, so
   remove it, or set it to `all`, before rolling back to one of them.
 - The doctor's `gpus` check shows which layers each selected GPU holds
@@ -140,6 +144,14 @@ journal format or the library APIs.
   listed GPU cannot run the model, a chosen GPU is not listed, or no GPU can
   be used. `quip probe --plan` shows the choice as the `GPUs:` pin
   (`pins.gpus` in JSON).
+- On two RTX 4090s with the pinned `qwen4-abliterated` Q3_K_M split,
+  Quip checks a short reply before sending the long probe prompt.
+  The speed check allows for decoding above 262,144 input tokens.
+  The [measurements](docs/linux-feasibility.md#managed-split-probes)
+  include the input counts and the margin over the speed threshold.
+  `quip probe --plan` and `/probe` estimate about 5 minutes for a split
+  probe, plus 80 seconds if the weights are read from disk. The hard
+  limit stays at 40 minutes.
 - `/model` lists the curated models for this platform: the daemon's model
   under **Installed**, each external provider's models under its name, and
   under **Available** the models not installed, with their download size and
@@ -1020,10 +1032,10 @@ journal format or the library APIs.
 - Detached jobs wait for their output helper to finish writing. Engine and
   provider starts share the lock that prevents other processes from
   inheriting a tool's output pipe on macOS.
-- The picker that `quip resume`, `-r` and `/resume` open reads what its rows
-  show of each chat (the first prompt, message count, run, goal, sub-agent
-  and mail badges) for up to 100 chats in one request, where it asked for
-  each chat on its own, up to 4,096 requests before it showed the list.
+- The picker in `quip resume`, `-r` and `/resume` reads up to 100 chat
+  summaries per request. The daemon reuses prepared queries and skips
+  mail badge calculations for chats with no incoming mail or mail-started
+  turns. It still lets other clients run between chats.
   [Performance fixes](https://github.com/sam0x17/quip/blob/main/docs/development.md#performance-fixes)
 - `quip continue` and `-c` ask the daemon for the directory's newest chat in
   one request, where they read the chat list 100 chats at a time, newest

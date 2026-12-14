@@ -14,7 +14,7 @@ mod word_diff;
 
 use crate::{
     links,
-    markdown::{MarkdownOptions, render_markdown_sourced},
+    markdown::{BlockCache, MarkdownOptions, render_cached},
     row_source::RowSource,
 };
 use notices::Place;
@@ -634,6 +634,12 @@ struct Panel {
     lines: Vec<String>,
 }
 
+#[derive(Default)]
+struct PreviewBlocks {
+    thinking: BlockCache,
+    answer: BlockCache,
+}
+
 /// Stores sanitized previews of one history window, never the entire session.
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
@@ -649,9 +655,10 @@ pub(crate) struct Transcript {
     /// What the rows link.
     links: Links,
     cached_width: Option<u16>,
-    cached_rows: Vec<Line<'static>>,
+    cached_rows: Arc<Vec<Line<'static>>>,
+    preview_blocks: std::cell::RefCell<PreviewBlocks>,
     /// Where the text of each cached row comes from.
-    cached_sources: Vec<RowSource>,
+    cached_sources: Arc<Vec<RowSource>>,
     cached_prompts: Vec<usize>,
     cached_regions: Vec<Region>,
     /// What each edit's box shows, by call ID.
@@ -720,8 +727,9 @@ impl Default for Transcript {
             theme: TranscriptTheme::default(),
             links: Links::default(),
             cached_width: None,
-            cached_rows: Vec::new(),
-            cached_sources: Vec::new(),
+            cached_rows: Arc::default(),
+            preview_blocks: Default::default(),
+            cached_sources: Arc::default(),
             cached_prompts: Vec::new(),
             cached_regions: Vec::new(),
             diffs: HashMap::new(),
@@ -1109,6 +1117,9 @@ impl Transcript {
         if self.live != live {
             self.live = live;
             self.cached_width = None;
+            if !live {
+                *self.preview_blocks.get_mut() = PreviewBlocks::default();
+            }
         }
     }
 
@@ -1225,7 +1236,13 @@ impl Transcript {
             tools: false,
             overrides: &HashMap::new(),
         };
-        entry.render_text(&mut rows, width, &display, false);
+        entry.render_text_cached(
+            &mut rows,
+            width,
+            &display,
+            false,
+            Some(&mut self.preview_blocks.borrow_mut()),
+        );
         let finished = rows.finish_with_marks(width);
         (finished.rows, finished.sources)
     }
@@ -1640,8 +1657,8 @@ impl Transcript {
             self.assemble(&pieces, width, &mut rows);
             self.cache.last = pieces;
             let finished = rows.finish_with_marks(width);
-            self.cached_rows = finished.rows;
-            self.cached_sources = finished.sources;
+            self.cached_rows = Arc::new(finished.rows);
+            self.cached_sources = Arc::new(finished.sources);
             self.cached_prompts = finished.marks;
             self.cached_regions = finished.regions;
             self.cached_live = finished.live;
@@ -1649,6 +1666,16 @@ impl Transcript {
             self.renders = self.renders.wrapping_add(1);
         }
         &self.cached_rows
+    }
+
+    /// The rows just laid out by `rows`. Each rebuild replaces both
+    /// allocations, so a frame can retain the old window for selection.
+    pub(crate) fn shared_rows(&self) -> Arc<Vec<Line<'static>>> {
+        self.cached_rows.clone()
+    }
+
+    pub(crate) fn shared_sources(&self) -> Arc<Vec<RowSource>> {
+        self.cached_sources.clone()
     }
 
     /// Display-only notices for one entry's tool calls: a high-risk call in
@@ -1730,6 +1757,7 @@ impl Transcript {
     }
 
     /// Where the text of each row of the last `rows` call comes from.
+    #[cfg(test)]
     pub(crate) fn row_sources(&self) -> &[RowSource] {
         &self.cached_sources
     }
@@ -1793,6 +1821,17 @@ impl Entry {
     /// Draw the entry without its tool calls, which are pieces of their own.
     /// `absorb` leaves out hidden thinking inside a folded run.
     fn render_text(&self, rows: &mut Rows, width: u16, display: &Display<'_>, absorb: bool) {
+        self.render_text_cached(rows, width, display, absorb, None);
+    }
+
+    fn render_text_cached(
+        &self,
+        rows: &mut Rows,
+        width: u16,
+        display: &Display<'_>,
+        absorb: bool,
+        mut preview: Option<&mut PreviewBlocks>,
+    ) {
         if self.sections.is_empty()
             && !matches!(
                 self.kind,
@@ -1874,11 +1913,12 @@ impl Entry {
                             let start = rows.pushed;
                             let open = display.expanded(&item);
                             if open {
-                                rows.markdown(
+                                rows.markdown_cached(
                                     &paragraphs.join("\n\n"),
                                     width,
                                     rows.theme.thinking,
-                                    false,
+                                    MarkdownOptions::default(),
+                                    preview.as_deref_mut().map(|cache| &mut cache.thinking),
                                 );
                             } else {
                                 // A label for the closed block, which a copy leaves out.
@@ -1918,7 +1958,13 @@ impl Entry {
                                 );
                             }
                             if matches!(section.kind, Kind::Markdown) {
-                                rows.markdown(section.body.trim(), width, base, false);
+                                rows.markdown_cached(
+                                    section.body.trim(),
+                                    width,
+                                    base,
+                                    MarkdownOptions::default(),
+                                    preview.as_deref_mut().map(|cache| &mut cache.answer),
+                                );
                             } else if !section.body.is_empty() {
                                 rows.padded(&section.body, width, style, base, true);
                             }
@@ -2265,10 +2311,21 @@ impl Rows {
     }
 
     fn markdown_with(&mut self, text: &str, width: u16, style: Style, options: MarkdownOptions) {
+        self.markdown_cached(text, width, style, options, None);
+    }
+
+    fn markdown_cached(
+        &mut self,
+        text: &str,
+        width: u16,
+        style: Style,
+        options: MarkdownOptions,
+        cache: Option<&mut BlockCache>,
+    ) {
         let pad = width >= 4;
         let content_width = if pad { width - 2 } else { width };
         let options = options.hyperlinks(self.links.hyperlinks);
-        let (lines, sources) = render_markdown_sourced(text, content_width, style, options);
+        let (lines, sources) = render_cached(text, content_width, style, options, cache);
         for (mut line, source) in lines.into_iter().zip(sources) {
             line.style = style.patch(line.style);
             if line.spans.is_empty() {
@@ -5457,5 +5514,30 @@ mod tests {
         let (json, truncated) = json_preview(&serde_json::json!({"large":"界".repeat(10000)}), 101);
         assert!(truncated);
         assert!(json.len() <= 103); // Lossy UTF-8 may replace an incomplete scalar.
+    }
+}
+
+#[cfg(test)]
+mod streaming {
+    use super::*;
+
+    #[test]
+    fn preview_cache_and_fresh_replies_agree_as_thinking_and_text_stream() {
+        let mut transcript = Transcript::default();
+        transcript.set_live(true);
+        let thought = "First line\n\n# Notes\n\nSecond line";
+        let text = "**Done**\n\n- [x] check\n- [ ] another\n\n```sh\necho ok\n```";
+        for width in [20, 80, 120, 200] {
+            for end in 0..=thought.len() + text.len() {
+                let thought = &thought[..end.min(thought.len())];
+                let reply = &text[..end.saturating_sub(thought.len())];
+                let show = end % 5 != 0;
+                assert_eq!(
+                    transcript.assistant_preview_rows(reply, thought, show, width),
+                    Transcript::default().assistant_preview_rows(reply, thought, show, width),
+                    "offset {end}, width {width}",
+                );
+            }
+        }
     }
 }

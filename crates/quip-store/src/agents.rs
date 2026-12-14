@@ -544,13 +544,22 @@ impl Store {
         if !schema_available(&self.connection)? {
             return Ok(None);
         }
-        let result = self.connection.query_row(
-            "SELECT substr(json_extract(record, '$.objective'), 1, 512), state,
-                    substr(json_extract(record, '$.model'), 1, 256), json_extract(record, '$.updated_at')
-             FROM agents WHERE id = ?1",
-            [id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, read_u64(row, 3)?)),
-        ).optional()?;
+        let result = self
+            .connection
+            .prepare_cached(
+                "SELECT substr(json_extract(record, '$.objective'), 1, 512), state,
+                        substr(json_extract(record, '$.model'), 1, 256), json_extract(record, '$.updated_at')
+                 FROM agents WHERE id = ?1",
+            )?
+            .query_row([id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    read_u64(row, 3)?,
+                ))
+            })
+            .optional()?;
         result
             .map(|(objective, state, model, updated_at)| {
                 Ok(AgentCard {
@@ -1529,11 +1538,8 @@ pub(super) fn find_agent(c: &Connection, id: AgentId) -> Result<Option<AgentReco
         return Ok(None);
     }
     let row: Option<String> = c
-        .query_row(
-            "SELECT record FROM agents WHERE id = ?1",
-            [id.to_string()],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT record FROM agents WHERE id = ?1")?
+        .query_row([id.to_string()], |row| row.get(0))
         .optional()?;
     row.map(|value| {
         check_record(&value)?;

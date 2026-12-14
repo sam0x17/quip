@@ -8,10 +8,7 @@
 
 use super::{
     CapacityProbeReport, CapacityReceipt, CapacityTarget, HostFact, ProfileChanges, ProfileField,
-    host::{
-        LLAMA_GPU,
-        inventory::{split_gpu_token, token_gpu_count},
-    },
+    host::inventory::{split_gpu_token, token_gpu_count},
     host_facts, join_labels,
 };
 use std::fmt;
@@ -127,7 +124,11 @@ pub fn staleness_with_facts(
                 });
                 changes.push(profile(
                     gpus_used(measured_token, None, measured),
-                    gpus_used(current_token, current_used.as_deref(), Some(current_facts)),
+                    if target.gpus == super::host::GpuFacts::Unknown {
+                        "unknown".into()
+                    } else {
+                        gpus_used(current_token, current_used.as_deref(), Some(current_facts))
+                    },
                 ));
             }
             ProfileField::Model => changes.push(profile(before.model.clone(), after.model.clone())),
@@ -203,20 +204,13 @@ pub(super) fn listed_gpus(facts: &[HostFact]) -> Vec<(Option<String>, String)> {
         .collect()
 }
 
-/// The UUID of the GPU the one-GPU rule picks among host facts, which
-/// name each GPU's model and UUID but not its compute capability: the
-/// qualified model with the lowest UUID, or the only GPU.
+/// The host fingerprint identifies an untagged measurement only if it
+/// lists one card. Even an unqualified GPU may have been allowed.
 pub(super) fn legacy_fact(facts: &[HostFact]) -> Option<String> {
-    let gpus = listed_gpus(facts);
-    let qualified = gpus
-        .iter()
-        .filter(|(_, model)| LLAMA_GPU.is_qualified_model(model))
-        .filter_map(|(uuid, _)| uuid.clone())
-        .min();
-    qualified.or_else(|| match gpus.as_slice() {
+    match listed_gpus(facts).as_slice() {
         [(uuid, _)] => uuid.clone(),
         _ => None,
-    })
+    }
 }
 
 /// The collapsed `GPUs listed` change, when either side lists more than
@@ -568,6 +562,7 @@ mod tests {
             1,
             "probe",
         );
+        // An old report lists both cards without naming the one it used.
         let report = report_for(&legacy, both.clone());
         let second = GpuFacts::Known(GpuSetFacts {
             listed: 2,
@@ -588,7 +583,7 @@ mod tests {
         assert!(!changed.contains(ProfileField::BackendRevision));
         assert_eq!(
             lines(&legacy, Some(&report), &target, &both),
-            ["GPUs used GPU-e97ced9a… → GPU-f3a81c52…"]
+            ["GPUs used 1 GPU → GPU-f3a81c52…"]
         );
         // Without the report, the receipt's legacy GPU is unknown.
         assert_eq!(
@@ -625,8 +620,7 @@ mod tests {
         let changed = ProfileChanges::between(&measured.profile, &same.profile, same.instances);
         assert!(changed.contains(ProfileField::BackendRevision));
         assert!(!changed.contains(ProfileField::Gpus));
-        // Before the cache is read, the current set is the legacy GPU
-        // among the host facts.
+        // Before the cache is read the host facts cannot identify the card.
         assert_eq!(
             lines(
                 &measured,
@@ -634,7 +628,7 @@ mod tests {
                 &target_on(&both, REVISION, GpuFacts::Unknown),
                 &both
             ),
-            ["GPUs used 1 GPU → GPU-e97ced9a…"]
+            ["GPUs used 1 GPU → unknown"]
         );
     }
 

@@ -84,7 +84,8 @@ pub struct Validation {
     /// The facts `profile.host` digests.
     pub host_facts: Vec<HostFact>,
     /// The GPUs the measurement used, in CUDA order; empty for a profile
-    /// without a GPU-set token, which used the legacy GPU of `host_facts`.
+    /// without a GPU-set token. Only a single listed GPU can then be
+    /// identified from `host_facts`.
     pub used_gpus: Vec<String>,
     pub context_tokens: u64,
     pub measured_at_ms: TimestampMs,
@@ -123,6 +124,10 @@ impl Validation {
         let receipt = self.receipt();
         receipt.validate()?;
         let unique: BTreeSet<String> = self.used_gpus.iter().map(|u| lowercase_uuid(u)).collect();
+        // The receipt covers the GPU token, but the list used for carry-over
+        // lives alongside it. Check the list in its original CUDA order.
+        let (_, token) = split_gpu_token(&self.profile.backend_revision);
+        let recorded = (!self.used_gpus.is_empty()).then(|| set_token(&self.used_gpus));
         if self.profile_digest != self.profile.digest()
             || self.receipt_digest != receipt.digest()
             || self.context_tokens < MINIMUM_RECEIPT_TOKENS
@@ -131,6 +136,7 @@ impl Validation {
             || self.used_gpus.len() > MAX_SET_GPUS
             || unique.len() != self.used_gpus.len()
             || !self.used_gpus.iter().all(|uuid| valid_uuid(uuid))
+            || recorded.as_deref() != token
             || !bounded_text(&self.method)
         {
             return Err("capacity validation entry is malformed");

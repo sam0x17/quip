@@ -14,7 +14,7 @@ use crate::{
         ReceiptLookup, VramFit, fingerprint, grouped,
         host::{
             DetectedGpus, Eligibility, EligibilityOptions, Exclusion, GpuChoice, GpuFacts,
-            GpuInventory, GpuSetFacts, HostFacts, SelectedGpu, gpu::GpuComputeApp,
+            GpuInventory, HostFacts, SelectedGpu, gpu::GpuComputeApp,
         },
         join_labels, read_report,
         stale::{short, staleness_with_facts},
@@ -46,14 +46,10 @@ const MAC_WORST_SECONDS: u64 = 45 * 60;
 const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
 const LINUX_COLD_LOAD_SECONDS: u64 = 80;
 const LINUX_WORST_SECONDS: u64 = 20 * 60;
-/// The same for one copy split across several GPUs, whose ceiling is
-/// several times one GPU's and takes longer to validate. From its loads
-/// and prefills the two-GPU qualification of 2026-12-12 estimated about
-/// 420 seconds at the ceiling without pipeline parallelism, the mode Quip
-/// splits with: a load, a 32K prefill and two near-full prefills of about
-/// 205 seconds each. With pipeline parallelism, at its lower ceiling, it
-/// estimated about 300. A probe on a split host has yet to time one.
-const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 7 * 60;
+/// On two RTX 4090s the managed probes on 2026-12-13 took 278 and 247
+/// seconds with one deep validation each. Round up to five minutes.
+/// The first load was partly cached. Keep the disk allowance above.
+const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 5 * 60;
 const LINUX_SPLIT_WORST_SECONDS: u64 = 40 * 60;
 
 /// How long a probe stops the model on `backend`, as the plan, settings
@@ -66,7 +62,7 @@ pub fn probe_duration(backend: &str) -> String {
 }
 
 /// [`probe_duration`] of a probe on `gpus` GPUs: llama.cpp split across
-/// several takes `about 7 minutes, 80 seconds more if the weights are read
+/// several takes `about 5 minutes, 80 seconds more if the weights are read
 /// from disk, at most 40 minutes`.
 pub fn probe_duration_on(backend: &str, gpus: usize) -> String {
     let (expected, worst) = if gpus > 1 {
@@ -1142,17 +1138,18 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     );
     // The GPUs a launch would use, read now, which refreshes the inventory
     // cache the terminal reads.
-    let detected = GpuSetFacts::detect(
-        context.state_dir,
+    let (eligibility, detected) = Eligibility::llama_with_inventory(
         context.facts,
         context.gpus,
         context.options,
         &context.settings.capacity.gpus,
-    )
-    .ok();
-    let gpus = detected.as_ref().map_or(GpuFacts::Unknown, |detected| {
-        GpuFacts::Known(detected.facts())
-    });
+    );
+    if let Some(reading) = &detected {
+        reading.cache(context.state_dir, context.facts);
+    }
+    let gpus = detected
+        .as_ref()
+        .map_or(GpuFacts::Unknown, DetectedGpus::receipt_facts);
     let pinned_gpus = (context.facts.os == "linux")
         .then(|| PlanGpus::of(&context.settings.capacity.gpus, detected.as_ref()));
     let target = if saved {
@@ -1181,12 +1178,6 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let earlier = validations::resolve(context.state_dir, &target, &host_facts, lookup.clone());
     let (receipt, set_by) =
         receipt_section(&target, lookup, report.as_ref(), &host_facts, Some(earlier));
-    let eligibility = Eligibility::llama(
-        context.facts,
-        context.gpus,
-        context.options,
-        &context.settings.capacity.gpus,
-    );
     let used: Vec<&SelectedGpu> = eligibility
         .gpus
         .as_ref()

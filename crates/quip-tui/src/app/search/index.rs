@@ -60,6 +60,7 @@ struct Span {
 #[derive(Default)]
 pub(crate) struct Index {
     rows: Option<Vec<String>>,
+    pub(super) generation: Option<u64>,
     text: String,
     spans: Vec<Span>,
     query: Option<(String, Option<Regex>)>,
@@ -84,15 +85,35 @@ impl Index {
 
     /// Search `lines` for the literal query. Returns whether the rows or the
     /// normalized query changed since the previous call.
+    #[cfg(any(test, feature = "bench"))]
     pub fn search(&mut self, lines: &[Line<'_>], query: &str) -> bool {
-        let source_changed = self.rows.as_ref().is_none_or(|rows| {
+        let changed = self.rows.as_ref().is_none_or(|rows| {
             rows.len() != lines.len()
                 || !rows.iter().zip(lines).all(|(old, new)| same_text(old, new))
         });
+        self.generation = None;
+        self.search_rows(lines.iter(), changed, query)
+    }
+
+    pub(super) fn search_document(
+        &mut self,
+        document: &super::super::render::DocumentView,
+        generation: u64,
+        query: &str,
+    ) -> bool {
+        let changed = self.generation.replace(generation) != Some(generation);
+        self.search_rows(document.iter(), changed, query)
+    }
+
+    fn search_rows<'a, 'b: 'a>(
+        &mut self,
+        lines: impl Iterator<Item = &'a Line<'b>>,
+        source_changed: bool,
+        query: &str,
+    ) -> bool {
         if source_changed {
             self.rows = Some(
                 lines
-                    .iter()
                     .map(|line| {
                         line.spans
                             .iter()
@@ -253,6 +274,7 @@ fn push_span(
     });
 }
 
+#[cfg(any(test, feature = "bench"))]
 fn same_text(stored: &str, line: &Line<'_>) -> bool {
     let mut rest = stored;
     for span in &line.spans {

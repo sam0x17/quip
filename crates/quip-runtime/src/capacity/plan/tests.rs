@@ -584,7 +584,7 @@ fn linux_names_one_copy_split_across_several_gpus() {
 fn a_probe_split_across_several_gpus_says_it_takes_longer() {
     assert_eq!(
         probe_duration_on("llama.cpp", 2),
-        "about 7 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
+        "about 5 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
     );
     assert_eq!(
         probe_duration("llama.cpp"),
@@ -932,23 +932,72 @@ fn quips_own_loaded_worker_counts_as_free_gpu_memory() {
 }
 
 #[test]
+fn a_plan_reads_one_inventory_for_both_the_receipt_and_the_prediction() {
+    use crate::capacity::host::{
+        GpuInventory,
+        gpu::{GpuDevice, GpuUsage},
+    };
+    use std::{
+        io,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Default)]
+    struct Inventory {
+        devices: AtomicUsize,
+        details: AtomicUsize,
+    }
+    impl GpuInventory for Inventory {
+        fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+            assert_eq!(self.devices.fetch_add(1, Ordering::Relaxed), 0);
+            Ok(qualified_gpu(24_066).devices)
+        }
+        fn details(&self) -> io::Result<Vec<GpuDetails>> {
+            assert_eq!(self.details.fetch_add(1, Ordering::Relaxed), 0);
+            Ok(Vec::new())
+        }
+        fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
+            Ok(qualified_gpu(24_066).free)
+        }
+        fn usage(&self) -> io::Result<Vec<GpuUsage>> {
+            unreachable!()
+        }
+        fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+            Ok(Vec::new())
+        }
+    }
+    let state = tempfile::tempdir().unwrap();
+    let facts = facts_listing(&[FIRST]);
+    let settings = llama_settings();
+    let receipt = receipt_on(&settings, &facts, &qualified_gpu(24_066), 180_224);
+    write_receipt(state.path(), &receipt).unwrap();
+    let inventory = Inventory::default();
+    let plan = ProbePlan::build(&PlanContext {
+        settings: &settings,
+        state_dir: state.path(),
+        config_dir: state.path(),
+        facts: &facts,
+        gpus: &inventory,
+        options: EligibilityOptions::default(),
+        quip_process: &|_| false,
+    });
+    assert_eq!(inventory.devices.load(Ordering::Relaxed), 1);
+    assert_eq!(inventory.details.load(Ordering::Relaxed), 1);
+    assert_eq!(plan.receipt.state, "matched");
+    assert!(plan.eligibility.eligible);
+    assert!(plan.prediction.error.is_none());
+}
+
+#[test]
 fn a_matched_or_stale_receipt_is_explained() {
     let directory = tempfile::tempdir().unwrap();
     let settings = Settings {
         execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
         ..Settings::default()
     };
-    let facts = linux_facts();
-    // A receipt measured on the plan's host, whose facts are not this test
-    // machine's.
-    let paths = crate::RuntimePaths {
-        state: directory.path().to_owned(),
-        config: directory.path().to_owned(),
-    };
-    let mut target = CapacityTarget::for_installation(&settings, &paths).unwrap();
-    target.profile.host = fingerprint(&facts.fingerprint_facts());
-    assert_ne!(target.profile.host, crate::capacity::host_fingerprint());
-    let receipt = CapacityReceipt::new(target.profile.clone(), 180_224, 1_765_324_800_000, "test");
+    // Measure the same card the plan sees, independent of the test host.
+    let facts = facts_listing(&[FIRST]);
+    let receipt = receipt_on(&settings, &facts, &qualified_gpu(24_066), 180_224);
+    assert_ne!(receipt.profile.host, crate::capacity::host_fingerprint());
     write_receipt(directory.path(), &receipt).unwrap();
     let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
     assert_eq!(plan.receipt.state, "matched");
@@ -963,7 +1012,7 @@ fn a_matched_or_stale_receipt_is_explained() {
     let stale = CapacityReceipt::new(
         CapacityProfile {
             backend_revision: "an earlier build".into(),
-            ..target.profile.clone()
+            ..receipt.profile.clone()
         },
         180_224,
         1_765_324_800_000,
@@ -992,7 +1041,7 @@ fn a_matched_or_stale_receipt_is_explained() {
     let measured = CapacityReceipt::new(
         CapacityProfile {
             host: fingerprint(&earlier.fingerprint_facts()),
-            ..target.profile.clone()
+            ..receipt.profile.clone()
         },
         180_224,
         1_765_324_800_000,
@@ -1007,7 +1056,7 @@ fn a_matched_or_stale_receipt_is_explained() {
     let local = CapacityReceipt::new(
         CapacityProfile {
             host: crate::capacity::host_fingerprint(),
-            ..target.profile.clone()
+            ..receipt.profile.clone()
         },
         180_224,
         1_765_324_800_000,
@@ -1789,7 +1838,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
     );
     assert_eq!(
         (plan.duration.expected_seconds, plan.duration.worst_seconds),
-        (420, 2_400)
+        (300, 2_400)
     );
     let text = plan.render();
     assert_lines(
@@ -1814,7 +1863,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
             "  Coefficients: planning estimate from the RTX 4090 qualification of 2026-12-09, \
              with per-GPU shares from the GGUF layer sizes and the two-GPU qualification of \
              2026-12-12; a probe measures them.",
-            "Duration: a probe stops the model for about 7 minutes, 80 seconds more if the \
+            "Duration: a probe stops the model for about 5 minutes, 80 seconds more if the \
              weights are read from disk, at most 40 minutes; --plan stops nothing",
         ],
     );
@@ -1823,6 +1872,8 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
     assert!(!text.contains("\n  GPU memory: "), "{text}");
 
     let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json["duration"]["expected_seconds"], 300);
+    assert_eq!(json["duration"]["worst_seconds"], 2_400);
     assert_eq!(
         json["eligibility"]["gpus"][0],
         serde_json::json!({

@@ -425,10 +425,9 @@ impl CapacityTarget {
     /// `allow_partial_offload` lets a context pin exceed the measurement but
     /// leaves the profile alone: every probe measures the ceiling entirely
     /// on the GPU, so a receipt applies under either setting. `gpus` adds
-    /// its set token to the backend revision when the launch does not use
-    /// the legacy GPU alone, so measurements of different GPUs never mix,
-    /// and the preset digest of a launch on several GPUs covers their
-    /// split. `None` for a model outside the catalog, or for a set whose
+    /// its set token unless the driver and host facts identify the same
+    /// sole GPU. The preset digest of a launch on several GPUs covers
+    /// their split. `None` for a model outside the catalog, or for a set whose
     /// split cannot be planned, which cannot launch either: a GPU's total
     /// memory is unknown, or the tier pins no layer layout.
     pub(crate) fn llama(
@@ -442,12 +441,14 @@ impl CapacityTarget {
         let candidate = entry.linux_candidate;
         let model_limit = u64::from(entry.mac_profile.context_tokens);
         let configured = managed.context_tokens.map_or(model_limit, u64::from);
+        let facts = host.fingerprint_facts();
+        let gpus = gpus.for_receipt(host);
         let LlamaSet {
             backend_revision, ..
-        } = LlamaSet::plan(entry, tier, gpus)?;
+        } = LlamaSet::plan(entry, tier, &gpus)?;
         Some(Self {
             profile: CapacityProfile {
-                host: fingerprint(&host.fingerprint_facts()),
+                host: fingerprint(&facts),
                 backend: candidate.backend.into(),
                 backend_revision,
                 model: entry.id.into(),
@@ -466,7 +467,7 @@ impl CapacityTarget {
             // One router drives one GPU with one slot.
             instances: InstancePolicy::Automatic { max: 1 },
             allow_partial_offload,
-            gpus: gpus.clone(),
+            gpus,
         })
     }
 

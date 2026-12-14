@@ -1763,3 +1763,25 @@ fn typing_mcp_arguments_opens_a_menu_and_tab_completes_them() {
         _ => panic!("the subcommand did not run"),
     }
 }
+
+#[test]
+fn a_closed_managers_unchanged_keepalive_needs_no_frame() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    assert!(!app.unchanged_mcp_view(&viewed(id)));
+    app.update(viewed(id));
+    assert!(app.unchanged_mcp_view(&viewed(id)));
+    let mut changed = view(id);
+    changed.servers[0].attempt += 1;
+    assert!(!app.unchanged_mcp_view(&Update::McpSession {
+        session_id: id,
+        update: McpUpdate::View(Ok(Box::new(changed))),
+    }));
+    assert!(!app.unchanged_mcp_view(&Update::McpSession {
+        session_id: id,
+        update: McpUpdate::Settled(Box::new(view(id))),
+    }));
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/mcp", &actions);
+    assert!(!app.unchanged_mcp_view(&viewed(id)));
+}

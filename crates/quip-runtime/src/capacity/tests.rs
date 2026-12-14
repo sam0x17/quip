@@ -41,18 +41,24 @@ pub(super) fn omlx_target(
 }
 
 fn llama_target(context: Option<u32>) -> CapacityTarget {
+    llama_target_with_offload(context, false)
+}
+
+fn llama_target_with_offload(context: Option<u32>, allow_partial_offload: bool) -> CapacityTarget {
+    use host::gpu::tests::FIRST;
+
     let managed = ManagedLlamaSettings {
         context_tokens: context,
         ..ManagedLlamaSettings::default()
     };
-    CapacityTarget::llama(
-        &managed,
-        setup_tier(),
-        &HostFacts::detect(),
-        false,
-        &GpuFacts::default(),
-    )
-    .unwrap()
+    let host = validations::tests::host_on(&[FIRST], "595.91.07");
+    let gpus = GpuFacts::Known(GpuSetFacts {
+        listed: 1,
+        legacy: Some(FIRST.into()),
+        used: vec![FIRST.into()],
+        memory_total_mib: vec![Some(24_564)],
+    });
+    CapacityTarget::llama(&managed, setup_tier(), &host, allow_partial_offload, &gpus).unwrap()
 }
 
 /// The tier setup installs for the default Linux model.
@@ -381,20 +387,7 @@ fn a_context_pin_caps_a_receipt_and_applies_without_one() {
 /// applies under the other.
 #[test]
 fn partial_offload_lets_a_pin_exceed_the_full_offload_measurement() {
-    let partial = |context: Option<u32>| {
-        let managed = ManagedLlamaSettings {
-            context_tokens: context,
-            ..ManagedLlamaSettings::default()
-        };
-        CapacityTarget::llama(
-            &managed,
-            setup_tier(),
-            &HostFacts::detect(),
-            true,
-            &GpuFacts::default(),
-        )
-        .unwrap()
-    };
+    let partial = |context| llama_target_with_offload(context, true);
     let pinned = partial(Some(262_144));
     assert!(pinned.allow_partial_offload);
     assert_eq!(pinned.profile, llama_target(Some(262_144)).profile);
@@ -959,12 +952,10 @@ fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
     assert_eq!(target.resolve_lookup(ReceiptLookup::Missing).limit, 200_000);
 }
 
-/// The set token keeps every receipt measured before the setting current on
-/// a host that uses its legacy GPU: one listed GPU, a 4090 beside a GPU
-/// that cannot run the model, or the legacy GPU chosen alone. Any other GPU
-/// adds it, so its measurements never mix with the legacy GPU's.
+/// With several listed GPUs a launch on just one card needs a token,
+/// even if the other card only drives a display.
 #[test]
-fn only_a_set_other_than_the_legacy_gpu_adds_the_set_token() {
+fn only_the_unambiguous_legacy_gpu_omits_the_set_token() {
     use host::{
         EligibilityOptions, GpuChoice, GpuSetFacts, LLAMA_GPU,
         gpu::tests::{FIRST, SECOND, device},
@@ -974,10 +965,24 @@ fn only_a_set_other_than_the_legacy_gpu_adds_the_set_token() {
     let revision = |devices: &[host::gpu::GpuDevice], choice: &GpuChoice| {
         let selection =
             LLAMA_GPU.select_all(devices, Some(&[]), EligibilityOptions::default(), choice);
+        let host = HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: host::PlatformFacts::Linux(host::LinuxFacts {
+                gpus: devices
+                    .iter()
+                    .map(|gpu| host::linux::KernelGpu {
+                        model: gpu.name.clone(),
+                        uuid: Some(gpu.uuid.clone()),
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        };
         CapacityTarget::llama(
             &ManagedLlamaSettings::default(),
             setup_tier(),
-            &HostFacts::detect(),
+            &host,
             false,
             &GpuFacts::Known(GpuSetFacts::of(&selection)),
         )
@@ -989,10 +994,13 @@ fn only_a_set_other_than_the_legacy_gpu_adds_the_set_token() {
     assert_eq!(revision(&[rtx_4090(FIRST)], &GpuChoice::All), plain);
     assert_eq!(
         revision(&[gtx_1080(FIRST), rtx_4090(SECOND)], &GpuChoice::All),
-        plain
+        format!("{plain} gpus:1-152447ce")
     );
     let pair = [rtx_4090(SECOND), rtx_4090(FIRST)];
-    assert_eq!(revision(&pair, &GpuChoice::listed([FIRST])), plain);
+    assert_eq!(
+        revision(&pair, &GpuChoice::listed([FIRST])),
+        format!("{plain} {}", host::inventory::set_token(&[FIRST.into()]))
+    );
     // Both GPUs: the set token, and the preset of the split across them.
     let entry =
         quip_models::catalog::catalog_entry(&ManagedLlamaSettings::default().model).unwrap();

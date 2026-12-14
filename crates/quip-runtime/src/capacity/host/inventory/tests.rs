@@ -42,17 +42,14 @@ fn set(legacy: Option<&str>, used: &[&str]) -> GpuSetFacts {
     }
 }
 
-/// The token is absent while the launch uses the legacy GPU alone, so
-/// receipts measured before the setting stay current, and present for any
-/// other set. Its digest is pinned.
+/// Only a host with one GPU can omit its identity from the revision.
 #[test]
-fn the_set_token_names_any_set_but_the_legacy_gpu_alone() {
+fn the_set_token_names_even_one_card_on_a_multi_gpu_host() {
     assert_eq!(GpuSetFacts::default().token(), None);
-    assert_eq!(set(Some(FIRST), &[FIRST]).token(), None);
-    assert_eq!(
-        set(Some(&FIRST.to_ascii_uppercase()), &[FIRST]).token(),
-        None
-    );
+    let mut first = set(Some(&FIRST.to_ascii_uppercase()), &[FIRST]);
+    assert_eq!(first.token(), Some(set_token(&[FIRST.into()])));
+    first.listed = 1;
+    assert_eq!(first.token(), None);
     assert_eq!(set(None, &[]).token(), None);
     assert_eq!(
         set(Some(FIRST), &[SECOND]).token().as_deref(),
@@ -175,6 +172,42 @@ fn detection_writes_the_inventory_cache_only_on_a_host_with_several_gpus() {
         .is_err()
     );
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), text);
+
+    let options = EligibilityOptions::default();
+    let pair = host(&[FIRST, SECOND], DRIVER);
+    for partial in [&one, &FakeGpus::default()] {
+        GpuSetFacts::detect(state.path(), &pair, &two, options, &GpuChoice::All).unwrap();
+        assert!(
+            GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::All)
+                .known()
+                .is_some()
+        );
+        GpuSetFacts::detect(state.path(), &pair, partial, options, &GpuChoice::All).unwrap();
+        assert_eq!(
+            GpuSetFacts::cached(state.path(), &pair, options, &GpuChoice::All),
+            GpuFacts::Unknown
+        );
+    }
+}
+
+#[test]
+fn a_selection_without_a_usable_gpu_cannot_recover_an_old_receipt() {
+    let state = tempfile::tempdir().unwrap();
+    let one = FakeGpus {
+        devices: vec![rtx_4090(FIRST)],
+        details: Some(vec![details(FIRST, ComputeMode::Prohibited, None, false)]),
+        ..FakeGpus::default()
+    };
+    let detected = GpuSetFacts::detect(
+        state.path(),
+        &host(&[FIRST], DRIVER),
+        &one,
+        EligibilityOptions::default(),
+        &GpuChoice::All,
+    )
+    .unwrap();
+    assert!(detected.selection.launched().is_empty());
+    assert_eq!(detected.receipt_facts(), GpuFacts::Unknown);
 }
 
 /// The cached set takes no inventory, so it cannot run `nvidia-smi`. It
@@ -200,8 +233,15 @@ fn the_cached_set_reads_only_proc_and_a_cache_that_matches_it() {
         options,
         &GpuChoice::listed([SECOND]),
     );
-    assert_eq!(single.token(), None);
-    assert_eq!(single.known().unwrap().listed, 1);
+    assert_eq!(single, GpuFacts::Unknown);
+    let selected = GpuSetFacts::cached(
+        state.path(),
+        &host(&[FIRST], DRIVER),
+        options,
+        &GpuChoice::listed([FIRST]),
+    );
+    assert_eq!(selected.token(), None);
+    assert_eq!(selected.known().unwrap().listed, 1);
 
     let pair = host(&[FIRST, SECOND], DRIVER);
     assert_eq!(
