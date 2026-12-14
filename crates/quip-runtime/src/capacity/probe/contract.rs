@@ -866,6 +866,11 @@ impl MacWatch {
     /// Account for `sample` and say whether the step must stop.
     pub fn observe(&mut self, sample: MacSample) -> Option<Abort> {
         self.record(sample);
+        self.current_abort()
+    }
+
+    /// Judge the latest sample, including the baseline, without recording it twice.
+    pub(super) fn current_abort(&mut self) -> Option<Abort> {
         mac_abort(
             &self.contract,
             &self.baseline,
@@ -1012,6 +1017,11 @@ impl LinuxWatch {
     /// Account for `sample` and say whether the step must stop.
     pub fn observe(&mut self, sample: LinuxSample) -> Option<Abort> {
         self.record(sample);
+        self.current_abort()
+    }
+
+    /// Judge the latest sample, including the baseline, without recording it twice.
+    pub(super) fn current_abort(&mut self) -> Option<Abort> {
         linux_abort(&self.contract, self.recent.as_slice())
     }
 

@@ -3291,6 +3291,102 @@ fn a_receipt_method_stays_short_and_free_of_control_characters() {
 // Cancellation and the time budget.
 
 #[tokio::test]
+async fn step_boundaries_reject_unsafe_baselines_before_polling() {
+    use crate::capacity::probe::{LinuxContract, MacContract};
+    let probe = linux_probe(two_gpus([1000, 1000]));
+    let clock = lock(&probe.world).clock.clone();
+    let stepper = Stepper::new(
+        Arc::new(Mutex::new(LinuxSampler(probe.world))),
+        ProbeCancel::new(),
+        TimeBudget::linux_on(clock, 2),
+    );
+    let mut sample = stepper.sample().await;
+    sample.gpus.as_mut().unwrap()[1].free_mib = Some(1023);
+    let mut watch = LinuxWatch::new(LinuxContract::V1, sample.clone());
+    let never = || async { panic!("unsafe request started") };
+    assert!(matches!(
+        stepper.step(&mut watch, never()).await,
+        Stepped::Aborted {
+            abort: Abort::GpuReserve { .. },
+            stop_engine: false
+        }
+    ));
+    sample.gpus.as_mut().unwrap()[1].foreign.push(GpuProcess {
+        pid: 20_123,
+        name: None,
+        used_mib: Some(1024),
+        gpu: None,
+    });
+    let mut watch = LinuxWatch::new(LinuxContract::V1, sample);
+    assert!(matches!(
+        stepper.step(&mut watch, never()).await,
+        Stepped::Aborted {
+            abort: Abort::ForeignCompute(_),
+            stop_engine: true
+        }
+    ));
+
+    let probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let clock = lock(&probe.world).clock.clone();
+    let stepper = Stepper::new(
+        Arc::new(Mutex::new(MacSampler(probe.world))),
+        ProbeCancel::new(),
+        TimeBudget::mac(clock),
+    );
+    let mut sample = stepper.sample().await;
+    sample.free_percent = Some(1);
+    let mut watch = MacWatch::new(
+        MacContract {
+            budget_bytes: 64 * GIB,
+        },
+        sample,
+    );
+    assert!(matches!(
+        stepper.step(&mut watch, never()).await,
+        Stepped::Aborted {
+            abort: Abort::FreeMemory { .. },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn step_boundaries_check_even_an_immediate_answer_and_its_last_sample() {
+    use crate::capacity::probe::LinuxContract;
+    for (advance, cancel) in [(5, false), (4, false), (0, true), (3, false)] {
+        let probe = linux_probe(two_gpus([1000, 1000]));
+        let clock = lock(&probe.world).clock.clone();
+        let token = ProbeCancel::new();
+        let stepper = Stepper::new(
+            Arc::new(Mutex::new(LinuxSampler(probe.world))),
+            token.clone(),
+            TimeBudget::new(clock.clone(), Duration::ZERO, Duration::from_secs(6)),
+        );
+        // The sampler advances one second at baseline and one at completion.
+        let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await);
+        let result = stepper
+            .step(&mut watch, async {
+                clock.advance(Duration::from_secs(advance));
+                if cancel {
+                    token.cancel();
+                }
+            })
+            .await;
+        if cancel {
+            assert!(matches!(result, Stepped::Cancelled));
+        } else if advance >= 4 {
+            assert!(matches!(result, Stepped::OutOfTime));
+        } else {
+            assert!(matches!(result, Stepped::Done(())));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
     // While waiting for work to drain: production never stopped.

@@ -377,6 +377,7 @@ pub trait Measurement: Send {
 /// A step's contract watch.
 pub(crate) trait StepWatch: Send {
     type Sample;
+    fn current_abort(&mut self) -> Option<Abort>;
     fn observe(&mut self, sample: Self::Sample) -> Option<Abort>;
     fn cancelled(&mut self, at: Duration);
     fn must_stop_engine(&self) -> bool;
@@ -384,6 +385,9 @@ pub(crate) trait StepWatch: Send {
 
 impl StepWatch for MacWatch {
     type Sample = super::MacSample;
+    fn current_abort(&mut self) -> Option<Abort> {
+        MacWatch::current_abort(self)
+    }
     fn observe(&mut self, sample: Self::Sample) -> Option<Abort> {
         MacWatch::observe(self, sample)
     }
@@ -397,6 +401,9 @@ impl StepWatch for MacWatch {
 
 impl StepWatch for LinuxWatch {
     type Sample = super::LinuxSample;
+    fn current_abort(&mut self) -> Option<Abort> {
+        LinuxWatch::current_abort(self)
+    }
     fn observe(&mut self, sample: Self::Sample) -> Option<Abort> {
         LinuxWatch::observe(self, sample)
     }
@@ -496,10 +503,13 @@ where
                 .map(Timed::at)
                 .unwrap_or_default()
                 .saturating_sub(samples[0].at());
+            if self.cancel.is_cancelled() || self.budget.exhausted() {
+                return None;
+            }
             if samples.len() >= GATE_SAMPLES && span >= window {
                 return Some(samples);
             }
-            if self.budget.exhausted() || !self.tick().await {
+            if !self.tick().await || self.budget.exhausted() {
                 return None;
             }
             samples.push(self.sample().await);
@@ -519,6 +529,14 @@ where
         W: StepWatch<Sample = S::Sample>,
         F: Future,
     {
+        if self.cancel.is_cancelled() {
+            return Stepped::Cancelled;
+        }
+        // No request is in flight yet. Reject an unsafe baseline before polling work.
+        if let Some(abort) = watch.current_abort() {
+            let stop_engine = abort.action() == AbortAction::StopEngine;
+            return Stepped::Aborted { abort, stop_engine };
+        }
         if self.budget.exhausted() {
             return Stepped::OutOfTime;
         }
@@ -531,6 +549,7 @@ where
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Stepped::Cancelled,
+                () = tokio::time::sleep(self.budget.remaining()) => return Stepped::OutOfTime,
                 output = running => {
                     let sample = self.sample().await;
                     return match watch.observe(sample) {
@@ -538,6 +557,9 @@ where
                             let stop_engine = abort.action() == AbortAction::StopEngine;
                             Stepped::Aborted { abort, stop_engine }
                         }
+                        // Either the answer or its final sample can cross the limit.
+                        None if cancel.is_cancelled() => Stepped::Cancelled,
+                        None if self.budget.exhausted() => Stepped::OutOfTime,
                         None => Stepped::Done(output),
                     };
                 }
