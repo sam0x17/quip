@@ -14,7 +14,7 @@
 
 
  Capacity not measured: conservative 262,144-token context. /probe measures it
- (about 8 min).
+ (up to 45 min).
  /probe measure  esc dismiss
 
 ────────────────────────────────────────────────────────────────────────────────

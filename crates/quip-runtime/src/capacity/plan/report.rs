@@ -35,11 +35,9 @@ use std::{fmt::Write as _, path::Path};
 /// gets a new schema; new fields may appear within one.
 pub const PROBE_PLAN_SCHEMA: &str = "quip-probe-plan-v1";
 
-/// Mac probe time: typically about 8 minutes and usually within the
-/// 20-minute soft budget, at which the probe skips optional steps; the
-/// 45-minute hard budget stops it.
+/// Planning estimate for a single pass. A failed validation can lead
+/// to two more long prompts within the same hard time limit.
 const MAC_EXPECTED_SECONDS: u64 = 8 * 60;
-const MAC_SOFT_SECONDS: u64 = 20 * 60;
 const MAC_WORST_SECONDS: u64 = 45 * 60;
 /// Linux probe time per quantization with the weights in the page cache;
 /// a cold first load adds 70 to 80 seconds.
@@ -53,8 +51,7 @@ const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 5 * 60;
 const LINUX_SPLIT_WORST_SECONDS: u64 = 40 * 60;
 
 /// How long a probe stops the model on `backend`, as the plan, settings
-/// and dialogs say it: `about 8 minutes, usually under 20, at most 45` on a
-/// Mac. A context-only probe runs the same steps under the same budgets
+/// and dialogs say it. A context-only probe runs the same steps under the same budgets
 /// and differs from a full one by at most a relaunch at another count, so
 /// both scopes take this long.
 pub fn probe_duration(backend: &str) -> String {
@@ -77,12 +74,7 @@ pub fn probe_duration_on(backend: &str, gpus: usize) -> String {
             expected / 60,
             worst / 60
         ),
-        _ => format!(
-            "about {} minutes, usually under {}, at most {}",
-            MAC_EXPECTED_SECONDS / 60,
-            MAC_SOFT_SECONDS / 60,
-            MAC_WORST_SECONDS / 60
-        ),
+        _ => format!("up to {} minutes with retries", MAC_WORST_SECONDS / 60),
     }
 }
 
@@ -1118,7 +1110,7 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             expected_seconds: MAC_EXPECTED_SECONDS,
             worst_seconds: MAC_WORST_SECONDS,
             disruption: format!(
-                "a probe stops the model for {} minutes; --plan stops nothing",
+                "a probe stops the model for {}; --plan stops nothing",
                 probe_duration("omlx")
             ),
         },

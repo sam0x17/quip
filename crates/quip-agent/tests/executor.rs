@@ -4191,3 +4191,109 @@ async fn a_turn_waiting_for_a_slot_says_it_is_queued_until_the_slot_frees() {
     }
     assert_eq!(server.finish().await.len(), 1);
 }
+
+/// No model output can drive a preview flush during prefill. Withhold the
+/// reply until the executor publishes the counters, then finish or cancel.
+#[tokio::test]
+async fn managed_prompt_progress_arrives_before_output_and_allows_cancellation() {
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = EndpointConfig::new(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let mut fixture = Fixture::new(endpoint.clone());
+        let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+        fixture.executor.observer = Some(observer.clone());
+        fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
+            full_context: false,
+            provider: OpenAiProvider::new(
+                endpoint,
+                ProviderProfile::qwen_omlx("routed-qwen"),
+                StreamLimits::default(),
+            )
+            .unwrap()
+            .with_prompt_progress()
+            .into(),
+            ceiling: None,
+            limit: None,
+            estimator: None,
+        }));
+        let cancellation = Cancellation::new();
+        let server = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut stream, request) = read_request(stream).await;
+            assert_eq!(request["return_progress"], true);
+            let event = json!({
+                "choices":[{"index":0, "delta":{"content": ""}}],
+                "prompt_progress":{"total":10_000, "cache":2_000, "processed":4_000, "time_ms":1_000}
+            });
+            let input = format!("data: {event}\n\n");
+            let output = answer("Done.").bytes;
+            let size = input.len() + output.len();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{input}"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            loop {
+                let snapshot = observer
+                    .previews
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item.snapshot.prefill.is_some())
+                    .map(|item| item.snapshot.clone());
+                if let Some(snapshot) = snapshot {
+                    assert_eq!(snapshot.phase, TurnPhase::Generating);
+                    assert!(
+                        snapshot.text.is_empty()
+                            && snapshot.thinking.is_empty()
+                            && snapshot.tools.is_empty()
+                    );
+                    let counts = snapshot.prefill.unwrap();
+                    assert_eq!(
+                        (counts.processed, counts.total, counts.eta_seconds),
+                        (4_000, 10_000, Some(3))
+                    );
+                    break;
+                }
+                observer.changed.notified().await;
+            }
+            if cancel {
+                cancellation.cancel();
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).await.unwrap_or(0), 0);
+            } else {
+                stream.write_all(&output).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), cancellation.clone()),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        observer.assert_ordered(fixture.run.lease());
+        assert_eq!(
+            fixture.saved_run().state,
+            if cancel {
+                RunState::Paused
+            } else {
+                RunState::Completed
+            }
+        );
+        let previews = observer.previews.lock().unwrap();
+        assert!(previews.last().unwrap().snapshot.prefill.is_none());
+        assert!(
+            previews
+                .iter()
+                .all(|item| item.snapshot.text.is_empty() || item.snapshot.prefill.is_none())
+        );
+    }
+}

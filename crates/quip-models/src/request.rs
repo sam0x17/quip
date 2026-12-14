@@ -214,6 +214,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    return_progress: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<WireToolDefinition<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
@@ -335,6 +337,18 @@ pub(crate) fn encode_request(
         &prepare_wire(request, profile, limits, &mut ImageParts::Send)?,
         limits.request_bytes,
     )
+}
+
+/// Only managed engines are asked for progress. Token counting uses the
+/// ordinary request, and the extra field counts against the same byte limit.
+pub(crate) fn encode_progress_request(
+    request: &CompletionRequest,
+    profile: &ProviderProfile,
+    limits: &StreamLimits,
+) -> Result<Vec<u8>> {
+    let mut wire = prepare_wire(request, profile, limits, &mut ImageParts::Send)?;
+    wire.return_progress = Some(true);
+    encode_bounded(&wire, limits.request_bytes)
 }
 
 /// Images left out of a tokenizer request, with their estimated prompt tokens.
@@ -661,6 +675,7 @@ fn prepare_wire<'a>(
         model: &profile.model,
         messages,
         stream: true,
+        return_progress: None,
         max_tokens,
         stream_options: profile.stream_usage.then_some(StreamOptions {
             include_usage: true,
@@ -945,6 +960,36 @@ mod tests {
             ],
             ..CompletionRequest::default()
         }
+    }
+
+    #[test]
+    fn progress_counts_against_the_wire_limit_and_stays_off_tokenization() {
+        let request = request();
+        let profile = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut limits = StreamLimits::default();
+        let plain = encode_request(&request, &profile, &limits).unwrap();
+        assert_eq!(
+            encode_tokenize_request(&request, &profile, &limits)
+                .unwrap()
+                .0,
+            plain
+        );
+        let mut probe: Value =
+            serde_json::from_slice(&encode_progress_request(&request, &profile, &limits).unwrap())
+                .unwrap();
+        assert_eq!(
+            probe.as_object_mut().unwrap().remove("return_progress"),
+            Some(json!(true))
+        );
+        assert_eq!(probe, serde_json::from_slice::<Value>(&plain).unwrap());
+        limits.request_bytes = plain.len();
+        assert_eq!(encode_request(&request, &profile, &limits).unwrap(), plain);
+        assert_eq!(
+            encode_progress_request(&request, &profile, &limits)
+                .unwrap_err()
+                .kind,
+            ErrorKind::LimitExceeded
+        );
     }
 
     fn encoded(request: &CompletionRequest) -> Value {

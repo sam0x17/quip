@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- See how many input tokens a managed local model has read and the
+  estimated time left for the prompt, both in chat and during a hardware
+  probe. A repeat Mac probe can skip larger sizes that recently failed
+  the memory check and revalidate the last size that passed.
+
 - The local context picker can pin a 1,048,576-token window to one chat.
   Run `quip probe --full-context` to test a separate single-request
   profile on the current host. Press End on the Context row of `/model`

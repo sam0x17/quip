@@ -8,7 +8,7 @@
 //! applied, a dry run or a declined proposal, 3 deferred, 4 cancelled and 1
 //! failed.
 
-use crate::capacity_view::{CapacityView, clock, phase_label};
+use crate::capacity_view::{CapacityView, clock, phase_label, step_text};
 use clap::Args;
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp,
@@ -1257,31 +1257,6 @@ impl Output {
         }
         Ok(())
     }
-}
-
-/// `step 5/5 validating 589,824 tokens (ETA 1:42)`, or the phase.
-fn step_text(run: &CapacityRun) -> String {
-    let Some(progress) = run
-        .progress
-        .as_ref()
-        .filter(|progress| !progress.detail.is_empty())
-    else {
-        return phase_label(run.phase).to_owned();
-    };
-    let mut detail = progress.detail.chars();
-    let detail: String = detail
-        .next()
-        .map(|first| first.to_lowercase().chain(detail).collect())
-        .unwrap_or_default();
-    let mut text = if progress.steps > 0 {
-        format!("step {}/{} {detail}", progress.step, progress.steps)
-    } else {
-        detail
-    };
-    if let Some(eta) = progress.eta_seconds {
-        text.push_str(&format!(" (ETA {})", clock(eta)));
-    }
-    text
 }
 
 fn summary_text(summary: &CapacitySummary) -> String {

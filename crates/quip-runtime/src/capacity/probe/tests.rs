@@ -260,6 +260,75 @@ fn a_spec_s_debug_output_keeps_its_text_out() {
 }
 
 #[test]
+fn prefill_estimates_count_only_new_work_and_expire_when_updates_stop() {
+    use quip_models::PromptProgress;
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let counts = PromptProgress {
+        total: 100_000,
+        cache: 80_000,
+        processed: 85_000,
+        time_ms: 10_000,
+    };
+    let mut progress = super::ProbeProgress {
+        step: super::StepProgress {
+            eta: Some(Duration::from_secs(120)),
+            ..Default::default()
+        },
+        step_started: Some(start),
+        prefill: Some((counts, start)),
+        ..Default::default()
+    };
+    let after = |seconds| start + Duration::from_secs(seconds);
+    assert_eq!(progress.remaining_seconds(start), Some(30));
+    assert_eq!(progress.remaining_seconds(after(3)), Some(27));
+    assert_eq!(progress.remaining_seconds(after(15)), None);
+    assert_eq!(
+        progress
+            .prompt_status(after(18))
+            .unwrap()
+            .last_update_seconds,
+        18
+    );
+    progress.prefill = Some((
+        PromptProgress {
+            processed: 100_000,
+            ..counts
+        },
+        start,
+    ));
+    assert_eq!(progress.remaining_seconds(start), None);
+    progress.prefill = Some((
+        PromptProgress {
+            processed: 80_000,
+            ..counts
+        },
+        start,
+    ));
+    // A cache hit alone cannot measure prompt speed. The step estimate
+    // includes an allowance for reply generation.
+    assert_eq!(progress.remaining_seconds(after(2)), None);
+    assert_eq!(progress.remaining_seconds(after(20)), None);
+    assert_eq!(
+        PromptProgress {
+            processed: 99_999,
+            ..counts
+        }
+        .remaining_seconds(),
+        Some(1)
+    );
+    assert_eq!(
+        PromptProgress {
+            total: u64::MAX,
+            time_ms: u64::MAX,
+            ..counts
+        }
+        .remaining_seconds(),
+        None
+    );
+}
+
+#[test]
 fn a_late_follower_sees_only_the_remaining_step_time() {
     use std::time::{Duration, Instant};
     let start = Instant::now();
@@ -280,4 +349,31 @@ fn a_late_follower_sees_only_the_remaining_step_time() {
     assert_eq!(progress.remaining_seconds(after(502)), Some(153));
     progress.step.eta = None;
     assert_eq!(progress.remaining_seconds(after(503)), None);
+}
+
+#[test]
+fn a_reply_ends_the_prompt_estimate_even_without_a_final_counter() {
+    for counters in [false, true] {
+        let mut progress = ProbeProgress {
+            step: StepProgress {
+                eta: Some(Duration::from_secs(120)),
+                detail: "Validating".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if counters {
+            progress.observe_prompt(PromptUpdate::Reading(quip_models::PromptProgress {
+                total: 100_000,
+                cache: 0,
+                processed: 99_000,
+                time_ms: 99_000,
+            }));
+            assert!(progress.prompt_status(Instant::now()).is_some());
+        }
+        progress.observe_prompt(PromptUpdate::Reply);
+        assert!(progress.prompt_status(Instant::now()).is_none());
+        assert!(progress.remaining_seconds(Instant::now()).is_none());
+        assert_eq!(progress.step.detail, "Checking reply");
+    }
 }

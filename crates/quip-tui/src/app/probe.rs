@@ -4,7 +4,7 @@
 //! match the reference agent's dialogs. Every request goes to the daemon over the runtime
 //! client: the daemon owns the engine and runs the probe.
 //!
-//! Escape hides a running probe's modal; the footer keeps `probe NN%`
+//! Escape hides a running probe's modal. The footer keeps its progress
 //! until it ends. Once per daemon generation, a managed engine running at
 //! its conservative unmeasured context shows a banner offering `/probe`
 //! until it is dismissed (`auto_probe = "prompt"`, the default, and
@@ -22,17 +22,23 @@ use super::{
     tree::summary::progress_row,
 };
 use crate::keymap::{Action::*, Keymap};
-use crate::{palette::role, settings::InstancesCheck, transcript::safe_text};
+use crate::{
+    palette::role,
+    settings::InstancesCheck,
+    transcript::{safe_text, text_lines, text_rows},
+};
 use crossterm::event::{KeyCode, KeyEvent};
 use quip_types::{
-    AutoProbe, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun, CapacityScope,
-    CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, EngineBackend, MemoryMode,
+    AutoProbe, CapacityCommand, CapacityPhase, CapacityPrefill, CapacityProbeRequest,
+    CapacityProgress, CapacityRun, CapacityScope, CapacityStart, CapacityStatus, CapacitySummary,
+    CapacityTrigger, EngineBackend, MemoryMode,
 };
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const TITLE: &str = "Hardware probe";
 const USAGE: &str = "Usage: /probe [context|instances|dry-run|status|cancel]";
@@ -112,6 +118,8 @@ pub(super) struct OpenChat<'a> {
 pub(super) struct Probe {
     /// The daemon's latest capacity status.
     pub(super) status: Option<CapacityStatus>,
+    /// Local monotonic time of the last successful status poll.
+    received: Duration,
     /// The daemon generation that answered it.
     generation: Option<String>,
     pub(super) modal: Option<Modal>,
@@ -196,10 +204,33 @@ impl Probe {
             .filter(|run| !run.phase.is_finished())
     }
 
-    /// `probe 42%` for the footer while a probe runs.
-    pub(super) fn footer(&self) -> Option<String> {
+    /// A percentage describes one prompt. A run may try several sizes.
+    pub(super) fn footer(&self, now: Duration) -> Option<String> {
         let run = self.running()?;
-        Some(format!("probe {}%", percent(run)))
+        let age = now.saturating_sub(self.received).as_secs();
+        if age >= QUIET_SECONDS {
+            return Some(format!(
+                "probe · waiting for update · {} elapsed",
+                elapsed(run, age)
+            ));
+        }
+        if run.phase != CapacityPhase::Measuring {
+            return Some(format!("probe {}", phase_label(run.phase)));
+        }
+        let Some((input, percent)) = run.progress.as_ref().and_then(prompt) else {
+            return Some(format!("probe {} elapsed", elapsed(run, age)));
+        };
+        if input.processed == input.total {
+            return Some("probe checking reply".into());
+        }
+        let mut text = format!("probe prompt {percent}%");
+        let quiet = input.last_update_seconds.saturating_add(age);
+        if quiet >= QUIET_SECONDS {
+            text.push_str(&format!(" · last update {} ago", clock(quiet)));
+        } else if let Some(eta) = eta_left(run.progress.as_ref(), age) {
+            text.push_str(&format!(" · ETA {}", clock(eta)));
+        }
+        Some(text)
     }
 
     /// The memory mode production runs, when the daemon says.
@@ -299,6 +330,7 @@ impl Probe {
         status: Result<Box<CapacityStatus>, String>,
         generation: Option<String>,
         requested: bool,
+        now: Duration,
     ) -> Option<Said> {
         let status = match status {
             Ok(status) => *status,
@@ -370,6 +402,7 @@ impl Probe {
                 View::Plan
             };
         }
+        self.received = now;
         self.status = Some(status);
         self.refresh_banner();
         notice.filter(|_| self.modal.is_none()).map(Said::Notice)
@@ -444,14 +477,18 @@ impl Probe {
             "/probe measures it"
         };
         self.banner_key = Some(BannerKey::Offer(generation.clone()));
-        let minutes = ProbeTime::of(status.backend, current.gpus.len()).typical_minutes;
+        let estimate = match status.backend {
+            EngineBackend::LlamaCpp if current.gpus.len() > 1 => "about 5 min",
+            EngineBackend::LlamaCpp => "about 2 min",
+            _ => "up to 45 min",
+        };
         let tokens = grouped(current.context_tokens);
         self.banner = Some(match provisional(current) {
             Some((_, measured_on)) => format!(
-                "Provisional {tokens}-token context from {measured_on}. {measure} (about {minutes} min)."
+                "Provisional {tokens}-token context from {measured_on}. {measure} ({estimate})."
             ),
             None => format!(
-                "Capacity not measured: conservative {tokens}-token context. {measure} (about {minutes} min)."
+                "Capacity not measured: conservative {tokens}-token context. {measure} ({estimate})."
             ),
         });
     }
@@ -516,12 +553,13 @@ impl Probe {
         spinner: char,
         open_chat: Option<OpenChat<'_>>,
         keys: &Keymap,
+        now: Duration,
     ) -> Option<Vec<Line<'static>>> {
         let modal = self.modal.as_ref()?;
         Some(modal.rows(
             self.status.as_ref(),
-            width,
-            height,
+            (width, height),
+            now.saturating_sub(self.received).as_secs(),
             spinner,
             open_chat,
             keys,
@@ -628,8 +666,8 @@ impl Modal {
     fn rows(
         &self,
         status: Option<&CapacityStatus>,
-        width: u16,
-        height: u16,
+        (width, height): (u16, u16),
+        age: u64,
         spinner: char,
         open_chat: Option<OpenChat<'_>>,
         keys: &Keymap,
@@ -675,7 +713,7 @@ impl Modal {
                         &format!(
                             "Measures the largest context this host holds and, while the \
                              instance count is automatic, how many instances fit. {}.",
-                            capitalized(&duration(backend, gpus.len()))
+                            capitalized(duration(backend, gpus.len()))
                         ),
                         " ",
                         width,
@@ -797,24 +835,58 @@ impl Modal {
                 rows.push(hint(&shortcuts, muted));
             }
             View::Progress => {
-                let progress = run.and_then(|run| run.progress.as_ref());
+                // An older daemon may retain the preceding step during restoration.
+                let progress = run
+                    .filter(|run| run.phase == CapacityPhase::Measuring)
+                    .and_then(|run| run.progress.as_ref());
                 let detail = progress
                     .map(|progress| progress.detail.clone())
                     .filter(|detail| !detail.is_empty())
                     .or_else(|| run.map(|run| capitalized(phase_label(run.phase))))
                     .unwrap_or_else(|| "Starting the probe".into());
-                rows.push(progress_row(spinner, "accent", safe_text(&detail)));
+                let body = width.saturating_sub(4);
+                for (index, row) in text_lines(&[Span::raw(detail)], body)
+                    .into_iter()
+                    .enumerate()
+                {
+                    rows.push(progress_row(
+                        if index == 0 { spinner } else { ' ' },
+                        "accent",
+                        row.to_string(),
+                    ));
+                }
                 if let Some(run) = run {
-                    let mut line = Vec::new();
-                    if let Some(progress) = progress.filter(|progress| progress.steps > 0) {
-                        line.push(format!("Step {} of {}", progress.step, progress.steps));
+                    let mut timing = format!("Elapsed {}", elapsed(run, age));
+                    let eta = eta_left(progress, age);
+                    if age >= QUIET_SECONDS {
+                        timing.push_str(&format!(
+                            "\nWaiting for a daemon update · last status {} ago",
+                            clock(age)
+                        ));
+                    } else if let Some((input, percent)) = progress.and_then(prompt) {
+                        let counts = if input.processed == input.total {
+                            format!(
+                                "Read {} prompt tokens · checking reply",
+                                grouped(input.total)
+                            )
+                        } else {
+                            let quiet = input.last_update_seconds.saturating_add(age);
+                            if quiet >= QUIET_SECONDS {
+                                timing.push_str(&format!("\nNo new tokens for {}", clock(quiet)));
+                            } else if let Some(eta) = eta {
+                                timing.push_str(&format!(" · Prompt ETA {}", clock(eta)));
+                            }
+                            format!(
+                                "Prompt {percent}% · {} / {} tokens",
+                                grouped(input.processed),
+                                grouped(input.total)
+                            )
+                        };
+                        rows.extend(text_rows(&counts, width, muted));
+                    } else if let Some(eta) = eta {
+                        timing.push_str(&format!(" · Step ETA {}", clock(eta)));
                     }
-                    line.push(format!("{}%", percent(run)));
-                    if let Some(eta) = progress.and_then(|progress| progress.eta_seconds) {
-                        line.push(format!("ETA {}", clock(eta)));
-                    }
-                    line.push(phase_label(run.phase).into());
-                    push_text(&mut rows, &line.join(" · "), " ", width, muted);
+                    rows.extend(text_rows(&timing, width, muted));
                     if let Some(notice) = progress.and_then(|progress| progress.notice.as_deref()) {
                         push_text(&mut rows, notice, " ", width, muted);
                     }
@@ -956,14 +1028,27 @@ fn automatic_outcome(run: &CapacityRun) -> String {
     }
 }
 
-/// How far a run is, from its steps; 0 before measuring.
-fn percent(run: &CapacityRun) -> u32 {
-    run.progress
-        .as_ref()
-        .filter(|progress| progress.steps > 0)
-        .map_or(0, |progress| {
-            (progress.step.min(progress.steps) * 100 / progress.steps).min(99)
-        })
+/// The daemon supplies the run age even for a late follower. Advance
+/// between polls on the terminal's monotonic clock.
+fn elapsed(run: &CapacityRun, age: u64) -> String {
+    clock((run.updated_at.saturating_sub(run.started_at) / 1_000).saturating_add(age))
+}
+
+fn eta_left(progress: Option<&CapacityProgress>, age: u64) -> Option<u64> {
+    progress?
+        .eta_seconds?
+        .checked_sub(age)
+        .filter(|eta| *eta > 0)
+}
+
+const QUIET_SECONDS: u64 = 15;
+
+fn prompt(progress: &CapacityProgress) -> Option<(CapacityPrefill, u128)> {
+    let input = progress
+        .prefill
+        .filter(|input| input.total > 0 && input.processed <= input.total)?;
+    let percent = u128::from(input.processed) * 100 / u128::from(input.total);
+    Some((input, percent))
 }
 
 /// `589,824 tokens (measured) · 1 instance · Resident`, with ` · 2 GPUs`
@@ -1027,39 +1112,17 @@ fn joined(labels: &[String]) -> String {
     }
 }
 
-/// How long a probe stops the model on a backend, as the daemon's plan
-/// says it: the banner gives the usual minutes, the `/probe` plan all of it.
-struct ProbeTime {
-    /// The minutes a probe usually takes.
-    typical_minutes: u64,
-    /// What follows `about N minutes` in the plan.
-    bounds: &'static str,
-}
-
-impl ProbeTime {
-    fn of(backend: EngineBackend, gpus: usize) -> Self {
-        match backend {
-            EngineBackend::LlamaCpp if gpus > 1 => Self {
-                typical_minutes: 5,
-                bounds: "80 seconds more if the weights are read from disk, at most 40 minutes",
-            },
-            EngineBackend::LlamaCpp => Self {
-                typical_minutes: 2,
-                bounds: "80 seconds more if the weights are read from disk, at most 20 minutes",
-            },
-            _ => Self {
-                typical_minutes: 8,
-                bounds: "usually under 20, at most 45",
-            },
+/// Match the daemon's plan. A standalone terminal does not link the server.
+fn duration(backend: EngineBackend, gpus: usize) -> &'static str {
+    match backend {
+        EngineBackend::LlamaCpp if gpus > 1 => {
+            "about 5 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
         }
+        EngineBackend::LlamaCpp => {
+            "about 2 minutes, 80 seconds more if the weights are read from disk, at most 20 minutes"
+        }
+        _ => "up to 45 minutes with retries",
     }
-}
-
-/// How long a probe takes on `backend`: `about 8 minutes, usually under 20,
-/// at most 45` on a Mac.
-fn duration(backend: EngineBackend, gpus: usize) -> String {
-    let time = ProbeTime::of(backend, gpus);
-    format!("about {} minutes, {}", time.typical_minutes, time.bounds)
 }
 
 fn capitalized(text: &str) -> String {
@@ -1091,7 +1154,7 @@ fn phase_label(phase: CapacityPhase) -> &'static str {
 }
 
 /// `1:42` for 102 seconds.
-fn clock(seconds: u64) -> String {
+pub(super) fn clock(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {
         format!("{hours}:{minutes:02}:{seconds:02}")

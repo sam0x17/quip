@@ -1448,6 +1448,7 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
                             text_offset: 0,
                             thinking_offset: 0,
                             settings_keys: None,
+                            prefill: None,
                             wait: None,
                         }))
                     }

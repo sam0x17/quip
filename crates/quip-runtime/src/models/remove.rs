@@ -447,11 +447,28 @@ fn capacity_files(state: &Path, model: &str) -> io::Result<Vec<(Directory, Vec<S
     else {
         return Ok(Vec::new());
     };
+    use crate::capacity::validations::{Stored, read_validations};
+
     let mut profiles = full_profile_files(&directory, backend, model)?;
     let stem = profile_file_stem(backend, model);
+    // Leave files a later build may own in place, even when they are
+    // larger than this build's report limit. Recovery uses the same check.
+    match read_validations(state, backend, model) {
+        Stored::Missing | Stored::Newer(_) | Stored::Oversize => {}
+        Stored::Read(_) => profiles.push(format!("{stem}.validations.json")),
+        Stored::Unreadable(_) => {
+            let name = format!("{stem}.validations.json");
+            if directory
+                .read(&name, MAX_CAPACITY_REPORT_BYTES)
+                .map_err(io::Error::other)?
+                .is_some()
+            {
+                profiles.push(name);
+            }
+        }
+    }
     for name in [
         format!("{stem}.json"),
-        format!("{stem}.validations.json"),
         format!("report-{stem}.json"),
         format!("full-report-{stem}.json"),
     ] {
@@ -484,6 +501,14 @@ fn capacity_files(state: &Path, model: &str) -> io::Result<Vec<(Directory, Vec<S
     Ok(vec![(directory, profiles), (candidates, matching)])
 }
 
+/// An idle Mac engine still holds its startup plan between generations.
+/// It may discover a verified store there even without a live lease.
+pub(crate) struct ActiveStore {
+    pub(crate) storage: ModelStorage,
+    pub(crate) replacement: Option<String>,
+    pub(crate) lease: Option<weight_removal::Serving>,
+}
+
 impl ModelService {
     /// The controller owns the transition and has checked active chats.
     /// Serialize with job admission as well as downloads in other processes.
@@ -492,7 +517,7 @@ impl ModelService {
         paths: &RuntimePaths,
         model: &str,
         keep: bool,
-        local: Option<weight_removal::Serving>,
+        local: Option<ActiveStore>,
     ) -> RemovalResult<ModelReply> {
         let entry = catalog_entry(model).ok_or_else(|| {
             ProtocolError::new(
@@ -528,7 +553,7 @@ fn remove(
     paths: &RuntimePaths,
     entry: &CatalogEntry,
     keep: bool,
-    local: Option<&weight_removal::Serving>,
+    local: Option<&ActiveStore>,
 ) -> RemovalResult<ModelReply> {
     let id = entry.id;
     let config = &paths.config;
@@ -550,6 +575,22 @@ fn remove(
     }
     let storage = &settings.model_storage;
     let path = storage.destination(config, id).map_err(storage_error)?;
+    // Compare under the activation lock, before retiring either receipt.
+    // Otherwise a launch could rediscover the old copy after removing the new one.
+    if let Some(active) = local {
+        for model in std::iter::once(id).chain(active.replacement.as_deref()) {
+            let planned = active
+                .storage
+                .destination(config, model)
+                .map_err(storage_error)?;
+            if planned != storage.destination(config, model).map_err(storage_error)? {
+                return Err(busy(format!(
+                    "The location of {model} changed. Restart the Quip daemon before removing {id}."
+                )));
+            }
+        }
+    }
+    let lease = local.and_then(|active| active.lease.as_ref());
     let location = platform_weights::verified_model_path(config, id, &path).map_err(|_| {
         ProtocolError::new(
             ErrorCode::NotFound,
@@ -570,7 +611,7 @@ fn remove(
             }
             other => storage_error(other),
         })?;
-        let _exclusive = weight_removal::exclusive(&owned.weights, local).map_err(|error| {
+        let _exclusive = weight_removal::exclusive(&owned.weights, lease).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
                 busy(format!(
                     "Another engine is using {id}. Stop that engine or keep the files."

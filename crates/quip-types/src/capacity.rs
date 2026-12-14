@@ -321,6 +321,16 @@ pub struct CapacityChat {
     pub name: String,
 }
 
+/// The backend's progress reading the current prompt. Counts include the
+/// cached prefix. A fully read prompt may still be awaiting a reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityPrefill {
+    pub processed: u64,
+    pub total: u64,
+    /// Age of the latest advance at the time of this status poll.
+    pub last_update_seconds: u64,
+}
+
 /// Where a running probe is.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityProgress {
@@ -329,6 +339,8 @@ pub struct CapacityProgress {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<CapacityPrefill>,
     /// A line to show once, such as what a cold load costs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,

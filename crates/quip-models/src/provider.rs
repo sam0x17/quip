@@ -4,7 +4,7 @@ use crate::{
     TokenCountExactness, TransientCause,
     assembler::Assembler,
     classify::{self, ErrorBody},
-    request::{encode_request, encode_tokenize_request},
+    request::{encode_progress_request, encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
     token_count::{decode_count, decode_llama_count},
     wire::{
@@ -134,6 +134,7 @@ impl EndpointConfig {
 pub struct OpenAiProvider {
     client: Client,
     skip_cache_store: bool,
+    prompt_progress: bool,
     config: EndpointConfig,
     profile: ProviderProfile,
     limits: StreamLimits,
@@ -205,10 +206,22 @@ impl OpenAiProvider {
         Ok(Self {
             client,
             skip_cache_store: false,
+            prompt_progress: false,
             config,
             profile,
             limits,
         })
+    }
+
+    /// Enable input counters on a route to a managed server. An external
+    /// endpoint can share the same model and protocol without this option.
+    pub fn with_prompt_progress(mut self) -> Self {
+        self.prompt_progress = true;
+        self
+    }
+
+    pub fn supports_prompt_progress(&self) -> bool {
+        self.prompt_progress
     }
 
     /// oMLX honors this header on every completion, including compaction.
@@ -371,11 +384,39 @@ impl OpenAiProvider {
 
     /// Dropping this future or the returned stream cancels its network work.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CompletionStream> {
-        self.chat_stream(request).await.map(CompletionStream::from)
+        self.chat_stream(request, None)
+            .await
+            .map(CompletionStream::from)
     }
 
-    async fn chat_stream(&self, request: CompletionRequest) -> Result<ChatStream> {
-        let body = encode_request(&request, &self.profile, &self.limits)?;
+    /// Ask a managed oMLX or llama.cpp engine for prompt progress.
+    /// The callback runs inline as [`CompletionStream::next_event`]
+    /// reads the stream, so it should return promptly. A backend may omit
+    /// progress. Only generated output and usage produce model events.
+    pub async fn stream_with_progress(
+        &self,
+        request: CompletionRequest,
+        progress: impl Fn(PromptProgress) + Send + Sync + 'static,
+    ) -> Result<CompletionStream> {
+        let observer = ProgressObserver {
+            report: Box::new(progress),
+            last: None,
+        };
+        self.chat_stream(request, Some(observer))
+            .await
+            .map(CompletionStream::from)
+    }
+
+    async fn chat_stream(
+        &self,
+        request: CompletionRequest,
+        progress: Option<ProgressObserver>,
+    ) -> Result<ChatStream> {
+        let body = if progress.is_some() {
+            encode_progress_request(&request, &self.profile, &self.limits)?
+        } else {
+            encode_request(&request, &self.profile, &self.limits)?
+        };
         let mut request = self
             .client
             .post(self.config.endpoint.clone())
@@ -447,6 +488,7 @@ impl OpenAiProvider {
             ));
         }
         Ok(ChatStream {
+            progress,
             response: Some(response),
             decoder: SseDecoder::new(self.limits.sse_line_bytes, self.limits.sse_event_bytes),
             assembler: Assembler::new(self.limits.clone()),
@@ -679,8 +721,75 @@ impl CompletionStream {
     }
 }
 
+/// Input tokens processed by the engine before generating a reply.
+/// Both `processed` and `total` include the cached prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptProgress {
+    pub total: u64,
+    pub cache: u64,
+    pub processed: u64,
+    /// Backend time spent on the prompt, rounded down to whole milliseconds.
+    pub time_ms: u64,
+}
+
+impl PromptProgress {
+    /// Estimated seconds to finish reading the prompt, based on the
+    /// backend's measured rate. A cache hit took no prefill work.
+    pub fn remaining_seconds(self) -> Option<u64> {
+        let read = self.processed.checked_sub(self.cache)?;
+        let left = self.total.checked_sub(self.processed)?;
+        if read == 0 || left == 0 || self.time_ms == 0 {
+            return None;
+        }
+        let estimate =
+            (u128::from(left) * u128::from(self.time_ms)).div_ceil(u128::from(read) * 1_000);
+        u64::try_from(estimate).ok()
+    }
+
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        let total = value.get("total")?.as_u64()?;
+        let cache = value.get("cache")?.as_u64()?;
+        let processed = value.get("processed")?.as_u64()?;
+        if total == 0 || cache > processed || processed > total {
+            return None;
+        }
+        let time = value.get("time_ms")?;
+        let time_ms = time.as_u64().or_else(|| {
+            let ms = time.as_f64()?;
+            (0.0..u64::MAX as f64).contains(&ms).then_some(ms as u64)
+        })?;
+        Some(Self {
+            total,
+            cache,
+            processed,
+            time_ms,
+        })
+    }
+}
+
+struct ProgressObserver {
+    report: Box<dyn Fn(PromptProgress) + Send + Sync>,
+    last: Option<PromptProgress>,
+}
+
+impl ProgressObserver {
+    fn observe(&mut self, progress: PromptProgress) {
+        if self.last.is_some_and(|last| {
+            progress.total != last.total
+                || progress.cache != last.cache
+                || progress.processed <= last.processed
+                || progress.time_ms < last.time_ms
+        }) {
+            return;
+        }
+        self.last = Some(progress);
+        (self.report)(progress);
+    }
+}
+
 /// A Chat Completions stream.
 pub(crate) struct ChatStream {
+    progress: Option<ProgressObserver>,
     response: Option<Response>,
     decoder: SseDecoder,
     assembler: Assembler,
@@ -764,6 +873,28 @@ impl ChatStream {
         }
     }
 
+    fn accept_chunk(&mut self, value: serde_json::Value) -> Result<()> {
+        // Validate the ordinary chat envelope even on progress chunks. A
+        // backend may include usage or output alongside its counters.
+        let progress = self
+            .progress
+            .as_ref()
+            .and_then(|_| PromptProgress::parse(value.get("prompt_progress")?));
+        let events = self.assembler.push(value)?;
+        if let (Some(observer), Some(progress)) = (&mut self.progress, progress) {
+            observer.observe(progress);
+        }
+        if self.progress.is_some()
+            && events
+                .iter()
+                .any(|event| !matches!(event, ModelEvent::Usage(_)))
+        {
+            self.progress = None;
+        }
+        self.events.extend(events);
+        Ok(())
+    }
+
     pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
         loop {
             if let Some(error) = &self.failure {
@@ -807,15 +938,13 @@ impl ChatStream {
                     ));
                     continue;
                 }
-                match value {
-                    Ok(value) => match self.assembler.push(value) {
-                        Ok(events) => self.events.extend(events),
-                        Err(error) => self.fail(error),
-                    },
-                    Err(_) => self.fail(ModelError::new(
-                        ErrorKind::Protocol,
-                        "model stream contained invalid JSON",
-                    )),
+                let result = value
+                    .map_err(|_| {
+                        ModelError::new(ErrorKind::Protocol, "model stream contained invalid JSON")
+                    })
+                    .and_then(|value| self.accept_chunk(value));
+                if let Err(error) = result {
+                    self.fail(error);
                 }
                 continue;
             }

@@ -38,6 +38,20 @@ pub struct TurnPreview {
     /// omit it, and older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<TurnWait>,
+    /// Live only, while the managed engine reads this stream's input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill: Option<PreviewPrefill>,
+}
+
+/// A snapshot before the first generated output. Counts include the
+/// cached prefix and never contribute to the stream's usage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewPrefill {
+    pub processed: u64,
+    pub total: u64,
+    pub updated_at: crate::TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
 }
 
 /// What holds a turn before its model request is sent. A daemon names a

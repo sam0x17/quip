@@ -1816,7 +1816,7 @@ mod tests {
                 ProbePhase::Measuring,
                 measuring(Some(Duration::from_secs(250)))
             ),
-            "a hardware probe is measuring the engine (step 2 of 5, about 5 minutes left); \
+            "a hardware probe is measuring the engine (about 5 minutes left in this step); \
              retry the same command ID"
         );
         assert_eq!(
@@ -1824,7 +1824,7 @@ mod tests {
                 ProbePhase::Deciding,
                 measuring(Some(Duration::from_secs(5)))
             ),
-            "a hardware probe is measuring the engine (step 2 of 5, about a minute left); \
+            "a hardware probe is measuring the engine (about a minute left in this step); \
              retry the same command ID"
         );
         assert_eq!(

@@ -3171,10 +3171,7 @@ url = "https://example.invalid/mcp"
         );
         assert_eq!((rows.recommended, rows.measured), (2, 1));
         assert_eq!(rows.fallback_tokens, 262_144);
-        assert_eq!(
-            rows.probe_duration,
-            "about 8 minutes, usually under 20, at most 45"
-        );
+        assert_eq!(rows.probe_duration, "up to 45 minutes with retries");
 
         // The heuristic RAM limit is the hard upper bound.
         let capped = report_rows(
@@ -3379,10 +3376,7 @@ url = "https://example.invalid/mcp"
         let (resident, offloaded) =
             probed_both_modes(&paths, quip_runtime::capacity::CANDIDATE_LIFETIME_MS + 1);
         let choices = memory_choices(&resident, &paths).unwrap();
-        assert_eq!(
-            choices.probe_duration,
-            "about 8 minutes, usually under 20, at most 45"
-        );
+        assert_eq!(choices.probe_duration, "up to 45 minutes with retries");
         assert_eq!(
             rows(choices),
             [

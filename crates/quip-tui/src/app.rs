@@ -1671,7 +1671,12 @@ impl App {
                 generation,
                 requested,
             } => {
-                match self.probe.update(status, generation, requested) {
+                match self.probe.update(
+                    status,
+                    generation,
+                    requested,
+                    self.clock.since(self.started),
+                ) {
                     Some(probe::Said::Notice(message))
                         if self.probe.modal.is_none() && !self.models.shown() =>
                     {
@@ -6339,6 +6344,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: Some("invalid TOML at line 3".into()),
+            prefill: None,
             wait: None,
         });
         redraw(&mut app, &mut terminal);
@@ -6387,6 +6393,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            prefill: None,
             wait: None,
         };
         app.preview = Some(preview.clone());
@@ -6568,6 +6575,7 @@ mod tests {
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
+                prefill: None,
                 wait: None,
             }));
         }
@@ -6600,6 +6608,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            prefill: None,
             wait: None,
         };
         app.update(Update::Preview(preview(RunLease {
@@ -6662,6 +6671,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            prefill: None,
             wait: None,
         }));
         assert!(app.preview.is_none());
@@ -6788,6 +6798,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            prefill: None,
             wait: None,
         };
         let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {

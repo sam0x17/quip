@@ -268,6 +268,7 @@ fn run(phase: CapacityPhase, step: Option<(u32, &str, Option<u64>)>) -> Capacity
             steps: 5,
             detail: detail.into(),
             eta_seconds: eta,
+            prefill: None,
             notice: None,
         }),
         before: None,
@@ -460,16 +461,72 @@ async fn lines_without_a_terminal_follow_the_step_and_a_30_second_cadence() {
             "probe: Probing model capacity (run r1). The model stops while it is measured; \
              Ctrl-C keeps the current 262,144-token limit.",
             "probe: waiting for running work to finish",
-            "probe: step 1/5 loading the model",
-            "probe: step 5/5 validating 589,824 tokens (ETA 2:50)",
-            "probe: step 5/5 validating 589,824 tokens (ETA 2:20)",
-            "probe: step 5/5 validating 589,824 tokens (ETA 1:50)",
-            "probe: step 5/5 validating 589,824 tokens",
+            "probe: loading the model",
+            "probe: validating 589,824 tokens, step ETA 2:50",
+            "probe: validating 589,824 tokens, step ETA 2:20",
+            "probe: validating 589,824 tokens, step ETA 1:50",
+            "probe: validating 589,824 tokens",
             "probe: Context ceiling: 589,824 tokens (measured on 2026-12-09); was 262,144 \
              (conservative automatic limit; not measured on this host).",
             "probe: Instances: 1.",
         ]
     );
+}
+
+#[tokio::test]
+async fn prompt_counts_change_on_every_poll_but_lines_stay_on_the_existing_cadence() {
+    let mut replies = vec![
+        status(None),
+        status(Some(run(CapacityPhase::Pending, None))),
+    ];
+    for poll in 0..=60 {
+        let mut current = run(
+            CapacityPhase::Measuring,
+            Some((5, "Validating 240,000 tokens", Some(90))),
+        );
+        current.updated_at += poll * 500;
+        current.progress.as_mut().unwrap().prefill = Some(quip_types::CapacityPrefill {
+            processed: poll * 1_000,
+            total: 240_000,
+            last_update_seconds: 0,
+        });
+        replies.push(status(Some(current)));
+    }
+    replies.push(ended(CapacityPhase::Applied, "done"));
+    let followed = follow(&[], replies, Mode::Lines, Presses(0)).await;
+    let lines: Vec<_> = followed
+        .lines
+        .iter()
+        .filter(|line| line.contains("validating"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("prompt 0% (0/240,000 tokens)"));
+    assert!(
+        lines[1].ends_with("prompt 25% (60,000/240,000 tokens), prompt ETA 1:30, 0:30 elapsed")
+    );
+}
+
+#[test]
+fn prompt_estimates_end_when_the_counts_go_quiet_or_the_prompt_finishes() {
+    let mut current = run(CapacityPhase::Measuring, Some((5, "Validating", Some(100))));
+    let mut input = quip_types::CapacityPrefill {
+        processed: 1_024,
+        total: 4_096,
+        last_update_seconds: 18,
+    };
+    current.progress.as_mut().unwrap().prefill = Some(input);
+    assert_eq!(
+        step_text(&current),
+        "validating, prompt 25% (1,024/4,096 tokens), no new tokens for 0:18"
+    );
+    input.processed = input.total;
+    current.progress.as_mut().unwrap().prefill = Some(input);
+    assert_eq!(
+        step_text(&current),
+        "validating, read 4,096 prompt tokens, checking reply"
+    );
+    current.phase = CapacityPhase::Restoring;
+    assert_eq!(step_text(&current), "restoring production");
 }
 
 /// At a terminal each step the run moves on from stays as a line, without

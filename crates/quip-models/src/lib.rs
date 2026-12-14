@@ -26,7 +26,9 @@ pub mod wire;
 
 pub use classify::MAX_RETRY_AFTER_MS;
 pub use model_provider::ModelProvider;
-pub use provider::{Answered, CompletionStream, EndpointConfig, OpenAiProvider, ProxyPolicy};
+pub use provider::{
+    Answered, CompletionStream, EndpointConfig, OpenAiProvider, PromptProgress, ProxyPolicy,
+};
 pub use request::{
     ChatAssistant, CompletionRequest, ImageFrame, ImageSource, RequestMessage, UserContent,
 };

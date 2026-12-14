@@ -105,11 +105,47 @@ pub struct ProbeProgress {
     pub step: StepProgress,
     /// Monotonic clock at publication, shared by all followers of a step.
     pub step_started: Option<Instant>,
+    /// Counters and local arrival time, reset on each new attempt.
+    pub prefill: Option<(quip_models::PromptProgress, Instant)>,
 }
 
 impl ProbeProgress {
-    /// Once the estimate has elapsed the finish time is unknown.
+    pub(super) fn observe_prompt(&mut self, update: super::PromptUpdate) {
+        match update {
+            super::PromptUpdate::Reading(counts) => {
+                self.prefill = Some((counts, Instant::now()));
+            }
+            super::PromptUpdate::Reply => {
+                self.prefill = None;
+                self.step.eta = None;
+                self.step.detail = "Checking reply".into();
+            }
+        }
+    }
+
+    pub(crate) fn prompt_status(&self, now: Instant) -> Option<quip_types::CapacityPrefill> {
+        let (counts, at) = self.prefill?;
+        Some(quip_types::CapacityPrefill {
+            processed: counts.processed,
+            total: counts.total,
+            last_update_seconds: now.saturating_duration_since(at).as_secs(),
+        })
+    }
+
+    /// Prefer the observed uncached rate over an initial step estimate.
+    /// An unchanged counter cannot establish a new rate, and a finished
+    /// prompt says nothing about how long the reply will take.
     pub(crate) fn remaining_seconds(&self, now: Instant) -> Option<u64> {
+        if let Some((counts, at)) = self.prefill {
+            let age = now.saturating_duration_since(at).as_secs();
+            if counts.processed >= counts.total || age >= 15 {
+                return None;
+            }
+            return counts
+                .remaining_seconds()
+                .and_then(|seconds| seconds.checked_sub(age))
+                .filter(|seconds| *seconds > 0);
+        }
         let elapsed = self
             .step_started
             .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
@@ -156,6 +192,7 @@ pub struct ProbeController<H> {
 struct Recorder<'a> {
     state_dir: &'a Path,
     run: &'a mut ProbeRun,
+    target: &'a CapacityTarget,
     progress: &'a watch::Sender<ProbeProgress>,
 }
 
@@ -177,11 +214,27 @@ impl MeasureRecorder for Recorder<'_> {
         self.write()
     }
 
+    fn mac_recheck(&self, instances: u32) -> Option<u64> {
+        let receipt = self.run.previous_receipt.as_ref()?;
+        let profile = &self.target.profile;
+        let report = crate::capacity::read_report(self.state_dir, &profile.backend, &profile.model)
+            .ok()??;
+        mac_recheck(self.target, instances, receipt, &report, crate::now_ms())
+    }
+
     fn progress(&mut self, step: StepProgress) {
         self.progress.send_modify(|progress| {
             progress.step_started = Some(Instant::now());
             progress.step = step;
+            progress.prefill = None;
         });
+    }
+
+    fn prompt_observer(&self) -> Option<super::PromptObserver> {
+        let sender = self.progress.clone();
+        Some(std::sync::Arc::new(move |update| {
+            sender.send_modify(|current| current.observe_prompt(update));
+        }))
     }
 }
 
@@ -219,8 +272,14 @@ impl<H: ProbeHost> ProbeController<H> {
         );
         run.phase = phase;
         run.updated_at_ms = run.updated_at_ms.max(crate::now_ms());
-        self.progress
-            .send_modify(|progress| progress.phase = Some(phase));
+        self.progress.send_modify(|progress| {
+            progress.phase = Some(phase);
+            if phase != ProbePhase::Measuring {
+                progress.prefill = None;
+                progress.step = StepProgress::default();
+                progress.step_started = None;
+            }
+        });
         write_probe_run(&self.state_dir, run)
     }
 
@@ -369,6 +428,7 @@ impl<H: ProbeHost> ProbeController<H> {
             let mut recorder = Recorder {
                 state_dir: &self.state_dir,
                 run: &mut *run,
+                target: &request.target,
                 progress: &self.progress,
             };
             let mut context = MeasureContext {
@@ -767,4 +827,71 @@ fn receipt_summary(run: &ProbeRun) -> String {
         ),
         None => "nothing".into(),
     }
+}
+
+/// Look for a larger request that hit the reserve before the measured
+/// ceiling passed. The receipt alone may be stale or a calibration fallback,
+/// and the ordinary report can be replaced by a later dry run.
+pub(super) fn mac_recheck(
+    target: &CapacityTarget,
+    instances: u32,
+    receipt: &CapacityReceipt,
+    report: &crate::capacity::CapacityProbeReport,
+    now: quip_types::TimestampMs,
+) -> Option<u64> {
+    use super::{
+        SIZING_WINDOW_TOKENS,
+        search::{PROBE_VERSION, VALIDATION_MARGIN_TOKENS},
+    };
+    use crate::capacity::{CapacityProfile, ProbeStepKind, ProbeStepOutcome, RESUME_LIFETIME_MS};
+
+    let context = receipt.context_tokens;
+    let profile = CapacityProfile {
+        instances,
+        ..target.profile.clone()
+    };
+    let decision = &report.decision;
+    if profile.backend != "omlx"
+        || !target.instances.accepts(instances)
+        || (!target.automatic && target.configured > context)
+        || receipt.profile != profile
+        || report.profile != profile
+        || !report.facts_match_profile()
+        || report.probe_version != PROBE_VERSION
+        || report.measured_at_ms != receipt.measured_at_ms
+        || now.checked_sub(report.measured_at_ms)? >= RESUME_LIFETIME_MS
+        || !receipt
+            .method
+            .ends_with(&format!("; {}; run {}", report.build, report.run_id))
+        || decision.context_tokens != context
+        || decision.instances != instances
+        || decision.parallel != 1
+        || decision.ple_ssd_offload != profile.ple_ssd_offload
+        || report
+            .alternatives
+            .iter()
+            .any(|alternative| alternative.measured && alternative.ple_ssd_offload.is_some())
+    {
+        return None;
+    }
+
+    let (last, earlier) = report.steps.split_last()?;
+    let prompt = context.checked_sub(VALIDATION_MARGIN_TOKENS)?;
+    let range = prompt.saturating_sub(SIZING_WINDOW_TOKENS)..=prompt;
+    if last.kind != ProbeStepKind::Validate
+        || last.outcome != ProbeStepOutcome::Passed
+        || last.context_tokens != Some(context)
+        || !range.contains(&last.prompt_tokens?)
+        || report.steps.iter().any(|step| step.full_context.is_some())
+    {
+        return None;
+    }
+    earlier
+        .iter()
+        .any(|step| {
+            step.kind == ProbeStepKind::Validate
+                && step.outcome == ProbeStepOutcome::ReserveShort
+                && step.context_tokens.is_some_and(|failed| failed > context)
+        })
+        .then_some(context)
 }

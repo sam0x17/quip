@@ -150,6 +150,7 @@ pub struct MacSearch {
     inputs: MacSearchInputs,
     predicted: u64,
     candidate: Option<u64>,
+    recheck: Option<u64>,
     /// The current candidate is the one step up.
     stepping_up: bool,
     stepped_up: bool,
@@ -178,12 +179,25 @@ impl MacSearch {
             inputs,
             predicted,
             candidate: (predicted > inputs.calibrated).then_some(predicted),
+            recheck: None,
             stepping_up: false,
             stepped_up: false,
             validations: 0,
             passed: None,
             failed: None,
             guard_limited: false,
+        }
+    }
+
+    /// Start at the earlier pass if the fresh prediction still permits it.
+    /// Never speculate upward on this run. A miss follows the usual retries.
+    pub(crate) fn recheck(&mut self, context: u64) {
+        if self.validations == 0
+            && context > self.inputs.calibrated
+            && context == round_down(context)
+        {
+            self.candidate = self.candidate.map(|candidate| candidate.min(context));
+            self.recheck = Some(context);
         }
     }
 
@@ -279,7 +293,8 @@ impl MacSearch {
         peak_bytes: Option<u64>,
         allowed: impl FnOnce(u64) -> bool,
     ) -> Option<u64> {
-        if self.stepped_up
+        if self.recheck.is_some()
+            || self.stepped_up
             || context >= self.inputs.model_limit
             || self.validations >= MAX_MAC_VALIDATIONS
         {
@@ -364,6 +379,9 @@ impl MacSearch {
                     Failure::Decode => "decode was too slow at",
                 };
                 format!("{what} {} tokens", grouped(failed))
+            }
+            _ if self.recheck == Some(context) => {
+                "the last verified context after a larger request hit the memory reserve".into()
             }
             _ => "the memory budget B".into(),
         }

@@ -657,11 +657,10 @@ the measurement ran with until a full probe measures the recommended one, so
 after a probe under the `instances = 1` that earlier releases saved, it reads
 `Automatic (1 until a probe; recommended 2)`. Choosing a count other than
 the measured one asks first: `Changing instances invalidates the capacity
-measurement. Quip uses 262,144 until it is measured again (about 8 minutes,
-usually under 20, at most 45).` Choosing **Automatic** while it would run
+measurement. Quip uses 262,144 until it is measured again (up to 45 minutes with retries).` Choosing **Automatic** while it would run
 another count than the recommended one asks too: `Automatic runs 1
 instance, the measured count, until a probe measures the recommended 2
-(about 8 minutes, usually under 20, at most 45).` The duration is the one
+(up to 45 minutes with retries).` The duration is the one
 `quip probe` plans for the backend. **Apply and
 probe** saves and applies the draft through the settings transaction and
 then asks the daemon that runs it for a probe that lets running turns finish
@@ -719,8 +718,7 @@ mode at the instance count that will run, saving applies that measurement
 as a receipt without probing again, and the rows keep reading that run's
 report. Otherwise choosing the mode asks first, as a count does:
 `SSD-backed embeddings has no measurement at this instance count. Quip uses
-262,144 until it is measured (about 8 minutes, usually under 20, at most
-45).` with **Apply and probe**, **Apply** and **Cancel**, and a save that
+262,144 until it is measured (up to 45 minutes with retries).` with **Apply and probe**, **Apply** and **Cancel**, and a save that
 leaves the new mode at the fallback says so: `SSD-backed embeddings has no
 measurement that applies, so Quip uses 262,144 tokens until a probe measures
 it.` The probe
@@ -825,7 +823,7 @@ GPU UUIDs in the check, in text and JSON, keep only their last four
 characters, such as `…6789`, because doctor output gets pasted into bug
 reports. `quip status` adds the same summary as `data.capacity`, such as
 `Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory:
-Resident · no probe running` or `Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42`,
+Resident · no probe running` or `Capacity: probe validating 589,824 tokens, prompt 50% (294,400/588,800 tokens), prompt ETA 1:42`,
 and prints it at a terminal; it asks the daemon and reads the files when the
 daemon does not answer. A model split across several GPUs adds their count
 after the instances, `Capacity: 765,952 tokens (measured 2026-12-12) · 1
@@ -1036,8 +1034,7 @@ llama.cpp on Linux include `GPUs: all` or the chosen GPUs' labels (`pins.gpus`
 in JSON, `"all"` or a list), and the predicted
 quantization tier, context and instance count with the reasons. It also prints
 the fallback for an automatic profile without a matching receipt and how long
-a probe would stop the model: on a Mac about 8 minutes, usually under 20 and
-at most 45, and on Linux about 2 minutes per quantization and at most 20.
+a probe would stop the model: on a Mac up to 45 minutes with retries, and on Linux about 2 minutes per quantization and at most 20.
 `--json` prints the same plan as one `quip-probe-plan-v1` object. Both forms
 show each host fact as people read it, with GPU UUIDs and the host fingerprint
 cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
@@ -1127,6 +1124,13 @@ run until it ends and prints the context and instances before and after:
 - `--resume` checks before the start that the last run kept a load and
   calibration of this profile from the last 7 days, and fails without them;
   any run reuses them anyway, so the flag sends nothing to the daemon.
+  A repeat Mac probe can also avoid retrying sizes that just hit the
+  memory reserve. If the latest ordinary report and applied measurement
+  match this profile and are less than seven days old, Quip starts at the
+  last size that passed after a larger size hit the reserve, or lower if
+  available memory requires it. It tests that size again and can step down
+  on failure. A larger explicit pin, an SSD comparison or a dedicated
+  full-context trial still uses the regular search for that request.
 - `--status` prints the capacity in use and the latest run. `--cancel`
   cancels the running probe, follows it to its end and exits 0; with no run
   it says so. A second `quip probe` while one runs follows that run instead
@@ -1155,12 +1159,16 @@ run until it ends and prints the context and instances before and after:
   terminal, where Ctrl-C answers no, or applies it with `--yes`; without a
   terminal it names `quip probe --unpin --yes`. A pin you chose stays for
   `quip settings edit`.
-- Output. At a terminal a spinner shows the step and ETA and keeps each step
+- Output. A terminal shows the current operation and elapsed time. Prompt
+  counters, when available, give the percentage and ETA for that input.
+  The estimate excludes cached tokens from the measured rate and expires
+  after 15 seconds without progress. The terminal keeps each step
   the run moved on from as a line. The progress does not say how a step
   ended, so the line has no outcome: a size the backend rejected is followed
   by a smaller one, and a failed load by the failure. Elsewhere each step
   prints a `probe:` line when it starts and again every 30 seconds while it
-  runs with an ETA. `--json` prints one `{"event":"run","run":…}` line each
+  measures the engine, even when the estimate has expired. `--json` prints
+  one `{"event":"run","run":…}` line each
   time the run changes and the final `CapacityStatus` as the last line.
   Ctrl-C cancels the probe and waits for production to come back; a second
   Ctrl-C, or the first after `--cancel`, stops waiting while the daemon
@@ -3960,7 +3968,10 @@ With `--keep-files` or an unmarked store, Quip retires the registration
 separately. Recovery can finish clearing that model’s capacity measurements
 without deleting weights. Removal clears the model’s ordinary measurements,
 earlier GPU validations and separate 1M reports for each device selection.
-It keeps the probe history. A fresh registration protects new measurements.
+Quip keeps the probe history and leaves validations from a newer format
+or an oversized file of unknown format alone. A fresh registration protects
+new measurements. If you changed the folder of the model or its replacement
+on a Mac, restart the daemon before removal so it uses the new location.
 Use `quip doctor` to check verification receipts, reviewed code, leftover
 downloads and trash.
 
@@ -7795,6 +7806,13 @@ preview carries once the generation ends. Oversized saved text shows a
 bounded preview and its blob reference. Full text remains stored for model
 replay and print output.
 
+While a managed local model reads a prompt, the progress row can show
+`Reading prompt 25% · ETA 2:20 · 60,000 / 240,000 tokens`. The percentage
+includes the cached prefix. The ETA uses only newly processed input and
+ends at the first output. After 15 seconds without a new count the row
+shows the time since the last advance. An external endpoint gets the
+ordinary request without a progress option.
+
 An image in a tool result shows a fallback line, such as
 `[Image: [image/png] 800x600]`, wherever the tool's output is shown. A
 result's image lines come right after the last of its text, in the order the
@@ -9088,8 +9106,16 @@ long it takes, how it interrupts work, the capacity now, and the chats running
 and waiting, followed by **Start probe**, a **Start at the next request
 boundary** checkbox (`r` toggles it), on a Mac an **Include SSD-backed
 embeddings** checkbox, and **Cancel**. Running turns finish first by default.
-During the probe it shows the step, percentage, ETA and phase, and `c`
-cancels. Esc hides the dialog while the footer keeps `probe 50%`, and
+During the probe the dialog names the current operation and shows elapsed
+time. When the backend reports how much of the prompt it has read, the
+dialog shows the token counts, percentage and estimated time left for that
+prompt. The estimate uses the rate for newly read tokens. After 15 seconds
+without an advance, the dialog shows how long the count has been unchanged.
+If the daemon stops responding, the dialog and footer say that they are
+waiting for an update. Once the prompt is read, Quip still needs to check
+the reply. A probe can
+try more than one size and repeat a measurement after a reload. Press `c`
+to cancel. Esc hides the dialog while the footer keeps the live progress, and
 `/probe status` brings it back. The result shows the context and instances
 before and after, the reason, and whether this chat compacts at its next
 turn: it does once its context passes the compaction point of the new
@@ -9109,10 +9135,10 @@ daemon answers. A daemon that refuses a background read, such as an older
 one, is said once on the status line, not in the transcript. Once per daemon
 start, a chat on a managed engine whose automatic context is not measured
 shows `Capacity not measured: conservative 262,144-token context. /probe
-measures it (about 8 min).` above the editor, in one row at 120 columns and
+measures it (up to 45 min).` above the editor, in one row at 120 columns and
 two at 80. With `auto_probe = "idle"` it reads `Daemon probes after 10 idle
 min; /probe now` in place of `/probe measures it`. The plan `/probe` opens
-gives the full duration, about 8 minutes, usually under 20, at most 45, before
+gives the full duration, up to 45 minutes with retries, before
 anything starts. Esc on an empty editor dismisses it for that daemon, also in
 terminals opened later.
 

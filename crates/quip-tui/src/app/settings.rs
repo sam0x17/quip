@@ -2628,7 +2628,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// How long the CLI says a Mac probe takes.
-    const MAC_PROBE: &str = "about 8 minutes, usually under 20, at most 45";
+    const MAC_PROBE: &str = "up to 45 minutes with retries";
 
     pub(super) struct Host {
         initial: Draft,
@@ -3681,8 +3681,7 @@ mod tests {
             assert!(
                 text.contains(
                     "Changing instances invalidates the capacity measurement. Quip uses 262,144 \
-                     until it is measured again (about 8 minutes, usually under 20, at most \
-                     45)."
+                     until it is measured again (up to 45 minutes with retries)."
                 ),
                 "{text}"
             );
@@ -3783,7 +3782,7 @@ mod tests {
             assert!(
                 text.contains(
                     "Automatic runs 1 instance, the measured count, until a probe measures the \
-                     recommended 2 (about 8 minutes, usually under 20, at most 45)."
+                     recommended 2 (up to 45 minutes with retries)."
                 ),
                 "{text}"
             );
@@ -4084,8 +4083,7 @@ mod tests {
             assert!(
                 shown.contains(
                     "SSD-backed embeddings has no measurement at this instance count. Quip uses \
-                     262,144 until it is measured (about 8 minutes, usually under 20, at most \
-                     45)."
+                     262,144 until it is measured (up to 45 minutes with retries)."
                 ),
                 "{shown}"
             );

@@ -1163,8 +1163,7 @@ fn mac_external_and_unsupported_plans() {
     ));
     assert_eq!(plan.duration.worst_seconds, 45 * 60);
     assert!(text.contains(
-        "Duration: a probe stops the model for about 8 minutes, usually under 20, at most 45 \
-         minutes; --plan stops nothing\n"
+        "Duration: a probe stops the model for up to 45 minutes with retries; --plan stops nothing\n"
     ));
 
     // A pinned count is what runs.

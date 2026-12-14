@@ -55,6 +55,7 @@ impl Progress {
                     text_offset: 0,
                     thinking_offset: 0,
                     settings_keys: None,
+                    prefill: None,
                     wait: None,
                 },
                 published: None,
@@ -82,6 +83,7 @@ impl Progress {
         state.preview.tools.clear();
         state.preview.usage = TokenUsage::default();
         state.preview.truncated = false;
+        state.preview.prefill = None;
         // Offsets count from the start of each stream.
         state.preview.text_offset = 0;
         state.preview.thinking_offset = 0;
@@ -122,6 +124,7 @@ impl Progress {
         }
         // A wait is named only while the turn waits for its model request.
         state.preview.wait = None;
+        state.preview.prefill = None;
         state.preview.phase = phase;
         self.publish(true);
     }
@@ -171,11 +174,30 @@ impl Progress {
         self.phase(TurnPhase::WaitingForSettings);
     }
 
+    pub(super) fn reading(&mut self, counts: quip_models::PromptProgress) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        state.preview.prefill = Some(quip_types::PreviewPrefill {
+            processed: counts.processed,
+            total: counts.total,
+            updated_at: now.as_millis().try_into().unwrap_or(u64::MAX),
+            eta_seconds: counts.remaining_seconds(),
+        });
+        self.publish(false);
+    }
+
     pub(super) fn event(&mut self, event: &ModelEvent) {
         let Some(state) = &mut self.state else {
             return;
         };
         let preview = &mut state.preview;
+        if !matches!(event, ModelEvent::Usage(_)) {
+            preview.prefill = None;
+        }
         match event {
             ModelEvent::Text(text) => {
                 let dropped = append_tail(&mut preview.text, text, PREVIEW_TEXT_BYTES);
@@ -440,6 +462,41 @@ mod tests {
         for limit in 1..16 {
             tail_of(&pieces.repeat(5), limit);
         }
+    }
+
+    #[test]
+    fn reading_a_prompt_does_not_start_the_reply_or_survive_a_retry() {
+        let snapshots = Arc::new(Snapshots::default());
+        let mut progress = Progress::new(
+            RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            Some(snapshots.clone()),
+        );
+        let counts = quip_models::PromptProgress {
+            total: 12_000,
+            cache: 2_000,
+            processed: 4_000,
+            time_ms: 1_000,
+        };
+        progress.generation();
+        progress.reading(counts);
+        progress.flush();
+        let read = snapshots.last();
+        assert_eq!(read.prefill.unwrap().eta_seconds, Some(4));
+        assert_eq!(read.usage, TokenUsage::default());
+        assert!(read.text.is_empty() && read.thinking.is_empty() && read.tools.is_empty());
+        progress.event(&ModelEvent::Text("reply".into()));
+        progress.flush();
+        assert!(snapshots.last().prefill.is_none());
+        progress.generation();
+        progress.reading(counts);
+        progress.generation();
+        assert!(snapshots.last().prefill.is_none());
+        progress.reading(counts);
+        progress.phase(TurnPhase::Paused);
+        assert!(snapshots.last().prefill.is_none());
     }
 
     #[test]

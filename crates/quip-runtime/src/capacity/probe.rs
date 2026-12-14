@@ -74,6 +74,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One request's live input counters or its first generated token. No
+/// prompt or response contents pass through the observer.
+pub enum PromptUpdate {
+    Reading(quip_models::PromptProgress),
+    Reply,
+}
+
+pub type PromptObserver = std::sync::Arc<dyn Fn(PromptUpdate) + Send + Sync>;
+
 /// A probe engine that loads its model and answers recall prompts.
 pub trait Oracle {
     /// What the backend reports about a load.
@@ -375,12 +384,27 @@ pub(crate) async fn collect(
     prompt: &RecallPrompt,
 ) -> Result<Answer, ModelError> {
     let started = Instant::now();
-    let mut stream = provider.stream(prompt.request()).await?;
+    let mut stream = match prompt.observer.clone() {
+        Some(report) => {
+            provider
+                .stream_with_progress(prompt.request(), move |counts| {
+                    report(PromptUpdate::Reading(counts))
+                })
+                .await?
+        }
+        None => provider.stream(prompt.request()).await?,
+    };
     let mut first_token = None;
     loop {
         match stream.next_event().await {
             Ok(Some(ModelEvent::Text(text) | ModelEvent::Thinking(text))) if !text.is_empty() => {
-                first_token.get_or_insert_with(|| started.elapsed());
+                if first_token.is_none() {
+                    first_token = Some(started.elapsed());
+                    // A backend may stop sending counters before the last batch.
+                    if let Some(report) = &prompt.observer {
+                        report(PromptUpdate::Reply);
+                    }
+                }
             }
             Ok(Some(_)) => {}
             Ok(None) => break,

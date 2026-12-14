@@ -741,22 +741,55 @@ fn health_markers(status: &CapacityStatus) -> String {
     markers
 }
 
-/// `probe validating 589,824 tokens, 71%, ETA 1:42` for a running run.
+/// The status commands and the probe follower describe the same request.
 pub(crate) fn running(run: &CapacityRun) -> String {
-    let Some(progress) = &run.progress else {
-        return format!("probe {}", phase_label(run.phase));
-    };
-    let mut detail = progress.detail.chars();
-    let detail: String = detail
-        .next()
-        .map(|first| first.to_lowercase().chain(detail).collect())
-        .unwrap_or_default();
-    let mut text = format!("probe {detail}");
-    if progress.steps > 0 {
-        text.push_str(&format!(", step {}/{}", progress.step, progress.steps));
+    format!("probe {}", step_text(run))
+}
+
+/// Steps can repeat, so only show a percentage for a measured prompt.
+pub(crate) fn step_text(run: &CapacityRun) -> String {
+    let mut text = phase_label(run.phase).to_owned();
+    if let Some(progress) = run
+        .progress
+        .as_ref()
+        .filter(|_| run.phase == CapacityPhase::Measuring)
+    {
+        let mut detail = progress.detail.chars();
+        if let Some(first) = detail.next() {
+            text = first.to_lowercase().chain(detail).collect();
+        }
+        if let Some(input) = progress
+            .prefill
+            .filter(|input| input.total > 0 && input.processed <= input.total)
+        {
+            if input.processed == input.total {
+                text.push_str(&format!(
+                    ", read {} prompt tokens, checking reply",
+                    grouped(input.total)
+                ));
+            } else {
+                let percent = u128::from(input.processed) * 100 / u128::from(input.total);
+                text.push_str(&format!(
+                    ", prompt {percent}% ({}/{} tokens)",
+                    grouped(input.processed),
+                    grouped(input.total)
+                ));
+                if input.last_update_seconds >= 15 {
+                    text.push_str(&format!(
+                        ", no new tokens for {}",
+                        clock(input.last_update_seconds)
+                    ));
+                } else if let Some(eta) = progress.eta_seconds {
+                    text.push_str(&format!(", prompt ETA {}", clock(eta)));
+                }
+            }
+        } else if let Some(eta) = progress.eta_seconds {
+            text.push_str(&format!(", step ETA {}", clock(eta)));
+        }
     }
-    if let Some(eta) = progress.eta_seconds {
-        text.push_str(&format!(", ETA {}", clock(eta)));
+    let elapsed = run.updated_at.saturating_sub(run.started_at) / 1_000;
+    if elapsed > 0 {
+        text.push_str(&format!(", {} elapsed", clock(elapsed)));
     }
     text
 }
@@ -1043,6 +1076,11 @@ pub(crate) mod tests {
                     steps: 5,
                     detail: "Validating 589,824 tokens".into(),
                     eta_seconds: Some(102),
+                    prefill: Some(quip_types::CapacityPrefill {
+                        processed: 147_456,
+                        total: 589_824,
+                        last_update_seconds: 1,
+                    }),
                     notice: None,
                 }),
                 before: None,
@@ -1055,7 +1093,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             status_line(Some(&running), None).unwrap(),
-            "Capacity: probe validating 589,824 tokens, step 5/5, ETA 1:42"
+            "Capacity: probe validating 589,824 tokens, prompt 25% (147,456/589,824 tokens), prompt ETA 1:42"
         );
         // Without an answer from the daemon, the saved settings and
         // receipts give the line.

@@ -510,6 +510,7 @@ impl App {
             self.spinner(),
             open_chat,
             &self.keymap,
+            self.clock.since(self.started),
         ) {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
@@ -657,7 +658,7 @@ impl App {
                             preview.settings_keys.as_deref().unwrap_or_default()
                         ),
                     ),
-                    _ => match self.wait_progress() {
+                    _ => match self.wait_progress(width) {
                         Some(message) => ("accent", message),
                         None => ("accent", format!("Working{}", hints.instruction(AppInterrupt, "interrupt"))),
                     },
@@ -1129,7 +1130,7 @@ impl App {
         if let Some(model) = self.loading_model() {
             cwd.push_str(&format!(" • loading {model}"));
         }
-        if let Some(probe) = self.probe.footer() {
+        if let Some(probe) = self.probe.footer(self.clock.since(self.started)) {
             cwd.push_str(&format!(" • {probe}"));
         }
         if jobs && let Some(models) = self.model_jobs_footer() {

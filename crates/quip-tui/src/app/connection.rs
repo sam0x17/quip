@@ -90,8 +90,50 @@ impl App {
 
     /// The progress row for what the attached run waits for before its
     /// model request, if the daemon names a wait this build knows.
-    pub(super) fn wait_progress(&self) -> Option<String> {
-        let wait = self.preview.as_ref()?.wait?;
+    pub(super) fn wait_progress(&self, width: u16) -> Option<String> {
+        let preview = self.preview.as_ref()?;
+        if preview.phase == quip_types::TurnPhase::Generating
+            && let Some(input) = preview.prefill
+            && input.total > 0
+            && input.processed <= input.total
+        {
+            use super::{models::grouped, probe::clock};
+            let age = self.clock.now_ms().saturating_sub(input.updated_at) / 1000;
+            let hint = self
+                .keymap
+                .hints
+                .instruction(crate::keymap::Action::AppInterrupt, "interrupt");
+            if input.processed == input.total {
+                return Some(format!("Prompt read · waiting for reply{hint}"));
+            }
+            let percent = u128::from(input.processed) * 100 / u128::from(input.total);
+            let timing = if age >= 15 {
+                format!(" · no new tokens for {}", clock(age))
+            } else if let Some(eta) = input
+                .eta_seconds
+                .and_then(|seconds| seconds.checked_sub(age))
+                .filter(|eta| *eta > 0)
+            {
+                format!(" · ETA {}", clock(eta))
+            } else {
+                String::new()
+            };
+            use unicode_width::UnicodeWidthStr;
+            let done = grouped(input.processed);
+            let total = grouped(input.total);
+            let full = format!("Reading prompt {percent}%{timing} · {done} / {total} tokens{hint}");
+            // Leave three columns for the spinner and its surrounding spaces.
+            let fits = |line: &str| line.width() + 3 <= usize::from(width);
+            if fits(&full) {
+                return Some(full);
+            }
+            let compact = format!("Prompt {percent}%{timing} · {done}/{total}{hint}");
+            if fits(&compact) {
+                return Some(compact);
+            }
+            return Some(format!("Prompt {percent}%{timing}{hint}"));
+        }
+        let wait = preview.wait?;
         let label = match wait {
             TurnWait::Queued { ahead: 0 } => "Queued".to_owned(),
             TurnWait::Queued { ahead } => format!("Queued ({ahead} ahead)"),
@@ -291,8 +333,82 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            prefill: None,
             wait,
         }
+    }
+
+    #[test]
+    fn a_million_token_prompt_keeps_the_interrupt_key_visible_at_eighty_columns() {
+        let mut app = running_app();
+        let mut preview = preview_with(&app, None);
+        preview.phase = TurnPhase::Generating;
+        preview.prefill = Some(PreviewPrefill {
+            processed: 1_000_000,
+            total: 1_015_380,
+            eta_seconds: Some(30),
+            updated_at: NOW,
+        });
+        app.update(Update::Preview(preview));
+        for (age, timing) in [(0, "ETA 0:30"), (18_000, "no new tokens for 0:18")] {
+            app.clock = Clock::Fixed {
+                since_start: Duration::ZERO,
+                now_ms: NOW + age,
+            };
+            let rows = app.inline_document(80, 24);
+            let line = rows
+                .iter()
+                .map(ToString::to_string)
+                .find(|row| row.contains(timing))
+                .unwrap();
+            assert!(
+                line.contains("98%") && line.contains("escape to interrupt)"),
+                "{line}"
+            );
+            if age == 0 {
+                assert!(line.contains("1,000,000/1,015,380"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_progress_expires_without_new_counts_and_clears_on_reply() {
+        let mut app = running_app();
+        let mut preview = preview_with(&app, None);
+        preview.phase = TurnPhase::Generating;
+        let counts = PreviewPrefill {
+            processed: 60_000,
+            total: 240_000,
+            eta_seconds: Some(140),
+            updated_at: NOW,
+        };
+        preview.prefill = Some(counts);
+        app.update(Update::Preview(preview.clone()));
+        let dock = document(&mut app);
+        assert!(
+            dock.contains("Reading prompt 25% · ETA 2:20 · 60,000 / 240,000 tokens"),
+            "{dock}"
+        );
+        app.clock = Clock::Fixed {
+            since_start: Duration::ZERO,
+            now_ms: NOW + 18_000,
+        };
+        let dock = document(&mut app);
+        assert!(
+            dock.contains("no new tokens for 0:18") && !dock.contains("ETA"),
+            "{dock}"
+        );
+        preview.prefill = Some(PreviewPrefill {
+            processed: counts.total,
+            ..counts
+        });
+        app.update(Update::Preview(preview.clone()));
+        assert!(document(&mut app).contains("Prompt read · waiting for reply"));
+        preview.prefill = None;
+        preview.text.push_str("reply");
+        app.update(Update::Preview(preview));
+        assert!(app.wait_progress(100).is_none());
+        assert!(!document(&mut app).contains("Reading prompt"));
     }
 
     #[test]
@@ -301,7 +417,7 @@ mod tests {
         let preview = preview_with(&app, Some(TurnWait::Queued { ahead: 2 }));
         app.update(Update::Preview(preview));
         assert_eq!(
-            app.wait_progress().unwrap(),
+            app.wait_progress(100).unwrap(),
             "Queued (2 ahead)… (0s · escape to interrupt)"
         );
         // The position moves; the wait keeps its start.
@@ -314,12 +430,12 @@ mod tests {
             Some(TurnWait::Queued { ahead: 0 }),
         )));
         assert_eq!(
-            app.wait_progress().unwrap(),
+            app.wait_progress(100).unwrap(),
             "Queued… (5s · escape to interrupt)"
         );
         app.update(Update::Preview(preview_with(&app, Some(TurnWait::Model))));
         assert_eq!(
-            app.wait_progress().unwrap(),
+            app.wait_progress(100).unwrap(),
             "Loading the model… (0s · escape to interrupt)"
         );
         // The path line names the model the chat waits for.
@@ -328,14 +444,14 @@ mod tests {
         assert!(dock.contains(" • loading qwen4-standard"), "{dock}");
         app.update(Update::GpuWait(Some("GPU 0 is in use by pid 4242".into())));
         assert_eq!(
-            app.wait_progress().unwrap(),
+            app.wait_progress(100).unwrap(),
             "Waiting for the GPU… (0s · escape to interrupt)"
         );
         let dock = document(&mut app);
         assert!(!dock.contains(" • loading "), "{dock}");
         app.update(Update::Preview(preview_with(&app, Some(TurnWait::Engine))));
         assert_eq!(
-            app.wait_progress().unwrap(),
+            app.wait_progress(100).unwrap(),
             "Waiting for the engine… (0s · escape to interrupt)"
         );
         let dock = document(&mut app);
@@ -345,12 +461,12 @@ mod tests {
             Some(TurnWait::CodexCalibration),
         )));
         assert_eq!(
-            app.wait_progress().unwrap(),
+            app.wait_progress(100).unwrap(),
             "Checking Codex compatibility… (0s · escape to interrupt)"
         );
         assert!(document(&mut app).contains("Checking Codex compatibility…"));
         app.update(Update::Preview(preview_with(&app, None)));
-        assert_eq!(app.wait_progress(), None);
+        assert_eq!(app.wait_progress(100), None);
         let dock = document(&mut app);
         assert!(dock.contains("Working"), "{dock}");
     }

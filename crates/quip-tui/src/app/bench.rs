@@ -817,6 +817,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            prefill: None,
             wait: None,
         });
         chat.draw();

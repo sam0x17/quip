@@ -222,6 +222,7 @@ impl Calibration {
 /// A recall request sized by the backend's token count. Its text is never
 /// stored.
 pub struct RecallPrompt {
+    pub(super) observer: Option<super::PromptObserver>,
     mode: RecallMode,
     request: CompletionRequest,
     markers: Markers,
@@ -275,6 +276,7 @@ impl RecallPrompt {
             if (lowest..=target_tokens).contains(&counted) {
                 return Ok(Self {
                     mode: calibration.mode,
+                    observer: None,
                     request: composed.request,
                     markers,
                     counted_tokens: counted,

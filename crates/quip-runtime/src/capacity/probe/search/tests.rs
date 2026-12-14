@@ -150,6 +150,33 @@ fn a_mac_search_predicts_from_the_budget_resident_footprint_and_slope() {
 }
 
 #[test]
+fn a_mac_recheck_respects_the_current_prediction_and_model_limit() {
+    for (limit, expected) in [(LIMIT, 655_360), (524_288, 524_288)] {
+        let mut search = MacSearch::new(MacSearchInputs {
+            model_limit: limit,
+            ..mac_inputs()
+        });
+        search.recheck(765_952);
+        assert_eq!(search.candidate(), Some(expected));
+        assert!(search.validated().is_none());
+        search.record(
+            MacValidation::Passed {
+                peak_bytes: Some(75 * GIB),
+            },
+            always,
+        );
+        assert_eq!(search.candidate(), None);
+        assert_eq!(search.result().context_tokens, expected);
+        assert!(!search.result().limited_by.contains("last verified"));
+    }
+    for unsuitable in [131_072, 434_123] {
+        let mut search = MacSearch::new(mac_inputs());
+        search.recheck(unsuitable);
+        assert_eq!(search.candidate(), Some(search.predicted()));
+    }
+}
+
+#[test]
 fn a_mac_guard_rejection_retries_at_the_guard_derived_ceiling() {
     let mut search = MacSearch::new(mac_inputs());
     let prompt = 655_360 - VALIDATION_MARGIN_TOKENS;

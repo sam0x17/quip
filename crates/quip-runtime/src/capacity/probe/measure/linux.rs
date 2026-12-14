@@ -464,6 +464,7 @@ where
         let Some(session) = self.state.session.as_mut() else {
             return Ok(LinuxLoad::Failed);
         };
+        session.observe_prompt(cx.recorder.prompt_observer());
         let stepped = stepper.step(&mut watch, session.load()).await;
         self.state.loads += 1;
         let mut step = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
@@ -751,7 +752,7 @@ where
                 step.outcome = ProbeStepOutcome::RecallFailed;
                 step.detail = Some(self.state.decode.recall_detail(&answer, reason));
                 self.state.steps.push(step);
-                if attempt == 0 && self.state.decode == decode::Rule::Split {
+                if attempt == 0 {
                     self.update_progress(
                         cx,
                         format!("Retrying recall at {} tokens", grouped(context)),
@@ -792,6 +793,7 @@ where
         } else {
             super::RecallMode::Benchmark
         };
+        session.observe_prompt(cx.recorder.prompt_observer());
         let stepped = stepper.step(&mut watch, session.ask(prompt, mode)).await;
         let mut step = ProbeStep::new(kind, ProbeStepOutcome::Passed);
         step.context_tokens = Some(context);

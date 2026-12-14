@@ -97,6 +97,9 @@ impl From<LlamaLoad> for Loaded {
 
 /// A started probe engine as a measurement drives it.
 pub trait ProbeSession: Send {
+    /// Observe counters during the next request when the engine supports them.
+    fn observe_prompt(&mut self, _observer: Option<super::PromptObserver>) {}
+
     /// Load the model and answer a short request of production shape.
     fn load(&mut self) -> impl Future<Output = Result<Loaded, OracleError>> + Send;
 
@@ -115,6 +118,7 @@ pub struct RecallSession<O> {
     oracle: O,
     spec: RecallSpec,
     calibration: Option<Calibration>,
+    observer: Option<super::PromptObserver>,
 }
 
 impl<O: Oracle + Send> RecallSession<O> {
@@ -123,6 +127,7 @@ impl<O: Oracle + Send> RecallSession<O> {
             oracle,
             spec,
             calibration: None,
+            observer: None,
         }
     }
 
@@ -165,7 +170,11 @@ impl<O: Oracle + Send> RecallSession<O> {
         };
         let markers = Markers::random()
             .map_err(|error| OracleError::Backend(format!("could not draw markers: {error}")))?;
-        RecallPrompt::build(self.oracle.provider(), spec, &calibration, markers, target).await
+        let mut prompt =
+            RecallPrompt::build(self.oracle.provider(), spec, &calibration, markers, target)
+                .await?;
+        prompt.observer = self.observer.take();
+        Ok(prompt)
     }
 }
 
@@ -174,6 +183,10 @@ where
     O: Oracle + Send,
     O::Load: Into<Loaded>,
 {
+    fn observe_prompt(&mut self, observer: Option<super::PromptObserver>) {
+        self.observer = observer;
+    }
+
     async fn load(&mut self) -> Result<Loaded, OracleError> {
         // Sizing the warmup counts tokens, which llama.cpp's router does
         // only for a loaded model.
@@ -434,9 +447,18 @@ pub trait MeasureRecorder: Send {
     /// The running probe engine, or none, written to `probe-run.json`
     /// before the measurement goes on.
     fn engine(&mut self, engine: Option<ProbeEngine>) -> std::io::Result<()>;
+    /// A recent ordinary validation worth repeating at the chosen count.
+    /// This only selects a request. The new answer must pass every check.
+    fn mac_recheck(&self, _instances: u32) -> Option<u64> {
+        None
+    }
     /// Loads and calibrations a later run may reuse.
     fn measurements(&mut self, measurements: ProbeMeasurements) -> std::io::Result<()>;
     fn progress(&mut self, progress: StepProgress);
+    /// In-memory observation only. Counters do not rewrite the recovery record.
+    fn prompt_observer(&self) -> Option<super::PromptObserver> {
+        None
+    }
 }
 
 /// What a measurement knows about its run.

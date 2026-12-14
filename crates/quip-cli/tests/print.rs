@@ -553,6 +553,7 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
+                prefill: None,
                 wait: None,
             })),
         );
@@ -629,6 +630,7 @@ fn serve_notice(fixture: Fixture, notice: &'static str) {
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
+                prefill: None,
                 wait: None,
             })),
         );
@@ -1342,6 +1344,7 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 text_offset: 0,
                 thinking_offset: 0,
                 settings_keys: None,
+                prefill: None,
                 wait: None,
             })),
         );

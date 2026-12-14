@@ -103,6 +103,26 @@ fn capacity_commands_have_stable_wire_forms() {
 }
 
 #[test]
+fn progress_can_report_one_prompts_live_counters() {
+    round_trip(
+        &CapacityProgress {
+            step: 7,
+            steps: 7,
+            detail: "Validating".into(),
+            eta_seconds: Some(240),
+            prefill: Some(CapacityPrefill {
+                processed: 120_000,
+                total: 600_000,
+                last_update_seconds: 1,
+            }),
+            notice: None,
+        },
+        json!({"step": 7, "steps": 7, "detail": "Validating", "eta_seconds": 240,
+              "prefill":{"processed":120000,"total":600000,"last_update_seconds":1}}),
+    );
+}
+
+#[test]
 fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
     let session = SessionId::new();
     let status = CapacityStatus {
@@ -128,6 +148,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
                 steps: 7,
                 detail: "validating 524,288 tokens".into(),
                 eta_seconds: Some(420),
+                prefill: None,
                 notice: None,
             }),
             before: None,

@@ -1146,3 +1146,177 @@ async fn the_provider_enum_sends_chat_completions_bytes_unchanged() {
     assert!(!no_store(&captured[0].0) && !no_store(&captured[1].0));
     assert!(no_store(&captured[2].0), "{:?}", captured[2].0);
 }
+
+fn progress_chunk(total: u64, cache: u64, processed: u64, time_ms: Value) -> Value {
+    json!({
+        "choices":[{"index":0, "delta":{"role":"assistant", "content":""}}],
+        "prompt_progress":{"total":total, "cache":cache, "processed":processed, "time_ms":time_ms}
+    })
+}
+
+#[tokio::test]
+async fn prompt_progress_counts_cached_input_and_delivers_only_real_output_as_model_events() {
+    use quip_models::PromptProgress;
+    for profile in [
+        ProviderProfile::qwen_omlx("local-qwen4"),
+        ProviderProfile::qwen_llama_cpp("local-qwen4"),
+    ] {
+        let mut halfway = progress_chunk(100, 20, 60, json!(125.75));
+        // llama.cpp uses null content. oMLX sends an empty string.
+        halfway["choices"][0]["delta"]["content"] = Value::Null;
+        let mut last = progress_chunk(100, 20, 100, json!(250));
+        last["choices"][0]["delta"]["content"] = json!("yes");
+        let bytes = [
+            event(progress_chunk(100, 20, 20, json!(0))),
+            event(halfway),
+            event(last),
+            delta(json!({}), json!("stop")),
+            event(json!({"choices":[], "usage":{"prompt_tokens":100, "completion_tokens":1}})),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat();
+        let chunks = bytes.chunks(7).map(<[u8]>::to_vec).collect();
+        let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+        let provider = OpenAiProvider::new(config, profile, StreamLimits::default()).unwrap();
+        let (sender, seen) = std::sync::mpsc::channel();
+        let mut stream = provider
+            .stream_with_progress(request(), move |update| {
+                sender.send(update).unwrap();
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            stream.next_event().await.unwrap(),
+            Some(ModelEvent::Text("yes".into()))
+        );
+        let start = PromptProgress {
+            total: 100,
+            cache: 20,
+            processed: 20,
+            time_ms: 0,
+        };
+        assert_eq!(
+            seen.try_iter().collect::<Vec<_>>(),
+            [
+                start,
+                PromptProgress {
+                    processed: 60,
+                    time_ms: 125,
+                    ..start
+                },
+                PromptProgress {
+                    processed: 100,
+                    time_ms: 250,
+                    ..start
+                },
+            ]
+        );
+        assert_eq!(
+            stream.next_event().await.unwrap(),
+            Some(ModelEvent::Finish(FinishReason::Stop))
+        );
+        assert!(matches!(
+            stream.next_event().await.unwrap(),
+            Some(ModelEvent::Usage(_))
+        ));
+        assert!(stream.next_event().await.unwrap().is_none());
+        let answer = stream.into_result().unwrap();
+        assert_eq!(answer.text, "yes");
+        assert_eq!(answer.usage.input, 100);
+        assert_eq!(answer.usage.output, 1);
+        assert_eq!(server.await.unwrap()["return_progress"], true);
+    }
+}
+
+#[tokio::test]
+async fn probe_ignores_malformed_stale_and_late_counters() {
+    let chunks = vec![
+        event(json!({"choices":[], "prompt_progress":null})),
+        event(progress_chunk(0, 0, 0, json!(0))),
+        event(progress_chunk(10, 5, 4, json!(1))),
+        event(progress_chunk(10, 0, 11, json!(2))),
+        event(progress_chunk(10, 0, 5, json!(-1))),
+        event(progress_chunk(10, 0, 5, json!("3"))),
+        event(progress_chunk(10, 0, 5, json!(4))),
+        event(progress_chunk(10, 0, 5, json!(5))),
+        event(progress_chunk(10, 0, 4, json!(6))),
+        event(progress_chunk(10, 0, 6, json!(3))),
+        event(progress_chunk(11, 0, 6, json!(7))),
+        event(progress_chunk(10, 1, 7, json!(8))),
+        event(progress_chunk(10, 0, 8, json!(9))),
+        delta(json!({"content":"done"}), Value::Null),
+        event(progress_chunk(10, 0, 10, json!(10))),
+        delta(json!({}), json!("stop")),
+        b"data: [DONE]\n\n".to_vec(),
+    ];
+    let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+    let (sender, seen) = std::sync::mpsc::channel();
+    let mut stream = provider(config)
+        .stream_with_progress(request(), move |update| {
+            sender.send(update.processed).unwrap();
+        })
+        .await
+        .unwrap();
+    while stream.next_event().await.unwrap().is_some() {}
+    assert_eq!(stream.into_result().unwrap().text, "done");
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [5, 8]);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_is_optional_and_only_requested_on_opt_in() {
+    for probe in [false, true] {
+        let chunks = vec![
+            delta(json!({"content":"reply"}), json!("stop")),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+        let provider = provider(config);
+        let mut stream = if probe {
+            provider
+                .stream_with_progress(request(), |_| panic!("invented progress"))
+                .await
+                .unwrap()
+        } else {
+            provider.stream(request()).await.unwrap()
+        };
+        while stream.next_event().await.unwrap().is_some() {}
+        assert_eq!(stream.into_result().unwrap().text, "reply");
+        assert_eq!(
+            server.await.unwrap().get("return_progress"),
+            probe.then_some(&Value::Bool(true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn progress_respects_event_limits_and_cannot_complete_a_stream() {
+    for (max_events, expected) in [
+        (1, ErrorKind::LimitExceeded),
+        (2, ErrorKind::UncertainResponse),
+    ] {
+        let chunks = vec![
+            event(progress_chunk(32, 0, 32, json!(12))),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let (config, server) = fake_server(200, "text/event-stream", chunks).await;
+        let provider = OpenAiProvider::new(
+            config,
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            StreamLimits {
+                max_events,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut stream = provider
+            .stream_with_progress(request(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(stream.next_event().await.unwrap_err().kind, expected);
+        assert!(stream.result().is_none());
+        assert!(stream.partial().text.is_empty());
+        server.await.unwrap();
+    }
+}

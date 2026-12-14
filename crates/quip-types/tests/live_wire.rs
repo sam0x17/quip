@@ -25,8 +25,29 @@ fn preview(text_offset: u64, thinking_offset: u64, arguments_offset: u64) -> Tur
         text_offset,
         thinking_offset,
         settings_keys: None,
+        prefill: None,
         wait: None,
     }
+}
+
+#[test]
+fn prompt_counts_are_optional_and_do_not_change_usage() {
+    let mut value = preview(0, 0, 0);
+    let older = serde_json::to_value(&value).unwrap();
+    assert!(older.get("prefill").is_none());
+    assert_eq!(serde_json::from_value::<TurnPreview>(older).unwrap(), value);
+    value.prefill = Some(PreviewPrefill {
+        processed: 2000,
+        total: 8000,
+        updated_at: 13000,
+        eta_seconds: Some(3),
+    });
+    let wire = serde_json::to_value(&value).unwrap();
+    assert_eq!(
+        wire["prefill"],
+        json!({"processed":2000, "total":8000, "updated_at":13000, "eta_seconds":3})
+    );
+    assert_eq!(serde_json::from_value::<TurnPreview>(wire).unwrap(), value);
 }
 
 #[test]

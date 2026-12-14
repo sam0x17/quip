@@ -192,6 +192,11 @@ impl ManagedOmlxPlan {
         Ok(Some(plan))
     }
 
+    /// Every launch discovers other models using the daemon's startup settings.
+    pub(crate) fn model_storage(&self) -> &crate::settings::ModelStorage {
+        &self.settings.model_storage
+    }
+
     /// The `[capacity]` settings the plan was built with.
     pub(crate) fn capacity_settings(&self) -> &crate::settings::CapacitySettings {
         &self.settings.capacity
@@ -1092,7 +1097,7 @@ impl ManagedInference {
             .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))?;
         slot.assigned.fetch_add(1, Ordering::Relaxed);
         Some(ManagedRoute {
-            provider: slot.provider.clone(),
+            provider: slot.provider.clone().with_prompt_progress(),
             permit: slot.permit.clone(),
             gate: Arc::new(ResidencyGate {
                 exclusive,
@@ -1175,6 +1180,8 @@ mod tests {
         assert_eq!(one.provider.profile().model, "local-qwen4");
         assert_eq!(two.provider.profile().model, "local-qwen4-2");
         assert!(two.provider.supports_token_counting());
+        assert!(one.provider.supports_prompt_progress());
+        assert!(two.provider.supports_prompt_progress());
         assert_eq!(one.permit.available_permits(), 1);
         assert_eq!(two.permit.available_permits(), 1);
         drop((one, two));

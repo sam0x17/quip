@@ -227,7 +227,10 @@ capacity measurement and fallback notices intact. Retaining files after
 a reinstall cleared only verified old trash. Restart tests showed that
 pending cleanup leaves a newer installation’s measurements alone, even
 for an unmarked or legacy store. The tests used temporary
-stores and simulated engines. Live removal on Apple Silicon remains open.
+stores and simulated engines. A change to the model’s directory since
+the Mac daemon started blocks removal until restart. This keeps a new
+generation from rediscovering an older copy after removal. Live removal
+on Apple Silicon remains open.
 
 ### Daemon crashes and storage errors
 
@@ -2109,3 +2112,29 @@ A review of MGQB led to four fixes, two in the part B kit and two in Quip. The k
 The multi-GPU branch now incorporates the settings and model installation changes from `eed8544bd`. The applied capacity record uses schema 2 when it names selected GPUs or additional models. Tests cover records with both fields and earlier records without either. The probe banner keeps the short estimate and identifies provisional capacity. That build estimated seven minutes for a split with a 40-minute upper bound. The [managed split probes](linux-feasibility.md#managed-split-probes) later measured the duration on two RTX 4090s.
 
 Four tests that previously failed when the host NVIDIA driver was visible passed in the Linux container with explicit host and GPU inventories. The CLI checks the selected GPUs against the inventory it just read, and `probe --instances-only` reports the fixed Linux bound without reading the driver. The plan tests cover simulated Linux and Apple silicon hosts. The private pasteboard test checks for a desktop session before asking AppKit for a board.
+
+## Hardware probe progress
+
+A probe can reload the model and retry a long request after reaching its
+last planned step. The terminal now shows elapsed time and the current
+operation throughout those retries. The managed oMLX and llama.cpp probes
+request prompt counters on the existing stream. The percentage describes
+the current prompt. Quip estimates the remaining read time from uncached
+tokens and suppresses that estimate when the counters stop advancing.
+Status clients can read the optional `prefill` counts on the same protocol.
+Counters stay in memory and do not count as generated output, usage or
+a successful measurement.
+
+Ordinary managed chats use the same input counters. The executor keeps the
+latest update in the live preview until the first model output. An isolated
+test withholds that output until the preview arrives and covers cancellation
+and completion. External providers and counting requests stay unchanged.
+
+An ordinary Mac probe can spend most of its time discovering that a large
+request crosses the memory reserve. A matching repeat now starts by testing
+the latest size that passed after a larger request crossed that reserve.
+Quip still checks the new memory budget, validates a fresh prompt and
+steps down after a refusal. The latest report must match the applied
+measurement. Once a successful recheck replaces the report, a later run
+can search larger sizes again. Explicit SSD comparisons and the separate
+1M trial keep their own measurements.

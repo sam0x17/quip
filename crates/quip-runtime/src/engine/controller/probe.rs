@@ -117,7 +117,9 @@ impl ProbeHandle {
     /// The run as it is now.
     pub fn run(&self) -> CapacityRun {
         let progress = self.progress.borrow().clone();
-        let eta_seconds = progress.remaining_seconds(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let eta_seconds = progress.remaining_seconds(now);
+        let prefill = progress.prompt_status(now);
         let step = progress.step;
         CapacityRun {
             run_id: self.run_id.clone(),
@@ -131,6 +133,7 @@ impl ProbeHandle {
                 steps: step.steps,
                 detail: step.detail,
                 eta_seconds,
+                prefill,
                 notice: step.notice,
             }),
             before: self.before.clone(),
@@ -195,17 +198,18 @@ pub(crate) fn hold_message(progress: Option<&ProbeProgress>) -> String {
         Some(ProbePhase::Measuring | ProbePhase::Deciding) => {
             let mut text = "is measuring the engine".to_owned();
             if let Some(progress) = progress
-                && progress.step.steps > 0
+                && let Some(remaining) = progress.remaining_seconds(std::time::Instant::now())
             {
-                let step = &progress.step;
-                text.push_str(&format!(" (step {} of {}", step.step, step.steps));
-                let remaining = progress.remaining_seconds(std::time::Instant::now());
-                match remaining.map(|seconds| seconds.div_ceil(60)) {
-                    None => {}
-                    Some(1) => text.push_str(", about a minute left"),
-                    Some(minutes) => text.push_str(&format!(", about {minutes} minutes left")),
-                }
-                text.push(')');
+                let scope = if progress.prefill.is_some() {
+                    "to read this prompt"
+                } else {
+                    "in this step"
+                };
+                let time = match remaining.div_ceil(60) {
+                    0 | 1 => "a minute".to_owned(),
+                    minutes => format!("{minutes} minutes"),
+                };
+                text.push_str(&format!(" (about {time} left {scope})"));
             }
             text
         }

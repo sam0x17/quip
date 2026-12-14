@@ -885,7 +885,8 @@ async fn a_turn_boundary_probe_lets_running_turns_finish_and_holds_new_ones() {
         )
         .await,
     );
-    let (mut stream, _) = upstream.chat().await;
+    let (mut stream, request) = upstream.chat().await;
+    assert_eq!(request["return_progress"], true);
     // A client planning a probe sees the chat it would wait for.
     let work = capacity(&mut client, CapacityCommand::Status)
         .await
@@ -944,7 +945,7 @@ async fn a_turn_boundary_probe_lets_running_turns_finish_and_holds_new_ones() {
     assert!(is_probe_hold(&error), "{error:?}");
     assert_eq!(
         error.message,
-        "a hardware probe is measuring the engine (step 1 of 2); retry the same command ID"
+        "a hardware probe is measuring the engine; retry the same command ID"
     );
     harness.script.release();
     assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);

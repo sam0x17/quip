@@ -3,7 +3,7 @@
 //! reinstall, until a new generation has actually staged the model.
 
 use super::{Directory, EngineController, EnginePlan, EngineRoutes};
-use crate::models::remove::notice_file as file;
+use crate::models::remove::{ActiveStore, notice_file as file};
 use crate::{
     RuntimePaths,
     execution::{GenerationCapacity, Supervisor, protocol},
@@ -303,13 +303,20 @@ impl EngineController {
         // An idle alias remains in the old generation until its next
         // launch. Upgrade only our own lease while the transition excludes
         // routing. All other daemons still hold independent shared locks.
-        let local = self
-            .managed
-            .as_ref()
-            .and_then(|managed| match managed.process.as_ref()? {
-                super::ManagedEngine::Omlx(engine) => engine.stores.get(model).cloned(),
-                super::ManagedEngine::Llama(_) => None,
-            });
+        let local = self.managed.as_ref().and_then(|managed| {
+            let EnginePlan::Omlx(plan) = managed.plan.as_ref() else {
+                return None;
+            };
+            let lease = match managed.process.as_ref() {
+                Some(super::ManagedEngine::Omlx(engine)) => engine.stores.get(model).cloned(),
+                _ => None,
+            };
+            Some(ActiveStore {
+                storage: plan.model_storage().clone(),
+                replacement: replacement.as_ref().and(default),
+                lease,
+            })
+        });
         let reply = service.remove(paths, model, keep, local).await?;
         if let Some(managed) = &mut self.managed {
             if let Some(plan) = replacement {

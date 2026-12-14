@@ -145,6 +145,11 @@ where
     fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
         let steps = if cx.full_context { 3 } else { Self::STEPS };
         self.state.progress = (self.state.progress + 1).min(steps);
+        self.update_progress(cx, detail, eta);
+    }
+
+    fn update_progress(&self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
+        let steps = if cx.full_context { 3 } else { Self::STEPS };
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
             steps,
@@ -176,6 +181,7 @@ where
         instances: u32,
         offload: bool,
     ) -> Result<(), End> {
+        self.update_progress(cx, "Starting the probe engine".into(), None);
         self.stop_engine(cx).await;
         let started = self
             .engines
@@ -203,6 +209,11 @@ where
         stepper: &Stepper<S>,
         cx: &mut MeasureContext<'_>,
     ) -> Result<(), End> {
+        self.update_progress(
+            cx,
+            "Waiting for memory pressure to settle".into(),
+            Some(MAC_RETRY_WAIT),
+        );
         self.stop_engine(cx).await;
         let samples = stepper
             .collect(MAC_RETRY_WAIT)
@@ -244,7 +255,16 @@ where
                 self.launch(stepper, cx, self.state.instances, self.state.offload)
                     .await?;
             }
-            self.progress(cx, "Loading the model".into(), None);
+            if self.state.resident_bytes.is_none() && !retried {
+                self.progress(cx, "Loading the model".into(), None);
+            } else {
+                let detail = if self.state.offload {
+                    "Reloading the model with SSD backing"
+                } else {
+                    "Reloading the model"
+                };
+                self.update_progress(cx, detail.into(), None);
+            }
             let mut watch = MacWatch::new(
                 MacContract {
                     budget_bytes: self.state.budget_bytes,
@@ -255,6 +275,7 @@ where
             let Some(session) = self.state.session.as_mut() else {
                 continue;
             };
+            session.observe_prompt(cx.recorder.prompt_observer());
             let stepped = stepper.step(&mut watch, session.load()).await;
             let mut step = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
             step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
@@ -323,6 +344,28 @@ where
         let (mut recall_retried, mut foreign_retried, mut evict_retried) = (false, false, false);
         loop {
             self.ensure_loaded(stepper, cx).await?;
+            // Loading can interrupt any request. Publish the actual work after
+            // the reload, including retries and optional SSD measurements.
+            let retry = recall_retried || foreign_retried || evict_retried;
+            let action = match (kind, retry) {
+                (ProbeStepKind::Calibrate, false) => "Calibrating at",
+                (ProbeStepKind::Calibrate, true) => "Retrying calibration at",
+                (_, false) if cx.full_context => "Checking",
+                (_, false) => "Validating",
+                (_, true) => "Retrying validation at",
+            };
+            let backing = if self.state.offload {
+                " with SSD backing"
+            } else {
+                ""
+            };
+            let detail = format!("{action} {} tokens{backing}", grouped(context));
+            let eta = Some(self.validation_time(context));
+            if retry {
+                self.update_progress(cx, detail, eta);
+            } else {
+                self.progress(cx, detail, eta);
+            }
             let mut watch = MacWatch::new(
                 MacContract {
                     budget_bytes: self.state.budget_bytes,
@@ -338,6 +381,7 @@ where
             } else {
                 super::RecallMode::Benchmark
             };
+            session.observe_prompt(cx.recorder.prompt_observer());
             let stepped = stepper.step(&mut watch, session.ask(prompt, mode)).await;
             let mut step = ProbeStep::new(kind, ProbeStepOutcome::Passed);
             step.context_tokens = (kind == ProbeStepKind::Validate).then_some(context);
@@ -482,11 +526,6 @@ where
             if tokens > limit {
                 break;
             }
-            self.progress(
-                cx,
-                format!("Calibrating at {} tokens", grouped(tokens)),
-                None,
-            );
             match self
                 .ask(stepper, cx, ProbeStepKind::Calibrate, tokens, tokens)
                 .await?
@@ -546,11 +585,6 @@ where
         sizes.sort_unstable_by(|a, b| b.cmp(a));
         sizes.dedup();
         for tokens in sizes {
-            self.progress(
-                cx,
-                format!("Calibrating at {} tokens again", grouped(tokens)),
-                None,
-            );
             if let Asked::Passed { .. } = self
                 .ask(stepper, cx, ProbeStepKind::Calibrate, tokens, tokens)
                 .await?
@@ -571,7 +605,7 @@ where
         cx: &mut MeasureContext<'_>,
     ) -> Result<ProbeResult, End> {
         let inputs = self.inputs;
-        self.progress(cx, "Checking that memory is free".into(), None);
+        self.progress(cx, "Checking that memory is free".into(), Some(GATE_WINDOW));
         let gate = stepper
             .collect(GATE_WINDOW)
             .await
@@ -623,11 +657,6 @@ where
 
         if cx.full_context {
             let context = quip_types::FULL_CONTEXT_TOKENS;
-            self.progress(
-                cx,
-                "Checking 1,048,576 tokens with SSD backing".into(),
-                Some(self.validation_time(context)),
-            );
             let trial = self
                 .ask(
                     stepper,
@@ -713,14 +742,13 @@ where
             bytes_per_token,
             calibrated,
         });
+        if !inputs.include_offload
+            && let Some(context) = cx.recorder.mac_recheck(instances)
+        {
+            search.recheck(context);
+        }
         let mut out_of_time = false;
         while let Some(context) = search.candidate() {
-            let eta = self.validation_time(context);
-            self.progress(
-                cx,
-                format!("Validating {} tokens", grouped(context)),
-                Some(eta),
-            );
             let validation = match self
                 .ask(
                     stepper,

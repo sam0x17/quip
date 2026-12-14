@@ -642,6 +642,49 @@ fn a_new_install_wins_over_a_pending_removal() {
 }
 
 #[test]
+fn removal_and_recovery_preserve_newer_and_unidentifiable_large_validations() {
+    let backend = if cfg!(target_os = "linux") {
+        "llama.cpp"
+    } else {
+        "omlx"
+    };
+    let profile = profile_file_stem(backend, ID);
+    let name = format!("{profile}.validations.json");
+    let full = format!("full-report-{profile}.json");
+    let newer = br#"{"schema_version":2}"#;
+    let mut large = newer.to_vec();
+    large.resize(MAX_CAPACITY_REPORT_BYTES + 1, b' ');
+    let unknown = vec![b'x'; MAX_CAPACITY_REPORT_BYTES + 1];
+    for (bytes, preserve) in [
+        (newer.as_slice(), true),
+        (large.as_slice(), true),
+        (unknown.as_slice(), true),
+        (br#"{"schema_version":1,"entries":[]}"#.as_slice(), false),
+    ] {
+        for interrupted in [false, true] {
+            let f = Fixture::new(Settings::default(), false);
+            recover(&f.paths);
+            let capacity = Directory::create(&f.paths.state.join("capacity")).unwrap();
+            capacity.write(&name, bytes, || Ok(())).unwrap();
+            capacity.write(&full, b"{}", || Ok(())).unwrap();
+            if interrupted {
+                begin_removal(&f.paths, &f.records(), ID, &f.owned().weights).unwrap();
+                recover(&f.paths);
+                assert!(f.files.iter().all(|file| !file.exists()));
+            } else {
+                remove(&f.paths, entry(), true, None).unwrap();
+            }
+            assert!(!f.verified());
+            assert_eq!(
+                capacity.read(&name, bytes.len()).unwrap().as_deref(),
+                preserve.then_some(bytes)
+            );
+            assert!(capacity.read(&full, 100).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
 fn removal_forgets_only_this_models_capacity_and_keeps_history() {
     let f = Fixture::new(Settings::default(), false);
     recover(&f.paths);
@@ -784,10 +827,67 @@ fn failure_to_publish_the_fallback_notice_keeps_the_model_registered() {
 }
 
 #[test]
+fn a_changed_model_directory_requires_a_restart_even_between_generations() {
+    let f = Fixture::new(Settings::default(), false);
+    recover(&f.paths);
+    let active = ActiveStore {
+        storage: ModelStorage::default(),
+        replacement: None,
+        lease: None,
+    };
+    let next = f.paths.config.join("new-store").join(ID);
+    platform_weights::sparse_verified_fixture(&f.paths.config, ID, &next);
+    let store = SettingsStore::open(&f.paths.config).unwrap();
+    let mut saved = store.load().unwrap();
+    saved
+        .settings
+        .model_storage
+        .locations
+        .insert(ID.into(), next.clone());
+    let saved = store.update(&saved.stamp, saved.settings).unwrap();
+
+    for keep in [false, true] {
+        let refusal = remove(&f.paths, entry(), keep, Some(&active)).unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::Busy);
+        assert!(refusal.message.contains("Restart"));
+        assert!(f.verified());
+        assert!(platform_weights::verified_model_path(&f.paths.config, ID, &next).is_ok());
+        assert!(!f.paths.state.join(notice_file(ID)).exists());
+    }
+
+    let mut fallback = ActiveStore {
+        storage: saved.settings.model_storage.clone(),
+        replacement: Some(OTHER.into()),
+        lease: None,
+    };
+    fallback
+        .storage
+        .locations
+        .insert(OTHER.into(), f.paths.config.join("previous"));
+    let refusal = remove(&f.paths, entry(), false, Some(&fallback)).unwrap_err();
+    assert!(refusal.message.contains(OTHER));
+    assert!(f.verified());
+    assert!(platform_weights::verified_model_path(&f.paths.config, ID, &next).is_ok());
+
+    let restarted = ActiveStore {
+        storage: saved.settings.model_storage,
+        replacement: None,
+        lease: None,
+    };
+    remove(&f.paths, entry(), true, Some(&restarted)).unwrap();
+    assert!(platform_weights::verified_model_path(&f.paths.config, ID, &next).is_err());
+    assert!(f.verified());
+}
+
+#[test]
 fn a_second_engine_prevents_deleting_its_store_even_during_an_upgrade() {
     let f = Fixture::new(Settings::default(), false);
     recover(&f.paths);
-    let own = weight_removal::Serving::acquire(&f.weights).unwrap();
+    let own = ActiveStore {
+        storage: ModelStorage::default(),
+        replacement: None,
+        lease: Some(weight_removal::Serving::acquire(&f.weights).unwrap()),
+    };
     let alias = f.paths.state.join("alternate-location");
     symlink(&f.weights, &alias).unwrap();
     let other = weight_removal::Serving::acquire(&alias).unwrap();

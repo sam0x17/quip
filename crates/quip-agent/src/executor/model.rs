@@ -1,6 +1,20 @@
 use super::*;
 use quip_models::ModelEvent;
 
+/// Wait only while a managed engine can still send prompt counters.
+/// Closing the observer cannot close the model stream.
+async fn prompt_advance(
+    counters: &mut Option<tokio::sync::watch::Receiver<Option<quip_models::PromptProgress>>>,
+) -> quip_models::PromptProgress {
+    if let Some(receive) = counters
+        && receive.changed().await.is_ok()
+        && let Some(counts) = *receive.borrow_and_update()
+    {
+        return counts;
+    }
+    std::future::pending().await
+}
+
 impl Executor {
     pub(super) async fn generate(
         &self,
@@ -12,6 +26,7 @@ impl Executor {
     ) -> Generation {
         let mut span = perf::span(perf::Kind::Generate);
         progress.generation();
+        let mut counters = None;
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
@@ -26,6 +41,17 @@ impl Executor {
                             progress.phase(TurnPhase::Generating);
                         }
                     }).await.map(Into::into);
+                }
+                if let ModelProvider::OpenAiChat(local) = provider
+                    && local.supports_prompt_progress()
+                {
+                    // The latest count replaces the previous one. A slow terminal
+                    // must never buffer a queue of obsolete progress updates.
+                    let (send, receive) = tokio::sync::watch::channel(None);
+                    counters = Some(receive);
+                    return local.stream_with_progress(request, move |counts| {
+                        send.send_replace(Some(counts));
+                    }).await;
                 }
                 provider.stream(request).await
             }) => result,
@@ -46,10 +72,14 @@ impl Executor {
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
                 _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(stream.partial().clone()),
                 _ = progress.wait_for_flush() => { span.preview(|| progress.flush()); continue; }
+                counts = prompt_advance(&mut counters) => { progress.reading(counts); continue; }
                 event = span.poll(|| stream.next_event()) => event,
             };
             match event {
                 Ok(Some(event)) => {
+                    if !matches!(event, ModelEvent::Usage(_)) {
+                        counters = None;
+                    }
                     span.event(event_bytes(&event));
                     span.preview(|| progress.event(&event));
                 }

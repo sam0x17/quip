@@ -1354,6 +1354,194 @@ async fn a_mac_contract_abort_steps_down_to_seven_eighths() {
     );
 }
 
+/// Two expensive misses before the first measured pass, as on a busy Mac.
+async fn measured_after_reserve_failures(state: &Path, target: &CapacityTarget) -> CapacityReceipt {
+    let mut probe = mac_probe(
+        MacScript {
+            abort_above: Some(470_000),
+            ..MacScript::default()
+        },
+        target.instances,
+        false,
+    );
+    let first = probe_run(
+        state,
+        Production::default(),
+        request("first", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(first.outcome.phase, ProbePhase::Applied);
+    assert_eq!(validations(&probe.world), [581_632, 507_904, 442_368]);
+    let receipt = applied_receipt(state, target, 1);
+    assert_eq!(receipt.context_tokens, 442_368);
+    receipt
+}
+
+#[tokio::test]
+async fn an_ordinary_mac_repeat_rechecks_the_last_pass_without_a_speculative_increase() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let earlier = measured_after_reserve_failures(&state, &target).await;
+    let mut probe = mac_probe(
+        MacScript {
+            // The new peak would otherwise allow a step up.
+            validation_bytes_per_token: 32 * 1024,
+            ..MacScript::default()
+        },
+        target.instances,
+        false,
+    );
+    let repeat = probe_run(
+        &state,
+        Production::default(),
+        request("repeat", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(repeat.outcome.phase, ProbePhase::Applied);
+    assert_eq!(
+        lock(&probe.world).asks,
+        [442_368 - VALIDATION_MARGIN_TOKENS]
+    );
+    let new = applied_receipt(&state, &target, 1);
+    assert_eq!(earlier.context_tokens, new.context_tokens);
+    assert!(new.method.ends_with("; run repeat"));
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(report.decision.limited_by.contains("last verified context"));
+}
+
+#[tokio::test]
+async fn a_mac_recheck_still_has_to_pass_the_current_guard() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    measured_after_reserve_failures(&state, &target).await;
+    let mut probe = mac_probe(
+        MacScript {
+            guard: Some((100 * 1024, 92 * GIB)),
+            ..MacScript::default()
+        },
+        target.instances,
+        false,
+    );
+    let repeat = probe_run(
+        &state,
+        Production::default(),
+        request("guard", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(repeat.outcome.phase, ProbePhase::Applied);
+    let guarded = (92 - 58) * GIB * 97 / (100 * 1024 * 100) / 4_096 * 4_096;
+    assert_eq!(
+        steps(&repeat.outcome, &state, ProbeStepKind::Validate),
+        [
+            (Some(442_368), ProbeStepOutcome::GuardRejected),
+            (Some(guarded), ProbeStepOutcome::Passed),
+        ]
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, guarded);
+}
+
+#[tokio::test]
+async fn dedicated_mac_trials_and_offload_comparisons_skip_the_ordinary_recheck() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let earlier = measured_after_reserve_failures(&state, &target).await;
+    for mode in [ProbeMode::FullContext, ProbeMode::DryRun] {
+        let dedicated = mode == ProbeMode::FullContext;
+        let mut probe = mac_probe(MacScript::default(), target.instances, !dedicated);
+        let mut trial = request(
+            if dedicated { "dedicated" } else { "compare" },
+            target.clone(),
+        );
+        trial.mode = mode;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Proposed);
+        assert_eq!(applied_receipt(&state, &target, 1), earlier);
+        if dedicated {
+            assert_eq!(
+                lock(&probe.world).asks,
+                [quip_types::FULL_CONTEXT_MAX_INPUT]
+            );
+            assert!(target.full_window(&state).is_some());
+        } else {
+            assert_eq!(validations(&probe.world), [581_632, MODEL_LIMIT]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_mac_recheck_needs_recent_matching_evidence_of_both_the_failure_and_the_pass() {
+    use crate::capacity::{
+        CapacityProbeReport, RESUME_LIFETIME_MS, probe::controller::mac_recheck as check,
+    };
+
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 2 }, None);
+    let receipt = measured_after_reserve_failures(&state, &target).await;
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let at = receipt.measured_at_ms;
+    assert_eq!(check(&target, 1, &receipt, &report, at), Some(442_368));
+    assert_eq!(check(&target, 1, &receipt, &report, at - 1), None);
+    assert_eq!(
+        check(&target, 1, &receipt, &report, at + RESUME_LIFETIME_MS),
+        None
+    );
+    assert_eq!(check(&target, 2, &receipt, &report, at), None);
+    let pinned = mac_target(target.instances, Some(524_288));
+    assert_eq!(check(&pinned, 1, &receipt, &report, at), None);
+    let mut other = target.clone();
+    other.profile.ple_ssd_offload = true;
+    assert_eq!(check(&other, 1, &receipt, &report, at), None);
+    let mut other = target.clone();
+    other.profile.weights.push_str("-changed");
+    assert_eq!(check(&other, 1, &receipt, &report, at), None);
+    let mut higher = receipt.clone();
+    higher.context_tokens += 4_096;
+    assert_eq!(check(&target, 1, &higher, &report, at), None);
+    let invalid = |edit: fn(&mut CapacityProbeReport)| {
+        let mut changed = report.clone();
+        edit(&mut changed);
+        assert_eq!(check(&target, 1, &receipt, &changed, at), None);
+    };
+    invalid(|r| r.probe_version += 1);
+    invalid(|r| r.host_facts.clear());
+    invalid(|r| r.measured_at_ms -= 1);
+    invalid(|r| r.run_id.push_str("-other"));
+    invalid(|r| r.profile.backend_revision.push_str("-other"));
+    invalid(|r| r.decision.instances += 1);
+    invalid(|r| r.decision.ple_ssd_offload = true);
+    invalid(|r| {
+        r.alternatives
+            .iter_mut()
+            .find(|a| a.ple_ssd_offload.is_some())
+            .unwrap()
+            .measured = true
+    });
+    invalid(|r| {
+        r.steps
+            .retain(|s| s.outcome != ProbeStepOutcome::ReserveShort)
+    });
+    invalid(|r| r.steps.last_mut().unwrap().kind = ProbeStepKind::Calibrate);
+    invalid(|r| r.steps.last_mut().unwrap().outcome = ProbeStepOutcome::RecallFailed);
+    invalid(|r| r.steps.last_mut().unwrap().prompt_tokens = Some(32_768));
+}
+
 #[tokio::test]
 async fn three_mac_validation_failures_fall_back_to_the_calibration_size() {
     let (_root, state) = state();
@@ -1459,6 +1647,13 @@ async fn another_backend_loading_retries_a_mac_step_once_then_defers() {
     // The engine was stopped for the wait and relaunched.
     assert_eq!(lock(&probe.world).starts.len(), 2);
     assert_eq!(validations(&probe.world), [581_632, 581_632]);
+    let retry = run
+        .progress
+        .iter()
+        .find(|p| p.step.detail == "Retrying validation at 581,632 tokens")
+        .expect("the reload must give way to the retried request");
+    assert!(retry.step.eta.is_some());
+    assert_eq!(retry.step.step, 5);
 
     let (_root, state) = self::state();
     let previous = previous_receipt(&state, &target);
@@ -1523,6 +1718,15 @@ async fn a_mac_offload_alternative_is_validated_only_when_asked() {
         .unwrap();
     assert!(offload.measured && offload.available);
     assert!(offload.context_tokens.unwrap() > 581_632);
+    let validating = format!(
+        "Validating {} tokens with SSD backing",
+        crate::capacity::grouped(offload.context_tokens.unwrap())
+    );
+    assert!(
+        run.progress
+            .iter()
+            .any(|p| p.step.detail == validating && p.step.eta.is_some())
+    );
     // The validated alternative names its count and its measured footprint,
     // which predicts the other counts in the same mode, each with why it
     // fits or not.

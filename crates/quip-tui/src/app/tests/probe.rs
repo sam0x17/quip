@@ -56,6 +56,7 @@ fn run(phase: CapacityPhase, step: u32) -> CapacityRun {
             steps: 6,
             detail: "Validating 524,288 tokens".into(),
             eta_seconds: Some(102),
+            prefill: None,
             notice: None,
         }),
         before: None,
@@ -255,7 +256,7 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
     for expected in [
         " Hardware probe",
         " Measures the largest context this host holds and, while the instance count is",
-        "About 8 minutes, usually under 20, at most 45.",
+        "Up to 45 minutes with retries.",
         " Running turns finish first; new turns and goal continuations wait for the probe,",
         " Now: 262,144 tokens (conservative default; not measured) · 1 instance · Resident",
         " Running: A chat",
@@ -314,9 +315,8 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
     assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
 }
 
-/// The progress view turns the shared loader with the run's step, ETA
-/// and phase; `c` cancels over the runtime client, and Escape hides the
-/// modal while the footer keeps `probe NN%`.
+/// A daemon without prompt counters still reports elapsed time and a
+/// step estimate. Escape hides the modal and keeps the footer visible.
 #[test]
 fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
     let mut app = attached();
@@ -327,15 +327,18 @@ fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
         panic!("expected one start, got {commands:?}");
     };
     assert_eq!(request.scope, CapacityScope::ContextOnly);
-    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 3))));
+    let mut last = run(CapacityPhase::Measuring, 6);
+    last.updated_at = last.started_at + 74_000;
+    capacity(&mut app, status(Some(last)));
     let screen = drawn_screen(&mut app, 110, 40);
     assert!(screen.contains(" Validating 524,288 tokens"), "{screen}");
+    assert!(screen.contains("Elapsed 1:14 · Step ETA 1:42"), "{screen}");
     assert!(
-        screen.contains(" Step 3 of 6 · 50% · ETA 1:42 · measuring"),
+        !screen.contains("99%") && !screen.contains("Step 6 of 6"),
         "{screen}"
     );
     assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
-    assert!(screen.contains("• probe 50%"), "{screen}");
+    assert!(screen.contains("• probe 1:14 elapsed"), "{screen}");
 
     press(&mut app, &actions, KeyCode::Char('c'));
     assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Cancel]));
@@ -343,11 +346,112 @@ fn probe_progress_cancels_with_c_and_escape_keeps_the_footer_segment() {
     assert!(app.probe.modal.is_none());
     let screen = drawn_screen(&mut app, 110, 40);
     assert!(!screen.contains("Hardware probe"), "{screen}");
-    assert!(screen.contains("• probe 50%"), "{screen}");
+    assert!(screen.contains("• probe 1:14 elapsed"), "{screen}");
     // `/probe status` brings the progress back.
     app.command("/probe status", &actions);
     assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
     assert!(drawn_screen(&mut app, 110, 40).contains(" c cancel probe  esc hide"));
+}
+
+#[test]
+fn the_last_probe_step_tracks_the_current_prompt_and_stops_showing_a_stale_estimate() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe context", &actions);
+    let mut last = run(CapacityPhase::Measuring, 6);
+    last.updated_at = last.started_at + 1_172_000;
+    let mut input = quip_types::CapacityPrefill {
+        processed: 131_072,
+        total: 524_288,
+        last_update_seconds: 1,
+    };
+    last.progress.as_mut().unwrap().prefill = Some(input);
+    capacity(&mut app, status(Some(last.clone())));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains("Prompt 25% · 131,072 / 524,288 tokens"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("Elapsed 19:32 · Prompt ETA 1:42"),
+        "{screen}"
+    );
+    assert!(screen.contains("• probe prompt 25% · ETA 1:42"), "{screen}");
+
+    // A dropped connection is different from a responding engine whose
+    // input counters have stalled. No new status has arrived.
+    let start = app.clock.since(app.started);
+    app.clock = super::super::render::Clock::Fixed {
+        since_start: start + std::time::Duration::from_secs(18),
+        now_ms: app.clock.now_ms(),
+    };
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains("Waiting for a daemon update"), "{screen}");
+    assert!(screen.contains("probe · waiting for update"), "{screen}");
+    assert!(screen.contains("Elapsed 19:50"), "{screen}");
+    assert!(
+        !screen.contains("ETA") && !screen.contains("No new tokens"),
+        "{screen}"
+    );
+    capacity(&mut app, status(Some(last.clone())));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains("Prompt ETA 1:42") && !screen.contains("waiting for update"),
+        "{screen}"
+    );
+
+    input.last_update_seconds = 15;
+    last.updated_at += 14_000;
+    last.progress.as_mut().unwrap().prefill = Some(input);
+    capacity(&mut app, status(Some(last.clone())));
+    let screen = drawn_screen(&mut app, 36, 40);
+    assert!(screen.contains("No new tokens for 0:15"), "{screen}");
+    assert!(!screen.contains("ETA"), "{screen}");
+
+    input.processed = input.total;
+    last.progress.as_mut().unwrap().prefill = Some(input);
+    capacity(&mut app, status(Some(last.clone())));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains("Read 524,288 prompt tokens · checking reply"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("100%") && !screen.contains("ETA") && !screen.contains("No new tokens"),
+        "{screen}"
+    );
+
+    last.phase = CapacityPhase::Restoring;
+    capacity(&mut app, status(Some(last)));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(screen.contains("Restoring production"), "{screen}");
+    assert!(
+        !screen.contains("Validating") && !screen.contains("checking reply"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn probe_percentages_require_valid_counts_and_handle_wide_integers() {
+    let mut app = attached();
+    for (processed, total, expected) in [
+        (0, 0, "probe 0:00 elapsed"),
+        (2, 1, "probe 0:00 elapsed"),
+        (u64::MAX / 2, u64::MAX, "probe prompt 49% · ETA 1:42"),
+    ] {
+        let mut measuring = run(CapacityPhase::Measuring, u32::MAX);
+        measuring.updated_at = 0;
+        measuring.progress.as_mut().unwrap().prefill = Some(quip_types::CapacityPrefill {
+            processed,
+            total,
+            last_update_seconds: 0,
+        });
+        capacity(&mut app, status(Some(measuring)));
+        assert_eq!(
+            app.probe.footer(app.clock.since(app.started)).as_deref(),
+            Some(expected)
+        );
+    }
 }
 
 /// The result shows the capacity before and after, the instances and why,
@@ -501,7 +605,17 @@ fn the_probe_plan_draws_with_the_shared_dialog_components() {
     capacity(&mut app, status(None));
     let (actions, _messages) = mpsc::channel(8);
     app.command("/probe", &actions);
-    let rows = app.probe.rows(100, 40, '⠋', None, &app.keymap).unwrap();
+    let rows = app
+        .probe
+        .rows(
+            100,
+            40,
+            '⠋',
+            None,
+            &app.keymap,
+            app.clock.since(app.started),
+        )
+        .unwrap();
     let (accent, muted) = (
         crate::palette::role("accent"),
         crate::palette::role("muted"),
@@ -543,7 +657,7 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     let (actions, _messages) = mpsc::channel(8);
     capacity(&mut app, status(None));
     let banner = "Capacity not measured: conservative 262,144-token context. /probe measures it \
-                  (about 8 min).";
+                  (up to 45 min).";
     let screen = drawn_screen(&mut app, 120, 30);
     assert!(screen.contains(banner), "{screen}");
     assert!(screen.contains(" /probe measure  esc dismiss"), "{screen}");
@@ -601,14 +715,14 @@ fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
         rows(prompt, EngineBackend::Omlx, 120),
         [
             " Capacity not measured: conservative 262,144-token context. /probe measures it \
-             (about 8 min)."
+             (up to 45 min)."
         ]
     );
     assert_eq!(
         rows(idle, EngineBackend::Omlx, 120),
         [
             " Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
-             idle min; /probe now (about 8 min)."
+             idle min; /probe now (up to 45 min)."
         ]
     );
     assert_eq!(
@@ -622,14 +736,14 @@ fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
         rows(prompt, EngineBackend::Omlx, 80),
         [
             " Capacity not measured: conservative 262,144-token context. /probe measures it",
-            " (about 8 min).",
+            " (up to 45 min).",
         ]
     );
     assert_eq!(
         rows(idle, EngineBackend::Omlx, 80),
         [
             " Capacity not measured: conservative 262,144-token context. Daemon probes after",
-            " 10 idle min; /probe now (about 8 min).",
+            " 10 idle min; /probe now (up to 45 min).",
         ]
     );
 }
@@ -654,7 +768,7 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
         app.probe.banner.as_deref(),
         Some(
             "Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
-             idle min; /probe now (about 8 min)."
+             idle min; /probe now (up to 45 min)."
         )
     );
     let mut measured = idle.clone();
