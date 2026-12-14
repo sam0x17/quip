@@ -4,12 +4,14 @@
 use super::{OTHER_BRANCH_RUN, Update, Worker, prompt_pending};
 use crate::TuiError;
 use quip_runtime::prompt::UserPrompt;
-use quip_types::{Run, RunState, Session, SessionId};
+use quip_types::{GoalStatusKind, Run, RunState, Session, SessionId};
 
 /// The status when the command line's prompt finds its chat paused or
 /// blocked mid-turn, as when the same prompt is typed there.
 pub(super) const LAUNCH_PROMPT_WHILE_UNFINISHED: &str =
     "Use /run-resume to continue the unfinished turn. Your draft is preserved.";
+pub(super) const LAUNCH_PROMPT_WHILE_HELD: &str =
+    "Send the draft to chat while the goal is on hold, or use /goal resume to continue the goal.";
 /// The status when the command line's prompt finds its chat working on a
 /// turn that another client or a goal started.
 pub(super) const LAUNCH_PROMPT_WHILE_WORKING: &str = "This chat is still working on a turn. Your prompt is in the editor: send it to steer the turn, or queue it as a follow-up.";
@@ -45,6 +47,12 @@ impl Worker {
                 OTHER_BRANCH_RUN
             } else if working && !run.pause_requested {
                 LAUNCH_PROMPT_WHILE_WORKING
+            } else if !working
+                && session.parent_id.is_none()
+                && matches!(&self.goal_card, Some(Some(card)) if card.id.is_some()
+                    && matches!(card.status, GoalStatusKind::Paused | GoalStatusKind::Blocked))
+            {
+                LAUNCH_PROMPT_WHILE_HELD
             } else if matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal()) {
                 super::GOAL_RESUME
             } else {

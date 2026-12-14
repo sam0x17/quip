@@ -118,7 +118,7 @@ impl Store {
         let queued = if run.pause_requested || answering {
             Vec::new()
         } else {
-            batch(&tx, run.branch_id, final_response, delivery)?
+            batch(&tx, &run, final_response, delivery)?
         };
         let outcome = if !queued.is_empty() {
             for input in queued {
@@ -182,6 +182,7 @@ impl Store {
 
 pub(super) fn enqueue(
     c: &Connection,
+    steps: schema::Steps<'_>,
     session_id: SessionId,
     branch_id: BranchId,
     lease: RunLease,
@@ -194,17 +195,82 @@ pub(super) fn enqueue(
             "the active turn changed before the input was queued".into(),
         ));
     }
-    if agents::find_agent(c, session_id)?.is_some() {
-        return Err(StoreError::Invalid(
-            "send user guidance to a coordinated child through its mailbox".into(),
-        ));
-    }
     // A run that answers mail while a shared child keeps the directory busy
     // takes no input, and no turn may follow it until the directory is free:
     // input is refused there as a prompt is, and stays the user's draft.
     if agents::answer_record(c, run.id)?.is_some_and(|record| record.busy) {
         return Err(StoreError::Conflict(
             "a shared child is still working in this directory".into(),
+        ));
+    }
+    insert(
+        c,
+        steps,
+        session_id,
+        branch_id,
+        delivery_target(c, &run)?,
+        input,
+        now,
+    )
+}
+
+pub(super) fn enqueue_goal(
+    c: &Connection,
+    steps: schema::Steps<'_>,
+    session_id: SessionId,
+    branch_id: BranchId,
+    goal_id: GoalId,
+    input: &QueuedInput,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let session = commands::writable_session(c, session_id)?;
+    commands::own_branch(c, session_id, branch_id)?;
+    if session.parent_id.is_some() {
+        return Err(StoreError::Invalid(
+            "only queue input for a goal in a root chat".into(),
+        ));
+    }
+    let Some(goal) = goals::active(c, session_id)?.filter(|goal| {
+        session.active_branch == branch_id
+            && goal.id == goal_id
+            && !goal.checkpoint.status.is_terminal()
+            && (input.kind == QueuedInputKind::FollowUp
+                || matches!(
+                    goal.checkpoint.status,
+                    GoalStatusKind::Running | GoalStatusKind::Waiting
+                ))
+    }) else {
+        return Err(StoreError::Conflict(
+            "the goal or branch changed before the input was queued".into(),
+        ));
+    };
+    // Completion and final delivery share a transaction. If that boundary
+    // won, this attempt might be the last. Keep the new message editable.
+    if let Some(attempt) = goal.checkpoint.attempt
+        && run(c, attempt.lease.run_id)?.state.is_terminal()
+    {
+        return Err(StoreError::Conflict(
+            "the goal just finished its turn. Check its status and send your message again".into(),
+        ));
+    }
+    insert(c, steps, session_id, branch_id, Some(goal_id), input, now)
+}
+
+// Store the recipient with the input so a conversation while a goal
+// is on hold cannot consume its instructions, or vice versa. A goal
+// that ends leaves its pending messages available to take and edit.
+fn insert(
+    c: &Connection,
+    steps: schema::Steps<'_>,
+    session_id: SessionId,
+    branch_id: BranchId,
+    target: Option<GoalId>,
+    input: &QueuedInput,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    if agents::find_agent(c, session_id)?.is_some() {
+        return Err(StoreError::Invalid(
+            "send user guidance to a coordinated child through its mailbox".into(),
         ));
     }
     if std::iter::once(&input.text)
@@ -239,32 +305,44 @@ pub(super) fn enqueue(
     }
     commands::unused(c, "nodes", &input.id.to_string())?;
     user_shell::require_unreserved(c, input.id)?;
-    commands::unused(c, "queued_inputs", &input.id.to_string())?;
     let record = json(input)?;
-    let (count, bytes): (u32, i64) = c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(length(CAST(record AS BLOB))), 0)
+    let (count, bytes): (u32, i64) = if enabled(c)? {
+        commands::unused(c, "queued_inputs", &input.id.to_string())?;
+        c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(record AS BLOB))), 0)
          FROM queued_inputs WHERE branch_id = ?1",
-        [branch_id.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+            [branch_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    } else {
+        (0, 0)
+    };
     if count >= MAX_QUEUED_INPUTS
         || bytes.saturating_add(record.len() as i64) > QUEUE_RECORD_BUDGET as i64
     {
         return Err(StoreError::Busy("the pending input queue is full".into()));
     }
+    steps.input_queue(target.is_some())?;
     let priority = match input.kind {
         QueuedInputKind::Steering => 0,
         QueuedInputKind::FollowUp => 1,
     };
-    c.execute(
-        "INSERT INTO queued_inputs(id, branch_id, priority, record) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            input.id.to_string(),
-            branch_id.to_string(),
-            priority,
-            record
-        ],
-    )?;
+    if let Some(goal) = target {
+        c.execute(
+            "INSERT INTO queued_inputs(id, branch_id, priority, record, goal_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![input.id.to_string(),branch_id.to_string(),priority,record,goal.to_string()],
+        )?;
+    } else {
+        c.execute(
+            "INSERT INTO queued_inputs(id, branch_id, priority, record) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                input.id.to_string(),
+                branch_id.to_string(),
+                priority,
+                record
+            ],
+        )?;
+    }
     changed(c, session_id, branch_id, now)?;
     Ok(CommandResult::QueuedInput(input.id))
 }
@@ -304,6 +382,30 @@ fn read(c: &Connection, branch: BranchId) -> Result<Vec<QueuedInput>> {
     )
 }
 
+pub(super) fn has_legacy_inputs(c: &Connection, session: SessionId) -> Result<bool> {
+    let version = schema::version(c)?;
+    if !(schema::INPUT_QUEUE_SCHEMA_VERSION..schema::GOAL_INPUTS_SCHEMA_VERSION).contains(&version)
+    {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queued_inputs q JOIN branches b ON b.id = q.branch_id
+                       WHERE b.session_id = ?1)",
+        [session.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+fn delivery_target(c: &Connection, run: &Run) -> Result<Option<GoalId>> {
+    Ok(goals::active(c, run.session_id)?
+        .filter(|goal| {
+            goal.checkpoint
+                .attempt
+                .is_some_and(|attempt| attempt.lease == run.lease())
+        })
+        .map(|goal| goal.id))
+}
+
 /// The inputs one delivery takes, oldest first: of the first kind queued
 /// that the boundary may take, one, or in [`QueueMode::All`] the longest run
 /// whose text, with the text files attached to it, fits `max_batch_bytes`,
@@ -311,17 +413,31 @@ fn read(c: &Connection, branch: BranchId) -> Result<Vec<QueuedInput>> {
 /// image costs depends on the model, which the store does not know.
 fn batch(
     c: &Connection,
-    branch: BranchId,
+    run: &Run,
     final_response: bool,
     delivery: QueueDelivery,
 ) -> Result<Vec<QueuedInput>> {
     if !enabled(c)? {
         return Ok(Vec::new());
     }
+    let branch = run.branch_id;
+    if !has_queued_inputs(c, branch)? {
+        return Ok(Vec::new());
+    }
+    // Before the first mixed queue or owner change there is exactly
+    // one recipient. Older tables have no goal_id column.
+    let (column, recipient) = if schema::version(c)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
+        ("goal_id", delivery_target(c, run)?.map(|id| id.to_string()))
+    } else {
+        ("NULL", None)
+    };
     let max_priority = if final_response { 1 } else { 0 };
     let head: Option<u32> = c.query_row(
-        "SELECT MIN(priority) FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2",
-        params![branch.to_string(), max_priority],
+        &format!(
+            "SELECT MIN(priority) FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
+         AND {column} IS ?3"
+        ),
+        params![branch.to_string(), max_priority, recipient],
         |row| row.get(0),
     )?;
     let Some(head) = head else {
@@ -338,9 +454,11 @@ fn batch(
     };
     let inputs: Vec<QueuedInput> = records(
         c,
-        "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority = ?2
-         ORDER BY ordinal LIMIT ?3",
-        params![branch.to_string(), head, limit],
+        &format!(
+            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority = ?2
+         AND {column} IS ?4 ORDER BY ordinal LIMIT ?3"
+        ),
+        params![branch.to_string(), head, limit, recipient],
     )?;
     let mut bytes = 0u64;
     let mut taken = 0;

@@ -4,9 +4,9 @@
 //! place, as a turn starts after an abort.
 
 use super::App;
-use crate::network::{Action, GOAL_RESUME};
+use crate::network::{Action, GOAL_RESUME, QueueTarget};
 use quip_runtime::prompt::Attachment;
-use quip_types::{Branch, QueuedInputKind, Run, RunState, Session, ToolState};
+use quip_types::{Branch, GoalStatusKind, QueuedInputKind, Run, RunState, Session, ToolState};
 
 /// The status when the chat's unfinished turn can only be continued.
 pub(super) const UNFINISHED: &str =
@@ -20,9 +20,8 @@ impl App {
     /// queued for the turn working there, a new turn in place of the one
     /// the user paused or a restart or an internal error interrupted, or a
     /// new turn, which in a sub-agent's chat the worker sends as guidance
-    /// mail. A goal's turn and a blocked one, such as a turn whose model
-    /// request failed, are continued instead, so the error is the status
-    /// that says why the prompt stays in the editor.
+    /// mail. When a goal is on hold, an ordinary turn can run without
+    /// resuming it. The daemon checks the lease and the goal again.
     pub(super) fn prompt_action(
         &self,
         session: Session,
@@ -31,8 +30,29 @@ impl App {
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<Action, &'static str> {
-        if self.started_goal.is_some() && !self.is_working() {
-            return Err("Waiting for the goal to start. Your draft is preserved.");
+        // A goal can start another attempt while this message is in
+        // flight. Use its stable ID even if there is no current lease.
+        // While held, Enter chats and Alt+Enter leaves a follow-up.
+        if self.agent.is_none()
+            && session.parent_id.is_none()
+            && let Some(id) = self.displayed_goal_id()
+            && (self.started_goal.is_some()
+                || self.live_goal().is_some_and(|card| {
+                    matches!(
+                        card.status,
+                        GoalStatusKind::Running | GoalStatusKind::Waiting
+                    )
+                })
+                || (kind == QueuedInputKind::FollowUp && !self.is_working()))
+        {
+            return Ok(Action::QueueInput {
+                session_id: session.id,
+                branch_id: branch.id,
+                target: QueueTarget::Goal(id),
+                kind,
+                text,
+                attachments,
+            });
         }
         let Some(run) = self
             .run
@@ -53,7 +73,7 @@ impl App {
                 Ok(Action::QueueInput {
                     session_id: session.id,
                     branch_id: branch.id,
-                    lease: run.lease(),
+                    target: QueueTarget::Run(run.lease()),
                     kind,
                     text,
                     attachments,
@@ -76,6 +96,25 @@ impl App {
                         "Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.",
                     )
                 }
+            }
+            RunState::Paused | RunState::Interrupted | RunState::Blocked
+                if session.parent_id.is_none()
+                    && run.branch_id == branch.id
+                    && self.live_goal().is_some_and(|card| {
+                        card.id.is_some()
+                            && matches!(
+                                card.status,
+                                GoalStatusKind::Paused | GoalStatusKind::Blocked
+                            )
+                    }) =>
+            {
+                Ok(Action::Submit {
+                    session,
+                    branch,
+                    text,
+                    attachments,
+                    supersede: Some(run.lease()),
+                })
             }
             _ if self.live_goal().is_some() => Err(GOAL_RESUME),
             RunState::Paused | RunState::Interrupted if replaceable => Ok(Action::Submit {
@@ -164,7 +203,7 @@ mod tests {
         app.run = Some(run.clone());
         assert!(matches!(
             enter(&mut app, "steer"),
-            Some(Action::QueueInput { lease, .. }) if lease == run.lease()
+            Some(Action::QueueInput { target: QueueTarget::Run(lease), .. }) if lease == run.lease()
         ));
         let mut app = attached();
         let mut done = running(&app);

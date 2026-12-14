@@ -12,6 +12,17 @@ use quip_store::Store;
 use std::{path::Path, sync::Arc, thread::JoinHandle};
 use tokio::sync::mpsc;
 
+/// Prepare a synthetic goal using the fixture clock without starting a scheduler.
+pub fn goal_command(
+    store: &mut Store,
+    blobs: &quip_store::BlobStore,
+    request: &quip_types::GoalRequest,
+    now: quip_types::TimestampMs,
+) -> quip_store::Result<()> {
+    crate::execution::goals::apply_at(store, blobs, request, false, now)?;
+    Ok(())
+}
+
 /// The thread that owns a benchmark journal's store.
 ///
 /// Dropping it leaves the thread to close the store on its own once the last

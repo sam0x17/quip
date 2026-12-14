@@ -107,8 +107,8 @@ impl GpuSetFacts {
     }
 
     /// Read the inventory with `nvidia-smi` through `inventory`, sort the
-    /// GPUs for `options` and `choice`, and, on a host that lists more than
-    /// one GPU, record what was read for [`GpuSetFacts::cached`]. A cache
+    /// GPUs for `options` and `choice`, and record what was read
+    /// for [`GpuSetFacts::cached`]. A cache
     /// that cannot be written is left as it was: it is only a shortcut.
     pub fn detect(
         state_dir: &Path,
@@ -124,8 +124,8 @@ impl GpuSetFacts {
 
     /// The set a launch on this host would use, from `host`'s `/proc` facts
     /// and the inventory cache, without running `nvidia-smi`. A host that
-    /// lists one GPU reads nothing more and can use an untagged receipt
-    /// only if the choice includes its UUID. On a host that lists several,
+    /// lists one GPU can still use its untagged receipt without a cache
+    /// if the choice includes its UUID. On a host that lists several,
     /// the cache must name exactly the GPUs `/proc`
     /// lists and the same driver; otherwise the set is
     /// [`GpuFacts::Unknown`] until [`GpuSetFacts::detect`] runs.
@@ -144,9 +144,9 @@ impl GpuSetFacts {
         {
             return GpuFacts::Unknown;
         }
-        let linux = match (GpuFacts::unread(host), host.linux()) {
-            (GpuFacts::Unknown, Some(linux)) => linux,
-            (unread, _) => return unread,
+        let unread = GpuFacts::unread(host);
+        let Some(linux) = host.linux().filter(|linux| !linux.gpus.is_empty()) else {
+            return unread;
         };
         let Some(listed) = linux
             .gpus
@@ -163,18 +163,22 @@ impl GpuSetFacts {
             InventoryRecord::validate,
         ) {
             Ok(Some(record)) => record,
-            Ok(None) | Err(_) => return GpuFacts::Unknown,
+            Ok(None) | Err(_) => return unread,
         };
         let cached: BTreeSet<String> = record
             .devices
             .iter()
             .map(|device| lowercase_uuid(&device.uuid))
             .collect();
-        if cached != listed || record.driver != linux.driver {
-            return GpuFacts::Unknown;
+        if cached != listed || record.driver != linux.driver || cached.len() != record.devices.len()
+        {
+            return unread;
         }
         let (devices, details) = record.facts();
         let selection = LLAMA_GPU.select_all(&devices, details.as_deref(), options, choice);
+        if linux.gpus.len() == 1 && selection.launched().is_empty() {
+            return GpuFacts::Unknown;
+        }
         GpuFacts::Known(Self::of(&selection))
     }
 }
@@ -311,7 +315,7 @@ impl DetectedGpus {
     pub(crate) fn cache(&self, state_dir: &Path, host: &HostFacts) {
         // Replace a previous complete cache even on a partial reading.
         // A mismatch with /proc then leaves cached lookups unknown.
-        if self.devices.len() > 1 || host.linux().is_some_and(|linux| linux.gpus.len() > 1) {
+        if !self.devices.is_empty() || host.linux().is_some_and(|linux| !linux.gpus.is_empty()) {
             let record = InventoryRecord::new(host, &self.devices, self.details.as_deref());
             let _ = write_record(
                 &state_dir.join(GPU_INVENTORY_DIRECTORY),

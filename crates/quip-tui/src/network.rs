@@ -64,6 +64,14 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// branch other than its active one.
 const OTHER_BRANCH_RUN: &str = "An unfinished turn belongs to another branch of this chat. Select that branch before resuming it.";
 
+/// Goal guidance remains addressed to the same goal across attempt
+/// boundaries. Ordinary turns are fenced by the lease the client saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueTarget {
+    Run(RunLease),
+    Goal(GoalId),
+}
+
 pub(crate) enum Action {
     New {
         cwd: PathBuf,
@@ -171,7 +179,7 @@ pub(crate) enum Action {
     QueueInput {
         session_id: SessionId,
         branch_id: BranchId,
-        lease: RunLease,
+        target: QueueTarget,
         kind: QueuedInputKind,
         text: String,
         attachments: Vec<Attachment>,
@@ -262,6 +270,13 @@ pub(crate) enum Action {
     ShowEnvironment(SessionId),
     /// `/env refresh`: bind the chat to this client's environment.
     RefreshEnvironment(SessionId),
+    /// Change only the saved directory of the displayed chat.
+    Move {
+        session_id: SessionId,
+        revision: Revision,
+        path: PathBuf,
+        draft: String,
+    },
     /// A project trust choice from the question or `/trust`.
     TrustChoice(Box<trust::Choice>),
     /// Escape at the trust question for these resources: nothing is saved,
@@ -546,7 +561,9 @@ pub(crate) enum Update {
     },
     /// What `/env` shows.
     Environment(Box<EnvironmentReport>),
-    /// `/env refresh` committed; the status says when it applies.
+    /// The directory already matches. End the move without reattaching.
+    MoveUnchanged(String),
+    /// A directory or environment change committed. Say when it applies.
     EnvironmentRefreshed(String),
     /// The chat's folder has project resources waiting for a decision: ask,
     /// or draw the question again for a folder or resources that changed.
@@ -636,6 +653,12 @@ enum After {
     },
     Directory(Box<directory::Step>),
     Refresh(Box<environment::Refresh>),
+    Move {
+        session_id: SessionId,
+        environment: EnvironmentId,
+        cwd: String,
+        draft: String,
+    },
 }
 
 impl Pending {
@@ -658,6 +681,7 @@ impl Pending {
             After::Submit { draft }
             | After::QueueInput { draft, .. }
             | After::Goal { draft, .. }
+            | After::Move { draft, .. }
             | After::Agent { draft, .. } => Some(draft),
             After::Create { prompt, .. } => prompt.map(|prompt| prompt.text),
             After::Upload { submit, .. } => submit.rejected_draft(),
@@ -1576,7 +1600,9 @@ impl Worker {
             let draft = match action {
                 Action::CheckEphemeral => return Ok(()),
                 Action::Submit { text, .. } | Action::QueueInput { text, .. } => Some(text),
-                Action::Goal { draft, .. } | Action::AgentActivity { draft, .. } => Some(draft),
+                Action::Move { draft, .. }
+                | Action::Goal { draft, .. }
+                | Action::AgentActivity { draft, .. } => Some(draft),
                 _ => None,
             };
             self.emit(Update::Error {
@@ -1634,6 +1660,14 @@ impl Worker {
                 self.answer_directory(*question, choice).await?;
             }
             Action::ShowEnvironment(session_id) => self.show_environment(session_id).await?,
+            Action::Move {
+                session_id,
+                revision,
+                path,
+                draft,
+            } => {
+                self.move_chat(session_id, revision, path, draft).await?;
+            }
             Action::RefreshEnvironment(session_id) => {
                 self.refresh_environment(session_id).await?;
             }
@@ -1917,7 +1951,7 @@ impl Worker {
             Action::QueueInput {
                 session_id,
                 branch_id,
-                lease,
+                target,
                 kind,
                 text,
                 attachments,
@@ -1942,26 +1976,34 @@ impl Worker {
                         return Ok(());
                     }
                 };
+                let input = QueuedInput {
+                    id: NodeId::new(),
+                    kind,
+                    text: prompt.text.clone(),
+                    expanded,
+                    attachments: files
+                        .attachments
+                        .into_iter()
+                        .map(|file| file.item)
+                        .collect(),
+                };
+                let command = match target {
+                    QueueTarget::Run(lease) => Command::QueueInput {
+                        session_id,
+                        branch_id,
+                        lease,
+                        input,
+                    },
+                    QueueTarget::Goal(goal_id) => Command::QueueGoalInput {
+                        session_id,
+                        branch_id,
+                        goal_id,
+                        input,
+                    },
+                };
                 self.pending = Some(
                     Pending {
-                        action: ClientAction::Execute(Box::new(CommandRequest::new(
-                            Command::QueueInput {
-                                session_id,
-                                branch_id,
-                                lease,
-                                input: QueuedInput {
-                                    id: NodeId::new(),
-                                    kind,
-                                    text: prompt.text.clone(),
-                                    expanded,
-                                    attachments: files
-                                        .attachments
-                                        .into_iter()
-                                        .map(|file| file.item)
-                                        .collect(),
-                                },
-                            },
-                        ))),
+                        action: ClientAction::Execute(Box::new(CommandRequest::new(command))),
                         after: After::QueueInput {
                             draft: prompt.text,
                             uncertain: false,
@@ -2216,7 +2258,7 @@ impl Worker {
                             ..
                         }
                     )
-                    || (matches!(pending.after, After::Delete { .. })
+                    || (matches!(pending.after, After::Delete { .. } | After::Move { .. })
                         && !transient_busy(&error)) =>
             {
                 if matches!(
@@ -2259,7 +2301,8 @@ impl Worker {
                         .await;
                     return Ok(false);
                 }
-                if let Some(update) = supersede::refused(&pending, &error)
+                let goal = self.goal_card.as_ref().and_then(Option::as_ref);
+                if let Some(update) = supersede::refused(&pending, &error, goal)
                     .or_else(|| interrupt::refused(&pending, &error))
                 {
                     self.emit(update).await;
@@ -2283,6 +2326,11 @@ impl Worker {
                     })
                     .await;
                     return Ok(false);
+                }
+                if matches!(pending.after, After::QueueInput { .. })
+                    && error.code == ErrorCode::Conflict
+                {
+                    self.goal_refresh = Some(Instant::now());
                 }
                 let draft = pending.rejected_draft();
                 match environment::unavailable(&error) {
@@ -2369,16 +2417,56 @@ impl Worker {
                     GoalUserCommand::Create { .. } | GoalUserCommand::Replace { .. } => {
                         Some(GoalId(request.id.0))
                     }
-                    GoalUserCommand::Resume { target, .. } => Some(target.id),
+                    GoalUserCommand::Resume { target, .. }
+                    | GoalUserCommand::ResumeAfterChat { target, .. }
+                    | GoalUserCommand::Reopen { target } => Some(target.id),
+                    GoalUserCommand::Queue { .. } => {
+                        // A queue request can start right away on an idle chat.
+                        // The receipt has no slot. Only a fresh card for this
+                        // exact ID can turn a pending keypress into a pause.
+                        self.goal_card = None;
+                        self.refresh_goal_card(request.session_id).await;
+                        self.goal_card
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .filter(|card| {
+                                matches!(
+                                    card.status,
+                                    GoalStatusKind::Running | GoalStatusKind::Waiting
+                                )
+                            })
+                            .and_then(|card| card.id)
+                            .filter(|id| *id == GoalId(request.id.0))
+                    }
                     _ => None,
                 };
                 if let Some(id) = started {
                     self.goal_card = None;
                     self.emit(Update::GoalStarted(request.session_id, id)).await;
                 }
-                self.emit(Update::GoalNotice(goals::goal_receipt(request)))
-                    .await;
-                self.goal_refresh = Some(Instant::now());
+                // The notice releases the editor. Refresh the goal first so
+                // the next Enter after a pause chats instead of steering.
+                // A failed read cannot undo the confirmed stop.
+                if matches!(
+                    request.command,
+                    GoalUserCommand::Pause { .. } | GoalUserCommand::Cancel { .. }
+                ) {
+                    self.refresh_goal_card(request.session_id).await;
+                    if self.run.is_some()
+                        && let Ok(previous) = self.refresh_run_changes().await
+                        && self.run != previous
+                    {
+                        self.emit(Update::Run(self.run.clone())).await;
+                    }
+                }
+                self.emit(Update::GoalNotice(goals::goal_receipt(
+                    request,
+                    started.is_some(),
+                )))
+                .await;
+                if !matches!(request.command, GoalUserCommand::Queue { .. }) {
+                    self.goal_refresh = Some(Instant::now());
+                }
             } else {
                 self.client = None;
                 if let After::Goal { uncertain, .. } = &mut pending.after {
@@ -2500,6 +2588,9 @@ impl Worker {
                 self.refresh().await?;
             }
             (After::QueueInput { .. }, CommandResult::QueuedInput(_)) => {
+                // A goal can take input between attempts, when an empty
+                // cache and no active run would otherwise skip the read.
+                self.input_queue = None;
                 self.emit(Update::Accepted).await;
                 self.refresh().await?;
             }
@@ -2514,6 +2605,29 @@ impl Worker {
             }
             (After::Directory(step), result) => self.directory_done(*step, result).await?,
             (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
+            (
+                After::Move {
+                    session_id,
+                    environment,
+                    cwd,
+                    ..
+                },
+                CommandResult::EnvironmentBound {
+                    session,
+                    descendants,
+                    live_run,
+                },
+            ) if session.id == session_id
+                && session.environment == Some(environment)
+                && session.cwd == cwd
+                && session.effective_cwd() == cwd
+                && descendants.is_empty() =>
+            {
+                // Re-read project trust and the destination's resources through
+                // the same gate as opening this chat from the picker.
+                self.directory.moved = Some((session_id, cwd, live_run));
+                self.attach(session_id).await?;
+            }
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),
@@ -2709,7 +2823,7 @@ impl Worker {
         if unfinished.is_some() {
             self.refresh_goal_card(id).await;
         }
-        self.directory_shown(id).await;
+        self.directory_shown(&session).await;
         if !ephemeral
             && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
         {
@@ -2825,6 +2939,40 @@ impl Worker {
         }
         self.run = run.clone().filter(|run| run.branch_id == branch_id);
         Ok(run)
+    }
+
+    /// Refresh the run and collect any final notices before publishing
+    /// its new state, both on a regular poll and after a goal stop.
+    async fn refresh_run_changes(&mut self) -> Result<Option<Run>, TuiError> {
+        let previous_run = self.run.clone();
+        self.refresh_runs().await?;
+        // A run that was running at the last poll and has ended since may
+        // have carried a one-time provider notice in a preview this client
+        // never fetched, as a chat's first turn can end within one poll;
+        // the daemon counts a notice as shown only once a client has it.
+        // They go out before the history that holds the run's reply, so they
+        // sit above it, as a running turn's notices do.
+        if let Some(ended) = previous_run.as_ref().filter(|previous| {
+            matches!(previous.state, RunState::Running | RunState::Waiting)
+                && self.run.as_ref().is_none_or(|run| {
+                    run.id != previous.id
+                        || !matches!(run.state, RunState::Running | RunState::Waiting)
+                })
+        }) && let Ok(ServerResult::TurnPreview(Some(preview))) = self
+            .ask(ClientAction::GetTurnPreview {
+                run_id: ended.id,
+                after: None,
+            })
+            .await
+            && !preview.notices.is_empty()
+        {
+            self.emit(Update::EndedRunNotices {
+                lease: preview.lease,
+                notices: preview.notices,
+            })
+            .await;
+        }
+        Ok(previous_run)
     }
 
     /// Report a delete. Only leaving the attached chat reloads the picker; a
@@ -2968,33 +3116,16 @@ impl Worker {
             history.push(Update::Branch(branch.clone()));
             fresh = Some(branch);
         }
-        let previous_run = self.run.clone();
-        self.refresh_runs().await?;
-        // A run that was running at the last poll and has ended since may
-        // have carried a one-time provider notice in a preview this client
-        // never fetched, as a chat's first turn can end within one poll;
-        // the daemon counts a notice as shown only once a client has it.
-        // They go out before the history that holds the run's reply, so they
-        // sit above it, as a running turn's notices do.
-        if let Some(ended) = previous_run.as_ref().filter(|previous| {
-            matches!(previous.state, RunState::Running | RunState::Waiting)
-                && self.run.as_ref().is_none_or(|run| {
-                    run.id != previous.id
-                        || !matches!(run.state, RunState::Running | RunState::Waiting)
-                })
-        }) && let Ok(ServerResult::TurnPreview(Some(preview))) = self
-            .ask(ClientAction::GetTurnPreview {
-                run_id: ended.id,
-                after: None,
+        let previous_run = self.refresh_run_changes().await?;
+        // A turn that just stopped can have paused or blocked a goal.
+        // Don't keep routing Enter by a running card until the next poll.
+        if self.run != previous_run
+            && matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal())
+            && self.run.as_ref().is_none_or(|run| {
+                run.pause_requested || !matches!(run.state, RunState::Running | RunState::Waiting)
             })
-            .await
-            && !preview.notices.is_empty()
         {
-            self.emit(Update::EndedRunNotices {
-                lease: preview.lease,
-                notices: preview.notices,
-            })
-            .await;
+            self.refresh_goal_card(session.id).await;
         }
         for update in history {
             self.emit(update).await;
@@ -3010,6 +3141,9 @@ impl Worker {
         }
         if self.run.is_some()
             || previous_run.is_some()
+            // Another client can also queue while the goal has no run.
+            || (self.goal_refresh.is_some_and(|at| Instant::now() >= at)
+                && matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal()))
             || self
                 .input_queue
                 .as_ref()

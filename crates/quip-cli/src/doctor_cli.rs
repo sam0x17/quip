@@ -1037,7 +1037,10 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
     } else if unmeasured && view.managed() {
         status = Status::Notice;
     }
-    if (unmeasured || view.receipt_problem().is_some()) && view.managed() {
+    if (unmeasured || view.receipt_problem().is_some())
+        && view.managed()
+        && view.auto_probe.notifies()
+    {
         detail.push_str(" Run `quip probe` to measure the largest context this host holds.");
         if view.auto_probe == quip_types::AutoProbe::Idle {
             detail.push_str(&format!(" {AUTO_PROBE_IDLE_NOTE}"));
@@ -1754,7 +1757,7 @@ mod tests {
         };
         assert_eq!(
             check(ReceiptLookup::Missing, off),
-            (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
+            (Status::Notice, fallback.to_owned() + CHOOSE)
         );
         let idle = Parts {
             auto_probe: quip_types::AutoProbe::Idle,
@@ -2008,11 +2011,12 @@ mod tests {
         );
         let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);
         assert_eq!(status, Status::Notice);
-        // Doctor names the engine's capacity health whatever auto_probe is.
+        // Doctor keeps the diagnosis even when suggestions are disabled.
+        assert!(!detail.contains("Run /probe"), "{detail}");
         assert!(
             detail.contains(
                 "Capacity errors at 150,000 tokens (2 in 24 h); the measured ceiling may be too \
-                 high for current memory use. Run /probe or choose a lower ceiling in /model."
+                 high for current memory use. Choose a lower ceiling in /model."
             ) && detail.contains("3 llama.cpp loads in 24 hours did not land entirely on the GPU"),
             "{detail}"
         );

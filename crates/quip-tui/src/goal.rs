@@ -26,7 +26,8 @@ pub(crate) enum Change {
     Edit(GoalSpec),
     Replace(GoalSpec),
     Pause,
-    Resume(Option<u64>),
+    Resume(Option<u64>, Option<quip_types::RunLease>),
+    ResumeRun(quip_types::RunLease),
     Cancel,
     Reopen,
 }
@@ -50,19 +51,21 @@ impl Action {
             "edit" => Self::Change(None, Change::Edit(spec(rest)?)),
             "replace" => Self::Change(None, Change::Replace(spec(rest)?)),
             "pause" => Self::Change(optional_id(rest)?, Change::Pause),
-            "resume" => Self::Change(
-                None,
-                Change::Resume(if rest.is_empty() {
-                    None
-                } else {
-                    Some(
-                        rest.parse()
-                            .ok()
-                            .filter(|id| *id > 0)
-                            .ok_or("Use /goal resume [work-item], with a positive work-item ID.")?,
-                    )
-                }),
-            ),
+            "resume" => {
+                Self::Change(
+                    None,
+                    Change::Resume(
+                        if rest.is_empty() {
+                            None
+                        } else {
+                            Some(rest.parse().ok().filter(|id| *id > 0).ok_or(
+                                "Use /goal resume [work-item], with a positive work-item ID.",
+                            )?)
+                        },
+                        None,
+                    ),
+                )
+            }
             "cancel" => Self::Change(optional_id(rest)?, Change::Cancel),
             "reopen" => Self::Change(
                 Some(
@@ -201,6 +204,7 @@ mod tests {
     fn details_name_the_last_model_failure_of_each_work_item() {
         use quip_types::{BlobRef, GoalCheckpoint, GoalWorkView, SessionId};
         let view = GoalView {
+            stopped_chat_turn: None,
             record: GoalRecord {
                 id: GoalId::new(),
                 session_id: SessionId::new(),
@@ -285,7 +289,7 @@ mod tests {
         assert!(matches!(Action::parse(""), Ok(Action::Status(None))));
         assert!(matches!(
             Action::parse("resume 7"),
-            Ok(Action::Change(None, Change::Resume(Some(7))))
+            Ok(Action::Change(None, Change::Resume(Some(7), None)))
         ));
         assert!(Action::parse("pause extra").is_err());
         assert!(Action::parse("resume 0").is_err());

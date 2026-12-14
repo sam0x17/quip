@@ -72,6 +72,19 @@ fn seed(db: &Path, current: bool) {
             effect: EffectKind::Mutating,
         },
     );
+    if current {
+        // The blob advanced to step 19. Apply the goal input step to
+        // the fixture without adding a goal, turn or command receipt.
+        assert_eq!(store.check_consistency().unwrap().schema_version, 19);
+        drop(store);
+        let connection = Connection::open(db).unwrap();
+        connection
+            .execute_batch(include_str!("../src/goal_inputs.sql"))
+            .unwrap();
+        connection.pragma_update(None, "user_version", 20).unwrap();
+        drop(connection);
+        store = Store::open(db).unwrap();
+    }
     let report = store.check_consistency().unwrap();
     assert_eq!(report.receipts, 4);
     assert_eq!(

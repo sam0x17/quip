@@ -70,7 +70,11 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Reload keybindings, extensions, skills, prompts, themes, and context files",
     ),
     ("quit", "Quit Quip"),
-    ("rename", "Rename the current chat"),
+    (
+        "move",
+        "[directory] — Move this chat to a directory (default: launch folder)",
+    ),
+    ("rename", "[name] — Rename the current chat"),
     (
         "delete",
         "Delete (archive) the current chat after a y/N confirmation",
@@ -999,7 +1003,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/35)",
+                "  (1/36)",
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.

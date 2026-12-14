@@ -912,18 +912,47 @@ impl Supervisor {
             self.finish_agent_turn(id, self.stopping).await?;
             self.close_ended_child_mcp(session_id).await?;
         }
+        // A root answering mail can hold a goal or a queued successor
+        // just as a user turn can. Recheck after the answer controller
+        // has restored the original run or released the chat.
+        let independent = !ephemeral && goal.is_none();
         if !ephemeral && !self.stopping {
             // Agents whose mail this run left unread hear that it is held.
             let engine_available = self.engine_available();
             let paused_root = self.coordination.settings().mail.paused_root;
-            self.journal
+            let blobs = self.blobs.clone();
+            let deferred = self
+                .journal
                 .call(move |store| {
-                    store.notify_held_senders(id, engine_available, paused_root, crate::now_ms())
+                    let mut deferred = None;
+                    if independent
+                        && (!coordinated_turn || store.get_session(session_id)?.parent_id.is_none())
+                    {
+                        if let Some(record) = store.active_goal(session_id)? {
+                            if record.checkpoint.status == GoalStatusKind::Blocked
+                                && !store.has_chat_turn(session_id)?
+                            {
+                                deferred = Some(record);
+                            }
+                        } else {
+                            goals::promote_idle_queue(store, &blobs, session_id)?;
+                        }
+                    }
+                    store.notify_held_senders(
+                        id,
+                        engine_available,
+                        paused_root,
+                        crate::now_ms(),
+                    )?;
+                    Ok(deferred)
                 })
                 .await
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
+            if let Some(record) = deferred {
+                self.wake_after_chat(record).await?;
+            }
         }
-        if shared_writer {
+        if shared_writer || (independent && !self.stopping) {
             self.refresh_goal_wake()
                 .await
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
@@ -1217,12 +1246,31 @@ impl Supervisor {
                     Err(quip_store::StoreError::NotFound { .. }) => {}
                     Err(error) => return Err(error),
                 }
-                if store.active_goal(session_id)?.is_some() {
-                    // This command cannot own the goal's run. A Busy reply
-                    // makes older terminals reconnect and try it forever.
-                    return Err(quip_store::StoreError::Conflict(
-                        "This chat has an active goal. Use /goal for status or /goal resume to continue.".into(),
-                    ));
+                if let Some(goal) = store.active_goal(session_id)? {
+                    // A held goal leaves the chat free. Its own run can
+                    // only resume through the goal controller.
+                    let allowed = goal.checkpoint.attempt.is_none()
+                        && matches!(goal.checkpoint.status, quip_types::GoalStatusKind::Paused | quip_types::GoalStatusKind::Blocked)
+                        && match request.command {
+                            Command::BeginTurn { .. } => true,
+                            Command::ResumeRun { run_id, expected_epoch } =>
+                                store.stopped_chat_turn(session_id)? == Some(RunLease { run_id, epoch: expected_epoch }),
+                            _ => false,
+                        };
+                    if !allowed {
+                        return Err(quip_store::StoreError::Conflict(
+                            "This chat has an active goal. Use /goal for status or /goal resume to continue.".into(),
+                        ));
+                    }
+                    if matches!(request.command, Command::BeginTurn { supersede: None, .. })
+                        && store.active_run(session_id)?.is_some()
+                    {
+                        // A stale prompt can never acquire a new lease on
+                        // retry. Give back its draft instead of reconnecting.
+                        return Err(quip_store::StoreError::Conflict(
+                            "The current turn changed. Check the chat and send your message again.".into(),
+                        ));
+                    }
                 }
                 store.execute_with_disposition(&request, crate::now_ms())
             })

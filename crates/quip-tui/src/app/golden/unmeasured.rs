@@ -204,7 +204,7 @@ fn banner_text_rows(app: &mut App, width: u16, height: u16) -> usize {
 /// The banner is on screen in one row at 120 columns and two at 80, the
 /// transcript holds no notice of the ceiling, and the whole logo stays
 /// above the listing and its skill warnings. The goldens record the
-/// default `auto_probe = "prompt"`; the longer `"idle"` text is checked the
+/// explicit `auto_probe = "prompt"`; the longer `"idle"` text is checked the
 /// same way without them.
 #[test]
 fn an_unmeasured_host_keeps_the_logo_on_screen_at_startup() {

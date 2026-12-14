@@ -348,7 +348,7 @@ impl Modal {
             choice @ (0 | 1) => {
                 self.draft.gpus = Some(self.gpu_panel().choice.clone());
                 self.show(Mode::Main);
-                self.start_save(choice == 0);
+                self.start_save(choice == 1);
             }
             _ => self.open_gpus(),
         }

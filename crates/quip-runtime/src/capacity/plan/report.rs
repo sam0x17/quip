@@ -1093,11 +1093,11 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         prediction,
         fallback: PlanFallback {
             current: target.fallback,
-            planned: conservative_fallback(
-                FallbackHost::Mac {
-                    memory_bytes: memory,
-                },
-                target.configured,
+            planned: super::mac_default(
+                memory,
+                managed.instance_count().get(),
+                managed.qwen4_ple_ssd_offload,
+                u64::from(entry.mac_profile.context_tokens),
             ),
             applies: target.automatic && set_by == CeilingSource::Unmeasured,
             set_by,
@@ -1140,22 +1140,23 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         .map_or(GpuFacts::Unknown, DetectedGpus::receipt_facts);
     let pinned_gpus = (context.facts.os == "linux")
         .then(|| PlanGpus::of(&context.settings.capacity.gpus, detected.as_ref()));
-    let target = if saved {
-        CapacityTarget::for_installation_on(
-            context.settings,
-            context.config_dir,
-            context.facts,
-            &gpus,
-        )?
+    // Resolve the tier once. A pinned profile's automatic alternative
+    // must describe the same weights as its current context.
+    let tier = if saved {
+        super::super::installed_tier(context.settings, context.config_dir, managed)?.1
     } else {
+        GgufTier::setup(entry)
+    };
+    let for_profile = |profile: &ManagedLlamaSettings| {
         CapacityTarget::llama(
-            managed,
-            GgufTier::setup(entry),
+            profile,
+            tier,
             context.facts,
             context.settings.capacity.allow_partial_offload,
             &gpus,
-        )?
+        )
     };
+    let target = for_profile(managed)?;
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
@@ -1404,7 +1405,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     // The output limit follows the context a launch would stage: the
     // predicted ceiling, or the fallback without a prediction.
     let staged = prediction.context_tokens.map_or_else(
-        || managed.configured_context_tokens(),
+        || u32::try_from(target.fallback).unwrap_or(u32::MAX),
         |tokens| u32::try_from(tokens).unwrap_or(u32::MAX),
     );
     prediction.output_tokens = Some(managed.output_tokens_for(staged));
@@ -1463,7 +1464,13 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         prediction,
         fallback: PlanFallback {
             current: target.fallback,
-            planned: conservative_fallback(FallbackHost::Linux, target.configured),
+            planned: if target.automatic {
+                target.fallback
+            } else {
+                let mut automatic = managed.clone();
+                automatic.context_tokens = None;
+                for_profile(&automatic)?.fallback
+            },
             applies: target.automatic && set_by == CeilingSource::Unmeasured,
             set_by,
         },

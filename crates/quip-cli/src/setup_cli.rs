@@ -75,8 +75,7 @@ pub(crate) struct SetupArgs {
     /// is unqualified.
     #[arg(long, requires = "linux_candidate")]
     allow_unqualified_gpu: bool,
-    /// Skip the capacity probe after activation. Quip uses a conservative
-    /// context limit until `quip probe` measures this hardware.
+    /// Use saved measurements or hardware defaults without probing (the default).
     #[arg(long, conflicts_with = "reprobe")]
     skip_probe: bool,
     /// Measure capacity after activation even when a measurement of this
@@ -498,7 +497,7 @@ fn no_tier_notice(no_tier: &NoTier, tier: &str) -> String {
             requirement,
         } => format!(
             "The GPU cannot hold the model now: {needing} {requirement}. Setup continues, and \
-             the capacity probe waits until that memory is free."
+             the model can load once that memory is free."
         ),
         NoTier::BusyShare {
             tier: needing,
@@ -507,8 +506,8 @@ fn no_tier_notice(no_tier: &NoTier, tier: &str) -> String {
             ..
         } => format!(
             "{gpu} cannot hold its share of the model now: {needing} needs {} MiB of free \
-             memory on it for a {}-token context. Setup continues, and the capacity probe \
-             waits until that memory is free.",
+             memory on it for a {}-token context. Setup continues, and the model can load \
+             once that memory is free.",
             grouped(*need_mib),
             grouped(MINIMUM_CONTEXT)
         ),
@@ -639,21 +638,23 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
     // From here Ctrl-C cancels only the probe and then the pin offer. The
     // download's listener keeps the default action away for good, so the
     // next one listens before it stops and no press goes unheard.
-    let interrupts = probe_cli::CtrlC::listening();
+    let interrupts = args.reprobe.then(probe_cli::CtrlC::listening);
     signal.abort();
     let end = result?;
     if let SetupEnd::Imported(report) = &end {
         finish_chat_import(report)?;
     }
-    probe_cli::after_setup(
-        &paths,
-        probe_cli::SetupProbe {
-            skip: args.skip_probe,
-            reprobe: args.reprobe,
-        },
-        interrupts,
-    )
-    .await;
+    if let Some(interrupts) = interrupts {
+        probe_cli::after_setup(
+            &paths,
+            probe_cli::SetupProbe {
+                skip: args.skip_probe,
+                reprobe: args.reprobe,
+            },
+            interrupts,
+        )
+        .await;
+    }
     if let SetupEnd::Activated = end {
         println!("{}", finish_line(read_engine_intent(&paths.state)));
     }
@@ -859,8 +860,7 @@ async fn run_setup(
 fn finish_line(intent: std::result::Result<EngineIntent, RuntimeError>) -> String {
     match intent {
         Ok(EngineIntent::Inhibited) => "Quip is installed. The inference engine is stopped \
-                                        (quip engine stop). Run `quip engine start` to use it, \
-                                        then `quip probe` to measure this hardware."
+                                        (quip engine stop). Run `quip engine start` to use it."
             .into(),
         Ok(EngineIntent::Enabled | EngineIntent::Unrecorded) => {
             "Quip is ready. Run `quip` to start a chat.".into()
@@ -1505,7 +1505,7 @@ mod preflight_tests {
             plan.notices.contains(
                 &"GPU 1 (GPU-00000002…) cannot hold its share of the model now: Q3_K_M needs \
                   10,393 MiB of free memory on it for a 32,768-token context. Setup continues, \
-                  and the capacity probe waits until that memory is free."
+                  and the model can load once that memory is free."
                     .to_owned()
             ),
             "{:?}",
@@ -1681,7 +1681,7 @@ mod preflight_tests {
             ),
             "The GPU cannot hold the model now: Q3_K_M needs 20,081 MiB of free GPU memory for \
              a 32,768-token context with Q3_K_M (…); this GPU has 14,950 MiB free. Setup \
-             continues, and the capacity probe waits until that memory is free."
+             continues, and the model can load once that memory is free."
         );
         assert_eq!(
             no_tier_notice(
@@ -1722,7 +1722,7 @@ mod preflight_tests {
         assert_eq!(plan.lines.len(), 1, "{:?}", plan.lines);
         assert!(
             plan.notices[0].starts_with("The GPU cannot hold the model now: Q3_K_M needs ")
-                && plan.notices[0].contains("the capacity probe waits"),
+                && plan.notices[0].contains("the model can load"),
             "{:?}",
             plan.notices
         );
@@ -1881,7 +1881,7 @@ mod finish_tests {
         assert_eq!(
             line,
             "Quip is installed. The inference engine is stopped (quip engine stop). Run `quip \
-             engine start` to use it, then `quip probe` to measure this hardware."
+             engine start` to use it."
         );
 
         // An enabled or unrecorded intent keeps the line earlier releases

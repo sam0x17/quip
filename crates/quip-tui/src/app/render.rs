@@ -952,8 +952,9 @@ impl App {
         self.screen == Screen::Chat
             && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
-            && !self.models.shown()
-            && self.probe.modal.is_none()
+            // A probe started from /model keeps the panel open underneath.
+            && (self.probe.showing_progress()
+                || (self.probe.modal.is_none() && !self.models.shown()))
             && self.permissions.selector.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
@@ -1128,19 +1129,53 @@ impl App {
             cwd.push_str(&format!(" • {}", session.name));
         }
         if let Some(goal) = &self.goal {
-            cwd.push_str(&format!(" • goal {}", card_status(goal)));
+            let mut caption = format!("goal {}", card_status(goal));
             if jobs && !self.dialog_open() && self.search.is_none() {
                 match goal.status {
                     quip_types::GoalStatusKind::Running | quip_types::GoalStatusKind::Waiting => {
                         let key = self.keymap.text(AppClear);
                         if !key.is_empty() {
-                            cwd.push_str(&format!(" · {key} pause"));
+                            caption.push_str(&format!(" · {key} pause"));
                         }
                     }
-                    quip_types::GoalStatusKind::Paused => cwd.push_str(" · /goal resume"),
+                    quip_types::GoalStatusKind::Paused | quip_types::GoalStatusKind::Blocked
+                        if !self.is_working() && self.started_goal.is_none() =>
+                    {
+                        if goal.id.is_some()
+                            && self.agent.is_none()
+                            && self
+                                .session
+                                .as_ref()
+                                .is_some_and(|session| session.parent_id.is_none())
+                        {
+                            for (action, label) in [
+                                (TuiInputSubmit, "chat"),
+                                (AppMessageFollowUp, "queue for goal"),
+                            ] {
+                                let key = self.keymap.text(action);
+                                if !key.is_empty() {
+                                    caption.push_str(&format!(" · {key} {label}"));
+                                }
+                            }
+                        }
+                        caption.push_str(" · /goal resume");
+                    }
                     _ => {}
                 }
             }
+            // Long project paths should not hide the goal controls.
+            if !goal.status.is_terminal() && jobs && !self.dialog_open() && self.search.is_none() {
+                let available = width.saturating_sub(caption.width() + 3);
+                cwd = if available >= 4 {
+                    truncate(&cwd, available, "…")
+                } else {
+                    String::new()
+                };
+            }
+            if !cwd.is_empty() {
+                cwd.push_str(" • ");
+            }
+            cwd.push_str(&caption);
         }
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
@@ -1657,6 +1692,7 @@ impl App {
                     .as_deref()
                     .map(short_path)
                     .unwrap_or(cwd);
+                let project = picker_project(&project, usize::from(width) / 3);
                 format!("{project} {} {age}", row.message_count)
             } else {
                 format!("{} {age}", row.message_count)
@@ -2095,6 +2131,29 @@ pub(crate) fn truncate(text: &str, width: usize, ellipsis: &str) -> String {
     clipped
 }
 
+/// Leave room for the session title and activity in the all-projects view.
+/// Keep the end of the path where projects under a common parent differ.
+fn picker_project(path: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let path = super::dialog::joined_lines(path);
+    if path.width() <= width {
+        return path;
+    }
+    let mut start = path.len();
+    let mut remaining = width - "…".width();
+    for (offset, grapheme) in path.grapheme_indices(true).rev() {
+        let columns = grapheme.width();
+        if columns > remaining {
+            break;
+        }
+        remaining -= columns;
+        start = offset;
+    }
+    format!("…{}", &path[start..])
+}
+
 pub(super) fn short_path(path: &str) -> String {
     let home = std::env::var_os("HOME");
     let Some(relative) = home
@@ -2138,6 +2197,86 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write)
+}
+
+#[cfg(test)]
+mod goal_footer_tests {
+    use super::*;
+    use crate::app::tests::{attached, running};
+    use quip_types::{GoalCard, GoalId, GoalStatusKind};
+
+    #[test]
+    fn a_held_goal_explains_chat_and_follow_up_only_when_they_apply() {
+        for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
+            let mut app = attached();
+            app.session.as_mut().unwrap().cwd = "/workspace".repeat(20);
+            app.goal = Some(GoalCard {
+                id: Some(GoalId::new()),
+                objective: "Finish the fixture".into(),
+                status,
+                blocked_on: None,
+            });
+            let chat = format!("{} chat", app.keymap.text(TuiInputSubmit));
+            let queue = format!("{} queue for goal", app.keymap.text(AppMessageFollowUp));
+            let line = app.footer_with_jobs(80, true)[0].to_string();
+            assert!(line.width() <= 80);
+            assert!(line.contains(&format!("goal {}", status_label(status))));
+            assert!(line.contains(&chat) && line.contains(&queue), "{line}");
+            assert!(line.ends_with("/goal resume"), "{line}");
+            app.run = Some(running(&app));
+            let line = app.footer_with_jobs(80, true)[0].to_string();
+            assert!(!line.contains(&queue) && !line.contains("/goal resume"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+    use crate::network::{PickerRow, Update};
+
+    #[test]
+    fn project_suffix_uses_terminal_columns_and_whole_graphemes() {
+        let path = "/work/界e\u{301}";
+        assert_eq!(picker_project(path, 0), "");
+        assert_eq!(picker_project(path, 1), "…");
+        assert_eq!(picker_project(path, 3), "…e\u{301}");
+        assert_eq!(picker_project(path, 4), "…界e\u{301}");
+        assert_eq!(picker_project(path, path.width()), path);
+    }
+
+    #[test]
+    fn all_projects_keeps_the_title_folder_and_activity_on_one_row() {
+        let mut session = crate::app::tests::attached().session.unwrap();
+        session.name = "Synthetic report 42".into();
+        session.cwd = format!("/work/{}開発/cafe\u{301}", "shared/".repeat(20));
+        let mut app = App::default();
+        app.update(Update::Picker(vec![PickerRow {
+            ephemeral: false,
+            session,
+            run: None,
+            shell: Some(SessionShellActivity::Running),
+            goal: None,
+            first_prompt: None,
+            message_count: 17,
+            coordination: Default::default(),
+        }]));
+        for width in [80, 120] {
+            let (rows, _) = app.picker(width, 30);
+            let row = rows
+                .iter()
+                .find(|line| line.to_string().starts_with("› "))
+                .unwrap();
+            let text = row.to_string();
+            assert!(text.starts_with("› Synthetic report 42 "), "{text}");
+            assert!(
+                text.contains('…') && text.contains("/開発/cafe\u{301} 17 "),
+                "{text}"
+            );
+            assert!(text.ends_with(" shell running"), "{text}");
+            assert!(row.width() <= usize::from(width), "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -189,8 +189,8 @@ async fn unmeasured_gpu_choice_can_be_saved_with_or_without_a_probe_or_cancelled
             .unwrap();
             let saved = host.session.saved.lock().unwrap();
             let probed = host.session.probed.lock().unwrap();
-            assert_eq!((saved.len(), probed.len()), (choice, 1 - choice));
-            let draft = if choice == 0 { &probed[0] } else { &saved[0] };
+            assert_eq!((saved.len(), probed.len()), (1 - choice, choice));
+            let draft = if choice == 1 { &probed[0] } else { &saved[0] };
             assert_eq!(
                 draft.as_ref().unwrap().gpus,
                 Some(GpuDraft::Listed(vec!["id0".into()]))

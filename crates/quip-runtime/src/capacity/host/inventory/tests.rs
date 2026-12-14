@@ -103,10 +103,9 @@ fn a_revision_word_names_the_set_wherever_it_stands() {
     assert_eq!(token_gpu_count(Some("gpus:x-3f9a1c0e")), None);
 }
 
-/// Detection sorts the GPUs as the engine does and writes the cache only
-/// on a host that lists more than one, owner-only.
+/// Cache a private inventory on both single and multi-card hosts.
 #[test]
-fn detection_writes_the_inventory_cache_only_on_a_host_with_several_gpus() {
+fn detection_caches_vram_without_changing_single_gpu_receipt_identity() {
     let state = tempfile::tempdir().unwrap();
     let cache = state.path().join("capacity/gpus.json");
     let one = FakeGpus {
@@ -124,7 +123,20 @@ fn detection_writes_the_inventory_cache_only_on_a_host_with_several_gpus() {
     .unwrap();
     assert_eq!(detected.facts().used, [FIRST]);
     assert_eq!(detected.facts().token(), None);
-    assert!(!cache.exists());
+    assert!(cache.exists());
+    let cached = |id, driver| {
+        GpuSetFacts::cached(
+            state.path(),
+            &host(&[id], driver),
+            EligibilityOptions::default(),
+            &GpuChoice::All,
+        )
+    };
+    assert_eq!(cached(FIRST, DRIVER), detected.receipt_facts());
+    for other in [cached(SECOND, DRIVER), cached(FIRST, "another-driver")] {
+        assert!(other.known().unwrap().memory_total_mib.is_empty());
+        assert_eq!(other.token(), None);
+    }
 
     let two = FakeGpus {
         devices: vec![rtx_4090(SECOND), rtx_4090(FIRST)],
@@ -211,7 +223,7 @@ fn a_selection_without_a_usable_gpu_cannot_recover_an_old_receipt() {
 }
 
 /// The cached set takes no inventory, so it cannot run `nvidia-smi`. It
-/// reads nothing on a host with at most one GPU, uses a cache that matches
+/// reads nothing on a host without GPUs, uses a cache that matches
 /// `/proc`, and is unknown when the cache is missing, names other GPUs or
 /// another driver.
 #[test]

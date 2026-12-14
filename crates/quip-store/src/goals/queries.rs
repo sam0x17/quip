@@ -103,6 +103,28 @@ impl Store {
         )
     }
 
+    /// Chats with a queued goal but no active goal. Restart recovery still
+    /// checks for a turn or unresolved effects before promoting the head.
+    pub fn unclaimed_goal_queues(
+        &self,
+        after: Option<SessionId>,
+        limit: u32,
+    ) -> Result<Vec<SessionId>> {
+        query_limit(limit)?;
+        if !schema_available(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        page_records(
+            &self.connection,
+            "SELECT json_quote(q.session_id) FROM goal_heads q
+             WHERE q.slot = 'queued' AND q.session_id > ?1
+               AND NOT EXISTS (SELECT 1 FROM goal_heads a
+                               WHERE a.session_id = q.session_id AND a.slot = 'active')
+             GROUP BY q.session_id ORDER BY q.session_id LIMIT ?2",
+            params![after.map(|id| id.to_string()).unwrap_or_default(), limit],
+        )
+    }
+
     /// Outstanding attempts for startup reconciliation, including attempts
     /// whose goals were paused or cancelled before their executors settled.
     pub fn goal_attempts(&self, after: Option<GoalId>, limit: u32) -> Result<Vec<GoalRecord>> {

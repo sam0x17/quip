@@ -7,7 +7,7 @@
 //! Escape hides a running probe's modal. The footer keeps its progress
 //! until it ends. Once per daemon generation, a managed engine running at
 //! its conservative unmeasured context shows a banner offering `/probe`
-//! until it is dismissed (`auto_probe = "prompt"`, the default, and
+//! until it is dismissed (`auto_probe = "prompt"` and
 //! `"idle"`, which also says the daemon measures it when idle and then
 //! reports the outcome of an automatic run that daemon ended; `"off"` shows
 //! none). Dismissing the offer or an outcome holds in later terminals too.
@@ -206,6 +206,13 @@ impl Probe {
             .run
             .as_ref()
             .filter(|run| !run.phase.is_finished())
+    }
+
+    /// Includes the wait for the first status after starting a probe.
+    pub(super) fn showing_progress(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| modal.view == View::Progress)
     }
 
     /// A percentage describes one prompt. A run may try several sizes.

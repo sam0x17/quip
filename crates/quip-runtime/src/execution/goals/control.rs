@@ -8,8 +8,17 @@ pub(super) fn apply(
     request: &GoalRequest,
     engine_available: bool,
 ) -> StoreResult<(GoalOperationOutcome, Option<RunLease>)> {
+    apply_at(store, blobs, request, engine_available, crate::now_ms())
+}
+
+pub(crate) fn apply_at(
+    store: &mut Store,
+    blobs: &BlobStore,
+    request: &GoalRequest,
+    engine_available: bool,
+    now: TimestampMs,
+) -> StoreResult<(GoalOperationOutcome, Option<RunLease>)> {
     let mut cancellation = None;
-    let now = crate::now_ms();
     let execution = store.execute_goal_operation(
         blobs,
         request.id,
@@ -38,6 +47,13 @@ pub(super) fn apply(
                                 .into(),
                         ));
                     }
+                    if let Some(run) = tx.active_run(session.id)?
+                        && !tx.goal_owns_run(record.id, run.id)?
+                    {
+                        return Err(StoreError::Conflict(
+                            "Finish the current chat turn before replacing the goal.".into(),
+                        ));
+                    }
                     retire_idle_run(tx, &record)?;
                     mutate(
                         tx,
@@ -55,6 +71,19 @@ pub(super) fn apply(
                         GoalUserCommand::Edit { target, spec } => {
                             let (record, mut goal) =
                                 checked_target(tx, blobs, session.id, *target)?;
+                            // Editing resets the no-progress limit. A blocked
+                            // goal could otherwise wake into a chat that is
+                            // still running or paused on an independent turn.
+                            if record.slot == GoalSlot::Active
+                                && record.checkpoint.status == GoalStatusKind::Blocked
+                                && let Some(run) = tx.active_run(session.id)?
+                                && !tx.goal_owns_run(record.id, run.id)?
+                            {
+                                return Err(StoreError::Conflict(
+                                    "Finish the current chat turn before editing the blocked goal."
+                                        .into(),
+                                ));
+                            }
                             let criteria = criteria(spec, goal.criteria().revision + 1);
                             mutate(
                                 tx,
@@ -73,7 +102,10 @@ pub(super) fn apply(
                         GoalUserCommand::Pause { target } => {
                             (*target, GoalCommand::Pause(PauseReason::UserRequested))
                         }
-                        GoalUserCommand::Resume { target, retry_item } => (
+                        GoalUserCommand::Resume { target, retry_item }
+                        | GoalUserCommand::ResumeAfterChat {
+                            target, retry_item, ..
+                        } => (
                             *target,
                             GoalCommand::Resume {
                                 retry_item: retry_item.map(WorkItemId),
@@ -84,7 +116,28 @@ pub(super) fn apply(
                         _ => unreachable!("handled creation commands"),
                     };
                     let (mut record, mut goal) = checked_target(tx, blobs, session.id, target)?;
+                    if let GoalUserCommand::ResumeAfterChat { lease, .. } = command {
+                        if record.slot != GoalSlot::Active
+                            || goal.attempt().is_some()
+                            || !matches!(
+                                record.checkpoint.status,
+                                GoalStatusKind::Paused | GoalStatusKind::Blocked
+                            )
+                        {
+                            return Err(StoreError::Conflict(
+                                "The goal changed before it could resume.".into(),
+                            ));
+                        }
+                        tx.yield_chat_turn(session.id, *lease)?;
+                    }
                     if matches!(operation, GoalCommand::Resume { .. } | GoalCommand::Reopen) {
+                        if let Some(run) = tx.active_run(session.id)?
+                            && !tx.goal_owns_run(record.id, run.id)?
+                        {
+                            return Err(StoreError::Conflict(
+                                "Finish the current chat turn before resuming the goal.".into(),
+                            ));
+                        }
                         record = reconcile_goal(tx, blobs, record, &mut goal, now)?;
                     }
                     if let GoalCommand::Resume { retry_item } = &operation {
@@ -272,8 +325,10 @@ fn retry_output_limit(
     };
     if record.slot != GoalSlot::Active
         || goal.attempt().is_some()
-        || !matches!(tx.active_run(record.session_id)?, Some(run)
-            if output_cutoff(&run) && tx.goal_owns_run(record.id, run.id)?)
+        || !match tx.active_run(record.session_id)? {
+            Some(run) => output_cutoff(&run) && tx.goal_owns_run(record.id, run.id)?,
+            None => yielded_cutoff(tx, &record)?,
+        }
     {
         return Ok(record);
     }

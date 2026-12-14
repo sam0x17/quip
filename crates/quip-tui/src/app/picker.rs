@@ -214,12 +214,6 @@ impl App {
     }
 }
 
-pub(super) fn other_active_project(rows: &[PickerRow], cwd: &Path) -> bool {
-    let scoped_roots = coordinated_roots_in(rows, cwd);
-    rows.iter()
-        .any(|row| row.rank() <= 1 && !in_scope(row, cwd, &scoped_roots))
-}
-
 fn coordinated_roots_in(rows: &[PickerRow], cwd: &Path) -> HashSet<SessionId> {
     rows.iter()
         .filter(|row| in_coordinated_family(row) && Path::new(&row.session.cwd) == cwd)
@@ -378,6 +372,31 @@ mod tests {
     }
 
     #[test]
+    fn standalone_resume_lists_idle_chats_across_projects_and_tab_toggles_scope() {
+        let local = SessionId::new();
+        let other = SessionId::new();
+        let mut app = App {
+            launch_cwd: "/project".into(),
+            ..Default::default()
+        };
+        let rows = || vec![row(local, None, "/project"), row(other, None, "/elsewhere")];
+        app.update(super::super::Update::Picker(rows()));
+        assert_eq!(app.filtered_rows().len(), 2);
+        let (actions, _) = mpsc::channel(1);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        app.picker_key(tab, &actions);
+        assert_eq!(app.filtered_rows().len(), 1);
+        assert_eq!(app.filtered_rows()[0].session.id, local);
+        app.picker_key(tab, &actions);
+        assert_eq!(app.filtered_rows().len(), 2);
+
+        app.session = Some(row(local, None, "/project").session);
+        app.update(super::super::Update::Picker(rows()));
+        assert_eq!(app.filtered_rows().len(), 1);
+        assert_eq!(app.filtered_rows()[0].session.id, local);
+    }
+
+    #[test]
     fn a_waiting_worktree_is_in_its_project_and_searchable_after_collapse() {
         let parent_id = SessionId::new();
         let child_id = SessionId::new();
@@ -393,6 +412,7 @@ mod tests {
             updated_at: 3,
         });
         let mut app = App {
+            session: Some(parent.session.clone()),
             launch_cwd: "/project".into(),
             ..Default::default()
         };
@@ -418,10 +438,9 @@ mod tests {
         assert!(matches!(commands.try_recv(), Ok(Action::Attach(id)) if id == child_id));
         assert!(commands.try_recv().is_err());
 
-        assert!(other_active_project(&app.rows, Path::new("/unrelated")));
-        assert!(!other_active_project(
-            &app.rows,
-            Path::new("/private/worktree")
-        ));
+        app.launch_cwd = "/unrelated".into();
+        assert!(app.filtered_rows().is_empty());
+        app.launch_cwd = "/private/worktree".into();
+        assert_eq!(app.filtered_rows().len(), 2);
     }
 }

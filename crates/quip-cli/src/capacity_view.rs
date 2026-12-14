@@ -278,7 +278,11 @@ impl CapacityView {
             .cap(now)
             .map(|cap| cap.notice())
             .into_iter()
-            .chain(health.suspect_notice(split))
+            .chain(if self.auto_probe.notifies() {
+                health.suspect_notice(split)
+            } else {
+                health.suspect_reason(split)
+            })
             .collect()
     }
 

@@ -195,7 +195,7 @@ impl AutoProbe {
         self != Self::Off
     }
 
-    /// The default, which files and replies leave out.
+    /// The wire default, which older daemon replies leave out.
     pub fn is_prompt(&self) -> bool {
         *self == Self::Prompt
     }

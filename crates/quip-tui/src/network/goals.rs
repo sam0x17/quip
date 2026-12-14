@@ -58,6 +58,18 @@ impl Worker {
         }
         match self.resolve_goal_action(session_id, action).await {
             Ok(GoalEffect::Show(message)) => self.emit(Update::GoalNotice(message)).await,
+            Ok(GoalEffect::ResumeChat(lease)) => {
+                self.pending = Some(Pending {
+                    action: ClientAction::ResumeTurn(Box::new(quip_types::CommandRequest::new(
+                        quip_types::Command::ResumeRun {
+                            run_id: lease.run_id,
+                            expected_epoch: lease.epoch,
+                        },
+                    ))),
+                    after: After::RunControl,
+                });
+                self.finish_pending().await?;
+            }
             Ok(GoalEffect::Mutate(command)) => {
                 self.pending = Some(Pending {
                     action: ClientAction::GoalCommand(Box::new(GoalRequest {
@@ -138,9 +150,32 @@ impl Worker {
                     }
                     goal::Change::Replace(spec) => GoalUserCommand::Replace { target, spec },
                     goal::Change::Pause => GoalUserCommand::Pause { target },
-                    goal::Change::Resume(retry_item) => {
-                        GoalUserCommand::Resume { target, retry_item }
-                    }
+                    goal::Change::Resume(retry_item, seen) => match view.stopped_chat_turn {
+                        Some(lease) if Some(lease) == seen => GoalUserCommand::ResumeAfterChat {
+                            target,
+                            retry_item,
+                            lease,
+                        },
+                        Some(_) => return Err(turn_changed()),
+                        None => GoalUserCommand::Resume { target, retry_item },
+                    },
+                    goal::Change::ResumeRun(seen) => match view.stopped_chat_turn {
+                        Some(lease) if lease == seen => return Ok(GoalEffect::ResumeChat(lease)),
+                        Some(_) => return Err(turn_changed()),
+                        None => {
+                            if self
+                                .active_run(session_id)
+                                .await?
+                                .is_none_or(|run| run.lease() != seen)
+                            {
+                                return Err(turn_changed());
+                            }
+                            GoalUserCommand::Resume {
+                                target,
+                                retry_item: None,
+                            }
+                        }
+                    },
                     goal::Change::Cancel => GoalUserCommand::Cancel { target },
                     goal::Change::Reopen => GoalUserCommand::Reopen { target },
                 }
@@ -233,20 +268,27 @@ impl Worker {
     }
 }
 
+fn turn_changed() -> TuiError {
+    TuiError::Message("The chat turn changed. Check the current turn and try again.".into())
+}
+
 enum GoalEffect {
     Show(String),
+    ResumeChat(quip_types::RunLease),
     Mutate(GoalUserCommand),
 }
 
-pub(super) fn goal_receipt(request: &GoalRequest) -> String {
+pub(super) fn goal_receipt(request: &GoalRequest, started: bool) -> String {
     let new_goal_id = GoalId(request.id.0);
     let (verb, id) = match &request.command {
         GoalUserCommand::Create { .. } => ("started", new_goal_id),
+        GoalUserCommand::Queue { .. } if started => ("started", new_goal_id),
         GoalUserCommand::Queue { .. } => ("added to the queue", new_goal_id),
         GoalUserCommand::Replace { .. } => ("replaced", new_goal_id),
         GoalUserCommand::Edit { target, .. } => ("updated", target.id),
         GoalUserCommand::Pause { target } => ("paused", target.id),
-        GoalUserCommand::Resume { target, .. } => ("resumed", target.id),
+        GoalUserCommand::Resume { target, .. }
+        | GoalUserCommand::ResumeAfterChat { target, .. } => ("resumed", target.id),
         GoalUserCommand::Cancel { target } => ("cancelled", target.id),
         GoalUserCommand::Reopen { target } => ("reopened", target.id),
     };

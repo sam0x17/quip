@@ -31,6 +31,30 @@ pub struct GoalTransaction<'a> {
 }
 
 impl Store {
+    /// A mail answer can temporarily borrow a stopped run, including
+    /// one previously used by this goal. Only its own controller may
+    /// release it. All independent turns defer automatic goal wakes.
+    pub fn has_chat_turn(&self, id: SessionId) -> Result<bool> {
+        let Some(run) = self.active_run(id)? else {
+            return Ok(false);
+        };
+        Ok(self.answer_run(run.id)?.is_some()
+            || supersede::goal_run(&self.connection, run.id)?.is_none())
+    }
+
+    /// Only a stopped ordinary chat turn can yield to an explicit resume.
+    pub fn stopped_chat_turn(&self, id: SessionId) -> Result<Option<RunLease>> {
+        let Some(run) = self.active_run(id)? else {
+            return Ok(None);
+        };
+        Ok((matches!(
+            run.state,
+            RunState::Paused | RunState::Blocked | RunState::Interrupted
+        ) && self.answer_run(run.id)?.is_none()
+            && supersede::goal_run(&self.connection, run.id)?.is_none())
+        .then(|| run.lease()))
+    }
+
     /// Apply an authenticated request, with its original canonical intent.
     /// The callback reads current state under the write reservation and may
     /// advance more than one goal (for example, cancel then promote).
@@ -167,12 +191,62 @@ impl GoalTransaction<'_> {
         commands::live_run(self.connection, id)
     }
 
+    /// End only the stopped ordinary turn named by the caller. This
+    /// shares the resume transaction and the normal tool safety checks.
+    pub fn yield_chat_turn(&mut self, session_id: SessionId, lease: RunLease) -> Result<()> {
+        let result = (|| {
+            if supersede::goal_run(self.connection, lease.run_id)?.is_some()
+                || commands::session_has_unknown(self.connection, session_id)?
+            {
+                return Err(StoreError::Conflict(
+                    "check the current turn and reconcile unknown tool outcomes before resuming"
+                        .into(),
+                ));
+            }
+            let branch = self.get_branch(self.get_session(session_id)?.active_branch)?;
+            supersede::end_replaced_run(
+                self.connection,
+                session_id,
+                branch.id,
+                branch.context_revision,
+                lease,
+                self.now,
+            )?;
+            Ok(())
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// The last settled attempt, even if the user has had ordinary
+    /// conversation in the same chat since the goal stopped.
+    pub fn last_settled_goal_run(&self, id: GoalId) -> Result<Option<Run>> {
+        let saved: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT r.record FROM goal_attempts a JOIN runs r ON r.id = a.run_id
+             WHERE a.goal_id = ?1 AND a.settled_revision IS NOT NULL
+             ORDER BY a.started_revision DESC LIMIT 1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        saved
+            .map(|text| {
+                check_record(&text)?;
+                Ok(serde_json::from_str(&text)?)
+            })
+            .transpose()
+    }
+
     pub fn goal_started_on_branch(&self, id: GoalId, branch_id: BranchId) -> Result<bool> {
         started_on_branch(self.connection, id, branch_id)
     }
 
     pub fn goal_owns_run(&self, goal: GoalId, id: RunId) -> Result<bool> {
-        if !schema_available(self.connection)? {
+        if !schema_available(self.connection)?
+            || agents::answer_record(self.connection, id)?.is_some()
+        {
             return Ok(false);
         }
         Ok(self.connection.query_row(
@@ -570,6 +644,14 @@ impl GoalTransaction<'_> {
         detail: Option<BlobRef>,
         previous: Option<&GoalRecord>,
     ) -> Result<GoalRecord> {
+        // Attribute any legacy messages before changing which goal
+        // owns the chat, including cancellation followed by promotion.
+        if previous.is_some_and(|record| record.slot == GoalSlot::Active)
+            != (goal.slot == GoalSlot::Active)
+            && input_queue::has_legacy_inputs(self.connection, goal.session_id)?
+        {
+            schema::activate_goal_inputs(self.connection, self.path)?;
+        }
         self.update_attempt(previous.and_then(|record| record.checkpoint.attempt), &goal)?;
         let version = GoalRevision {
             goal: goal.clone(),
@@ -845,6 +927,19 @@ pub(super) fn require_no_unfinished_goals(c: &Connection, session_id: SessionId)
 
 pub(super) fn parent_goal(c: &Connection, id: GoalId) -> Result<GoalRecord> {
     get_goal(c, id)
+}
+
+/// Whether the goal that lent this run to a mail answer was cancelled.
+pub(super) fn cancelled_run(c: &Connection, run: &Run) -> Result<bool> {
+    let Some(owner) = supersede::goal_run(c, run.id)? else {
+        return Ok(false);
+    };
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_heads WHERE id = ?1 AND session_id = ?2
+         AND status = 'cancelled' AND slot = 'history' AND attempt_run_id IS NULL)",
+        params![owner, run.session_id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 pub(super) fn goal_for_executor(

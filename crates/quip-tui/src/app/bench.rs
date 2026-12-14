@@ -620,6 +620,7 @@ pub async fn open_headless(
     chat.app.paths = Some(paths.clone());
     if standalone_picker {
         chat.app.screen = Screen::Picker;
+        chat.app.picker_all = true;
     }
     // The client's first frame, before anything arrives.
     chat.draw();

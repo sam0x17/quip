@@ -4,13 +4,12 @@ use crate::{capacity_view::CapacityView, release_update, source_update};
 use clap::Args;
 use quip_runtime::{
     RuntimePaths,
-    engine::{EngineIntent, read_engine_intent},
     service::{ServiceError, ServiceManager, ServiceSpec, ServiceStatus, SystemCommandRunner},
     update_queue::{UpdateQueue, UpdateQueueError},
 };
 use std::{
     fs::{self, File, Metadata},
-    io::{self, IsTerminal, Read},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
@@ -293,7 +292,7 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
     {
         // The daemon runs the release now, as after a Git activation.
         if result? {
-            after_activation(&paths).await;
+            after_activation(&paths);
         }
         return Ok(());
     }
@@ -360,7 +359,7 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
             Ok(Some(status)) => {
                 println!("{}", serde_json::to_string_pretty(&status)?);
                 if !options.automatic {
-                    after_activation(&paths).await;
+                    after_activation(&paths);
                 }
                 return Ok(());
             }
@@ -398,57 +397,12 @@ fn capacity_notice(paths: &RuntimePaths) -> Option<String> {
     CapacityView::read(&settings, &paths.state, &paths.config)?.update_notice()
 }
 
-/// After activation, the capacity notice and, at a terminal, the probe.
-/// The update has succeeded whatever the probe does, so its exit status
-/// stands.
-async fn after_activation(paths: &RuntimePaths) {
-    let Some(notice) = capacity_notice(paths) else {
-        return;
-    };
-    eprintln!("{notice}");
-    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
-    match probe_offer(read_engine_intent(&paths.state).ok(), terminal) {
-        ProbeOffer::Ask => {
-            if offer_probe().unwrap_or(false) && crate::probe_cli::after_update(paths).await != 0 {
-                eprintln!("The update is complete; run `quip probe` again to measure.");
-            }
-        }
-        ProbeOffer::EngineStopped => eprintln!(
-            "The inference engine is stopped (quip engine stop), so no probe is offered: it \
-             would start engines on hardware released on purpose. Run `quip engine start` and \
-             then `quip probe` when the engine may run."
-        ),
-        ProbeOffer::NotHere => {}
+/// Activation never starts a measurement or asks for input. A user who
+/// explicitly enabled capacity notices still sees the status.
+fn after_activation(paths: &RuntimePaths) {
+    if let Some(notice) = capacity_notice(paths) {
+        eprintln!("{notice}");
     }
-}
-
-/// Whether `quip update` offers the probe after its capacity notice.
-#[derive(Debug, PartialEq, Eq)]
-enum ProbeOffer {
-    Ask,
-    /// `quip engine stop` released the engine on purpose, as on a shared
-    /// GPU host, so the probe must not take it (design section 8.2).
-    EngineStopped,
-    /// No terminal to ask at, or an intent the daemon cannot read.
-    NotHere,
-}
-
-fn probe_offer(intent: Option<EngineIntent>, terminal: bool) -> ProbeOffer {
-    match intent {
-        Some(EngineIntent::Inhibited) => ProbeOffer::EngineStopped,
-        Some(_) if terminal => ProbeOffer::Ask,
-        _ => ProbeOffer::NotHere,
-    }
-}
-
-/// Ask at a terminal whether to measure now.
-fn offer_probe() -> io::Result<bool> {
-    use std::io::Write;
-    eprint!("Run `quip probe` now? [y/N] ");
-    io::stderr().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 async fn discover(
@@ -1021,24 +975,6 @@ mod tests {
         assert!(!may_install_release(&paths, &manual));
         queue(b"{not json");
         assert!(!may_install_release(&paths, &manual));
-    }
-
-    /// The probe is offered only at a terminal and never while `quip engine
-    /// stop` keeps the engine stopped, which says so even without a
-    /// terminal.
-    #[test]
-    fn the_probe_is_offered_at_a_terminal_unless_the_engine_was_stopped() {
-        for intent in [EngineIntent::Unrecorded, EngineIntent::Enabled] {
-            assert_eq!(probe_offer(Some(intent), true), ProbeOffer::Ask);
-            assert_eq!(probe_offer(Some(intent), false), ProbeOffer::NotHere);
-        }
-        for terminal in [true, false] {
-            assert_eq!(
-                probe_offer(Some(EngineIntent::Inhibited), terminal),
-                ProbeOffer::EngineStopped
-            );
-            assert_eq!(probe_offer(None, terminal), ProbeOffer::NotHere);
-        }
     }
 
     #[test]

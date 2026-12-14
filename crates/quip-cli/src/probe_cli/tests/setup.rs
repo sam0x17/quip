@@ -81,7 +81,7 @@ fn setup_start() -> CapacityCommand {
     })
 }
 
-/// Without a measurement setup starts a full probe once the engine is idle,
+/// An explicit reprobe starts a full probe once the engine is idle,
 /// marked as setup's, and follows it to the applied ceiling.
 #[tokio::test]
 async fn setup_probes_after_activation_and_follows_the_run() {
@@ -91,7 +91,17 @@ async fn setup_probes_after_activation_and_follows_the_run() {
         Ok(status(Some(run(CapacityPhase::Pending, None)))),
         Ok(ended(CapacityPhase::Applied, "validated 589,824 tokens")),
     ];
-    let setup = after_activation(Some(&unmeasured), false, SetupProbe::default(), replies, 0).await;
+    let setup = after_activation(
+        Some(&unmeasured),
+        false,
+        SetupProbe {
+            reprobe: true,
+            skip: false,
+        },
+        replies,
+        0,
+    )
+    .await;
     assert_eq!(setup.capacity, SetupCapacity::Ended);
     assert_eq!(
         setup.sent,
@@ -126,12 +136,7 @@ async fn a_matching_measurement_runs_no_probe_unless_reprobe_asks() {
     assert_eq!(setup.capacity, SetupCapacity::Measured);
     assert!(!setup.connected);
     assert!(setup.sent.is_empty());
-    assert_eq!(
-        setup.lines,
-        [
-            "Context: 589,824 tokens (measured 2026-12-09, probe v1). Run `quip probe` to measure again."
-        ]
-    );
+    assert!(setup.lines.is_empty());
 
     let replies = vec![
         Ok(status(None)),
@@ -147,25 +152,25 @@ async fn a_matching_measurement_runs_no_probe_unless_reprobe_asks() {
     assert_eq!(setup.sent[1], setup_start());
 }
 
-/// `--skip-probe` reaches no daemon and says which limit applies until a
-/// probe runs.
+/// Ordinary setup and the compatibility flag never start a measurement.
 #[tokio::test]
-async fn skip_probe_names_the_conservative_limit_and_the_command() {
-    let unmeasured = unmeasured();
-    let skip = SetupProbe {
-        skip: true,
-        ..SetupProbe::default()
-    };
-    let setup = after_activation(Some(&unmeasured), false, skip, Vec::new(), 0).await;
-    assert_eq!(setup.capacity, SetupCapacity::Skipped);
-    assert!(!setup.connected);
-    assert_eq!(
-        setup.lines,
-        [
-            "Skipped the capacity probe. Quip uses 262,144 tokens (conservative default; not \
-             measured) until this hardware is measured; run `quip probe` to measure it."
-        ]
-    );
+async fn setup_uses_the_hardware_default_without_measuring_or_prompting() {
+    for skip in [false, true] {
+        let setup = after_activation(
+            Some(&unmeasured()),
+            false,
+            SetupProbe {
+                skip,
+                reprobe: false,
+            },
+            Vec::new(),
+            0,
+        )
+        .await;
+        assert_eq!(setup.capacity, SetupCapacity::Skipped);
+        assert!(!setup.connected);
+        assert!(setup.lines.is_empty() && setup.sent.is_empty());
+    }
 }
 
 /// With the engine stopped by `quip engine stop`, setup starts no probe;
@@ -197,7 +202,17 @@ async fn ctrl_c_cancels_only_the_probe_and_keeps_the_fallback() {
         Ok(status(Some(run(CapacityPhase::Restoring, None)))),
         Ok(ended(CapacityPhase::Cancelled, "cancelled")),
     ];
-    let setup = after_activation(Some(&unmeasured), false, SetupProbe::default(), replies, 1).await;
+    let setup = after_activation(
+        Some(&unmeasured),
+        false,
+        SetupProbe {
+            reprobe: true,
+            skip: false,
+        },
+        replies,
+        1,
+    )
+    .await;
     assert_eq!(setup.capacity, SetupCapacity::Ended);
     assert_eq!(
         setup.sent[2..],
@@ -207,8 +222,7 @@ async fn ctrl_c_cancels_only_the_probe_and_keeps_the_fallback() {
         setup.lines[setup.lines.len() - 2..],
         [
             "probe: The probe was cancelled: cancelled.",
-            "Quip keeps 262,144 tokens (conservative automatic limit; not measured on this host) \
-             until this hardware is measured; run `quip probe` to measure it."
+            "Quip keeps 262,144 tokens (conservative automatic limit; not measured on this host)."
         ]
     );
 }
@@ -225,14 +239,23 @@ async fn a_refused_probe_leaves_setup_successful() {
             message: "the engine is not managed".into(),
         }),
     ];
-    let setup = after_activation(Some(&unmeasured), false, SetupProbe::default(), replies, 0).await;
+    let setup = after_activation(
+        Some(&unmeasured),
+        false,
+        SetupProbe {
+            reprobe: true,
+            skip: false,
+        },
+        replies,
+        0,
+    )
+    .await;
     assert_eq!(setup.capacity, SetupCapacity::NotRun);
     assert_eq!(
         setup.lines,
         [
             "The capacity probe did not run: the engine is not managed. Quip uses 262,144 \
-             tokens (conservative default; not measured) until this hardware is measured; run \
-             `quip probe` to measure it."
+             tokens (conservative default; not measured)."
         ]
     );
 }
@@ -438,7 +461,10 @@ async fn ctrl_c_before_the_probe_starts_starts_none() {
         std::future::pending::<Result<Daemon>>,
         Some(&unmeasured),
         false,
-        SetupProbe::default(),
+        SetupProbe {
+            reprobe: true,
+            skip: false,
+        },
         &mut output,
         FakeClock::default(),
         Presses(1),
@@ -450,8 +476,7 @@ async fn ctrl_c_before_the_probe_starts_starts_none() {
         buffer.lines(),
         [
             "Interrupted; no capacity probe started. Quip uses 262,144 tokens (conservative \
-             default; not measured) until this hardware is measured; run `quip probe` to \
-             measure it."
+             default; not measured)."
         ]
     );
 }

@@ -48,7 +48,7 @@ use unicode_width::UnicodeWidthStr;
 
 const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
-const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply and probe", "Apply", "Cancel"];
+const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply", "Apply and probe", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 const MEMORY_TITLE: &str = "Model memory";
 
@@ -1324,7 +1324,7 @@ impl Modal {
         }
     }
 
-    /// Apply and probe, apply, or go back to the counts.
+    /// Apply, apply and probe, or go back to the counts.
     fn confirm_instances(&mut self) {
         let Mode::InstanceChange(candidate) = &self.mode else {
             return;
@@ -1334,7 +1334,7 @@ impl Modal {
             choice @ (0 | 1) => {
                 self.draft = candidate;
                 self.show(Mode::Main);
-                self.start_save(choice == 0);
+                self.start_save(choice == 1);
             }
             _ => self.show(Mode::Instances),
         }
@@ -1437,7 +1437,7 @@ impl Modal {
         }
     }
 
-    /// Apply and probe, apply, or go back to the modes.
+    /// Apply, apply and probe, or go back to the modes.
     fn confirm_memory(&mut self) {
         let Mode::MemoryChange(candidate) = &self.mode else {
             return;
@@ -1447,7 +1447,7 @@ impl Modal {
             choice @ (0 | 1) => {
                 self.draft = candidate;
                 self.show(Mode::Main);
-                self.start_save(choice == 0);
+                self.start_save(choice == 1);
             }
             _ => self.show(Mode::Memory),
         }

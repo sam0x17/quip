@@ -143,7 +143,7 @@ impl HealthCap {
     pub fn notice(&self) -> String {
         format!(
             "Capacity errors at {} tokens ({} in 24 h); the measured ceiling may be too high \
-             for current memory use. Run /probe or choose a lower ceiling in /model.",
+             for current memory use. Choose a lower ceiling in /model.",
             grouped(self.smallest_prompt),
             self.errors
         )
@@ -244,6 +244,12 @@ impl HealthRecord {
     /// What to tell the user about a suspect receipt, which names the GPUs
     /// of a `split` across several of them.
     pub fn suspect_notice(&self, split: bool) -> Option<String> {
+        self.suspect_reason(split)
+            .map(|reason| format!("{reason} Run /probe to measure it again."))
+    }
+
+    /// Doctor also reports this when the user has disabled probe suggestions.
+    pub fn suspect_reason(&self, split: bool) -> Option<String> {
         self.suspect_at_ms?;
         let (gpu, this) = if split {
             ("GPUs", "these GPUs")
@@ -253,7 +259,7 @@ impl HealthRecord {
         Some(format!(
             "{SUSPECT_LOADS} llama.cpp loads in 24 hours did not land entirely on the {gpu} while \
              no other GPU job ran, so the measured capacity may no longer fit {this}; a driver \
-             or desktop change may have taken GPU memory. Run /probe to measure it again."
+             or desktop change may have taken GPU memory."
         ))
     }
 }

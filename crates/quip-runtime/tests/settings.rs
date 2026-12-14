@@ -613,7 +613,7 @@ fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
         Settings::from_toml(&defaults).unwrap().capacity,
         CapacitySettings::default()
     );
-    assert_eq!(CapacitySettings::default().auto_probe, AutoProbe::Prompt);
+    assert_eq!(CapacitySettings::default().auto_probe, AutoProbe::Off);
     assert!(!CapacitySettings::default().allow_partial_offload);
 
     for capacity in [
@@ -642,7 +642,7 @@ fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
         assert!(encoded.contains("[capacity]"), "{encoded}");
         assert_eq!(
             encoded.contains("auto_probe"),
-            capacity.auto_probe != AutoProbe::Prompt,
+            capacity.auto_probe != AutoProbe::Off,
             "{encoded}"
         );
         assert_eq!(
@@ -654,7 +654,7 @@ fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
     }
 
     // An explicit default reads as the default.
-    let explicit = format!("{defaults}\n[capacity]\nauto_probe = \"prompt\"\n");
+    let explicit = format!("{defaults}\n[capacity]\nauto_probe = \"off\"\n");
     assert_eq!(
         Settings::from_toml(&explicit).unwrap().capacity,
         CapacitySettings::default()

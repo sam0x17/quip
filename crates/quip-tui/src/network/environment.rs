@@ -152,6 +152,86 @@ impl Worker {
         Ok(())
     }
 
+    /// A move must never discard a snapshot, even after a refusal. Reuse
+    /// the existing binding and use the displayed revision as the guard.
+    pub(super) async fn move_chat(
+        &mut self,
+        id: SessionId,
+        revision: Revision,
+        path: std::path::PathBuf,
+        draft: String,
+    ) -> Result<(), TuiError> {
+        let directory = tokio::task::spawn_blocking(move || {
+            std::fs::canonicalize(path)
+                .ok()
+                .filter(|path| path.is_dir())
+                .and_then(|path| path.into_os_string().into_string().ok())
+        })
+        .await
+        .map_err(|_| TuiError::Message("Directory check stopped.".into()))?;
+        let reject = |message: &str| Update::Error {
+            message: message.to_owned(),
+            draft: Some(draft.clone()),
+        };
+        let Some(cwd) = directory else {
+            self.emit(reject(
+                "Choose an existing, accessible directory with a UTF-8 path.",
+            ))
+            .await;
+            return Ok(());
+        };
+        let Some(chat) = self.attached.as_ref().filter(|s| {
+            s.id == id && self.private_scope.is_none() && s.metadata_revision == revision
+        }) else {
+            self.emit(reject(
+                "Chat changed. Check the current chat before using /move again.",
+            ))
+            .await;
+            return Ok(());
+        };
+        if chat.parent_id.is_some() {
+            self.emit(reject(
+                "An agent's workspace is assigned by its parent chat.",
+            ))
+            .await;
+            return Ok(());
+        }
+        if chat.cwd == cwd
+            && chat
+                .binding
+                .as_ref()
+                .is_none_or(|b| b.cwd_override.is_none())
+        {
+            self.emit(Update::MoveUnchanged(format!(
+                "This chat is already in {cwd}."
+            )))
+            .await;
+            return Ok(());
+        }
+        let Some(environment) = chat.environment else {
+            self.emit(reject(NOT_BOUND)).await;
+            return Ok(());
+        };
+        self.pending = Some(Pending {
+            action: ClientAction::SessionEnvironment(Box::new(CommandRequest::new(
+                Command::RefreshSessionEnvironment {
+                    session_id: id,
+                    expected_revision: revision,
+                    environment,
+                    cwd: Some(cwd.clone()),
+                    descendants: false,
+                },
+            ))),
+            after: After::Move {
+                session_id: id,
+                environment,
+                cwd,
+                draft,
+            },
+        });
+        self.finish_pending().await
+    }
+
     /// `/env refresh`: capture this process's environment and bind the chat
     /// to it, with the agent chats that share its snapshot, from its next
     /// turn. The chat is read again first for its revision.

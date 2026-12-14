@@ -157,6 +157,9 @@ pub(super) struct State {
     checked: Option<SessionId>,
     /// The status upstream shows once the chosen chat is shown.
     notice: Option<(SessionId, String)>,
+    /// A committed move can wait for the new folder's trust prompt.
+    /// Show the confirmation only with the matching destination.
+    pub(super) moved: Option<(SessionId, String, bool)>,
 }
 
 /// A choice being committed.
@@ -651,7 +654,23 @@ impl Worker {
 
     /// Once a chat is shown, it asks again next time, and the upstream status for
     /// the choice that opened it follows.
-    pub(super) async fn directory_shown(&mut self, id: SessionId) {
+    pub(super) async fn directory_shown(&mut self, session: &Session) {
+        let id = session.id;
+        if let Some((owner, cwd, live_run)) = self.directory.moved.take()
+            && id == owner
+            && session.cwd == cwd
+            && session.effective_cwd() == cwd
+        {
+            let suffix = if live_run {
+                " The current turn keeps its original directory."
+            } else {
+                ""
+            };
+            self.emit(Update::EnvironmentRefreshed(format!(
+                "Moved chat to {cwd}.{suffix}"
+            )))
+            .await;
+        }
         if self.directory.checked == Some(id) {
             self.directory.checked = None;
         }

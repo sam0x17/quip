@@ -210,7 +210,7 @@ pub(crate) fn prepare(
 }
 
 /// The receipt note for a saved choice the engine launches on `engine`:
-/// when it applies, and the context it runs at until a probe measures it.
+/// when it applies and the estimated context for an unmeasured choice.
 pub(crate) fn engine_note(
     paths: &RuntimePaths,
     settings: &Settings,
@@ -228,7 +228,7 @@ pub(crate) fn engine_note(
         if !matches!(lookup, ReceiptLookup::Matched(_)) {
             let limit = capacity.limit;
             note.push_str(&format!(
-                "; until a probe measures this choice the context is {} tokens",
+                ". Quip uses a context of {} tokens",
                 grouped(limit)
             ));
         }

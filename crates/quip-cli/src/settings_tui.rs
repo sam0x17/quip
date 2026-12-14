@@ -189,7 +189,8 @@ impl Source for SettingsSource {
         };
         let instance_report = instance_report(&original, paths, max_instances);
         let memory = memory_choices(&original, paths);
-        let hardware_probe = hardware_probe(&original, paths);
+        let target = CapacityTarget::for_installation(&original, paths);
+        let hardware_probe = hardware_probe(&original, paths, target.as_ref());
         let mut draft = draft(&original);
         // Automatic shows the count it runs: the matching measurement's, until
         // a probe measures the recommended one.
@@ -228,7 +229,7 @@ impl Source for SettingsSource {
             thinking: original.thinking.clone(),
             default_project_trust: original.default_project_trust,
         };
-        let overview = overview(&original);
+        let overview = overview(&original, target.map(|t| t.fallback));
         Ok(Snapshot {
             draft,
             models,
@@ -252,7 +253,7 @@ impl Source for SettingsSource {
 
 /// What `/settings` shows read-only: the backend with its configured window,
 /// and the MCP servers and extensions with whether each is enabled.
-fn overview(settings: &Settings) -> Overview {
+fn overview(settings: &Settings, fallback: Option<u64>) -> Overview {
     let backend = match &settings.execution {
         ExecutionSettings::JournalOnly => Backend::default(),
         ExecutionSettings::ExternalQwen(external) => Backend {
@@ -269,19 +270,20 @@ fn overview(settings: &Settings) -> Overview {
                 mode: BackendMode::ManagedOmlx,
                 model: Some(managed.model.clone()),
                 endpoint: None,
-                // A context pin, or the model's limit, which a launch lowers
-                // to the generation's ceiling.
                 context_tokens: managed
                     .context_tokens
-                    .or(profile.map(|profile| profile.context_tokens))
-                    .map(u64::from),
+                    .map(u64::from)
+                    .or(fallback)
+                    .or_else(|| profile.map(|p| u64::from(p.context_tokens))),
                 output_tokens: profile.map(|profile| u64::from(profile.max_output_tokens)),
             }
         }
         ExecutionSettings::ManagedLlamaCpp(managed) => {
-            // The pin, or the shipped default an automatic context uses
-            // until a capacity measurement applies.
-            let context = managed.configured_context_tokens();
+            // The live ceiling, which may include a measurement, is shown separately.
+            let context = managed
+                .context_tokens
+                .or_else(|| fallback.and_then(|value| u32::try_from(value).ok()))
+                .unwrap_or_else(|| managed.configured_context_tokens());
             Backend {
                 mode: BackendMode::ManagedLlamaCpp,
                 model: Some(managed.model.clone()),
@@ -1280,14 +1282,18 @@ fn memory_rows(
 /// What the hardware probe row says of the measurement the saved settings
 /// use: `measured 2026-12-09, 589,824 tokens`, `stale: …` or `not
 /// measured`.
-fn hardware_probe(settings: &Settings, paths: &RuntimePaths) -> Option<String> {
+fn hardware_probe(
+    settings: &Settings,
+    paths: &RuntimePaths,
+    target: Option<&CapacityTarget>,
+) -> Option<String> {
     if !matches!(
         settings.execution,
         ExecutionSettings::ManagedOmlx(_) | ExecutionSettings::ManagedLlamaCpp(_)
     ) {
         return None;
     }
-    let target = CapacityTarget::for_installation(settings, paths)?;
+    let target = target?;
     if target.gpus == quip_runtime::capacity::host::GpuFacts::Unknown && gpus::supported(settings) {
         return Some("checking GPUs…".into());
     }
@@ -1349,7 +1355,7 @@ fn unmeasured_mode_note(
         return None;
     }
     Some(format!(
-        "{} has no measurement that applies, so Quip uses {} tokens until a probe measures it.",
+        "Quip estimates {} at {} tokens.",
         memory_mode(after.qwen4_ple_ssd_offload).label(),
         grouped(target.fallback)
     ))
@@ -2943,7 +2949,7 @@ url = "https://example.invalid/mcp"
             ..Settings::default()
         };
         assert_eq!(
-            overview(&external).backend,
+            overview(&external, None).backend,
             Backend {
                 mode: BackendMode::ExternalQwen,
                 model: Some("local-qwen4".into()),
@@ -2960,12 +2966,12 @@ url = "https://example.invalid/mcp"
         };
         let profile = quip_models::catalog::MAC_QWEN_PROFILE;
         assert_eq!(
-            overview(&omlx).backend,
+            overview(&omlx, Some(262_144)).backend,
             Backend {
                 mode: BackendMode::ManagedOmlx,
                 model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
                 endpoint: None,
-                context_tokens: Some(u64::from(profile.context_tokens)),
+                context_tokens: Some(262_144),
                 output_tokens: Some(u64::from(profile.max_output_tokens)),
             }
         );
@@ -2974,18 +2980,26 @@ url = "https://example.invalid/mcp"
             ..Settings::default()
         };
         assert_eq!(
-            overview(&llama).backend,
+            overview(&llama, Some(131_072)).backend,
             Backend {
                 mode: BackendMode::ManagedLlamaCpp,
                 model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
                 endpoint: None,
-                // Without pins: the shipped default context and an eighth
-                // of it for output.
-                context_tokens: Some(32_768),
-                output_tokens: Some(4_096),
+                // Without pins, use the hardware estimate and an eighth for output.
+                context_tokens: Some(131_072),
+                output_tokens: Some(16_384),
             }
         );
-        assert_eq!(overview(&Settings::default()), Overview::default());
+        assert_eq!(overview(&llama, None).backend.context_tokens, Some(32_768));
+        let mut pinned = llama;
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &mut pinned.execution else {
+            unreachable!()
+        };
+        managed.context_tokens = Some(65_536);
+        let backend = overview(&pinned, Some(131_072)).backend;
+        assert_eq!(backend.context_tokens, Some(65_536));
+        assert_eq!(backend.output_tokens, Some(8_192));
+        assert_eq!(overview(&Settings::default(), None), Overview::default());
     }
 
     /// The panel reads the running daemon's display profile, and a save of
@@ -3499,8 +3513,7 @@ url = "https://example.invalid/mcp"
         assert_eq!(
             unmeasured_mode_note(&resident, &offloaded, &paths),
             Some(format!(
-                "SSD-backed embeddings has no measurement that applies, so Quip uses {} tokens \
-                 until a probe measures it.",
+                "Quip estimates SSD-backed embeddings at {} tokens.",
                 grouped(fallback)
             ))
         );

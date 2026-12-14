@@ -10,6 +10,17 @@ journal format or the library APIs.
 
 ### Added
 
+- Press Enter to steer a running goal, even between steps. Chat normally
+  while the goal is paused or blocked. Its queued instructions wait for
+  it to resume. Alt+Enter queues a follow-up. Separating goal and chat
+  messages upgrades the journal to schema 20 after a verified backup.
+  Older builds cannot open the upgraded journal.
+
+- Use `/move` to change a saved chat's working directory. `quip resume` now
+  shows all projects immediately. Tab still switches the search scope.
+- Setup uses hardware estimates or saved measurements by default. Hardware
+  probes are optional. The logo keeps turning during a probe.
+
 - On Linux, you can review a service migration, install the replacement
   while inference stays stopped, and activate it separately. If an
   earlier daemon cannot reopen a migrated journal, you can [recover

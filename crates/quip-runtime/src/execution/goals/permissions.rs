@@ -317,6 +317,11 @@ pub(super) fn wake_permission_goal(
     let Some(settings) = settings.filter(|_| !blocked.is_empty()) else {
         return Ok(!blocked.is_empty());
     };
+    if wait_for_chat(store, record)? {
+        // Keep the watch armed. Finishing the chat also checks grants,
+        // even when the settings have not changed again.
+        return Ok(true);
+    }
     let child = match store.get_agent(record.session_id) {
         Ok(agent) => Some(agent),
         Err(StoreError::NotFound { .. }) => None,

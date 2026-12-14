@@ -331,11 +331,9 @@ fn estimate(limit: Option<ContextCapacity>, duration: &str) -> GpuCapacity {
         ));
     }
     GpuCapacity {
-        note: format!(
-            "Not measured for this choice. Quip uses {provisional} until a probe measures it (Hardware probe · Re-run)."
-        ),
+        note: format!("Quip estimates {provisional} for this choice."),
         confirmation: Some(format!(
-            "This GPU choice has no matching capacity measurement. Quip uses {provisional} until it is measured ({duration})."
+            "Quip estimates {provisional} for this choice. An optional measurement takes {duration}."
         )),
     }
 }

@@ -134,6 +134,12 @@ pub enum GoalUserCommand {
         target: GoalTarget,
         retry_item: Option<u64>,
     },
+    /// Resume while replacing the exact stopped chat turn the user saw.
+    ResumeAfterChat {
+        target: GoalTarget,
+        retry_item: Option<u64>,
+        lease: RunLease,
+    },
     Cancel {
         target: GoalTarget,
     },
@@ -144,6 +150,9 @@ pub enum GoalUserCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalView {
+    /// A stopped ordinary chat turn, independent of this held goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_chat_turn: Option<RunLease>,
     pub record: GoalRecord,
     pub spec: GoalSpec,
     pub reason: Option<String>,

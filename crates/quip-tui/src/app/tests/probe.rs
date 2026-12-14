@@ -319,6 +319,25 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
     assert!(screen.contains(" c cancel probe  esc hide"), "{screen}");
 }
 
+#[test]
+fn probe_progress_keeps_the_visible_logo_turning() {
+    let mut app = attached();
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe context", &actions);
+    let front = app.inline_document(120, 40);
+    assert!(app.logo_visible);
+
+    capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 6))));
+    app.logo_frame = super::super::render::LOGO_FRAMES / 4;
+    let turned = app.inline_document(120, 40);
+    assert!(app.logo_visible);
+    assert_ne!(front[..5], turned[..5]);
+
+    // A short terminal has already scrolled the logo out of view.
+    app.inline_document(120, 6);
+    assert!(!app.logo_visible);
+}
+
 /// A daemon without prompt counters still reports elapsed time and a
 /// step estimate. Escape hides the modal and keeps the footer visible.
 #[test]
@@ -887,7 +906,7 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
         cap_tokens: Some(387_000),
         cap_notice: Some(
             "Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may be too \
-             high for current memory use. Run /probe or choose a lower ceiling in /model."
+             high for current memory use. Choose a lower ceiling in /model."
                 .into(),
         ),
         suspect: Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU".into()),
@@ -1077,10 +1096,7 @@ fn startup_on_an_unmeasured_host_leaves_the_ceiling_to_the_banner() {
         chat_model_update(&mut app, &state, None);
         assert_eq!(
             ceiling_notice(&mut app, 120),
-            [
-                " Context ceiling: 131,072 tokens, a conservative default until /probe measures \
-                 it. A longer chat compacts next turn."
-            ]
+            [" Context ceiling: 131,072 tokens. Longer chats compact on the next turn."]
         );
     }
 }
@@ -1112,10 +1128,7 @@ fn startup_with_a_chat_past_its_compaction_point_says_it_compacts() {
     assert!(app.probe.banner.is_some());
     assert_eq!(
         ceiling_notice(&mut app, 120),
-        [
-            " Context ceiling: 262,144 tokens, a conservative default until /probe measures it. \
-             A longer chat compacts next turn."
-        ]
+        [" Context ceiling: 262,144 tokens. Longer chats compact on the next turn."]
     );
     chat_model_update(&mut app, &state, None);
     let said = app
@@ -1318,6 +1331,14 @@ fn a_hot_default_waits_for_the_engine_probe_target_to_catch_up() {
             request: CapacityProbeRequest::default(),
         }]
     );
+
+    // The model panel underneath the probe must not pause the logo.
+    app.fullscreen = true;
+    new.run = Some(run(CapacityPhase::Measuring, 1));
+    capacity(&mut app, new);
+    assert!(app.models.modal.is_some());
+    assert!(drawn_screen(&mut app, 110, 40).contains("Validating 524,288 tokens"));
+    assert!(app.logo_visible);
 }
 
 #[test]

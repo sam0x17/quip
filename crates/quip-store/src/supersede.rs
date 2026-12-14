@@ -16,9 +16,10 @@ pub const SUPERSEDED_CALL: &str = "Not run: the turn was stopped before this cal
 /// in the same transaction, and returns the branch revision the new turn's
 /// user message appends at.
 ///
-/// Only a one-off turn the user can start over qualifies: the run is paused or
-/// interrupted on that branch, belongs to no goal, is not a coordinated
-/// agent's, answers no agent's question, and has no tool call that is
+/// An ordinary paused or interrupted turn can yield, as can the stopped
+/// turn of a goal on hold after its attempt has settled. The goal itself
+/// stays in its slot. Neither may be a coordinated agent's turn, answer
+/// another agent's question or have a tool call that is
 /// prepared, started or of unknown outcome. `expected_revision` is checked
 /// before anything changes. The run ends cancelled with
 /// [`SUPERSEDED_REASON`], and what it already committed stays in history.
@@ -43,13 +44,23 @@ pub(super) fn end_replaced_run(
     if run.branch_id != branch_id {
         return refuse("the unfinished turn belongs to another branch");
     }
-    if !matches!(run.state, RunState::Paused | RunState::Interrupted) {
+    let held = goals::active(c, session_id)?.filter(|goal| {
+        goal.checkpoint.attempt.is_none()
+            && matches!(
+                goal.checkpoint.status,
+                GoalStatusKind::Paused | GoalStatusKind::Blocked
+            )
+    });
+    if !(matches!(run.state, RunState::Paused | RunState::Interrupted)
+        || run.state == RunState::Blocked && held.is_some())
+    {
         return refuse("only a paused or interrupted turn can be replaced");
     }
     if session(c, session_id)?.parent_id.is_some() {
         return refuse("a coordinated agent's turn cannot be replaced");
     }
-    if goal_run(c, run.id)? {
+    let owner = goal_run(c, run.id)?;
+    if owner.is_some() && owner != held.as_ref().map(|goal| goal.id.to_string()) {
         return refuse("a goal's turn cannot be replaced");
     }
     if agents::answer_record(c, run.id)?.is_some() {
@@ -62,13 +73,14 @@ pub(super) fn end_replaced_run(
         commands::own_branch(c, session_id, branch_id)?.context_revision,
         expected_revision,
     )?;
-    commands::transition_run(
-        c,
-        &mut run,
-        RunState::Cancelled,
-        Some(SUPERSEDED_REASON.into()),
-        now,
-    )?;
+    // Keep the exact reason for a stopped goal. Its next claim needs to
+    // distinguish a response cutoff from any other dependency.
+    let reason = if owner.is_some() && run.state == RunState::Blocked {
+        run.reason.clone()
+    } else {
+        Some(SUPERSEDED_REASON.into())
+    };
+    commands::transition_run(c, &mut run, RunState::Cancelled, reason, now)?;
     // Its controller has nothing left to settle, as for a deleted chat.
     agents::turns::settle_cancelled(c, run.id, now)?;
     answer_open_calls(c, &run, now)?;
@@ -76,16 +88,19 @@ pub(super) fn end_replaced_run(
     Ok(commands::own_branch(c, session_id, branch_id)?.context_revision)
 }
 
-/// Whether a goal attempt ran in `run`.
-fn goal_run(c: &Connection, run: RunId) -> Result<bool> {
+/// The goal that owned this turn, if any.
+pub(super) fn goal_run(c: &Connection, run: RunId) -> Result<Option<String>> {
     if !goals::available(c)? {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM goal_attempts WHERE run_id = ?1)",
-        [run.to_string()],
-        |row| row.get(0),
-    )?)
+    let id: Option<String> = c
+        .query_row(
+            "SELECT goal_id FROM goal_attempts WHERE run_id = ?1 ORDER BY epoch DESC LIMIT 1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(id)
 }
 
 /// Gives each call without a result at the end of `run`'s branch the result

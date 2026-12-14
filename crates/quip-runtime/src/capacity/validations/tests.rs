@@ -556,7 +556,7 @@ fn an_earlier_measurement_of_the_profile_is_restored() {
 fn a_measurement_carries_over_when_the_host_lists_more_gpus() {
     let (_root, state) = temp_state();
     let before = launch(&[FIRST], &[FIRST]);
-    let measured = before.measure(&state, 184_320);
+    let measured = before.measure(&state, 327_680);
     // One listed GPU records nothing.
     before.record(&state, &measured);
     assert!(!file(&state).exists());
@@ -568,7 +568,7 @@ fn a_measurement_carries_over_when_the_host_lists_more_gpus() {
     ));
     let carried = CapacityReceipt::new(
         first.target.profile.clone(),
-        184_320,
+        327_680,
         MEASURED_AT,
         format!(
             "{METHOD} (carried over from the measurement of 2026-12-09; the host now lists more \
@@ -579,7 +579,7 @@ fn a_measurement_carries_over_when_the_host_lists_more_gpus() {
     assert_eq!(earlier.restored(), Some(&carried));
     assert!(earlier.carried_over());
     let capacity = first.launch(&state);
-    assert_eq!(capacity.limit, 184_320);
+    assert_eq!(capacity.limit, 327_680);
     assert_eq!(capacity.cause(), "measured on 2026-12-09");
     assert_eq!(
         first.target.lookup(&state),
@@ -605,7 +605,7 @@ fn a_measurement_carries_over_when_the_host_lists_more_gpus() {
     pair.record(&state, &both);
     // Unchecking the new GPU carries the old measurement over again.
     let capacity = first.launch(&state);
-    assert_eq!(capacity.limit, 184_320);
+    assert_eq!(capacity.limit, 327_680);
     assert_eq!(first.target.lookup(&state), ReceiptLookup::Matched(carried));
     // Checking it again restores the measurement of both.
     assert_eq!(pair.launch(&state).limit, 765_952);
@@ -633,7 +633,7 @@ fn nothing_carries_over_when_another_fact_or_the_binaries_changed() {
         for now in [&first, &pair] {
             let earlier = now.earlier(&state);
             assert_eq!((earlier.restored(), earlier.floor), (None, None));
-            assert_eq!(now.launch(&state).limit, 32_768);
+            assert_eq!(now.launch(&state).limit, now.target.fallback);
         }
     }
 
@@ -676,10 +676,10 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     let before = launch(&[FIRST], &[FIRST]);
     let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
     let (_root, state) = temp_state();
-    let measured = before.measure(&state, 184_320);
+    let measured = before.measure(&state, 327_680);
     let earlier = pair.earlier(&state);
     let floor = SubsetFloor {
-        tokens: 184_320,
+        tokens: 327_680,
         measured_at_ms: MEASURED_AT,
         gpus: 1,
     };
@@ -688,7 +688,7 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     assert!(!earlier.carried_over());
     assert!(matches!(earlier.lookup, ReceiptLookup::Stale { .. }));
     let capacity = pair.launch(&state);
-    assert_eq!(capacity.limit, 184_320);
+    assert_eq!(capacity.limit, 327_680);
     assert_eq!(capacity.floor, Some(floor));
     assert!(!capacity.conservative());
     assert_eq!(
@@ -732,12 +732,12 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     );
     // Never at or below the fallback.
     let (_root, state) = temp_state();
-    before.measure(&state, 32_768);
+    before.measure(&state, 184_320);
     assert_eq!(pair.earlier(&state).floor, None);
-    assert_eq!(pair.launch(&state).limit, 32_768);
+    assert_eq!(pair.launch(&state).limit, 262_144);
     // A pin stands.
     let (_root, state) = temp_state();
-    before.measure(&state, 184_320);
+    before.measure(&state, 327_680);
     let pinned = launch_on(
         &host_on(&[FIRST, SECOND], DRIVER),
         &[FIRST, SECOND],
@@ -748,7 +748,7 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     assert_eq!(pinned.launch(&state).limit, 100_000);
     // A subset whose preset this build writes differently.
     let (_root, state) = temp_state();
-    let mut receipt = before.receipt(184_320);
+    let mut receipt = before.receipt(327_680);
     receipt.profile.backend_revision = receipt
         .profile
         .backend_revision
@@ -765,7 +765,7 @@ fn a_measurement_on_fewer_gpus_floors_an_automatic_context() {
     write_report(&state, &report(&receipt, &before.facts)).unwrap();
     write_receipt(&state, &receipt).unwrap();
     assert_eq!(pair.earlier(&state).floor, None);
-    assert_eq!(pair.launch(&state).limit, 32_768);
+    assert_eq!(pair.launch(&state).limit, 262_144);
 }
 
 /// A receipt's set token names its GPUs only by digest, so they are found

@@ -151,8 +151,17 @@ pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
             (target.id, GoalUserCommand::Pause { target })
         }
         GoalAction::Resume { target, retry_item } => {
-            let target = resolve(&mut client, session_id, target.goal_id).await?;
-            (target.id, GoalUserCommand::Resume { target, retry_item })
+            let (target, stopped) =
+                resolve_with_turn(&mut client, session_id, target.goal_id).await?;
+            let command = match stopped {
+                Some(lease) => GoalUserCommand::ResumeAfterChat {
+                    target,
+                    retry_item,
+                    lease,
+                },
+                None => GoalUserCommand::Resume { target, retry_item },
+            };
+            (target.id, command)
         }
         GoalAction::Cancel(target) => {
             let target = resolve(&mut client, session_id, target.goal_id).await?;
@@ -280,6 +289,14 @@ async fn resolve(
     session_id: SessionId,
     goal_id: Option<GoalId>,
 ) -> Result<GoalTarget> {
+    Ok(resolve_with_turn(client, session_id, goal_id).await?.0)
+}
+
+async fn resolve_with_turn(
+    client: &mut Client,
+    session_id: SessionId,
+    goal_id: Option<GoalId>,
+) -> Result<(GoalTarget, Option<quip_types::RunLease>)> {
     let result = client
         .request(ClientAction::GetGoal {
             session_id,
@@ -289,10 +306,13 @@ async fn resolve(
     let ServerResult::Goal(Some(goal)) = result else {
         return Err("no matching goal in this session".into());
     };
-    Ok(GoalTarget {
-        id: goal.record.id,
-        revision: goal.record.revision,
-    })
+    Ok((
+        GoalTarget {
+            id: goal.record.id,
+            revision: goal.record.revision,
+        },
+        goal.stopped_chat_turn,
+    ))
 }
 
 #[cfg(test)]
@@ -394,6 +414,7 @@ mod retry_tests {
 
     fn view(id: GoalId, session_id: SessionId, revision: u64) -> ServerResult {
         ServerResult::Goal(Some(Box::new(GoalView {
+            stopped_chat_turn: None,
             record: GoalRecord {
                 id,
                 session_id,

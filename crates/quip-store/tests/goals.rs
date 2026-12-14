@@ -683,3 +683,52 @@ fn a_goals_paused_turn_is_not_replaced_by_a_new_turn() {
     assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
     assert_eq!(fixture.store.get_run(paused.id).unwrap(), paused);
 }
+
+#[test]
+fn stale_goal_guidance_neither_spills_into_another_turn_nor_makes_a_backup() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let goal_id = goal.id;
+    let attempt = fixture.claim(goal, 3);
+    let before = || {
+        std::fs::read_dir(fixture.path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|file| file.file_name().to_string_lossy().contains(".pre-v"))
+            .count()
+    };
+    let backups = before();
+    let request = |goal_id| {
+        CommandRequest::new(Command::QueueGoalInput {
+            goal_id,
+            session_id: fixture.session,
+            branch_id: fixture.branch,
+            input: QueuedInput {
+                id: NodeId::new(),
+                kind: QueuedInputKind::Steering,
+                text: "Add a second check".into(),
+                expanded: None,
+                attachments: Vec::new(),
+            },
+        })
+    };
+    assert!(matches!(
+        fixture.store.execute(&request(GoalId::new()), 4),
+        Err(StoreError::Conflict(_))
+    ));
+    // Final delivery has committed, but the controller has not settled
+    // the goal yet. This guidance cannot reach that attempt.
+    fixture.store.advance_input(attempt.lease, true, 5).unwrap();
+    assert!(matches!(
+        fixture.store.execute(&request(goal_id), 6),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(
+        fixture
+            .store
+            .queued_inputs(fixture.session, fixture.branch)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(before(), backups);
+}

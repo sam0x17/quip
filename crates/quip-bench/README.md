@@ -186,8 +186,11 @@ creates a chat that lists nowhere and starts one child agent under it, which
 takes the journal through the foreign import ledger and the agent
 communication steps. It then clears the chat's directory override, which
 takes the environment binding step that only a refresh or an override takes
-and binds the chat to the directory it records, and archives the chat, which
-cancels the child before any turn. A later step that none of these commands
+and binds the chat to the directory it records. Tool flags and a system
+section stored as a blob activate the next two steps. Before archiving the
+chat, the builder creates a goal, queues and retrieves one message and
+cancels the goal. This activates input ownership. Archiving cancels the
+child before any turn. A later step that none of these commands
 activates fails the build until `activate_schema` covers it.
 `manifest.journal_user_version` records the step. In a release build on an
 M-series Mac, `long` builds in about half a second (15 MB of journal), `xl`

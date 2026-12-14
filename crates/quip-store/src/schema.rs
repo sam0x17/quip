@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("environment_binding.sql"),
     include_str!("chat_tools.sql"),
     include_str!("system_blobs.sql"),
+    include_str!("goal_inputs.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -53,6 +54,7 @@ pub(super) const CHAT_TOOLS_SCHEMA_VERSION: u32 = 18;
 /// System sections stored as blobs: records may hold a section as a blob
 /// reference.
 pub(super) const SYSTEM_BLOBS_SCHEMA_VERSION: u32 = 19;
+pub(super) const GOAL_INPUTS_SCHEMA_VERSION: u32 = 20;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -269,6 +271,14 @@ impl<'a> Steps<'a> {
         )
     }
 
+    pub(super) fn input_queue(self, goal: bool) -> Result<()> {
+        if goal {
+            activate_goal_inputs(self.tx, self.path)
+        } else {
+            activate_input_queue(self.tx, self.path)
+        }
+    }
+
     pub(super) fn system_blobs(self) -> Result<()> {
         activate_system_blobs(self.tx, self.path)
     }
@@ -342,6 +352,16 @@ pub(super) fn activate_input_queue(tx: &Transaction<'_>, path: Option<&Path>) ->
         path,
         validate(tx, SCHEMA_VERSION)?,
         INPUT_QUEUE_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_goal_inputs(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        GOAL_INPUTS_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -1508,6 +1528,32 @@ mod tests {
             .filter(|name| name.to_string_lossy().contains(".pre-v"))
             .collect();
         assert!(backups.is_empty(), "{backups:?}");
+    }
+
+    #[test]
+    fn goal_input_ownership_keeps_older_readers_out_after_a_verified_backup() {
+        let earlier = SYSTEM_BLOBS_SCHEMA_VERSION;
+        let released = Released::at(earlier);
+        let mut store = Store::open(&released.path).unwrap();
+        assert_eq!(version(&store.connection).unwrap(), earlier);
+        assert!(released.backups().is_empty());
+        let tx = store.connection.transaction().unwrap();
+        activate_goal_inputs(&tx, Some(&released.path)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            GOAL_INPUTS_SCHEMA_VERSION
+        );
+        let saved = released.backups();
+        assert_eq!(saved.len(), 1);
+        let backup = read_only(&released.directory.path().join(&saved[0])).unwrap();
+        assert_eq!(validate(&backup, earlier).unwrap(), earlier);
+        drop(store);
+        assert!(
+            matches!(validate(&read_only(&released.path).unwrap(),earlier),
+            Err(StoreError::UnsupportedSchema { found, supported })
+            if found == GOAL_INPUTS_SCHEMA_VERSION && supported == earlier)
+        );
     }
 
     fn tool_flags(tools: &[&str]) -> ToolFlags {

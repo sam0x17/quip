@@ -229,13 +229,13 @@ impl Default for Settings {
 /// refuse a file that has it, so remove the `[capacity]` table before
 /// rolling back to one; builds before `gpus` refuse that key, so remove it,
 /// or set it to `all`, before rolling back to one of those.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CapacitySettings {
     /// What happens when the receipt is stale or missing: `prompt` says so,
     /// `idle` also probes once the daemon is idle, `off` says so only in
     /// doctor.
-    #[serde(skip_serializing_if = "quip_types::AutoProbe::is_prompt")]
+    #[serde(skip_serializing_if = "probe_off")]
     pub auto_probe: quip_types::AutoProbe,
     /// Keep a llama.cpp load that put part of the model on the CPU, with a
     /// persistent notice, instead of unloading it and waiting for GPU
@@ -248,6 +248,22 @@ pub struct CapacitySettings {
     /// Each engine launch reads it.
     #[serde(skip_serializing_if = "crate::capacity::host::GpuChoice::is_all")]
     pub gpus: crate::capacity::host::GpuChoice,
+}
+
+// An omitted setting is opt-in only. An omitted field on the daemon
+// protocol still means Prompt for compatibility with older peers.
+impl Default for CapacitySettings {
+    fn default() -> Self {
+        Self {
+            auto_probe: quip_types::AutoProbe::Off,
+            allow_partial_offload: false,
+            gpus: Default::default(),
+        }
+    }
+}
+
+fn probe_off(mode: &quip_types::AutoProbe) -> bool {
+    *mode == quip_types::AutoProbe::Off
 }
 
 impl CapacitySettings {
@@ -454,8 +470,8 @@ pub struct ManagedLlamaSettings {
     pub model: String,
     pub idle_timeout_seconds: u32,
     /// Context pin in tokens. `None` is automatic: a matching capacity
-    /// receipt sets the ceiling, and [`Self::DEFAULT_CONTEXT_TOKENS`]
-    /// applies without one.
+    /// receipt sets the ceiling. Otherwise Quip estimates it from GPU
+    /// memory or uses [`Self::DEFAULT_CONTEXT_TOKENS`] without GPU facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
     /// Output pin in tokens. `None` derives the limit from the launched
@@ -506,8 +522,8 @@ impl ManagedLlamaSettings {
         }
     }
 
-    /// The context pin, or the shipped default that an automatic context
-    /// falls back to without a matching capacity receipt.
+    /// The context pin, or the minimum default used for validation
+    /// before the available hardware is known.
     pub fn configured_context_tokens(&self) -> u32 {
         self.context_tokens.unwrap_or(Self::DEFAULT_CONTEXT_TOKENS)
     }

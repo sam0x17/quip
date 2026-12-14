@@ -20,7 +20,7 @@ use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 5;
+pub const SINK_VERSION: u32 = 6;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
@@ -116,7 +116,8 @@ impl<'a> StoreSink<'a> {
     /// chat is created with a tool selection, `--no-mcp`, since only the
     /// first non-default tool flags take the chat tools step, and given a
     /// system section stored as a blob, since only such a record takes the
-    /// system-blobs step.
+    /// system-blobs step. Queue a message between attempts of a synthetic
+    /// goal to activate input ownership, then clear it and cancel the goal.
     /// Archiving the chat cancels the child before any turn, so nothing is
     /// left to run. The fixture builder checks that the journal reached
     /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
@@ -213,12 +214,76 @@ impl<'a> StoreSink<'a> {
         ) {
             return Err(mismatch("AppendNode returned another result".into()));
         }
+        self.activate_goal_inputs(&mut clock, id, branch_id)?;
         let expected_revision = self.store.get_session(id)?.metadata_revision;
         let command = Command::ArchiveSession {
             session_id: id,
             expected_revision,
         };
         self.execute(command, clock.tick())?;
+        Ok(())
+    }
+
+    fn activate_goal_inputs(
+        &mut self,
+        clock: &mut IdClock,
+        session_id: SessionId,
+        branch_id: BranchId,
+    ) -> Result<(), Error> {
+        use quip_types::{
+            GoalId, GoalRequest, GoalSpec, GoalTarget, GoalUserCommand, QueuedInput,
+            QueuedInputKind,
+        };
+        let now = clock.tick();
+        let create = GoalRequest {
+            id: self.command_id(now),
+            session_id,
+            command: GoalUserCommand::Create {
+                spec: GoalSpec {
+                    objective: "Test the synthetic input queue.".into(),
+                    criteria: Vec::new(),
+                },
+            },
+        };
+        let goal_id = GoalId(create.id.0);
+        quip_runtime::bench::goal_command(self.store, self.blobs, &create, now)?;
+        self.commands += 1;
+        self.execute(
+            Command::QueueGoalInput {
+                session_id,
+                branch_id,
+                goal_id,
+                input: QueuedInput {
+                    id: NodeId(clock.uuid()),
+                    kind: QueuedInputKind::Steering,
+                    text: "Synthetic guidance.".into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            },
+            clock.tick(),
+        )?;
+        self.execute(
+            Command::TakeQueuedInputs {
+                session_id,
+                branch_id,
+                max_bytes: 1024,
+            },
+            clock.tick(),
+        )?;
+        let now = clock.tick();
+        let cancel = GoalRequest {
+            id: self.command_id(now),
+            session_id,
+            command: GoalUserCommand::Cancel {
+                target: GoalTarget {
+                    id: goal_id,
+                    revision: self.store.get_goal(goal_id)?.revision,
+                },
+            },
+        };
+        quip_runtime::bench::goal_command(self.store, self.blobs, &cancel, now)?;
+        self.commands += 1;
         Ok(())
     }
 
@@ -696,9 +761,10 @@ mod tests {
             journal.locations.clone(),
         );
         sink.activate_schema().unwrap();
-        // The chat, the agent, the cleared override, the blob section and
-        // the archive.
-        assert_eq!(sink.commands(), 5);
+        // Create the chat and agent, clear the override, write the blob,
+        // create a goal, queue and retrieve input, cancel, then archive.
+        assert_eq!(sink.commands(), 9);
+        assert_eq!(journal.store.next_goal_wake().unwrap(), None);
         let listed = journal.store.list_sessions(10).unwrap();
         assert!(
             listed.is_empty(),

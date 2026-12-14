@@ -13,6 +13,51 @@ pub(super) const EPHEMERAL_REFRESH: &str =
     "Environment refresh is unavailable for ephemeral chats.";
 
 impl App {
+    /// Resolve relative paths from where this client started, even for a
+    /// saved chat opened from another project. Check the path off the UI.
+    pub(super) fn move_command(
+        &mut self,
+        text: &str,
+        argument: &str,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        let Some(chat) = self.session.as_ref() else {
+            self.status = "Open a chat before using /move.".into();
+            return false;
+        };
+        if self.ephemeral {
+            self.status = "Only saved chats can be moved.".into();
+            return false;
+        }
+        if chat.parent_id.is_some() {
+            self.status = "An agent's workspace is assigned by its parent chat.".into();
+            return false;
+        }
+        let path = match argument.chars().next() {
+            None => self.launch_cwd.clone(),
+            Some(quote @ ('"' | '\'')) => {
+                let Some(path) = argument[1..].strip_suffix(quote).filter(|p| !p.is_empty()) else {
+                    self.status = "Use /move or /move followed by a directory.".into();
+                    return false;
+                };
+                self.launch_cwd.join(quip_runtime::normalize_path(path))
+            }
+            _ => self.launch_cwd.join(quip_runtime::normalize_path(argument)),
+        };
+        let action = Action::Move {
+            session_id: chat.id,
+            revision: chat.metadata_revision,
+            path,
+            draft: text.into(),
+        };
+        if !self.send_with_command(actions, action, Some(text)) {
+            return false;
+        }
+        self.pending = true;
+        self.status = "Moving chat…".into();
+        true
+    }
+
     /// Runs `/env` with `argument`. Returns false when nothing could be sent,
     /// so the command stays in the editor.
     pub(super) fn environment_command(
@@ -98,6 +143,80 @@ mod tests {
             .lines()
             .map(|row| row.trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn move_uses_the_launch_directory_and_preserves_spaces() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let launch = std::path::PathBuf::from("/client folder");
+        for (text, target) in [
+            ("/move", launch.clone()),
+            ("/move my folder", launch.join("my folder")),
+            ("/move 'my folder'", launch.join("my folder")),
+            ("/move /work space", "/work space".into()),
+            (
+                "/move ~/my project",
+                std::env::home_dir().unwrap().join("my project"),
+            ),
+        ] {
+            let mut app = attached();
+            app.launch_cwd = launch.clone();
+            let chat = app.session.as_ref().unwrap().clone();
+            enter(&mut app, text, &tx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Move {session_id, revision, path, draft})
+                if session_id == chat.id && revision == chat.metadata_revision && path == target && draft==text),
+                "{text}"
+            );
+            assert!(app.editor.is_empty() && app.switching && app.pending);
+            app.update(Update::Error {
+                message: "Chat changed.".into(),
+                draft: Some(text.into()),
+            });
+            assert!(!app.switching && !app.pending);
+            assert_eq!(app.editor.text(), text);
+        }
+    }
+
+    #[test]
+    fn a_move_from_an_agent_keeps_the_draft_and_sends_nothing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut app = attached();
+        let chat = app.session.as_mut().unwrap();
+        chat.root_id = quip_types::SessionId::new();
+        chat.parent_id = Some(chat.root_id);
+        enter(&mut app, "/move ..", &tx);
+        assert!(app.status.contains("agent"));
+        assert_eq!(app.editor.text(), "/move ..");
+        assert!(rx.try_recv().is_err());
+        assert!(!app.pending && !app.switching);
+    }
+
+    #[test]
+    fn a_move_to_the_current_folder_settles_the_command_without_an_error() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut app = attached();
+        enter(&mut app, "/move", &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Move { .. })));
+        assert!(app.pending && app.switching);
+        app.update(Update::MoveUnchanged("Already here.".into()));
+        assert_eq!(app.status, "Already here.");
+        assert!(app.editor.is_empty() && !app.switching && !app.pending);
+    }
+
+    #[test]
+    fn invalid_move_keeps_the_draft_and_sends_nothing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut app = attached();
+        for text in ["/move 'incomplete", "/move ''"] {
+            enter(&mut app, text, &tx);
+            assert_eq!(app.editor.text(), text);
+        }
+        app.ephemeral = true;
+        enter(&mut app, "/move", &tx);
+        assert_eq!(app.editor.text(), "/move");
+        assert!(rx.try_recv().is_err());
+        assert!(!app.pending && !app.switching);
     }
 
     #[test]

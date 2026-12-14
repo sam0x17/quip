@@ -153,7 +153,7 @@ fn only_a_matching_choice_skips_confirmation_and_a_floor_stays_provisional() {
     .unwrap();
     let receipt = CapacityReceipt::new(
         target.profile.clone(),
-        184_320,
+        327_680,
         1_796_774_400_000,
         "probe fixture",
     );
@@ -168,17 +168,17 @@ fn only_a_matching_choice_skips_confirmation_and_a_floor_stays_provisional() {
     )
     .unwrap();
     let inventory = view(paths.clone(), settings, host, read, None);
-    assert!(inventory.hardware_probe.contains("184,320"));
+    assert!(inventory.hardware_probe.contains("327,680"));
     let single = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
     assert!(single.confirmation.is_none());
     assert!(single.note.contains("2026-12-09"));
     let split = (inventory.capacity)(&GpuDraft::All, &model);
-    assert!(split.note.contains("184,320"), "{}", split.note);
+    assert!(split.note.contains("327,680"), "{}", split.note);
     assert!(split.note.contains("on 1 GPU"));
     let prompt = split.confirmation.unwrap();
     assert!(prompt.contains(&probe_duration_on("llama.cpp", 2)));
     let other = (inventory.capacity)(&GpuDraft::Listed(vec![SECOND.into()]), &model);
-    assert!(other.confirmation.unwrap().contains("32,768"));
+    assert!(other.confirmation.unwrap().contains("131,072"));
     assert!(matches!(
         read_receipt(&paths.state, &target.profile),
         ReceiptLookup::Missing

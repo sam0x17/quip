@@ -242,7 +242,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(record) = recorded_turn(&tx, run_id)? {
+        if let Some(mut record) = recorded_turn(&tx, run_id)? {
             if matches!(record.run.state, RunState::Running | RunState::Waiting) {
                 return Err(StoreError::Busy(
                     "coordinated turn still owns execution".into(),
@@ -253,6 +253,26 @@ impl Store {
                 run_id,
                 matches!(record.run.state, RunState::Blocked | RunState::Interrupted),
             )?;
+            // A one-turn answer may have borrowed a stopped goal run.
+            // Cancellation leaves the answer in charge until it finishes.
+            // Retire only that goal's restored run, in the same transaction
+            // as settlement, so a restart can also promote a queued goal.
+            if !record.run.state.is_terminal()
+                && record
+                    .answer
+                    .as_ref()
+                    .is_some_and(|answer| answer.resumed.is_some())
+                && answers::answer_record(&tx, run_id)?.is_some()
+                && goals::cancelled_run(&tx, &record.run)?
+            {
+                commands::transition_run(
+                    &tx,
+                    &mut record.run,
+                    RunState::Cancelled,
+                    Some("goal cancelled".into()),
+                    now,
+                )?;
+            }
             tx.execute(
                 "UPDATE agent_turns SET settled = 1, settled_at = coalesce(settled_at, ?2)
                  WHERE run_id = ?1",

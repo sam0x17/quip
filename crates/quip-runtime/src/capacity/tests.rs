@@ -598,6 +598,7 @@ fn a_measurement_names_the_gpus_it_spans_and_a_floor_says_it_is_provisional() {
         .unwrap()
     };
     let automatic = split(None);
+    assert_eq!(automatic.fallback, 262_144);
     let measured = automatic.resolve_lookup(matched(&automatic, 765_952));
     assert_eq!((measured.limit, measured.gpus), (765_952, 2));
     assert_eq!(measured.cause(), "measured on 2026-12-09 across 2 GPUs");
@@ -616,12 +617,12 @@ fn a_measurement_names_the_gpus_it_spans_and_a_floor_says_it_is_provisional() {
     );
 
     let floor = SubsetFloor {
-        tokens: 184_320,
+        tokens: 327_680,
         measured_at_ms: MEASURED_AT,
         gpus: 1,
     };
     let floored = automatic.resolve_with_floor(ReceiptLookup::Missing, Some(floor));
-    assert_eq!((floored.limit, floored.floor), (184_320, Some(floor)));
+    assert_eq!((floored.limit, floored.floor), (327_680, Some(floor)));
     assert!(!floored.conservative());
     assert_eq!(
         floored.reason(),
@@ -636,13 +637,13 @@ fn a_measurement_names_the_gpus_it_spans_and_a_floor_says_it_is_provisional() {
     // Without a measurement a floor drops back to the fallback; it never
     // lowers a ceiling, outlasts a measurement or moves a pin.
     let without = floored.without_measurement();
-    assert_eq!((without.limit, without.floor), (32_768, None));
+    assert_eq!((without.limit, without.floor), (262_144, None));
     let low = SubsetFloor {
-        tokens: 32_768,
+        tokens: 184_320,
         ..floor
     };
     let fallback = automatic.resolve_with_floor(ReceiptLookup::Missing, Some(low));
-    assert_eq!((fallback.limit, fallback.floor), (32_768, None));
+    assert_eq!((fallback.limit, fallback.floor), (262_144, None));
     let receipt = automatic.resolve_with_floor(matched(&automatic, 765_952), Some(floor));
     assert_eq!((receipt.limit, receipt.floor), (765_952, None));
     let pin = pinned.resolve_with_floor(ReceiptLookup::Missing, Some(floor));
@@ -722,13 +723,13 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_conservative_lim
     assert!(!pinned.resolve_lookup(ReceiptLookup::Missing).conservative());
 
     // Automatic llama.cpp requests the model limit, and without a receipt
-    // falls back to the shipped 32,768-token `ctx-size`. Each launch stages
+    // estimates a window from the installed model and VRAM. Each launch stages
     // the resolved limit, so a receipt can raise it.
     let llama = llama_target(None);
     assert!(llama.automatic);
-    assert_eq!((llama.configured, llama.fallback), (1_048_576, 32_768));
+    assert_eq!((llama.configured, llama.fallback), (1_048_576, 131_072));
     let unmeasured = llama.resolve_lookup(ReceiptLookup::Missing);
-    assert_eq!(unmeasured.limit, 32_768);
+    assert_eq!(unmeasured.limit, 131_072);
     assert!(unmeasured.conservative());
     assert_eq!(
         unmeasured.cause(),
@@ -1053,8 +1054,8 @@ fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
         (Some(512), 262_144),
         (Some(192), 262_144),
         (Some(128), 262_144),
-        (Some(127), 131_072),
-        (Some(96), 131_072),
+        (Some(127), 262_144),
+        (Some(96), 262_144),
         (None, 131_072),
     ] {
         let target = CapacityTarget::omlx_with_maximum(&automatic, 1, &mac(gib)).unwrap();
@@ -1080,10 +1081,35 @@ fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
     assert_eq!((target.configured, target.fallback), (524_288, 524_288));
     assert_eq!(target.resolve_lookup(ReceiptLookup::Missing).limit, 524_288);
 
-    // Linux stays at the shipped 32,768 tokens.
+    // Two resident copies need more memory than two SSD-backed copies.
+    let mut pair = automatic.clone();
+    pair.instances = NonZeroU32::new(2);
+    assert_eq!(
+        CapacityTarget::omlx_with_maximum(&pair, 2, &mac(Some(128)))
+            .unwrap()
+            .fallback,
+        32_768
+    );
+    pair.qwen4_ple_ssd_offload = true;
+    assert_eq!(
+        CapacityTarget::omlx_with_maximum(&pair, 2, &mac(Some(128)))
+            .unwrap()
+            .fallback,
+        262_144
+    );
     let llama = llama_target(None);
-    assert_eq!(llama.fallback, 32_768);
-    assert_eq!(llama.resolve_lookup(ReceiptLookup::Missing).limit, 32_768);
+    assert_eq!(llama.fallback, 131_072);
+    assert_eq!(llama.resolve_lookup(ReceiptLookup::Missing).limit, 131_072);
+    assert_eq!(llama.resolve_lookup(matched(&llama, 65_536)).limit, 65_536);
+    let unknown = CapacityTarget::llama(
+        &ManagedLlamaSettings::default(),
+        setup_tier(),
+        &mac(None),
+        false,
+        &GpuFacts::Unknown,
+    )
+    .unwrap();
+    assert_eq!(unknown.fallback, 32_768);
 
     // An external endpoint keeps its configured context.
     let external = ExternalQwenSettings {

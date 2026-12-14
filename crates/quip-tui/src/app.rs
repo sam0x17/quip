@@ -154,6 +154,7 @@ pub(crate) async fn run(
         probe: probe::Probe::new(Some(&paths.state)),
         paths: Some(paths),
         settings_source,
+        picker_all: standalone_picker,
         screen: if standalone_picker {
             Screen::Picker
         } else {
@@ -1826,8 +1827,9 @@ impl App {
             }
             Update::Picker(rows) => {
                 self.input.menu.close();
-                self.picker_all =
-                    self.session.is_none() && picker::other_active_project(&rows, &self.launch_cwd);
+                // A standalone resume searches every project. The picker
+                // opened from a chat starts in the current folder.
+                self.picker_all = self.session.is_none();
                 self.picker_collapsed.clear();
                 self.rows = rows;
                 self.selected = 0;
@@ -2064,6 +2066,11 @@ impl App {
                 self.transcript.add_error(format!("Error: {message}"));
             }
             Update::Environment(report) => self.show_environment(*report),
+            Update::MoveUnchanged(message) => {
+                self.pending = false;
+                self.switching = false;
+                self.status = safe_text(&message);
+            }
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
         self.transcript.set_streaming_reply(self.streaming_reply());
@@ -2319,6 +2326,7 @@ impl App {
             action,
             Action::New { .. }
                 | Action::Attach(_)
+                | Action::Move { .. }
                 | Action::Picker
                 | Action::Import { .. }
                 | Action::CommitImport
@@ -2365,8 +2373,10 @@ impl App {
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
         // Alt+Enter during a turn or compaction is the upstream `handleFollowUp`, which passes the text
         // on as a follow-up message, so neither `/debug` nor `!` runs there.
-        let follow_up =
-            kind == QueuedInputKind::FollowUp && (self.is_working() || self.compaction.is_some());
+        let follow_up = kind == QueuedInputKind::FollowUp
+            && (self.is_working()
+                || self.compaction.is_some()
+                || self.displayed_goal_id().is_some());
         // Otherwise `/debug` is handled before every other command, template and prompt,
         // whatever the chat is doing, and leaves it out of the input history.
         if !follow_up && debug::is_command(self.editor.text()) {
@@ -2565,6 +2575,13 @@ impl App {
                 if let goal::Action::Change(target @ None, _) = &mut action {
                     *target = self.displayed_goal_id();
                 }
+                if let goal::Action::Change(_, goal::Change::Resume(_, seen)) = &mut action {
+                    *seen = self
+                        .run
+                        .as_ref()
+                        .filter(|r| !r.state.is_terminal())
+                        .map(Run::lease);
+                }
                 if matches!(action, goal::Action::Help) {
                     self.status.clear();
                     self.scroll.scroll_to_end();
@@ -2579,9 +2596,13 @@ impl App {
                         goal::Action::Create(_)
                             | goal::Action::Change(
                                 _,
-                                goal::Change::Resume(_) | goal::Change::Replace(_)
+                                goal::Change::Resume(..)
+                                    | goal::Change::Replace(_)
+                                    | goal::Change::Reopen
                             )
-                    );
+                    ) || (matches!(action, goal::Action::Queue(_))
+                        && self.live_goal().is_none()
+                        && self.started_goal.is_none());
                     if !self.send(
                         actions,
                         Action::Goal {
@@ -2670,34 +2691,34 @@ impl App {
                     return false;
                 }
             }
-            "/rename" if argument.is_empty() && self.session.is_some() => {
-                self.status.clear();
-                self.rename_dialog = Some(Editor::new());
-            }
             "/delete" => {
                 if !self.open_delete_dialog(argument) {
                     return false;
                 }
             }
             "/name" | "/rename" => {
-                if argument.is_empty() {
-                    self.status = self
-                        .session
-                        .as_ref()
-                        .filter(|session| !session.name.is_empty())
-                        .map_or_else(
-                            || format!("Usage: {command} <name>"),
-                            |session| format!("Session name: {}", session.name),
-                        );
+                let Some(session) = self.session.as_ref() else {
+                    self.status = format!("Open a chat before using {command}.");
+                    return false;
+                };
+                if argument.is_empty() && command == "/name" {
+                    self.status = if session.name.is_empty() {
+                        format!("Usage: {command} <name>")
+                    } else {
+                        format!("Session name: {}", session.name)
+                    };
                     self.editor.take();
                     return false;
                 }
-                if let Some(session) = self.session.clone() {
+                if argument.is_empty() {
+                    self.status.clear();
+                    self.rename_dialog = Some(Editor::new());
+                } else {
                     if !self.send(
                         actions,
                         Action::Rename {
                             ephemeral: self.ephemeral,
-                            session,
+                            session: session.clone(),
                             name: argument.into(),
                         },
                     ) {
@@ -2748,7 +2769,15 @@ impl App {
                     actions,
                     Action::Goal {
                         session_id,
-                        action: goal::Action::Change(card.id, goal::Change::Resume(None)),
+                        action: goal::Action::Change(
+                            card.id,
+                            self.run
+                                .as_ref()
+                                .filter(|r| !r.state.is_terminal())
+                                .map_or(goal::Change::Resume(None, None), |run| {
+                                    goal::Change::ResumeRun(run.lease())
+                                }),
+                        ),
                         draft: text.into(),
                     },
                 ) {
@@ -2822,6 +2851,11 @@ impl App {
                     }
                 } else {
                     self.notice("No chat attached.".into());
+                }
+            }
+            "/move" => {
+                if !self.move_command(text, argument, actions) {
+                    return false;
                 }
             }
             "/env" => {
@@ -3117,17 +3151,11 @@ mod tests {
         assert_eq!(announced(&mut app), 1);
         assert_eq!(
             ceiling_notice(&mut app, 120),
-            [
-                " Context ceiling: 262,144 tokens, a conservative default until /probe measures \
-                 it. A longer chat compacts next turn."
-            ]
+            [" Context ceiling: 262,144 tokens. Longer chats compact on the next turn."]
         );
         assert_eq!(
             ceiling_notice(&mut app, 80),
-            [
-                " Context ceiling: 262,144 tokens, a conservative default until /probe measures",
-                " it. A longer chat compacts next turn.",
-            ]
+            [" Context ceiling: 262,144 tokens. Longer chats compact on the next turn.",]
         );
         // The daemon's reason, which the notice leaves out, is in `/model`.
         let (actions, _messages) = mpsc::channel(8);
@@ -4685,7 +4713,8 @@ mod tests {
             message_count: 1,
             coordination: Default::default(),
         }]));
-        assert!(!app.picker_all);
+        assert!(app.picker_all);
+        assert_eq!(app.filtered_rows().len(), 1);
     }
 
     #[test]

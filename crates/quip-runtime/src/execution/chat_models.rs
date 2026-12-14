@@ -806,7 +806,7 @@ impl ContextChoices {
         let mut capped = self.clone();
         capped.limit = cap;
         capped.reason = "Repeated capacity errors temporarily lowered this model's limit.".into();
-        capped.hint = "Run /probe to check the available memory.";
+        capped.hint = "The context is limited by recent memory use.";
         capped.refit(self)
     }
 

@@ -4,9 +4,9 @@
 //! launch limit, a context pin from the settings, and a measured capacity
 //! receipt for this host and profile. A profile without a context pin is
 //! automatic: a matching receipt sets its ceiling, and without one the
-//! conservative fallback of [`plan::conservative_fallback`] applies:
-//! 262,144 tokens on a Mac with 128 GiB or more, 131,072 on a smaller Mac
-//! and 32,768 on Linux. A probe writes receipts with
+//! automatic window depends on the model and hardware, up to 262,144
+//! tokens. With no inventory Linux starts at 32,768 tokens and a Mac
+//! with unknown memory starts at 131,072. A probe writes receipts with
 //! [`write_receipt`]. The daemon resolves a managed engine's receipt each
 //! time it launches an engine generation, against the host facts read at
 //! that launch, and stages the resolved ceiling and instance count. It
@@ -233,11 +233,8 @@ pub struct CapacityTarget {
     /// No context pin: a matching receipt sets the ceiling, and without one
     /// `fallback` applies.
     pub automatic: bool,
-    /// The automatic ceiling without a matching receipt, from
-    /// [`plan::conservative_fallback`]: on managed oMLX 262,144 tokens with
-    /// 128 GiB of unified memory or more and 131,072 below that, and on
-    /// managed llama.cpp the shipped default `ctx-size`, 32,768. A pinned
-    /// context's fallback is its pin.
+    /// The estimated automatic window without a matching measurement.
+    /// A pinned context's fallback is its pin.
     pub fallback: u64,
     pub instances: InstancePolicy,
     /// `[capacity] allow_partial_offload` on managed llama.cpp: a context
@@ -366,10 +363,10 @@ impl CapacityTarget {
         // unmeasured automatic profile uses a size whose peak fits with room
         // to spare.
         let fallback = if automatic {
-            plan::conservative_fallback(
-                plan::FallbackHost::Mac {
-                    memory_bytes: host.mac().and_then(|mac| mac.memory_bytes),
-                },
+            plan::mac_default(
+                host.mac().and_then(|mac| mac.memory_bytes),
+                managed.instance_count().get(),
+                managed.qwen4_ple_ssd_offload,
                 configured,
             )
         } else {
@@ -450,8 +447,32 @@ impl CapacityTarget {
         let facts = host.fingerprint_facts();
         let gpus = gpus.for_receipt(host);
         let LlamaSet {
-            backend_revision, ..
+            backend_revision,
+            static_ceiling,
         } = LlamaSet::plan(entry, tier, &gpus)?;
+        // Use the same reserved memory, installed tensor sizes and split
+        // as the launcher. Live memory admission still runs before loading.
+        let fallback = if managed.context_tokens.is_some() {
+            configured
+        } else {
+            let estimate = static_ceiling.or_else(|| {
+                let devices = gpus.known()?.split_devices()?;
+                let [device] = devices.as_slice() else {
+                    return None;
+                };
+                let overhead = plan::OverheadEstimate::find(
+                    candidate.gguf_architecture,
+                    candidate.backend_source_revision,
+                )?;
+                plan::VramModel {
+                    weights_bytes: tier.files.weights_bytes.gpu_resident_without_mtp(),
+                    projector_bytes: tier.files.projector_bytes.gpu_resident,
+                    overhead,
+                }
+                .ceiling_with_margin(device.usable_bytes(), model_limit)
+            });
+            plan::automatic_window(estimate, model_limit)
+        };
         Some(Self {
             profile: CapacityProfile {
                 host: fingerprint(&facts),
@@ -468,8 +489,7 @@ impl CapacityTarget {
             configured,
             model_limit: Some(model_limit),
             automatic: managed.context_tokens.is_none(),
-            // The pin, or the shipped default `ctx-size`.
-            fallback: u64::from(managed.configured_context_tokens()),
+            fallback,
             // One router drives one GPU with one slot.
             instances: InstancePolicy::Automatic { max: 1 },
             allow_partial_offload,

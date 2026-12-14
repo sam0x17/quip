@@ -225,13 +225,15 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Queued input needs its tables before the command runs. A step that
-        // only makes older builds refuse the journal is taken by its command,
-        // once the command's checks pass.
-        if matches!(request.command, Command::QueueInput { .. }) {
-            schema::activate_input_queue(&tx, self.path.as_deref())?;
-        }
         let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
+        // Only an accepted ordinary prompt alongside a goal can create
+        // two recipients. A stale request or replay needs no backup.
+        if execution.disposition == CommandDisposition::Applied
+            && let Command::BeginTurn { session_id, .. } = request.command
+            && goals::has_active_goal(&tx, session_id)?
+        {
+            schema::activate_goal_inputs(&tx, self.path.as_deref())?;
+        }
         crate::txn::commit(tx, request.command.name(), self.path.as_deref())?;
         Ok(execution)
     }

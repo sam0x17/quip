@@ -4,6 +4,14 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+A goal on hold leaves its chat available for ordinary prompts. The
+daemon binds queued guidance to the goal across attempts and keeps
+chat input separate. Resuming the goal can retire a stopped chat turn
+under its exact lease, subject to the same checks as a new prompt.
+Cancelling a goal during a chat turn promotes its successor once that
+turn finishes. Restart recovery checks the queue before applying the
+saved startup policy.
+
 Twelve Cargo packages establish the planned boundaries: types, store, models, tools, agent, runtime, TUI, CLI, two pure leaf crates for conversation interchange, `quip-external-session` (Claude Code and Codex session formats and discovery) and `quip-external-config` (what each CLI would resolve, without reading credentials), `quip-secrets`, the secret redaction that the runtime client and `quip-agent` share, and `quip-codex-pipe`, the client for the user's Codex app-server daemon, which client builds never include. Three more crates under `crates/` are workspace harnesses that are not published: the test harnesses `quip-test-support` and `quip-bench`, and the prompt-injection evaluation harness `quip-inject-eval`. A sixteenth workspace package, `examples/hello-extension`, is a native extension example. Shared metadata uses Rust 2024, MSRV 1.89, a pinned 1.100.0 development compiler, MIT licensing, and author `sam0x17`. Every crate under `crates/` shares version 0.1.0. The twelve product crates are released together on crates.io, `quip-cli` installing the `quip` command; the three harnesses and the example extension set `publish = false`. [Releasing](releasing.md) describes the procedure. The TUI uses only the runtime client and shared types; it owns no inference or tool execution.
 
 The development daemon owns a SQLite journal through a dedicated worker. It exposes private Unix-socket IPC for session creation, rename, immutable conversation nodes, run/tool state, mailbox records, and paged audit queries. Successful command receipts make retries idempotent; separate metadata, context, and mail revisions avoid treating unrelated changes as the same operation. Recovery fences interrupted actors and preserves uncertain tool outcomes for reconciliation.
@@ -2371,3 +2379,24 @@ The goal menu lists pause, resume and cancel. In a chat the clear shortcut
 (Ctrl+C by default) pauses a running or waiting goal. It preserves the
 draft and the queue. The shortcut targets the displayed goal even if
 another goal starts while the command is in flight.
+
+### Chat commands and automatic context, December 14, 2026
+
+`quip resume` shows chats from all projects as soon as the picker opens.
+Tab switches to the launch folder. Inside a chat, `/resume` still starts
+with the current folder. Use `/rename` to edit the chat name or provide
+one inline. `/move` changes the saved working directory to the launch
+folder, and `/move PATH` accepts a relative path, an absolute path or
+`~/`. Quip checks the folder and the chat revision, keeps the saved
+environment and rechecks trust on entry. Delegated agents keep their
+assigned workspaces. Ctrl+C also covers a reopened goal and a goal
+that starts immediately when added to an empty queue.
+
+Setup and updates no longer ask for a capacity probe by default. Without
+a matching measurement Quip estimates up to 262,144 tokens from Mac
+memory, model copies and embedding storage, or from the Linux model
+weights and selected GPUs. For the default Linux weights the estimate is
+131,072 on one RTX 4090 and 262,144 across two. Actual loads still check
+available memory. Explicit settings, compatible measurements and the
+separate 1M qualification still apply. A user who chooses to measure can
+run `/probe` or `quip probe`. The logo keeps turning throughout the probe.

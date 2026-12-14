@@ -65,6 +65,261 @@ pub(super) async fn say(stream: &mut TcpStream, text: &str) {
     .await;
 }
 
+async fn pause_turn(client: &mut Client, lease: RunLease) -> Run {
+    ask(
+        client,
+        ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
+            lease,
+        }))),
+    )
+    .await;
+    let stopped = finished_run(client, lease.run_id).await;
+    assert_eq!(stopped.state, RunState::Paused);
+    stopped
+}
+
+async fn chat_during_pause(
+    client: &mut Client,
+    listener: &TcpListener,
+    session: &Session,
+) -> (Run, TcpStream, GoalTarget) {
+    let first = create(session.id);
+    let goal = GoalId(first.id.0);
+    submit(client, &first).await;
+    let (call, _) = request(listener).await;
+    let current = view(client, session.id, goal).await;
+    let stopped = pause_turn(client, current.record.checkpoint.attempt.unwrap().lease).await;
+    drop(call);
+    let held = await_status(client, session.id, goal, GoalStatusKind::Paused).await;
+    let ServerResult::Branch(branch) = ask(
+        client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat branch");
+    };
+    let mut chat = prompt(session, branch.context_revision);
+    let Command::BeginTurn { supersede, .. } = &mut chat.command else {
+        unreachable!()
+    };
+    *supersede = Some(stopped.lease());
+    let turn = receipt_run(&command(
+        ask(client, ClientAction::StartTurn(Box::new(chat))).await,
+    ));
+    let (response, _) = request(listener).await;
+    let target = GoalTarget {
+        id: goal,
+        revision: held.record.revision,
+    };
+    (turn, response, target)
+}
+
+/// Cancel the held goal while a user turn has the chat. The second goal
+/// must keep its place in the queue until the chat is free.
+async fn queue_behind_user_turn(
+    client: &mut Client,
+    listener: &TcpListener,
+    session: &Session,
+) -> (Run, TcpStream, GoalId) {
+    let (turn, response, target) = chat_during_pause(client, listener, session).await;
+    let queued = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Queue {
+            spec: GoalSpec {
+                objective: "Check the second fixture.".into(),
+                criteria: vec!["Cover the second result.".into()],
+            },
+        },
+    };
+    let next = GoalId(queued.id.0);
+    submit(client, &queued).await;
+
+    command(
+        ask(
+            client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueGoalInput {
+                session_id: session.id,
+                branch_id: session.active_branch,
+                goal_id: target.id,
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind: QueuedInputKind::FollowUp,
+                    text: "Only for the original goal.".into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            }))),
+        )
+        .await,
+    );
+    submit(
+        client,
+        &GoalRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            command: GoalUserCommand::Cancel { target },
+        },
+    )
+    .await;
+    assert_eq!(get_run(client, turn.id).await.state, RunState::Running);
+    assert_eq!(
+        view(client, session.id, next).await.record.slot,
+        GoalSlot::Queued
+    );
+    (turn, response, next)
+}
+
+#[tokio::test]
+async fn a_stopped_chat_turn_can_resume_or_yield_to_the_held_goal_after_restart() {
+    for resume_chat in [true, false] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let session = fixture.session(&mut client).await;
+        let (turn, response, target) = chat_during_pause(&mut client, &listener, &session).await;
+        let stopped = pause_turn(&mut client, turn.lease()).await;
+        drop(response);
+        drop(client);
+        daemon.stop().await;
+
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let held = view(&mut client, session.id, target.id).await;
+        assert_eq!(held.stopped_chat_turn, Some(stopped.lease()));
+        let resume = |lease| GoalRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            command: GoalUserCommand::ResumeAfterChat {
+                target,
+                retry_item: None,
+                lease,
+            },
+        };
+        let stale = client
+            .request(ClientAction::GoalCommand(Box::new(resume(turn.lease()))))
+            .await;
+        assert!(matches!(stale,Err(RuntimeError::Remote(e)) if e.code == ErrorCode::Conflict));
+        assert_eq!(view(&mut client, session.id, target.id).await, held);
+        assert_eq!(get_run(&mut client, turn.id).await, stopped);
+
+        if resume_chat {
+            let accepted = command(
+                ask(
+                    &mut client,
+                    ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                        run_id: turn.id,
+                        expected_epoch: stopped.epoch,
+                    }))),
+                )
+                .await,
+            );
+            assert_eq!(receipt_run(&accepted).id, turn.id);
+            let (mut call, _) = request(&listener).await;
+            say(&mut call, "The chat continued.").await;
+            assert_eq!(
+                finished_run(&mut client, turn.id).await.state,
+                RunState::Completed
+            );
+            assert_eq!(
+                view(&mut client, session.id, target.id).await.record,
+                held.record
+            );
+            submit(
+                &mut client,
+                &GoalRequest {
+                    id: CommandId::new(),
+                    session_id: session.id,
+                    command: GoalUserCommand::Resume {
+                        target,
+                        retry_item: None,
+                    },
+                },
+            )
+            .await;
+        } else {
+            let request = resume(stopped.lease());
+            assert_eq!(
+                submit(&mut client, &request).await,
+                submit(&mut client, &request).await
+            );
+            assert_eq!(
+                get_run(&mut client, turn.id).await.state,
+                RunState::Cancelled
+            );
+        }
+        let (mut call, body) = request(&listener).await;
+        assert!(body.to_string().contains("Cover the fixture's result."));
+        say(&mut call, &completion("Checked the fixture's result.", &[])).await;
+        await_status(&mut client, session.id, target.id, GoalStatusKind::Complete).await;
+        daemon.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_held_goal_promotes_its_queue_when_the_user_turn_finishes() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let (turn, mut response, next) = queue_behind_user_turn(&mut client, &listener, &session).await;
+    say(&mut response, "Here is the result.").await;
+    let (mut call, body) = request(&listener).await;
+    assert!(body.to_string().contains("Cover the second result."));
+    assert!(!body.to_string().contains("Only for the original goal."));
+    assert_eq!(
+        get_run(&mut client, turn.id).await.state,
+        RunState::Completed
+    );
+    say(&mut call, &completion("Covered the second result.", &[])).await;
+    await_status(&mut client, session.id, next, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn restart_recovers_an_idle_queue_but_leaves_a_paused_user_turn_alone() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let (turn, response, next) = queue_behind_user_turn(&mut client, &listener, &session).await;
+    let stopped = pause_turn(&mut client, turn.lease()).await;
+    drop(response);
+    daemon.stop().await;
+
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    assert_eq!(get_run(&mut client, turn.id).await, stopped);
+    assert_eq!(
+        view(&mut client, session.id, next).await.record.slot,
+        GoalSlot::Queued
+    );
+    daemon.stop().await;
+
+    // Reproduce a terminal turn committed before a daemon could process
+    // its completion notification.
+    {
+        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: stopped.lease(),
+                    state: RunState::Cancelled,
+                    reason: None,
+                }),
+                quip_runtime::now_ms(),
+            )
+            .unwrap();
+    }
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(body.to_string().contains("Cover the second result."));
+    say(&mut call, &completion("Covered the second result.", &[])).await;
+    await_status(&mut client, session.id, next, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn detached_goal_continues_after_restart_then_stalls_after_three_unchanged_turns() {
     let fixture = Fixture::new();
@@ -101,6 +356,85 @@ async fn detached_goal_continues_after_restart_then_stalls_after_three_unchanged
             .is_err()
     );
     second_daemon.stop().await;
+}
+
+#[tokio::test]
+async fn editing_an_exhausted_goal_cannot_restart_it_during_chat() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let goal_request = create(session.id);
+    let id = GoalId(goal_request.id.0);
+    submit(&mut client, &goal_request).await;
+    for _ in 0..3 {
+        let (mut call, _) = request(&listener).await;
+        say(&mut call, "No changes.").await;
+    }
+    let blocked = await_status(&mut client, session.id, id, GoalStatusKind::Blocked).await;
+    assert_eq!(blocked.work_items[0].consecutive_unchanged, 3);
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected a branch")
+    };
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, branch.context_revision))),
+        )
+        .await,
+    ));
+    let (call, _) = request(&listener).await;
+    let edit = || GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Edit {
+            target: GoalTarget {
+                id,
+                revision: blocked.record.revision,
+            },
+            spec: GoalSpec {
+                objective: "Check only the first file.".into(),
+                criteria: vec![],
+            },
+        },
+    };
+    let stopped = pause_turn(&mut client, run.lease()).await;
+    drop(call);
+    let refused = client
+        .request(ClientAction::GoalCommand(Box::new(edit())))
+        .await;
+    assert!(matches!(refused, Err(RuntimeError::Remote(e)) if e.code == ErrorCode::Conflict));
+    assert_eq!(
+        view(&mut client, session.id, id).await.record,
+        blocked.record
+    );
+    command(
+        ask(
+            &mut client,
+            ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+                run_id: run.id,
+                expected_epoch: stopped.epoch,
+            }))),
+        )
+        .await,
+    );
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "The chat continued.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    submit(&mut client, &edit()).await;
+    let (_call, body) = request(&listener).await;
+    assert!(body.to_string().contains("Check only the first file."));
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -848,6 +1182,214 @@ async fn repeated_output_cutoffs_stop_until_explicit_resume_even_after_restart()
     assert!(!body.to_string().contains("unaccepted fragment"));
     assert!(body.to_string().contains("smaller steps"));
     say(&mut next, &completion("Checked the fixture's result.", &[])).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+/// A user can do something else in this chat before asking its goal to
+/// continue. The old steering is for the goal. It must survive both
+/// ordinary prompts and a daemon restart.
+#[tokio::test]
+async fn a_user_turn_can_run_before_resuming_an_output_blocked_goal() {
+    chat_while_held(false).await;
+}
+
+#[tokio::test]
+async fn a_user_turn_can_run_before_resuming_a_paused_goal() {
+    chat_while_held(true).await;
+}
+
+async fn chat_while_held(pause: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let spec = create(session.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+    let (mut call, _) = request(&listener).await;
+    let live = view(&mut client, session.id, goal).await;
+    let lease = live.record.checkpoint.attempt.unwrap().lease;
+    if !pause {
+        for _ in 0..2 {
+            reply(
+                &mut call,
+                &(delta(json!({"reasoning_content":"cut off"}), json!("length"))
+                    + "data: [DONE]\n\n"),
+            )
+            .await;
+            (call, _) = request(&listener).await;
+        }
+    }
+    let steer = "After resuming, add a chart.";
+    command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
+                session_id: session.id,
+                branch_id: session.active_branch,
+                lease,
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind: QueuedInputKind::Steering,
+                    text: steer.into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            }))),
+        )
+        .await,
+    );
+    let state = if pause {
+        submit(
+            &mut client,
+            &GoalRequest {
+                id: CommandId::new(),
+                session_id: session.id,
+                command: GoalUserCommand::Pause {
+                    target: GoalTarget {
+                        id: goal,
+                        revision: live.record.revision,
+                    },
+                },
+            },
+        )
+        .await;
+        drop(call);
+        GoalStatusKind::Paused
+    } else {
+        reply(
+            &mut call,
+            &(delta(json!({"reasoning_content":"cut off"}), json!("length")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        GoalStatusKind::Blocked
+    };
+    let held = await_status(&mut client, session.id, goal, state).await;
+    let stopped = get_run(&mut client, lease.run_id).await;
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let resume = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Resume {
+            target: GoalTarget {
+                id: goal,
+                revision: held.record.revision,
+            },
+            retry_item: None,
+        },
+    };
+    let later = "Also check the legend.";
+    let queue_goal = |goal_id| {
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueGoalInput {
+            session_id: session.id,
+            branch_id: session.active_branch,
+            goal_id,
+            input: QueuedInput {
+                id: NodeId::new(),
+                kind: QueuedInputKind::FollowUp,
+                text: later.into(),
+                expanded: None,
+                attachments: Vec::new(),
+            },
+        })))
+    };
+    let invalid = client.request(queue_goal(GoalId::new())).await;
+    assert!(matches!(invalid,Err(RuntimeError::Remote(e)) if e.code == ErrorCode::Conflict));
+    let chat_steer = "Spell out the project name.";
+    for (text, supersede) in [
+        (
+            "Before we resume, rename the project.",
+            Some(stopped.lease()),
+        ),
+        ("Explain the new name.", None),
+    ] {
+        let ServerResult::Branch(branch) = ask(
+            &mut client,
+            ClientAction::GetBranch {
+                branch_id: session.active_branch,
+            },
+        )
+        .await
+        else {
+            panic!()
+        };
+        let start = ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            expected_revision: branch.context_revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, text),
+            supersede,
+        })));
+        let accepted = command(ask(&mut client, start.clone()).await);
+        let side = receipt_run(&accepted);
+        assert_ne!(side.id, stopped.id);
+        assert_eq!(accepted, command(ask(&mut client, start).await));
+        let (mut response, body) = request(&listener).await;
+        assert!(body.to_string().contains(text));
+        assert!(!body.to_string().contains(steer));
+        assert!(!body.to_string().contains("smaller steps"));
+        assert_eq!(view(&mut client, session.id, goal).await, held);
+        let refused = client
+            .request(ClientAction::GoalCommand(Box::new(resume.clone())))
+            .await;
+        assert!(matches!(refused,Err(RuntimeError::Remote(e)) if e.code == ErrorCode::Conflict));
+        assert!(!body.to_string().contains(later));
+        if supersede.is_some() {
+            let steering =
+                ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
+                    session_id: session.id,
+                    branch_id: branch.id,
+                    lease: side.lease(),
+                    input: QueuedInput {
+                        id: NodeId::new(),
+                        kind: QueuedInputKind::Steering,
+                        text: chat_steer.into(),
+                        expanded: None,
+                        attachments: Vec::new(),
+                    },
+                })));
+            command(ask(&mut client, steering).await);
+            say(&mut response, "One suggestion.").await;
+            let (again, body) = request(&listener).await;
+            assert!(body.to_string().contains(chat_steer));
+            assert!(!body.to_string().contains(steer));
+            response = again;
+        }
+        say(&mut response, "Here is a better name.").await;
+        assert_eq!(
+            finished_run(&mut client, side.id).await.state,
+            RunState::Completed
+        );
+        assert_eq!(view(&mut client, session.id, goal).await, held);
+        if supersede.is_some() {
+            // Between ordinary prompts there is no run to queue against.
+            let queued = queue_goal(goal);
+            let accepted = command(ask(&mut client, queued.clone()).await);
+            assert_eq!(accepted, command(ask(&mut client, queued).await));
+        }
+    }
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    assert_eq!(view(&mut client, session.id, goal).await, held);
+    submit(&mut client, &resume).await;
+    let (mut next, body) = request(&listener).await;
+    assert!(body.to_string().contains("Here is a better name."));
+    assert_eq!(body.to_string().matches(steer).count(), 1);
+    if !pause {
+        assert!(body.to_string().contains("smaller steps"));
+    }
+    assert!(!body.to_string().contains(later));
+    say(&mut next, "I checked the chart.").await;
+    let (mut next, body) = request(&listener).await;
+    assert_eq!(body.to_string().matches(later).count(), 1);
+    assert_eq!(body.to_string().matches(steer).count(), 1);
+    say(&mut next, &completion("Confirmed the result.", &[])).await;
     await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
     daemon.stop().await;
 }

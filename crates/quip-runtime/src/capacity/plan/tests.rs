@@ -604,8 +604,8 @@ fn fallback_ceilings_follow_the_host_class() {
     };
     assert_eq!(conservative_fallback(mac(256), 1_048_576), 262_144);
     assert_eq!(conservative_fallback(mac(128), 1_048_576), 262_144);
-    assert_eq!(conservative_fallback(mac(127), 1_048_576), 131_072);
-    assert_eq!(conservative_fallback(mac(96), 1_048_576), 131_072);
+    assert_eq!(conservative_fallback(mac(127), 1_048_576), 262_144);
+    assert_eq!(conservative_fallback(mac(96), 1_048_576), 262_144);
     assert_eq!(
         conservative_fallback(FallbackHost::Mac { memory_bytes: None }, 1_048_576),
         131_072
@@ -721,7 +721,7 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
         Some(24_066)
     );
     assert_eq!(plan.receipt.state, "missing");
-    assert_eq!(plan.receipt.effective_context_tokens, Some(32_768));
+    assert_eq!(plan.receipt.effective_context_tokens, Some(131_072));
     let prediction = &plan.prediction;
     assert_eq!(prediction.quantization.as_deref(), Some("Q3_K_M"));
     assert_eq!(prediction.context_tokens, Some(184_320));
@@ -735,8 +735,8 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
     assert_eq!(prediction.error, None);
     assert_eq!(prediction.quantizations.len(), 2);
     assert_eq!(prediction.instance_options.len(), 2);
-    assert_eq!(plan.fallback.current, 32_768);
-    assert_eq!(plan.fallback.planned, 32_768);
+    assert_eq!(plan.fallback.current, 131_072);
+    assert_eq!(plan.fallback.planned, 131_072);
     assert!(plan.fallback.applies);
     assert_eq!(plan.duration.expected_seconds, 120);
     let text = plan.render();
@@ -751,9 +751,9 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
         "  - 2: unavailable: A second resident copy needs 17,220 MiB",
         "Duration: a probe stops the model for about 2 minutes, 80 seconds more if the \
          weights are read from disk, at most 20 minutes; --plan stops nothing",
-        "Fallback without a matching receipt: 32,768 tokens, which sets this profile's ceiling \
+        "Fallback without a matching receipt: 131,072 tokens, which sets this profile's ceiling \
          until a probe measures it.",
-        "  An engine start with these settings uses 32,768 tokens (conservative automatic \
+        "  An engine start with these settings uses 131,072 tokens (conservative automatic \
          limit; not measured on this host); the daemon applies changed settings when it starts.",
     ] {
         assert!(
@@ -2198,7 +2198,7 @@ fn a_plan_restores_an_earlier_measurement_of_its_profile() {
     assert_lines(
         &plan.render(),
         &[
-            "Fallback without a matching receipt: 32,768 tokens; the restored measurement sets \
+            "Fallback without a matching receipt: 262,144 tokens; the restored measurement sets \
            this profile's ceiling.",
         ],
     );
@@ -2259,21 +2259,21 @@ fn a_plan_names_the_provisional_ceiling_of_a_measurement_on_fewer_gpus() {
     let settings = llama_settings();
     let one = facts_listing(&[FIRST]);
     let two = facts_listing(&[FIRST, crate::capacity::host::gpu::tests::SECOND]);
-    let measured = receipt_on(&settings, &one, &qualified_gpu(24_066), 184_320);
+    let measured = receipt_on(&settings, &one, &qualified_gpu(24_066), 327_680);
     write_receipt(directory.path(), &measured).unwrap();
     write_report(directory.path(), &report_for(&measured, &one)).unwrap();
-    let fallback = "Fallback without a matching receipt: 32,768 tokens; a measurement on 1 GPU \
+    let fallback = "Fallback without a matching receipt: 262,144 tokens; a measurement on 1 GPU \
                     sets a provisional ceiling until a probe measures these GPUs.";
     let provisional = "A measurement on 1 GPU from 2025-12-10 sets a provisional ceiling of \
-                       184,320 tokens until a probe measures the GPUs this profile uses.";
+                       327,680 tokens until a probe measures the GPUs this profile uses.";
 
     let plan = build(&settings, &two, &listed_4090s(false), directory.path());
     assert_eq!(plan.receipt.state, "stale");
-    assert_eq!(plan.receipt.effective_context_tokens, Some(184_320));
+    assert_eq!(plan.receipt.effective_context_tokens, Some(327_680));
     assert!(
         plan.receipt
             .explanation
-            .starts_with("The saved measurement of 184,320 tokens from 2025-12-10 is for another host or profile: "),
+            .starts_with("The saved measurement of 327,680 tokens from 2025-12-10 is for another host or profile: "),
         "{}",
         plan.receipt.explanation
     );
@@ -2304,7 +2304,7 @@ fn a_plan_names_the_provisional_ceiling_of_a_measurement_on_fewer_gpus() {
     std::fs::remove_file(receipt_path(directory.path(), &measured.profile)).unwrap();
     let plan = build(&settings, &two, &listed_4090s(false), directory.path());
     assert_eq!(plan.receipt.state, "missing");
-    assert_eq!(plan.receipt.effective_context_tokens, Some(184_320));
+    assert_eq!(plan.receipt.effective_context_tokens, Some(327_680));
     assert_eq!(
         plan.receipt.explanation,
         format!("No saved receipt for this host and profile. {provisional}")
@@ -2376,7 +2376,7 @@ fn a_plan_names_a_carried_over_or_restored_measurement_in_place_of_a_stale_recei
     assert_lines(
         &plan.render(),
         &[
-            "Fallback without a matching receipt: 32,768 tokens; the carried-over measurement \
+            "Fallback without a matching receipt: 131,072 tokens; the carried-over measurement \
            sets this profile's ceiling.",
         ],
     );
@@ -2409,7 +2409,7 @@ fn a_plan_names_a_carried_over_or_restored_measurement_in_place_of_a_stale_recei
     assert_lines(
         &plan.render(),
         &[
-            "Fallback without a matching receipt: 32,768 tokens; the restored measurement sets \
+            "Fallback without a matching receipt: 262,144 tokens; the restored measurement sets \
            this profile's ceiling.",
         ],
     );

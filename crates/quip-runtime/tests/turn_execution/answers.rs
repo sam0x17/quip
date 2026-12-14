@@ -1469,6 +1469,109 @@ async fn blocked_goal_gets_an_answer_run_and_reevaluates() {
     daemon.stop().await;
 }
 
+#[tokio::test]
+async fn a_cancelled_goals_successor_waits_for_the_roots_mail_answer() {
+    successor_after_answer(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_a_goal_during_a_borrowed_answer_releases_its_stopped_run() {
+    successor_after_answer(true).await;
+}
+
+async fn successor_after_answer(borrow: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let goal = create_goal(&mut client, root.id).await;
+    for _ in 0..3 {
+        let (mut call, _) = request(&listener).await;
+        if borrow {
+            reply(
+                &mut call,
+                &(delta(json!({"content":"partial"}), json!("length")) + "data: [DONE]\n\n"),
+            )
+            .await;
+        } else {
+            say(&mut call, "Still reviewing.").await;
+        }
+    }
+    let blocked = goal_at(&mut client, root.id, goal, GoalStatusKind::Blocked).await;
+    let stopped = if borrow {
+        let run = active_run(&mut client, root.id).await;
+        assert_eq!(run.state, RunState::Blocked);
+        Some(run.id)
+    } else {
+        None
+    };
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    if let Some(id) = stopped {
+        assert_eq!(active_run(&mut client, root.id).await.id, id);
+    }
+    let next = GoalRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command: GoalUserCommand::Queue {
+            spec: GoalSpec {
+                objective: "Check the second fixture.".into(),
+                criteria: vec![],
+            },
+        },
+    };
+    let next_id = GoalId(next.id.0);
+    goals::submit(&mut client, &next).await;
+    goals::submit(
+        &mut client,
+        &GoalRequest {
+            id: CommandId::new(),
+            session_id: root.id,
+            command: GoalUserCommand::Cancel {
+                target: GoalTarget {
+                    id: goal,
+                    revision: blocked.record.revision,
+                },
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        goal_view(&mut client, root.id, next_id).await.record.slot,
+        GoalSlot::Queued
+    );
+    say(&mut call, "The value is 42.").await;
+    if let Some(id) = stopped {
+        bounded(async {
+            while get_run(&mut client, id).await.state != RunState::Cancelled {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+    let (_call, body) = request(&listener).await;
+    assert!(
+        text(&body).contains("Check the second fixture."),
+        "{}",
+        text(&body)
+    );
+    assert_eq!(
+        goal_view(&mut client, root.id, next_id).await.record.slot,
+        GoalSlot::Active
+    );
+    daemon.stop().await;
+}
+
 /// Escape on the answer run of a root whose goal is blocked ends that run:
 /// no stray paused run is left, the goal stays blocked, and the next
 /// question gets its own answer run.

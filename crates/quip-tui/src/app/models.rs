@@ -1020,8 +1020,7 @@ impl App {
         // One row at 120 columns and two at 80. Why the daemon chose the
         // ceiling stays in `/model`, `/session` and `/settings`.
         self.notice(format!(
-            "Context ceiling: {} tokens, a conservative default until /probe measures it. A \
-             longer chat compacts next turn.",
+            "Context ceiling: {} tokens. Longer chats compact on the next turn.",
             grouped(limit)
         ));
     }

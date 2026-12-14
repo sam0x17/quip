@@ -142,7 +142,7 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
         worker.handle(Action::QueueInput {
             session_id: id,
             branch_id: branch.id,
-            lease: RunLease { run_id: RunId::new(), epoch: 1 },
+            target: QueueTarget::Run(RunLease { run_id: RunId::new(), epoch: 1 }),
             kind: QueuedInputKind::FollowUp,
             text: original.clone(),
             attachments: vec![file],
@@ -153,6 +153,119 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
         assert!(matches!(rx.recv().await, Some(Update::Error {draft:Some(draft), ..}) if draft == original));
         server.await.unwrap();
     }).await.unwrap();
+}
+
+/// The first input queued for a goal with no live turn must show up
+/// even if the last poll cached an empty queue. Losing the receipt still
+/// retries the original command through a subsequent busy response.
+#[tokio::test]
+async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follow_up() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let session_id = chat.id;
+        let branch_id = branch.id;
+        let goal_id = GoalId::new();
+        let text = "Check the rendering";
+        let mut client = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        client.updates = updates;
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        client.input_queue = Some((branch_id, Vec::new()));
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let first = read_request(&mut stream).await;
+            let ClientAction::Execute(sent) = first.action else {
+                panic!("expected a mutation")
+            };
+            let Command::QueueGoalInput {
+                goal_id: recipient,
+                input,
+                ..
+            } = &sent.command
+            else {
+                panic!("expected goal input")
+            };
+            assert_eq!(*recipient, goal_id);
+            assert_eq!(input.kind, QueuedInputKind::FollowUp);
+            assert_eq!(input.text, text);
+            drop(stream);
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            for attempt in 1..=2 {
+                let retry = read_request(&mut stream).await;
+                assert!(
+                    matches!(&retry.action, ClientAction::Execute(command) if command == &sent)
+                );
+                let result = if attempt == 1 {
+                    Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        "execution queue is full",
+                    ))
+                } else {
+                    Ok(command_receipt(&sent, CommandResult::QueuedInput(input.id)))
+                };
+                reply_result(&mut stream, &retry, result).await;
+            }
+            let mut read_queue = false;
+            loop {
+                let query = read_request(&mut stream).await;
+                let result = match query.action {
+                    ClientAction::GetSession { .. } => ServerResult::Session(chat.clone()),
+                    ClientAction::GetBranch { .. } => ServerResult::Branch(branch.clone()),
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    ClientAction::GetQueuedInputs {
+                        branch_id: requested,
+                        ..
+                    } => {
+                        assert_eq!(requested, branch_id);
+                        read_queue = true;
+                        ServerResult::QueuedInputs(vec![QueuedInputPreview {
+                            kind: input.kind,
+                            preview: text.into(),
+                        }])
+                    }
+                    ClientAction::GetMailboxSummary { .. } => {
+                        reply(
+                            &mut stream,
+                            &query,
+                            ServerResult::MailboxSummary(Box::default()),
+                        )
+                        .await;
+                        assert!(read_queue);
+                        break;
+                    }
+                    _ => panic!("unexpected read {:?}", query.action),
+                };
+                reply(&mut stream, &query, result).await;
+            }
+        });
+        client
+            .handle(Action::QueueInput {
+                session_id,
+                branch_id,
+                target: QueueTarget::Goal(goal_id),
+                kind: QueuedInputKind::FollowUp,
+                text: text.into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert!(client.pending.is_some());
+            assert!(matches!(received.recv().await, Some(Update::Status(_))));
+            client.finish_pending().await.unwrap();
+        }
+        assert!(client.pending.is_none());
+        assert!(matches!(received.recv().await, Some(Update::Accepted)));
+        assert!(
+            matches!(received.recv().await, Some(Update::InputQueue { branch_id: shown, items })
+            if shown == branch_id && items.len() == 1 && items[0].preview == text)
+        );
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -837,6 +950,7 @@ async fn goal_edit_reuses_the_same_request_and_criteria_after_lost_receipt() {
                 &mut stream,
                 &query,
                 ServerResult::Goal(Some(Box::new(GoalView {
+                    stopped_chat_turn: None,
                     record: GoalRecord {
                         id: goal_id,
                         session_id,
@@ -974,6 +1088,7 @@ async fn goal_busy_rejection_returns_the_unchanged_draft() {
 /// The status a running goal answers with at `revision`.
 fn running_goal(goal_id: GoalId, session_id: SessionId, revision: u64) -> ServerResult {
     ServerResult::Goal(Some(Box::new(GoalView {
+        stopped_chat_turn: None,
         record: GoalRecord {
             id: goal_id,
             session_id,
@@ -1001,6 +1116,146 @@ fn running_goal(goal_id: GoalId, session_id: SessionId, revision: u64) -> Server
     })))
 }
 
+#[tokio::test]
+async fn an_unseen_chat_turn_cannot_be_replaced_by_goal_resume() {
+    let (_directory, paths, listener) = fixture();
+    let (chat, _) = session();
+    let session_id = chat.id;
+    let id = GoalId::new();
+    let server = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let read = read_request(&mut stream).await;
+        let ServerResult::Goal(Some(mut held)) = running_goal(id, session_id, 3) else {
+            unreachable!()
+        };
+        held.record.checkpoint.status = GoalStatusKind::Blocked;
+        held.stopped_chat_turn = Some(RunLease {
+            run_id: RunId::new(),
+            epoch: 2,
+        });
+        reply(&mut stream, &read, ServerResult::Goal(Some(held))).await;
+    });
+    let mut client = worker(paths);
+    client.attached = Some(chat);
+    let (updates, mut received) = mpsc::channel(2);
+    client.updates = updates;
+    client
+        .handle(Action::Goal {
+            session_id,
+            action: goal::Action::Change(Some(id), goal::Change::Resume(None, None)),
+            draft: "/goal resume".into(),
+        })
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(
+        matches!(received.recv().await,Some(Update::Error {draft:Some(draft),message})
+        if message.contains("turn changed") && draft=="/goal resume")
+    );
+    assert!(client.pending.is_none());
+}
+
+#[tokio::test]
+async fn resume_commands_distinguish_a_stopped_chat_turn_from_its_held_goal() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for ordinary in [true,false] {
+            let (_directory, paths, listener) = fixture();
+            let (chat,_) = session();
+            let session_id = chat.id;
+            let goal = GoalId::new();
+            let lease = RunLease { run_id: RunId::new(), epoch: 3 };
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let read = read_request(&mut stream).await;
+                assert!(matches!(read.action,ClientAction::GetGoal { goal_id:Some(id),.. } if id==goal));
+                let ServerResult::Goal(Some(mut held))=running_goal(goal,session_id,3) else { unreachable!() };
+                held.record.checkpoint.status = GoalStatusKind::Paused;
+                held.stopped_chat_turn = Some(lease);
+                reply(&mut stream,&read, ServerResult::Goal(Some(held))).await;
+                let submitted = read_request(&mut stream).await;
+                if ordinary {
+                    assert!(matches!(&submitted.action,ClientAction::ResumeTurn(cmd)
+                        if matches!(cmd.command,Command::ResumeRun {run_id, expected_epoch}
+                            if run_id == lease.run_id && expected_epoch == lease.epoch)));
+                } else {
+                    assert!(matches!(&submitted.action, ClientAction::GoalCommand(cmd)
+                        if matches!(cmd.command,GoalUserCommand::ResumeAfterChat {target, lease: seen, ..}
+                            if seen == lease && target.id == goal && target.revision == 3)));
+                }
+                reply_result(&mut stream, &submitted, Err(ProtocolError::new(ErrorCode::Conflict,"turn changed"))).await;
+            });
+            let mut client = worker(paths);
+            let (updates, _rx) = mpsc::channel(8);
+            client.updates = updates;
+            client.attached = Some(chat);
+            client.handle(Action::Goal {
+                session_id,
+                action: goal::Action::Change(Some(goal), if ordinary {
+                    goal::Change::ResumeRun(lease)
+                } else { goal::Change::Resume(None,Some(lease)) }),
+                draft: if ordinary {"/run-resume"} else {"/goal resume"}.into(),
+            }).await.unwrap();
+            server.await.unwrap();
+            assert!(client.pending.is_none());
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_goal_start_notice_identifies_reopened_and_immediately_promoted_work_only() {
+    tokio::time::timeout(Duration::from_secs(10),async {
+        for (reopen,promoted) in [(true,true),(false,true),(false,false)] {
+            let (_directory,paths,listener) = fixture();
+            let (chat,_) = session();
+            let session_id = chat.id;
+            let previous = GoalId::new();
+            let server = tokio::spawn(async move {
+                let (socket,_) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                if reopen {
+                    let query = read_request(&mut stream).await;
+                    assert!(matches!(query.action,ClientAction::GetGoal{goal_id:Some(id),..} if id==previous));
+                    let ServerResult::Goal(Some(mut old))=running_goal(previous,session_id,5) else { unreachable!() };
+                    old.record.slot = GoalSlot::History;
+                    old.record.checkpoint.status = GoalStatusKind::Complete;
+                    reply(&mut stream,&query,ServerResult::Goal(Some(old))).await;
+                }
+                let request=read_request(&mut stream).await;
+                let ClientAction::GoalCommand(command)=&request.action else {panic!("expected goal command")};
+                let id=if reopen {previous} else {GoalId(command.id.0)};
+                reply(&mut stream,&request,ServerResult::GoalCommand(GoalOperationOutcome{
+                    command_id:command.id,first_event:10,last_event:11,
+                })).await;
+                if !reopen {
+                    let read=read_request(&mut stream).await;
+                    assert!(matches!(read.action,ClientAction::GetGoalCard{session_id:owner} if owner==session_id));
+                    reply(&mut stream,&read,ServerResult::GoalCard(Some(GoalCard{
+                        id:Some(if promoted {id} else {previous}),
+                        status:GoalStatusKind::Running,
+                        objective:"Active".into(),blocked_on:None,
+                    }))).await;
+                }
+                id
+            });
+            let mut worker=worker(paths);
+            let (updates,mut rx)=mpsc::channel(8);
+            worker.attached=Some(chat);
+            worker.updates=updates;
+            let command=if reopen {format!("reopen {previous}")} else {"queue later".to_string()};
+            worker.handle(Action::Goal{
+                session_id,action:goal::Action::parse(&command).unwrap(),draft:format!("/goal {command}"),
+            }).await.unwrap();
+            let updates=drain(&mut rx);
+            assert_eq!(updates.iter().filter(|u| matches!(u,Update::GoalStarted(..))).count(),usize::from(promoted));
+            let target=server.await.unwrap();
+            if promoted {
+                assert!(updates.iter().any(|u| matches!(u,Update::GoalStarted(owner,id) if *owner==session_id && *id==target)));
+            }
+            assert!(matches!(updates.last(),Some(Update::GoalNotice(_))));
+        }
+    }).await.unwrap();
+}
+
 fn goal_changed() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::Conflict,
@@ -1020,6 +1275,10 @@ async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
             let (session, _) = session();
             let session_id = session.id;
             let goal_id = GoalId::new();
+            let working = running_run(&session);
+            let mut stopped = working.clone();
+            stopped.state = RunState::Paused;
+            stopped.pause_requested = true;
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);
@@ -1068,6 +1327,26 @@ async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
                     )
                     .await;
                 }
+                let card = read_request(&mut stream).await;
+                assert!(matches!(
+                    card.action,
+                    ClientAction::GetGoalCard { session_id: owner } if owner == session_id
+                ));
+                let goal = (word == "pause").then(|| GoalCard {
+                    id: Some(goal_id),
+                    objective: "Keep going".into(),
+                    status: GoalStatusKind::Paused,
+                    blocked_on: None,
+                });
+                reply(&mut stream, &card, ServerResult::GoalCard(goal)).await;
+                if word == "pause" {
+                    let run = read_request(&mut stream).await;
+                    assert!(matches!(run.action, ClientAction::GetActiveRun { .. }));
+                    reply(&mut stream, &run, ServerResult::ActiveRun(Some(stopped))).await;
+                    let preview = read_request(&mut stream).await;
+                    assert!(matches!(preview.action, ClientAction::GetTurnPreview { .. }));
+                    reply(&mut stream, &preview, ServerResult::TurnPreview(None)).await;
+                }
                 sent
             });
 
@@ -1075,6 +1354,13 @@ async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
             let mut worker = worker(paths);
             worker.attached = Some(session);
             worker.updates = updates;
+            worker.run = (word == "pause").then_some(working);
+            worker.goal_card = Some(Some(GoalCard {
+                id: Some(goal_id),
+                objective: "Keep going".into(),
+                status: GoalStatusKind::Running,
+                blocked_on: None,
+            }));
             worker
                 .handle(Action::Goal {
                     session_id,
@@ -1084,6 +1370,16 @@ async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
                 .await
                 .unwrap();
             assert!(worker.pending.is_none());
+            // The notice unlocks Enter. At this point the card must
+            // already route it as a chat message.
+            let Some(Update::GoalCard { session_id: owner, goal }) = received.recv().await else {
+                panic!("the editor was released before the goal card changed");
+            };
+            assert_eq!(owner, session_id);
+            assert_eq!(goal.map(|card| card.status), (word == "pause").then_some(GoalStatusKind::Paused));
+            if word == "pause" {
+                assert!(matches!(received.recv().await, Some(Update::Run(Some(run))) if run.state == RunState::Paused));
+            }
             let notice = format!("Goal {verb} ({goal_id}).");
             assert!(
                 matches!(received.recv().await, Some(Update::GoalNotice(message)) if message == notice)
@@ -4800,10 +5096,10 @@ fn queue(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
     move |session, branch| Action::QueueInput {
         session_id: session.id,
         branch_id: branch.id,
-        lease: RunLease {
+        target: QueueTarget::Run(RunLease {
             run_id: RunId::new(),
             epoch: 1,
-        },
+        }),
         kind: QueuedInputKind::Steering,
         text: typed.into(),
         attachments: Vec::new(),
@@ -8281,6 +8577,7 @@ mod latest_tests;
 /// order.
 #[derive(Default)]
 struct DirectoryDaemon {
+    waiting_trust: Option<ProjectTrustView>,
     chats: Vec<(Session, Branch)>,
     ephemeral: Vec<SessionId>,
     refusals: VecDeque<ProtocolError>,
@@ -8396,6 +8693,12 @@ impl DirectoryDaemon {
                     .flatten()
                     .collect(),
             )),
+            ClientAction::GetProjectTrust { session_id } => self
+                .waiting_trust
+                .as_ref()
+                .filter(|view| view.session_id == *session_id)
+                .map(|view| ServerResult::ProjectTrust(Box::new(view.clone())))
+                .ok_or_else(missing),
             ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(self.goal.clone())),
             ClientAction::GetActiveRun { session_id } => Ok(ServerResult::ActiveRun(
                 self.runs
@@ -8481,6 +8784,7 @@ impl DirectoryDaemon {
                 if let Command::RefreshSessionEnvironment {
                     session_id,
                     environment,
+                    cwd,
                     ..
                 } = &command.command
                 {
@@ -8489,6 +8793,12 @@ impl DirectoryDaemon {
                         .iter_mut()
                         .find(|(session, _)| session.id == *session_id)
                         .ok_or_else(missing)?;
+                    if let Some(cwd) = cwd {
+                        session.cwd.clone_from(cwd);
+                        if let Some(binding) = session.binding.as_mut() {
+                            binding.cwd_override = None;
+                        }
+                    }
                     session.metadata_revision += 1;
                     session.environment = Some(*environment);
                     session.binding = Some(SessionBinding {
@@ -10032,6 +10342,176 @@ async fn env_compares_the_chats_snapshot_with_this_process_by_count() {
     })
     .await
     .unwrap();
+}
+
+fn move_action(chat: &Session, path: std::path::PathBuf) -> Action {
+    Action::Move {
+        session_id: chat.id,
+        revision: chat.metadata_revision,
+        path,
+        draft: "/move my project".into(),
+    }
+}
+
+#[tokio::test]
+async fn moving_a_chat_keeps_its_snapshot_and_reopens_the_destination_under_normal_trust() {
+    let mut case = directory_case(false).await;
+    let mut chat = case.worker.attached.clone().unwrap();
+    let snapshot = EnvironmentId::new();
+    chat.environment = Some(snapshot);
+    case.worker.attached = Some(chat.clone());
+    case.daemon.lock().unwrap().chats[1].0 = chat.clone();
+    let destination = case._directory.path().join("my project");
+    std::fs::create_dir(&destination).unwrap();
+    let link = case._directory.path().join("alias");
+    std::os::unix::fs::symlink(&destination, &link).unwrap();
+    let target = canonical(&destination);
+    case.worker.handle(move_action(&chat, link)).await.unwrap();
+    let updates = drain(&mut case.updates);
+    let seen = drain_seen(&mut case.seen);
+    assert!(
+        matches!(&refreshes(&seen)[..], [(_,Command::RefreshSessionEnvironment {
+        session_id, environment, expected_revision, cwd:Some(cwd),descendants:false
+    })] if *session_id==chat.id && *environment==snapshot && *expected_revision==chat.metadata_revision && cwd==&target)
+    );
+    assert!(seen.iter().any(
+        |action| matches!(action,ClientAction::GetProjectTrust{session_id} if *session_id==chat.id)
+    ));
+    assert!(
+        !seen
+            .iter()
+            .any(|action| matches!(action, ClientAction::SetProjectTrust(_)))
+    );
+    let moved = shown(&updates).unwrap();
+    assert_eq!(moved.id, chat.id);
+    assert_eq!(moved.active_branch, chat.active_branch);
+    assert_eq!(moved.environment, Some(snapshot));
+    assert_eq!(moved.cwd, target);
+    assert!(refreshed_status(&updates).unwrap().contains(&target));
+    assert_eq!(case.snapshots(), 0);
+    assert_eq!(case.daemon.lock().unwrap().chats[0].0, case.gone);
+    assert!(case.worker.pending.is_none());
+}
+
+#[tokio::test]
+async fn a_move_notice_waits_for_the_destinations_trust_question() {
+    let mut case = directory_case(false).await;
+    let mut chat = case.worker.attached.clone().unwrap();
+    chat.environment = Some(EnvironmentId::new());
+    case.worker.attached = Some(chat.clone());
+    let destination = case._directory.path().to_owned();
+    let target = canonical(&destination);
+    let ServerResult::ProjectTrust(mut view) = quiet_trust(chat.id) else {
+        unreachable!()
+    };
+    view.root.clone_from(&target);
+    view.prompt = Some(TrustPromptReason::FirstSeen);
+    view.folder.trusted = false;
+    view.effective_trusted = false;
+    let digest = view.manifest_digest.clone();
+    {
+        let mut daemon = case.daemon.lock().unwrap();
+        daemon.chats[1].0 = chat.clone();
+        daemon.waiting_trust = Some(*view);
+        daemon.live_run = true;
+    }
+    case.worker
+        .handle(move_action(&chat, destination))
+        .await
+        .unwrap();
+    let updates = drain(&mut case.updates);
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, Update::TrustQuestion { .. }))
+    );
+    assert!(shown(&updates).is_none() && refreshed_status(&updates).is_none());
+    case.worker
+        .handle(Action::TrustCancel {
+            session_id: chat.id,
+            digest,
+        })
+        .await
+        .unwrap();
+    let updates = drain(&mut case.updates);
+    assert_eq!(shown(&updates).unwrap().cwd, target);
+    let message = refreshed_status(&updates).expect("move confirmation after trust");
+    assert!(message.contains(&target) && message.contains("current turn"));
+    assert!(
+        !drain_seen(&mut case.seen)
+            .iter()
+            .any(|a| matches!(a, ClientAction::SetProjectTrust(_)))
+    );
+    case.worker.attach(chat.id).await.unwrap();
+    assert!(refreshed_status(&drain(&mut case.updates)).is_none());
+}
+
+#[tokio::test]
+async fn a_move_cannot_redirect_an_agent_out_of_its_assigned_workspace() {
+    let mut case = directory_case(false).await;
+    let mut chat = case.worker.attached.clone().unwrap();
+    chat.parent_id = Some(case.gone.id);
+    chat.root_id = case.gone.id;
+    chat.environment = Some(EnvironmentId::new());
+    case.worker.attached = Some(chat.clone());
+    case.worker
+        .handle(move_action(&chat, case._directory.path().to_owned()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&drain(&mut case.updates)[..], [Update::Error {message,draft:Some(draft)}] if message.contains("agent") && draft=="/move my project")
+    );
+    assert!(drain_seen(&mut case.seen).is_empty());
+    assert_eq!(case.worker.attached, Some(chat));
+}
+
+#[tokio::test]
+async fn moving_to_the_same_or_an_unusable_directory_writes_nothing() {
+    let mut case = directory_case(false).await;
+    let chat = case.worker.attached.clone().unwrap();
+    let file = case._directory.path().join("file");
+    std::fs::write(&file, "data").unwrap();
+    case.worker
+        .handle(move_action(&chat, case.here.clone().into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&drain(&mut case.updates)[..], [Update::MoveUnchanged(text)] if text.contains("already"))
+    );
+    for path in [file, case._directory.path().join("not here")] {
+        case.worker.handle(move_action(&chat, path)).await.unwrap();
+        let updates = drain(&mut case.updates);
+        assert!(matches!(updates.first(), Some(Update::Error { .. })));
+    }
+    assert!(drain_seen(&mut case.seen).is_empty());
+    assert_eq!(case.worker.attached, Some(chat));
+}
+
+#[tokio::test]
+async fn move_does_not_replace_a_newer_binding_or_discard_the_old_snapshot() {
+    let mut case = directory_case(false).await;
+    let mut chat = case.worker.attached.clone().unwrap();
+    let store = EnvironmentStore::open(&case.worker.paths.state).unwrap();
+    let snapshot = store.capture_current().unwrap();
+    chat.environment = Some(snapshot);
+    case.worker.attached = Some(chat.clone());
+    case.daemon
+        .lock()
+        .unwrap()
+        .refusals
+        .push_back(ProtocolError::new(ErrorCode::Conflict, "chat changed"));
+    case.worker
+        .handle(move_action(&chat, case._directory.path().to_owned()))
+        .await
+        .unwrap();
+    let updates = drain(&mut case.updates);
+    assert!(
+        matches!(updates.last(),Some(Update::Error {draft:Some(text),..}) if text=="/move my project")
+    );
+    assert_eq!(refreshes(&drain_seen(&mut case.seen)).len(), 1);
+    assert!(store.load(snapshot).is_ok());
+    assert_eq!(case.worker.attached, Some(chat));
+    assert!(case.worker.pending.is_none());
 }
 
 #[tokio::test]

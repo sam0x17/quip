@@ -146,6 +146,79 @@ async fn a_goal_that_needs_the_shell_waits_for_it_and_resumes_when_it_is_granted
     daemon.stop().await;
 }
 
+/// A grant cannot take over the ordinary turn, even on startup when
+/// that turn has no executor. Completing it must recheck the grant
+/// without another settings edit or a manual goal resume.
+#[tokio::test]
+async fn a_grant_waits_for_the_paused_chat_turn_to_finish_across_restart() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, NO_SHELL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let goal = create(&mut client, &session).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, &needs_shell()).await;
+    let held = blocked(&mut client, &session, goal, NEEDS_SHELL).await;
+
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat branch");
+    };
+    let chat = prompt(&session, branch.context_revision);
+    let turn = receipt_run(&command(
+        ask(&mut client, ClientAction::StartTurn(Box::new(chat))).await,
+    ));
+    let (call, _) = request(&listener).await;
+    ask(
+        &mut client,
+        ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
+            lease: turn.lease(),
+        }))),
+    )
+    .await;
+    let stopped = finished_run(&mut client, turn.id).await;
+    assert_eq!(stopped.state, RunState::Paused);
+    drop(call);
+    daemon.stop().await;
+
+    set_permissions(&store, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let current = view(&mut client, session.id, goal).await;
+    assert_eq!(current.record, held.record);
+    assert_eq!(current.stopped_chat_turn, Some(stopped.lease()));
+    let resume = CommandRequest::new(Command::ResumeRun {
+        run_id: turn.id,
+        expected_epoch: stopped.epoch,
+    });
+    let resumed_turn = receipt_run(&command(
+        ask(&mut client, ClientAction::ResumeTurn(Box::new(resume))).await,
+    ));
+    assert_eq!(resumed_turn.id, turn.id);
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(
+        view(&mut client, session.id, goal).await.record,
+        held.record
+    );
+    say(&mut call, "Here is the requested output.").await;
+
+    let (mut call, body) = resumed(&listener).await;
+    assert!(advertised(&body, "bash"));
+    assert_eq!(
+        finished_run(&mut client, turn.id).await.state,
+        RunState::Completed
+    );
+    say(&mut call, &completion(&[])).await;
+    complete(&mut client, &session, goal).await;
+    daemon.stop().await;
+}
+
 /// A model that never names what it needs blocks on everything the
 /// settings keep from it, where it would otherwise stall.
 #[tokio::test]

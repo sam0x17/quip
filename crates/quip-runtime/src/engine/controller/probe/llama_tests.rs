@@ -218,7 +218,7 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     };
     let lease = state.join("managed-llama");
     // Without a receipt, the shipped default context.
-    assert_eq!(staged(&lease), "ctx-size = 32768\npredict = 4096");
+    assert_eq!(staged(&lease), "ctx-size = 131072\npredict = 16384");
     let first = engine(&mut client, EngineCommand::Status).await;
     assert_eq!(first.backend, EngineBackend::LlamaCpp);
     assert!(first.process_id.is_some());
@@ -272,7 +272,7 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     script.release();
     let run = finished(&mut client).await;
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
-    assert_eq!(run.before.unwrap().context_tokens, 32_768);
+    assert_eq!(run.before.unwrap().context_tokens, 131_072);
     assert_eq!(run.after.as_ref().unwrap().context_tokens, 184_320);
     assert_eq!(run.after.unwrap().instances, 1);
     assert_eq!(staged(&lease), "ctx-size = 184320\npredict = 23040");
@@ -298,7 +298,7 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
             event.before.as_ref().unwrap().context_tokens,
             event.after.context_tokens
         ),
-        (32_768, 184_320)
+        (131_072, 184_320)
     );
 
     // The launch with the next receipt fails once.
@@ -810,7 +810,7 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
                 if launch == 0 {
                     assert_eq!(
                         staged(generation.parent().unwrap()),
-                        "ctx-size = 32768\npredict = 4096"
+                        "ctx-size = 131072\npredict = 16384"
                     );
                 }
                 Ok(engine)
@@ -881,7 +881,7 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
     })
     .await;
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
-    assert_eq!(run.before.unwrap().context_tokens, 32_768);
+    assert_eq!(run.before.unwrap().context_tokens, 131_072);
     assert_eq!(run.after.unwrap().context_tokens, 184_320);
     assert_eq!(script.trigger(), Some(ProbeTrigger::Automatic));
     assert_eq!(staged(&lease), "ctx-size = 184320\npredict = 23040");

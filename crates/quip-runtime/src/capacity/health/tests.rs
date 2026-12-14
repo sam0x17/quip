@@ -76,7 +76,7 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
         health.cap_notice.as_deref(),
         Some(
             "Capacity errors at 430,000 tokens (2 in 24 h); the measured ceiling may be too high \
-             for current memory use. Run /probe or choose a lower ceiling in /model."
+             for current memory use. Choose a lower ceiling in /model."
         )
     );
     // A larger failing prompt never raises the cap.
@@ -85,7 +85,7 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
     assert_eq!(
         monitor.status().unwrap().cap_notice.unwrap(),
         "Capacity errors at 430,000 tokens (3 in 24 h); the measured ceiling may be too high \
-         for current memory use. Run /probe or choose a lower ceiling in /model."
+         for current memory use. Choose a lower ceiling in /model."
     );
 
     // The record holds sizes and kinds only, owner-only.

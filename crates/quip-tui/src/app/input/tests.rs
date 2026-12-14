@@ -700,6 +700,70 @@ fn goal_chat(status: quip_types::GoalStatusKind) -> App {
 }
 
 #[test]
+fn rename_from_the_menu_or_with_a_name_only_changes_the_current_goals_chat() {
+    use crate::network::Update;
+    use quip_types::GoalStatusKind::{Blocked, Running};
+    let enter = plain(KeyCode::Enter);
+    for state in [Running, Blocked] {
+        let mut app = goal_chat(state);
+        if state == Blocked {
+            app.run.as_mut().unwrap().state = quip_types::RunState::Blocked;
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        let original_run = app.run.clone();
+        let original_goal = app.goal.clone();
+        for (input, expected) in [
+            ("/ren", "Dialog title"),
+            ("/rename New title", "New title"),
+            ("/name Alias title", "Alias title"),
+        ] {
+            for ch in input.chars() {
+                app.key(plain(KeyCode::Char(ch)), &tx);
+            }
+            if input == "/ren" {
+                assert!(document(&mut app).contains("[name] — Rename the current chat"));
+                app.key(enter, &tx);
+                assert!(document(&mut app).contains("Rename this chat"));
+                assert!(rx.try_recv().is_err());
+                app.event(Event::Paste(expected.into()), &tx);
+            }
+            app.key(enter, &tx);
+            let Ok(Action::Rename {
+                mut session, name, ..
+            }) = rx.try_recv()
+            else {
+                panic!("expected a rename for {input}");
+            };
+            assert_eq!(Some(&session), app.session.as_ref());
+            assert_eq!(name, expected);
+            session.name = name;
+            session.metadata_revision += 1;
+            app.update(Update::Renamed(session));
+            app.update(Update::Accepted);
+            assert_eq!(app.session.as_ref().unwrap().name, expected);
+            assert_eq!(app.run, original_run);
+            assert_eq!(app.goal, original_goal);
+            assert!(rx.try_recv().is_err());
+        }
+        app.editor.set_text("/name").unwrap();
+        app.key(enter, &tx);
+        assert!(app.status.contains("Alias title"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn rename_before_attachment_leaves_the_draft_in_place() {
+    let mut app = App::default();
+    let (tx, mut rx) = mpsc::channel(1);
+    app.editor.set_text("/rename Keep me").unwrap();
+    app.key(plain(KeyCode::Enter), &tx);
+    assert!(app.status.contains("Open a chat"));
+    assert_eq!(app.editor.text(), "/rename Keep me");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn clear_pauses_a_working_goal_once_without_clearing_or_exiting() {
     use quip_types::GoalStatusKind::{Running, Waiting};
     for (state, press) in [(Running, ctrl('c')), (Waiting, function(2))] {
@@ -725,6 +789,65 @@ fn clear_pauses_a_working_goal_once_without_clearing_or_exiting() {
 }
 
 #[test]
+fn enter_steers_the_active_work_even_between_goal_attempts() {
+    use crate::network::QueueTarget;
+    use quip_types::GoalStatusKind::{Blocked, Paused, Running, Waiting};
+    for status in [Running, Waiting, Paused, Blocked] {
+        for working in [true, false] {
+            for follow_up in [true, false] {
+                let mut app = goal_chat(status);
+                let id = app.displayed_goal_id().unwrap();
+                let lease = app.run.as_ref().unwrap().lease();
+                if !working {
+                    app.run = None;
+                }
+                let (tx, mut rx) = mpsc::channel(1);
+                app.editor.set_text("consider this").unwrap();
+                let modifiers = if follow_up {
+                    KeyModifiers::ALT
+                } else {
+                    KeyModifiers::NONE
+                };
+                assert!(!app.key(key(KeyCode::Enter, modifiers), &tx));
+                let action = rx.try_recv().unwrap();
+                if !working && !follow_up && matches!(status, Paused | Blocked) {
+                    assert!(matches!(
+                        action,
+                        Action::Submit {
+                            supersede: None,
+                            ..
+                        }
+                    ));
+                } else {
+                    let expected = if working && matches!(status, Paused | Blocked) {
+                        QueueTarget::Run(lease)
+                    } else {
+                        QueueTarget::Goal(id)
+                    };
+                    let Action::QueueInput {
+                        target, kind, text, ..
+                    } = action
+                    else {
+                        panic!("expected queued input")
+                    };
+                    assert_eq!(target, expected);
+                    assert_eq!(
+                        kind,
+                        if follow_up {
+                            QueuedInputKind::FollowUp
+                        } else {
+                            QueuedInputKind::Steering
+                        }
+                    );
+                    assert_eq!(text, "consider this");
+                }
+                assert!(app.editor.is_empty() && rx.try_recv().is_err());
+            }
+        }
+    }
+}
+
+#[test]
 fn goal_controls_do_not_confuse_a_blocked_goal_with_a_standalone_run() {
     use crate::goal::{Action as GoalAction, Change};
     use quip_types::GoalStatusKind;
@@ -733,12 +856,14 @@ fn goal_controls_do_not_confuse_a_blocked_goal_with_a_standalone_run() {
     let (tx, mut rx) = mpsc::channel(4);
     app.editor.set_text("keep this draft").unwrap();
     assert!(!app.key(plain(KeyCode::Enter), &tx));
-    assert!(app.status.contains("/goal resume"), "{}", app.status);
-    assert_eq!(app.editor.text(), "keep this draft");
-    assert!(rx.try_recv().is_err());
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::Submit { text, supersede:Some(lease), .. })
+        if text == "keep this draft" && lease == app.run.as_ref().unwrap().lease())
+    );
+    assert!(app.editor.is_empty());
     let shown = app.goal.as_ref().unwrap().id.unwrap();
     for (text, name) in [
-        ("/run-resume", "resume"),
+        ("/run-resume", "run"),
         ("/goal resume", "resume"),
         ("/goal pause", "pause"),
         ("/goal cancel", "cancel"),
@@ -756,7 +881,8 @@ fn goal_controls_do_not_confuse_a_blocked_goal_with_a_standalone_run() {
         assert_eq!(target, shown);
         assert!(matches!(
             (name, change),
-            ("resume", Change::Resume(None))
+            ("run", Change::ResumeRun(_))
+                | ("resume", Change::Resume(None, Some(_)))
                 | ("pause", Change::Pause)
                 | ("cancel", Change::Cancel)
         ));
@@ -775,23 +901,48 @@ fn goal_controls_do_not_confuse_a_blocked_goal_with_a_standalone_run() {
 #[test]
 fn clear_while_starting_a_goal_pauses_only_the_accepted_goal() {
     use crate::network::Update;
-    let mut app = attached();
-    let (tx, mut rx) = mpsc::channel(4);
-    let session = app.session.as_ref().unwrap().id;
     let goal = quip_types::GoalId::new();
-    app.editor.set_text("/goal finish the fixture").unwrap();
+    for command in [
+        "/goal finish the fixture",
+        "/goal queue finish the fixture",
+        &format!("/goal reopen {goal}"),
+    ] {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session = app.session.as_ref().unwrap().id;
+        app.editor.set_text(command).unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+        app.editor.set_text("keep me").unwrap();
+        assert!(!app.key(ctrl('c'), &tx));
+        app.update(Update::GoalStarted(session, goal));
+        app.follow_pause(&tx);
+        assert!(rx.try_recv().is_err());
+        app.update(Update::GoalNotice("Goal started".into()));
+        app.follow_pause(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+        action: crate::goal::Action::Change(Some(id), crate::goal::Change::Pause), ..
+    }) if id == goal));
+        assert_eq!(app.editor.text(), "keep me");
+    }
+}
+
+#[test]
+fn clear_during_queue_keeps_targeting_the_current_active_goal() {
+    use crate::network::Update;
+    let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+    let active = app.displayed_goal_id().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("/goal queue later").unwrap();
     app.key(plain(KeyCode::Enter), &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
     app.editor.set_text("keep me").unwrap();
     assert!(!app.key(ctrl('c'), &tx));
-    app.update(Update::GoalStarted(session, goal));
-    app.follow_pause(&tx);
-    assert!(rx.try_recv().is_err());
-    app.update(Update::GoalNotice("Goal started".into()));
+    app.update(Update::GoalNotice("Goal added to the queue".into()));
     app.follow_pause(&tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Goal {
         action: crate::goal::Action::Change(Some(id), crate::goal::Change::Pause), ..
-    }) if id == goal));
+    }) if id == active));
     assert_eq!(app.editor.text(), "keep me");
 }
 

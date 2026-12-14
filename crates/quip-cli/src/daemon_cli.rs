@@ -184,8 +184,8 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
 fn rollback_notice(settings: &Settings) -> Option<String> {
     let capacity = &settings.capacity;
     let mut commands = Vec::new();
-    if !capacity.auto_probe.is_prompt() {
-        commands.push("`quip settings set capacity.auto_probe prompt`");
+    if capacity.auto_probe != quip_types::AutoProbe::Off {
+        commands.push("`quip settings set capacity.auto_probe off`");
     }
     if capacity.allow_partial_offload {
         commands.push("`quip settings set capacity.allow_partial_offload false`");
@@ -512,11 +512,11 @@ mod tests {
             "settings.toml has a [capacity] table, which builds from before the table refuse \
              to read. If the restored registration runs such a build, its daemon will not \
              start until the table is gone; running `quip settings set capacity.auto_probe \
-             prompt` removes it."
+             off` removes it."
         );
         settings.capacity.allow_partial_offload = true;
         assert!(rollback_notice(&settings).unwrap().ends_with(
-            "running `quip settings set capacity.auto_probe prompt` and `quip settings set \
+            "running `quip settings set capacity.auto_probe off` and `quip settings set \
              capacity.allow_partial_offload false` removes it."
         ));
         // A GPU choice alone is refused by builds from before that key too.

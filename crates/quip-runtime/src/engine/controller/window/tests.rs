@@ -17,6 +17,11 @@ use crate::{
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, sync::atomic::AtomicUsize};
 
+// The fixture uses the default weights and either one or two 24 GiB cards.
+// Keep explicit expectations for ordinary admission across a switch and rollback.
+const SINGLE_CONTEXT: u64 = 131_072;
+const SPLIT_CONTEXT: u64 = 262_144;
+
 struct Fixture {
     _root: tempfile::TempDir,
     paths: RuntimePaths,
@@ -174,7 +179,16 @@ impl Fixture {
                     assert_eq!(config.output_tokens, FULL_CONTEXT_OUTPUT);
                     assert_eq!(config.kv_cache, crate::capacity::elastic::KvCache::Q8);
                 } else {
-                    assert_eq!(config.context_tokens, context_tokens.unwrap_or(32_768));
+                    let cards = config.gpu_reading.as_ref().unwrap().selection.launched();
+                    let automatic = match cards.len() {
+                        1 => SINGLE_CONTEXT,
+                        2 => SPLIT_CONTEXT,
+                        _ => panic!("expected one or two fixture GPUs"),
+                    };
+                    assert_eq!(
+                        u64::from(config.context_tokens),
+                        context_tokens.map_or(automatic, u64::from)
+                    );
                     assert_eq!(config.output_tokens, 2048);
                     assert_eq!(config.kv_cache, crate::capacity::elastic::KvCache::F16);
                 }
@@ -266,7 +280,7 @@ async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
     let before = capacity::read_applied(&fixture.paths.state)
         .unwrap()
         .unwrap();
-    let first = ready(fixture.request(false), 32_768).await;
+    let first = ready(fixture.request(false), SINGLE_CONTEXT).await;
     let full = fixture.request(true);
     bounded(fixture.routes.wanted()).await;
     assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
@@ -284,12 +298,15 @@ async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
         "flash-attn = on\nmmproj-offload = off\nbatch-size = 1920\nubatch-size = 640\n"
     ));
     assert_eq!(fixture.routes.local_activity(), (0, 1));
-    assert_eq!(fixture.routes.capacity().capacity.limit, 32_768);
+    assert_eq!(fixture.routes.capacity().capacity.limit, SINGLE_CONTEXT);
     let mut policy = quip_store::AgentPolicy::new(fixture.model.clone());
     fixture.routes.child_grants(&mut policy, None);
     assert!(matches!(
         policy.context_grants,
-        Some(quip_store::ContextGrantTable::Ready { full: 32_768, .. })
+        Some(quip_store::ContextGrantTable::Ready {
+            full: SINGLE_CONTEXT,
+            ..
+        })
     ));
     assert_eq!(
         capacity::read_applied(&fixture.paths.state).unwrap(),
@@ -299,7 +316,7 @@ async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
     assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
     drop(long);
     fixture.swap().await.unwrap();
-    let ordinary = ready(next, 32_768).await;
+    let ordinary = ready(next, SINGLE_CONTEXT).await;
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
     last.abort();
     assert!(matches!(last.await, Err(error) if error.is_cancelled()));
@@ -350,7 +367,7 @@ async fn cancellation_or_an_expired_report_leaves_the_running_router_alone() {
     ));
     assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
     assert_eq!(fixture.routes.local_activity(), (0, 0));
-    drop(ready(fixture.request(false), 32_768).await);
+    drop(ready(fixture.request(false), SINGLE_CONTEXT).await);
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
     fixture.stop().await;
 }
@@ -364,7 +381,7 @@ async fn failed_full_window_launch_reopens_the_ordinary_queue() {
     let next = fixture.request(false);
     assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
     assert!(matches!(bounded(full).await.unwrap(), Routing::Blocked(_)));
-    drop(ready(next, 32_768).await);
+    drop(ready(next, SINGLE_CONTEXT).await);
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
     fixture.stop().await;
 }
@@ -449,7 +466,7 @@ async fn unexpected_temporary_exit_restores_the_regular_router_before_waking_the
     assert!(!next.is_finished());
     drop(long);
     fixture.swap().await.unwrap();
-    drop(ready(next, 32_768).await);
+    drop(ready(next, SINGLE_CONTEXT).await);
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
     fixture.stop().await;
 }
@@ -473,7 +490,7 @@ async fn cancelling_during_full_launch_releases_the_unclaimed_route() {
     assert!(matches!(result.unwrap(), SwapEnd::WindowChanged));
     assert_eq!(fixture.routes.local_activity(), (0, 0));
     fixture.swap().await.unwrap();
-    drop(ready(fixture.request(false), 32_768).await);
+    drop(ready(fixture.request(false), SINGLE_CONTEXT).await);
     fixture.stop().await;
 }
 
@@ -497,7 +514,7 @@ async fn a_stuck_temporary_worker_cannot_block_the_queue_after_its_lease_ends() 
             fixture.swap().await.unwrap(),
             SwapEnd::WindowChanged
         ));
-        drop(ready(next, 32_768).await);
+        drop(ready(next, SINGLE_CONTEXT).await);
         assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
         fixture.stop().await;
     }
@@ -577,7 +594,7 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
             drop(long);
         }
     }
-    drop(ready(normal, 32_768).await);
+    drop(ready(normal, SINGLE_CONTEXT).await);
     assert_eq!(routes.requested_activity(), (0, 0));
     fixture.stop().await;
 }
@@ -695,7 +712,7 @@ async fn a_stop_during_a_gpu_launch_or_rollback_never_publishes_the_router() {
                 .unwrap();
             assert_eq!(status.gpus.len(), 2);
             assert!(!fixture.controller.needs_relaunch());
-            drop(ready(fixture.request(false), 32_768).await);
+            drop(ready(fixture.request(false), SPLIT_CONTEXT).await);
         }
         fixture.stop().await;
     }
@@ -785,7 +802,7 @@ async fn an_old_gpu_ticket_is_revoked_without_blocking_a_new_generation() {
         .await
         .unwrap();
     assert!(!fixture.routes.stop_would_interrupt());
-    drop(ready(fixture.request(false), 32_768).await);
+    drop(ready(fixture.request(false), SPLIT_CONTEXT).await);
     let retry = fixture
         .routes
         .routing(session, None, false, &fixture.model, None);
@@ -849,7 +866,17 @@ async fn a_request_boundary_probe_preserves_gpu_tickets_after_a_switch_or_rollba
             .expect("the ticket survives the probe");
         assert!(!later.is_finished());
         drop((ticket, resumed));
-        drop(ready(later, 32_768).await);
+        drop(
+            ready(
+                later,
+                if rollback {
+                    SINGLE_CONTEXT
+                } else {
+                    SPLIT_CONTEXT
+                },
+            )
+            .await,
+        );
         routes.set_owners(0);
         assert!(!routes.stop_would_interrupt());
         fixture.stop().await;
@@ -927,7 +954,7 @@ async fn a_saved_change_waits_for_idle_and_revalidates_the_next_full_request() {
     let mut fixture = Fixture::start_on(None, true).await;
     let before = fixture.status().await;
     assert_eq!(before.gpus.len(), 1);
-    let busy = ready(fixture.request(false), 32_768).await;
+    let busy = ready(fixture.request(false), SINGLE_CONTEXT).await;
     let long = fixture.request(true);
     bounded(fixture.routes.wanted()).await;
     fixture.choose(None).await;
@@ -1038,7 +1065,7 @@ async fn a_gpu_waiter_releases_its_assignment_and_keeps_priority_over_the_window
         fixture.swap().await.unwrap(),
         SwapEnd::GpusChanged
     ));
-    let resumed = ready(retry, 32_768).await;
+    let resumed = ready(retry, SPLIT_CONTEXT).await;
     drop(ticket);
     assert!(!next.is_finished());
     assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
@@ -1105,7 +1132,7 @@ async fn a_superseded_switch_revokes_waiters_if_the_previous_router_cannot_start
         .command(&fixture.paths, EngineCommand::Start)
         .await
         .unwrap();
-    drop(ready(fixture.request(false), 32_768).await);
+    drop(ready(fixture.request(false), SINGLE_CONTEXT).await);
     assert!(matches!(
         bounded(routes.routing(session, None, false, &fixture.model, None)).await,
         Routing::Blocked(_)

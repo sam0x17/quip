@@ -287,7 +287,7 @@ fn resume_rows_show_mail_badges() {
     let screen = screen(&mut app);
     let chat = row(&screen, "Parent chat");
     assert!(
-        screen[chat].contains("2 held messages · 1 open question · 4 "),
+        screen[chat].contains("2 held messages · 1 open question · /project with spaces 4 "),
         "{}",
         screen.join("\n")
     );

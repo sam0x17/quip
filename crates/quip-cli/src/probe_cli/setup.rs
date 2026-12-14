@@ -1,11 +1,5 @@
-//! The probe `quip setup` runs once the daemon it activated runs, and the
-//! offer to remove pins earlier setups wrote (design section 7.1).
-//!
-//! Setup measures only when the profile has no matching measurement or
-//! `--reprobe` asks, so an identical rerun sends nothing to the daemon it
-//! kept. Nothing here fails setup: a probe that cannot start, is cancelled
-//! or fails leaves the conservative limit, and setup says how to measure
-//! later.
+//! Optional capacity measurement for `quip setup --reprobe`. Ordinary
+//! setup keeps existing settings and starts no measurement.
 
 use super::*;
 
@@ -60,20 +54,12 @@ where
         return Ok(SetupCapacity::Unmanaged);
     };
     if !choice.reprobe && matches!(view.lookup, ReceiptLookup::Matched(_)) {
-        output.plain(&format!(
-            "Context: {}. Run `quip probe` to measure again.",
-            view.ceiling()
-        ))?;
         return Ok(SetupCapacity::Measured);
     }
-    let later = format!(
-        "Quip uses {} until this hardware is measured; run `quip probe` to measure it.",
-        view.ceiling()
-    );
-    if choice.skip {
-        output.plain(&format!("Skipped the capacity probe. {later}"))?;
+    if choice.skip || !choice.reprobe {
         return Ok(SetupCapacity::Skipped);
     }
+    let later = format!("Quip uses {}.", view.ceiling());
     let connected = tokio::select! {
         biased;
         connected = connect() => connected,
@@ -114,10 +100,7 @@ where
                         )
                     },
                 );
-                output.plain(&format!(
-                    "Quip keeps {kept} until this hardware is measured; run `quip probe` to \
-                     measure it."
-                ))?;
+                output.plain(&format!("Quip keeps {kept}."))?;
             }
             if let Some(proposal) = run.and_then(|run| run.proposal.as_deref()) {
                 output.plain(proposal)?;
@@ -242,7 +225,7 @@ pub(crate) async fn after_setup(paths: &RuntimePaths, choice: SetupProbe, mut in
     )
     .await;
     match measured {
-        Ok(SetupCapacity::Measured | SetupCapacity::Ended) => {}
+        Ok(SetupCapacity::Ended) => {}
         Ok(_) => return,
         Err(error) => {
             eprintln!("Notice: could not show the probe: {error}");

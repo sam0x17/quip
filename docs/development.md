@@ -718,7 +718,7 @@ mode at the instance count that will run, saving applies that measurement
 as a receipt without probing again, and the rows keep reading that run's
 report. Otherwise choosing the mode asks first, as a count does:
 `SSD-backed embeddings has no measurement at this instance count. Quip uses
-262,144 until it is measured (up to 45 minutes with retries).` with **Apply and probe**, **Apply** and **Cancel**, and a save that
+262,144 until it is measured (up to 45 minutes with retries).` with **Apply** selected, **Apply and probe** and **Cancel**, and a save that
 leaves the new mode at the fallback says so: `SSD-backed embeddings has no
 measurement that applies, so Quip uses 262,144 tokens until a probe measures
 it.` The probe
@@ -796,12 +796,10 @@ as `Context ceiling 589,824 tokens (measured 2026-12-09, probe v1); requested
 automatic. 1 instance (recommended 1).` The effective ceiling is the smallest
 of the model limit, the backend's launch limit, a context pin, and a capacity
 measurement for this host. Without a matching measurement, an automatic
-managed context uses the conservative fallback: 262,144 tokens on a Mac with
-128 GiB of memory or more, 131,072 on a smaller Mac and 32,768 on Linux. The
-check is then a notice that names `quip probe`, as it is for a stale
-measurement, with the facts that changed, one below the minimum, an
-unreadable one, or a last probe that was deferred, failed, cancelled or
-interrupted. A context pin or an external endpoint uses its configured limit.
+managed context uses the hardware estimate below. Doctor explains stale,
+unreadable and missing measurements and the last probe outcome. By default
+it leaves the decision to measure to the user. A pin or external endpoint
+keeps its configured limit subject to the applicable bounds.
 The check ends with the memory mode, such as `Model memory: Resident.` With
 managed oMLX in resident mode, it suggests SSD-backed embeddings when memory
 limits the resident ceiling, or when another instance fits only with them,
@@ -968,40 +966,25 @@ automatic:
   existing file keeps its count as a pin, which ignores a receipt measured
   with another count. Remove the line to make the count automatic; earlier
   builds read a missing count as one instance.
-- Managed oMLX `context_tokens`: a context pin from 16,384 tokens to the
-  model's limit. Without it, a matching receipt's ceiling applies, or else
-  262,144 tokens with 128 GiB of unified memory or more and 131,072 below.
-  Earlier builds launched an unmeasured Mac at the model's 1,048,576 tokens,
-  which a 128 GiB Mac cannot hold; after this change a chat above the
-  fallback compacts at its next turn until `quip probe` measures the Mac.
-  To get a larger context back, run `quip probe` (or `/probe` in a chat):
-  the engine then uses the largest context that held. Under the default
-  `auto_probe = "prompt"` Quip offers the probe and never starts it itself.
-  `quip update` says so after it activates a build whose daemon runs such a
-  context, and offers the probe at a terminal unless `quip engine stop`
-  stopped the engine. The automatic update that a terminal chat starts runs
-  in the background and says nothing, and an update from an earlier build
-  runs that build's update code, so the terminal chat says it instead: once
-  for each such ceiling, and not again for a new reason, when it finds the
-  relaunched daemon at its next refresh, it names the ceiling, the compaction
-  of longer chats and `/probe`. A chat it starts on or attaches at such a
-  ceiling is left to the capacity banner, when it is offered, the footer and
-  `/model`, which also gives the daemon's reason, unless the chat's last
-  request already passed its compaction point, as `/probe` reckons it, so that
-  its next turn compacts it; with automatic compaction off it is not told.
-  Other clients, such as print mode, do not. A pin keeps the old limit. Each
-  launch writes the ceiling as every alias's `max_context_window` and the
-  sampling default, with an output limit of an eighth of it, at most the
-  model's 32,768 tokens; chat requests use the same limit for the chat's
-  ceiling. The 131,072-token fallback below 128 GiB therefore allows 16,384
-  output tokens rather than 32,768, as any ceiling below 262,144 does. Builds
-  before this one refuse a managed oMLX file that sets it, so remove the line
-  before rolling back to one.
-- Managed llama.cpp `context_tokens`: without it, a matching receipt sets the
-  router's `ctx-size`, up to the model limit, and without one the shipped
-  default of 32,768 tokens applies.
+- Managed oMLX `context_tokens` accepts a pin from 16,384 tokens to the
+  model's limit. Automatic sizing uses a matching measurement first.
+  Otherwise the planner reserves 16 GiB and 5% of unified memory, subtracts
+  the resident footprint for every instance and accounts for concurrent
+  context memory. SSD-backed embeddings have a smaller resident footprint.
+  One instance on a 96 GiB or larger Mac normally starts at 262,144 tokens.
+  Unknown memory falls back to 131,072. Other workloads still affect live
+  admission. Each alias uses the resolved window with at most one eighth
+  for output, capped at 32,768. Longer chats may compact at the next turn.
+- Managed llama.cpp `context_tokens` controls the router's `ctx-size`.
+  Without a pin or applicable measurement, the estimate uses the installed
+  tier, reserved VRAM and the selected GPUs. For one card it includes
+  the projector and a margin on the space left after weights. Multiple
+  cards use the planned layer split. The automatic estimate rounds down
+  to a standard window of 262,144, 131,072, 65,536 or 32,768 tokens. With
+  no inventory the default is 32,768. The daemon still checks free memory
+  when loading. A matching measurement can raise or lower the estimate.
 - Managed llama.cpp `output_tokens`: without it, `predict` is an eighth of the
-  launched context, at most 32,768 tokens, so 4,096 at the default context,
+  launched context, at most 32,768 tokens, so 16,384 at 131,072 tokens,
   and each request asks for at most an eighth of the chat's ceiling. A pin
   sets `predict` when it is below the launched context, and otherwise the
   derived value does. It also caps every request at the pin or an eighth of
@@ -1294,7 +1277,7 @@ too, so remove it, or set it to `all`, before rolling back to one of them.
 the `quip settings set` commands that return each key to its default, which
 removes the table. `quip settings set` changes every key:
 
-- `auto_probe = "prompt" | "idle" | "off"`, default `"prompt"`. Under
+- `auto_probe = "prompt" | "idle" | "off"`, default `"off"`. Under
   `prompt` a missing or stale receipt is said in doctor, `quip status`, the
   update notice and a TUI banner once per daemon generation, and nothing
   runs without you. Under `idle` the daemon also starts a full probe with
@@ -1456,14 +1439,13 @@ The prediction does not change any limit.
   by Quip's own loaded worker counts as free, because a probe stops it first;
   other compute processes' memory does not. It always plans one instance with
   one inference slot and says why.
-- The conservative fallback is 262,144 tokens on a Mac with 128 GiB or more,
-  131,072 on a smaller Mac, 32,768 on Linux and the configured value for an
-  external endpoint. An automatic profile without a matching receipt
-  launches with it, and the plan says which ceiling it sets now.
+- The fallback follows the selected hardware and model. A pin or applicable
+  measurement takes precedence. The plan reports which ceiling applies.
+  External endpoints retain their configured value.
 
 The runtime library has a capacity probe and the parts it measures with, and
 the daemon runs it when a client asks through the protocol's `capacity`
-action (below), as `quip probe` and `quip setup` do:
+action (below), as `quip probe` and `quip setup --reprobe` do.
 
 - Probe engines. A probe takes the managed engine's lease, so it can run only
   while the production engine is stopped, and stages each engine generation
@@ -2141,14 +2123,9 @@ On systemd, once the service starts applying or restoring an update, retry
 with `quip update --wait` without `--from-binary`. Quip keeps the queued
 approval, digest and launcher until that transaction finishes.
 
-When the activated daemon runs an automatic context without a measurement,
-`quip update` prints the conservative ceiling and the compaction it causes on
-standard error after the JSON status. At a terminal it then offers `quip
-probe`, whose lines go to standard error unless standard output is a
-terminal, so a redirected status stays JSON. The update's exit status stays
-0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
-it offers no probe and says why. Automatic updates print nothing; the
-terminal chat names the ceiling instead.
+Updates never prompt for a measurement or start a probe. Users who have
+enabled capacity notices still see the current limit after a manual
+update. Automatic updates stay quiet.
 
 ### Explicit service migration on Linux
 
@@ -3837,36 +3814,16 @@ is not sandboxed.
 On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 `quip setup` prepares the pinned oMLX environment and starts the owned Quip
 daemon. It installs Lightpanda when enabled. It ends with `Quip is ready`
-only when the engine can start with the daemon. When `quip engine stop` left
-the intent at `inhibited-v1`, the engine stays stopped, setup runs no probe,
-and it ends with ``Quip is installed. The inference engine is stopped (quip
-engine stop). Run `quip engine start` to use it, then `quip probe` to measure
-this hardware.`` An intent file it cannot read ends setup with the error and
-`quip doctor`.
+only when the engine can start with the daemon. If `quip engine stop` left
+the engine inhibited, setup leaves it stopped and names `quip engine start`.
 
-Once the daemon it activated runs, setup measures the hardware unless a
-capacity measurement of this host and profile already applies. Then it prints
-``Context: 589,824 tokens (measured 2026-12-09, probe v1). Run `quip probe` to
-measure again.`` and asks the daemon for nothing, so an identical rerun keeps
-the daemon and its process. Otherwise it asks the daemon for a full probe
-that starts once no turn runs and no inference is active, and shows its
-progress on standard error as `quip probe` does. Ctrl-C cancels the probe
-alone: setup still ends normally, with the conservative limit and `quip probe`
-to measure later; a second Ctrl-C stops waiting while the daemon finishes
-the cancel. A press while setup still connects starts no probe, and one
-while it asks the daemon to start cancels the probe as soon as it runs.
-A probe the daemon refuses or that fails leaves setup successful
-with the same advice. `--skip-probe` starts no probe and says which limit
-applies until one runs, and `--reprobe` measures even when a measurement
-applies. When a measurement applies and the saved settings keep a pin an
-earlier setup wrote (a managed llama.cpp `context_tokens` of 8,192 or 32,768
-or one equal to the measurement, or a Mac's `instances = 1` when the
-measurement recommends more), setup names it and asks at a terminal whether
-to remove it through the settings transaction, retrying a busy daemon as
-`quip probe --unpin --yes` does. Ctrl-C at the question answers no, and
-Ctrl-C during the retry stops it with nothing changed; setup still ends
-normally. Elsewhere it prints `quip probe --unpin` at a terminal, or `quip
-probe --unpin --yes`.
+Setup preserves existing measurements and pins. It loads the model on
+demand. The compatibility flag `--skip-probe` selects this default.
+Use `quip setup --reprobe` for an explicit measurement after activation.
+It starts at idle and reports progress on standard error. Ctrl-C cancels
+the probe and a second press stops waiting for cancellation. Setup still
+succeeds if the measurement fails. After an explicit measurement, you can
+remove an old setup pin at the prompt or with `quip probe --unpin`.
 
 `quip setup --model qwen4-standard` chooses that model for activation. A rerun
 uses the saved model and verifies existing files. If the default model
@@ -7341,12 +7298,28 @@ share one configured retry count across transient and length failures.
 Use `/goal resume` if a goal stops after both retries or an earlier
 build left it blocked at the output limit. The same command works after
 the daemon restarts. A tool with an unknown outcome still needs review.
-On a paused or blocked goal, the terminal also routes `/run-resume`
-through the goal controller.
+While the goal is running or waiting, Enter sends guidance for its
+next model request, including between attempts. Alt+Enter queues a
+follow-up for the end of a response. Both stay with the goal across
+restarts. Cancelling or replacing it leaves undelivered messages
+available to edit with Alt+Up.
+
+While the goal is paused or blocked, Enter starts ordinary conversation
+in the same chat. Alt+Enter can still leave a follow-up for the goal.
+During an ordinary turn, both keys address that turn. Earlier guidance
+for the goal waits until you resume it. Let the current turn finish or
+pause it before resuming the goal. If the ordinary turn is stopped,
+`/run-resume` continues that turn and `/goal resume` ends it and returns
+to the goal. With no separate turn, `/run-resume` also resumes the goal.
+A failed tool with an uncertain outcome still requires `/reconcile`.
 
 The first successful goal creation advances the journal to schema 3 and saves
-a verified backup of the previous schema. Use a schema 3 binary when rolling
-back a daemon that has accepted a goal.
+a verified backup of the previous schema. Queuing input for a goal or
+starting a separate chat turn while a goal is held takes schema 20,
+also with a verified backup. The same step protects older queued input
+when the active goal changes. It assigns the existing goal's messages
+to that goal before any other turn can take them. Once the journal
+takes this step, use a build supporting schema 20 or later for recovery.
 
 ### Coordinated agents and agent mail
 
@@ -8678,6 +8651,15 @@ Ghostty, GNOME Terminal, Windows Terminal), Option in iTerm2, and Fn in
 Terminal.app, whose View ▸ Allow Mouse Reporting also turns reporting off. A
 terminal without mouse reporting keeps its own selection.
 
+`/move` sets the current saved chat's directory to Quip's launch folder.
+A path after the command may be absolute, relative to that launch folder,
+or start with `~/`. Spaces are accepted. The destination must resolve to
+an existing directory. The command preserves the environment snapshot,
+clears any temporary directory override and rechecks project trust. It
+leaves files and other chats in place. A running turn finishes in its
+original directory. Delegated agents keep their assigned workspaces.
+A folder trust question delays confirmation until the chat reopens.
+
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
 the last assistant reply on the active branch, including its full stored text.
@@ -8844,10 +8826,10 @@ the client sends the same command again, with
 status. Enter while the pause is still being requested keeps the draft, with
 `The turn is still pausing. Your draft is preserved.` as the status.
 
-`/run-resume` continues the stopped turn instead, and it is the only way on
-for the turns Enter does not replace: a goal's, a blocked one, such as a turn
-whose model request failed, one on another branch, one answering agent mail,
-and one with a tool call that has not settled. A command stopped while it ran
+`/run-resume` continues a stopped turn. A paused or blocked goal also
+allows ordinary chat as described above. A blocked standalone turn, a
+turn on another branch, a turn answering agent mail or one with an
+unsettled tool call cannot be replaced. A command stopped while it ran
 is such a call. Enter in a persistent root chat keeps the draft and points
 to `/reconcile` when a tool in the unfinished turn has an unknown outcome.
 Check what happened, record it with `/reconcile [tool-id] succeeded|failed`,
@@ -9537,8 +9519,8 @@ the chat on the main terminal screen. The flag wins over the setting.
 A change to rows that have scrolled into scrollback, such as Ctrl+O
 or Ctrl+T on a long chat, and a terminal resize clear the screen and
 scrollback and print the whole chat again. The resume picker opens on that screen
-before entering the default fullscreen chat. `quip resume` opens the All view
-when another project has a running or waiting chat. Use Tab to switch scopes.
+before entering the default fullscreen chat. `quip resume` opens All immediately.
+Inside a chat, `/resume` opens Current Folder. Tab switches scopes.
 
 Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager
 takes the editor's place, below the working row. Like any command, it is

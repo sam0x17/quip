@@ -1860,6 +1860,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::AppendNode { session_id, .. }
             | Command::SetTreeLabel { session_id, .. }
             | Command::QueueInput { session_id, .. }
+            | Command::QueueGoalInput { session_id, .. }
             | Command::TakeQueuedInputs { session_id, .. }
             | Command::NavigateTree { session_id, .. }
             | Command::SetChatTools { session_id, .. } => Some(*session_id),

@@ -383,7 +383,7 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
     let note = engine_note(&paths, &saved.settings, &engine, &host);
     assert_eq!(
         note,
-        "capacity.gpus: the engine switches to GPU 1 (GPU-f3a81c52…) when it is next idle; until a probe measures this choice the context is 32,768 tokens."
+        "capacity.gpus: the engine switches to GPU 1 (GPU-f3a81c52…) when it is next idle. Quip uses a context of 131,072 tokens."
     );
     let target =
         CapacityTarget::for_installation_on(&saved.settings, &paths.config, &host, &engine.gpus)

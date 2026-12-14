@@ -188,6 +188,14 @@ pub enum Command {
         lease: RunLease,
         input: QueuedInput,
     },
+    /// Address input to this goal, even between attempts. This never
+    /// starts a turn or changes the goal's state.
+    QueueGoalInput {
+        session_id: SessionId,
+        branch_id: BranchId,
+        goal_id: GoalId,
+        input: QueuedInput,
+    },
     /// Take every input queued on the branch, all or none: refused with
     /// [`QUEUED_INPUTS_TOO_LARGE`] when they would not fit `max_bytes`.
     TakeQueuedInputs {
@@ -301,6 +309,7 @@ impl Command {
             Self::BeginGoalContinuation { .. } => "begin_goal_continuation",
             Self::BeginTurn { .. } => "begin_turn",
             Self::QueueInput { .. } => "queue_input",
+            Self::QueueGoalInput { .. } => "queue_goal_input",
             Self::TakeQueuedInputs { .. } => "take_queued_inputs",
             Self::SetRunState { .. } => "set_run_state",
             Self::RequestRunPause { .. } => "request_run_pause",

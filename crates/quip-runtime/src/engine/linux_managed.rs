@@ -1162,7 +1162,7 @@ mod tests {
         );
 
         // Without a receipt, the shipped default context.
-        assert_eq!(stage(&plan), "ctx-size = 32768\npredict = 4096");
+        assert_eq!(stage(&plan), "ctx-size = 131072\npredict = 16384");
         measure(&plan, 184_320);
         assert_eq!(stage(&plan), "ctx-size = 184320\npredict = 23040");
         measure(&plan, 524_288);
@@ -1446,12 +1446,12 @@ mod tests {
         assert!(split.starts_with(&format!("{prefix} preset:")), "{split}");
         assert!(split.ends_with(" gpus:2-01d2998b"), "{split}");
         assert!(!split.contains(&legacy.backend_revision), "{split}");
-        assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 32_768);
+        assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 262_144);
         // Nor is it the legacy GPU's.
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
         let (target, _) = plan.probe_target().await.unwrap();
         assert_eq!(target.profile, legacy);
-        assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 32_768);
+        assert_eq!(plan.next_capacity(&plan.state_dir).await.limit, 131_072);
     }
 
     /// When `nvidia-smi` cannot list the GPUs of a host that lists several,
@@ -1610,9 +1610,9 @@ mod tests {
 
         // One GPU, measured: nothing names it, and nothing else is written.
         let plan = on_gpus(plan, &[FIRST]);
-        let single = measure_on(&plan, 184_320);
+        let single = measure_on(&plan, 327_680);
         let (capacity, applied) = launch(&plan);
-        assert_eq!(capacity.limit, 184_320);
+        assert_eq!(capacity.limit, 327_680);
         assert!(capacity.gpu_labels.is_empty());
         assert!(applied.gpus.is_empty());
         assert!(
@@ -1626,11 +1626,11 @@ mod tests {
         // The second card, both checked: a floor, and the receipt stays.
         let plan = on_gpus(plan, &[FIRST, SECOND]);
         let (capacity, applied) = launch(&plan);
-        assert_eq!(capacity.limit, 184_320);
+        assert_eq!(capacity.limit, 327_680);
         assert_eq!(
             capacity.floor,
             Some(SubsetFloor {
-                tokens: 184_320,
+                tokens: 327_680,
                 measured_at_ms: MEASURED_AT,
                 gpus: 1
             })
@@ -1659,13 +1659,13 @@ mod tests {
         // The new card unchecked: the measurement carries over, which the
         // daemon's resolution without a launch shows but does not write.
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
-        assert_eq!(plan.resolve(&state).limit, 184_320);
+        assert_eq!(plan.resolve(&state).limit, 327_680);
         assert_eq!(
             read_receipt(&state, &single.profile),
             ReceiptLookup::Matched(single.clone())
         );
         let (capacity, applied) = launch(&plan);
-        assert_eq!(capacity.limit, 184_320);
+        assert_eq!(capacity.limit, 327_680);
         assert_eq!(capacity.cause(), "measured on 2026-12-09");
         assert!(applied.receipt_digest.is_some());
         assert_eq!(
@@ -1682,7 +1682,7 @@ mod tests {
         choose(&store, None);
         assert_eq!(
             launch(&plan).0.floor.map(|floor| floor.tokens),
-            Some(184_320)
+            Some(327_680)
         );
         measure_on(&plan, 765_952);
         let (capacity, _) = launch(&plan);
@@ -1691,7 +1691,7 @@ mod tests {
 
         // Unchecked and checked again: each is restored without a probe.
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
-        assert_eq!(launch(&plan).0.limit, 184_320);
+        assert_eq!(launch(&plan).0.limit, 327_680);
         assert_eq!(
             current_method(&plan),
             "fixture probe (restored from the measurement of 2026-12-09)"
@@ -1766,7 +1766,7 @@ mod tests {
         measure_on(&plan, 184_320);
         checked(&plan, 184_320).await;
         let plan = on_gpus(plan, &[FIRST, SECOND]);
-        checked(&plan, 184_320).await;
+        checked(&plan, 262_144).await;
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
         checked(&plan, 184_320).await;
         measure_on(&plan, 184_320);
@@ -1870,10 +1870,10 @@ mod tests {
         assert_eq!(
             start().await,
             (
-                "ctx-size = 32768\npredict = 4096".into(),
-                32_768,
-                Some(32_768),
-                Some(32_768)
+                "ctx-size = 131072\npredict = 16384".into(),
+                131_072,
+                Some(131_072),
+                Some(131_072)
             )
         );
         assert!(!stale.parent().unwrap().exists());
@@ -2196,7 +2196,7 @@ mod tests {
 
         *facts.lock().unwrap() = rtx_4090_host("600.12.01");
         let capacity = plan.resolve(&plan.state_dir);
-        assert_eq!(capacity.limit, 32_768);
+        assert_eq!(capacity.limit, 131_072);
         assert_eq!(
             capacity.cause(),
             "conservative automatic limit; the saved measurement is for another host or profile \

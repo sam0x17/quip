@@ -824,7 +824,7 @@ mod tests {
             refused.to_string(),
             "capacity.auto_probe is prompt, idle or off, not \"always\""
         );
-        run(paths.clone(), set_key("capacity.auto_probe", "prompt"))
+        run(paths.clone(), set_key("capacity.auto_probe", "off"))
             .await
             .unwrap();
         run(

@@ -147,7 +147,7 @@ impl Harness {
             instances: None,
             offload: false,
             host: m5_max,
-            auto_probe: AutoProbe::Prompt,
+            auto_probe: crate::CapacitySettings::default().auto_probe,
             auto_probe_idle: None,
             live_settings: false,
             swap_wait: None,
@@ -1888,7 +1888,7 @@ async fn two_guard_refusals_below_the_ceiling_cap_it_until_a_new_receipt() {
     let status = capacity(&mut client, CapacityCommand::Status).await;
     assert_eq!(status.current.unwrap().context_tokens, 589_824);
     assert_eq!(status.health, None);
-    assert_eq!(status.auto_probe, AutoProbe::Prompt);
+    assert_eq!(status.auto_probe, AutoProbe::Off);
 
     let (chats, server) = refuse_as_the_guard(upstream, 300_000);
     let turn = async |client: &mut Client| {
@@ -1926,7 +1926,7 @@ async fn two_guard_refusals_below_the_ceiling_cap_it_until_a_new_receipt() {
     assert!(
         notice
             == "Capacity errors at 300,000 tokens (2 in 24 h); the measured ceiling may be too \
-                high for current memory use. Run /probe or choose a lower ceiling in /model.",
+                high for current memory use. Choose a lower ceiling in /model.",
         "{notice}"
     );
     let record = read_health(&harness.paths.state, "omlx", &harness.profile.model)
@@ -2024,17 +2024,19 @@ async fn an_idle_daemon_probes_an_unmeasured_host_once_its_window_passes() {
     harness.auto_probe_idle = Some(window);
     harness.initialize().await;
 
-    // `prompt`, the default, only says so.
+    // With no opt-in the daemon neither asks nor starts a probe.
     no_probe_starts(&mut harness, window).await;
     let mut client = harness.start().await;
     assert_eq!(
         capacity(&mut client, CapacityCommand::Status)
             .await
             .auto_probe,
-        AutoProbe::Prompt
+        AutoProbe::Off
     );
     harness.stop().await;
 
+    harness.auto_probe = AutoProbe::Prompt;
+    no_probe_starts(&mut harness, window).await;
     harness.auto_probe = AutoProbe::Idle;
     // A probe deferred within the last day holds it.
     deferred_run(&harness, 23 * 60 * 60 * 1000);

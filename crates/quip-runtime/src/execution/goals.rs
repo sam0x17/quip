@@ -2,6 +2,8 @@
 
 mod archive;
 mod control;
+#[cfg(feature = "bench")]
+pub(crate) use control::apply_at;
 mod evidence;
 mod permissions;
 #[cfg(test)]
@@ -25,6 +27,35 @@ use std::time::Duration;
 
 type StoreResult<T> = quip_store::Result<T>;
 type ControlResult = std::result::Result<ServerResult, ProtocolError>;
+
+/// Cancelling a held goal during ordinary conversation leaves its queue
+/// behind the user's turn. A paused or otherwise unfinished turn still owns
+/// the chat. Never retire it or release an unresolved effect here.
+pub(super) fn promote_idle_queue(
+    store: &mut Store,
+    blobs: &BlobStore,
+    session: SessionId,
+) -> StoreResult<()> {
+    let Some(queued) = store.next_queued_goal(session)? else {
+        return Ok(());
+    };
+    if store.active_goal(session)?.is_some()
+        || store.active_run(session)?.is_some()
+        || store.session_has_unknown_tool_effects(session)?
+        || store.get_session(session)?.archived
+    {
+        return Ok(());
+    }
+    let now = crate::now_ms();
+    store.execute_goal_operation(
+        blobs,
+        CommandId::new(),
+        &(queued.id, queued.revision, "promote_idle_queue"),
+        now,
+        |tx| promote(tx, session, now),
+    )?;
+    Ok(())
+}
 
 impl Supervisor {
     /// Settles the attempts the previous daemon left outstanding and readies
@@ -52,6 +83,27 @@ impl Supervisor {
                     RuntimeError::State("outstanding goal attempt has no lease".into())
                 })?;
                 self.settle_goal(goal.id, attempt.lease, None).await?;
+            }
+        }
+        // The daemon may have stopped between the ordinary turn's final
+        // write and its completion notification. Recover its queue before
+        // applying the same startup pause policy as for every active goal.
+        let mut after = None;
+        loop {
+            let blobs = self.blobs.clone();
+            after = self
+                .journal
+                .call(move |store| {
+                    let page = store.unclaimed_goal_queues(after, 64)?;
+                    for &session in &page {
+                        promote_idle_queue(store, &blobs, session)?;
+                    }
+                    Ok(page.last().copied())
+                })
+                .await
+                .map_err(runtime_error)?;
+            if after.is_none() {
+                break;
             }
         }
         self.recheck_binding_blocks().await;
@@ -268,6 +320,14 @@ impl Supervisor {
     }
 
     pub(super) async fn control_goal(&mut self, request: GoalRequest) -> ControlResult {
+        if let GoalUserCommand::ResumeAfterChat { lease, .. } = &request.command
+            && self.active.contains_key(&lease.run_id)
+        {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "Wait for the current chat turn to finish before resuming the goal.",
+            ));
+        }
         if self.branch_summaries.owns_session(request.session_id) {
             return Err(protocol(
                 ErrorCode::Busy,
@@ -348,6 +408,50 @@ impl Supervisor {
             | quip_agent::executor::Ceiling::Limited { permissions, .. } => Some(permissions),
             quip_agent::executor::Ceiling::Held { .. } => None,
         }
+    }
+
+    /// A grant, engine restart or repaired binding may have arrived while
+    /// an independent user turn owned this chat. Recheck just its goal.
+    /// The caller refreshes the scheduler deadline after these writes.
+    pub(super) async fn wake_after_chat(&self, record: GoalRecord) -> Result<()> {
+        let blobs = self.blobs.clone();
+        let engine = self.engine_available();
+        let settings = self.settings_permissions().map(|permissions| GoalSettings {
+            permissions,
+            browser: self.browsers.is_some(),
+        });
+        self.journal
+            .call(move |store| {
+                let session = record.session_id;
+                let goal = read_goal(&blobs, &record)?;
+                let needs = |test: fn(&WorkAvailability) -> bool| {
+                    goal.work().values().any(|item| test(&item.availability))
+                };
+                if engine && needs(waits_for_engine) {
+                    wake_engine_goal(store, &blobs, &record)?;
+                }
+                if needs(blocked_by_binding) {
+                    // The chat passed admission to start the user turn.
+                    // A new binding problem blocks again at admission.
+                    release_binding_blocks(store, &blobs, session)?;
+                }
+                if needs(|availability| {
+                    matches!(
+                        availability,
+                        WorkAvailability::Blocked {
+                            reason: BlockReason::Permission { .. }
+                        }
+                    )
+                }) {
+                    // An earlier wake in this batch may have advanced the
+                    // revision. A still-blocked grant keeps its watch.
+                    let current = store.get_goal(record.id)?;
+                    permissions::wake_permission_goal(store, &blobs, &current, settings)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(runtime_error)
     }
 
     pub(crate) async fn wake_engine_goals(&mut self) -> Result<()> {
@@ -658,7 +762,17 @@ pub(crate) fn get_goal(
                 GoalStatus::Blocked { block } => Some(blocked_reason(&goal, &block)),
                 _ => None,
             };
+            let stopped_chat_turn = if record.slot == GoalSlot::Active
+                && matches!(
+                    record.checkpoint.status,
+                    GoalStatusKind::Paused | GoalStatusKind::Blocked
+                ) {
+                store.stopped_chat_turn(session)?
+            } else {
+                None
+            };
             Ok(GoalView {
+                stopped_chat_turn,
                 record,
                 spec: GoalSpec {
                     objective: goal.objective().to_owned(),
@@ -766,6 +880,18 @@ fn output_cutoff(run: &Run) -> bool {
     run.state == RunState::Blocked && run.reason.as_deref() == Some(OUTPUT_LIMIT)
 }
 
+/// A user prompt ended the old turn, but not its goal. Only the latest
+/// settled attempt of this very goal on this branch can carry a cutoff.
+fn yielded_cutoff(tx: &GoalTransaction<'_>, goal: &GoalRecord) -> StoreResult<bool> {
+    let branch = tx.get_session(goal.session_id)?.active_branch;
+    Ok(tx.last_settled_goal_run(goal.id)?.is_some_and(|run| {
+        run.session_id == goal.session_id
+            && run.branch_id == branch
+            && run.state == RunState::Cancelled
+            && run.reason.as_deref() == Some(OUTPUT_LIMIT)
+    }))
+}
+
 pub(super) struct GoalTurn {
     pub(super) id: GoalId,
     pub(super) prompt: String,
@@ -813,6 +939,7 @@ fn claim(
                     expected_epoch: run.epoch,
                 }
             } else if tx.goal_started_on_branch(id, session.active_branch)? {
+                retry_output = yielded_cutoff(tx, &record)?;
                 Command::BeginGoalContinuation {
                     id: RunId::new(),
                     goal_id: id,
@@ -1113,8 +1240,15 @@ fn pause_after_restart(
     Ok(execution.disposition == CommandDisposition::Applied)
 }
 
+/// Claiming an independent turn would permanently block the goal on
+/// an ownership conflict. Even a stopped chat turn retains ownership.
+fn wait_for_chat(store: &Store, record: &GoalRecord) -> StoreResult<bool> {
+    Ok(record.checkpoint.status == GoalStatusKind::Blocked
+        && store.has_chat_turn(record.session_id)?)
+}
+
 fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -> StoreResult<()> {
-    if record.checkpoint.status.is_terminal() {
+    if record.checkpoint.status.is_terminal() || wait_for_chat(store, record)? {
         return Ok(());
     }
     let mut goal = read_goal(blobs, record)?;
@@ -1147,7 +1281,7 @@ fn release_binding_blocks(
     let Some(record) = store.active_goal(session)? else {
         return Ok(false);
     };
-    if record.checkpoint.attempt.is_some() {
+    if record.checkpoint.attempt.is_some() || wait_for_chat(store, &record)? {
         return Ok(false);
     }
     let mut goal = read_goal(blobs, &record)?;
