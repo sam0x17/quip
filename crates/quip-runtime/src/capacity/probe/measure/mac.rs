@@ -684,7 +684,9 @@ where
             let this = &*self;
             search.record(validation, |up| budget.allows(this.validation_time(up)));
         }
-        let mut result = if out_of_time {
+        // A memory abort can coincide with the deadline. Handle the
+        // abort first, but keep only a validated result on expiry.
+        let mut result = if out_of_time || stepper.budget.exhausted() {
             let mut result = search.validated().ok_or(End::OutOfTime)?;
             result.limited_by = format!("the probe's hard time budget ({})", result.limited_by);
             result
@@ -726,6 +728,10 @@ where
                 )
                 .await?;
             alternatives.extend(offloaded);
+        }
+        // The optional offload measurement can also spend the budget.
+        if !result.validated && stepper.budget.exhausted() {
+            return Err(End::OutOfTime);
         }
         let plan = planned(measured(resident_bytes / u64::from(instances)));
         Ok(self.result(

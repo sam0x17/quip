@@ -3614,6 +3614,90 @@ async fn every_run_on_a_controller_is_cancelled_through_its_own_request() {
 }
 
 #[tokio::test]
+async fn a_memory_abort_at_the_deadline_cannot_apply_a_calibration() {
+    let (_root, state) = state();
+    let policy = InstancePolicy::Automatic { max: 1 };
+    let target = mac_target(policy, None);
+    let previous = previous_receipt(&state, &target);
+    // Calibrations pass. Every validation exceeds the footprint limit,
+    // and the last one also takes the clock past the hard deadline.
+    let mut probe = mac_probe(
+        MacScript {
+            abort_above: Some(131_072),
+            prefill: 600.0,
+            ..MacScript::default()
+        },
+        policy,
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("expired-abort", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(lock(&probe.world).running, None);
+}
+
+#[tokio::test]
+async fn optional_offload_expiry_preserves_a_prior_receipt_when_only_calibration_passed() {
+    let policy = InstancePolicy::Automatic { max: 1 };
+    let target = mac_target(policy, None);
+    for include_offload in [false, true] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = mac_probe(
+            MacScript {
+                abort_above: Some(131_072),
+                prefill: 8_000.0,
+                // Two calibrations and three resident validations precede
+                // the optional offload request.
+                ask_twists: vec![(
+                    5,
+                    Twist {
+                        cancel: false,
+                        slow: Some(Duration::from_secs(50 * 60)),
+                    },
+                )],
+                ..MacScript::default()
+            },
+            policy,
+            include_offload,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("offload-expiry", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let world = lock(&probe.world);
+        assert_eq!(world.running, None);
+        if include_offload {
+            assert_eq!(world.asks.len(), 6);
+            assert!(world.starts.last().unwrap().ple_ssd_offload);
+            assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+            assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+            assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        } else {
+            assert_eq!(world.asks.len(), 5);
+            assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+            assert_eq!(run.outcome.receipt.unwrap().context_tokens, 131_072);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_spent_time_budget_applies_only_a_validated_result() {
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
     let slow = |minutes: u64| Twist {

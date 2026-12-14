@@ -314,13 +314,21 @@ Each probe reused four earlier VRAM measurements and sent one near-full prompt. 
 
 A later pair on `1a2d3a04` showed how little room the speed check left. With no matching calibration rows and some weights already cached, the first probe applied 929,792 in 253.353 seconds. At 928,749 input tokens it decoded 64.36 tokens/s against a floor of 63.44. The warm probe missed a marker in the short request at 929,792. At 925,696 the first deep request missed a marker. The second recalled all four but decoded 61.42 tokens/s against a floor of 63.72 at 924,642 input tokens. The 255 timed tokens took 150 ms too long. The warm probe failed and kept the previous measurement. The upper card reached 86 °C and reported intermittent thermal throttling. Both probes predate the short retry.
 
-The original seven-minute estimate assumed two near-full prompts. Rounding the longer measured run up to the next minute gives five minutes. The 80-second disk allowance stays separate because neither probe started with an empty page cache. A retry at depth can add several minutes.
+On December 14, `238f90d1` repeated the ordinary probes on the same two unlocked cards. The plan still predicted 933,888 tokens. The router memory report and file-backed RSS agreed on full placement. All three short and deep pairs recalled four of four markers. Neither probe needed a recall retry.
 
-Both probes finished within the 15-minute soft budget and 40-minute limit, with no guard abort or swap growth. These durations cover the ordinary split probe.
+| Probe and worker | Context | Short / deep input | Deep decode / required (tokens/s) | Margin over 255 tokens (ms) | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| First | 929,792 | 6,154 / 928,736 | 63.681 / 62.220 | +94.052 | Applied in 245.312 s |
+| Warm, first worker | 929,792 | 6,137 / 928,728 | 62.696 / 63.558 | −55.194 | Rejected for speed |
+| Warm, second worker | 925,696 | 6,136 / 924,634 | 64.013 / 63.704 | +19.360 | Applied in 472.529 s total |
+
+The warm probe dropped 4,096 tokens and measured both replies again on a fresh worker. The time margins use the exact samples and the same split rule. The smaller size passed narrowly. Both accepted loads kept at least 1,071 MiB free per GPU at load and 1,065 MiB throughout validation. The cards peaked at 87 °C and 74 °C. Neither probe triggered a guard, recorded a slowdown or increased swap use.
+
+All three loads used cached weights. Even the first read only 155,660,288 bytes from storage. The five-minute estimate covers a typical single near-full input. A second near-full input took the warm run to nearly eight minutes. The separate 80-second disk allowance still needs a fully uncached measurement. Both probes finished within the 15-minute soft budget and 40-minute limit.
 
 #### GPU switching and recovery
 
-On the same build and two unlocked RTX 4090s, a normal turn ran at the warm measurement of 925,696 tokens. Quip wrote matching memory records for both GPUs. A second worker measured the same usage and reused those records. Both workers kept at least 1,231 MiB free on GPU 0 and 2,260 MiB on GPU 1.
+On `711200c5` with two unlocked RTX 4090s, a normal turn ran at the warm measurement of 925,696 tokens. Quip wrote matching memory records for both GPUs. A second worker measured the same usage and reused those records. Both workers kept at least 1,231 MiB free on GPU 0 and 2,260 MiB on GPU 1.
 
 | Test | Observed behavior |
 | --- | --- |
@@ -330,7 +338,9 @@ On the same build and two unlocked RTX 4090s, a normal turn ran at the warm meas
 | Pin 1,048,576 tokens and allow partial offload | A short turn succeeded. Quip displayed the CPU offload notice. The lowest sampled free memory on GPU 1 was 946 MiB. Removing the pin and the offload setting restored the ordinary context. |
 | Start a 256 MiB allocation on GPU 1 during a probe | Quip identified the competing process, deferred the probe, preserved the previous receipt byte for byte and restarted the engine. |
 
-The fitted turn checked the warning and the recovery path. It used a short prompt and leaves recall, memory headroom and latency for a full 1,048,576-token chat unverified on this configuration.
+On `238f90d1`, a turn used the 925,696-token measurement on both GPUs. Selecting GPU 0 started at the conservative 32,768-token limit because the older measurement lacked a GPU identity. The new probe rejected 184,320 tokens on memory reserve. It validated 180,224 with 179,150 input tokens in 53.184 seconds overall. The accepted worker kept at least 1,117 MiB free. Selecting both GPUs restored the original 925,696-token measurement and its date without another probe. A second turn succeeded, the one-card measurement remained available and both paired turns reused the existing per-GPU memory records.
+
+The fitted turn on `711200c5` checked the warning and the recovery path. It used a short prompt and leaves recall, memory headroom and latency for a full 1,048,576-token chat unverified on this configuration.
 
 Two test runs stopped on extra checks in the test harness. Each settings edit advanced the revision, and a repeated load skipped rewriting identical memory records. The tests now check the expected revision changes and reuse the verified first write. The remaining steps passed after both private runs shut down cleanly. The production service remained unchanged throughout.
 

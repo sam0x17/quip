@@ -1028,6 +1028,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- On Mac, a capacity probe that runs out of time during a memory abort
+  or an optional SSD test keeps the previous limits if it has no validated
+  result. A calibration alone can no longer replace them after the deadline.
 - The Codex pipe now gives Codex a minute to report a connection failure
   during calibration. Versions 0.177.3 and 0.177.4 passed the offline
   checks. Longer checks show `Checking Codex compatibility`.
