@@ -1311,6 +1311,27 @@ async fn a_chats_tool_flags_are_saved_through_the_journal() {
         error.message,
         "bind the ephemeral session before sending commands"
     );
+    let mut create = fixture.create(None);
+    if let Command::CreateSession { id, .. } = &mut create.command {
+        *id = temporary.id;
+    }
+    conflict(&mut other, create).await;
+    // A durable fork must not claim the ID of an idle private chat.
+    // This check happens before the journal even inspects the source.
+    conflict(
+        &mut other,
+        CommandRequest::new(Command::ForkSession {
+            source_session_id: chat.id,
+            expected_revision: chat.metadata_revision,
+            expected_context_revision: 0,
+            target: SessionForkTarget::ActiveLeaf,
+            id: temporary.id,
+            branch_id: BranchId::new(),
+            cwd: None,
+            environment: None,
+        }),
+    )
+    .await;
     // On its own connection the temporary chat's journal saved the flags
     // it was created with, at revision 0.
     let cleared = tools_record(

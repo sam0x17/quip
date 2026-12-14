@@ -21,6 +21,7 @@ pub(super) type ArgumentSource = fn(&App, &str) -> Option<Vec<SelectItem>>;
 pub(super) const ARGUMENT_SOURCES: &[(&str, ArgumentSource)] = &[
     ("mcp", App::mcp_arguments),
     ("env", App::environment_arguments),
+    ("goal", App::goal_arguments),
 ];
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
@@ -232,6 +233,26 @@ fn columns(prefix: &str) -> Columns {
 }
 
 impl App {
+    /// Offer controls while leaving full commands and free-form objectives
+    /// alone, so Enter on a typed command still submits it immediately.
+    fn goal_arguments(&self, text: &str) -> Option<Vec<SelectItem>> {
+        let prefix = text.trim_start();
+        let items: Vec<_> = [
+            ("status", "Show progress"),
+            ("pause", "Pause the goal and its current turn"),
+            ("resume", "Resume the goal"),
+            ("cancel", "Cancel the goal"),
+            ("list", "List this chat's goals"),
+            ("queue", "Add an objective for later"),
+            ("help", "Show all goal commands"),
+        ]
+        .into_iter()
+        .filter(|(verb, _)| verb.starts_with(prefix) && *verb != prefix)
+        .map(|(verb, hint)| SelectItem::new(verb, verb, hint))
+        .collect();
+        (!items.is_empty()).then_some(items)
+    }
+
     /// The suggestions of `command`'s row in the argument sources, if any.
     pub(super) fn argument_items(&self, command: &str, text: &str) -> Option<Vec<SelectItem>> {
         let (_, source) = self

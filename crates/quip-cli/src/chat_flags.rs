@@ -1,12 +1,12 @@
 //! The chat flags, accepted for a new chat and after `resume` and
-//! `continue`. A repeated flag's last value wins. Each `--thinking` level
+//! `continue`. Resource paths and appended prompts accumulate in order.
+//! The last value of a scalar flag wins. Each `--thinking` level
 //! and each tool list is checked as it is read, so a problem is reported for
 //! every one, in command-line order, and the last valid one wins.
 //!
 //! The reference CLI's flags that Quip does not implement parse too, so that
-//! each is refused with the reason it is missing instead of as an unknown
-//! option, and so that its short spelling never reads as another flag:
-//! without `--no-skills`, `-ns` would name the chat `s`.
+//! each is refused with the reason it is missing. Normalize multi-letter
+//! shortcuts first so, for instance, `-ns` never names the chat `s`.
 
 use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, parser::ValueSource};
 use quip_runtime::{
@@ -117,6 +117,13 @@ struct ChatArgs {
     /// be chosen by name, as in upstream.
     #[arg(long, overrides_with = "no_themes")]
     no_themes: bool,
+    #[command(flatten)]
+    resources: crate::launch_resources::ResourceArgs,
+    /// Skip startup update checks for this launch
+    ///
+    /// Selected providers, tools and servers can still use the network.
+    #[arg(long, overrides_with = "offline")]
+    offline: bool,
     /// Comma-separated allowlist of tool names or patterns (*) to enable
     /// (-t). Only +name/-name entries add to or remove from the defaults
     #[arg(
@@ -164,6 +171,14 @@ struct ChatArgs {
         overrides_with = "name"
     )]
     name: Option<String>,
+    /// Open or create a session with this exact ID in the current directory
+    #[arg(
+        long,
+        value_name = "ID",
+        allow_hyphen_values = true,
+        overrides_with = "session_id"
+    )]
+    session_id: Option<String>,
     /// Fork a session by file path or full/partial ID into the current
     /// directory
     #[arg(
@@ -193,6 +208,8 @@ pub struct ChatFlags {
     /// Every `--theme`, in command-line order.
     pub theme_paths: Vec<PathBuf>,
     pub no_themes: bool,
+    pub offline: bool,
+    pub resources: crate::launch_resources::ResourceArgs,
     pub no_tools: bool,
     pub no_builtin_tools: bool,
     pub no_mcp: bool,
@@ -201,6 +218,7 @@ pub struct ChatFlags {
     /// `--fork`, as given: a chat's ID or the start of it, or a session
     /// file.
     pub fork: Option<String>,
+    pub session_id: Option<String>,
     /// Every `--thinking`, `--use-theme`, `--tools` (or `-t`) and
     /// `--exclude-tools`, with its value, in command-line order.
     pub ordered: Vec<OrderedFlag>,
@@ -225,79 +243,37 @@ struct Unsupported {
     /// The long spelling, without its dashes, which is also the argument's
     /// ID.
     long: &'static str,
-    short: Option<char>,
-    /// Whether it takes a value, which it then takes from the next argument
-    /// whatever that is, as the reference does.
-    value: bool,
-    /// Why it is refused, when it is not simply missing so far.
-    reason: Option<&'static str>,
+    reason: &'static str,
 }
 
 impl Unsupported {
-    const fn new(long: &'static str, value: bool) -> Self {
-        Self {
-            long,
-            short: None,
-            value,
-            reason: None,
-        }
-    }
-
-    const fn short(mut self, short: char) -> Self {
-        self.short = Some(short);
-        self
-    }
-
-    const fn because(mut self, reason: &'static str) -> Self {
-        self.reason = Some(reason);
-        self
-    }
-
-    /// The hidden argument that reads the flag.
     fn arg(&self) -> Arg {
-        let arg = Arg::new(self.long).long(self.long).hide(true);
-        let arg = match self.short {
-            Some(short) => arg.short(short),
-            None => arg,
-        };
-        if self.value {
-            arg.value_name("VALUE")
-                .allow_hyphen_values(true)
-                .action(ArgAction::Append)
-        } else {
-            arg.action(ArgAction::SetTrue).overrides_with(self.long)
-        }
+        Arg::new(self.long)
+            .long(self.long)
+            .hide(true)
+            .value_name("VALUE")
+            .allow_hyphen_values(true)
+            .action(ArgAction::Append)
     }
 
-    /// The error that refuses the flag.
     fn refusal(&self) -> Diagnostic {
-        Diagnostic::error(match self.reason {
-            Some(reason) => reason.to_owned(),
-            None => format!("--{} is not supported yet", self.long),
-        })
+        Diagnostic::error(self.reason)
     }
 }
 
-/// The reference CLI's resource, prompt, session and network flags, which
-/// Quip refuses until it implements them. `--verbose` is not among them: it
-/// is the command's own print-mode option.
-const UNSUPPORTED: [Unsupported; 14] = [
-    Unsupported::new("extension", true).short('e'),
-    Unsupported::new("no-extensions", false),
-    Unsupported::new("skill", true),
-    Unsupported::new("no-skills", false),
-    Unsupported::new("prompt-template", true),
-    Unsupported::new("no-prompt-templates", false),
-    Unsupported::new("no-context-files", false),
-    Unsupported::new("system-prompt", true),
-    Unsupported::new("append-system-prompt", true),
-    Unsupported::new("session-id", true),
-    Unsupported::new("agent-dir", true).because("--agent-dir is not supported; use --config-dir"),
-    Unsupported::new("session-dir", true)
-        .because("--session-dir is not supported; use --state-dir"),
-    Unsupported::new("offline", false),
-    Unsupported::new("api-key", true)
-        .because("--api-key is not supported; configure the endpoint's auth in settings"),
+const UNSUPPORTED: [Unsupported; 3] = [
+    Unsupported {
+        long: "agent-dir",
+        reason: "--agent-dir is not supported; use --config-dir",
+    },
+    Unsupported {
+        long: "session-dir",
+        reason: "--session-dir is not supported; use --state-dir",
+    },
+    Unsupported {
+        long: "api-key",
+        reason: "--api-key is not supported; configure the endpoint's auth in settings",
+    },
 ];
 
 impl Args for ChatFlags {
@@ -387,11 +363,14 @@ impl FromArgMatches for ChatFlags {
             no_approve: args.no_approve,
             theme_paths: args.theme_paths,
             no_themes: args.no_themes,
+            offline: args.offline,
+            resources: args.resources,
             no_tools: args.no_tools,
             no_builtin_tools: args.no_builtin_tools,
             no_mcp: args.no_mcp,
             name: args.name,
             fork: args.fork,
+            session_id: args.session_id,
             ordered: ordered.into_iter().map(|(_, flag)| flag).collect(),
         })
     }
@@ -487,11 +466,14 @@ impl ChatFlags {
                 .chain(later.theme_paths)
                 .collect(),
             no_themes: self.no_themes || later.no_themes,
+            offline: self.offline || later.offline,
+            resources: self.resources.then(later.resources),
             no_tools: self.no_tools || later.no_tools,
             no_builtin_tools: self.no_builtin_tools || later.no_builtin_tools,
             no_mcp: self.no_mcp || later.no_mcp,
             name: later.name.or(self.name),
             fork: later.fork.or(self.fork),
+            session_id: later.session_id.or(self.session_id),
             ordered: self.ordered.into_iter().chain(later.ordered).collect(),
         }
     }
@@ -661,6 +643,86 @@ mod tests {
         Command::try_parse_from(std::iter::once("quip").chain(argv.iter().copied()))
             .unwrap()
             .chat
+    }
+
+    #[test]
+    fn resource_flags_resolve_relative_to_the_launch_and_append_in_argument_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("prompt.md"), "\u{feff}file contents").unwrap();
+        let flags = parse(&[
+            "--skill",
+            "prompt.md",
+            "--no-skills",
+            "--no-context-files",
+            "--system-prompt",
+            "old",
+            "--append-system-prompt",
+            "first",
+        ])
+        .then(parse(&[
+            "--no-prompt-templates",
+            "--prompt-template",
+            "prompt.md",
+            "--no-extensions",
+            "--system-prompt",
+            "prompt.md",
+            "--append-system-prompt",
+            "prompt.md",
+            "--append-system-prompt",
+            "last",
+        ]));
+        let resources = flags.resources.resolve(cwd).unwrap();
+        assert!(
+            resources.no_skills
+                && resources.no_prompt_templates
+                && resources.no_context_files
+                && resources.extensions.no_extensions
+        );
+        assert_eq!(resources.skills, [cwd.join("prompt.md")]);
+        assert_eq!(resources.templates, resources.skills);
+        assert_eq!(resources.system_prompt.as_deref(), Some("file contents"));
+        assert_eq!(
+            resources.append_system_prompt,
+            "first\n\nfile contents\n\nlast"
+        );
+        assert!(!format!("{resources:?}").contains("file contents"));
+
+        let secret = "private-prompt.md";
+        std::fs::write(
+            cwd.join(secret),
+            vec![b'a'; quip_types::MAX_SYSTEM_PROMPT_BYTES],
+        )
+        .unwrap();
+        let oversized = parse(&["--system-prompt", secret, "--append-system-prompt", "more"]);
+        let error = oversized.resources.resolve(cwd).unwrap_err().to_string();
+        assert!(!error.contains(secret));
+        assert!(!format!("{:?}", oversized.resources).contains(secret));
+    }
+
+    #[test]
+    fn explicit_extensions_follow_argument_order_and_sort_directory_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::create_dir(cwd.join("bundle")).unwrap();
+        for file in ["single", "bundle/zulu", "bundle/alpha", "bundle/.hidden"] {
+            let path = cwd.join(file);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(cwd.join("bundle/notes"), "text").unwrap();
+        let flags = parse(&["-e", "single", "--no-extensions", "--extension", "bundle"]);
+        let selection = flags.resources.resolve(cwd).unwrap();
+        assert!(selection.extensions.no_extensions);
+        assert_eq!(
+            selection.extensions.paths,
+            [
+                cwd.join("single"),
+                cwd.join("bundle/alpha"),
+                cwd.join("bundle/zulu")
+            ]
+        );
     }
 
     #[test]
@@ -1076,26 +1138,20 @@ mod tests {
     }
 
     #[test]
+    fn offline_only_affects_launch_and_survives_merging_chat_arguments() {
+        let flags = parse(&["--offline", "--offline"]);
+        assert!(flags.offline);
+        assert!(!parse(&[]).offline);
+        assert_eq!(flags.setup(), parse(&[]).setup());
+        assert!(parse(&[]).then(flags.clone()).offline);
+        assert!(flags.then(parse(&["--no-mcp"])).offline);
+    }
+
+    #[test]
     fn each_flag_quip_does_not_implement_is_refused_with_its_reason() {
-        let yet = |flag: &str| format!("Error: {flag} is not supported yet");
         for (argv, expected) in [
-            (&["-e", "./ext.ts"][..], yet("--extension")),
-            (&["--extension", "builtin:mcp"], yet("--extension")),
-            (&["--no-extensions"], yet("--no-extensions")),
-            (&["--skill", "skills/review"], yet("--skill")),
-            (&["--no-skills"], yet("--no-skills")),
-            (&["--prompt-template", "p.md"], yet("--prompt-template")),
-            (&["--no-prompt-templates"], yet("--no-prompt-templates")),
-            (&["--no-context-files"], yet("--no-context-files")),
-            (&["--system-prompt", "Be brief."], yet("--system-prompt")),
             (
-                &["--append-system-prompt", "x"],
-                yet("--append-system-prompt"),
-            ),
-            (&["--session-id", "abc"], yet("--session-id")),
-            (&["--offline"], yet("--offline")),
-            (
-                &["--session-dir", "/tmp/s"],
+                &["--session-dir", "/tmp/s"][..],
                 "Error: --session-dir is not supported; use --state-dir".to_owned(),
             ),
             (
@@ -1117,43 +1173,30 @@ mod tests {
         let command = |argv: &[&str]| {
             Command::try_parse_from(std::iter::once("quip").chain(argv.iter().copied())).unwrap()
         };
-        let parsed = command(&["--api-key", "--print", "-e", "a", "-e", "b", "hi"]);
+        let parsed = command(&[
+            "--api-key",
+            "--print",
+            "--session-dir",
+            "a",
+            "--session-dir",
+            "b",
+            "hi",
+        ]);
         assert_eq!(parsed.prompt, ["hi"]);
-        assert_eq!(
-            parsed.chat.setup().1,
-            [
-                Diagnostic::error(
-                    "--api-key is not supported; configure the endpoint's auth in settings"
-                ),
-                Diagnostic::error("--extension is not supported yet"),
-            ]
-        );
-        assert_eq!(
-            messages(&["--offline", "--offline", "--no-context-files"]),
-            [
-                "Error: --offline is not supported yet",
-                "Error: --no-context-files is not supported yet",
-            ]
-        );
-        // A subcommand that repeats a top-level flag adds no second error.
-        let merged = parse(&["--offline"]).then(parse(&["--offline", "--no-skills"]));
-        assert_eq!(
-            merged
-                .setup()
-                .1
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>(),
-            [
-                "Error: --offline is not supported yet",
-                "Error: --no-skills is not supported yet",
-            ]
-        );
-        // They are hidden from the help.
+        let expected = [
+            Diagnostic::error(
+                "--api-key is not supported; configure the endpoint's auth in settings",
+            ),
+            Diagnostic::error("--session-dir is not supported; use --state-dir"),
+        ];
+        assert_eq!(parsed.chat.setup().1, expected);
+        let merged =
+            parse(&["--api-key", "a"]).then(parse(&["--api-key", "b", "--session-dir", "s"]));
+        assert_eq!(merged.setup().1, expected);
         use clap::CommandFactory;
         let help = Command::command().render_long_help().to_string();
         assert!(
-            !help.contains("--offline") && !help.contains("--api-key"),
+            !help.contains("--session-dir") && !help.contains("--api-key"),
             "{help}"
         );
     }
@@ -1173,11 +1216,11 @@ mod tests {
             [warning, error]
         );
         assert_eq!(
-            messages(&["--offline", "-t", "read,+grep", "--skill", "s"]),
+            messages(&["--session-dir", "x", "-t", "read,+grep", "--api-key", "s"]),
             [
-                "Error: --offline is not supported yet",
+                "Error: --session-dir is not supported; use --state-dir",
                 error,
-                "Error: --skill is not supported yet",
+                "Error: --api-key is not supported; configure the endpoint's auth in settings",
             ]
         );
         let top = parse(&["--thinking", "bogus"]);

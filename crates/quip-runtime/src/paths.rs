@@ -7,6 +7,8 @@ use std::{
 pub struct RuntimePaths {
     pub state: PathBuf,
     pub config: PathBuf,
+    /// Sent at connect time, including reconnects and secondary sockets.
+    pub launch: std::sync::Arc<quip_types::LaunchResources>,
 }
 
 impl RuntimePaths {
@@ -14,6 +16,7 @@ impl RuntimePaths {
         Ok(Self {
             state: absolute(state.as_ref())?,
             config: absolute(config.as_ref())?,
+            launch: Default::default(),
         })
     }
 

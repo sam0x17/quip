@@ -109,7 +109,7 @@ pub(crate) struct ChatEnvironmentKey {
 enum SnapshotKey {
     Stored(EnvironmentId),
     /// An ephemeral chat keeps its snapshot in memory.
-    Ephemeral(SessionId),
+    Ephemeral(SessionId, SessionId),
 }
 
 /// A chat's environment snapshot and working directory.
@@ -141,7 +141,7 @@ impl ChatEnvironment {
     pub(crate) fn ephemeral(chat: &Arc<EphemeralChat>, cwd: PathBuf) -> Self {
         Self {
             key: ChatEnvironmentKey {
-                snapshot: SnapshotKey::Ephemeral(chat.id),
+                snapshot: SnapshotKey::Ephemeral(chat.id, chat.lifetime),
                 cwd,
             },
             variables: chat.environment.clone().into(),
@@ -1179,7 +1179,7 @@ impl ExternalProviders {
     pub(crate) fn forget(&self, sessions: &[SessionId]) {
         lock(&self.chats).retain(|session, _| !sessions.contains(session));
         let kept = |key: &ChatEnvironmentKey| match key.snapshot {
-            SnapshotKey::Ephemeral(session) => !sessions.contains(&session),
+            SnapshotKey::Ephemeral(session, _) => !sessions.contains(&session),
             SnapshotKey::Stored(_) => true,
         };
         lock(&self.cache).retain(|key, _| kept(key));
@@ -1976,6 +1976,28 @@ mod tests {
         let cache = lock(&providers.cache);
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key(&other.key), "other chats keep theirs");
+    }
+
+    #[test]
+    fn a_reused_private_id_cannot_reuse_provider_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let providers = ExternalProviders::default();
+        let mut settings = ProvidersSettings::default();
+        settings.claude.enabled = ProviderEnabled::On;
+        let id = SessionId::new();
+        let resolve = |endpoint| {
+            let chat = EphemeralChat::detached(id, snapshot(home.path(), endpoint));
+            let env = ChatEnvironment::ephemeral(&chat, PathBuf::from("/project"));
+            let result = providers.claude(&env, &settings, 0);
+            assert!(Arc::ptr_eq(&result, &providers.claude(&env, &settings, 0)));
+            (chat.lifetime, result)
+        };
+        let first = resolve("http://127.0.0.1:1");
+        let second = resolve("http://127.0.0.1:2");
+        assert_ne!(first.0, second.0);
+        assert!(!Arc::ptr_eq(&first.1, &second.1));
+        providers.forget(&[id]);
+        assert!(lock(&providers.cache).is_empty());
     }
 
     #[test]

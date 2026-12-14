@@ -116,7 +116,7 @@ pub struct ProjectResourceInfo {
     pub kind: ProjectResourceKind,
     /// The server's key in its file, or the extension's file name.
     pub name: String,
-    /// The file that defines it, relative to the view's `root`.
+    /// The file relative to the view's `root`, or a public launch label.
     pub source: String,
     /// The definition in one display-safe line of at most
     /// [`MAX_PROJECT_RESOURCE_SUMMARY_BYTES`], such as `./server.sh --stdio`,

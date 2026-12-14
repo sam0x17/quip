@@ -23,6 +23,7 @@ impl Supervisor {
             ephemeral,
             _activity,
             caller,
+            launch,
         } = control;
         let ClientAction::Mcp(request) = action else {
             return Some(Control {
@@ -31,10 +32,13 @@ impl Supervisor {
                 ephemeral,
                 _activity,
                 caller,
+                launch,
             });
         };
         let McpSessionRequest { session_id, action } = *request;
-        let result = self.mcp_session(session_id, &action, ephemeral).await;
+        let result = self
+            .mcp_session(session_id, &action, ephemeral, launch)
+            .await;
         let _ = reply.send(result.map(|view| ServerResult::McpSession(Box::new(view))));
         None
     }
@@ -44,6 +48,7 @@ impl Supervisor {
         session_id: SessionId,
         action: &McpSessionAction,
         ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
     ) -> Result<McpSessionView, ProtocolError> {
         let journal = ephemeral
             .as_ref()
@@ -62,10 +67,15 @@ impl Supervisor {
                 .map_or(AgentPermissions::FULL, |agent| child_cap(&agent)),
             _ => AgentPermissions::FULL,
         };
-        let access = self.mcp_access(session, ephemeral, cap);
-        Ok(self
+        let tool_session = ephemeral.as_ref().map_or(session_id, |chat| chat.lifetime);
+        let access = self.mcp_access(session, ephemeral, cap, launch);
+        let mut view = self
             .mcp
-            .control(session_id, action, &access, self.browsers.as_mut()))
+            .control(tool_session, action, &access, self.browsers.as_mut());
+        // The connection table uses the private lifetime key. Clients
+        // match the reply against the chat named in the request.
+        view.session_id = session_id;
+        Ok(view)
     }
 
     /// Unrestricted root chats use MCP servers, and unrestricted child
@@ -77,6 +87,7 @@ impl Supervisor {
         session: Session,
         ephemeral: Option<Arc<EphemeralChat>>,
         cap: AgentPermissions,
+        launch: Arc<LaunchResources>,
     ) -> Access {
         let child = session.parent_id.is_some();
         if child && !self.mcp.has_chat_scoped() {
@@ -88,7 +99,7 @@ impl Supervisor {
         if self.coordination.settings().permissions != AgentPermissions::FULL {
             return Access::Restricted(view::RESTRICTED.into());
         }
-        match self.prepare_scoped_execution(session, ephemeral) {
+        match self.prepare_scoped_execution(session, ephemeral, launch) {
             Ok(prepared) => Access::Full {
                 ephemeral: prepared.ephemeral.is_some(),
                 environment: prepared.tool_context.environment,

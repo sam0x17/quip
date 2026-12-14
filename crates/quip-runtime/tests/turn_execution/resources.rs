@@ -1585,3 +1585,250 @@ async fn the_inventory_follows_saved_skill_settings_as_the_next_turn_does() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn a_launch_is_private_to_its_connections_and_replaced_on_the_next_ordinary_turn() {
+    let f = Fixture::new();
+    let home = f.paths.state.parent().unwrap().join("hidden-home");
+    let tools = home.join("hidden-override");
+    let skill = tools.join("single.md");
+    let template = tools.join("review.md");
+    write(
+        &skill,
+        "---\nname: single\ndescription: One skill\n---\nSelected skill",
+    );
+    write(&template, "Selected $1");
+    write(&f.cwd.join("AGENTS.md"), "ordinary-instructions");
+    write(&f.cwd.join(".quip/APPEND_SYSTEM.md"), "ordinary-addendum");
+    write(&f.cwd.join(".quip/prompts/local.md"), "ordinary-template");
+    write(&f.paths.config.join("SYSTEM.md"), "ordinary-base");
+    write(&f.paths.config.join("APPEND_SYSTEM.md"), "global-append");
+    let (daemon, mut ordinary, listener) = inference_daemon(&f).await;
+    let settings_path = f.paths.config.join("settings.toml");
+    let settings_before = fs::read(&settings_path).ok();
+    let mut paths = f.paths.clone();
+    paths.launch = LaunchResources {
+        no_skills: true,
+        skills: vec![skill],
+        no_prompt_templates: true,
+        templates: vec![template],
+        no_context_files: true,
+        system_prompt: Some("selected-base".into()),
+        append_system_prompt: "selected-first\n\nselected-last".into(),
+        ..Default::default()
+    }
+    .into();
+    let mut owner = bounded(Client::connect(&paths)).await.unwrap();
+    let session = f
+        .session_with_environment(
+            &mut owner,
+            vec![
+                ("HOME".into(), home.into_os_string()),
+                ("CODEX_HOME".into(), tools.into_os_string()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
+        )
+        .await;
+    let id = session.id;
+    let selected = inventory(&mut owner, id).await;
+    assert_eq!(selected.skills.len(), 1);
+    assert_eq!(selected.skills[0].scope, ResourceScope::Path);
+    assert_eq!(selected.skills[0].path, "quip-resource://codex/single.md");
+    assert_eq!(selected.templates.len(), 1);
+    assert_eq!(selected.templates[0].scope, Some(ResourceScope::Path));
+    assert_eq!(
+        selected.templates[0].path,
+        "quip-resource://codex/review.md"
+    );
+    assert_eq!(
+        expand(&mut owner, id, "/review now")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Selected now")
+    );
+    let block = expand(&mut owner, id, "/skill:single")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(block.contains("quip-resource://codex/single.md"));
+    assert!(block.contains("Selected skill"));
+    assert_eq!(
+        expand(&mut ordinary, id, "/review now").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        expand(&mut ordinary, id, "/local")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("ordinary-template")
+    );
+
+    // A second socket from this invocation gets its own handshake. A
+    // connected client cannot silently change the selection mid-chat.
+    drop(owner);
+    let mut reconnected = bounded(Client::connect(&paths)).await.unwrap();
+    assert_eq!(inventory(&mut reconnected, id).await, selected);
+    assert!(matches!(
+        reconnected
+            .request(ClientAction::SetLaunchResources(Box::default()))
+            .await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }))
+    ));
+    let ServerResult::ResourcesReloaded(reload) = ask(
+        &mut reconnected,
+        ClientAction::ReloadSessionResources { session_id: id },
+    )
+    .await
+    else {
+        panic!("expected reload");
+    };
+    assert_eq!(reload.inventory, selected);
+
+    let request = super::project_trust::quiet_turn(&listener, &mut reconnected, &session).await;
+    let mut rest = request["messages"][0]["content"].as_str().unwrap();
+    for marker in [
+        "selected-base",
+        "global-append",
+        "selected-first",
+        "selected-last",
+    ] {
+        rest = rest.split_once(marker).expect("ordered system prompts").1;
+    }
+    let public = serde_json::to_string(&(request, selected, block)).unwrap();
+    for excluded in [
+        "hidden-home",
+        "hidden-override",
+        "ordinary-base",
+        "ordinary-instructions",
+        "ordinary-addendum",
+    ] {
+        assert!(!public.contains(excluded));
+    }
+    let resumed = super::project_trust::quiet_turn(&listener, &mut ordinary, &session).await;
+    let system = resumed["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("ordinary-base") && system.contains("ordinary-instructions"));
+    assert!(!system.contains("selected-base") && !system.contains("selected-first"));
+    assert!(system.contains("ordinary-addendum"));
+    assert_eq!(fs::read(settings_path).ok(), settings_before);
+
+    // An unrelated broken file cannot suppress an explicit-only template.
+    break_settings(&f);
+    assert!(expand(&mut ordinary, id, "/local").await.is_err());
+    assert_eq!(
+        expand(&mut reconnected, id, "/review after")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Selected after")
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_launch_over_the_effective_root_budget_never_accepts_the_prompt() {
+    let f = Fixture::new();
+    let home = f.paths.state.parent().unwrap().join("home");
+    let explicit = home.join("single.md");
+    write(
+        &explicit,
+        "---\nname: single\ndescription: One skill\n---\nSelected skill",
+    );
+    let (listener, endpoint) = listener().await;
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.skill_settings = quip_tools::skills::SkillSettings {
+        additional_dirs: vec![explicit.clone()],
+        user: false,
+        codex: false,
+        claude: true,
+        claude_plugins: true,
+        project: false,
+        builtin: false,
+        ..Default::default()
+    };
+    config.skill_limits.max_roots = 3;
+    let (daemon, mut ordinary) = f.start_config(Some(config)).await;
+    let session = f
+        .session_with_environment(
+            &mut ordinary,
+            vec![
+                ("HOME".into(), home.clone().into_os_string()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
+        )
+        .await;
+    let before = history(&mut ordinary, session.active_branch).await.len();
+    // A configured additional path still needs SKILL.md. Supplying it
+    // explicitly opts into standalone Markdown for that launch only.
+    assert!(inventory(&mut ordinary, session.id).await.skills.is_empty());
+    let mut paths = f.paths.clone();
+    paths.launch = LaunchResources {
+        skills: vec![explicit.clone()],
+        ..Default::default()
+    }
+    .into();
+    let mut selected = bounded(Client::connect(&paths)).await.unwrap();
+    assert_eq!(inventory(&mut selected, session.id).await.skills.len(), 1);
+
+    // The enabled plugin pushes this launch over the configured limit.
+    write(&home.join(".claude/plugins/installed_plugins.json"),
+        &json!({"version":2, "plugins":{"demo":[{"scope":"user","installPath":home.join("demo")}]}}).to_string());
+    let request = prompt(&session, 0);
+    let refused = selected
+        .request(ClientAction::StartTurn(Box::new(request.clone())))
+        .await;
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }))
+    ));
+    assert_eq!(
+        history(&mut ordinary, session.active_branch).await.len(),
+        before
+    );
+    // Retrying the exact request with suppression keeps the explicit file.
+    paths.launch = LaunchResources {
+        no_skills: true,
+        skills: vec![explicit],
+        ..Default::default()
+    }
+    .into();
+    let mut limited = bounded(Client::connect(&paths)).await.unwrap();
+    let run = receipt_run(&command(
+        ask(
+            &mut limited,
+            ClientAction::StartTurn(Box::new(request.clone())),
+        )
+        .await,
+    ));
+    let (mut stream, _) = super::request(&listener).await;
+    reply(
+        &mut stream,
+        &(delta(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    assert_eq!(
+        finished_run(&mut limited, run.id).await.state,
+        RunState::Completed
+    );
+    // A replay must still return its original receipt through the client
+    // whose current registry would reject an entirely new request.
+    let replayed = receipt_run(&command(
+        ask(&mut selected, ClientAction::StartTurn(Box::new(request))).await,
+    ));
+    assert_eq!(replayed.id, run.id);
+    daemon.stop().await;
+}

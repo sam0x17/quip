@@ -127,6 +127,18 @@ pub async fn fork(
     source: &Session,
     cwd: &Path,
 ) -> Result<Session> {
+    fork_to(client, paths, source, cwd, SessionId::new()).await
+}
+
+/// Like a normal fork, with an ID selected by the caller. Both an empty
+/// source and a revision retry use that same destination.
+pub async fn fork_to(
+    client: &mut Client,
+    paths: &RuntimePaths,
+    source: &Session,
+    cwd: &Path,
+    destination: SessionId,
+) -> Result<Session> {
     let cwd = std::fs::canonicalize(cwd)?;
     let cwd = cwd
         .to_str()
@@ -134,7 +146,7 @@ pub async fn fork(
         .to_owned();
     let snapshots = EnvironmentStore::open(&paths.state)?;
     let snapshot = snapshots.capture_current()?;
-    let result = copy(client, source.clone(), cwd, snapshot).await;
+    let result = copy(client, source.clone(), cwd, snapshot, destination).await;
     // A daemon that drains to stop refuses as busy, but took nothing.
     if let Err(RuntimeError::Remote(error)) = &result
         && (!matches!(error.code, ErrorCode::Busy | ErrorCode::Internal)
@@ -150,6 +162,7 @@ async fn copy(
     mut source: Session,
     cwd: String,
     snapshot: EnvironmentId,
+    destination: SessionId,
 ) -> Result<Session> {
     let mut retried = false;
     loop {
@@ -169,7 +182,7 @@ async fn copy(
             expected_revision: source.metadata_revision,
             expected_context_revision: branch.context_revision,
             target: SessionForkTarget::ActiveLeaf,
-            id: SessionId::new(),
+            id: destination,
             branch_id: BranchId::new(),
             cwd: Some(cwd.clone()),
             environment: Some(snapshot),
@@ -197,7 +210,7 @@ async fn copy(
                 if error.code == ErrorCode::InvalidRequest
                     && refusal(&error) == "nothing to clone yet" =>
             {
-                return empty_copy(client, &source, cwd, snapshot).await;
+                return empty_copy(client, &source, cwd, snapshot, destination).await;
             }
             result => return result,
         }
@@ -211,6 +224,7 @@ async fn empty_copy(
     source: &Session,
     cwd: String,
     snapshot: EnvironmentId,
+    destination: SessionId,
 ) -> Result<Session> {
     let tools = match request(
         client,
@@ -228,7 +242,7 @@ async fn empty_copy(
     execute(
         client,
         Command::CreateSession {
-            id: SessionId::new(),
+            id: destination,
             branch_id: BranchId::new(),
             parent_id: None,
             cwd,

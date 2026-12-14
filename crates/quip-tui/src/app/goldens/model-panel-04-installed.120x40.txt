@@ -28,7 +28,7 @@
   Installed
 →   qwen4-standard  not measured · loads on first use (about 20 s)
 
-  Effort   off · ●low · high · xhigh
+  Effort   off · ●low · high · xhigh  Tab then ←→
   Context  16k ─ 33k ─ ●66k (max) (not measured)
 
   Model Name: Qwen4 35B A3B Standard (8-bit). Enter applies the model, effort and context together.

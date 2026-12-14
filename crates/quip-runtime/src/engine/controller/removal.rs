@@ -349,15 +349,19 @@ mod tests {
         }
     }
 
-    fn generation(both: bool) -> (ManagedInference, Arc<GenerationCapacity>) {
-        let mut config = ExecutionConfig::omlx_with_endpoint(
+    fn config(model: &str) -> ExecutionConfig {
+        ExecutionConfig::omlx_with_endpoint(
             quip_models::EndpointConfig::new("http://127.0.0.1:9/v1/chat/completions").unwrap(),
-            FIRST,
+            model,
             std::env::current_exe().unwrap(),
             1_048_576,
             32_768,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn generation(both: bool) -> (ManagedInference, Arc<GenerationCapacity>) {
+        let mut config = config(FIRST);
         let mut models = vec![FIRST];
         if both {
             models.push(SECOND);
@@ -376,6 +380,131 @@ mod tests {
                 .collect(),
         );
         (backend, Arc::new(GenerationCapacity::new(&config)))
+    }
+
+    fn applied(digit: char) -> crate::capacity::AppliedCapacity {
+        use crate::capacity::{AppliedCapacity, AppliedModel, CAPACITY_RECORD_SCHEMA_VERSION};
+        let digest = format!("sha256:{}", digit.to_string().repeat(64));
+        AppliedCapacity {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            applied_at_ms: crate::now_ms(),
+            backend: "omlx".into(),
+            model: FIRST.into(),
+            receipt_digest: Some(digest.clone()),
+            context_tokens: 262_144,
+            instances: 1,
+            automatic: true,
+            reason: "measured".into(),
+            gpus: Vec::new(),
+            models: vec![AppliedModel {
+                model: SECOND.into(),
+                receipt_digest: Some(digest),
+                context_tokens: 262_144,
+                instances: 1,
+                automatic: true,
+                reason: "measured".into(),
+            }],
+        }
+    }
+
+    fn launch(routes: &EngineRoutes, receipt: char) {
+        let mut config = config(FIRST);
+        config.configure_chat_models("oMLX", [FIRST, SECOND]);
+        config.capacity = crate::capacity::ContextCapacity::configured(262_144);
+        config.other_capacity = vec![(SECOND.into(), config.capacity.clone())];
+        let launch = applied(receipt);
+        routes.health().launched(&launch, None);
+        config.launched = Some(launch);
+        let capacity = GenerationCapacity::with_health(&config, Some(routes.health()));
+        routes.publish(generation(true).0, Arc::new(capacity));
+    }
+
+    fn tracked(state: &std::path::Path) -> EngineRoutes {
+        use crate::capacity::health::HealthMonitor;
+        let routes = EngineRoutes::new(generation(false).1, Arc::new(HealthMonitor::new(state)));
+        launch(&routes, 'a');
+        routes
+    }
+
+    async fn gate(
+        routes: &EngineRoutes,
+        model: &str,
+        run: quip_types::RunId,
+    ) -> Arc<dyn InferenceGate> {
+        routes
+            .route_model(SessionId::new(), Some(run), false, model, None)
+            .await
+            .unwrap()
+            .gate
+            .unwrap()
+    }
+
+    fn refusal() -> quip_models::ModelError {
+        quip_models::ModelError::new(quip_models::ErrorKind::MemoryAdmission, "guard")
+    }
+
+    #[tokio::test]
+    async fn a_single_run_cannot_lower_another_models_limit_across_relaunch() {
+        let root = tempfile::tempdir().unwrap();
+        let routes = tracked(root.path());
+        let run = quip_types::RunId::new();
+        for model in [FIRST, SECOND] {
+            gate(&routes, model, run)
+                .await
+                .capacity_error(150_000, &refusal());
+        }
+        routes.stopped();
+        launch(&routes, 'a');
+        for model in [SECOND, FIRST] {
+            gate(&routes, model, run)
+                .await
+                .capacity_error(150_000, &refusal());
+            assert_eq!(routes.health_cap(&routes.capacity(), model), None);
+            gate(&routes, model, quip_types::RunId::new())
+                .await
+                .capacity_error(150_000, &refusal());
+            assert_eq!(routes.health_cap(&routes.capacity(), model), Some(135_000));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retired_route_cannot_write_over_either_new_measurement() {
+        use crate::capacity::health::read_health;
+        let root = tempfile::tempdir().unwrap();
+        let routes = tracked(root.path());
+        let first = gate(&routes, FIRST, quip_types::RunId::new()).await;
+        let second = gate(&routes, SECOND, quip_types::RunId::new()).await;
+        routes.stopped();
+        launch(&routes, 'b');
+        first.capacity_error(150_000, &refusal());
+        second.capacity_error(150_000, &refusal());
+        for model in [SECOND, FIRST] {
+            let record = read_health(root.path(), "omlx", model).unwrap().unwrap();
+            assert_eq!(record.receipt_digest, applied('b').receipt_digest);
+            assert!(record.errors.is_empty());
+            gate(&routes, model, quip_types::RunId::new())
+                .await
+                .capacity_error(150_000, &refusal());
+            assert_eq!(routes.health_cap(&routes.capacity(), model), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_engine_preview_does_not_assign_a_removed_models_cap_to_its_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let routes = tracked(root.path());
+        for _ in 0..2 {
+            gate(&routes, FIRST, quip_types::RunId::new())
+                .await
+                .capacity_error(100_000, &refusal());
+        }
+        assert_eq!(routes.health_cap(&routes.capacity(), FIRST), Some(90_000));
+        routes.stopped();
+        routes.withdraw(FIRST);
+        let mut next = config(SECOND);
+        next.configure_chat_models("oMLX", [SECOND]);
+        routes.show_capacity(Arc::new(GenerationCapacity::new(&next)));
+        assert_eq!(routes.health_cap(&routes.capacity(), SECOND), None);
     }
 
     #[tokio::test]

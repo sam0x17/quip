@@ -32,7 +32,7 @@ cursor hidden
 30 2..11 fg=#ef0f31
 30 11..17 fg=#ff14be
 30 17..21 fg=#8b563e bold
-30 21..36 fg=#ff14be
+30 21..49 fg=#ff14be
 31 0..2 fg=#8b563e
 31 2..11 fg=#ef0f31
 31 11..23 fg=#ff14be

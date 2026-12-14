@@ -313,6 +313,8 @@ fn effort_level(effort: &str) -> Option<ThinkingLevel> {
 /// A setup resolved once for the process.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreparedSetup {
+    /// Reserved for creation of the first chat only, including retries.
+    pub initial_id: Option<SessionId>,
     pub models: ModelChoice,
     pub name: Option<String>,
     /// As in [`ChatSetup::tools`], validated.
@@ -369,6 +371,7 @@ pub fn resolve(setup: &ChatSetup, catalog: &ChatModelCatalog) -> (PreparedSetup,
     }
     (
         PreparedSetup {
+            initial_id: None,
             models,
             name: setup.name.clone(),
             tools: setup.tools.clone(),

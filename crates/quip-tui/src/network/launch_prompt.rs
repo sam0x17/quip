@@ -45,6 +45,8 @@ impl Worker {
                 OTHER_BRANCH_RUN
             } else if working && !run.pause_requested {
                 LAUNCH_PROMPT_WHILE_WORKING
+            } else if matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal()) {
+                super::GOAL_RESUME
             } else {
                 LAUNCH_PROMPT_WHILE_UNFINISHED
             };

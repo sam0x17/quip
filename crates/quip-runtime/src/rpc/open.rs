@@ -153,7 +153,7 @@ async fn create(
         cwd,
         ephemeral,
         SessionCreation {
-            id: None,
+            id: setup.initial_id.filter(|_| first),
             name: if first {
                 setup.name.clone().unwrap_or_default()
             } else {
@@ -163,9 +163,11 @@ async fn create(
         },
     )
     .map_err(|error| RpcError::new(RpcErrorCode::Internal, error.to_string()))?;
-    let ServerResult::Command(outcome) =
-        control.request(open.clone()).await.map_err(daemon_error)?
-    else {
+    let response = control.request(open.clone()).await;
+    if let Err(crate::RuntimeError::Remote(error)) = &response {
+        EnvironmentStore::discard_refused_creation(&paths.state, &open, error);
+    }
+    let ServerResult::Command(outcome) = response.map_err(daemon_error)? else {
         return Err(unexpected("chat creation"));
     };
     let CommandResult::Session(session) = outcome.result else {

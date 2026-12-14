@@ -60,6 +60,13 @@ Prompt-injection defenses now mark data before the model reads it, under a new `
 
 Clients now wait through a daemon update or restart and say what is happening instead of printing an OS error, and a turn whose model does not fit in the memory free now waits for it. On December 11, 2026 the owner's turn blocked at 14:16:26, 49 seconds before an automatic update stopped the daemon. Managed oMLX had answered its token count and its chat request with 507, `Model … (60.68GB) does not fit under the dynamic memory ceiling (35.73GB)`, most likely while the update's source build held memory; the executor read that as a prompt too large for memory, compacted, met the same refusal for the summary, and blocked with `executor invariant: summary capacity retry exhausted at 69 bytes after 1 requests`. The update stopped the daemon at 14:17:15 and the new one listened only at 14:17:32, after its engine controller started; an open chat printed `No such file or directory (os error 2)`, and an older terminal then failed with a version mismatch. Clients read the user service's records without a lock to tell an update (with the revision it installs), a restart or a start from a daemon nobody will start, and wait 150, 150 or 90 seconds, 5 for a stopped service and none without one, before print mode gives up and the terminal turns its row red and keeps trying. The terminal names the state and its elapsed time in the progress row and resends a waiting prompt with the same command ID; its background reads say nothing meanwhile, and requests the user makes, `/trust` and a trust choice among them, say to try again when the daemon is back. Print mode waits before its turn is sent as well as after, creating a new chat with the same command and reading the chat's project trust again, resends a persistent chat's turn or follows an accepted one from its cursor, and writes `quip:` status lines at a terminal or with `--verbose`, and `status` records with `--json`. The daemon names a turn's wait before its model request in the preview's optional `wait` field, which keeps protocol 9: queued with the turns and branch summaries ahead, waiting for the engine, or, with managed llama.cpp only, waiting for the GPU or loading the model; managed oMLX loads its model inside the request. oMLX's 507 with memory wording is now a transient failure with the cause `memory`: the turn neither compacts nor lowers the engine's context cap, retries under the retry policy with `Waiting for memory: the model needs 60.68GB, and 35.73GB is available`, and blocks with oMLX's sentence when the retries run out; a summary refused even at its smallest chunk blocks with the refusal. The session RPC adds the service's activity to `connection_state` and writes `run_wait`. The remaining connection errors name the socket and the operation, and a terminal stranded by a newer daemon says to reopen the chat. The daemon still binds its socket only after its engine controller starts: binding earlier would break the start check of builds before this one. The service never removes old executable generations: `~/.quip/service/bin` held eight, back to December 8, with the update's previous one among them; that predates this work and is left for a change of its own. Tests cover the record reading against the service's own update steps, the TUI resending one command across a drain refusal and a missing socket, its reads, `/trust` and a trust choice, and a drawn Enter during an update, print mode across an update in text, verbose and JSON modes, a new chat and a project trust read refused while the daemon drains, following a turn across a restart and a connection that drops once, queue positions with two waiting turns and behind a branch summary, an executor turn queued behind a held slot, the 507 from the token count and the request and until the retries run out, and the RPC writing `restarting` then `updating` while its daemon is away. All ran against fake daemons, a fake model endpoint and temporary directories, with no service registered and no real model. Formatting, strict Clippy, the workspace check, rustdoc, every other step of CI's checks job, a Rust 1.89.0 check and the types crate's tests without features passed, and the workspace passed 5,377 tests and three documentation examples, with twenty skipped and none failing.
 
+Chat launches accept directory-scoped session labels, exact UUIDs and
+`--offline`. [Chat flags](../README.md#chat-flags) also select skills,
+prompt templates, instruction files, native extensions and system prompts.
+Resource choices belong to the invoking client. Each daemon connection
+confirms its selection before reading or changing a chat. Project server
+scope in `/mcp` and extension controls in `/settings` remain separate work.
+
 ## Delivery gates
 
 | Milestone | Evidence so far | Still required |
@@ -1731,7 +1738,7 @@ With CF13 every batch of the cli-flags design is on this branch. For the plan's 
 | Sessions | `--name`, `--no-session`, `-c`, `-r`; `--session` by ID, the start of one or a session file; `--fork` into the current directory; a prompt after any of them, also in the terminal | Hosted CI on these changes |
 | Resources | Tool selection: the tool flags saved per chat as a ceiling for its sub-agents, `[tools]` in settings, `quip session tools`, all checked at each tool call and model request without a restart | Gap `resource-flags` |
 
-Gap `resource-flags` covers the reference CLI's resource and prompt flags that Quip refuses with `Error: --FLAG is not supported yet` until it implements them: `-e`/`--extension`, `-ne`/`--no-extensions`, `--skill`, `-ns`/`--no-skills`, `--prompt-template`, `-np`/`--no-prompt-templates`, `-nc`/`--no-context-files`, `--system-prompt` and `--append-system-prompt`, with `--session-id` and `--offline` (`--verbose` left the list when main made it print mode's own option). `--session-dir` and `--api-key` are refused with what to use instead: `--state-dir`, or the endpoint's auth in settings. The plan's Resources row names resource paths, so the gap needs an owner before that row can pass. `--agent-dir`, the reference's configuration directory, which design section 3.10.4 does not list, is reported as an unknown option; `--config-dir` is Quip's equivalent. CF13 adds no journal, protocol or settings change. The tests and checks it passed are in the review entry below. No real model was called, and hosted CI has not run on these changes.
+At the time of CF13, gap `resource-flags` covered the reference CLI's resource and prompt flags that Quip refused with `Error: --FLAG is not supported yet` until it implements them: `-e`/`--extension`, `-ne`/`--no-extensions`, `--skill`, `-ns`/`--no-skills`, `--prompt-template`, `-np`/`--no-prompt-templates`, `-nc`/`--no-context-files`, `--system-prompt` and `--append-system-prompt`, with `--session-id` and `--offline` (`--verbose` left the list when main made it print mode's own option). `--session-dir` and `--api-key` are refused with what to use instead: `--state-dir`, or the endpoint's auth in settings. The plan's Resources row names resource paths, so the gap needs an owner before that row can pass. `--agent-dir`, the reference's configuration directory, which design section 3.10.4 does not list, is reported as an unknown option; `--config-dir` is Quip's equivalent. CF13 adds no journal, protocol or settings change. The tests and checks it passed are in the review entry below. No real model was called, and hosted CI has not run on these changes.
 
 A review of CF13 led to corrected texts, stricter fixture checks and new tests. The README said that an argument error exits 1, but two of `-c`, `-r`, `--session` and `--ephemeral` given together keep the parser's own error and exit 2 under D8, as the CF9 entry records; the README and `docs/development.md` now say so. The guide said that any other subcommand refuses the model, tool and name flags with `quip: chat flags apply to chat commands only`, which holds only when they come before it: after it they get the parser's error and exit 2, as D17 says, and before it a flag Quip does not support, such as `-e`, prints its own refusal instead. The guide now says each. Both flag tables listed `-r` among the flags that also work with `--print`, which refuses it with `quip: the session picker needs a terminal; use --session ID for print mode`, so both now mark it terminal only. The README's tool rows left out that `read` or `bash` brings `load_skill` (D10), and that a sub-agent, and a chat that can start sub-agents, keeps the agent tools that carry messages between them whatever the tool flags or `tools.exclude` say (D15). A sentence under the table now says both. The CF13 entry said that `--session-dir` and `--api-key` name a setting to use instead, but `--session-dir` names the `--state-dir` flag; the entry now says what each names. The fixture read the saved selection of the chat `/new` creates without checking it, and step 1 checked only that the warning row had some color, so with the reference comparison skipped a wrong record or color passed. Step 6 now requires the record `{"tools": ["read"]}`. Step 1 requires every run of the warning row in the dark theme's warning color, `#a4a400`, which step 8's rows must then match. Step 2 now requires its error in ANSI red rather than any color. All eight steps and the reference comparison passed again on December 11, 2026, with `docs/development.md` describing the stricter checks. New tests in the built binary cover the four conflicting pairs and the chat flags after `quip session list`, each with exit 2; the chat flags and `-e` before `quip session list`; `-p -r` and `--print --resume` refused before the daemon is asked; and the `--exclude-tools` line of `quip session tools --help`, which no test read before. `--agent-dir`, a reference flag in no design's table, still prints `Error: Unknown option: --agent-dir`; the lane's follow-ups ask the design owner to add it to the section 3.10.4 table or to narrow D19. While checking exit codes, the review also found that `quip resume --foo abc` and `quip continue --session abc` keep the parser's error and exit 2, because the value left behind the refused option does not parse, where `quip --foo abc` gets `Error: Unknown option: --foo` and exit 1. That predates CF13 and is recorded as a lane follow-up. The CF13 entry gave 3,319 workspace tests, but the suite then held 3,321, as it did after the CF10 review, so either two tests did not run or the count was wrong; the entry now points here. The review adds no journal, protocol or settings change. On December 11, 2026, the branch passed all 3,323 workspace tests in one full run, with no test rerun, and two documentation examples, on macOS with Rust 1.100, with eleven opt-in tests skipped. Formatting, strict Clippy, rustdoc, the client-only and SDK-only builds, the example-extension and TUI builds, the dependency-boundary checks and a Rust 1.89 workspace check also passed. No real model was called, and hosted CI has not run on these changes.
 
@@ -2311,3 +2318,56 @@ If settings save only in part or the daemon refuses a restart after a live
 write, the editor keeps pending changes and refreshes untouched settings
 from the saved revision. Retrying a model change preserves restrictions
 another terminal applied to agent permissions.
+
+### Capacity limits for other installed models, December 14, 2026
+
+Each model in a managed engine has its own temporary cap after repeated
+capacity errors. The model picker, child grants and routes use the same
+limit. The terminal and status line identify the affected model. Removing
+a model removes its notices from the served list. Errors on a temporary
+1M worker leave the ordinary generation's record alone.
+
+The two-model regression previously left a second model at 1,048,576
+tokens after two memory errors at 150,000 tokens. With the fix, that model
+was held to 135,000 and the first model kept its full ceiling. Separate
+failures on the first model lowered it to 90,000. A restart cleared the live
+cap and kept the matching receipt's history. The focused suite passed 265
+tests in a network-isolated Linux container, including the wire format,
+terminal, CLI and doctor checks. This test used simulated model errors.
+
+After a model switch, `quip doctor` reads the selected model's own launch
+record and live limit. A single run counts once per model across engine
+restarts within the daemon. A late error from a retired route cannot
+overwrite a new measurement. A stopped engine that previews a replacement
+model leaves the removed model's cap behind.
+
+The first example in `/goal help` now starts with the command you can type
+in a chat. See [Goals and agents](../README.md#goals-and-agents) for a
+multiline example.
+
+### Effort in the model picker, December 14, 2026
+
+In a 48×17 terminal, Qwen's memory notes and a provider warning could
+push the highlighted model and its effort off the top of the screen.
+The picker now shortens the notes first. It shows how to reach Effort
+when Tab moves there. On narrow screens the selected level stays visible
+even if the other choices do not fit. Screen tests exercise both
+`/model` and `/effort` and verify that Enter applies the same change.
+
+### Resuming a goal after an output limit, December 14, 2026
+
+A goal that reached the model's output limit kept ownership of the chat
+but refused to resume. The terminal suggested a turn command that kept
+retrying against the active goal. The managed Mac backend now receives a
+thinking budget to leave room for answers and tool calls. If a response
+still hits its limit, Quip retries the step up to twice on the same run
+without interrupting the chat. It takes queued steering and asks for
+smaller steps. Discarded responses stay in history and cannot execute
+tools. After repeated cutoffs or a stop on an older build, `/goal resume`
+can continue the saved goal. A goal with an uncertain tool result still
+needs reconciliation.
+
+The goal menu lists pause, resume and cancel. In a chat the clear shortcut
+(Ctrl+C by default) pauses a running or waiting goal. It preserves the
+draft and the queue. The shortcut targets the displayed goal even if
+another goal starts while the command is in flight.

@@ -1093,6 +1093,7 @@ mod tests {
         assert_eq!(verified.directory, weights.canonicalize().unwrap());
         assert_eq!(verified.tier, GgufTier::setup(catalog));
         let paths = RuntimePaths {
+            launch: Default::default(),
             state: plan.state_dir.clone(),
             config: config_dir,
         };

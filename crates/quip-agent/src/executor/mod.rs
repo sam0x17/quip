@@ -291,7 +291,12 @@ pub trait InferenceRouter: Send + Sync {
 /// How one execution runs, beyond its lease and cancellation.
 #[derive(Clone, Default)]
 pub struct RunOptions<'a> {
+    /// The active goal or agent wake instructions to add to the request.
     pub goal_prompt: Option<&'a str>,
+    /// Only a goal controller grants recovery beyond ordinary retry limits.
+    pub goal_attempt: bool,
+    /// The goal is retrying a response that reached the output limit.
+    pub retry_output: bool,
     /// Cancelled to pause the run at its next boundary: the model generation
     /// stops, started tools finish, and the run pauses before anything else.
     /// Make it a child of the run's cancellation.
@@ -498,6 +503,7 @@ impl Executor {
             cancellation,
             RunOptions {
                 goal_prompt,
+                goal_attempt: goal_prompt.is_some(),
                 ..RunOptions::default()
             },
         )
@@ -535,6 +541,7 @@ impl Executor {
         progress: &mut Progress,
     ) -> Result<TurnOutcome, ExecutorError> {
         let goal_prompt = options.goal_prompt;
+        let goal_attempt = options.goal_attempt;
         let answer = options.answer.as_ref();
         let answer_tools = answer.map(|mode| mode.tools);
         // A boundary pause stops model work; the run's cancellation stops
@@ -588,6 +595,11 @@ impl Executor {
         };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        let mut retry_output = options.retry_output;
+        // Output recovery stays within the same run and never republishes
+        // the turn. Only an accepted response renews this allowance.
+        let mut output_retries = 0_u32;
+        let mut recovering_output = options.retry_output;
         // The policy of the last request this execution sent, which bounds
         // the queued input a boundary delivers in one batch. Until it sends
         // one, the chat's ceiling is not known, so a resumed run's boundary
@@ -674,7 +686,17 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_scope.as_ref() != Some(&(permissions, filter.clone()))
+            let guidance = recovering_output.then_some(if output_retries >= 2 {
+                "Take the smallest possible next step now. Use one short tool call or give a concise answer. Avoid long analysis and large file rewrites. Check existing results before repeating work."
+            } else {
+                "Your previous response reached its output limit. Work in smaller steps. Check prior results, make one small change at a time and keep each response brief."
+            });
+            let change_guidance = !loaded
+                .projection
+                .system
+                .section_matches("output_recovery", guidance);
+            if change_guidance
+                || initialized_scope.as_ref() != Some(&(permissions, filter.clone()))
                 || initialized_security != Some(security)
             {
                 let mut patch = if loaded.initialized {
@@ -698,6 +720,11 @@ impl Executor {
                             "the system prompt exceeds the journal record limit; shorten SYSTEM.md, APPEND_SYSTEM.md, the project instructions or the custom prompt",
                         )
                         .await;
+                }
+                if change_guidance {
+                    patch
+                        .sections
+                        .push(("output_recovery".into(), guidance.map(SectionText::from)));
                 }
                 // An answer run leaves the goal section as its work left it.
                 if answer.is_none()
@@ -819,11 +846,14 @@ impl Executor {
                 steering_checked = true;
                 // A user message at the tail may be a queued message appended
                 // just before a pause or crash. Give it a response first.
-                if loaded
-                    .projection
-                    .messages
-                    .last()
-                    .is_some_and(|message| message.role != Role::User)
+                // A retry after an output cutoff already tried
+                // that prompt. Deliver steering before trying it again.
+                if (std::mem::take(&mut retry_output)
+                    || loaded
+                        .projection
+                        .messages
+                        .last()
+                        .is_some_and(|message| message.role != Role::User))
                     && matches!(
                         perf::timed(perf::Kind::Commit, || {
                             self.journal.advance_input_with(
@@ -1155,6 +1185,20 @@ impl Executor {
                 options.block_images = block_images;
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
+                }
+                // Reduce thinking only for this recovery request, before
+                // counting its prompt. Leave the chat's preference intact.
+                if recovering_output
+                    && let ModelProvider::OpenAiChat(local) = provider
+                    && local.profile().qwen_reasoning
+                    && let Some(level) = options.reasoning
+                {
+                    options.reasoning =
+                        Some(if output_retries >= 2 || level == ReasoningLevel::Off {
+                            ReasoningLevel::Off
+                        } else {
+                            ReasoningLevel::Low
+                        });
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
@@ -1576,6 +1620,7 @@ impl Executor {
                             (partial, provider.model()),
                             &error.to_string(),
                             Some(attempt_failure(error, None)),
+                            false,
                         )
                         .await?;
                     }
@@ -1661,6 +1706,8 @@ impl Executor {
                         .await?;
                     }
                     retry = RequestRetry::default();
+                    output_retries = 0;
+                    recovering_output = false;
                     steering_checked = false;
                     continuing = false;
                     continuation_staged = false;
@@ -1694,6 +1741,7 @@ impl Executor {
                             (&partial, provider.model()),
                             &reason,
                             None,
+                            false,
                         )
                         .await?;
                         return if engine_stopped {
@@ -1703,6 +1751,37 @@ impl Executor {
                         };
                     }
                     let reason = error.to_string();
+                    // A validated length stop has no accepted calls. The
+                    // controller owns goal work across requests. Ordinary
+                    // prompts follow the configured retry ceiling when
+                    // thinking consumed the entire response.
+                    if error.kind == ErrorKind::Truncated
+                        && partial.finish_reason == Some(quip_models::FinishReason::Length)
+                        && answer.is_none()
+                        && output_retries < 2
+                        && (goal_attempt
+                            || (!partial.thinking.is_empty()
+                                && partial.text.is_empty()
+                                && partial.tool_calls.is_empty()
+                                && retry.attempt.saturating_add(output_retries)
+                                    < self.sample_retry_policy().ceiling()))
+                    {
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            (&partial, provider.model()),
+                            &reason,
+                            Some(attempt_failure(&error, None)),
+                            true,
+                        )
+                        .await?;
+                        progress.clear_stream();
+                        output_retries += 1;
+                        recovering_output = true;
+                        retry_output = true;
+                        steering_checked = false;
+                        continue 'request;
+                    }
                     (Some(partial), ModelFailure { error, reason })
                 }
                 Attempt::Summary(failure) => {
@@ -1718,7 +1797,13 @@ impl Executor {
                     (None, failure)
                 }
             };
-            let decision = decide(self.sample_retry_policy(), &retry, &failure.error);
+            let mut policy = self.sample_retry_policy();
+            if !goal_attempt {
+                // Output retries have no backoff to journal. Charge them
+                // against the same ceiling without skipping a schedule ID.
+                policy.max_retries = policy.ceiling().saturating_sub(output_retries);
+            }
+            let decision = decide(policy, &retry, &failure.error);
             let (attempt, max_attempts, delay_ms) = match decision {
                 Decision::Final { max_attempts } => {
                     if let Some(partial) = &partial {
@@ -1728,6 +1813,7 @@ impl Executor {
                             (partial, provider.model()),
                             &failure.reason,
                             Some(attempt_failure(&failure.error, None)),
+                            false,
                         )
                         .await?;
                     }
@@ -1754,6 +1840,7 @@ impl Executor {
                     (partial, provider.model()),
                     &failure.reason,
                     Some(attempt_failure(&failure.error, retry_attempt)),
+                    false,
                 )
                 .await?;
             }

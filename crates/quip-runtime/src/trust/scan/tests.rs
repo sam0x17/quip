@@ -1097,7 +1097,7 @@ fn an_extensions_directory_has_limits() {
     symlink(&huge, directory.join("huge")).unwrap();
     assert_eq!(
         reason(&fixture.scan(), "extension/huge"),
-        format!("{} is too large to verify", huge.display())
+        "extension is too large to verify"
     );
 }
 

@@ -421,9 +421,14 @@ async fn the_startup_backoff_reaches_the_next_turn() {
     let cwd = fixture.directory.path().canonicalize().unwrap();
     let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
     let turn = || {
-        fixture
-            .extensions
-            .for_turn(session, lease(), &cwd, &environment, None)
+        fixture.extensions.for_turn(
+            Default::default(),
+            session,
+            lease(),
+            &cwd,
+            &environment,
+            None,
+        )
     };
     let first = turn();
     assert!(first.definitions(&cancellation).await.is_empty());
@@ -492,6 +497,123 @@ fn names(definitions: &[ToolDefinition]) -> Vec<&str> {
         .iter()
         .map(|definition| definition.name.as_str())
         .collect()
+}
+
+/// Explicitly select a file whose exact bytes the fixture already approved.
+fn explicit_project(fixture: &mut Fixture) -> ChatScope {
+    fixture.write_project("fake", &project_reporter());
+    fixture.decide(true);
+    let root = fixture.directory.path().canonicalize().unwrap();
+    fixture
+        .scope(SessionId::new())
+        .with_launch(LaunchExtensions {
+            no_extensions: true,
+            paths: vec![root.join(".quip/extensions/fake")],
+        })
+}
+
+#[tokio::test]
+async fn disabled_extension_aliases_block_explicit_starts_and_live_calls() {
+    for hard_link in [false, true] {
+        let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+        let scope = explicit_project(&mut fixture);
+        let path = &scope.launch.paths[0];
+        let alias = fixture.directory.path().join("configured");
+        if hard_link {
+            std::fs::hard_link(path, &alias).unwrap();
+        } else {
+            std::os::unix::fs::symlink(path, &alias).unwrap();
+        }
+        fixture.update(|settings| {
+            settings
+                .extensions
+                .insert("other", ExtensionSettings::new(alias));
+        });
+        let cancellation = Cancellation::new();
+        let lease = lease();
+        assert!(scope.definitions(lease, &cancellation).await.is_empty());
+        assert!(
+            scope
+                .list_commands(false, &cancellation)
+                .await
+                .commands
+                .is_empty()
+        );
+        assert!(
+            scope
+                .run_command("fake", "report", "", &cancellation)
+                .await
+                .failure
+                .is_some()
+        );
+        assert_eq!(fixture.lines("project-starts"), 0);
+        let set_enabled = |enabled| {
+            fixture
+                .update(|settings| settings.extensions.get_mut("other").unwrap().enabled = enabled);
+        };
+        set_enabled(true);
+        assert_eq!(
+            names(&scope.definitions(lease, &cancellation).await),
+            [REPORT]
+        );
+        assert_eq!(fixture.lines("project-starts"), 1);
+
+        if !hard_link {
+            fixture.write_project("fake", &project_reporter());
+        }
+        set_enabled(false);
+        let result = scope
+            .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(fixture.lines("project-calls"), 0);
+        let statuses = fixture.extensions.status().unwrap();
+        let project = statuses.iter().find(|row| row.name == "fake").unwrap();
+        assert!(!project.enabled);
+        assert_eq!(project.running_sessions, 0);
+        fixture.extensions.reap();
+        fixture.stopped().await;
+        fixture.extensions.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn explicit_extensions_wait_for_a_readable_policy_and_keep_last_good_disables() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    let scope = explicit_project(&mut fixture);
+    let settings = fixture.directory.path().join("config/settings.toml");
+    let original = std::fs::read(&settings).unwrap();
+    let malformed = "[extensions.fake]\nenabled = true\ncommand = 42\n";
+    std::fs::write(&settings, malformed).unwrap();
+    let cancellation = Cancellation::new();
+    assert!(load(&scope.settings).is_err());
+    assert!(scope.rescan(&cancellation).await);
+    let scanned = scope.scanned().unwrap();
+    assert_eq!(scanned.admitted(&scope.trust).len(), 1);
+    assert!(scope.launchable("fake").is_none());
+    assert!(
+        scope
+            .list_commands(false, &cancellation)
+            .await
+            .commands
+            .is_empty()
+    );
+
+    std::fs::write(&settings, &original).unwrap();
+    fixture.update(|settings| {
+        settings
+            .extensions
+            .insert("fake", ExtensionSettings::new("/bin/sh"));
+    });
+    assert!(scope.launchable("fake").is_none());
+    std::fs::write(&settings, malformed).unwrap();
+    assert!(scope.launchable("fake").is_none());
+    assert_eq!(fixture.lines("project-starts"), 0);
+
+    std::fs::write(&settings, original).unwrap();
+    assert!(scope.launchable("fake").is_some());
+    fixture.extensions.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1120,4 +1242,70 @@ fn a_chat_uses_its_newest_running_turns_placement_until_its_last_turn_ends() {
     pins.unpin(session, &older);
     assert!(pins.newest(session).is_none());
     assert!(pins.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_different_launch_cannot_withdraw_an_advertised_extension() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    let active = explicit_project(&mut fixture);
+    let cancellation = Cancellation::new();
+    let lease = lease();
+    assert_eq!(
+        names(&active.definitions(lease, &cancellation).await),
+        [REPORT]
+    );
+    let other = fixture.scope(active.session).with_launch(LaunchExtensions {
+        no_extensions: true,
+        paths: Vec::new(),
+    });
+    assert!(
+        other
+            .list_commands(false, &cancellation)
+            .await
+            .commands
+            .is_empty()
+    );
+    fixture.extensions.reap();
+    let result = active
+        .call(lease, REPORT, &serde_json::json!({}), &cancellation)
+        .await
+        .unwrap();
+    assert!(!result.is_error);
+    assert_eq!(fixture.lines("project-calls"), 1);
+    fixture.decide(false);
+    fixture.extensions.reap();
+    assert!(active.existing_slot("fake").is_none());
+    fixture.extensions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disabled_executable_cannot_run_under_its_discovered_alias() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    fixture.write_project("fake", &project_reporter());
+    let root = fixture.directory.path().canonicalize().unwrap();
+    let explicit = root.join(".quip/extensions/fake");
+    let other = root.join(".quip/extensions/alternate");
+    std::fs::hard_link(&explicit, &other).unwrap();
+    fixture.decide(true);
+    fixture.update(|settings| {
+        settings
+            .extensions
+            .insert("off", ExtensionSettings::new(explicit.clone()));
+    });
+    let scope = fixture
+        .scope(SessionId::new())
+        .with_launch(LaunchExtensions {
+            no_extensions: false,
+            paths: vec![explicit],
+        });
+    let cancellation = Cancellation::new();
+    assert!(scope.rescan(&cancellation).await);
+    assert!(scope.launchable("fake").is_none());
+    assert!(scope.launchable("alternate").is_none());
+    assert_eq!(fixture.lines("project-starts"), 0);
+    fixture.update(|settings| settings.extensions.get_mut("off").unwrap().enabled = true);
+    assert!(scope.launchable("alternate").is_some());
+    fixture.update(|settings| settings.extensions.get_mut("off").unwrap().enabled = false);
+    assert!(scope.launchable("alternate").is_none());
+    fixture.extensions.shutdown().await.unwrap();
 }

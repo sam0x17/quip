@@ -21,6 +21,9 @@ type Reply<T> = Result<T, ProtocolError>;
 
 pub(crate) struct EphemeralChat {
     pub id: SessionId,
+    /// Private process and cache identity for this lifetime. A later chat
+    /// can reuse the user-visible ID while idle tools are still closing.
+    pub lifetime: SessionId,
     pub journal: JournalHandle,
     pub blobs: Arc<BlobStore>,
     pub previews: LivePreviews,
@@ -51,6 +54,7 @@ impl EphemeralChat {
         let (sender, _) = mpsc::channel(1);
         Arc::new(Self {
             id,
+            lifetime: SessionId::new(),
             journal: JournalHandle(sender, None, Default::default()),
             blobs: Arc::new(BlobStore::in_memory()),
             previews: LivePreviews::default(),
@@ -157,6 +161,7 @@ impl EphemeralChats {
             .map_err(store_error)?;
         let chat = Arc::new(EphemeralChat {
             id,
+            lifetime: SessionId::new(),
             journal: JournalHandle(sender, Some(Box::new(durable.clone())), commits),
             blobs: Arc::new(BlobStore::in_memory()),
             previews: LivePreviews::default(),
@@ -167,6 +172,27 @@ impl EphemeralChats {
         });
         chats.insert(id, Arc::downgrade(&chat));
         Ok((chat, ServerResult::Command(Box::new(outcome))))
+    }
+
+    /// Exclude an ephemeral open of this ID until the durable create or
+    /// fork has entered the FIFO journal. The next ephemeral open will
+    /// check the durable journal after that write. No lock spans its reply.
+    pub async fn enqueue<T>(
+        &self,
+        destination: Option<SessionId>,
+        submit: impl FnOnce() -> T,
+    ) -> Reply<T> {
+        let Some(id) = destination else {
+            return Ok(submit());
+        };
+        let chats = self.0.lock().await;
+        if chats.get(&id).and_then(Weak::upgrade).is_some() {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "ephemeral session ID is already in use",
+            ));
+        }
+        Ok(submit())
     }
 
     pub async fn contains(&self, id: SessionId) -> bool {

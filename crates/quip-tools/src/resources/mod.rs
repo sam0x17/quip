@@ -29,7 +29,8 @@ const MAX_INSTRUCTIONS: usize = 128 * 1024;
 const MAX_TEMPLATE_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_TEMPLATES: usize = 256;
-const MAX_EXTRA_PATHS: usize = 128;
+/// Combined limit for configured and explicit template paths.
+pub const MAX_EXTRA_PATHS: usize = 128;
 const MAX_DIAGNOSTICS: usize = 64;
 /// The bytes one load may read to compare a template with a later file of
 /// the same name. Past it, a file counts as different and is reported.
@@ -101,16 +102,43 @@ impl ProjectResources {
         extra_prompts: &[PathBuf],
         labels: ResourceLabels,
     ) -> Result<Self, ResourceError> {
-        if extra_prompts.len() > MAX_EXTRA_PATHS
+        Self::load_selected(
+            cwd,
+            config,
+            compat_agent_dir,
+            extra_prompts,
+            labels,
+            &Default::default(),
+        )
+    }
+
+    /// Use one bounded catalog across configured paths and explicit paths.
+    /// A launch may suppress the configured paths without losing its own.
+    pub fn load_selected(
+        cwd: &Path,
+        config: &Path,
+        compat_agent_dir: Option<&Path>,
+        extra_prompts: &[PathBuf],
+        labels: ResourceLabels,
+        launch: &quip_types::LaunchResources,
+    ) -> Result<Self, ResourceError> {
+        let extra_prompts = if launch.no_prompt_templates {
+            &[]
+        } else {
+            extra_prompts
+        };
+        if extra_prompts.len() + launch.templates.len() > MAX_EXTRA_PATHS
             || extra_prompts
                 .iter()
+                .chain(&launch.templates)
                 .any(|path| path.as_os_str().len() > 4096)
         {
             return Err(ResourceError(
                 "explicit prompt paths exceed the resource limits",
             ));
         }
-        let mut resources = Self::load_instructions_labeled(cwd, config, compat_agent_dir, labels)?;
+        let mut resources =
+            Self::selected_instructions(cwd, config, compat_agent_dir, labels, launch)?;
         let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
         let mut budget = Budget {
             entries: MAX_ENTRIES,
@@ -133,11 +161,18 @@ impl ProjectResources {
         for (path, scope, explicit) in roots
             .into_iter()
             .flatten()
+            .filter(|_| !launch.no_prompt_templates)
             .map(|(path, scope)| (path, scope, false))
             .chain(
                 extra_prompts
                     .iter()
                     .map(|p| (cwd.join(p), ResourceScope::User, true)),
+            )
+            .chain(
+                launch
+                    .templates
+                    .iter()
+                    .map(|path| (path.clone(), ResourceScope::Path, true)),
             )
         {
             if seen.insert((path.clone(), explicit)) {
@@ -167,6 +202,17 @@ impl ProjectResources {
         compat_agent_dir: Option<&Path>,
         labels: ResourceLabels,
     ) -> Result<Self, ResourceError> {
+        Self::selected_instructions(cwd, config, compat_agent_dir, labels, &Default::default())
+    }
+
+    /// Read global system files independently of project instructions.
+    pub fn selected_instructions(
+        cwd: &Path,
+        config: &Path,
+        compat_agent_dir: Option<&Path>,
+        labels: ResourceLabels,
+        launch: &quip_types::LaunchResources,
+    ) -> Result<Self, ResourceError> {
         if !cwd.is_absolute() || !config.is_absolute() || !cwd.is_dir() {
             return Err(ResourceError(
                 "resource discovery needs an absolute session directory and config path",
@@ -183,13 +229,9 @@ impl ProjectResources {
             labels,
             ..Self::default()
         };
-        let ancestors: Vec<_> = cwd.ancestors().take(129).collect();
-        if ancestors.len() > 128 {
-            return Err(ResourceError("session path has too many ancestors"));
-        }
         // The compatible agent directory may be relative to the captured cwd. Never consult the daemon's HOME.
         let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
-        let system_files = SystemPromptFiles::discover(cwd, config, agent_dir.as_deref());
+        let system_files = SystemPromptFiles::selected(cwd, config, agent_dir.as_deref(), launch);
         for (path, message) in &system_files.diagnostics {
             resources.warn(Origin::Context, path, message);
         }
@@ -202,6 +244,14 @@ impl ProjectResources {
                 .inventory
                 .instructions
                 .push(resources.labels.text(&loaded.path));
+        }
+        if launch.no_context_files {
+            resources.system_files = system_files;
+            return Ok(resources);
+        }
+        let ancestors: Vec<_> = cwd.ancestors().take(129).collect();
+        if ancestors.len() > 128 {
+            return Err(ResourceError("session path has too many ancestors"));
         }
         let mut instructions = Vec::new();
         // The project addendum is ordinary project text: it comes first among
@@ -585,6 +635,35 @@ fn same_template(loaded: &Path, copy: &Path, budget: &mut Budget) -> bool {
 
 fn markdown(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "md")
+}
+
+/// A launch argument names a file only when it resolves to a regular file.
+/// Long literals routinely exceed the filesystem's component length limit.
+/// Never include the argument in an error, as it may itself contain secrets.
+pub fn launch_system_prompt(value: &str, cwd: &Path, limit: usize) -> Result<String, &'static str> {
+    let path = cwd.join(value);
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let mut text = read_text(&path, limit)?.ok_or("prompt file disappeared")?;
+            if text.starts_with('\u{feff}') {
+                text.remove(0);
+            }
+            return Ok(text);
+        }
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidFilename
+            ) => {}
+        Err(_) => return Err("could not inspect prompt file"),
+    }
+    if value.len() > limit {
+        return Err("launch system prompts exceed the combined 1 MiB limit");
+    }
+    Ok(value.to_owned())
 }
 
 fn read_text(path: &Path, limit: usize) -> Result<Option<String>, &'static str> {

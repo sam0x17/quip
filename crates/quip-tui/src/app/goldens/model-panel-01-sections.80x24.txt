@@ -10,7 +10,7 @@
     claude-opus-5-5  Claude Opus 5.5  [Claude]
   Available
     qwen4-standard  62.1 GB · partial 12.3 GB · Apache-2.0
-  Effort   off · low · ●high · xhigh
+  Effort   off · low · ●high · xhigh  Tab then ←→
   Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
 
   Model Name: Qwen4 35B A3B Uncensored (8-bit). Enter applies the model,

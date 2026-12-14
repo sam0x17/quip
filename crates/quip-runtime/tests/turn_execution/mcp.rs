@@ -430,6 +430,7 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
         "{refused:?}"
     );
     let shown = view(&mut owner, ephemeral.id, LOOK).await;
+    assert_eq!(shown.session_id, ephemeral.id);
     assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
     // Neither the refused connect nor the view started a server.
     assert!(!fixture.cwd.join("process-ids").exists());
@@ -437,8 +438,12 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
 
     // The bound connection connects the chat's servers with the chat's
     // environment, as its turns would.
-    view(&mut owner, ephemeral.id, CONNECT).await;
+    assert_eq!(
+        view(&mut owner, ephemeral.id, CONNECT).await.session_id,
+        ephemeral.id
+    );
     let shown = settled(&mut owner, ephemeral.id).await;
+    assert_eq!(shown.session_id, ephemeral.id);
     assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
     assert_eq!(row(&shown, "labels").state, McpConnectionState::Connected);
     assert_eq!(

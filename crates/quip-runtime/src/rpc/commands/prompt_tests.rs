@@ -53,6 +53,7 @@ fn each_run_state_decides_what_a_message_does() {
             branch: branch.clone(),
             run: run.cloned(),
             goal: goal.map(|status| GoalCard {
+                id: None,
                 objective: "ship it".into(),
                 status,
                 blocked_on: None,

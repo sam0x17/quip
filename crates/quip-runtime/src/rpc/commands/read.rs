@@ -515,10 +515,12 @@ pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
     }
     let cwd = Path::new(&session.cwd);
     for template in resources.templates {
-        let scope = if Path::new(&template.path).starts_with(cwd) {
-            "project"
-        } else {
-            "user"
+        let scope = match template.scope {
+            Some(quip_types::ResourceScope::Path) => "temporary",
+            Some(quip_types::ResourceScope::Project) => "project",
+            Some(quip_types::ResourceScope::User) => "user",
+            None if Path::new(&template.path).starts_with(cwd) => "project",
+            None => "user",
         };
         commands.push(json!({
             "name": template.name,

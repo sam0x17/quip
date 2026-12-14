@@ -28,11 +28,24 @@ impl Client {
         if peer.uid() != rustix::process::geteuid().as_raw() {
             return Err(RuntimeError::ForeignPeer);
         }
-        Ok(Self {
+        let mut client = Self {
             stream: Some(BufReader::new(stream)),
             socket,
             paths: paths.clone(),
-        })
+        };
+        if *paths.launch != LaunchResources::default() {
+            let action = ClientAction::SetLaunchResources(Box::new((*paths.launch).clone()));
+            let response =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.request(action))
+                    .await
+                    .map_err(|_| RuntimeError::State("launch resource setup timed out".into()))??;
+            if !matches!(response, ServerResult::LaunchResourcesSet) {
+                return Err(RuntimeError::State(
+                    "daemon did not confirm launch resources".into(),
+                ));
+            }
+        }
+        Ok(client)
     }
 
     pub async fn request(&mut self, action: ClientAction) -> Result<ServerResult> {
@@ -378,6 +391,53 @@ pub fn refused_as_older(error: &ProtocolError) -> bool {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn a_launch_requires_a_matching_acknowledgment_before_the_first_chat_request() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let mut paths = RuntimePaths::new(root.path(), root.path().join("config")).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        for exact_session in [false, true] {
+            paths.launch = LaunchResources {
+                exact_session,
+                no_skills: !exact_session,
+                ..Default::default()
+            }
+            .into();
+            for response in [
+                None,
+                Some(Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "unknown variant",
+                ))),
+                Some(Ok(ServerResult::ExpandedPrompt(None))),
+                Some(Ok(ServerResult::LaunchResourcesSet)),
+            ] {
+                let accepted = matches!(response, Some(Ok(ServerResult::LaunchResourcesSet)));
+                let daemon = async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let frame = framing::read_frame(&mut stream).await.unwrap().unwrap();
+                    let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+                    assert!(
+                        matches!(request.action, ClientAction::SetLaunchResources(launch) if launch.no_skills != exact_session && launch.exact_session == exact_session)
+                    );
+                    if let Some(result) = response {
+                        let reply = ServerResponse {
+                            version: PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            result,
+                        };
+                        framing::write_frame(stream.get_mut(), &reply)
+                            .await
+                            .unwrap();
+                    }
+                };
+                let (connected, ()) = tokio::join!(Client::connect(&paths), daemon);
+                assert_eq!(connected.is_ok(), accepted);
+            }
+        }
+    }
 
     /// A daemon on `daemon_version` that answers one request with the
     /// mismatch its build would send.

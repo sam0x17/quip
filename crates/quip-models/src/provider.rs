@@ -224,6 +224,13 @@ impl OpenAiProvider {
         self.prompt_progress
     }
 
+    /// Enable the per-request thinking limit on a managed oMLX route.
+    /// Other OpenAI-compatible Qwen servers may reject this field.
+    pub fn with_omlx_thinking_budget(mut self) -> Self {
+        self.profile.omlx_thinking_budget = true;
+        self
+    }
+
     /// oMLX honors this header on every completion, including compaction.
     pub fn without_cache_store(mut self) -> Self {
         self.skip_cache_store = true;

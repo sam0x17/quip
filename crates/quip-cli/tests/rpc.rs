@@ -522,3 +522,173 @@ async fn delayed_session_reader_keeps_the_next_answer_after_the_tool() {
     );
     assert_eq!(records.last().unwrap()["type"], "agent_settled");
 }
+
+#[tokio::test]
+async fn a_session_id_only_selects_the_initial_rpc_chat() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let _daemon = daemon(root).await;
+    let id = quip_types::SessionId::new().to_string();
+    let started = lines(
+        &invoke(
+            root,
+            &["rpc", "--session-id", &id],
+            b"{\"id\":\"next\",\"type\":\"new_session\"}\n",
+        )
+        .await,
+    );
+    let next = started.iter().find(|row| row["id"] == "next").unwrap();
+    assert_eq!(next["success"], true, "{next}");
+    let fresh = next["data"]["sessionId"].as_str().unwrap();
+    assert_ne!(fresh, id);
+    assert_eq!(started[0]["session"]["id"], id);
+    let ready = lines(&invoke(root, &["--session-id", &id, "--mode=rpc"], b"").await);
+    assert_eq!(ready[0]["session"]["id"], id);
+    let copy = lines(
+        &invoke(
+            root,
+            &["rpc", "--session-id", "empty-copy", "--fork", &id],
+            b"",
+        )
+        .await,
+    );
+    assert_ne!(copy[0]["session"]["id"], id);
+    let repeat = lines(&invoke(root, &["rpc", "--session-id", "empty-copy"], b"").await);
+    assert_eq!(repeat[0]["session"]["id"], copy[0]["session"]["id"]);
+}
+
+#[tokio::test]
+async fn a_live_private_rpc_id_rejects_a_second_open_and_a_saved_fork() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let _daemon = daemon(root).await;
+    let source = lines(&invoke(root, &["rpc"], b"").await);
+    let source = source[0]["session"]["id"].as_str().unwrap();
+    let id = quip_types::SessionId::new().to_string();
+    let mut first = command(root)
+        .args(["rpc", "--no-session", "--session-id", &id])
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(first.stdout.take().unwrap()).lines();
+    let ready = timeout(LIMIT, output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ready: Value = serde_json::from_str(&ready).unwrap();
+    assert_eq!(ready["session"]["id"], id);
+    assert_eq!(ready["session"]["ephemeral"], true);
+    let count = || {
+        std::fs::read_dir(root.join("state/environments"))
+            .unwrap()
+            .count()
+    };
+    let before = count();
+    for args in [
+        &["rpc", "--session-id", &id][..],
+        &["rpc", "--session-id", &id, "--no-session"],
+        &["rpc", "--session-id", &id, "--fork", source],
+    ] {
+        let rejected = invoke(root, args, b"").await;
+        assert!(!rejected.status.success(), "{args:?}");
+        assert!(rejected.stdout.is_empty(), "{args:?}");
+        assert!(!rejected.stderr.is_empty(), "{args:?}");
+        assert_eq!(count(), before, "unbound environment after {args:?}");
+    }
+    drop(first.stdin.take());
+    assert!(
+        timeout(LIMIT, first.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let missing = invoke(root, &["rpc", "--session", &id], b"").await;
+    assert_eq!(missing.status.code(), Some(7), "{missing:?}");
+}
+
+#[tokio::test]
+async fn pooled_rpc_reads_use_the_launch_selection_even_on_the_same_chat() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    let _daemon = daemon(root).await;
+    let first = lines(&invoke(root, &["rpc"], b"").await);
+    let id = first[0]["session"]["id"].as_str().unwrap();
+    for name in ["alpha", "beta"] {
+        std::fs::write(root.join(format!("{name}.md")), "Review $1").unwrap();
+    }
+    let reads = (0..8)
+        .map(|n| format!("{{\"id\":\"{n}\",\"type\":\"get_commands\"}}\n"))
+        .collect::<String>();
+    let reads = reads.as_bytes();
+    let selected = |file| async move {
+        let args = [
+            "--session",
+            id,
+            "-ns",
+            "-ne",
+            "rpc",
+            "-np",
+            "--prompt-template",
+            file,
+        ];
+        lines(&invoke(root, &args, reads).await)
+    };
+    let (alpha, beta) = tokio::join!(selected("alpha.md"), selected("beta.md"));
+    for (records, name) in [(alpha, "alpha"), (beta, "beta")] {
+        assert_eq!(records.len(), 9);
+        for record in &records[1..] {
+            assert_eq!(record["success"], true, "{record}");
+            let commands = record["data"]["commands"].as_array().unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0]["name"], name);
+            assert_eq!(commands[0]["sourceInfo"]["scope"], "temporary");
+        }
+    }
+}
+
+#[tokio::test]
+async fn print_launch_prompt_files_and_literals_reach_only_the_selected_turn() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    std::fs::write(root.join("AGENTS.md"), "automatic-instructions").unwrap();
+    std::fs::write(root.join("private-base.md"), "selected-base").unwrap();
+    std::fs::write(root.join("private-end.md"), "selected-last").unwrap();
+    let server = FakeServer::start(json!({})).await;
+    server.push(reply()).push(reply());
+    let _daemon = daemon_at(root, &format!("{}/v1/chat/completions", server.origin())).await;
+    let args = [
+        "-p",
+        "--session-id",
+        "launch-test",
+        "-nc",
+        "--system-prompt",
+        "private-base.md",
+        "--append-system-prompt",
+        "selected-first",
+        "--append-system-prompt",
+        "private-end.md",
+        "first turn",
+    ];
+    for args in [&args[..], &["-p", "--session-id", "launch-test", "again"]] {
+        let output = invoke(root, args, b"").await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-"));
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let system = |index: usize| {
+        let body = requests[index].json();
+        body["messages"][0]["content"].as_str().unwrap().to_owned()
+    };
+    let first = system(0);
+    let mut rest = first.as_str();
+    for marker in ["selected-base", "selected-first", "selected-last"] {
+        rest = rest.split_once(marker).expect("ordered launch prompt").1;
+    }
+    assert!(!first.contains("automatic-instructions"));
+    assert!(!first.contains("private-"));
+    let resumed = system(1);
+    assert!(resumed.contains("automatic-instructions"));
+    assert!(!resumed.contains("selected-"));
+}

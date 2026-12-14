@@ -127,17 +127,29 @@ Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compar
 
 Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Escape stops the turn; outside a goal it also brings the queued text back, and Enter then sends it as a new turn in place of the stopped one. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal.
+While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Escape stops the turn; outside a goal it also brings the queued text back, and Enter then sends it as a new turn in place of the stopped one. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Use `/quit` to detach while a goal runs. Otherwise, pressing Ctrl-C twice detaches the terminal.
 
 ### Goals and agents
 
-Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.
+Start a goal in a chat with `/goal` followed by an objective. Quip continues across turns. To add acceptance criteria, use Shift+Enter or Ctrl+J to insert a newline and start each criterion with `- `.
+
+```text
+/goal Fix the failing parser tests
+- The parser accepts quoted values
+- The full test suite passes
+```
+
+Press **Ctrl+C** in the chat to pause a running goal and keep your draft and queued messages. A text selection still takes priority for copying. When a response hits its output limit, Quip automatically tries smaller steps and includes queued steering. If the model still runs out of room after two retries, or an older version already stopped here, use `/goal resume`.
+
+Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal cancel` to control the goal, and `/goal queue <objective>` to line up another one. See `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
+
+Use `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.
 
 Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell, and **Agent permissions and coordination** in `/settings` sets file, shell, browser, and subagent access one by one. A change needs no restart. It reaches running chats, goals and subagents at their next tool call and their next model request, which offers only the tools the permissions allow; a tool that has already started is not stopped. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 
 ### Models and context
 
-Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Automatic sizing follows the ordinary limit for the model, backend and host. Quip uses a conservative default until `quip probe` records a measurement. `quip doctor` explains the limit and `quip status` shows it with any running probe.
+Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. Highlight a model and press **Tab** to reach **Effort**, then use **←** or **→** to choose a level. Press **Enter** to apply your changes. If you use a model scope, **Tab** switches lists. `/effort` opens the panel on the effort row, and `/effort high` sets the level directly. Automatic sizing follows the ordinary limit for the model, backend and host. Quip uses a conservative default until `quip probe` records a measurement. `quip doctor` explains the limit and `quip status` shows it with any running probe.
 
 **For a 1M local chat**, run `quip probe --full-context` in your terminal to check the current model and hardware. Allow several minutes for a real recall test. Quip leaves the ordinary limit in place. After a successful check, open `/model`, move to **Context** and press **End** then **Enter**. The 1,048,576-token window includes room for the reply. Other requests may queue while Quip loads and uses this window. To return the chat to automatic sizing, press **Home** then **Enter** on the same row.
 
@@ -149,13 +161,14 @@ Quip compacts context automatically as a chat fills up. In an idle chat, use `/c
 
 ### Chat flags
 
-These flags open a chat or set it up, in the terminal and with `--print`. All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` also follow `quip resume` and `quip continue`. The last of a repeated flag wins.
+These flags open a chat or set it up, in the terminal and with `--print`. All but `-c`, `-r`, `--session`, `--session-id`, `--fork` and `--ephemeral` also follow `quip resume` and `quip continue`. You can repeat resource paths and prompt additions in order. For single values, the last one wins.
 
 | Flag | Effect |
 | --- | --- |
 | `-c`, `--continue` | Continue the most recent chat in this directory |
 | `-r`, `--resume` | Open the cross-project picker (terminal only) |
 | `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, which is imported first |
+| `--session-id ID` | Open or create a chat by UUID or a label scoped to this directory, such as `review-1` |
 | `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
 | `-n`, `--name NAME` | Name the chat the command opens |
 | `--ephemeral`, `--no-session` | Keep the chat in daemon memory only |
@@ -168,6 +181,12 @@ These flags open a chat or set it up, in the terminal and with `--print`. All bu
 | `-xt`, `--exclude-tools LIST` | Turn these tools off, MCP tools included |
 | `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
 | `-nbt`, `--no-builtin-tools` | Turn the built-in tools off and keep agent, Git, MCP, browser and extension tools |
+| `--skill PATH`, `-ns`, `--no-skills` | Add a skill file or directory, or skip automatic skill discovery |
+| `--prompt-template PATH`, `-np`, `--no-prompt-templates` | Add a template file or directory, or skip automatic template discovery |
+| `-e PATH`, `--extension PATH`, `-ne`, `--no-extensions` | Add a native extension or directory for project approval, or skip automatic extensions |
+| `-nc`, `--no-context-files` | Skip project instruction files and the project addendum |
+| `--system-prompt TEXT_OR_FILE`, `--append-system-prompt TEXT_OR_FILE` | Replace the base prompt or append instructions from text or a file |
+| `--offline` | Skip automatic updates on this launch. Providers and tools can still use the network |
 | `--no-mcp` | Start no MCP servers and offer none of their tools |
 | `-a`, `--approve` | Start the folder's current project MCP servers and extensions in each chat the command opens, for that chat only |
 | `-na`, `--no-approve` | Start none of the folder's project MCP servers and extensions in each chat the command opens |
@@ -177,7 +196,9 @@ These flags open a chat or set it up, in the terminal and with `--print`. All bu
 
 `load_skill` stays on while `read` or `bash` does, so `--tools read` offers it too, unless `--exclude-tools` names it. A sub-agent, and a chat that can start sub-agents, always keeps the agent tools that carry messages between them, whatever the tool flags or `tools.exclude` say.
 
-A prompt after `-c`, `-r`, `--session` or `--fork` is sent to that chat once it opens: `quip -c 'Run the tests again'`. An unknown option, a flag's invalid value, an unknown model or a chat that cannot be found is reported on stderr, and the command exits 1 before the terminal changes. Two of `-c`, `-r`, `--session` and `--ephemeral` (`--no-session`) given together keep the parser's own error and exit 2.
+A prompt after `-c`, `-r`, `--session`, `--session-id` or `--fork` is sent to that chat once it opens: `quip -c 'Run the tests again'`. An unknown option, a flag's invalid value, an unknown model or a chat that cannot be found is reported on stderr, and the command exits 1 before the terminal changes. Two of `-c`, `-r`, `--session` and `--ephemeral` (`--no-session`) given together keep the parser's own error and exit 2.
+
+Resource flags apply to the root chats you open on this launch. For example, `quip -ns --skill ./review.md` loads only the named skill if settings allow it. Explicit extensions still need approval. The model receives prompt text and saved chats can retain it. Keep secrets out of prompts.
 
 The tool flags save a selection with the chat, so its later turns, goals and sub-agents keep it, and sub-agents cannot widen it. Opening a chat without tool flags keeps its saved selection and says so; `quip session tools ID` shows it, replaces it or, with `--reset`, clears it. `[tools]` in `settings.toml` narrows every chat: `tools.default` sets the built-in tools each root chat starts from and `tools.exclude` turns tools off everywhere. A change to either reaches running chats at their next tool call, without a restart. A tool selection never widens the agent permissions. [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 

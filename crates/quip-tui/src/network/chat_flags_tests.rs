@@ -9,6 +9,7 @@ const MODEL: &str = "qwen4-standard";
 /// `--model qwen4-standard`, with `tools` and `name`.
 fn flags(tools: Option<ToolFlags>, name: Option<&str>) -> PreparedSetup {
     PreparedSetup {
+        initial_id: None,
         models: chat_setup::ModelChoice {
             model: Some(MODEL.into()),
             thinking: None,
@@ -281,8 +282,10 @@ async fn the_launch_chat_is_created_with_the_name_and_a_later_new_chat_without_i
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(256);
         worker.updates = updates;
-        worker.chat_flags =
-            chat_flags::ChatFlags::launch(flags(None, Some("launch name")), Vec::new());
+        let reserved = SessionId::new();
+        let mut setup = flags(None, Some("launch name"));
+        setup.initial_id = Some(reserved);
+        worker.chat_flags = chat_flags::ChatFlags::launch(setup, Vec::new());
         let cwd = directory.path().to_owned();
         worker
             .handle(Action::New {
@@ -296,6 +299,7 @@ async fn the_launch_chat_is_created_with_the_name_and_a_later_new_chat_without_i
         let launch = made(&actions);
         assert!(warnings_after(&drain(&mut rx), launch).is_empty());
         assert_eq!(created_name(&actions), "launch name");
+        assert_eq!(launch, reserved);
         assert_eq!(flag_requests(&actions, launch), [model_write()]);
         assert!(daemon.lock().unwrap().renames.is_empty());
 
@@ -307,6 +311,7 @@ async fn the_launch_chat_is_created_with_the_name_and_a_later_new_chat_without_i
         let later = made(&actions);
         assert!(warnings_after(&drain(&mut rx), later).is_empty());
         assert_eq!(created_name(&actions), "");
+        assert_ne!(later, reserved);
         assert_eq!(flag_requests(&actions, later), [model_write()]);
         assert!(daemon.lock().unwrap().renames.is_empty());
     })

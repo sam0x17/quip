@@ -13,7 +13,8 @@ use super::{
     BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Eviction, Grant,
     IdentityCache, ProjectScan, ScanError, ScanInput, TrustError, TrustStore, apply_choice,
     baseline_diagnostic, baseline_new_chat, child_directory, discovery_root, evaluate,
-    evaluate_child, folder_decision, scan_directory,
+    evaluate_child, folder_decision,
+    scan::{ScanMode, scan_selected},
 };
 use crate::{
     EnvironmentStore, RuntimePaths, SettingsError, SettingsStore,
@@ -28,7 +29,7 @@ use quip_tools::native::{
 };
 use quip_types::{
     ClientAction, Command, CommandResult, DefaultProjectTrust, ErrorCode, FolderDecision,
-    ProjectTrustUpdate, ProtocolError, ServerResult, Session, SessionId,
+    LaunchExtensions, ProjectTrustUpdate, ProtocolError, ServerResult, Session, SessionId,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -55,6 +56,7 @@ pub(crate) type GrantCell = Arc<Mutex<Option<Grant>>>;
 /// What a chat's project trust is evaluated with.
 #[derive(Clone)]
 pub(crate) struct TrustContext {
+    pub(crate) extensions: LaunchExtensions,
     pub(crate) session_id: SessionId,
     /// The directory the chat runs in.
     pub(crate) cwd: PathBuf,
@@ -166,13 +168,19 @@ impl ProjectTrust {
     /// Scans the chat's folder, hashing only files the identity cache does
     /// not hold. It blocks.
     fn scan(&self, context: &TrustContext) -> Result<ProjectScan, ScanError> {
-        scan_directory(
+        self.scan_for(context, ScanMode::Review)
+    }
+
+    fn scan_for(&self, context: &TrustContext, mode: ScanMode) -> Result<ProjectScan, ScanError> {
+        scan_selected(
             &ScanInput {
                 cwd: &context.cwd,
                 environment: &context.environment,
                 config_dir: &self.paths.config,
             },
             &self.identities,
+            &context.extensions,
+            mode,
         )
     }
 
@@ -208,6 +216,7 @@ impl ProjectTrust {
         ephemeral: Option<GrantCell>,
     ) -> TrustContext {
         TrustContext {
+            extensions: Default::default(),
             session_id,
             cwd: cwd.to_path_buf(),
             environment: tool_environment(environment, session_id, &self.paths),
@@ -292,6 +301,7 @@ impl ProjectTrust {
         journal: &JournalHandle,
         bound: Option<&Arc<EphemeralChat>>,
         session_id: SessionId,
+        extensions: LaunchExtensions,
     ) -> Result<ServerResult, ProtocolError> {
         let chat = ChatSource::find(journal, bound, session_id).await?;
         let root = if chat.session.root_id == chat.session.id {
@@ -304,7 +314,8 @@ impl ProjectTrust {
         let evaluation = self
             .run(move || match root {
                 None => {
-                    let context = chat.context(&trust.paths)?;
+                    let mut context = chat.context(&trust.paths)?;
+                    context.extensions = extensions;
                     let scan = trust.scan(&context).map_err(scan_error)?;
                     Ok(trust.evaluate_scan(&context, &scan))
                 }
@@ -320,6 +331,7 @@ impl ProjectTrust {
         durable: &JournalHandle,
         journal: &JournalHandle,
         bound: Option<&Arc<EphemeralChat>>,
+        extensions: LaunchExtensions,
         update: ProjectTrustUpdate,
     ) -> Result<ServerResult, ProtocolError> {
         let session_id = update.session_id;
@@ -332,7 +344,8 @@ impl ProjectTrust {
         let durable = durable.clone();
         let evaluation = self
             .run(move || {
-                let context = chat.context(&trust.paths)?;
+                let mut context = chat.context(&trust.paths)?;
+                context.extensions = extensions;
                 let scan = trust.scan(&context).map_err(scan_error)?;
                 let presence = trust.presence(&durable);
                 let outcome = apply_choice(
@@ -369,11 +382,18 @@ impl ProjectTrust {
         self: &Arc<Self>,
         result: &Result<ServerResult, ProtocolError>,
         durable: &JournalHandle,
+        extensions: LaunchExtensions,
     ) {
         if let Ok(result) = result
             && let Some(session) = created_session(result)
         {
-            self.begin_baseline(session.clone(), durable.clone(), durable.clone(), None);
+            self.begin_baseline(
+                session.clone(),
+                durable.clone(),
+                durable.clone(),
+                None,
+                extensions,
+            );
         }
     }
 
@@ -384,6 +404,7 @@ impl ProjectTrust {
         chat: &Arc<EphemeralChat>,
         receipt: &ServerResult,
         durable: &JournalHandle,
+        extensions: LaunchExtensions,
     ) {
         if let Some(session) = created_session(receipt) {
             self.begin_baseline(
@@ -391,6 +412,7 @@ impl ProjectTrust {
                 chat.journal.clone(),
                 durable.clone(),
                 Some(chat),
+                extensions,
             );
         }
     }
@@ -407,6 +429,7 @@ impl ProjectTrust {
         journal: JournalHandle,
         durable: JournalHandle,
         bound: Option<&Arc<EphemeralChat>>,
+        extensions: LaunchExtensions,
     ) {
         if session.parent_id.is_some() || session.root_id != session.id {
             return;
@@ -417,7 +440,7 @@ impl ProjectTrust {
         let chat = ChatSource::new(session, bound);
         let trust = self.clone();
         tokio::spawn(async move {
-            let result = trust.baseline(chat, journal, durable).await;
+            let result = trust.baseline(chat, journal, durable, extensions).await;
             {
                 let mut baselines = lock(&trust.baselines);
                 if baselines
@@ -445,10 +468,11 @@ impl ProjectTrust {
         chat: ChatSource,
         journal: JournalHandle,
         durable: JournalHandle,
+        extensions: LaunchExtensions,
     ) -> Result<(), String> {
         let trust = self.clone();
         let result = preparation::readonly(self.workers.clone(), &Cancellation::new(), move |_| {
-            Ok(trust.record_baseline(&chat, &journal, &durable))
+            Ok(trust.record_baseline(&chat, &journal, &durable, extensions))
         })
         .await;
         match result {
@@ -464,12 +488,14 @@ impl ProjectTrust {
         chat: &ChatSource,
         journal: &JournalHandle,
         durable: &JournalHandle,
+        extensions: LaunchExtensions,
     ) -> Result<(), String> {
-        let context = chat
+        let mut context = chat
             .context(&self.paths)
             .map_err(|error| baseline_diagnostic(&error.message))?;
+        context.extensions = extensions;
         let scan = self
-            .scan(&context)
+            .scan_for(&context, ScanMode::Baseline)
             .map_err(|error| baseline_diagnostic(&error))?;
         let grant = context
             .ephemeral
@@ -703,6 +729,7 @@ impl ChatSource {
             (None, None) => Vec::new(),
         };
         Ok(TrustContext {
+            extensions: Default::default(),
             session_id: self.session.id,
             cwd: PathBuf::from(self.session.effective_cwd()),
             environment: tool_environment(environment, self.session.id, paths),

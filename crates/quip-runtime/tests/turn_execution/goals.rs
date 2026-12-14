@@ -316,6 +316,7 @@ async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
         assert_eq!(
             card(&mut client, session.id).await,
             Some(GoalCard {
+                id: Some(goal_id),
                 objective: preview.clone(),
                 status: GoalStatusKind::Running,
                 blocked_on: None,
@@ -326,6 +327,7 @@ async fn session_card_prefers_the_active_goal_then_the_latest_finished_goal() {
         assert_eq!(
             card(&mut client, session.id).await,
             Some(GoalCard {
+                id: Some(goal_id),
                 objective: preview,
                 status: GoalStatusKind::Complete,
                 blocked_on: None,
@@ -574,6 +576,20 @@ async fn a_refused_credential_still_blocks_the_goal_at_once() {
     assert!(!reason.contains("last model failure"), "{reason}");
     assert_eq!(blocked.work_items[0].consecutive_unchanged, 0);
     assert_eq!(blocked.work_items[0].last_failure, None);
+    let retry = client
+        .request(ClientAction::GoalCommand(Box::new(GoalRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            command: GoalUserCommand::Resume {
+                target: GoalTarget {
+                    id: goal,
+                    revision: blocked.record.revision,
+                },
+                retry_item: None,
+            },
+        })))
+        .await;
+    assert!(matches!(retry, Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict));
     assert!(
         timeout(Duration::from_millis(80), listener.accept())
             .await
@@ -696,5 +712,142 @@ async fn retry_after_beyond_the_model_cap_defers_the_next_goal_attempt() {
             .await
             .is_none()
     );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_goal_recovers_automatically_with_steering_on_the_same_lease() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (mut first, _) = request(&listener).await;
+    let current = view(&mut client, session.id, goal).await;
+    let lease = current.record.checkpoint.attempt.unwrap().lease;
+    let steering = "Include the monthly chart.";
+    command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
+                session_id: session.id,
+                branch_id: session.active_branch,
+                lease,
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind: QueuedInputKind::Steering,
+                    text: steering.into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            }))),
+        )
+        .await,
+    );
+    reply(
+        &mut first,
+        &(delta(
+            json!({"reasoning_content": "discard the unfinished response"}),
+            json!("length"),
+        ) + "data: [DONE]\n\n"),
+    )
+    .await;
+    let (mut next, body) = request(&listener).await;
+    let retry = view(&mut client, session.id, goal).await;
+    assert_eq!(retry.record.checkpoint.attempt.unwrap().lease, lease);
+    assert_eq!(body.to_string().matches(steering).count(), 1);
+    assert!(!body.to_string().contains("discard the unfinished response"));
+    assert!(body.to_string().contains("smaller steps"));
+    say(&mut next, &completion("Checked the fixture's result.", &[])).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_output_cutoffs_stop_until_explicit_resume_even_after_restart() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let mut initial = None;
+    for i in 0..3 {
+        let (mut call, body) = request(&listener).await;
+        initial.get_or_insert(
+            view(&mut client, session.id, goal)
+                .await
+                .record
+                .checkpoint
+                .attempt
+                .unwrap()
+                .lease,
+        );
+        assert!(!body.to_string().contains("unaccepted fragment"));
+        if i == 2 {
+            assert!(body.to_string().contains("smallest possible next step"));
+        }
+        reply(
+            &mut call,
+            &(delta(json!({"content":"unaccepted fragment"}), json!("length"))
+                + "data: [DONE]\n\n"),
+        )
+        .await;
+    }
+    let lease = initial.unwrap();
+    let blocked = await_status(&mut client, session.id, goal, GoalStatusKind::Blocked).await;
+    assert!(
+        blocked.reason.as_deref().unwrap().contains("length limit"),
+        "{:?}",
+        blocked.reason
+    );
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let current = view(&mut client, session.id, goal).await;
+    assert_eq!(current.record.checkpoint.status, GoalStatusKind::Blocked);
+    let resume = GoalRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        command: GoalUserCommand::Resume {
+            target: GoalTarget {
+                id: goal,
+                revision: current.record.revision,
+            },
+            retry_item: None,
+        },
+    };
+    // Older terminals tried the generic command first and retried Busy
+    // forever. A restarted, updated daemon must free that command slot.
+    let refused = client
+        .request(ClientAction::ResumeTurn(Box::new(CommandRequest::new(
+            Command::ResumeRun {
+                run_id: lease.run_id,
+                expected_epoch: lease.epoch + 1,
+            },
+        ))))
+        .await;
+    assert!(matches!(refused, Err(RuntimeError::Remote(error))
+        if error.code == ErrorCode::Conflict && error.message.contains("/goal resume")));
+    let applied = submit(&mut client, &resume).await;
+    let (mut next, body) = request(&listener).await;
+    let retry = view(&mut client, session.id, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease;
+    assert_eq!(retry.run_id, lease.run_id);
+    // Blocking fences the old lease, resuming acquires the next one.
+    assert_eq!(retry.epoch, lease.epoch + 2);
+    assert_eq!(applied, submit(&mut client, &resume).await);
+    assert!(!body.to_string().contains("unaccepted fragment"));
+    assert!(body.to_string().contains("smaller steps"));
+    say(&mut next, &completion("Checked the fixture's result.", &[])).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
     daemon.stop().await;
 }

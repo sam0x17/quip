@@ -40,7 +40,7 @@ cursor hidden
 29 2..11 fg=#ef0f31
 29 11..23 fg=#ff14be
 29 23..28 fg=#8b563e bold
-29 28..36 fg=#ff14be
+29 28..49 fg=#ff14be
 30 0..2 fg=#8b563e
 30 2..11 fg=#ef0f31
 30 11..50 fg=#ff14be

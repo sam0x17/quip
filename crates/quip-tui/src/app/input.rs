@@ -26,6 +26,7 @@ const PAGE_OVERLAP: usize = 4;
 #[derive(Default)]
 pub(super) struct Input {
     pub(super) menu: Menu,
+    pub(super) goal_pause: Option<super::interrupt::GoalPause>,
     pub(super) edit_external: bool,
     pub(super) suspend: bool,
     pub(super) close_hint_until: Option<Instant>,
@@ -346,6 +347,7 @@ impl App {
                 }
                 return self.submit(actions, QueuedInputKind::FollowUp);
             }
+            AppClear if self.pause_goal(actions) => return false,
             AppClear => {
                 if self.input.press_clear(Instant::now()) {
                     return true;
@@ -510,7 +512,7 @@ impl App {
     /// Whether a question, a dialog, a modal or the tree is open. Each takes
     /// Escape before transcript search (env-robustness 4.5), so search does
     /// not open over it.
-    fn dialog_open(&self) -> bool {
+    pub(super) fn dialog_open(&self) -> bool {
         self.trust_open()
             || self.directory_prompt.is_some()
             || self.import_prompt.is_some()

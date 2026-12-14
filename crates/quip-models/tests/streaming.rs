@@ -1096,6 +1096,31 @@ async fn capturing_server(
 }
 
 #[tokio::test]
+async fn a_managed_omlx_route_limits_thinking_only_for_enabled_requests() {
+    let (config, server) = capturing_server(3).await;
+    let external = provider(config);
+    let managed = external
+        .clone()
+        .with_omlx_thinking_budget()
+        .without_cache_store();
+    let mut req = request();
+    req.reasoning = Some(ReasoningLevel::Xhigh);
+    external.complete(req.clone()).await.unwrap();
+    managed.complete(req.clone()).await.unwrap();
+    req.reasoning = Some(ReasoningLevel::Off);
+    managed.complete(req).await.unwrap();
+    let captured = server.await.unwrap();
+    let body = |index: usize| serde_json::from_slice::<Value>(&captured[index].1).unwrap();
+    let mut budgeted = body(1);
+    assert_eq!(
+        budgeted.as_object_mut().unwrap().remove("thinking_budget"),
+        Some(json!(24_576))
+    );
+    assert_eq!(budgeted, body(0));
+    assert!(body(2).get("thinking_budget").is_none());
+}
+
+#[tokio::test]
 async fn the_provider_enum_sends_chat_completions_bytes_unchanged() {
     let (config, server) = capturing_server(3).await;
     let direct = provider(config);

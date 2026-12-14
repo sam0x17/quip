@@ -27,6 +27,15 @@ macro_rules! id_type {
     )+};
 }
 
+impl SessionId {
+    /// A version 8 ID for a client-defined, stable 128-bit digest prefix.
+    pub fn from_digest(mut bytes: [u8; 16]) -> Self {
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Self(Uuid::from_bytes(bytes))
+    }
+}
+
 id_type!(
     SessionId,
     BranchId,

@@ -131,6 +131,9 @@ pub struct ProviderProfile {
     pub supports_images: bool,
     pub supports_tools: bool,
     pub qwen_reasoning: bool,
+    /// The managed oMLX server can end thinking early to leave room for
+    /// tools and text. External Qwen endpoints share the base profile.
+    pub omlx_thinking_budget: bool,
     pub stream_usage: bool,
     pub require_done: bool,
     /// Vision preprocessing used to charge image prompt tokens before dispatch.
@@ -151,6 +154,7 @@ impl ProviderProfile {
             supports_images: true,
             supports_tools: true,
             qwen_reasoning: true,
+            omlx_thinking_budget: false,
             stream_usage: true,
             require_done: true,
             image_tokens: ImageTokenProfile::Qwen4Omlx,
@@ -179,6 +183,7 @@ impl ProviderProfile {
             supports_images: false,
             supports_tools: false,
             qwen_reasoning: false,
+            omlx_thinking_budget: false,
             stream_usage: false,
             require_done: true,
             image_tokens: ImageTokenProfile::Qwen4Conservative,

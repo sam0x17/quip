@@ -583,7 +583,17 @@ fn an_empty_chat_forks_into_a_new_empty_chat() {
         panic!("expected a chat, got {:?}", outcome.result);
     };
 
-    let copy = fixture.print("work", &["--fork", &start_of(empty.id)]);
+    let destination = SessionId::new();
+    let copy = fixture.print(
+        "work",
+        &[
+            "--fork",
+            &start_of(empty.id),
+            "--session-id",
+            &destination.to_string(),
+        ],
+    );
+    assert_eq!(copy, destination);
     assert_ne!(copy, empty.id);
     assert_eq!(texts(&model.next()), ["Say done."]);
     let shown = fixture.show(copy);
@@ -664,4 +674,96 @@ fn a_claude_code_session_file_forks_with_its_history() {
     );
     assert_eq!(texts.last().map(String::as_str), Some("Say done."));
     assert_eq!(cwd_of(&fixture.show(copy)), fixture.path("work"));
+}
+
+#[test]
+fn an_exact_label_is_stable_only_in_its_directory_and_survives_a_restart() {
+    let fixture = Fixture::new();
+    let (daemon, model) = start(&fixture);
+    let id = fixture.print(
+        "work",
+        &["--session-id", "dev_1.a-b", "-nt", "--name", "topic"],
+    );
+    assert_eq!(offered(&model.next()), Vec::<String>::new());
+    assert_eq!(fixture.show(id).name, "topic");
+    assert_eq!(id.0.get_version_num(), 8);
+    drop(daemon);
+    let (_daemon, model) = start(&fixture);
+    assert_eq!(fixture.print("work", &["--session-id", "dev_1.a-b"]), id);
+    let request = model.next();
+    assert_eq!(texts(&request), ["Say done.", "done", "Say done."]);
+    assert!(offered(&request).is_empty());
+    assert_ne!(fixture.print("other", &["--session-id", "dev_1.a-b"]), id);
+    assert_eq!(texts(&model.next()), ["Say done."]);
+    assert_ne!(fixture.print("work", &["--session-id", "dev_1.A-b"]), id);
+    assert_eq!(texts(&model.next()), ["Say done."]);
+}
+
+#[test]
+fn an_exact_id_does_not_steal_a_chat_or_replace_a_fork_or_archived_target() {
+    let fixture = Fixture::new();
+    let (_daemon, model) = start(&fixture);
+    let id = SessionId::new();
+    let value = id.to_string();
+    assert_eq!(fixture.print("work", &["--session-id", &value]), id);
+    model.next();
+    let copy = SessionId::new();
+    assert_eq!(
+        fixture.print(
+            "work",
+            &["--session-id", &copy.to_string(), "--fork", &value]
+        ),
+        copy
+    );
+    assert_eq!(texts(&model.next()), ["Say done.", "done", "Say done."]);
+    let refuse = |cwd: &str, extra: &[&str], expected: &str| {
+        let output = fixture
+            .command(cwd)
+            .args(["--print", "--session-id", &value])
+            .args(extra)
+            .arg("Say done.")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+        assert!(model.idle());
+    };
+    refuse("other", &[], "another directory");
+    refuse("work", &["--fork", &copy.to_string()], "already in use");
+    refuse("work", &["--ephemeral"], "already in use");
+    let archived = fixture
+        .command("work")
+        .args(["session", "archive", &value])
+        .output()
+        .unwrap();
+    assert!(archived.status.success());
+    refuse("work", &[], "deleted");
+    assert!(fixture.show(id).archived);
+}
+
+#[test]
+fn a_private_id_is_available_again_after_the_chat_closes() {
+    let fixture = Fixture::new();
+    let (_daemon, model) = start(&fixture);
+    let id = SessionId::new();
+    let value = id.to_string();
+    assert_eq!(
+        fixture.print("work", &["--session-id", &value, "--ephemeral"]),
+        id
+    );
+    model.next();
+    assert!(
+        !fixture
+            .command("work")
+            .args(["session", "show", &value])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fixture.print("work", &["--session-id", &value]), id);
+    assert_eq!(texts(&model.next()), ["Say done."]);
 }

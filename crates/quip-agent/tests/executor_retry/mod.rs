@@ -388,7 +388,7 @@ async fn a_lasting_failure_is_final_and_records_no_cause() {
 }
 
 #[tokio::test]
-async fn invalid_requests_and_length_truncation_are_never_retried() {
+async fn ordinary_invalid_requests_and_cutoff_text_are_never_retried_as_transient_failures() {
     let invalid = Reply {
         bytes: br#"{"error":{"message":"Unknown field.","type":"invalid_request_error"}}"#.to_vec(),
         hold_open: false,
@@ -1507,4 +1507,159 @@ async fn a_summary_refused_at_its_smallest_chunk_blocks_with_the_refusal() {
     );
     assert_eq!(checkpoints(&fixture), 0);
     assert_eq!(server.finish().await.len(), 2);
+}
+
+fn length_stop(value: Value) -> Reply {
+    Reply {
+        bytes: [delta(value, json!("length")), b"data: [DONE]\n\n".to_vec()].concat(),
+        hold_open: false,
+        status: 200,
+    }
+}
+
+#[tokio::test]
+async fn a_thinking_only_cutoff_reduces_effort_for_one_response_and_respects_the_retry_limit() {
+    for limit in 0..=2 {
+        let mut script = vec![length_stop(
+            json!({"reasoning_content":"unfinished reasoning"}),
+        )];
+        if limit > 0 {
+            script.push(length_stop(
+                json!({"reasoning_content":"unfinished reasoning"}),
+            ));
+        }
+        if limit == 2 {
+            script.push(tool_reply(
+                "write-1",
+                "write",
+                json!({"path":"result.txt","content":"done"}),
+            ));
+            script.push(answer("Finished."));
+        }
+        let server = FakeServer::start(script).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        fixture.executor.retry_policy = Some(Arc::new(move || RetryPolicy {
+            max_retries: limit,
+            ..RetryPolicy::BASELINE
+        }));
+        let outcome = run(&fixture, Cancellation::new()).await;
+        let requests = server.finish().await;
+        if limit == 2 {
+            assert_eq!(outcome, TurnOutcome::Completed);
+            assert_eq!(fixture.tools().len(), 1);
+            assert_eq!(requests[2]["reasoning_effort"], "off");
+            assert_eq!(requests[3]["reasoning_effort"], "high");
+            assert!(
+                !requests[3]
+                    .to_string()
+                    .contains("smallest possible next step")
+            );
+        } else {
+            assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+            assert_eq!(requests.len(), 1 + limit as usize);
+        }
+        assert_eq!(requests[0]["reasoning_effort"], "high");
+        if limit > 0 {
+            assert_eq!(requests[1]["reasoning_effort"], "low");
+        }
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.to_string().contains("unfinished reasoning"))
+        );
+        assert_eq!(
+            attempts(&fixture)
+                .iter()
+                .filter(|(_, details, _)| details["output_recovery"] == true)
+                .count(),
+            limit as usize
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_goal_discards_cutoff_calls_and_keeps_already_settled_tools() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "accepted",
+            "write",
+            json!({"path":"once.txt","content":"once"}),
+        ),
+        length_stop(
+            json!({"tool_calls":[{"index":0,"id":"discard","type":"function","function":{
+                "name":"write","arguments":json!({"path":"never.txt","content":"never"}).to_string()
+            }}]}),
+        ),
+        answer("Done."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let outcome = tokio::time::timeout(
+        HANG,
+        fixture.executor.execute_with_goal_prompt(
+            fixture.run.lease(),
+            Cancellation::new(),
+            Some("Write once."),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(fixture.tools().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("once.txt")).unwrap(),
+        "once"
+    );
+    assert!(!fixture.root.path().join("never.txt").exists());
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[2].to_string().contains("never.txt"));
+    assert!(requests[2].to_string().contains("smaller steps"));
+    assert_eq!(attempts(&fixture)[0].1["tool_calls"][0]["id"], "discard");
+}
+
+#[tokio::test]
+async fn ordinary_output_and_transient_failures_share_one_retry_limit() {
+    for first_length in [true, false] {
+        let length = length_stop(json!({"reasoning_content":"unfinished reasoning"}));
+        let mut script = vec![length, unavailable()];
+        if !first_length {
+            script.reverse();
+        }
+        let server = FakeServer::start(script).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        enable_retry(&mut fixture, Arc::new(TestClock::default()));
+        fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
+            max_retries: 1,
+            ..RetryPolicy::BASELINE
+        }));
+        let outcome = run(&fixture, Cancellation::new()).await;
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_wake_prompt_is_not_a_goal_retry_allowance() {
+    let server = FakeServer::start(vec![length_stop(json!({"content":"Partial answer."}))]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy::DISABLED));
+    let outcome = tokio::time::timeout(
+        HANG,
+        fixture.executor.execute_with(
+            fixture.run.lease(),
+            Cancellation::new(),
+            quip_agent::executor::RunOptions {
+                goal_prompt: Some("Read newly arrived mail."),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(server.finish().await.len(), 1);
+    assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
 }

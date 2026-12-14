@@ -248,7 +248,7 @@ pub(crate) struct EngineRoutes {
     dispatch: Dispatch,
     /// Capacity errors and degraded loads of the configured model since
     /// the generation launched, and the temporary cap they set (design
-    /// section 6.6). The other models a generation serves have none yet.
+    /// section 6.6). The other monitors live with their served models.
     health: Arc<HealthMonitor>,
     /// The models installed since the current generation launched, which
     /// the next one serves (design section 7.3).
@@ -405,6 +405,7 @@ pub(crate) enum SwapEnd {
 struct HealthGate {
     gate: Arc<dyn InferenceGate>,
     health: Option<Arc<HealthMonitor>>,
+    activity: Arc<GenerationActivity>,
     run: Option<RunId>,
     order: Option<gpu_switch::DispatchOrder>,
     claim: Arc<removal::Claim>,
@@ -439,7 +440,13 @@ impl InferenceGate for HealthGate {
             _ => CapacityErrorKind::MemoryAdmission,
         };
         if let Some(health) = &self.health {
-            health.capacity_error(prompt_tokens, kind, self.run);
+            // Revoking a generation takes the same lock. A callback
+            // either finishes before retirement or leaves the next
+            // generation's health and saved measurements untouched.
+            let _runs = self.activity.runs.lock().expect("engine activity mutex");
+            if !self.activity.revoked.is_cancelled() {
+                health.capacity_error(prompt_tokens, kind, self.run);
+            }
         }
         self.gate.capacity_error(prompt_tokens, error);
     }
@@ -479,8 +486,13 @@ struct Generation {
     /// The context capacity, per-chat ceilings and display profile this
     /// generation launched with.
     capacity: Arc<GenerationCapacity>,
+    activity: Arc<GenerationActivity>,
+}
+
+#[derive(Default)]
+struct GenerationActivity {
     revoked: Cancellation,
-    runs: Arc<Mutex<BTreeSet<RunId>>>,
+    runs: Mutex<BTreeSet<RunId>>,
 }
 
 impl EngineRoutes {
@@ -610,8 +622,7 @@ impl EngineRoutes {
                 temporary: false,
                 inference,
                 capacity,
-                revoked: Cancellation::new(),
-                runs: Arc::default(),
+                activity: Arc::default(),
             });
         assert!(replaced.is_none(), "engine generation still published");
         self.windows.stale.store(false, Ordering::Release);
@@ -626,8 +637,12 @@ impl EngineRoutes {
         let affected = {
             let mut routes = self.current.lock().expect("engine routes mutex");
             routes.take().map_or_else(Vec::new, |generation| {
-                let runs = generation.runs.lock().expect("engine activity mutex");
-                generation.revoked.cancel();
+                let runs = generation
+                    .activity
+                    .runs
+                    .lock()
+                    .expect("engine activity mutex");
+                generation.activity.revoked.cancel();
                 runs.iter().copied().collect()
             })
         };
@@ -655,21 +670,19 @@ impl EngineRoutes {
         served.iter().chain(added).cloned().collect()
     }
 
-    /// Capture all local grants from one generation and the same health
-    /// limit that applies to inference on the configured model.
+    /// Use each model's dispatch limit for its child grants too.
     pub(crate) fn child_grants(&self, policy: &mut quip_store::AgentPolicy, default: Option<&str>) {
         // A temporary profile serves one request. It must never change
         // the default inherited by a child, even during its launch.
         let capacity = self.capacity();
         let available = self.is_available();
-        let health = self.health.cap();
         for model in self.removals.listed(&capacity).iter() {
             let (limits, choices) = capacity.of(&model.id);
             let model_limit = limits.model_limit.unwrap_or(limits.configured);
             let grants = if !available {
                 quip_store::ContextGrantTable::Stopped { model_limit }
             } else {
-                let cap = health.filter(|_| capacity.is_configured(&model.id));
+                let cap = self.health_cap(&capacity, &model.id);
                 choices.child_grants(cap, model_limit)
             };
             if policy.context_grants.is_none() || default == Some(&model.id) {
@@ -679,10 +692,21 @@ impl EngineRoutes {
         }
     }
 
-    /// Only the configured model of the ordinary generation contributes
-    /// to this health record. Use the same cap for selection and dispatch.
+    /// Temporary windows never contribute to an ordinary model's cap.
+    fn model_health<'a>(
+        &'a self,
+        capacity: &'a GenerationCapacity,
+        model: &str,
+    ) -> Option<&'a Arc<HealthMonitor>> {
+        capacity
+            .other_health(model)
+            .or_else(|| (model.is_empty() || self.health.tracks(model)).then_some(&self.health))
+    }
+
+    /// Use the same cap for selection and dispatch.
     fn health_cap(&self, capacity: &GenerationCapacity, model: &str) -> Option<u64> {
-        self.health.cap().filter(|_| capacity.is_configured(model))
+        self.model_health(capacity, model)
+            .and_then(|monitor| monitor.cap())
     }
 
     /// The per-chat ceilings of `model`: the current generation's, or for a
@@ -937,12 +961,13 @@ impl EngineRoutes {
 
 struct RunAdmission {
     run: RunId,
-    runs: Arc<Mutex<BTreeSet<RunId>>>,
+    activity: Arc<GenerationActivity>,
 }
 
 impl Drop for RunAdmission {
     fn drop(&mut self) {
-        self.runs
+        self.activity
+            .runs
             .lock()
             .expect("engine activity mutex")
             .remove(&self.run);
@@ -1110,13 +1135,14 @@ impl EngineRoutes {
         let health_run = run;
         let run = run.map(|run| {
             generation
+                .activity
                 .runs
                 .lock()
                 .expect("engine activity mutex")
                 .insert(run);
             RunAdmission {
                 run,
-                runs: generation.runs.clone(),
+                activity: generation.activity.clone(),
             }
         });
         let provider = if private {
@@ -1124,23 +1150,21 @@ impl EngineRoutes {
         } else {
             route.provider
         };
-        // Repeated capacity errors hold every chat on the configured model
-        // below a lower ceiling until the engine launches again. The health
-        // record is that model's, measured against its ceiling, so another
-        // model's requests neither add to it nor take its cap.
+        // A request can lower only its own model's ceiling.
         let (_, choices) = generation.capacity.of(model);
-        let configured = !generation.temporary && generation.capacity.is_configured(model);
-        let cap = if generation.temporary {
+        let health = if generation.temporary {
             None
         } else {
-            self.health_cap(&generation.capacity, model)
+            self.model_health(&generation.capacity, model).cloned()
         };
+        let cap = health.as_ref().and_then(|monitor| monitor.cap());
         let limit = choices.effective(cap);
         let claim = Arc::new(claim);
         let gate: Arc<dyn InferenceGate> = Arc::new(HealthGate {
             claim: claim.clone(),
             gate: route.gate,
-            health: configured.then(|| self.health.clone()),
+            health,
+            activity: generation.activity.clone(),
             run: health_run,
             order: self.gpus.order((session, health_run)),
         });
@@ -1156,7 +1180,7 @@ impl EngineRoutes {
             policy: None,
             full_context,
             larger_policies: Vec::new(),
-            revoked: generation.revoked.clone(),
+            revoked: generation.activity.revoked.clone(),
             assignment: Box::new((route.assignment, run, claim)),
             notices: Vec::new(),
         })
@@ -1284,12 +1308,16 @@ impl EngineController {
                 },
             }
         };
-        let capacity = Arc::new(GenerationCapacity::new(&config));
+        let capacity = Arc::new(GenerationCapacity::with_health(
+            &config,
+            process.is_some().then_some(health.as_ref()),
+        ));
         let mut routes = EngineRoutes::new(capacity.clone(), health);
         routes.removals.restore(&directory, &capacity);
         let routes = Arc::new(routes);
         if process.is_some() {
             routes.gpus.published(process.as_ref());
+            record_applied(paths, &routes, &mut config);
             routes.publish(
                 config
                     .managed_inference
@@ -1297,7 +1325,6 @@ impl EngineController {
                     .expect("managed inference routes"),
                 capacity,
             );
-            record_applied(paths, &routes, &mut config);
         }
         let managed = Managed {
             plan: Arc::new(plan),
@@ -1363,7 +1390,7 @@ impl EngineController {
                     .expect("engine routes mutex")
                     .as_ref()
                 {
-                    active.revoked.cancel();
+                    active.activity.revoked.cancel();
                 }
                 managed.routes.wanted.notify_one();
             } else {
@@ -1694,7 +1721,11 @@ impl Managed {
     /// Route chats to a launched generation and record what it applied.
     fn publish(&self, paths: &RuntimePaths, mut config: ExecutionConfig) {
         self.routes.gpus.published(self.process.as_ref());
-        let capacity = Arc::new(GenerationCapacity::new(&config));
+        let capacity = Arc::new(GenerationCapacity::with_health(
+            &config,
+            Some(&self.routes.health),
+        ));
+        record_applied(paths, &self.routes, &mut config);
         self.routes.publish(
             config
                 .managed_inference
@@ -1702,7 +1733,6 @@ impl Managed {
                 .expect("managed inference routes"),
             capacity,
         );
-        record_applied(paths, &self.routes, &mut config);
     }
 
     /// Show chats the capacity the next launch resolves, while production

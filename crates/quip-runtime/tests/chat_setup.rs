@@ -120,6 +120,7 @@ fn conflict() -> Reply {
 
 fn off() -> PreparedSetup {
     PreparedSetup {
+        initial_id: None,
         models: ModelChoice {
             model: None,
             thinking: Some(ThinkingLevel::Off),

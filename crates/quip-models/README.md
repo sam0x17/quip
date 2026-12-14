@@ -8,6 +8,8 @@ Bounded model streaming, over OpenAI-compatible Chat Completions, the Anthropic 
 
 `OpenAiProvider` accepts a full chat-completions URL, an explicit capability profile, and transport limits. `ProviderProfile::qwen_omlx` preserves the existing Qwen settings: `off`, `low`, `high`, or `xhigh` reasoning, `max_tokens`, streaming usage, tools, and images. Reasoning defaults to high. Generic profiles opt in to optional capabilities; neither profile sends a developer role or `store` field.
 
+On managed oMLX routes, `OpenAiProvider::with_omlx_thinking_budget` asks the engine to leave a quarter of each reply for text and tool calls. With 32,768 output tokens the thinking budget is 24,576. The effort level and total output limit stay the same. Quip omits the budget when reasoning is off, including during summarization.
+
 ```rust,no_run
 use quip_models::{
     CompletionRequest, EndpointConfig, OpenAiProvider, ProviderProfile,

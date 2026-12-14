@@ -44,6 +44,16 @@ journal format or the library APIs.
   agents. One limit across the whole tree also applies when an agent
   reopens for another assignment.
 
+- `--session-id ID` opens or creates a chat by UUID or by a label local to
+  the current directory, including in print and RPC mode. With `--fork` it
+  names the new copy. `--offline` skips automatic update checks for one
+  interactive launch. Providers and tools can still use the network.
+
+- For one launch, choose skills, prompt templates, project instructions
+  and native extensions with [chat flags](README.md#chat-flags). Supply
+  a system prompt or append instructions as text or from files.
+  Project approval and tool permissions still apply.
+
 - [Session RPC](docs/rpc.md) lets a host run a chat over JSONL with
   `quip rpc` or `quip --mode rpc`. Follow live messages, queue input,
   cancel work and reconnect to saved chats. Use `quip rpc --raw-ipc`

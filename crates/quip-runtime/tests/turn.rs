@@ -454,6 +454,7 @@ async fn only_the_first_chat_a_process_opens_takes_the_flags_name() {
 async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
     let missing = SessionId::new();
     let setup = PreparedSetup {
+        initial_id: None,
         models: ModelChoice {
             model: Some("local/model".into()),
             thinking: Some(ThinkingLevel::High),

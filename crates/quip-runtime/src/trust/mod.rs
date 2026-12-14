@@ -25,6 +25,7 @@ pub use evaluate::{
     save_folder_choice,
 };
 pub use identity::{FileRef, IdentityCache};
+pub(crate) use scan::extension_file_error;
 pub use scan::{
     EntryState, ProjectEntry, ProjectLaunch, ProjectScan, ResolvedEntry, ScanError, ScanInput,
     discovery_root, project_base, scan_directory,
@@ -101,6 +102,24 @@ impl PathRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("path is not valid UTF-8")]
 pub struct NotUtf8;
+
+/// The first explicit definition owns its prefix, including while untrusted.
+pub(crate) fn launch_extension_path<'a>(
+    launch: &'a quip_types::LaunchExtensions,
+    name: &str,
+) -> Option<&'a Path> {
+    launch
+        .paths
+        .iter()
+        .find(|path| path.file_name().is_some_and(|file| file == name))
+        .map(std::path::PathBuf::as_path)
+}
+
+/// The invocation supplies the file name. Its directories and link target
+/// are private, including when the trust store keeps a copy of the summary.
+pub(crate) fn launch_extension_label(name: &str) -> String {
+    format!("--extension {name}")
+}
 
 /// A resource name as an entry shows it in its `id`, `name` and `source`: a
 /// name with a character that `{:?}` escapes, such as a control character,

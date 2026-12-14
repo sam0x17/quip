@@ -684,6 +684,7 @@ fn tail(mut file: impl Read + Seek, size: u64) -> StoreResult<String> {
 pub(super) fn instructions() -> &'static str {
     concat!(
         "\nWork on the objective and verify the result using the available tools. ",
+        "Take one concrete step at a time. Use tools early and split large changes into small, independently verifiable edits. ",
         "After the work is complete, end a final assistant message with a ```quip-goal fenced JSON block. ",
         "Use {\"revision\":1,\"criteria\":{\"1\":{\"assessment\":\"What passed and how you checked it\",",
         "\"checks\":[\"exact shell command already run\"]}},\"limitations\":[]}. ",

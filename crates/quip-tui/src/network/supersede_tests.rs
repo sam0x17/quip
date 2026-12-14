@@ -145,3 +145,48 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_goal_ownership_conflict_keeps_the_daemons_goal_advice() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let advice = "This chat has an active goal. Use /goal resume to continue.";
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let request = read_request(&mut stream).await;
+        reply_result(
+            &mut stream,
+            &request,
+            Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                format!("conflict: {advice}"),
+            )),
+        )
+        .await;
+    });
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    worker.branch = Some(branch.clone());
+    worker
+        .handle(Action::Submit {
+            session,
+            branch,
+            text: "new prompt".into(),
+            attachments: Vec::new(),
+            supersede: Some(RunLease {
+                run_id: RunId::new(),
+                epoch: 2,
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::Error {message, draft: Some(text)})
+        if message == advice && text == "new prompt")
+    );
+    assert!(worker.pending.is_none());
+    server.await.unwrap();
+}

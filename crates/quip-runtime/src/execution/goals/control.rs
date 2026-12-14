@@ -87,6 +87,10 @@ pub(super) fn apply(
                     if matches!(operation, GoalCommand::Resume { .. } | GoalCommand::Reopen) {
                         record = reconcile_goal(tx, blobs, record, &mut goal, now)?;
                     }
+                    if let GoalCommand::Resume { retry_item } = &operation {
+                        record =
+                            retry_output_limit(tx, blobs, record, &mut goal, *retry_item, now)?;
+                    }
                     if matches!(operation, GoalCommand::Pause(_) | GoalCommand::Cancel) {
                         cancellation = request_pause(tx, &goal)?;
                     }
@@ -246,6 +250,47 @@ fn reconcile_goal(
         )?;
     }
     Ok(record)
+}
+
+/// Older daemons persisted output cutoffs as a generic dependency. Only an
+/// explicit retry of the matching goal and run can release that dependency.
+fn retry_output_limit(
+    tx: &mut GoalTransaction<'_>,
+    blobs: &BlobStore,
+    record: GoalRecord,
+    goal: &mut Goal,
+    retry_item: Option<WorkItemId>,
+    now: TimestampMs,
+) -> StoreResult<GoalRecord> {
+    let Some(item) = goal.work().values().find(|item| {
+        retry_item.is_none_or(|id| item.id == id)
+            && matches!(&item.availability, WorkAvailability::Blocked {
+                reason: BlockReason::Dependency { dependency: DependencyId(1), detail, .. }
+            } if detail == OUTPUT_LIMIT)
+    }) else {
+        return Ok(record);
+    };
+    if record.slot != GoalSlot::Active
+        || goal.attempt().is_some()
+        || !matches!(tx.active_run(record.session_id)?, Some(run)
+            if output_cutoff(&run) && tx.goal_owns_run(record.id, run.id)?)
+    {
+        return Ok(record);
+    }
+    let operation = GoalCommand::Observe {
+        item: item.id,
+        progress: item.progress.clone(),
+        availability: WorkAvailability::Ready,
+    };
+    mutate(
+        tx,
+        blobs,
+        &record,
+        goal,
+        Authority::Controller,
+        operation,
+        now,
+    )
 }
 
 fn no_active_run(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<()> {

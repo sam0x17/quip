@@ -26,7 +26,10 @@ pub use builtin::{
     builtin_root, materialize_builtin,
 };
 pub use command::{body, invocation_text};
-pub use discovery::{discover, discover_with_cancellation, discover_with_labels};
+pub use discovery::{
+    discover, discover_selected, discover_with_cancellation, discover_with_labels,
+    validate_launch_registry, validate_launch_roots,
+};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

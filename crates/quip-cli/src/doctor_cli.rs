@@ -164,21 +164,18 @@ pub(crate) async fn run(
         inspect_daemon(paths),
         inspect_service(paths, executable.clone())
     );
-    let live = daemon
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .map_or_else(LiveCapacity::default, |daemon| daemon.capacity);
     let engine = daemon
         .as_ref()
         .ok()
         .and_then(|daemon| daemon.as_ref()?.engine.as_ref());
     gpus::check(&mut report, paths, engine).await;
     let gpu_wait = engine.and_then(|engine| engine.gpu_wait.clone());
-    let status = report_daemon(
-        &mut report,
-        daemon.map(|daemon| daemon.map(|live| live.status)),
-    );
+    let (lifecycle, live) = match daemon {
+        Ok(Some(daemon)) => (Ok(Some(daemon.status)), daemon.capacity),
+        Ok(None) => (Ok(None), LiveCapacity::default()),
+        Err(error) => (Err(error), LiveCapacity::default()),
+    };
+    let status = report_daemon(&mut report, lifecycle);
     if let Some(wait) = gpu_wait {
         report.record(
             "gpu_wait",
@@ -330,13 +327,12 @@ struct LiveDaemon {
 
 /// What the running daemon applies now, which can differ from what the
 /// saved settings and records resolve to. Without a daemon both are empty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 struct LiveCapacity {
     /// When it executes turns, the context ceiling its generation applies.
     context_tokens: Option<u64>,
-    /// The lower ceiling repeated capacity errors hold chats to, which
-    /// lives in the daemon's memory until the engine launches again.
-    cap_tokens: Option<u64>,
+    /// Select the cap by model once the saved settings have been read.
+    status: Option<Box<quip_types::CapacityStatus>>,
 }
 
 async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'static str> {
@@ -364,13 +360,11 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
             _ => None,
         };
         // A daemon from before capacity requests holds no cap.
-        let cap_tokens = match client
+        let capacity = match client
             .request(ClientAction::Capacity(Box::new(CapacityCommand::Status)))
             .await
         {
-            Ok(ServerResult::Capacity(status)) => {
-                status.health.and_then(|health| health.cap_tokens)
-            }
+            Ok(ServerResult::Capacity(status)) => Some(status),
             _ => None,
         };
         Ok(Some((
@@ -379,7 +373,7 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
                 status,
                 capacity: LiveCapacity {
                     context_tokens,
-                    cap_tokens,
+                    status: capacity,
                 },
                 engine: None,
             },
@@ -943,7 +937,11 @@ fn check_capacity(
         _ => Applies::SavedSettings,
     };
     let (mut status, mut detail) = capacity_detail(&view, applies, live.context_tokens);
-    if let Some(cap) = live.cap_tokens {
+    let cap_tokens = live
+        .status
+        .as_deref()
+        .and_then(|status| view.live_cap(status));
+    if let Some(cap) = cap_tokens {
         status = Status::Notice;
         detail.push_str(&live_cap_text(cap));
     }
@@ -964,7 +962,7 @@ fn check_capacity(
         name: "capacity",
         status,
         detail,
-        data: Some(view.json(live.cap_tokens)),
+        data: Some(view.json(cap_tokens)),
     });
 }
 

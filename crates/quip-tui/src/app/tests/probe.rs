@@ -40,6 +40,7 @@ fn status(run: Option<CapacityRun>) -> CapacityStatus {
                 name: "goal chat".into(),
             }],
         }),
+        other_health: Default::default(),
         health: None,
         auto_probe: Default::default(),
     }
@@ -904,6 +905,25 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     press(&mut app, &actions, KeyCode::Esc);
     capacity(&mut app, off.clone());
     // Under `off` the suspect measurement waits for doctor.
+    assert!(app.probe.banner.is_none());
+    let mut second = off.clone();
+    second.health = None;
+    second.other_health.insert(
+        "qwen4-standard".into(),
+        CapacityHealth {
+            cap_tokens: Some(135_000),
+            ..Default::default()
+        },
+    );
+    capacity(&mut app, second.clone());
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some(
+            "qwen4-standard is held to 135,000 tokens after capacity errors. Choose a lower ceiling in /model."
+        )
+    );
+    press(&mut app, &actions, KeyCode::Esc);
+    capacity(&mut app, second);
     assert!(app.probe.banner.is_none());
     let mut prompt = off.clone();
     prompt.auto_probe = AutoProbe::Prompt;

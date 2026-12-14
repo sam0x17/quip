@@ -392,6 +392,33 @@ fn skip_this_version_is_remembered() {
 }
 
 #[test]
+fn offline_skips_the_check_and_prompt_for_only_one_launch() {
+    let fixture = Fixture::new();
+    let fresh = fixture.cache();
+    fixture.make_due();
+    let before = fixture.cache();
+    let mut command = fixture.command();
+    command.arg("--offline");
+    let mut session = Session::start(command);
+    session.wait_for(ALTERNATE_SCREEN);
+    assert!(!session.text().contains("Update available"));
+    drop(session);
+    assert_eq!(fixture.cache(), before);
+    assert!(fixture.proxied().is_empty());
+    assert!(fixture.cargo_calls().is_empty());
+
+    // Use a fresh cache so the ordinary launch needs no network check.
+    fs::write(
+        fixture.state.path().join("release-update/check.json"),
+        fresh.to_string(),
+    )
+    .unwrap();
+    let mut session = Session::start(fixture.command());
+    session.wait_for(&prompt_title());
+    assert!(fixture.proxied().is_empty());
+}
+
+#[test]
 fn opted_out_unbound_and_updated_launches_do_not_ask() {
     let fixture = Fixture::new();
     for (name, value) in [("QUIP_NO_UPDATE_CHECK", "1"), ("CI", "true")] {

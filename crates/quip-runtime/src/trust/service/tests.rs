@@ -89,9 +89,18 @@ impl Fixture {
     /// Starts the chat's baseline as the daemon does after creating it, and
     /// returns the chat's view once the baseline has run.
     async fn baseline(&self, journal: &JournalHandle, session: &Session) -> ProjectTrustView {
-        self.trust
-            .begin_baseline(session.clone(), journal.clone(), journal.clone(), None);
-        view(self.trust.view(journal, None, session.id).await)
+        self.trust.begin_baseline(
+            session.clone(),
+            journal.clone(),
+            journal.clone(),
+            None,
+            Default::default(),
+        );
+        view(
+            self.trust
+                .view(journal, None, session.id, Default::default())
+                .await,
+        )
     }
 
     /// The folder's own record, if the store has one.
@@ -233,12 +242,20 @@ async fn an_evaluation_waits_for_the_chats_baseline() {
     let fixture = Fixture::new();
     let (durable, open) = held_grants(&fixture);
     let (journal, session) = fixture.chat(|_, _| {});
-    fixture
-        .trust
-        .begin_baseline(session.clone(), journal.clone(), durable, None);
+    fixture.trust.begin_baseline(
+        session.clone(),
+        journal.clone(),
+        durable,
+        None,
+        Default::default(),
+    );
     let mut read = tokio::spawn({
         let (trust, journal) = (fixture.trust.clone(), journal.clone());
-        async move { trust.view(&journal, None, session.id).await }
+        async move {
+            trust
+                .view(&journal, None, session.id, Default::default())
+                .await
+        }
     });
     assert!(
         tokio::time::timeout(Duration::from_millis(300), &mut read)
@@ -263,9 +280,13 @@ async fn an_evaluation_waits_for_a_baseline_only_so_long() {
     Arc::get_mut(&mut fixture.trust).unwrap().baseline_wait = wait;
     let (durable, open) = held_grants(&fixture);
     let (journal, session) = fixture.chat(|_, _| {});
-    fixture
-        .trust
-        .begin_baseline(session.clone(), journal.clone(), durable, None);
+    fixture.trust.begin_baseline(
+        session.clone(),
+        journal.clone(),
+        durable,
+        None,
+        Default::default(),
+    );
 
     // A turn's scan and a view go on without the baseline once the wait
     // ends, with the resources still pending.
@@ -284,7 +305,14 @@ async fn an_evaluation_waits_for_a_baseline_only_so_long() {
     assert_eq!(evaluation.entries.len(), 1);
     assert!(!evaluation.entries[0].info.admitted);
     let started = Instant::now();
-    let pending = view(bounded(fixture.trust.view(&journal, None, session.id)).await);
+    let pending = view(
+        bounded(
+            fixture
+                .trust
+                .view(&journal, None, session.id, Default::default()),
+        )
+        .await,
+    );
     assert!(started.elapsed() >= wait);
     assert_eq!(notes(&pending).state, ResourceTrustState::New);
     assert!(!notes(&pending).admitted);
@@ -297,7 +325,12 @@ async fn an_evaluation_waits_for_a_baseline_only_so_long() {
         }
     })
     .await;
-    let recorded = view(fixture.trust.view(&journal, None, session.id).await);
+    let recorded = view(
+        fixture
+            .trust
+            .view(&journal, None, session.id, Default::default())
+            .await,
+    );
     assert!(notes(&recorded).admitted);
 }
 
@@ -318,10 +351,20 @@ async fn a_failed_baseline_gives_its_reason_in_the_chats_view() {
     assert!(!notes(&failed).admitted);
     assert_eq!(fixture.record(), None);
     // Later views keep the reason; other chats do not get it.
-    let again = view(fixture.trust.view(&journal, None, session.id).await);
+    let again = view(
+        fixture
+            .trust
+            .view(&journal, None, session.id, Default::default())
+            .await,
+    );
     assert_eq!(again.diagnostics.first(), Some(&reason));
     let (other, session) = fixture.chat(|_, _| {});
-    let unrelated = view(fixture.trust.view(&other, None, session.id).await);
+    let unrelated = view(
+        fixture
+            .trust
+            .view(&other, None, session.id, Default::default())
+            .await,
+    );
     assert!(!unrelated.diagnostics.contains(&reason));
 }
 
@@ -347,11 +390,13 @@ async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
         .await
         .unwrap();
     let session = created_session(&receipt).unwrap().clone();
-    fixture.trust.begin_opened(&chat, &receipt, &durable);
+    fixture
+        .trust
+        .begin_opened(&chat, &receipt, &durable, Default::default());
     let pending = view(
         fixture
             .trust
-            .view(&chat.journal, Some(&chat), session.id)
+            .view(&chat.journal, Some(&chat), session.id, Default::default())
             .await,
     );
     assert!(!notes(&pending).admitted);
@@ -362,6 +407,7 @@ async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
                 &durable,
                 &chat.journal,
                 Some(&chat),
+                Default::default(),
                 ProjectTrustUpdate {
                     session_id: session.id,
                     choice: ProjectTrustChoice::TrustSession,
@@ -421,12 +467,17 @@ async fn under_always_a_full_store_refuses_a_chat_decision_rather_than_evict_ano
     drop(receiver);
     let durable = JournalHandle::new(sender);
     let (journal, session) = fixture.chat(|_, _| {});
-    let pending = view(trust.view(&journal, None, session.id).await);
+    let pending = view(
+        trust
+            .view(&journal, None, session.id, Default::default())
+            .await,
+    );
     let refuse = || {
         trust.choose(
             &durable,
             &journal,
             None,
+            Default::default(),
             ProjectTrustUpdate {
                 session_id: session.id,
                 choice: ProjectTrustChoice::UntrustSession,
@@ -555,8 +606,18 @@ async fn under_always_a_baseline_that_needs_room_keeps_every_chat_decision() {
         let (journal, session) = fixture.chat(|_, _| {});
         let durable = durable.clone();
         async move {
-            trust.begin_baseline(session.clone(), journal.clone(), durable, None);
-            view(trust.view(&journal, None, session.id).await)
+            trust.begin_baseline(
+                session.clone(),
+                journal.clone(),
+                durable,
+                None,
+                Default::default(),
+            );
+            view(
+                trust
+                    .view(&journal, None, session.id, Default::default())
+                    .await,
+            )
         }
     };
 
@@ -719,4 +780,35 @@ fn a_chats_folder_decision_follows_its_grant_and_a_child_its_root_chat() {
             source: DecisionSource::Grant,
         })
     );
+}
+
+#[tokio::test]
+async fn private_extension_commands_wait_for_the_public_chats_baseline() {
+    let fixture = Fixture::new();
+    let config = fixture.top.join("config");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = crate::SettingsStore::open(&config).unwrap();
+    settings.initialize(Settings::default()).unwrap();
+    let mut extensions =
+        crate::extensions::Extensions::new(settings, true, Arc::default(), fixture.trust.clone());
+    let chat = crate::ephemeral::EphemeralChat::detached(SessionId::new(), vec![]);
+    let (done, wait) = watch::channel(false);
+    lock(&fixture.trust.baselines).insert(chat.id, wait);
+    let scope = extensions.scope(chat.id, &fixture.root, &[], Some(&chat));
+    let cancel = Cancellation::new();
+    let listing = scope.list_commands(false, &cancel);
+    tokio::pin!(listing);
+    // Poll exactly once. A real wait subscribes to the pending baseline
+    // before submitting any work to a background scanner.
+    tokio::select! {
+        biased;
+        _ = &mut listing => panic!("listed before the grant was ready"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(done.receiver_count(), 2);
+    done.send(true).unwrap();
+    let listed = listing.await;
+    assert!(listed.diagnostics.is_empty(), "{:?}", listed.diagnostics);
+    assert_eq!(done.receiver_count(), 1);
+    extensions.shutdown().await.unwrap();
 }

@@ -124,6 +124,7 @@ async fn the_goal_card_is_reported_once_after_each_attach_even_without_a_goal() 
         let (session, _) = session();
         let id = session.id;
         let card = GoalCard {
+            id: None,
             objective: "ship it".into(),
             status: GoalStatusKind::Running,
             blocked_on: None,

@@ -411,6 +411,7 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
         )],
     );
     app.goal = Some(GoalCard {
+        id: None,
         objective: "goal".into(),
         status: GoalStatusKind::Paused,
         blocked_on: None,

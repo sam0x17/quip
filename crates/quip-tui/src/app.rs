@@ -239,7 +239,12 @@ pub(crate) async fn run(
                 frames.receive(Cause::Tick, dirty);
                 dirty |= app.poll_pointer(Instant::now());
             }
-            _ = interrupts.recv() => break,
+            _ = interrupts.recv() => {
+                if !app.pause_goal(&actions) {
+                    break;
+                }
+                dirty = true;
+            }
             _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
                 frames.receive(Cause::Update, dirty);
@@ -583,6 +588,8 @@ struct App {
     goal: Option<GoalCard>,
     /// Whether the worker reported the goal card since the chat was shown.
     goal_loaded: bool,
+    /// Just accepted by the daemon, until its next goal card.
+    started_goal: Option<GoalId>,
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
@@ -777,6 +784,7 @@ impl Default for App {
             run: None,
             goal: None,
             goal_loaded: false,
+            started_goal: None,
             agent: None,
             mailbox: None,
             preview: None,
@@ -1509,6 +1517,8 @@ impl App {
                 self.input_queue = None;
                 self.goal = None;
                 self.goal_loaded = false;
+                self.started_goal = None;
+                self.input.goal_pause = None;
                 self.agent = None;
                 self.mailbox = None;
                 self.transcript.set_agent_names(&names);
@@ -1933,6 +1943,19 @@ impl App {
                 self.scroll.scroll_to_end();
                 self.notice(safe_text(&message));
             }
+            Update::GoalStarted(session_id, id) => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.started_goal = Some(id);
+                    if let Some(interrupt::GoalPause::Starting { pause }) = self.input.goal_pause {
+                        self.input.goal_pause =
+                            pause.then_some(interrupt::GoalPause::AfterReceipt(session_id, id));
+                    }
+                }
+            }
             Update::GoalCard { session_id, goal } => {
                 if self
                     .session
@@ -1941,6 +1964,7 @@ impl App {
                 {
                     self.goal = goal.clone();
                     self.goal_loaded = true;
+                    self.started_goal = None;
                 }
                 if let Some(row) = self
                     .rows
@@ -1985,6 +2009,7 @@ impl App {
                 // A failed picker reload after a delete must not leave its
                 // notice behind for a later, unrelated picker.
                 self.picker_notice = None;
+                let draft = draft.filter(|text| !text.is_empty());
                 if draft.is_some()
                     && let Some((id, files)) = self.attachments.submitted.take()
                 {
@@ -2117,6 +2142,8 @@ impl App {
             self.branch = None;
             self.run = None;
             self.goal = None;
+            self.started_goal = None;
+            self.input.goal_pause = None;
             self.agent = None;
             self.mailbox = None;
             self.preview = None;
@@ -2526,13 +2553,18 @@ impl App {
                 self.status = "Loading agent activity...".into();
             }
             "/goal" => {
-                let action = match goal::Action::parse(argument) {
+                let mut action = match goal::Action::parse(argument) {
                     Ok(action) => action,
                     Err(message) => {
                         self.status = message.into();
                         return false;
                     }
                 };
+                // The queue can advance before the worker reads the goal's
+                // revision. Keep implicit changes on the displayed goal.
+                if let goal::Action::Change(target @ None, _) = &mut action {
+                    *target = self.displayed_goal_id();
+                }
                 if matches!(action, goal::Action::Help) {
                     self.status.clear();
                     self.scroll.scroll_to_end();
@@ -2542,6 +2574,14 @@ impl App {
                         self.status = "Open a chat before using /goal.".into();
                         return false;
                     };
+                    let starts = matches!(
+                        action,
+                        goal::Action::Create(_)
+                            | goal::Action::Change(
+                                _,
+                                goal::Change::Resume(_) | goal::Change::Replace(_)
+                            )
+                    );
                     if !self.send(
                         actions,
                         Action::Goal {
@@ -2553,6 +2593,10 @@ impl App {
                         return false;
                     }
                     self.pending = true;
+                    if starts {
+                        self.input.goal_pause =
+                            Some(interrupt::GoalPause::Starting { pause: false });
+                    }
                     self.status = "Contacting the goal controller...".into();
                 }
             }
@@ -2684,6 +2728,36 @@ impl App {
                 }
             },
             "/pause" => self.interrupt(actions),
+            "/run-resume" if self.started_goal.is_some() => {
+                self.status = "This goal is starting. Use /goal to check its progress.".into();
+                return false;
+            }
+            "/run-resume" if self.live_goal().is_some() => {
+                let card = self.live_goal().expect("guard checked the goal");
+                if !matches!(
+                    card.status,
+                    GoalStatusKind::Paused | GoalStatusKind::Blocked
+                ) {
+                    self.status = "This goal is active. Use /goal to check its progress.".into();
+                    return false;
+                }
+                let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
+                    return false;
+                };
+                if !self.send(
+                    actions,
+                    Action::Goal {
+                        session_id,
+                        action: goal::Action::Change(card.id, goal::Change::Resume(None)),
+                        draft: text.into(),
+                    },
+                ) {
+                    return false;
+                }
+                self.pending = true;
+                self.input.goal_pause = Some(interrupt::GoalPause::Starting { pause: false });
+                self.status = "Resuming goal…".into();
+            }
             "/run-resume" => {
                 if let Some(run) = self.run.clone().filter(|run| {
                     matches!(
@@ -3645,7 +3719,7 @@ mod tests {
         for expected in [
             "→   gpt-5.5  GPT-5.5  [Codex]",
             "    gpt-lite  GPT Lite  [Codex]  untested",
-            "  Effort   low · ●medium · high",
+            "  Effort   low · ●medium · high  Tab then ←→",
             "  Context  65K ─ 131K ─ ●258K (default)",
             "Model Name: GPT-5.5 via 127.0.0.1",
         ] {
@@ -4627,6 +4701,7 @@ mod tests {
             session: session.clone(),
             run: None,
             goal: Some(GoalCard {
+                id: None,
                 objective: "Fix the λ parser".into(),
                 status: GoalStatusKind::Waiting,
                 blocked_on: None,
@@ -4938,6 +5013,10 @@ mod tests {
     #[test]
     fn ctrl_c_clears_then_detaches_without_interrupting_the_run() {
         let mut app = attached();
+        app.update(Update::GoalCard {
+            session_id: app.session.as_ref().unwrap().id,
+            goal: None,
+        });
         app.run = Some(running(&app));
         app.editor.set_text("discard draft").unwrap();
         let (tx, mut rx) = mpsc::channel(2);

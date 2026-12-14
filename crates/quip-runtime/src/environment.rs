@@ -240,6 +240,25 @@ impl EnvironmentStore {
         }
     }
 
+    /// Drop the fresh, unbound snapshot after a definite refusal of a first
+    /// create request. After any unanswered attempt it may already be bound.
+    pub fn discard_refused_creation(
+        state: &Path,
+        action: &ClientAction,
+        error: &quip_types::ProtocolError,
+    ) {
+        if error.code == quip_types::ErrorCode::Conflict
+            && let ClientAction::Execute(request) = action
+            && let Command::CreateSession {
+                environment: Some(id),
+                ..
+            } = &request.command
+            && let Ok(store) = Self::open(state)
+        {
+            let _ = store.discard(*id);
+        }
+    }
+
     /// Capture on the client that creates the session, never on its login daemon.
     pub fn capture_current(&self) -> Result<EnvironmentId> {
         self.save(current_variables())

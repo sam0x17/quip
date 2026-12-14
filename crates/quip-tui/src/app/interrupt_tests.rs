@@ -202,6 +202,7 @@ fn turns_that_cannot_start_over_keep_their_queue() {
     let configure: [&Configure; 3] = [
         &|app, _| {
             app.goal = Some(GoalCard {
+                id: None,
                 objective: "ship it".into(),
                 status: GoalStatusKind::Running,
                 blocked_on: None,
@@ -235,6 +236,7 @@ fn escape_before_the_goal_card_is_read_only_pauses() {
     app.update(Update::GoalCard {
         session_id: session.id,
         goal: Some(GoalCard {
+            id: None,
             objective: "ship it".into(),
             status: GoalStatusKind::Running,
             blocked_on: None,

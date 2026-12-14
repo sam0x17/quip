@@ -72,6 +72,7 @@ impl Executor {
         (partial, model): (&PartialResponse, &str),
         reason: &str,
         failure: Option<AttemptFailure>,
+        recovering_output: bool,
     ) -> Result<(), ExecutorError> {
         let mut content = Vec::new();
         if !partial.thinking.is_empty() {
@@ -89,13 +90,17 @@ impl Executor {
             )?;
             calls.push(serde_json::json!({"index":call.index,"id":call.id,"name":call.name,"arguments_blob":source}));
         }
+        let mut details = serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)});
+        if recovering_output {
+            details["output_recovery"] = true.into();
+        }
         let payload = NodePayload::InterruptedAssistant {
             run_id: lease.run_id,
             content: self.bound_content(content)?,
             model: Some(model.to_owned()),
             usage: Some(partial.usage.clone()),
             reason: reason.to_owned(),
-            partial_response: serde_json::json!({"tool_calls":calls,"finish_reason":format!("{:?}",partial.finish_reason)}),
+            partial_response: details,
             failure,
         };
         *branch = self.append(lease, branch, payload).await?;

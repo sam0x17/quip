@@ -29,10 +29,11 @@
 
 use crate::{
     Result, RuntimeError, Settings, SettingsError, SettingsStore,
+    ephemeral::EphemeralChat,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
     trust::{
         Evaluation, GrantCell, ProjectLaunch, ProjectScan, ProjectTrust, ResourceKind,
-        TrustContext, TurnScan,
+        TrustContext, TurnScan, extension_file_error, launch_extension_path,
     },
 };
 use quip_agent::executor::{
@@ -49,14 +50,15 @@ use quip_tools::{
 };
 use quip_types::{
     AgentCapability, ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome,
-    ExtensionPanel, ExtensionStatus, ProjectResourceKind, ResourceSource, ResourceTrustState,
-    RunLease, SessionId, ToolDefinition,
+    ExtensionPanel, ExtensionStatus, LaunchExtensions, ProjectResourceKind, ResourceSource,
+    ResourceTrustState, RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as SyncMutex, OnceLock,
@@ -196,6 +198,70 @@ pub(crate) fn visible(
     by_name.into_values().collect()
 }
 
+/// Project approval cannot override a disabled global definition via a
+/// different spelling, symlink or hard link. Check the files again whenever
+/// we read the policy, including before dispatch to a running process.
+fn filter_disabled(
+    launch: &LaunchExtensions,
+    global: Option<&[DiscoveredExtension]>,
+    project: &mut Vec<DiscoveredExtension>,
+) {
+    if project.is_empty() {
+        return;
+    }
+    // A missing file is a valid empty table. A failed first read gives us
+    // no policy against which to check explicit files.
+    let Some(global) = global else {
+        if !launch.paths.is_empty() {
+            project.clear();
+        }
+        return;
+    };
+    let disabled: Vec<_> = global
+        .iter()
+        .filter(|configured| !configured.settings.enabled)
+        .collect();
+    if disabled.is_empty() {
+        return;
+    }
+    let disabled_files: BTreeSet<_> = disabled
+        .iter()
+        .filter_map(|configured| std::fs::metadata(&configured.settings.command).ok())
+        .map(|file| (file.dev(), file.ino()))
+        .collect();
+    project.retain(|extension| {
+        let path = launch_extension_path(launch, &extension.name);
+        let ExtensionSource::Project(source) = &extension.source else {
+            return false;
+        };
+        let file = &source.executable.identity;
+        // An editor can replace the executable with identical bytes and a
+        // different inode while the process is running.
+        !disabled_files.contains(&(file.dev, file.ino))
+            && !std::fs::metadata(&file.path)
+                .is_ok_and(|live| disabled_files.contains(&(live.dev(), live.ino())))
+            && !disabled.iter().any(|configured| {
+                path.is_some_and(|path| {
+                    configured.name == extension.name || configured.settings.command == path
+                }) || configured.settings.command == file.path
+            })
+    });
+}
+
+/// An unapproved or disabled explicit file also hides its global namesake.
+pub(crate) fn selected(
+    launch: &LaunchExtensions,
+    global: Option<Vec<DiscoveredExtension>>,
+    mut project: Vec<DiscoveredExtension>,
+) -> Vec<DiscoveredExtension> {
+    filter_disabled(launch, global.as_deref(), &mut project);
+    let mut global = global.unwrap_or_default();
+    global.retain(|extension| {
+        !launch.no_extensions && launch_extension_path(launch, &extension.name).is_none()
+    });
+    visible(global, project)
+}
+
 /// The single decision whether a discovered extension may start a process.
 /// A global definition is explicit user configuration, so its `enabled` flag
 /// decides. A project extension is discovered only while a trust decision
@@ -248,7 +314,12 @@ fn allowed_in_force(settings: &SettingsStore) -> bool {
 /// Chats that have started or listed an extension, shared with their turns'
 /// adapters. A chat with no extension that may start has no entry, so the
 /// daemon's reap tick stays off.
-type Chats = Arc<SyncMutex<HashMap<SessionId, Arc<Chat>>>>;
+type Chats = Arc<SyncMutex<HashMap<ChatKey, Arc<Chat>>>>;
+
+/// Independent selections in two terminals may advertise different
+/// definitions under one name. Only equal selections share processes,
+/// health and the scan used for reaping. Keep the same global limit.
+type ChatKey = (SessionId, LaunchExtensions);
 
 pub(crate) struct Extensions {
     settings: SettingsStore,
@@ -284,12 +355,18 @@ impl Chat {
         self.scanned.lock().expect("extension scan lock").clone()
     }
 
-    /// The project extensions a decision admits now, from the chat's latest
-    /// scan; none without one.
-    fn admitted(&self, trust: &ProjectTrust) -> Vec<DiscoveredExtension> {
-        self.scanned()
-            .map(|scanned| scanned.admitted(trust))
-            .unwrap_or_default()
+    /// Reap disabled explicit aliases even while a turn is running.
+    fn admitted(
+        &self,
+        trust: &ProjectTrust,
+        global: &[DiscoveredExtension],
+    ) -> Vec<DiscoveredExtension> {
+        let Some(scanned) = self.scanned() else {
+            return Vec::new();
+        };
+        let mut project = scanned.admitted(trust);
+        filter_disabled(&scanned.context.extensions, Some(global), &mut project);
+        project
     }
 }
 
@@ -539,6 +616,7 @@ impl Summary {
 /// One chat's view of extensions with its captured environment.
 #[derive(Clone)]
 pub(crate) struct ChatScope {
+    launch: LaunchExtensions,
     ephemeral: bool,
     settings: SettingsStore,
     agents_from_settings: bool,
@@ -551,7 +629,10 @@ pub(crate) struct ChatScope {
     /// nothing.
     scanned: Arc<SyncMutex<Option<Arc<Scanned>>>>,
     chats: Chats,
+    /// Private processes and pinned placements belong to one lifetime.
     session: SessionId,
+    /// Baselines are registered under the journal's public ID.
+    trust_session: SessionId,
     /// This chat's entry, added the first time it needs a process.
     chat: Arc<OnceLock<Arc<Chat>>>,
     added: Arc<Notify>,
@@ -666,18 +747,17 @@ impl Extensions {
 
     /// A scope for the chat's commands. Processes start in `cwd` with
     /// `environment`, the chat's snapshot, unless a turn of the chat is
-    /// running when they start: then they start with that turn's. `grant` is
-    /// an ephemeral chat's trust grant, and `None` for a persistent chat. The
-    /// scope adds the chat to the table once it needs a process, which fails
-    /// while the table is full.
+    /// running when they start. In that case they use the turn's placement.
+    /// The scope adds the chat to the table once it needs a process, which
+    /// fails while the table is full.
     pub(crate) fn scope(
         &mut self,
         session: SessionId,
         cwd: &Path,
         environment: &[(OsString, OsString)],
-        grant: Option<GrantCell>,
+        private: Option<&EphemeralChat>,
     ) -> ChatScope {
-        self.scope_at(session, Placement::new(cwd, environment), grant)
+        self.scope_at(session, Placement::new(cwd, environment), private)
     }
 
     /// A scope with the placement of the chat's newest running turn, which
@@ -686,42 +766,42 @@ impl Extensions {
     pub(crate) fn running_turn_scope(
         &mut self,
         session: SessionId,
-        grant: Option<GrantCell>,
+        private: Option<&EphemeralChat>,
     ) -> Option<ChatScope> {
-        let placement = self.pins.newest(session)?;
-        Some(self.scope_at(session, placement, grant))
+        let key = private.map_or(session, |chat| chat.lifetime);
+        let placement = self.pins.newest(key)?;
+        Some(self.scope_at(session, placement, private))
     }
 
     fn scope_at(
         &mut self,
         session: SessionId,
         placement: Arc<Placement>,
-        grant: Option<GrantCell>,
+        private: Option<&EphemeralChat>,
     ) -> ChatScope {
         // A full table first frees the entries of idle chats, so the scope
         // can add its chat if it needs a process.
-        let full = {
-            let chats = self.chats();
-            chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&session)
-        };
+        let full = self.chats().len() >= MAX_TRACKED_CHATS;
         if full {
             self.reap();
         }
-        self.chat_scope(session, placement, grant)
+        self.chat_scope(session, placement, private)
     }
 
     /// A root chat's adapter for one turn. It has no tools while no extension
-    /// may launch, and adds the chat to the table only when one may. `grant`
-    /// is an ephemeral chat's trust grant.
+    /// may launch, and adds the chat to the table only when one may.
     pub(crate) fn for_turn(
         &self,
+        launch: LaunchExtensions,
         session: SessionId,
         lease: RunLease,
         cwd: &Path,
         environment: &[(OsString, OsString)],
-        grant: Option<GrantCell>,
+        private: Option<&EphemeralChat>,
     ) -> Arc<dyn ExternalTools> {
-        let scope = self.chat_scope(session, Placement::new(cwd, environment), grant);
+        let scope = self
+            .chat_scope(session, Placement::new(cwd, environment), private)
+            .with_launch(launch);
         Arc::new(TurnExtensions::new(scope, lease))
     }
 
@@ -729,17 +809,19 @@ impl Extensions {
         &self,
         session: SessionId,
         placement: Arc<Placement>,
-        grant: Option<GrantCell>,
+        private: Option<&EphemeralChat>,
     ) -> ChatScope {
         ChatScope {
-            ephemeral: grant.is_some(),
+            launch: Default::default(),
+            ephemeral: private.is_some(),
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
             trust: self.trust.clone(),
-            grant,
+            grant: private.map(|chat| chat.trust_grant.clone()),
             scanned: Arc::default(),
             chats: self.chats.clone(),
-            session,
+            session: private.map_or(session, |chat| chat.lifetime),
+            trust_session: session,
             chat: Arc::default(),
             added: self.added.clone(),
             pins: self.pins.clone(),
@@ -749,7 +831,7 @@ impl Extensions {
         }
     }
 
-    fn chats(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Arc<Chat>>> {
+    fn chats(&self) -> std::sync::MutexGuard<'_, HashMap<ChatKey, Arc<Chat>>> {
         self.chats.lock().expect("extension chats lock")
     }
 
@@ -805,9 +887,9 @@ impl Extensions {
             .map(|extensions| discover(&extensions))
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         let mut statuses = Vec::with_capacity(extensions.len());
-        for extension in extensions {
+        for extension in &extensions {
             let mut status = ExtensionStatus {
-                enabled: may_launch(&extension),
+                enabled: may_launch(extension),
                 name: extension.name.clone(),
                 running_sessions: 0,
                 identity: None,
@@ -823,7 +905,7 @@ impl Extensions {
                 let health = chat.health.lock().expect("extension health lock");
                 let Some(health) = health
                     .get(&extension.name)
-                    .filter(|health| health.extension == extension)
+                    .filter(|health| &health.extension == extension)
                 else {
                     continue;
                 };
@@ -837,7 +919,7 @@ impl Extensions {
             }
             statuses.push(status);
         }
-        statuses.extend(self.project_status());
+        statuses.extend(self.project_status(&extensions));
         Ok(statuses)
     }
 
@@ -845,7 +927,7 @@ impl Extensions {
     /// the table found, by folder and name: enabled while a decision admits
     /// it for one of those chats, and with the reason an invalid one never
     /// starts as its error until a process reports one.
-    fn project_status(&self) -> Vec<ExtensionStatus> {
+    fn project_status(&self, global: &[DiscoveredExtension]) -> Vec<ExtensionStatus> {
         let chats: Vec<_> = self.chats().values().cloned().collect();
         let mut rows = BTreeMap::<(String, String), (ExtensionStatus, Option<Instant>)>::new();
         for chat in chats {
@@ -853,6 +935,8 @@ impl Extensions {
                 continue;
             };
             let evaluation = self.trust.evaluate_scan(&scanned.context, &scanned.scan);
+            let mut project = admitted(&scanned.scan, &evaluation);
+            filter_disabled(&scanned.context.extensions, Some(global), &mut project);
             let health = chat.health.lock().expect("extension health lock");
             for entry in &evaluation.entries {
                 let info = &entry.info;
@@ -878,7 +962,8 @@ impl Extensions {
                             None,
                         )
                     });
-                row.enabled |= info.admitted;
+                let enabled = project.iter().any(|extension| extension.name == info.name);
+                row.enabled |= enabled;
                 if let ResourceTrustState::Invalid { reason } = &info.state
                     && latest.is_none()
                 {
@@ -890,7 +975,7 @@ impl Extensions {
                 }) else {
                     continue;
                 };
-                row.running_sessions += u32::from(status.running && info.admitted);
+                row.running_sessions += u32::from(status.running && enabled);
                 if latest.is_none_or(|at| at < status.observed) {
                     *latest = Some(status.observed);
                     apply_health(row, status.clone());
@@ -921,12 +1006,12 @@ impl Extensions {
         let tracked: Vec<_> = self
             .chats()
             .iter()
-            .map(|(session, chat)| (*session, chat.clone()))
+            .map(|(session, chat)| (session.clone(), chat.clone()))
             .collect();
-        let visible: HashMap<SessionId, BTreeMap<String, DiscoveredExtension>> = tracked
+        let visible: HashMap<ChatKey, BTreeMap<String, DiscoveredExtension>> = tracked
             .into_iter()
             .map(|(session, chat)| {
-                let visible = visible(global.clone(), chat.admitted(&self.trust));
+                let visible = visible(global.clone(), chat.admitted(&self.trust, &global));
                 let by_name = visible
                     .into_iter()
                     .map(|extension| (extension.name.clone(), extension))
@@ -1026,7 +1111,7 @@ impl ChatScope {
         let chat = {
             let mut chats = self.chats.lock().expect("extension chats lock");
             let full = chats.len() >= MAX_TRACKED_CHATS;
-            match chats.entry(self.session) {
+            match chats.entry((self.session, self.launch.clone())) {
                 Entry::Occupied(entry) => entry.get().clone(),
                 Entry::Vacant(_) if full => return None,
                 Entry::Vacant(entry) => {
@@ -1049,7 +1134,7 @@ impl ChatScope {
                 .chats
                 .lock()
                 .expect("extension chats lock")
-                .get(&self.session)
+                .get(&(self.session, self.launch.clone()))
                 .cloned(),
         }
     }
@@ -1062,7 +1147,8 @@ impl ChatScope {
     async fn rescan(&self, cancellation: &Cancellation) -> bool {
         let placement = self.placement();
         let context = TrustContext {
-            session_id: self.session,
+            extensions: self.launch.clone(),
+            session_id: self.trust_session,
             cwd: placement.cwd.clone(),
             environment: placement.environment.clone(),
             ephemeral: self.grant.clone(),
@@ -1097,12 +1183,21 @@ impl ChatScope {
     /// a global extension of the same name. The decisions are read again
     /// each time, so a revocation saved elsewhere applies at the next check.
     fn extensions(&self) -> Vec<DiscoveredExtension> {
-        let global = load(&self.settings).unwrap_or_default();
+        let global = load(&self.settings).ok();
         let project = self
             .scanned()
             .map(|scanned| scanned.admitted(&self.trust))
             .unwrap_or_default();
-        visible(global, project)
+        selected(&self.launch, global, project)
+    }
+
+    pub(crate) fn with_launch(mut self, launch: LaunchExtensions) -> Self {
+        if self.launch != launch {
+            self.chat = Arc::default();
+            self.scanned = Arc::default();
+            self.launch = launch;
+        }
+        self
     }
 
     /// Whether this scope's latest scan found a project extension named
@@ -1343,7 +1438,15 @@ impl ChatScope {
                 Ok(open)
             }
             Err(error) => {
-                let message = error.to_string();
+                let message = match &error {
+                    ExtensionHostError::LaunchCheck(reason) => {
+                        format!(
+                            "extension was not started: {}",
+                            extension_file_error(reason)
+                        )
+                    }
+                    _ => error.to_string(),
+                };
                 slot.clear();
                 self.record(extension, false, Some(message.clone()), None);
                 Err(StartError::Failed(message))

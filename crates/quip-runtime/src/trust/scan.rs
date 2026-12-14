@@ -16,7 +16,7 @@ use crate::mcp::view::redact_url;
 use quip_tools::{
     extension::validate_extension_name,
     native::{
-        launch_check::LaunchFile,
+        launch_check::{LaunchCheckError, LaunchFile},
         mcp::{McpEndpoint, McpSession, set_identity_environment},
     },
 };
@@ -164,7 +164,7 @@ pub struct ProjectEntry {
     pub kind: ResourceKind,
     /// The server's key in its file or the extension's file name.
     pub name: String,
-    /// The file that defines it, relative to the discovery root.
+    /// The file relative to the discovery root, or a public launch label.
     pub source: String,
     /// The definition in one display-safe line of at most 128 bytes, such
     /// as `./server.sh --stdio`, `https://host/mcp` or
@@ -326,6 +326,26 @@ pub fn scan_directory(
     input: &ScanInput<'_>,
     cache: &IdentityCache,
 ) -> Result<ProjectScan, ScanError> {
+    scan_selected(input, cache, &Default::default(), ScanMode::Review)
+}
+
+pub(super) enum ScanMode {
+    /// Review or use the selection, including explicit executables.
+    Review,
+    /// Only automatic definitions visible when the chat was created can
+    /// receive approval from a trusted parent folder.
+    Baseline,
+}
+
+/// Use the normal project trust boundary for explicit native executables.
+/// A CLI path adds a candidate to review, never a grant. The path and file
+/// identity are checked again by the launch host before starting it.
+pub(super) fn scan_selected(
+    input: &ScanInput<'_>,
+    cache: &IdentityCache,
+    launch: &quip_types::LaunchExtensions,
+    mode: ScanMode,
+) -> Result<ProjectScan, ScanError> {
     let discovery_root = discovery_root(input.cwd)?;
     let project_base = project_base(&discovery_root);
     let mut scanner = Scanner {
@@ -338,8 +358,20 @@ pub fn scan_directory(
     };
     let quip = !same_file(&discovery_root.join(".quip"), input.config_dir);
     scanner.mcp(quip);
-    if quip {
-        scanner.extensions();
+    if quip && !launch.no_extensions {
+        scanner.extensions(launch);
+    }
+    if matches!(mode, ScanMode::Review) {
+        let mut explicit = BTreeSet::new();
+        for path in &launch.paths {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if explicit.insert(name) {
+                let entry = scanner.extension_entry(path, name.to_owned());
+                scanner.entries.push(entry);
+            }
+        }
     }
     scanner.compat_notes();
     let Scanner {
@@ -642,7 +674,7 @@ impl Scanner<'_> {
     /// are passed over. Each name becomes the `ext__NAME__` tool prefix, so
     /// it must be a valid extension name. A directory with more than 4096
     /// entries or 32 executables defines no extension.
-    fn extensions(&mut self) {
+    fn extensions(&mut self, launch: &quip_types::LaunchExtensions) {
         let directory = self.root.join(EXTENSIONS);
         let read = match fs::read_dir(&directory) {
             Ok(read) => read,
@@ -695,30 +727,46 @@ impl Scanner<'_> {
         }
         names.sort();
         for name in names {
-            let entry = self.extension_entry(&directory, name);
+            // Never inherit approval of a definition hidden by a CLI path.
+            if super::launch_extension_path(launch, &name).is_some() {
+                continue;
+            }
+            let entry = self.extension_entry(&directory.join(&name), name);
             self.entries.push(entry);
         }
     }
 
-    fn extension_entry(&self, directory: &Path, name: String) -> ProjectEntry {
+    fn extension_entry(&self, path: &Path, name: String) -> ProjectEntry {
         let shown = display_name(&name);
         let id = format!("extension/{shown}");
-        let source = format!("{EXTENSIONS}/{shown}");
+        let local = path == self.root.join(EXTENSIONS).join(&name);
+        let source = if local {
+            format!("{EXTENSIONS}/{shown}")
+        } else {
+            super::launch_extension_label(&shown)
+        };
         let state = validate_extension_name(&name)
             .map_err(|_| EXTENSION_NAME_REASON.to_owned())
             .and_then(|()| {
                 let executable = self
                     .cache
-                    .file(&directory.join(&name), MAX_EXECUTABLE_BYTES)
-                    .map_err(|error| error.to_string())?;
+                    .file(path, MAX_EXECUTABLE_BYTES)
+                    .map_err(|error| extension_file_error(&error))?;
                 let record =
                     FileRef::new(&executable, self.base).map_err(|error| error.to_string())?;
+                // A display label cannot distinguish two files with the
+                // same name. Keep the original source in the digest.
+                let definition_source = if local {
+                    source.as_str()
+                } else {
+                    path.to_str().ok_or_else(|| NotUtf8.to_string())?
+                };
                 Ok(resolved(
                     &id,
                     Definition {
                         kind: ResourceKind::Extension,
                         name: &name,
-                        source: &source,
+                        source: definition_source,
                         command: None,
                         args: &[],
                         cwd: None,
@@ -730,11 +778,15 @@ impl Scanner<'_> {
                     ProjectLaunch::Extension(executable),
                 ))
             });
+        let summary = match &state {
+            Ok(resolved) if !local => format!("{source} ({})", resolved.entry_digest),
+            _ => source.clone(),
+        };
         ProjectEntry {
             id,
             kind: ResourceKind::Extension,
             name: shown,
-            summary: display_text(&source, MAX_SUMMARY_BYTES),
+            summary: display_text(&summary, MAX_SUMMARY_BYTES),
             source,
             state: match state {
                 Ok(resolved) => EntryState::Valid(Box::new(resolved)),
@@ -755,6 +807,19 @@ impl Scanner<'_> {
             if fs::symlink_metadata(self.root.join(&file.path)).is_ok() {
                 self.diagnose(&file.shown, message);
             }
+        }
+    }
+}
+
+/// A file error can include the full path of a private symlink target.
+pub(crate) fn extension_file_error(error: &LaunchCheckError) -> String {
+    match error {
+        LaunchCheckError::NotRegular(_) => "extension is not a regular file".into(),
+        LaunchCheckError::TooLarge(_) => "extension is too large to verify".into(),
+        LaunchCheckError::Unreadable { kind, .. } => format!("cannot read extension ({kind})"),
+        LaunchCheckError::ExecutableChanged => error.to_string(),
+        LaunchCheckError::ReferencedChanged(_) | LaunchCheckError::Unstable(_) => {
+            "extension changed during verification".into()
         }
     }
 }

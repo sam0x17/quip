@@ -222,6 +222,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_format: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<LlamaTemplateKwargs>,
@@ -400,7 +402,13 @@ pub(crate) fn encode_tokenize_request(
         chat_template_kwargs: prepared.reasoning_effort.map(|reasoning_effort| {
             TokenizeTemplateKwargs {
                 reasoning_effort,
-                enable_thinking: (reasoning_effort == "off").then_some(false),
+                // A positive budget enables thinking in oMLX's generation template.
+                // Its tokenizer only receives the resulting template settings.
+                enable_thinking: match reasoning_effort {
+                    "off" => Some(false),
+                    _ if prepared.thinking_budget.is_some() => Some(true),
+                    _ => None,
+                },
             }
         }),
     };
@@ -695,6 +703,13 @@ fn prepare_wire<'a>(
         // builds a tool-call grammar for any request that offers tools.
         tool_choice: (request.ignore_eos && !request.tools.is_empty()).then_some("none"),
         reasoning_effort: reasoning.map(ReasoningLevel::as_str),
+        // Thinking counts against max_tokens. Ask the pinned engine to
+        // close it with a quarter of this reply left for text or tools.
+        thinking_budget: (profile.omlx_thinking_budget
+            && profile.protocol == ProviderProtocol::OpenAi
+            && reasoning.is_some_and(|level| level != ReasoningLevel::Off)
+            && max_tokens > 1)
+            .then_some(max_tokens - max_tokens.div_ceil(4)),
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
             .filter(|_| profile.protocol == ProviderProtocol::LlamaCpp)
@@ -1211,6 +1226,69 @@ mod tests {
                 "reasoning_effort": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20
             })
         );
+    }
+
+    #[test]
+    fn managed_omlx_leaves_room_for_tools_and_matches_the_counted_template() {
+        let profile = ProviderProfile {
+            omlx_thinking_budget: true,
+            ..ProviderProfile::qwen_omlx("local-qwen4")
+        };
+        let limits = StreamLimits::default();
+        let mut request = with_history(vec![]);
+        for (effort, limit, expected) in [
+            (ReasoningLevel::Xhigh, None, Some(24_576_u32)),
+            (ReasoningLevel::High, Some(4097), Some(3072)),
+            (ReasoningLevel::Low, Some(128), Some(96)),
+            (ReasoningLevel::Off, None, None),
+            (ReasoningLevel::High, Some(1), None),
+        ] {
+            request.reasoning = Some(effort);
+            request.max_output_tokens = limit;
+            let wire = encoded_with(&request, &profile);
+            assert_eq!(wire["reasoning_effort"], effort.as_str());
+            assert_eq!(wire["max_tokens"], limit.unwrap_or(32_768));
+            assert_eq!(
+                wire.get("thinking_budget").cloned(),
+                expected.map(Value::from)
+            );
+            let mut progress: Value = serde_json::from_slice(
+                &encode_progress_request(&request, &profile, &limits).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                progress.as_object_mut().unwrap().remove("return_progress"),
+                Some(json!(true))
+            );
+            assert_eq!(progress, wire);
+
+            let (body, _) = encode_tokenize_request(&request, &profile, &limits).unwrap();
+            let count: Value = serde_json::from_slice(&body).unwrap();
+            assert!(count.get("thinking_budget").is_none());
+            let template = &count["chat_template_kwargs"];
+            assert_eq!(template["reasoning_effort"], effort.as_str());
+            if effort == ReasoningLevel::Off {
+                assert_eq!(template["enable_thinking"], false);
+            } else if expected.is_some() {
+                assert_eq!(template["enable_thinking"], true);
+            } else {
+                assert!(template.get("enable_thinking").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn other_qwen_servers_do_not_receive_an_omlx_thinking_budget() {
+        for profile in [
+            ProviderProfile::qwen_omlx("external"),
+            ProviderProfile::qwen_llama_cpp("local-qwen4"),
+        ] {
+            assert!(
+                encoded_with(&request(), &profile)
+                    .get("thinking_budget")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

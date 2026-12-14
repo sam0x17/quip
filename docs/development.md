@@ -4385,10 +4385,18 @@ a probe of that model as the configured one with one instance writes. Without
 a matching receipt it gets the conservative fallback. Its chat rows, the
 ceilings `/model` offers for it and the ceiling its requests are clamped to
 are its own; a chat's stored ceiling applies to whichever model it uses,
-clamped to that model's limit. Capacity health covers the configured model
-only: its record counts capacity errors on that model's requests against
-that model's ceiling, and the temporary cap they set lowers only that
-model's routes. Errors on another model are not recorded and set no cap.
+clamped to that model's limit. Quip tracks capacity errors separately for each
+served model. Repeated errors lower only that model's ceiling for chats,
+child agents and subsequent requests. A restart clears the live cap. Each
+model keeps its error history with the receipt that set its limit. When
+Quip cannot record an applied profile, it keeps the extra model's live
+limit in memory and leaves its existing health file untouched.
+
+The capacity reply's `health` describes the probe target. `other_health`
+maps other served model IDs to their notices and disappears when empty.
+The terminal names the affected model and points to `/model` when a cap
+applies to another model. A probe measures the current probe target.
+
 A generation that serves other models writes
 `capacity/applied.json` with schema version 2, whose `models` records each
 other model's `model`, `receipt_digest`, `context_tokens`, `instances`,
@@ -7314,6 +7322,28 @@ same goal makes three requests. A lasting failure such as a refused
 credential or invalid request blocks the goal immediately. Stopping the
 engine makes the goal wait for it without charging a failure.
 
+A model can also exhaust a single response while the context still has
+space. The managed Mac engine gets a thinking budget of three quarters
+of the output limit when thinking is enabled. With a 32,768-token limit
+that leaves 8,192 tokens for closing markers, text and calls if the
+engine enforces the budget. Compaction still depends on context usage and the chat's settings.
+
+When the provider reports a length stop, a goal can retry that response
+twice within the same turn. Quip asks for smaller steps and checks for
+queued steering. For Qwen the first recovery request uses low effort,
+then the second turns thinking off. If already off, it stays off.
+The next accepted response restores normal behavior. Quip saves each
+discarded attempt for inspection. Its incomplete calls never run.
+An ordinary prompt that used its whole response for thinking can also
+recover this way at most twice. Ordinary requests, including agent wakeups,
+share one configured retry count across transient and length failures.
+
+Use `/goal resume` if a goal stops after both retries or an earlier
+build left it blocked at the output limit. The same command works after
+the daemon restarts. A tool with an unknown outcome still needs review.
+On a paused or blocked goal, the terminal also routes `/run-resume`
+through the goal controller.
+
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Use a schema 3 binary when rolling
 back a daemon that has accepted a goal.
@@ -8231,8 +8261,8 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Right-click, Cmd-C, Ctrl-Shift-C, Ctrl-Insert | Fullscreen only: copy the selection, again when its release copied it. Plain Ctrl-C does too while a selection shows, and Esc clears it, while the editor takes keys |
 | Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
-| Ctrl-C | Clear the draft and show “Press Ctrl+C again to close” for 500 ms |
-| Ctrl-C twice, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
+| Ctrl-C | Pause a running or waiting goal while retaining the draft and queue. Otherwise clear the draft and show “Press Ctrl+C again to close” for 500 ms |
+| Ctrl-C twice outside an active goal, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
 
 Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 `$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the
@@ -8908,12 +8938,12 @@ applies the switch, the status line reads `Switched to NAME`, with
 `off`.
 
 These options open a chat or set it up, in the terminal and in print mode.
-All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` are also options
+All but `-c`, `-r`, `--session`, `--session-id`, `--fork` and `--ephemeral` are also options
 of `quip resume` and `quip continue`. Given before any other subcommand, the
 model, tool and name flags are refused with `quip: chat flags apply to chat
 commands only` and exit 1; given after one, they get the parser's error and
 exit 2. Before another subcommand, a flag Quip does not support, such as
-`-e`, prints its own refusal instead. The paragraphs below, and
+`--session-dir`, prints its own refusal instead. The paragraphs below, and
 [Saved tool selections](#saved-tool-selections) for the tool flags, describe
 each one:
 
@@ -8922,6 +8952,7 @@ each one:
 | `-c`, `--continue` | Continue the most recent root chat in this directory |
 | `-r`, `--resume` | Open the cross-project picker (terminal only) |
 | `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, imported first |
+| `--session-id ID` | Open or create a chat by UUID or a label scoped to this directory |
 | `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
 | `-n`, `--name NAME` | Name the chat the command line opens |
 | `--ephemeral`, `--no-session` | Keep the chat in daemon memory only |
@@ -8933,9 +8964,29 @@ each one:
 | `-xt`, `--exclude-tools LIST` | Turn the listed tools off |
 | `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
 | `-nbt`, `--no-builtin-tools` | Turn the built-in tools off |
+| `--skill PATH`, `-ns`, `--no-skills` | Add a skill file or directory, or skip automatic skill discovery |
+| `--prompt-template PATH`, `-np`, `--no-prompt-templates` | Add a template file or directory, or skip automatic template discovery |
+| `-e PATH`, `--extension PATH`, `-ne`, `--no-extensions` | Add a native extension or directory for project approval, or skip automatic extensions |
+| `-nc`, `--no-context-files` | Skip project instruction files and the project addendum |
+| `--system-prompt TEXT_OR_FILE`, `--append-system-prompt TEXT_OR_FILE` | Replace the base prompt or append instructions from text or a file |
+| `--offline` | Skip automatic updates on this launch |
 | `--no-mcp` | Start no MCP servers and offer none of their tools |
 | `-a`, `--approve`, `-na`, `--no-approve` | Approve the folder's project resources for each chat the process opens, or start none of them there (see [Launch flags and print mode](#launch-flags-and-print-mode)) |
 | `--theme PATH`, `--use-theme NAME`, `--no-themes` | Load a theme file or directory, use a theme for the run, or skip the saved theme paths (see [Theme files](#theme-files)) |
+
+`quip --session-id review-1` reopens the chat for that label in this
+directory, creating it on first use. Labels are case-sensitive. Use ASCII
+letters and digits, with dots, hyphens or underscores allowed inside.
+Quip derives a stable UUID from the canonical directory and label.
+An explicit UUID stays unchanged. Use the UUID shown by Quip with
+`--session` to open that chat from another directory. A deleted chat
+must be restored before its ID can be used again.
+
+The same choice works with print and RPC. With `--fork`, the ID names
+the new copy. With `--ephemeral`, it belongs only to the in-memory chat.
+Both require an unused ID. A later `/new` or RPC `new_session` gets a
+fresh one. Leave out `--session`, `--continue` and `--resume` when using
+`--session-id`.
 
 A prompt after the flags goes to the chat they open once it is shown, as
 [Development chats](#development-chats) describes. Errors in the flags exit 1
@@ -9308,20 +9359,50 @@ that conflict, such as `--resume --continue`, keep the parser's own error and
 exit 2, and so does a command line with more than 64 options the parser
 refuses.
 
-The reference CLI's resource and prompt flags that Quip does not implement yet
-are refused with a reason rather than as unknown options, so a command line
-copied from it stops before anything runs. `-e` or `--extension`, `-ne` or
-`--no-extensions`, `--skill`, `-ns` or `--no-skills`, `--prompt-template`,
-`-np` or `--no-prompt-templates`, `-nc` or `--no-context-files`,
-`--system-prompt`, `--append-system-prompt`, `--session-id` and `--offline`
-print `Error: --FLAG is not supported yet`, naming the long flag. `--verbose`
-is not refused: it is print mode's own option, which reports waits on stderr.
+Use `quip --offline` to skip automatic source updates and release checks
+for one terminal launch. The setting on disk and the update queue stay
+unchanged. Print and RPC already skip these startup checks. Selected
+providers, tools and servers can still use the network. The flag on
+`daemon rebind` and `env` commands retains its command-specific meaning.
+
+Chat resource flags apply to the current invocation. Relative paths start
+in the directory where you ran `quip`, even when you reopen a chat
+elsewhere. Each connection sends the selection once, including on
+reconnect and on additional RPC connections. The client waits for the
+daemon to confirm it before opening a chat. If an older daemon closes
+the connection, restart the service with the current Quip build.
+Ordinary connections skip this step. Two clients can use different
+selections in one chat. Sub-agents and background work use ordinary
+settings, as does your next launch without these flags.
+
+- `--skill` and `--prompt-template` add a file or directory. `-ns` or
+  `--no-skills` and `-np` or `--no-prompt-templates` skip the corresponding
+  automatic and configured sources. Explicit files and directories still
+  participate. Disabled skills stay disabled.
+- `-e` or `--extension` adds a native executable or the executable files
+  directly inside a directory. `-ne` or `--no-extensions` skips automatic
+  extensions from settings and the project. An explicit file still
+  needs project approval and full agent permissions. A disabled global
+  definition blocks that name or executable even through a different
+  path. Inventory only reads metadata. Listing commands on terminal
+  attachment or through RPC can start an approved extension.
+- `-nc` or `--no-context-files` skips instruction files and the
+  project addendum. The global
+  `SYSTEM.md` and `APPEND_SYSTEM.md` files still apply.
+- `--system-prompt` replaces the base prompt, including a global `SYSTEM.md`.
+  Repeat `--append-system-prompt` to append text in argument order after
+  the global addendum. Both flags read an existing regular file or use
+  the argument as text. The combined limit is 1 MiB. These flags leave
+  settings unchanged. The model receives the text, and system sections
+  in a saved chat can retain it.
+
+`--verbose` reports print mode waits on stderr.
 `--agent-dir` directs the user to `--config-dir` and `--session-dir` to
 `--state-dir`. The option `--api-key` prints `Error: --api-key is not supported;
 configure the endpoint's auth in settings`. A flag that takes a value takes
 the next argument, whatever it is, so the value never becomes the prompt. At
 the end without one, it is an unknown option as typed, as in `Error: Unknown
-option: -e`. Each refusal exits 1 before the terminal changes, also with
+option: --session-dir`. Each refusal exits 1 before the terminal changes, also with
 `--help` or `--version`, and each flag is refused once however often it is
 given.
 

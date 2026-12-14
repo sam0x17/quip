@@ -336,6 +336,7 @@ fn queue_reads_are_private_and_bound_to_the_canonical_state_and_config() {
     let alias = fixture.paths.config.with_file_name("config-alias");
     symlink(&fixture.paths.config, &alias).unwrap();
     let paths = RuntimePaths {
+        launch: Default::default(),
         state: fixture.paths.state.clone(),
         config: alias,
     };

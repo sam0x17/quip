@@ -35,7 +35,7 @@ use super::{
 use quip_types::{RunId, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -316,6 +316,29 @@ pub struct HealthMonitor {
     state_dir: Option<PathBuf>,
     clock: HealthClock,
     state: Mutex<MonitorState>,
+    /// Run ids stay in this daemon even when a model changes its place
+    /// in the next generation. Only installed catalog models are tracked.
+    runs: Arc<Mutex<RecentRuns>>,
+}
+
+#[derive(Default)]
+struct RecentRuns {
+    by_model: BTreeMap<(String, String), VecDeque<RunId>>,
+}
+
+impl RecentRuns {
+    fn first_error(&mut self, record: &HealthRecord, run: RunId) -> bool {
+        let key = (record.backend.clone(), record.model.clone());
+        let runs = self.by_model.entry(key).or_default();
+        if runs.contains(&run) {
+            return false;
+        }
+        if runs.len() == REMEMBERED_RUNS {
+            runs.pop_front();
+        }
+        runs.push_back(run);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -335,9 +358,6 @@ struct MonitorState {
     /// The notice of a split load whose pipeline parallelism llama.cpp
     /// turned off.
     pipeline_off: Option<String>,
-    /// Runs that reported a capacity error, newest last, so a run counts
-    /// once however many of its turns fail.
-    runs: VecDeque<RunId>,
     write_failed: bool,
 }
 
@@ -358,6 +378,7 @@ impl HealthMonitor {
             state_dir: state_dir.map(Path::to_owned),
             clock,
             state: Mutex::default(),
+            runs: Arc::default(),
         }
     }
 
@@ -385,32 +406,76 @@ impl HealthMonitor {
     /// full-offload ceiling of its receipt. Its cap starts empty, and a
     /// receipt other than the record's starts the record again.
     pub fn launched(&self, applied: &AppliedCapacity, measured: Option<u64>) {
+        self.begin(
+            &applied.backend,
+            &applied.model,
+            applied.receipt_digest.as_deref(),
+            applied.context_tokens,
+            applied.gpus.len() > 1,
+            measured,
+        );
+    }
+
+    /// One other served model has its own receipt, ceiling and recent
+    /// failures. A launch without an applied profile can enforce an
+    /// in-memory cap but must leave saved measurements alone.
+    pub(crate) fn for_other(
+        primary: Option<&Self>,
+        launch: Option<&AppliedCapacity>,
+        model: &str,
+        capacity: &super::ContextCapacity,
+    ) -> Self {
+        let applied = launch.and_then(|record| record.models.iter().find(|m| m.model == model));
+        let monitor = if let Some(parent) = primary {
+            Self {
+                state_dir: applied.and(parent.state_dir.clone()),
+                clock: parent.clock.clone(),
+                runs: parent.runs.clone(),
+                state: Mutex::default(),
+            }
+        } else {
+            Self::in_memory()
+        };
+        monitor.begin(
+            launch.map_or("managed", |record| record.backend.as_str()),
+            model,
+            applied.and_then(|m| m.receipt_digest.as_deref()),
+            capacity.limit,
+            capacity.gpus > 1,
+            capacity.measured.map(|m| m.tokens),
+        );
+        monitor
+    }
+
+    fn begin(
+        &self,
+        backend: &str,
+        model: &str,
+        digest: Option<&str>,
+        ceiling: u64,
+        split: bool,
+        measured: Option<u64>,
+    ) {
         let mut state = self.lock();
         state.cap = None;
         state.degraded = None;
         state.pipeline_off = None;
-        state.ceiling = applied.context_tokens;
-        state.split = applied.gpus.len() > 1;
+        state.ceiling = ceiling;
+        state.split = split;
         state.measured = measured;
         let kept = state
             .record
             .take()
-            .filter(|record| record.backend == applied.backend && record.model == applied.model)
+            .filter(|record| record.backend == backend && record.model == model)
             .or_else(|| {
                 let state_dir = self.state_dir.as_deref()?;
-                read_health(state_dir, &applied.backend, &applied.model)
-                    .ok()
-                    .flatten()
+                read_health(state_dir, backend, model).ok().flatten()
             })
-            .filter(|record| record.receipt_digest == applied.receipt_digest);
+            .filter(|record| record.receipt_digest.as_deref() == digest);
         match kept {
             Some(record) => state.record = Some(record),
             None => {
-                state.record = Some(HealthRecord::new(
-                    &applied.backend,
-                    &applied.model,
-                    applied.receipt_digest.clone(),
-                ));
+                state.record = Some(HealthRecord::new(backend, model, digest.map(str::to_owned)));
                 self.write(&mut state);
             }
         }
@@ -421,19 +486,19 @@ impl HealthMonitor {
     pub fn capacity_error(&self, prompt_tokens: u64, kind: CapacityErrorKind, run: Option<RunId>) {
         let now = (self.clock)();
         let mut state = self.lock();
-        if let Some(run) = run {
-            if state.runs.contains(&run) {
-                return;
-            }
-            if state.runs.len() == REMEMBERED_RUNS {
-                state.runs.pop_front();
-            }
-            state.runs.push_back(run);
-        }
         let ceiling_tokens = state.ceiling;
         let Some(record) = &mut state.record else {
             return;
         };
+        if let Some(run) = run
+            && !self
+                .runs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .first_error(record, run)
+        {
+            return;
+        }
         record.push_error(CapacityError {
             at_ms: now,
             kind,
@@ -496,6 +561,15 @@ impl HealthMonitor {
     #[cfg(test)]
     pub(crate) fn record(&self) -> Option<HealthRecord> {
         self.lock().record.clone()
+    }
+
+    /// A stopped engine may preview a different model before its next
+    /// launch. Never lend the last launch's health to its replacement.
+    pub(crate) fn tracks(&self, model: &str) -> bool {
+        self.lock()
+            .record
+            .as_ref()
+            .is_some_and(|record| record.model == model)
     }
 
     /// The ceiling requests are held to below the generation's, if any.

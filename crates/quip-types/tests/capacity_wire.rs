@@ -227,6 +227,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
             }],
             waiting: Vec::new(),
         }),
+        other_health: Default::default(),
         health: None,
         auto_probe: Default::default(),
     };
@@ -269,12 +270,23 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
         degraded: None,
         pipeline_off: None,
     });
+    unhealthy.other_health.insert(
+        "qwen4-standard".into(),
+        CapacityHealth {
+            cap_tokens: Some(135_000),
+            ..Default::default()
+        },
+    );
     unhealthy.auto_probe = AutoProbe::Idle;
     unhealthy.run.as_mut().unwrap().automatic = true;
     let value = serde_json::to_value(&unhealthy).unwrap();
     assert_eq!(
         value["health"],
         json!({"cap_tokens": 387_000, "cap_notice": "Capacity errors at 430,000 tokens (2 in 24 h)"})
+    );
+    assert_eq!(
+        value["other_health"],
+        json!({"qwen4-standard":{"cap_tokens":135_000}})
     );
     assert_eq!(value["auto_probe"], "idle");
     assert_eq!(value["run"]["automatic"], true);

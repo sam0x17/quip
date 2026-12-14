@@ -152,6 +152,10 @@ pub struct GoalView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalCard {
+    /// Identifies the displayed goal even if the queue advances before a
+    /// shortcut reaches the daemon. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<GoalId>,
     /// At most 512 characters of the objective.
     pub objective: String,
     pub status: GoalStatusKind,

@@ -204,6 +204,7 @@ impl ProbeHandle {
             current: self.before.clone(),
             run: Some(self.run()),
             work: None,
+            other_health: Default::default(),
             health: None,
             auto_probe: self.auto_probe,
         }
@@ -386,6 +387,7 @@ impl EngineController {
                 current: None,
                 run: None,
                 work: None,
+                other_health: Default::default(),
                 health: None,
                 auto_probe: Default::default(),
             };
@@ -411,16 +413,28 @@ impl EngineController {
             EnginePlan::Omlx(plan) => plan.probe_model(),
             EnginePlan::Llama(plan) => plan.installed().0.id,
         };
+        let routes = &managed.routes;
+        let capacity = routes.capacity();
+        let mut other_health = std::collections::BTreeMap::new();
+        for row in routes.removals.listed(&capacity).iter() {
+            if row.id != model
+                && let Some(health) = routes
+                    .model_health(&capacity, &row.id)
+                    .and_then(|monitor| monitor.status())
+            {
+                other_health.insert(row.id.clone(), health);
+            }
+        }
         CapacityStatus {
             backend: managed.plan.backend(),
             probe_model: Some(model.to_owned()),
-            current: Some(summary(
-                managed.routes.capacity().of(model).0,
-                managed.plan.memory_mode(),
-            )),
+            current: Some(summary(capacity.of(model).0, managed.plan.memory_mode())),
             run: run.map(ended_run),
             work: None,
-            health: managed.routes.health.status(),
+            health: routes
+                .model_health(&capacity, model)
+                .and_then(|monitor| monitor.status()),
+            other_health,
             auto_probe: managed.plan.capacity_settings().auto_probe,
         }
     }

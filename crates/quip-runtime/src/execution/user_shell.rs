@@ -183,6 +183,7 @@ impl Supervisor {
         &mut self,
         action: UserShellAction,
         ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
     ) -> Reply {
         let scope = action.scope();
         if ephemeral
@@ -255,7 +256,7 @@ impl Supervisor {
             .get_session(scope.session_id)
             .await
             .map_err(store_error)?;
-        let prepared = self.prepare_scoped_execution(session, ephemeral.clone())?;
+        let prepared = self.prepare_scoped_execution(session, ephemeral.clone(), launch)?;
         if self.workspace_busy(&prepared) {
             return Err(protocol(
                 ErrorCode::Busy,

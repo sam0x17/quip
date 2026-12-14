@@ -84,6 +84,7 @@ impl Chat {
             session: session.clone(),
             run: run.map(|_| run_record.clone()),
             goal: goal.map(|status| GoalCard {
+                id: None,
                 objective: "ship it".into(),
                 status,
                 blocked_on: None,

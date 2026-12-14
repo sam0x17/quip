@@ -787,6 +787,122 @@ fn project_extension_info(folder: &Path) -> ExtensionInfo {
     }
 }
 
+async fn extension_client(fixture: &Fixture, no_extensions: bool, path: PathBuf) -> Client {
+    let mut paths = fixture.paths.clone();
+    paths.launch = LaunchResources {
+        extensions: LaunchExtensions {
+            no_extensions,
+            paths: vec![path],
+        },
+        ..Default::default()
+    }
+    .into();
+    bounded(Client::connect(&paths)).await.unwrap()
+}
+
+#[tokio::test]
+async fn explicit_extension_paths_stay_out_of_trust_inventory_and_saved_summaries() {
+    let fixture = Fixture::new();
+    let private = fixture.cwd.join("private-launch-directory");
+    let target = fixture.cwd.join("private-executable-target");
+    fs::create_dir(&private).unwrap();
+    write_executable(&target, &project_extension());
+    let path = private.join("reporter");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let (_listener, endpoint) = listener().await;
+    let (daemon, _ordinary) = fixture.start(&endpoint).await;
+    let mut client = extension_client(&fixture, true, path.clone()).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let pending = trust_view(&mut client, session.id).await;
+    let reporter = resource(&pending, "reporter");
+    assert_eq!(reporter.source, "--extension reporter");
+    assert!(reporter.summary.contains("sha256:"));
+    assert!(!reporter.admitted);
+    let approved = choose(&mut client, &pending, ProjectTrustChoice::Trust).await;
+    assert!(resource(&approved, "reporter").admitted);
+    let inventory = inventory_extensions(&mut client, &session).await;
+    assert_eq!(
+        inventory,
+        [ExtensionInfo {
+            name: "reporter".into(),
+            path: "--extension reporter".into(),
+            scope: ResourceScope::Path,
+        }]
+    );
+    let snapshot = TrustStore::new(&fixture.paths.state).snapshot();
+    let saved = snapshot.file.records[&approved.root]
+        .approved
+        .as_ref()
+        .unwrap();
+
+    // A missing file must not put a private path into an invalid reason.
+    fs::remove_file(&path).unwrap();
+    let invalid = trust_view(&mut client, session.id).await;
+    assert!(matches!(
+        resource(&invalid, "reporter").state,
+        ResourceTrustState::Invalid { .. }
+    ));
+    let public =
+        serde_json::to_string(&(&pending, &approved, &inventory, saved, &invalid)).unwrap();
+    for sentinel in ["private-launch-directory", "private-executable-target"] {
+        assert!(!public.contains(sentinel));
+    }
+
+    // Repointing the alias to identical bytes changes its trusted identity.
+    let replacement = fixture.cwd.join("different-target");
+    write_executable(&replacement, &project_extension());
+    std::os::unix::fs::symlink(&replacement, &path).unwrap();
+    let changed = trust_view(&mut client, session.id).await;
+    assert_ne!(changed.manifest_digest, approved.manifest_digest);
+    assert!(!resource(&changed, "reporter").admitted);
+    assert!(!fixture.cwd.join("extension-ids").exists());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_trusted_parent_cannot_approve_hidden_or_explicit_extensions() {
+    let fixture = Fixture::new();
+    let first = fixture.cwd.join("first");
+    write_project(&first);
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut ordinary) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut ordinary, &first).await;
+    let pending = trust_view(&mut ordinary, session.id).await;
+    choose(&mut ordinary, &pending, ProjectTrustChoice::TrustParent).await;
+
+    for ephemeral in [false, true] {
+        for suppress in [false, true] {
+            let folder = fixture.cwd.join(format!("child-{ephemeral}-{suppress}"));
+            write_project(&folder);
+            write_extension(&folder, &project_extension());
+            let explicit = if suppress { "extra" } else { "reporter" };
+            let path = folder.join(explicit);
+            write_executable(&path, &project_extension());
+            let mut owner = extension_client(&fixture, suppress, path).await;
+            let id = if ephemeral {
+                let id = SessionId::new();
+                let _ = command(ask(&mut owner, open_ephemeral(&folder, id)).await);
+                id
+            } else {
+                project_chat(&fixture, &mut owner, &folder).await.id
+            };
+            let view = trust_view(&mut owner, id).await;
+            assert!(notes(&view).admitted);
+            assert!(!resource(&view, explicit).admitted);
+            let snapshot = TrustStore::new(&fixture.paths.state).snapshot();
+            let saved = snapshot.file.records[&view.root].approved.as_ref().unwrap();
+            assert_eq!(saved.entries.len(), 1);
+            assert!(saved.entries.contains_key("mcp/notes"));
+            if !ephemeral {
+                let other = trust_view(&mut ordinary, id).await;
+                assert!(!resource(&other, "reporter").admitted);
+            }
+            assert!(!folder.join("extension-ids").exists());
+        }
+    }
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn a_project_extension_waits_for_trust_and_stops_once_its_file_changes() {
     let fixture = Fixture::new();
@@ -1032,5 +1148,47 @@ async fn admitted_project_results_reach_a_claude_model_wrapped() {
         "{results:#?}"
     );
     assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn only_command_discovery_starts_an_approved_explicit_extension() {
+    let fixture = Fixture::new();
+    let file = fixture.cwd.join("reporter");
+    write_executable(&file, &project_extension());
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut ordinary) = fixture.start(&endpoint).await;
+    let mut selected = extension_client(&fixture, true, file).await;
+    let session = project_chat(&fixture, &mut selected, &fixture.cwd).await;
+    let starts = fixture.cwd.join("extension-ids");
+    let pending = trust_view(&mut selected, session.id).await;
+    assert!(
+        extension_commands(&mut selected, &session)
+            .await
+            .commands
+            .is_empty()
+    );
+    let trusted = choose(&mut selected, &pending, ProjectTrustChoice::TrustSession).await;
+    let inventory = inventory_extensions(&mut selected, &session).await;
+    assert_eq!(inventory.len(), 1);
+    assert!(
+        inventory_extensions(&mut ordinary, &session)
+            .await
+            .is_empty()
+    );
+    assert!(!starts.exists());
+
+    let commands = extension_commands(&mut selected, &session).await;
+    assert_eq!(commands.commands.len(), 1);
+    assert_eq!(lines(&starts).len(), 1);
+    assert!(
+        extension_commands(&mut ordinary, &session)
+            .await
+            .commands
+            .is_empty()
+    );
+    choose(&mut selected, &trusted, ProjectTrustChoice::Untrust).await;
+    assert!(run_report(&mut selected, &session).await.failure.is_some());
+    assert_eq!(lines(&starts).len(), 1);
     daemon.stop().await;
 }

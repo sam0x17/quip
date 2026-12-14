@@ -64,6 +64,9 @@ impl Daemon {
     fn answer(&self, action: &ClientAction) -> Result<ServerResult, ProtocolError> {
         let id = self.session().id;
         Ok(match action {
+            ClientAction::SetLaunchResources(resources) if resources.exact_session => {
+                ServerResult::LaunchResourcesSet
+            }
             ClientAction::GetDisplayProfile => ServerResult::DisplayProfile(None),
             ClientAction::ResolveSession { .. } => ServerResult::SessionMatch(Some(
                 self.source
@@ -342,7 +345,7 @@ fn listen(listener: UnixListener, daemon: Arc<Daemon>, stop: Arc<AtomicBool>) {
 #[test]
 fn a_prompt_with_continue_or_session_is_sent_to_the_chat_once_it_is_open() {
     use rustix::fs::{OFlags, fcntl_setfl};
-    for continued in [true, false] {
+    for choice in ["-c", "--session", "--session-id"] {
         let state = tempfile::Builder::new()
             .prefix("quip-lp-")
             .tempdir_in("/tmp")
@@ -399,10 +402,9 @@ fn a_prompt_with_continue_or_session_is_sent_to_the_chat_once_it_is_open() {
             .arg(state.path())
             .arg("--config-dir")
             .arg(state.path().join("config"));
-        if continued {
-            command.arg("-c");
-        } else {
-            command.args(["--session", &id.to_string()]);
+        command.arg(choice);
+        if choice != "-c" {
+            command.arg(id.to_string());
         }
         command
             .arg("Run the tests again")
@@ -441,6 +443,14 @@ fn a_prompt_with_continue_or_session_is_sent_to_the_chat_once_it_is_open() {
         let bind = at(&|action| matches!(action, ClientAction::BindSession { .. }));
         let tools = at(&|action| matches!(action, ClientAction::GetChatTools { .. }));
         let start = at(&|action| matches!(action, ClientAction::StartTurn(_)));
+        let setup = seen.iter().position(|action| {
+            matches!(action, ClientAction::SetLaunchResources(resources) if resources.exact_session)
+        });
+        if choice == "--session-id" {
+            assert!(setup.is_some_and(|index| index < bind), "{seen:?}");
+        } else {
+            assert!(setup.is_none(), "{seen:?}");
+        }
         assert!(bind < tools && tools < start, "{seen:?}");
         drop(terminal);
     }

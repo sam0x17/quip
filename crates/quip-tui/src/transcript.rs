@@ -2916,6 +2916,9 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
             Role::Tool => TurnMark::InTurn,
             Role::System => TurnMark::Other,
         },
+        NodePayload::InterruptedAssistant {
+            partial_response, ..
+        } if partial_response["output_recovery"] == true => TurnMark::InTurn,
         NodePayload::InterruptedAssistant { .. } => TurnMark::Ends,
         NodePayload::AgentMail {
             items,
@@ -3051,6 +3054,12 @@ fn entry(node: &ConversationNode) -> Entry {
             builder.bytes = card.bytes();
             kind = EntryKind::Shell(card);
         }
+        // Automatic output recovery is part of the same turn. Keep
+        // the discarded attempt available in history without displaying
+        // it as a completed answer or a terminal error.
+        NodePayload::InterruptedAssistant {
+            partial_response, ..
+        } if partial_response["output_recovery"] == true => {}
         NodePayload::InterruptedAssistant {
             content,
             partial_response,
@@ -4237,6 +4246,22 @@ mod tests {
             .iter()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn automatic_output_recovery_is_quiet_until_the_last_failed_attempt() {
+        let mut transcript = Transcript::new();
+        let mut attempt = failed_attempt(vec![ContentBlock::text("discard this")], "output limit");
+        if let NodePayload::InterruptedAssistant {
+            partial_response, ..
+        } = &mut attempt.payload
+        {
+            partial_response["output_recovery"] = true.into();
+        }
+        transcript.replace(&[attempt]);
+        assert!(trimmed(&mut transcript, 80).is_empty());
+        transcript.append(&failed_attempt(Vec::new(), "output limit"));
+        assert_eq!(trimmed(&mut transcript, 80), ["", " Error: output limit"]);
     }
 
     #[test]

@@ -27,7 +27,7 @@
   Available
     qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · partial 12.3 GB · Apache-2.0
 
-  Effort   off · low · ●high · xhigh
+  Effort   off · low · ●high · xhigh  Tab then ←→
   Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)
 
   Model Name: Qwen4 35B A3B Uncensored (8-bit). Enter applies the model, effort and context together.

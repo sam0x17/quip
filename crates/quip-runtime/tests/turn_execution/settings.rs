@@ -902,6 +902,7 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
         },
     );
     let launch = |model: &str| PreparedSetup {
+        initial_id: None,
         models: ModelChoice {
             model: Some(model.into()),
             thinking: None,

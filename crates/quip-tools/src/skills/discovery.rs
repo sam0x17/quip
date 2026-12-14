@@ -74,8 +74,84 @@ pub fn discover_with_labels(
     cancellation: &AtomicBool,
     labels: crate::ResourceLabels,
 ) -> Result<SkillCatalog, SkillError> {
+    discover_selected(paths, settings, limits, cancellation, labels, &[])
+}
+
+/// Check the fixed roots without touching the filesystem. Project roots
+/// have a separate ancestor and traversal budget.
+pub fn validate_launch_roots(
+    paths: &SkillPaths,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    explicit: &[PathBuf],
+) -> Result<(), SkillError> {
+    if !settings.enabled || explicit.is_empty() {
+        return Ok(());
+    }
+    if explicit.iter().any(|path| !path.is_absolute()) {
+        return Err(SkillError::Configuration(
+            "explicit skill paths must be absolute",
+        ));
+    }
+    if launch_root_count(paths, settings, explicit) > limits.max_roots {
+        return Err(SkillError::Configuration("too many total skill roots"));
+    }
+    Ok(())
+}
+
+fn launch_root_count(paths: &SkillPaths, settings: &SkillSettings, explicit: &[PathBuf]) -> usize {
+    let users = if settings.user {
+        user_roots(paths).len()
+    } else {
+        0
+    };
+    settings.additional_dirs.len()
+        + users
+        + usize::from(settings.codex)
+        + usize::from(settings.claude)
+        + usize::from(settings.builtin && paths.builtin.is_some())
+        + explicit.len()
+}
+
+/// Before accepting an explicit launch, include installed plugin roots on
+/// a resource worker. Discovery checks again and diagnoses a broken registry.
+pub fn validate_launch_registry(
+    paths: &SkillPaths,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    explicit: &[PathBuf],
+    cancellation: &AtomicBool,
+) -> Result<(), SkillError> {
+    validate_launch_roots(paths, settings, limits, explicit)?;
+    if settings.enabled && !explicit.is_empty() && settings.claude && settings.claude_plugins {
+        limits.validate()?;
+        match plugins::plugin_roots_with_cancellation(paths, limits, cancellation) {
+            Ok(roots)
+                if launch_root_count(paths, settings, explicit) + roots.len()
+                    > limits.max_roots =>
+            {
+                return Err(SkillError::Configuration("too many total skill roots"));
+            }
+            Err(error @ (SkillError::Cancelled | SkillError::Limit(_))) => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Discover a single launch. Only an explicitly named Markdown file can
+/// bypass the SKILL.md convention for configured additional roots.
+pub fn discover_selected(
+    paths: &SkillPaths,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    cancellation: &AtomicBool,
+    labels: crate::ResourceLabels,
+    explicit: &[PathBuf],
+) -> Result<SkillCatalog, SkillError> {
     super::check_cancelled(cancellation)?;
     limits.validate()?;
+    validate_launch_roots(paths, settings, limits, explicit)?;
     if !paths.home.is_absolute()
         || !paths.codex.is_absolute()
         || !paths.claude.is_absolute()
@@ -125,6 +201,13 @@ pub fn discover_with_labels(
         }
         roots.push(Root::quip(path, SkillSource::Additional));
     }
+    for path in explicit {
+        super::check_cancelled(cancellation)?;
+        roots.push(Root {
+            collection: Collection::Explicit,
+            ..Root::quip(path.clone(), SkillSource::Additional)
+        });
+    }
     let user = user_roots(paths);
     if settings.user {
         roots.extend(user.iter().cloned());
@@ -151,6 +234,7 @@ pub fn discover_with_labels(
                 }
             }
             Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
+            Err(error @ SkillError::Limit(_)) if !explicit.is_empty() => return Err(error),
             Err(error) => walker.warn(&paths.claude.join("plugins"), error.to_string()),
         }
     }
@@ -216,6 +300,8 @@ enum Collection {
     /// Quip's walker: each `SKILL.md`, skipping hidden directories other than
     /// `.system`, and dependency and build trees.
     Quip,
+    /// The explicit root itself may be a standalone Markdown file.
+    Explicit,
     /// The reference agent's `collectSkillEntries` for a root of its own:
     /// also Markdown files directly in the root.
     Direct,
@@ -672,8 +758,14 @@ impl Walker<'_> {
 
     fn visit_root(&mut self, root: &Root) {
         match root.collection {
-            Collection::Quip => {
-                self.visit(&root.path, &root.source, root.plugin_root.as_deref(), 0);
+            Collection::Quip | Collection::Explicit => {
+                self.visit(
+                    &root.path,
+                    &root.source,
+                    root.plugin_root.as_deref(),
+                    0,
+                    root.collection == Collection::Explicit,
+                );
             }
             Collection::Direct | Collection::Agents => {
                 let mut rules = IgnoreRules::new(&root.path);
@@ -779,7 +871,7 @@ impl Walker<'_> {
         let markdown_here = match root.collection {
             Collection::Direct => depth == 0,
             Collection::Agents => depth > 0,
-            Collection::Quip => false,
+            Collection::Quip | Collection::Explicit => false,
         };
         let mut too_deep = false;
         for (path, kind) in entries {
@@ -817,6 +909,7 @@ impl Walker<'_> {
         source: &SkillSource,
         plugin_root: Option<&Path>,
         depth: usize,
+        explicit: bool,
     ) {
         if self.stopped() {
             return;
@@ -833,7 +926,9 @@ impl Walker<'_> {
             return;
         }
         if meta.is_file() {
-            if path.file_name().is_some_and(|name| name == "SKILL.md") {
+            if path.file_name().is_some_and(|name| name == "SKILL.md")
+                || (explicit && path.extension().is_some_and(|ext| ext == "md"))
+            {
                 self.add(path, source, plugin_root);
             }
             return;
@@ -911,7 +1006,7 @@ impl Walker<'_> {
             {
                 continue;
             }
-            self.visit(&path, source, plugin_root, depth + 1);
+            self.visit(&path, source, plugin_root, depth + 1, false);
         }
     }
 
@@ -1212,4 +1307,29 @@ fn json_size(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
     let mut counter = Counter { bytes: 0, limit };
     serde_json::to_writer(&mut counter, value).ok()?;
     Some(counter.bytes)
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn root_budget_includes_all_enabled_fixed_sources() {
+        let paths = SkillPaths::from_home("/home/user")
+            .with_session("/project", "/config", Some("/agent".into()))
+            .with_builtin("/builtin");
+        let settings = SkillSettings {
+            additional_dirs: vec!["/saved".into()],
+            ..Default::default()
+        };
+        // Three user roots plus Codex, Claude, built-in, saved and explicit.
+        let mut limits = DiscoveryLimits {
+            max_roots: 8,
+            ..Default::default()
+        };
+        let explicit = [PathBuf::from("/single.md")];
+        validate_launch_roots(&paths, &settings, &limits, &explicit).unwrap();
+        limits.max_roots -= 1;
+        assert!(validate_launch_roots(&paths, &settings, &limits, &explicit).is_err());
+    }
 }

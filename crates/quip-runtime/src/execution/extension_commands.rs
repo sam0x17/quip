@@ -47,7 +47,10 @@ impl Supervisor {
             let _ = reply.send(Err(error));
             return None;
         }
-        let scope = match self.extension_scope(session_id, ephemeral).await {
+        let scope = match self
+            .extension_scope(session_id, ephemeral, control.launch)
+            .await
+        {
             Ok(scope) => scope,
             Err(Unavailable::Quietly) => {
                 let _ = reply.send(Ok(match request {
@@ -114,6 +117,7 @@ impl Supervisor {
         &mut self,
         session_id: SessionId,
         ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
     ) -> Result<ChatScope, Unavailable> {
         let journal = ephemeral
             .as_ref()
@@ -140,17 +144,16 @@ impl Supervisor {
                 },
             )));
         }
-        let grant = ephemeral.as_ref().map(|chat| chat.trust_grant.clone());
         // A refresh or directory override made during the turn applies from
         // the first request after it, as it does for the turn's own tools.
         if let Some(scope) = self
             .extensions
-            .running_turn_scope(session_id, grant.clone())
+            .running_turn_scope(session_id, ephemeral.as_deref())
         {
-            return Ok(scope);
+            return Ok(scope.with_launch(launch.extensions.clone()));
         }
         let global = self.extensions.any_launchable();
-        let prepared = match self.prepare_scoped_execution(session, ephemeral) {
+        let prepared = match self.prepare_scoped_execution(session, ephemeral, launch.clone()) {
             Ok(prepared) => prepared,
             // A binding that cannot run anything starts none of the folder's
             // extensions either, so without a global one there is nothing
@@ -161,7 +164,13 @@ impl Supervisor {
         let context = &prepared.tool_context;
         Ok(self
             .extensions
-            .scope(session_id, &context.cwd, &context.environment, grant))
+            .scope(
+                session_id,
+                &context.cwd,
+                &context.environment,
+                prepared.ephemeral.as_deref(),
+            )
+            .with_launch(launch.extensions.clone()))
     }
 }
 

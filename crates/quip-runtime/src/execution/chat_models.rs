@@ -4,7 +4,7 @@ use super::external::{
     rows::{EnabledProviders, with_provider_rows},
 };
 use super::*;
-use crate::capacity::{CapacityTarget, ContextCapacity, host::HostFacts};
+use crate::capacity::{CapacityTarget, ContextCapacity, health::HealthMonitor, host::HostFacts};
 use crate::engine::EngineRoutes;
 use crate::settings::ProvidersSettings;
 use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings};
@@ -775,6 +775,15 @@ impl ContextChoices {
         policy: CompactionPolicy,
     ) -> Self {
         let (fixed, counted) = config.fixed_context_costs(tools, custom_system_prompt);
+        Self::with_cost(capacity, policy, fixed, counted)
+    }
+
+    fn with_cost(
+        capacity: &crate::capacity::ContextCapacity,
+        policy: CompactionPolicy,
+        fixed: FixedContextCosts,
+        counted: bool,
+    ) -> Self {
         Self {
             limit: policy.context_window,
             normal: policy.context_window,
@@ -929,13 +938,25 @@ pub(crate) struct GenerationCapacity {
     pub(crate) models: Arc<[ChatModel]>,
     /// The capacity and ceilings of each other model the generation serves
     /// beside the configured one, by id.
-    others: Vec<(String, crate::capacity::ContextCapacity, ContextChoices)>,
+    others: Vec<ServedModel>,
+}
+
+struct ServedModel {
+    id: String,
+    capacity: ContextCapacity,
+    choices: ContextChoices,
+    health: Arc<HealthMonitor>,
 }
 
 impl GenerationCapacity {
     /// The capacity of `config`, whose `capacity` and `other_capacity` the
     /// launch resolved.
     pub(crate) fn new(config: &ExecutionConfig) -> Self {
+        Self::with_health(config, None)
+    }
+
+    /// Only a production launch may update the served models' saved health.
+    pub(crate) fn with_health(config: &ExecutionConfig, primary: Option<&HealthMonitor>) -> Self {
         let tools = NativeTools::new();
         let choices = |capacity: &crate::capacity::ContextCapacity| {
             let ordinary = ordinary_limit(capacity);
@@ -968,7 +989,17 @@ impl GenerationCapacity {
             others: config
                 .other_capacity
                 .iter()
-                .map(|(model, capacity)| (model.clone(), capacity.clone(), choices(capacity)))
+                .map(|(model, capacity)| ServedModel {
+                    id: model.clone(),
+                    capacity: capacity.clone(),
+                    choices: choices(capacity),
+                    health: Arc::new(HealthMonitor::for_other(
+                        primary,
+                        config.launched.as_ref(),
+                        model,
+                        capacity,
+                    )),
+                })
                 .collect(),
         }
     }
@@ -988,7 +1019,14 @@ impl GenerationCapacity {
     /// Whether `model` is the generation's configured model, or one it does
     /// not serve, rather than another model it serves beside that one.
     pub(crate) fn is_configured(&self, model: &str) -> bool {
-        !self.others.iter().any(|(id, _, _)| id == model)
+        self.other_health(model).is_none()
+    }
+
+    pub(crate) fn other_health(&self, model: &str) -> Option<&Arc<HealthMonitor>> {
+        self.others
+            .iter()
+            .find(|other| other.id == model)
+            .map(|other| &other.health)
     }
 
     /// The capacity and per-chat ceilings of `model`: its own when the
@@ -997,9 +1035,9 @@ impl GenerationCapacity {
     pub(crate) fn of(&self, model: &str) -> (&crate::capacity::ContextCapacity, &ContextChoices) {
         self.others
             .iter()
-            .find(|(id, _, _)| id == model)
-            .map_or((&self.capacity, &self.choices), |(_, capacity, choices)| {
-                (capacity, choices)
+            .find(|other| other.id == model)
+            .map_or((&self.capacity, &self.choices), |other| {
+                (&other.capacity, &other.choices)
             })
     }
 }
@@ -1941,10 +1979,6 @@ impl Supervisor {
         Ok(default)
     }
 
-    pub(super) fn chat_inference(&self, journal: &JournalHandle) -> ChatInference {
-        self.chat_inference_for(journal, &self.turn_settings())
-    }
-
     pub(super) fn chat_inference_for(
         &self,
         journal: &JournalHandle,
@@ -2058,6 +2092,27 @@ impl Supervisor {
     }
 
     pub(super) fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+        // The shared generation cache only covers saved settings. A launch
+        // prompt must neither use its cost nor change another client's view.
+        if turn.launch.system_prompt.is_some() || !turn.launch.append_system_prompt.is_empty() {
+            let base = turn
+                .launch
+                .system_prompt
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.config.base_system_prompt);
+            let custom = [
+                &*turn.custom_system_prompt,
+                &turn.launch.append_system_prompt,
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            let (fixed, counted) =
+                fixed_context_costs(base, &self.tools, &custom, self.config.default_counts());
+            return ContextChoices::with_cost(&self.config.capacity, turn.policy, fixed, counted);
+        }
         let key = (turn.generation, self.config.system_tokens.revision());
         let mut cached = self
             .context_choices
@@ -2083,6 +2138,7 @@ impl Supervisor {
         session_id: SessionId,
         update: Option<ChatModelUpdate>,
         ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
         if ephemeral.as_ref().is_some_and(|chat| chat.id != session_id) {
             return Err(protocol(
@@ -2098,7 +2154,20 @@ impl Supervisor {
             .await;
         // Listing reads nothing through the Codex daemon: a Codex model's
         // first request does (CP §3.1, §3.4).
-        let models = self.chat_inference(journal).with_external(external);
+        let mut turn = self.turn_settings();
+        if (launch.system_prompt.is_some() || !launch.append_system_prompt.is_empty())
+            && journal
+                .get_session(session_id)
+                .await
+                .map_err(store_error)?
+                .parent_id
+                .is_none()
+        {
+            turn.launch = launch;
+        }
+        let models = self
+            .chat_inference_for(journal, &turn)
+            .with_external(external);
         let mut preferences = models.preferences(session_id).await.map_err(store_error)?;
         if let Some(update) = update {
             if update.expected_revision != preferences.revision {
@@ -4095,10 +4164,7 @@ mod tests {
             assert_eq!(inference.resident(), None);
         }
 
-        /// The health record measures the configured model against its own
-        /// ceiling, so capacity errors on another model of the generation
-        /// neither add to it nor lower any route, while errors on the
-        /// configured model cap its routes and leave the other model's alone.
+        /// Separate errors lower each model's ceiling independently.
         #[tokio::test]
         async fn capacity_errors_on_another_model_leave_the_configured_model_s_health_alone() {
             use crate::capacity::{AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION};
@@ -4175,7 +4241,7 @@ mod tests {
                 .await
                 .unwrap();
             // Each error comes from a run of its own, so each would count.
-            let fail = |session: SessionId| {
+            let fail = |session: SessionId, size| {
                 let chats = &chats;
                 async move {
                     let Routing::Ready(route) = chats
@@ -4186,34 +4252,32 @@ mod tests {
                         panic!("the chat routes");
                     };
                     let error = ModelError::new(ErrorKind::MemoryAdmission, "guard");
-                    route.gate.unwrap().capacity_error(100_000, &error);
+                    route.gate.unwrap().capacity_error(size, &error);
                 }
             };
 
-            fail(standard).await;
-            fail(standard).await;
+            fail(standard, 150_000).await;
+            assert_eq!(
+                routed(&chats, standard).await,
+                Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
+            );
+            fail(standard, 150_000).await;
             assert_eq!(routes.health().cap(), None);
             assert!(routes.health().record().unwrap().errors.is_empty());
             assert_eq!(
                 routed(&chats, default).await,
                 Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
             );
-            assert_eq!(
-                routed(&chats, standard).await,
-                Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
-            );
+            assert_eq!(routed(&chats, standard).await, Some((135_000, 135_000)));
 
             let uncapped = config.test_catalog();
             assert_eq!(uncapped.models[0].context_tokens, FULL_CONTEXT_TOKENS);
-            fail(default).await;
-            fail(default).await;
+            fail(default, 100_000).await;
+            fail(default, 100_000).await;
             assert_eq!(routes.health().cap(), Some(90_000));
             assert_eq!(routes.health().record().unwrap().errors.len(), 2);
             assert_eq!(routed(&chats, default).await, Some((90_000, 90_000)));
-            assert_eq!(
-                routed(&chats, standard).await,
-                Some((FULL_CONTEXT_TOKENS, FULL_CONTEXT_TOKENS))
-            );
+            assert_eq!(routed(&chats, standard).await, Some((135_000, 135_000)));
             let mut prefs = ChatModelPreferences::default();
             let state = chats.state(default, prefs.clone());
             let catalog = config.test_catalog();
@@ -4227,15 +4291,10 @@ mod tests {
                 assert_eq!(context.default, 90_000);
                 assert_eq!(context.choices.last(), Some(&90_000));
                 assert!(context.reason.contains("capacity errors"));
-                assert_eq!(rows[1].context_tokens, FULL_CONTEXT_TOKENS);
-                assert!(
-                    rows[1]
-                        .context
-                        .as_ref()
-                        .unwrap()
-                        .choices
-                        .contains(&FULL_CONTEXT_TOKENS)
-                );
+                assert_eq!(rows[1].context_tokens, 135_000);
+                let other = rows[1].context.as_ref().unwrap();
+                assert!(other.reason.contains("capacity errors"));
+                assert_eq!(other.choices.last(), Some(&135_000));
             }
             let request = ChatModelChange::Context(Some(FULL_CONTEXT_TOKENS));
             assert!(chats.apply(&mut prefs, request).is_err());
@@ -4256,14 +4315,27 @@ mod tests {
             use quip_store::ContextGrantTable::Ready;
             assert!(matches!(
                 policy.context_grants,
-                Some(Ready {
-                    full: FULL_CONTEXT_TOKENS,
-                    ..
-                })
+                Some(Ready { full: 135_000, .. })
             ));
             assert!(matches!(
                 policy.context_by_model["qwen4-abliterated"],
                 Ready { full: 90_000, .. }
+            ));
+            assert!(matches!(
+                policy.context_by_model["qwen4-standard"],
+                Ready { full: 135_000, .. }
+            ));
+            assert!(matches!(
+                routes
+                    .routing(
+                        standard,
+                        None,
+                        false,
+                        "qwen4-standard",
+                        Some(FULL_CONTEXT_TOKENS)
+                    )
+                    .await,
+                Routing::Blocked(_)
             ));
             worker.abort();
         }

@@ -28,6 +28,7 @@ mod external_cli;
 mod fake_daemon;
 mod goal_cli;
 mod import_cli;
+mod launch_resources;
 mod launch_wait;
 mod list_models;
 mod mcp_cli;
@@ -112,7 +113,7 @@ struct Arguments {
         long,
         num_args = 1..=2,
         value_names = ["SESSION_FILE", "OUTPUT"],
-        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "fork", "print", "json", "mode"]
+        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "fork", "session_id", "print", "json", "mode"]
     )]
     export: Option<Vec<PathBuf>>,
     #[command(flatten)]
@@ -214,11 +215,12 @@ impl Arguments {
     /// `--continue`.
     fn session_diagnostics(&self) -> Vec<chat_setup::Diagnostic> {
         let selected = self.selection();
-        let fork = self.chat_flags().fork;
+        let flags = self.chat_flags();
         session_flags::diagnostics(
-            fork.as_deref(),
+            flags.fork.as_deref(),
             &session_flags::Choices {
                 session: selected.session.as_deref(),
+                session_id: flags.session_id.as_deref(),
                 continue_last: selected.continue_last
                     || matches!(self.command, Some(Action::Continue { .. })),
                 resume: selected.resume || matches!(self.command, Some(Action::Resume { .. })),
@@ -955,8 +957,22 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         setup_cli::preflight(&paths, args).await?;
     }
     if let Some(chat) = chat {
+        let mut paths = paths;
+        if chat_flags.resources != launch_resources::ResourceArgs::default() {
+            paths.launch = chat_flags.resources.resolve(&process_cwd()?)?.into();
+        }
+        if chat_flags.session_id.is_some() {
+            std::sync::Arc::make_mut(&mut paths.launch).exact_session = true;
+        }
         if rpc {
-            return rpc_cli::run(paths, chat, &setup, arguments.verbose).await;
+            return rpc_cli::run(
+                paths,
+                chat,
+                &setup,
+                chat_flags.session_id.as_deref(),
+                arguments.verbose,
+            )
+            .await;
         }
         return run_chat(
             paths,
@@ -1245,7 +1261,7 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
 #[allow(clippy::too_many_arguments)]
 async fn run_chat(
     paths: RuntimePaths,
-    target: ChatTarget,
+    mut target: ChatTarget,
     setup: &ChatSetup,
     flags: &ChatFlags,
     arguments: Vec<String>,
@@ -1282,7 +1298,7 @@ async fn run_chat(
     };
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with its error before the terminal changes.
-    let (chat_setup, warnings) = match prepare_chat_setup(&paths, setup, &mut daemon).await {
+    let (mut chat_setup, warnings) = match prepare_chat_setup(&paths, setup, &mut daemon).await {
         Ok(prepared) => prepared,
         Err(error) => {
             // A resumed chat's missing stored directory stops the launch before
@@ -1344,6 +1360,14 @@ async fn run_chat(
             return Err("print mode needs a prompt argument or UTF-8 input on stdin".into());
         }
         prompt.validate_limits()?;
+        chat_setup.initial_id = session_flags::reserve(
+            &paths,
+            flags.session_id.as_deref(),
+            &mut target,
+            lookup_wait,
+            &mut daemon,
+        )
+        .await?;
         let selection = match target {
             ChatTarget::New | ChatTarget::Ephemeral => print::SessionSelection::New {
                 ephemeral: target == ChatTarget::Ephemeral,
@@ -1351,7 +1375,15 @@ async fn run_chat(
             },
             ChatTarget::Resume(Some(session)) => print::SessionSelection::Existing(session),
             ChatTarget::Session(_) | ChatTarget::Fork(_) => print::SessionSelection::Existing(
-                open_named(&paths, named, fork, lookup_wait, &mut daemon).await?,
+                open_named(
+                    &paths,
+                    named,
+                    fork,
+                    chat_setup.initial_id,
+                    lookup_wait,
+                    &mut daemon,
+                )
+                .await?,
             ),
             ChatTarget::Resume(None) => {
                 return Err(
@@ -1374,13 +1406,23 @@ async fn run_chat(
         )
         .await;
     }
-    update_cli::on_launch(&paths);
-    if let Some(code) = release_update::before_chat(&paths, updated).await {
-        // The update prompt ends the process before the terminal starts, so
-        // the warnings it would have shown print now, as `exit` drops nothing.
-        drop(warnings);
-        std::process::exit(code);
+    if !flags.offline {
+        update_cli::on_launch(&paths);
+        if let Some(code) = release_update::before_chat(&paths, updated).await {
+            // The update prompt ends the process before the terminal starts, so
+            // the warnings it would have shown print now, as `exit` drops nothing.
+            drop(warnings);
+            std::process::exit(code);
+        }
     }
+    chat_setup.initial_id = session_flags::reserve(
+        &paths,
+        flags.session_id.as_deref(),
+        &mut target,
+        lookup_wait,
+        &mut daemon,
+    )
+    .await?;
     let launch = match target {
         ChatTarget::New | ChatTarget::Ephemeral => quip_tui::LaunchMode::New {
             ephemeral: target == ChatTarget::Ephemeral,
@@ -1400,7 +1442,17 @@ async fn run_chat(
         // Imported or copied only now, after an update prompt that may end
         // the process.
         ChatTarget::Session(_) | ChatTarget::Fork(_) => quip_tui::LaunchMode::Resume {
-            session: Some(open_named(&paths, named, fork, lookup_wait, &mut daemon).await?),
+            session: Some(
+                open_named(
+                    &paths,
+                    named,
+                    fork,
+                    chat_setup.initial_id,
+                    lookup_wait,
+                    &mut daemon,
+                )
+                .await?,
+            ),
             initial_prompt: explicit_prompt,
         },
     };
@@ -1429,11 +1481,21 @@ async fn open_named(
     paths: &RuntimePaths,
     named: Option<session_flags::Named>,
     fork: bool,
+    destination: Option<SessionId>,
     lookup_wait: Option<std::time::Duration>,
     daemon: &mut launch_wait::LaunchWait,
 ) -> Result<SessionId, Box<dyn std::error::Error>> {
     let named = named.ok_or("no chat was named")?;
-    session_flags::open(paths, named, fork, &process_cwd()?, lookup_wait, daemon).await
+    session_flags::open(
+        paths,
+        named,
+        fork,
+        destination,
+        &process_cwd()?,
+        lookup_wait,
+        daemon,
+    )
+    .await
 }
 
 /// A launch the chat refused prints a red error and exits 1.

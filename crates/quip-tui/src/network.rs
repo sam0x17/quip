@@ -57,6 +57,8 @@ use std::{
 use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const GOAL_RESUME: &str =
+    "Use /goal resume to continue the goal. Your draft is preserved.";
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// The status while the attached chat has a turn it has not finished on a
 /// branch other than its active one.
@@ -409,6 +411,8 @@ pub(crate) enum Update {
         goal: Option<GoalCard>,
     },
     GoalNotice(String),
+    /// The goal the daemon accepted, before its refreshed card arrives.
+    GoalStarted(SessionId, GoalId),
     TreePage {
         page: Box<SessionTreePage>,
         after: Option<NodeId>,
@@ -585,6 +589,7 @@ struct Pending {
 
 enum After {
     Create {
+        uncertain: bool,
         prompt: Option<UserPrompt>,
     },
     Submit {
@@ -654,7 +659,7 @@ impl Pending {
             | After::QueueInput { draft, .. }
             | After::Goal { draft, .. }
             | After::Agent { draft, .. } => Some(draft),
-            After::Create { prompt } => prompt.map(|prompt| prompt.text),
+            After::Create { prompt, .. } => prompt.map(|prompt| prompt.text),
             After::Upload { submit, .. } => submit.rejected_draft(),
             _ => None,
         }
@@ -1403,6 +1408,12 @@ impl Worker {
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
+        // The dispatcher includes every command's state machine. Keeping
+        // it out of callers also bounds stack use on the minimum compiler.
+        Box::pin(self.dispatch(action)).await
+    }
+
+    async fn dispatch(&mut self, action: Action) -> Result<(), TuiError> {
         if let Action::RunShell(request) = action {
             return self.start_shell(request).await;
         }
@@ -1587,7 +1598,11 @@ impl Worker {
                 let creation = SessionCreation {
                     tools: self.chat_flags.creation_tools(),
                     name: self.chat_flags.creation_name(),
-                    ..SessionCreation::default()
+                    id: self
+                        .chat_flags
+                        .setup
+                        .initial_id
+                        .filter(|_| self.chat_flags.opens_launch_chat()),
                 };
                 let action = EnvironmentStore::create_session_with(
                     &self.paths.state,
@@ -1597,7 +1612,10 @@ impl Worker {
                 )?;
                 self.pending = Some(Pending {
                     action,
-                    after: After::Create { prompt },
+                    after: After::Create {
+                        prompt,
+                        uncertain: false,
+                    },
                 });
                 self.finish_pending().await?;
             }
@@ -2144,7 +2162,9 @@ impl Worker {
     /// adds no stack: in a debug build a nested retry under `handle`
     /// overflowed the 2 MiB thread stack.
     async fn finish_pending(&mut self) -> Result<(), TuiError> {
-        while self.finish_pending_once().await? {}
+        // Receipt handling may reattach a chat. Keep that future off the
+        // stack shared by all the commands that can reach this loop.
+        while Box::pin(self.finish_pending_once()).await? {}
         Ok(())
     }
 
@@ -2156,6 +2176,31 @@ impl Worker {
         };
         let reply = match self.send_pending(&pending).await {
             Ok(reply) => reply,
+            // An active goal owns this turn until it ends. Retrying the same
+            // command would tie up the worker and prevent /goal resume.
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if matches!(
+                    pending.action,
+                    ClientAction::ResumeTurn(_) | ClientAction::StartTurn(_)
+                ) && ((error.code == ErrorCode::Busy
+                    && refusal(&error)
+                        == "this chat has an active goal; use its goal controls")
+                    || (error.code == ErrorCode::Conflict
+                        && refusal(&error).starts_with("This chat has an active goal."))) =>
+            {
+                self.goal_refresh = Some(Instant::now());
+                let message = if error.code == ErrorCode::Conflict {
+                    refusal(&error)
+                } else {
+                    "This chat has an active goal. Use /goal for status or /goal resume to continue.".into()
+                };
+                self.emit(Update::Error {
+                    message,
+                    draft: pending.rejected_draft(),
+                })
+                .await;
+                return Ok(false);
+            }
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if error.code != ErrorCode::Busy
                     || matches!(
@@ -2174,6 +2219,19 @@ impl Worker {
                     || (matches!(pending.after, After::Delete { .. })
                         && !transient_busy(&error)) =>
             {
+                if matches!(
+                    pending.after,
+                    After::Create {
+                        uncertain: false,
+                        ..
+                    }
+                ) {
+                    EnvironmentStore::discard_refused_creation(
+                        &self.paths.state,
+                        &pending.action,
+                        &error,
+                    );
+                }
                 if error.code == ErrorCode::Conflict
                     && let Some(again) = self.refreshed_stop(&pending).await
                 {
@@ -2259,6 +2317,7 @@ impl Worker {
                 }
                 if let After::Goal { uncertain, .. }
                 | After::Agent { uncertain, .. }
+                | After::Create { uncertain, .. }
                 | After::QueueInput { uncertain, .. } = &mut pending.after
                 {
                     *uncertain = true;
@@ -2306,6 +2365,17 @@ impl Worker {
             if let ServerResult::GoalCommand(receipt) = reply
                 && receipt.command_id == request.id
             {
+                let started = match &request.command {
+                    GoalUserCommand::Create { .. } | GoalUserCommand::Replace { .. } => {
+                        Some(GoalId(request.id.0))
+                    }
+                    GoalUserCommand::Resume { target, .. } => Some(target.id),
+                    _ => None,
+                };
+                if let Some(id) = started {
+                    self.goal_card = None;
+                    self.emit(Update::GoalStarted(request.session_id, id)).await;
+                }
                 self.emit(Update::GoalNotice(goals::goal_receipt(request)))
                     .await;
                 self.goal_refresh = Some(Instant::now());
@@ -2373,7 +2443,7 @@ impl Worker {
             ));
         };
         match (pending.after, receipt.result) {
-            (After::Create { prompt }, CommandResult::Session(session)) => {
+            (After::Create { prompt, .. }, CommandResult::Session(session)) => {
                 if matches!(pending.action, ClientAction::OpenEphemeral { .. }) {
                     self.private_scope = Some(session.id);
                 }
@@ -2634,6 +2704,11 @@ impl Worker {
         })
         .await;
         self.window.keep(window::Change::Replace(shown));
+        // Read the owner of an unfinished turn before slower resource
+        // discovery and before advising how to resume a launch prompt.
+        if unfinished.is_some() {
+            self.refresh_goal_card(id).await;
+        }
         self.directory_shown(id).await;
         if !ephemeral
             && let Some(warning) = environment::attach_warning(&self.paths.state, &session)

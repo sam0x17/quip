@@ -4,6 +4,99 @@
 //! daemons that predate them still read each other's inventories.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// An invocation's selection, sent once per daemon connection and never
+/// stored as chat settings. The client resolves paths and reads prompt text
+/// before opening a chat. No field carries a tool or project trust grant.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchResources {
+    /// Require the collision checks that arrived with launch selection,
+    /// even when the client supplied only an exact session ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_session: bool,
+    pub no_skills: bool,
+    pub skills: Vec<PathBuf>,
+    pub no_prompt_templates: bool,
+    pub templates: Vec<PathBuf>,
+    pub no_context_files: bool,
+    pub extensions: LaunchExtensions,
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: String,
+}
+
+/// The only part of a launch retained by an extension's trust scan.
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchExtensions {
+    pub no_extensions: bool,
+    pub paths: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for LaunchResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchResources")
+            .field("skill_count", &self.skills.len())
+            .field("template_count", &self.templates.len())
+            .field("extension_count", &self.extensions.paths.len())
+            .field("has_override", &self.system_prompt.is_some())
+            .field("has_append", &!self.append_system_prompt.is_empty())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LaunchResources {
+    /// Cap both the client-side selection and what the daemon will accept
+    /// from another protocol client. Include JSON escaping of both paths
+    /// and prompt text when the combined selection approaches one frame.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.skills.len() > 128 || self.templates.len() > 128 || self.extensions.paths.len() > 32
+        {
+            return Err("too many explicit resource paths");
+        }
+        let mut path_bytes = 0;
+        for path in self
+            .skills
+            .iter()
+            .chain(&self.templates)
+            .chain(&self.extensions.paths)
+        {
+            if !path.is_absolute()
+                || path.as_os_str().len() > 4096
+                || path
+                    .to_str()
+                    .is_none_or(|path| path.chars().any(char::is_control))
+            {
+                return Err(
+                    "resource paths must be absolute, printable UTF-8 of at most 4096 bytes",
+                );
+            }
+            path_bytes += path.as_os_str().len();
+        }
+        let prompt_bytes = self
+            .system_prompt
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(self.append_system_prompt.len());
+        if prompt_bytes > crate::MAX_SYSTEM_PROMPT_BYTES {
+            return Err("launch system prompts exceed the combined 1 MiB limit");
+        }
+        // Printable paths expand at most twofold. A prompt can expand
+        // sixfold. Reserve the array separators and field names here, and
+        // the request envelope and newline in the exact check.
+        if 2 * path_bytes + 6 * prompt_bytes + 2048 > super::MAX_FRAME_BYTES
+            && serde_json::to_vec(self)
+                .map_err(|_| "could not encode launch resources")?
+                .len()
+                + 256
+                > super::MAX_FRAME_BYTES
+        {
+            return Err("launch resources exceed the daemon frame limit");
+        }
+        Ok(())
+    }
+}
 
 /// Longest skill description an inventory carries: one line.
 pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
@@ -34,7 +127,8 @@ pub struct ResourceInventory {
     pub skill_diagnostics: Vec<ResourceDiagnostic>,
     /// The `[Extensions]` section, and its only source: every extension that
     /// may launch in the chat, from global settings (`User`) and admitted
-    /// project manifests (`Project`), whether started yet or not. A child
+    /// project manifests (`Project`) or launch paths (`Path`), whether
+    /// started yet or not. A child
     /// chat, a root whose agent permissions are not full and a daemon
     /// without inference have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -173,7 +267,7 @@ impl OmissionNote {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionInfo {
     pub name: String,
-    /// Lossy display of the executable path.
+    /// Display path, or a public label for an explicit extension.
     pub path: String,
     pub scope: ResourceScope,
 }
@@ -207,4 +301,30 @@ pub enum McpReload {
     /// The chat runs no MCP servers: a child chat, or any chat of a daemon
     /// without inference.
     Unavailable,
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn selection_budget_includes_json_escapes_in_paths_and_prompt_text() {
+        let path = PathBuf::from(format!("/{}", "\"".repeat(4095)));
+        let mut selection = LaunchResources {
+            skills: vec![path.clone(); 128],
+            templates: vec![path.clone(); 128],
+            extensions: LaunchExtensions {
+                no_extensions: true,
+                paths: vec![path; 32],
+            },
+            system_prompt: Some("a".repeat(crate::MAX_SYSTEM_PROMPT_BYTES)),
+            ..Default::default()
+        };
+        selection.validate().unwrap();
+        selection.system_prompt = Some("\u{1}".repeat(crate::MAX_SYSTEM_PROMPT_BYTES));
+        assert_eq!(
+            selection.validate(),
+            Err("launch resources exceed the daemon frame limit")
+        );
+    }
 }

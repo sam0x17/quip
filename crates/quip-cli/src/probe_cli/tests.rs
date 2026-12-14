@@ -290,6 +290,7 @@ fn status(run: Option<CapacityRun>) -> CapacityStatus {
         )),
         run,
         work: None,
+        other_health: Default::default(),
         health: None,
         auto_probe: Default::default(),
     }
@@ -1216,6 +1217,7 @@ fn probe_plan_reports_the_supplied_host_without_a_daemon_or_engine() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths {
+            launch: Default::default(),
             state: root.path().join("state"),
             config: root.path().join("config"),
         };

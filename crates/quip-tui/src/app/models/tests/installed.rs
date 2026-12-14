@@ -274,3 +274,81 @@ async fn a_rebound_model_save_beats_the_probe_letter_on_the_context_row() {
     assert!(app.settings.is_some() && app.probe.modal.is_none());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn long_local_context_notes_cannot_push_effort_or_the_current_model_off_screen() {
+    use crate::app::tests::drawn_screen;
+    for command in ["/model", "/effort"] {
+        let (mut app, mut state) = fixture();
+        state.context_reason = "measured at 765,952 tokens on this host with one instance".into();
+        state.context_hint = "The engine is using a measured context limit. To try a different limit, run /probe or choose a different memory mode in /settings.".into();
+        state.providers[0].state = ProviderState::Unavailable;
+        state.providers[0].guidance =
+            "Sign in to this provider and run the connection check again.".into();
+        chat_model_update(&mut app, &state, None);
+        app.models.memory = Some(quip_types::MemoryMode::Resident);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command(command, &tx);
+        for (width, height) in [(48, 17), (80, 24), (120, 40), (32, 14)] {
+            let screen = drawn_screen(&mut app, width, height);
+            let row = screen
+                .lines()
+                .find(|line| line.contains("Effort "))
+                .unwrap_or_else(|| {
+                    panic!("missing effort at {width}x{height} in {command}\n{screen}")
+                });
+            assert!(row.contains("●high"), "{screen}");
+            assert_eq!(row.contains("Tab"), command == "/model", "{screen}");
+            assert!(
+                screen.lines().any(|l| l.contains("✓ qwen4-abliterated")),
+                "{screen}"
+            );
+            assert!(screen.contains("Context "), "{screen}");
+        }
+        if command == "/model" {
+            app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        }
+        app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+        let screen = drawn_screen(&mut app, 48, 17);
+        assert!(
+            screen.contains("→ Effort") && screen.contains("●low"),
+            "{screen}"
+        );
+        assert!(rx.try_recv().is_err());
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert_eq!(
+            sent_change(&mut rx),
+            ChatModelChange::Thinking(ReasoningLevel::Low)
+        );
+    }
+}
+
+#[test]
+fn effort_hint_follows_tab_and_the_selected_value_survives_a_narrow_view() {
+    use crate::app::tests::drawn_screen;
+    let (mut app, mut state) = fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    let hint = |app: &App| {
+        panel_text(app, 110)
+            .lines()
+            .any(|line| line.contains("Effort ") && line.contains("Tab"))
+    };
+    assert!(hint(&app));
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectCancel, "tab")]));
+    assert!(!hint(&app));
+    app.set_keymap(Keymap::test_bindings(&[]));
+    state.preferences.scoped_models = vec![state.display.model.clone()];
+    chat_model_update(&mut app, &state, None);
+    assert!(!hint(&app));
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(!hint(&app));
+    state.preferences.scoped_models.clear();
+    chat_model_update(&mut app, &state, None);
+    assert!(hint(&app));
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &tx);
+    let screen = drawn_screen(&mut app, 28, 14);
+    assert!(screen.contains("→ Effort   ●xhigh"), "{screen}");
+    assert!(rx.try_recv().is_err());
+}

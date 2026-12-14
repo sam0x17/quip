@@ -518,6 +518,8 @@ pub struct ClientRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ClientAction {
+    /// Install invocation-local options before the first chat request.
+    SetLaunchResources(Box<LaunchResources>),
     /// Export or import a persistent chat through private daemon staging.
     SessionTransfer(Box<SessionTransferAction>),
     GetSessionResources {
@@ -917,6 +919,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    LaunchResourcesSet,
     SessionTransfer(Box<SessionTransferResult>),
     SessionResources(ResourceInventory),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),

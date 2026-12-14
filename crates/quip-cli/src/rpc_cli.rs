@@ -58,8 +58,9 @@ pub(crate) fn check_prompt<'a>(args: impl Iterator<Item = &'a String>) -> Result
 
 pub(crate) async fn run(
     paths: RuntimePaths,
-    target: ChatTarget,
+    mut target: ChatTarget,
     setup: &ChatSetup,
+    session_id: Option<&str>,
     verbose: bool,
 ) -> Result<()> {
     if setup.approve.is_some() && std::env::var_os(TOOL_PROCESS_VARIABLE).is_some() {
@@ -82,7 +83,7 @@ pub(crate) async fn run(
         }
         _ => None,
     };
-    let (setup, warnings) = match prepare_chat_setup(&paths, setup, &mut daemon).await {
+    let (mut setup, warnings) = match prepare_chat_setup(&paths, setup, &mut daemon).await {
         Ok(prepared) => prepared,
         Err(error) => {
             let resumed = match (&target, &named) {
@@ -97,13 +98,16 @@ pub(crate) async fn run(
         }
     };
     drop(warnings);
+    setup.initial_id = session_flags::reserve(&paths, session_id, &mut target, wait, &mut daemon)
+        .await
+        .map_err(selection_error)?;
     let selection = match target {
         ChatTarget::New | ChatTarget::Ephemeral => RpcSelection::New {
             ephemeral: target == ChatTarget::Ephemeral,
         },
         ChatTarget::Resume(Some(id)) => RpcSelection::Existing(id),
         ChatTarget::Session(_) | ChatTarget::Fork(_) => RpcSelection::Existing(
-            open_named(&paths, named, fork, wait, &mut daemon)
+            open_named(&paths, named, fork, setup.initial_id, wait, &mut daemon)
                 .await
                 .map_err(selection_error)?,
         ),

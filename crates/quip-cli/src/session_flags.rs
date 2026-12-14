@@ -10,6 +10,7 @@
 //! read, so a refused flag or a missing prompt leaves no new chat behind.
 
 use crate::{
+    ChatTarget,
     diagnostics::Failure,
     launch_wait::{LaunchWait, is_outage},
 };
@@ -20,6 +21,7 @@ use quip_runtime::{
     session_reference::{self, Reference},
 };
 use quip_types::{ClientAction, ServerResult, Session, SessionId};
+use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     path::{Path, PathBuf},
@@ -30,6 +32,7 @@ use std::{
 /// `--fork`, and whether each was given.
 pub struct Choices<'a> {
     pub session: Option<&'a str>,
+    pub session_id: Option<&'a str>,
     /// `--continue`, `-c` or the `continue` subcommand.
     pub continue_last: bool,
     /// `--resume`, `-r` or the `resume` subcommand.
@@ -68,7 +71,99 @@ pub fn diagnostics(fork: Option<&str>, choices: &Choices<'_>) -> Vec<Diagnostic>
             )));
         }
     }
+    if let Some(value) = choices.session_id {
+        let conflicts: Vec<_> = [
+            ("--session", choices.session.is_some_and(|s| !s.is_empty())),
+            ("--continue", choices.continue_last),
+            ("--resume", choices.resume),
+        ]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then_some(flag))
+        .collect();
+        if !conflicts.is_empty() {
+            found.push(Diagnostic::error(format!(
+                "--session-id cannot be combined with {}",
+                conflicts.join(", ")
+            )));
+        } else if !value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            || !value
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            found.push(Diagnostic::error("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character"));
+        }
+    }
     found
+}
+
+/// A label is local to the launch directory. Use a domain and a separator
+/// that cannot occur in either a path or a label. Native IDs stay literal.
+fn native_id(value: &str, cwd: &Path) -> SessionId {
+    value.parse().unwrap_or_else(|_| {
+        let digest = Sha256::new()
+            .chain_update(b"quip/session-id/v1\0")
+            .chain_update(cwd.as_os_str().as_encoded_bytes())
+            .chain_update(b"\0")
+            .chain_update(value.as_bytes())
+            .finalize();
+        let mut prefix = [0; 16];
+        prefix.copy_from_slice(&digest[..16]);
+        SessionId::from_digest(prefix)
+    })
+}
+
+/// Resolve an exact launch choice. Creation remains part of the normal
+/// client command with the selected tools, name and captured environment.
+pub async fn reserve(
+    paths: &RuntimePaths,
+    value: Option<&str>,
+    target: &mut ChatTarget,
+    wait: Option<Duration>,
+    daemon: &mut LaunchWait,
+) -> Result<Option<SessionId>, Box<dyn Error>> {
+    let Some(value) = value else { return Ok(None) };
+    let cwd = std::fs::canonicalize(crate::process_cwd()?)?;
+    let id = native_id(value, &cwd);
+    let mut client = daemon.connect(paths).await?;
+    let reference = id.to_string();
+    let found = loop {
+        match within(
+            wait,
+            session_reference::resolve(&mut client, &reference, &cwd),
+        )
+        .await?
+        {
+            Ok(found) => break found,
+            Err(error) if is_outage(&error) => client = daemon.recover(paths, error).await?,
+            Err(error) => return Err(daemon.stop(failure(error))),
+        }
+    };
+    daemon.done()?;
+    let Some(chat) = found else {
+        return Ok(Some(id));
+    };
+    let reason = if chat.id != id {
+        "the daemon returned a different session"
+    } else if chat.archived {
+        "the chat was deleted"
+    } else if !matches!(target, ChatTarget::New) {
+        "the session ID is already in use"
+    } else if Path::new(&chat.cwd) != cwd || Path::new(chat.effective_cwd()) != cwd {
+        "the chat belongs to another directory"
+    } else {
+        *target = ChatTarget::Resume(Some(id));
+        return Ok(None);
+    };
+    Err(Box::new(Failure::new(format!(
+        "Error: --session-id {id}: {reason}"
+    ))))
 }
 
 /// What a `--session` or `--fork` value named.
@@ -234,6 +329,7 @@ pub async fn open(
     paths: &RuntimePaths,
     named: Named,
     fork: bool,
+    destination: Option<SessionId>,
     cwd: &Path,
     wait: Option<Duration>,
     daemon: &mut LaunchWait,
@@ -270,8 +366,9 @@ pub async fn open(
             Ok(source.id)
         };
     }
+    let destination = destination.unwrap_or_default();
     loop {
-        match session_reference::fork(&mut client, paths, &source, cwd).await {
+        match session_reference::fork_to(&mut client, paths, &source, cwd, destination).await {
             Ok(copy) => {
                 daemon.done()?;
                 return Ok(copy.id);
@@ -321,6 +418,7 @@ mod tests {
 
     const NONE: Choices<'static> = Choices {
         session: None,
+        session_id: None,
         continue_last: false,
         resume: false,
         ephemeral: false,
@@ -344,6 +442,7 @@ mod tests {
                 Some("3f2a"),
                 Choices {
                     session: Some("b"),
+                    session_id: None,
                     continue_last: true,
                     resume: true,
                     ephemeral: true,

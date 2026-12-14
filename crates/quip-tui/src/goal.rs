@@ -2,14 +2,14 @@ use quip_types::{GoalCard, GoalId, GoalRecord, GoalSlot, GoalSpec, GoalStatusKin
 use std::fmt::Write;
 
 pub(crate) const HELP: &str =
-    "+/goal <objective>  Start a goal. Add criteria on lines beginning with `- `.
+    "/goal <objective>  Start a goal. Add criteria on lines beginning with `- `.
 /goal status [goal-id]  Show the active goal or a specific goal.
 /goal list [after-id]  List goals in this chat.
 /goal edit <objective>  Revise the goal. Include criteria to revise them.
 /goal replace <objective>  Replace the active goal after its turn settles.
 /goal queue <objective>  Start after the active goal.
 /goal pause [goal-id]  Pause a goal and interrupt its turn.
-/goal resume [work-item]  Resume the active goal, or retry an exhausted item or one waiting for a permission.
+/goal resume [work-item]  Resume the goal after a pause, output limit, stalled work or permission change.
 /goal cancel [goal-id]  Cancel a goal.
 /goal reopen <goal-id>  Reopen a completed or cancelled goal.";
 
@@ -182,6 +182,7 @@ mod tests {
     #[test]
     fn the_goal_row_says_what_blocked_work_needs() {
         let mut card = GoalCard {
+            id: None,
             objective: "Ship it".into(),
             status: GoalStatusKind::Blocked,
             blocked_on: Some("needs shell commands".into()),
@@ -254,6 +255,13 @@ mod tests {
                 "Work item 2 · Update the docs · 0 unchanged attempts",
             ]
         );
+    }
+
+    #[test]
+    fn the_first_example_in_help_starts_a_goal() {
+        let command = HELP.lines().next().unwrap().split_once("  ").unwrap().0;
+        let objective = command.strip_prefix("/goal ").expect("a goal command");
+        assert!(matches!(Action::parse(objective), Ok(Action::Create(_))));
     }
 
     #[test]

@@ -1355,7 +1355,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
         worker.updates = updates;
         worker.pending = Some(Pending {
             action: ClientAction::Execute(Box::new(command)),
-            after: After::Create { prompt: Some(prompt.clone()) },
+            after: After::Create { prompt: Some(prompt.clone()), uncertain: false },
         });
         assert!(worker.finish_pending().await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
@@ -2291,6 +2291,7 @@ fn serve_answers(
                     let request: ClientRequest = serde_json::from_str(&line).unwrap();
                     let _ = seen.send((connection, request.action.clone()));
                     let result = match &request.action {
+                        ClientAction::SetLaunchResources(_) => Ok(ServerResult::LaunchResourcesSet),
                         ClientAction::BindSession { session_id }
                             if *session_id == id && (connection == 0 || answers.bind_any) =>
                         {
@@ -2356,6 +2357,48 @@ fn drain_requests(requests: &mut Seen) -> Vec<(usize, ClientAction)> {
         seen.push(request);
     }
     seen
+}
+
+#[tokio::test]
+async fn the_terminal_resends_launch_resources_for_inventory_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, mut paths, listener) = fixture();
+        paths.launch = LaunchResources {
+            no_skills: true,
+            ..Default::default()
+        }
+        .into();
+        let (session, _) = session();
+        let id = session.id;
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &ResourceInventory::default(),
+            Answers::default(),
+        );
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session);
+        let active = ClientAction::GetActiveRun { session_id: id };
+        worker.ask(active.clone()).await.unwrap();
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Resources { .. })));
+        worker.client = None;
+        worker.ask(active).await.unwrap();
+        server.abort();
+        let seen = drain_requests(&mut requests);
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        for (connection, pair) in seen.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(pair[0].0, connection);
+            assert_eq!(pair[1].0, connection);
+            assert!(
+                matches!(&pair[0].1, ClientAction::SetLaunchResources(launch) if launch.no_skills)
+            );
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -5120,6 +5163,7 @@ fn capacity_status(phase: Option<CapacityPhase>) -> ServerResult {
             automatic: false,
         }),
         work: None,
+        other_health: Default::default(),
         health: None,
         auto_probe: Default::default(),
     }))
@@ -6754,6 +6798,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         worker.updates = updates;
         // `minimal` is clamped to the chosen model's lowest level above off.
         worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
+            initial_id: None,
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: Some(ThinkingLevel::Minimal),
@@ -6816,6 +6861,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
         worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
+            initial_id: None,
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: None,
@@ -6845,6 +6891,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
 
 fn launch_model_setup() -> PreparedSetup {
     PreparedSetup {
+        initial_id: None,
         models: chat_setup::ModelChoice {
             model: Some("qwen4-standard".into()),
             thinking: None,
@@ -8258,6 +8305,7 @@ struct DirectoryDaemon {
     turns: Vec<(SessionId, Message)>,
     /// The chats' unfinished runs; the other chats have none.
     runs: Vec<Run>,
+    goal: Option<GoalCard>,
     /// Sub-agent records, by their chats' IDs.
     agents: Vec<AgentRecord>,
     /// Each mail the user sent, by the chat it was sent from.
@@ -8348,6 +8396,7 @@ impl DirectoryDaemon {
                     .flatten()
                     .collect(),
             )),
+            ClientAction::GetGoalCard { .. } => Ok(ServerResult::GoalCard(self.goal.clone())),
             ClientAction::GetActiveRun { session_id } => Ok(ServerResult::ActiveRun(
                 self.runs
                     .iter()
@@ -10575,4 +10624,44 @@ async fn side_requests_name_the_update_and_a_stopped_service_says_what_to_do() {
         away_from_tui(&paths, &missing()).unwrap(),
         "Updating Quip to 1e0240e8… Try again when the daemon is back."
     );
+}
+
+#[tokio::test]
+async fn an_active_goal_refusal_releases_the_command_slot_instead_of_reconnecting() {
+    let (_directory, paths, listener) = fixture();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let request = read_request(&mut stream).await;
+        assert!(matches!(request.action, ClientAction::ResumeTurn(_)));
+        reply_result(
+            &mut stream,
+            &request,
+            Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "busy: this chat has an active goal; use its goal controls",
+            )),
+        )
+        .await;
+    });
+    let mut worker = worker(paths);
+    let (updates, mut received) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.pending = Some(Pending {
+        action: ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+            run_id: RunId::new(),
+            expected_epoch: 2,
+        }))),
+        after: After::RunControl,
+    });
+    let result = worker.finish_pending().await;
+    assert!(
+        worker.pending.is_none(),
+        "goal ownership is a definitive refusal"
+    );
+    result.unwrap();
+    assert!(
+        matches!(received.try_recv(), Ok(Update::Error {message, ..}) if message.contains("/goal resume"))
+    );
+    server.await.unwrap();
 }

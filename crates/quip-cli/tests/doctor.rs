@@ -200,9 +200,34 @@ fn waiting_daemon(paths: &RuntimePaths, wait: &str) -> thread::JoinHandle<()> {
 /// model dispatch waits for the GPU with `wait`, and which holds chats to
 /// `cap` tokens after capacity errors.
 fn fake_daemon(paths: &RuntimePaths, wait: &str, cap: Option<u64>) -> thread::JoinHandle<()> {
+    use quip_types::{CapacityHealth, CapacityStatus, EngineBackend};
+    capacity_daemon(
+        paths,
+        wait,
+        CapacityStatus {
+            backend: EngineBackend::External,
+            probe_model: None,
+            current: None,
+            run: None,
+            work: None,
+            other_health: Default::default(),
+            health: cap.map(|cap| CapacityHealth {
+                cap_tokens: Some(cap),
+                ..CapacityHealth::default()
+            }),
+            auto_probe: Default::default(),
+        },
+    )
+}
+
+fn capacity_daemon(
+    paths: &RuntimePaths,
+    wait: &str,
+    capacity: quip_types::CapacityStatus,
+) -> thread::JoinHandle<()> {
     use quip_types::{
-        CapacityHealth, CapacityStatus, ClientAction, ClientRequest, CommandId, DaemonIdentity,
-        EngineBackend, EngineStatus, LifecycleStatus, ServerResponse, ServerResult,
+        ClientAction, ClientRequest, CommandId, DaemonIdentity, EngineBackend, EngineStatus,
+        LifecycleStatus, ServerResponse, ServerResult,
     };
     use std::io::{BufRead, BufReader, Write};
     std::fs::create_dir(&paths.state).unwrap();
@@ -249,18 +274,7 @@ fn fake_daemon(paths: &RuntimePaths, wait: &str, cap: Option<u64>) -> thread::Jo
                     gpu_wait: Some(wait.clone()),
                     probe: None,
                 }),
-                ClientAction::Capacity(_) => ServerResult::Capacity(Box::new(CapacityStatus {
-                    backend: EngineBackend::External,
-                    probe_model: None,
-                    current: None,
-                    run: None,
-                    work: None,
-                    health: cap.map(|cap| CapacityHealth {
-                        cap_tokens: Some(cap),
-                        ..CapacityHealth::default()
-                    }),
-                    auto_probe: Default::default(),
-                })),
+                ClientAction::Capacity(_) => ServerResult::Capacity(Box::new(capacity.clone())),
                 other => panic!("unexpected doctor request {other:?}"),
             };
             let response = ServerResponse {
@@ -347,6 +361,77 @@ fn doctor_reports_the_cap_the_running_daemon_holds() {
         "{check}"
     );
     daemon.join().unwrap();
+}
+
+/// A live change of the default does not change the probe target. Its
+/// ceiling belongs to the previous default even if the new one has no cap.
+#[test]
+fn doctor_reports_the_saved_models_own_cap_after_a_live_switch() {
+    use quip_runtime::{
+        ManagedOmlxSettings,
+        capacity::{AppliedCapacity, AppliedModel, CapacityTarget, ReceiptLookup, write_applied},
+    };
+    use quip_types::{CapacityHealth, CapacityStatus, EngineBackend};
+
+    for cap in [Some(135_000), None] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(dir.join("state"), dir.join("config")).unwrap();
+        let mut managed = ManagedOmlxSettings::new(dir.join("missing-python"));
+        managed.model = "qwen4-standard".into();
+        let settings = Settings {
+            execution: ExecutionSettings::ManagedOmlx(managed),
+            ..Settings::default()
+        };
+        SettingsStore::open(&paths.config)
+            .unwrap()
+            .initialize(settings.clone())
+            .unwrap();
+        let target = CapacityTarget::for_settings(&settings, &paths.state).unwrap();
+        let primary = "qwen4-abliterated";
+        let health = |tokens| CapacityHealth {
+            cap_tokens: Some(tokens),
+            ..CapacityHealth::default()
+        };
+        let mut status = CapacityStatus {
+            backend: EngineBackend::Omlx,
+            probe_model: Some(primary.into()),
+            current: None,
+            run: None,
+            work: None,
+            health: Some(health(90_000)),
+            other_health: Default::default(),
+            auto_probe: Default::default(),
+        };
+        if let Some(tokens) = cap {
+            status
+                .other_health
+                .insert(target.profile.model.clone(), health(tokens));
+        }
+        let daemon = capacity_daemon(&paths, "", status);
+        let lookup = ReceiptLookup::Missing;
+        let capacity = target.resolve_lookup(lookup.clone());
+        let mut applied =
+            AppliedCapacity::new(&target.profile, &lookup, &capacity, 2, 1_796_774_400_000);
+        applied.model = primary.into();
+        applied.context_tokens = 589_824;
+        let second = AppliedModel::new(&target.profile, &lookup, &capacity, 1);
+        write_applied(&paths.state, &applied.serving(vec![second])).unwrap();
+
+        // Missing model files can fail the backend check. The capacity
+        // check requires only the saved settings and the fake daemon.
+        let output = doctor(&paths);
+        daemon.join().unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let check = capacity_check(&report);
+        let text = check["detail"].as_str().unwrap();
+        assert!(!text.contains("90,000 tokens"), "{text}");
+        assert_eq!(text.contains("135,000 tokens"), cap.is_some(), "{text}");
+        let data = &check["data"]["health"];
+        assert_eq!(data["cap_tokens"], serde_json::json!(cap), "{check}");
+        assert_eq!(data["context_tokens"], capacity.limit);
+        assert_eq!(data["instances"], 1);
+    }
 }
 
 use quip_test_support::process::ChildGuard;

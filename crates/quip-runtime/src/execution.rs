@@ -352,6 +352,7 @@ impl ExecutionConfig {
 
 pub(crate) struct Control {
     pub action: ClientAction,
+    pub launch: Arc<LaunchResources>,
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
     pub ephemeral: Option<Arc<EphemeralChat>>,
     pub _activity: Option<crate::lifecycle::Activity>,
@@ -400,6 +401,9 @@ struct PreparedExecution {
 /// `[providers]` is read again at each model request instead
 /// (`chat_models::ProvidersSource`).
 struct TurnSettings {
+    /// Immutable selection for this requesting connection. Background
+    /// work and delegated agents use their ordinary settings.
+    launch: Arc<LaunchResources>,
     /// Changes whenever the values below change.
     generation: u64,
     custom_system_prompt: Arc<str>,
@@ -942,10 +946,12 @@ impl Supervisor {
                 .map(ServerResult::McpStatuses)
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
             ClientAction::GetChatModels { session_id } => {
-                self.chat_models(session_id, None, control.ephemeral).await
+                self.chat_models(session_id, None, control.ephemeral, control.launch)
+                    .await
             }
             ClientAction::ListChatModels => {
-                let turn = self.turn_settings();
+                let mut turn = self.turn_settings();
+                turn.launch = control.launch;
                 Ok(ServerResult::ChatModelCatalog(
                     self.config.chat_model_catalog(
                         turn.default_model.as_deref(),
@@ -972,14 +978,21 @@ impl Supervisor {
                 Err(error) => Err(error),
             },
             ClientAction::SetChatModels(update) => {
-                self.chat_models(update.session_id, Some(update), control.ephemeral)
-                    .await
+                self.chat_models(
+                    update.session_id,
+                    Some(update),
+                    control.ephemeral,
+                    control.launch,
+                )
+                .await
             }
             ClientAction::StartTurn(request) => {
-                self.start(*request, false, control.ephemeral).await
+                self.start(*request, false, control.ephemeral, control.launch)
+                    .await
             }
             ClientAction::ResumeTurn(request) => {
-                self.start(*request, true, control.ephemeral).await
+                self.start(*request, true, control.ephemeral, control.launch)
+                    .await
             }
             ClientAction::CancelTurn(request) => self.cancel(*request, control.ephemeral).await,
             ClientAction::CancelScheduledRetry { session_id } => {
@@ -991,7 +1004,10 @@ impl Supervisor {
             ClientAction::BranchSummary(action) => {
                 self.branch_summary(*action, control.ephemeral).await
             }
-            ClientAction::UserShell(action) => self.user_shell(*action, control.ephemeral).await,
+            ClientAction::UserShell(action) => {
+                self.user_shell(*action, control.ephemeral, control.launch)
+                    .await
+            }
             ClientAction::Compact(action) => self.compaction(*action, control.ephemeral).await,
             ClientAction::KillJob { job_id } => self
                 .jobs
@@ -1101,6 +1117,7 @@ impl Supervisor {
         request: CommandRequest,
         resume: bool,
         ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
         if !matches!(
             (resume, &request.command),
@@ -1181,7 +1198,7 @@ impl Supervisor {
         }
         // Validate the execution environment before durably accepting the prompt.
         let session = journal.get_session(session_id).await.map_err(store_error)?;
-        let prepared = self.prepare_scoped_execution(session, ephemeral.clone())?;
+        let prepared = self.prepare_scoped_execution(session, ephemeral.clone(), launch)?;
         if self.workspace_busy(&prepared) {
             return Err(protocol(
                 ErrorCode::Busy,
@@ -1201,8 +1218,10 @@ impl Supervisor {
                     Err(error) => return Err(error),
                 }
                 if store.active_goal(session_id)?.is_some() {
-                    return Err(quip_store::StoreError::Busy(
-                        "this chat has an active goal; use its goal controls".into(),
+                    // This command cannot own the goal's run. A Busy reply
+                    // makes older terminals reconnect and try it forever.
+                    return Err(quip_store::StoreError::Conflict(
+                        "This chat has an active goal. Use /goal for status or /goal resume to continue.".into(),
                     ));
                 }
                 store.execute_with_disposition(&request, crate::now_ms())
@@ -1216,7 +1235,7 @@ impl Supervisor {
                     "begin_turn did not return a run",
                 ));
             };
-            self.spawn_execution(run, prepared, None);
+            self.spawn_run(run, prepared, None, None, false, None);
         }
         // A resumed root may let agents paused only by its pause resume.
         self.notify_agent_scheduler();
@@ -1263,6 +1282,7 @@ impl Supervisor {
             Some(live) => {
                 let hot = live.current();
                 TurnSettings {
+                    launch: Arc::default(),
                     generation: hot.generation,
                     custom_system_prompt: hot.custom_system_prompt.clone(),
                     skill_settings: hot.skills.skill_settings(),
@@ -1272,6 +1292,7 @@ impl Supervisor {
                 }
             }
             None => TurnSettings {
+                launch: Arc::default(),
                 generation: 0,
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 skill_settings: self.config.skill_settings.clone(),
@@ -1316,13 +1337,14 @@ impl Supervisor {
         &self,
         session: Session,
     ) -> std::result::Result<PreparedExecution, ProtocolError> {
-        self.prepare_scoped_execution(session, None)
+        self.prepare_scoped_execution(session, None, Arc::default())
     }
 
     fn prepare_scoped_execution(
         &self,
         session: Session,
         ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
     ) -> std::result::Result<PreparedExecution, ProtocolError> {
         // A chat runs with its own snapshot or not at all: the daemon's
         // environment is never used in its place.
@@ -1340,24 +1362,38 @@ impl Supervisor {
                 )
             }
         };
-        let turn = self.turn_settings();
+        let mut turn = self.turn_settings();
+        if session.parent_id.is_none() {
+            turn.launch = launch;
+        }
         let skill_paths = if turn.skill_settings.enabled {
             crate::resources::skill_paths(
                 self.config.skill_paths.as_ref(),
                 &environment,
                 Path::new(session.effective_cwd()),
                 &self.resource_config_dir,
+                &mut turn.skill_settings,
+                &turn.launch,
             )
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?
             .map(|(paths, labels)| {
+                let paths = self.builtin_skills.add(paths, &turn.skill_settings);
+                quip_tools::skills::validate_launch_roots(
+                    &paths,
+                    &turn.skill_settings,
+                    &self.config.skill_limits,
+                    &turn.launch.skills,
+                )
+                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
                 // The chat folder's trust orders the roots when the turn starts.
                 let grant = ephemeral.as_ref().map(|chat| chat.trust_grant.clone());
-                ChatSkillPaths::new(
-                    self.builtin_skills.add(paths, &turn.skill_settings),
+                Ok::<_, ProtocolError>(ChatSkillPaths::new(
+                    paths,
                     SkillOrder::new(&self.trust, &self.journal, &session, grant),
                     labels,
-                )
+                ))
             })
+            .transpose()?
         } else {
             None
         };
@@ -1425,20 +1461,11 @@ impl Supervisor {
         })
     }
 
-    fn spawn_execution(
-        &mut self,
-        run: &Run,
-        prepared: PreparedExecution,
-        goal: Option<(GoalId, String)>,
-    ) {
-        self.spawn_run(run, prepared, goal, None, false, None);
-    }
-
     fn spawn_run(
         &mut self,
         run: &Run,
         prepared: PreparedExecution,
-        goal: Option<(GoalId, String)>,
+        goal: Option<goals::GoalTurn>,
         wake_prompt: Option<String>,
         coordinated_turn: bool,
         answer: Option<AnswerMode>,
@@ -1476,11 +1503,12 @@ impl Supervisor {
                 },
             ));
         }
-        let goal_id = goal.as_ref().map(|(id, _)| *id);
+        let goal_id = goal.as_ref().map(|turn| turn.id);
+        let retry_output = goal.as_ref().is_some_and(|turn| turn.retry_output);
         // What a goal attempt's checks last read decides whether the
         // settings held it back when it settles.
         let last_ceiling = goal_id.map(|_| Arc::new(goals::LastCeiling::default()));
-        let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
+        let prompt = match (goal.map(|turn| turn.prompt), wake_prompt) {
             (Some(goal), Some(wake)) => Some(format!("{goal}\n\n{wake}")),
             (goal, wake) => goal.or(wake),
         };
@@ -1489,14 +1517,18 @@ impl Supervisor {
         // server or extension enabled later reaches the turn's next request.
         // A child gets only the MCP servers with one connection per chat.
         // Discovery and dispatch both require full access.
+        let tool_session = ephemeral
+            .as_ref()
+            .map_or(run.session_id, |chat| chat.lifetime);
         let (mcp, extensions) = if root_session {
             (
                 Some(self.mcp.for_turn(
-                    run.session_id,
+                    tool_session,
                     lease,
                     &tool_context.environment,
                     ephemeral.is_some(),
                     TrustContext {
+                        extensions: turn.launch.extensions.clone(),
                         session_id: run.session_id,
                         cwd: tool_context.cwd.clone(),
                         environment: tool_context.environment.clone(),
@@ -1504,11 +1536,12 @@ impl Supervisor {
                     },
                 )),
                 Some(self.extensions.for_turn(
+                    turn.launch.extensions.clone(),
                     run.session_id,
                     lease,
                     &tool_context.cwd,
                     &tool_context.environment,
-                    ephemeral.as_ref().map(|chat| chat.trust_grant.clone()),
+                    ephemeral.as_deref(),
                 )),
             )
         } else {
@@ -1601,7 +1634,7 @@ impl Supervisor {
             browser: self
                 .browsers
                 .as_mut()
-                .map(|browsers| browsers.session(run.session_id)),
+                .map(|browsers| browsers.session(tool_session)),
             mcp,
             extensions,
             image_policy: self.image_policy(),
@@ -1614,6 +1647,7 @@ impl Supervisor {
             security: Some(self.security_sampler()),
             marker_key: self.marker_key.clone(),
         };
+        let launch = turn.launch;
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
         let preparation_admission = self.preparation_admission.clone();
@@ -1623,12 +1657,18 @@ impl Supervisor {
         let stop = generation_stop.clone();
         let task = self.tasks.spawn(async move {
             let result = async {
+                let selected = launch.clone();
                 let discovery =
                     crate::preparation::readonly(preparation_admission, &token, move |cancelled| {
-                        let resources =
-                            resource_roots.prompt_resources(&resource_cwd, &resource_config)?;
+                        let resources = resource_roots.prompt_resources(
+                            &resource_cwd,
+                            &resource_config,
+                            &selected,
+                        )?;
                         let catalog = skill_paths
-                            .map(|paths| paths.discover(&settings, &limits, cancelled))
+                            .map(|paths| {
+                                paths.discover(&settings, &limits, cancelled, &selected.skills)
+                            })
                             .transpose()
                             .map_err(|error| error.to_string())?;
                         Ok((resources, catalog))
@@ -1638,23 +1678,32 @@ impl Supervisor {
                     Ok(Some((resources, catalog))) => {
                         // A global SYSTEM.md replaces the base text. A child keeps
                         // its delegation instruction after it, as after the base.
-                        executor.system_override = resources.system_prompt().map(|text| {
-                            let mut text = text.to_owned();
-                            text.push_str(child_instruction.as_deref().unwrap_or_default());
-                            text
-                        });
+                        executor.system_override = launch
+                            .system_prompt
+                            .as_deref()
+                            .or_else(|| resources.system_prompt())
+                            .map(|text| {
+                                let mut text = text.to_owned();
+                                text.push_str(child_instruction.as_deref().unwrap_or_default());
+                                text
+                            });
                         // Keep the custom prompt, the global addendum and the project
                         // instructions in a single replaceable system section. This
                         // preserves precedence even if the global prompt was initially empty
                         // or the active branch was restored from a compaction checkpoint.
                         // The executor adds the instructions in the form `[security]`
                         // picks before each request.
-                        let append = resources.append_prompt().unwrap_or_default();
-                        if !append.is_empty() {
-                            executor.custom_system_prompt = match &*executor.custom_system_prompt {
-                                "" => append.into(),
-                                prompt => format!("{prompt}\n\n{append}").into(),
-                            };
+                        for append in [
+                            resources.append_prompt().unwrap_or_default(),
+                            &launch.append_system_prompt,
+                        ] {
+                            if !append.is_empty() {
+                                executor.custom_system_prompt =
+                                    match &*executor.custom_system_prompt {
+                                        "" => append.into(),
+                                        prompt => format!("{prompt}\n\n{append}").into(),
+                                    };
+                            }
                         }
                         executor.project_instructions = quip_agent::untrusted::SecuredText::new(
                             resources.instruction_prompt(),
@@ -1682,6 +1731,8 @@ impl Supervisor {
                         token,
                         RunOptions {
                             goal_prompt: prompt.as_deref(),
+                            goal_attempt: goal_id.is_some(),
+                            retry_output,
                             generation_stop: Some(stop),
                             answer,
                         },

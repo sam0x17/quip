@@ -996,7 +996,7 @@ impl ManagedInference {
             };
             slots.push(Slot {
                 model_id: model.clone(),
-                provider,
+                provider: provider.with_omlx_thinking_budget(),
                 permit: Arc::new(Semaphore::new(1)),
                 gate: Arc::new(SlotGate {
                     admission: admission.clone(),
@@ -1184,6 +1184,8 @@ mod tests {
         let two = routes.route_model(session, "qwen4-abliterated").unwrap();
         assert_eq!(one.provider.profile().model, "local-qwen4");
         assert_eq!(two.provider.profile().model, "local-qwen4-2");
+        assert!(one.provider.profile().omlx_thinking_budget);
+        assert!(two.provider.profile().omlx_thinking_budget);
         assert!(two.provider.supports_token_counting());
         assert!(one.provider.supports_prompt_progress());
         assert!(two.provider.supports_prompt_progress());

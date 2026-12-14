@@ -10,7 +10,7 @@ use crate::{
     journal::JournalHandle,
     preparation,
     settings::LiveSettings,
-    trust::{GrantCell, ProjectTrust},
+    trust::{GrantCell, ProjectTrust, launch_extension_label, launch_extension_path},
 };
 use budget::Omitted;
 use quip_tools::{
@@ -180,8 +180,7 @@ impl TurnSkills {
     }
 
     /// The skills a turn of the chat in `cwd` with `environment` would find.
-    /// `None` when skills are off or the chat has no captured `HOME`, since
-    /// turns then run no discovery.
+    /// Without a captured `HOME`, only explicit paths can participate.
     fn catalog(
         &self,
         chat: &ChatPaths,
@@ -190,24 +189,32 @@ impl TurnSkills {
         if !self.settings.enabled {
             return Ok(None);
         }
-        let Some((mut paths, labels)) =
-            skill_paths(self.paths.as_ref(), chat.environment, chat.cwd, chat.config)?
+        let mut settings = self.settings.clone();
+        let Some((mut paths, labels)) = skill_paths(
+            self.paths.as_ref(),
+            chat.environment,
+            chat.cwd,
+            chat.config,
+            &mut settings,
+            chat.launch,
+        )?
         else {
             return Ok(None);
         };
         if let Some(builtin) = &self.builtin {
-            paths = builtin.add(paths, &self.settings);
+            paths = builtin.add(paths, &settings);
         }
         #[cfg(test)]
         slow_discovery(chat.environment, cancelled);
         ChatSkillPaths::new(paths, chat.order.clone(), labels)
-            .discover(&self.settings, &self.limits, cancelled)
+            .discover(&settings, &self.limits, cancelled, &chat.launch.skills)
             .map(Some)
     }
 }
 
 /// Where a chat's skill discovery runs from.
 struct ChatPaths<'a> {
+    launch: &'a LaunchResources,
     environment: &'a [(OsString, OsString)],
     cwd: &'a Path,
     /// Quip's config directory.
@@ -281,13 +288,14 @@ impl ChatSkillPaths {
         settings: &SkillSettings,
         limits: &DiscoveryLimits,
         cancelled: &AtomicBool,
+        explicit: &[PathBuf],
     ) -> Result<SkillCatalog, SkillError> {
         let paths = if settings.project {
             self.order.apply(self.paths)
         } else {
             self.paths
         };
-        skills::discover_with_labels(&paths, settings, limits, cancelled, self.labels)
+        skills::discover_selected(&paths, settings, limits, cancelled, self.labels, explicit)
     }
 }
 
@@ -296,19 +304,39 @@ impl ChatSkillPaths {
 /// `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, or those variables, with
 /// the chat's working directory, Quip's `config` directory and the legacy
 /// agent directory that the chat's captured variable for it or `HOME` gives.
-/// `None` without a captured `HOME`.
+/// With no implicit roots, only explicit launch paths participate.
 pub(crate) fn skill_paths(
     configured: Option<&SkillPaths>,
     environment: &[(OsString, OsString)],
     cwd: &Path,
     config: &Path,
+    settings: &mut SkillSettings,
+    launch: &LaunchResources,
 ) -> Result<Option<(SkillPaths, ResourceLabels)>, SkillError> {
-    let paths = match configured {
-        Some(paths) => paths.clone(),
-        None => match SkillPaths::from_environment_snapshot(environment)? {
-            Some(paths) => paths,
-            None => return Ok(None),
-        },
+    if !settings.enabled || (launch.no_skills && launch.skills.is_empty()) {
+        return Ok(None);
+    }
+    // Suppressed roots cannot fail discovery. Captured labels still apply
+    // to explicit files even when HOME or a discovery override is unusable.
+    let configured = match (launch.no_skills, configured) {
+        (true, _) => None,
+        (false, Some(paths)) => Some(paths.clone()),
+        (false, None) => SkillPaths::from_environment_snapshot(environment)?,
+    };
+    let paths = if let Some(paths) = configured {
+        paths
+    } else {
+        if launch.skills.is_empty() {
+            return Ok(None);
+        }
+        settings.user = false;
+        settings.project = false;
+        settings.codex = false;
+        settings.claude = false;
+        settings.claude_plugins = false;
+        settings.builtin = false;
+        settings.additional_dirs.clear();
+        SkillPaths::from_home(cwd)
     };
     let roots = ResourceRoots::new(environment, cwd);
     Ok(Some((
@@ -346,6 +374,19 @@ impl SessionResources {
         }
     }
 
+    /// The server clones SessionResources for each connection. A launch
+    /// cannot change another client's inventory or the shared daemon settings.
+    pub fn set_launch(
+        &mut self,
+        launch: Box<quip_types::LaunchResources>,
+    ) -> Result<ServerResult, ProtocolError> {
+        launch
+            .validate()
+            .map_err(|reason| protocol(ErrorCode::InvalidRequest, reason))?;
+        self.paths.launch = Arc::from(launch);
+        Ok(ServerResult::LaunchResourcesSet)
+    }
+
     pub fn paths(&self) -> &RuntimePaths {
         &self.paths
     }
@@ -353,6 +394,39 @@ impl SessionResources {
     /// The daemon's project trust, which its connections serve.
     pub(crate) fn trust(&self) -> &Arc<ProjectTrust> {
         &self.trust
+    }
+
+    /// Resolve the effective root budget on the connection's resource
+    /// worker before the supervisor accepts a prompt. Keep command replay
+    /// independent of any later changes to the settings or filesystem.
+    pub async fn check_launch(
+        &self,
+        journal: &JournalHandle,
+        chat: Option<&Arc<EphemeralChat>>,
+        command: &CommandRequest,
+    ) -> Result<(), ProtocolError> {
+        let selection = &self.paths.launch;
+        if self.turns.is_none() || (selection.skills.is_empty() && selection.templates.is_empty()) {
+            return Ok(());
+        }
+        let request = command.clone();
+        let id = journal
+            .call(move |store| {
+                if store.replay_command(&request)?.is_some() {
+                    return Ok(None);
+                }
+                Ok(match request.command {
+                    Command::BeginTurn { session_id, .. } => Some(session_id),
+                    Command::ResumeRun { run_id, .. } => Some(store.get_run(run_id)?.session_id),
+                    _ => None,
+                })
+            })
+            .await
+            .map_err(store_error)?;
+        if let Some(id) = id {
+            self.run(journal, chat, id, Request::CheckLaunch).await?;
+        }
+        Ok(())
     }
 
     /// The chat's inventory without `input`, or the expansion of `input` as
@@ -411,7 +485,10 @@ impl SessionResources {
             .call(move |store| store.get_session(id))
             .await
             .map_err(store_error)?;
-        let paths = self.paths.clone();
+        let mut paths = self.paths.clone();
+        if session.parent_id.is_some() {
+            paths.launch = Arc::default();
+        }
         let turns = self.turns.clone();
         let store = self.settings.clone();
         let root = session.parent_id.is_none();
@@ -420,7 +497,7 @@ impl SessionResources {
         let order = SkillOrder::new(&self.trust, journal, &session, grant.clone());
         // The listing names the project extensions the chat's next turn
         // starts, which a new chat's baseline can admit.
-        if root && turns.is_some() && !matches!(request, Request::Expand { .. }) {
+        if root && turns.is_some() && matches!(request, Request::Inventory | Request::Reload(_)) {
             self.trust.settle_baseline(id, &Cancellation::new()).await;
         }
         preparation::readonly(
@@ -457,6 +534,45 @@ impl SessionResources {
                     .build()
                 };
                 match request {
+                    Request::CheckLaunch => {
+                        let launch = &paths.launch;
+                        if !launch.no_prompt_templates
+                            && !launch.templates.is_empty()
+                            && let Ok(Some(settings)) = &settings
+                            && settings.prompt_paths.len() + launch.templates.len()
+                                > quip_tools::resources::MAX_EXTRA_PATHS
+                        {
+                            return Err("explicit prompt paths exceed the resource limits".into());
+                        }
+                        if !launch.skills.is_empty()
+                            && let Some(turns) = turns.as_deref()
+                        {
+                            let mut turn = turns.skills();
+                            if let Some((mut roots, _)) = skill_paths(
+                                turn.paths.as_ref(),
+                                &environment,
+                                cwd,
+                                &paths.config,
+                                &mut turn.settings,
+                                launch,
+                            )
+                            .map_err(|error| error.to_string())?
+                            {
+                                if let Some(builtin) = &turn.builtin {
+                                    roots = builtin.add(roots, &turn.settings);
+                                }
+                                skills::validate_launch_registry(
+                                    &roots,
+                                    &turn.settings,
+                                    &turn.limits,
+                                    &launch.skills,
+                                    cancelled,
+                                )
+                                .map_err(|error| error.to_string())?;
+                            }
+                        }
+                        Ok(ServerResult::LaunchResourcesSet)
+                    }
                     Request::Expand {
                         input,
                         templates_only,
@@ -468,6 +584,7 @@ impl SessionResources {
                         // inference they expand while the settings file is
                         // invalid.
                         let chat = ChatPaths {
+                            launch: &paths.launch,
                             environment: &environment,
                             cwd,
                             config: &paths.config,
@@ -483,7 +600,11 @@ impl SessionResources {
                         // Without its `prompt_paths` a template from them
                         // would go to the model as plain text, so template
                         // expansion still needs valid settings.
-                        let settings = settings?;
+                        let settings = if paths.launch.no_prompt_templates {
+                            None
+                        } else {
+                            settings?
+                        };
                         let resources = load(cwd, &paths, &environment, settings.as_ref())?;
                         resources
                             .expand(&input)
@@ -515,6 +636,7 @@ impl SessionResources {
 /// What a resource worker answers.
 enum Request {
     Inventory,
+    CheckLaunch,
     /// The expansion of `input` as a `/skill:` command or a prompt template,
     /// or as a template only.
     Expand {
@@ -535,6 +657,7 @@ fn load(
 ) -> Result<ProjectResources, String> {
     let roots = ResourceRoots::new(environment, cwd);
     let extra: Vec<_> = settings
+        .filter(|_| !paths.launch.no_prompt_templates)
         .map(|settings| {
             settings
                 .prompt_paths
@@ -543,12 +666,13 @@ fn load(
                 .collect()
         })
         .unwrap_or_default();
-    ProjectResources::load_labeled(
+    ProjectResources::load_selected(
         cwd,
         &paths.config,
         roots.labels.agent(),
         &extra,
         roots.labels.clone(),
+        &paths.launch,
     )
     .map_err(|e| e.to_string())
 }
@@ -668,16 +792,30 @@ impl Inventory<'_> {
             && self.root
         {
             let project = self.project_extensions(turns);
-            inventory.extensions = extensions::visible(global, project)
+            let launch = &self.paths.launch.extensions;
+            inventory.extensions = extensions::selected(launch, Some(global), project)
                 .into_iter()
                 .filter(extensions::may_launch)
-                .map(|extension| ExtensionInfo {
-                    path: extension.settings.command.to_string_lossy().into_owned(),
-                    scope: match extension.source {
+                .map(|extension| {
+                    let scope = match extension.source {
+                        ExtensionSource::Project(_)
+                            if launch_extension_path(launch, &extension.name).is_some() =>
+                        {
+                            ResourceScope::Path
+                        }
                         ExtensionSource::GlobalSettings => ResourceScope::User,
                         ExtensionSource::Project(_) => ResourceScope::Project,
-                    },
-                    name: extension.name,
+                    };
+                    let path = if scope == ResourceScope::Path {
+                        launch_extension_label(&extension.name)
+                    } else {
+                        extension.settings.command.to_string_lossy().into_owned()
+                    };
+                    ExtensionInfo {
+                        name: extension.name,
+                        path,
+                        scope,
+                    }
                 })
                 .collect();
         }
@@ -689,12 +827,13 @@ impl Inventory<'_> {
     /// folder, scanned as the chat's next turn scans it. A folder that cannot
     /// be scanned admits none.
     fn project_extensions(&self, turns: &TurnResources) -> Vec<extensions::DiscoveredExtension> {
-        let context = turns.trust.context(
+        let mut context = turns.trust.context(
             self.session_id,
             self.cwd,
             self.environment.to_vec(),
             self.grant.clone(),
         );
+        context.extensions = self.paths.launch.extensions.clone();
         turns
             .trust
             .evaluate_now(&context)
@@ -716,9 +855,9 @@ impl Inventory<'_> {
             message,
             collision: None,
         };
-        // Turns run no discovery when skills are off or without a captured
-        // HOME.
+        // The same selection and labels govern discovery in a turn.
         let chat = ChatPaths {
+            launch: &self.paths.launch,
             environment: self.environment,
             cwd: self.cwd,
             config: &self.paths.config,
@@ -743,11 +882,19 @@ impl Inventory<'_> {
                 description: one_line(&skill.description),
                 // Where discovery found it.
                 path: catalog.origin_label(skill).to_string_lossy().into_owned(),
-                // A project root's skill is a `project` skill. Every other
-                // source, the skills shipped with Quip included, is a
-                // user-wide one, listed as `user`.
+                // CLI roots have their own group. Saved extra paths are user skills.
                 scope: match &skill.source {
                     SkillSource::Project { .. } => ResourceScope::Project,
+                    SkillSource::Additional
+                        if self
+                            .paths
+                            .launch
+                            .skills
+                            .iter()
+                            .any(|path| skill.origin().starts_with(path)) =>
+                    {
+                        ResourceScope::Path
+                    }
                     SkillSource::User { .. }
                     | SkillSource::Additional
                     | SkillSource::Codex
@@ -843,12 +990,18 @@ impl ResourceRoots {
     }
 
     /// The system prompt files and project instructions for one execution.
-    pub fn prompt_resources(&self, cwd: &Path, config: &Path) -> Result<ProjectResources, String> {
-        ProjectResources::load_instructions_labeled(
+    pub fn prompt_resources(
+        &self,
+        cwd: &Path,
+        config: &Path,
+        launch: &LaunchResources,
+    ) -> Result<ProjectResources, String> {
+        ProjectResources::selected_instructions(
             cwd,
             config,
             self.labels.agent(),
             self.labels.clone(),
+            launch,
         )
         .map_err(|e| e.to_string())
     }
@@ -859,16 +1012,74 @@ const _: () = assert!(
     quip_tools::resources::MAX_SYSTEM_FILE_BYTES == crate::settings::MAX_SYSTEM_PROMPT_BYTES
 );
 // The custom prompt's section holds the custom prompt, the global
-// `APPEND_SYSTEM.md` and the project instructions (at most 128 KiB, escaped
+// `APPEND_SYSTEM.md`, any CLI addendum and the project instructions (at most 128 KiB, escaped
 // for JSON), so a section with each at its limit is still stored.
 const _: () = assert!(
-    2 * crate::settings::MAX_SYSTEM_PROMPT_BYTES + 512 * 1024 <= quip_types::MAX_SECTION_BLOB_BYTES
+    3 * crate::settings::MAX_SYSTEM_PROMPT_BYTES + 512 * 1024 <= quip_types::MAX_SECTION_BLOB_BYTES
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn suppressed_skill_roots_cannot_reject_an_explicit_launch_or_erase_its_labels() {
+        let cwd = Path::new("/project");
+        let config = Path::new("/config");
+        let invalid = [
+            ("HOME".into(), "/home/user".into()),
+            ("HOME".into(), "/different".into()),
+            ("CODEX_HOME".into(), "/private".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "relative".into()),
+        ];
+        let mut settings = SkillSettings {
+            additional_dirs: vec!["/extra".into()],
+            disabled_skills: vec!["disabled".into()],
+            ..Default::default()
+        };
+        let mut launch = LaunchResources {
+            no_skills: true,
+            ..Default::default()
+        };
+        assert!(
+            skill_paths(None, &invalid, cwd, config, &mut settings, &launch)
+                .unwrap()
+                .is_none()
+        );
+        launch.skills.push("/private/single.md".into());
+        let (_, labels) = skill_paths(None, &invalid, cwd, config, &mut settings, &launch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            labels.path(&launch.skills[0]),
+            Path::new("quip-resource://codex/single.md")
+        );
+        assert!(settings.additional_dirs.is_empty());
+        assert!(
+            !settings.user
+                && !settings.project
+                && !settings.builtin
+                && !settings.codex
+                && !settings.claude
+                && !settings.claude_plugins
+        );
+        assert_eq!(settings.disabled_skills, ["disabled"]);
+        launch.no_skills = false;
+        let mut fresh = SkillSettings::default();
+        assert!(
+            skill_paths(None, &[], cwd, config, &mut fresh, &launch)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!fresh.user && !fresh.builtin && !fresh.project);
+        fresh.enabled = false;
+        assert!(
+            skill_paths(None, &invalid, cwd, config, &mut fresh, &launch)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn a_description_lists_as_its_first_line_within_the_limit() {

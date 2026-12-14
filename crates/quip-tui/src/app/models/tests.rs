@@ -581,6 +581,7 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
         ),
         "{text}"
     );
+    assert!(!text.contains("Tab then"), "{text}");
     assert!(!text.contains("Effective ceiling"), "{text}");
     assert_eq!(
         rows.last().unwrap().to_string(),

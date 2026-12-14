@@ -19,6 +19,7 @@ fn hello_message() -> Message {
 /// `--model qwen4-standard --no-tools`.
 fn model_and_no_tools() -> PreparedSetup {
     PreparedSetup {
+        initial_id: None,
         models: chat_setup::ModelChoice {
             model: Some(MODEL.into()),
             thinking: None,
@@ -333,6 +334,7 @@ async fn a_chat_with_an_unfinished_turn_keeps_the_prompt_in_the_editor() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for (state, pause_requested, status) in [
             (RunState::Paused, false, LAUNCH_PROMPT_WHILE_UNFINISHED),
+            (RunState::Blocked, false, GOAL_RESUME),
             (RunState::Running, true, LAUNCH_PROMPT_WHILE_UNFINISHED),
             (RunState::Running, false, LAUNCH_PROMPT_WHILE_WORKING),
         ] {
@@ -343,6 +345,14 @@ async fn a_chat_with_an_unfinished_turn_keeps_the_prompt_in_the_editor() {
             {
                 let mut daemon = daemon.lock().unwrap();
                 daemon.runs = vec![unfinished(id, branch.id, state, pause_requested)];
+                if state == RunState::Blocked {
+                    daemon.goal = Some(GoalCard {
+                        id: Some(GoalId::new()),
+                        objective: "finish the fixture".into(),
+                        status: GoalStatusKind::Blocked,
+                        blocked_on: None,
+                    });
+                }
                 daemon.chats = vec![(chat, branch)];
                 daemon.accept_turns = true;
             }

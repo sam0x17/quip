@@ -2283,9 +2283,24 @@ impl Modal {
             if !compact {
                 rows.push(Line::raw(""));
             }
-            self.panel_rows(panel, state, width, (probing, memory), &mut rows, keymap);
+            let controls =
+                self.panel_rows(panel, state, width, (probing, memory), &mut rows, keymap);
+            // The dock clips from the top. Keep the model and both controls
+            // on screen even if local memory notes or provider advice wrap.
+            // Reserve the borders, hint and two footer rows. The blank
+            // above the top border can scroll off before we lose detail.
+            let budget = usize::from(height.saturating_sub(5));
+            if rows.len() >= budget && catalog.is_none() {
+                rows.truncate(budget.max(controls));
+                if rows.last().is_some_and(|row| row.width() == 0) {
+                    rows.pop();
+                }
+            } else {
+                rows.push(Line::raw(""));
+            }
+        } else {
+            rows.push(Line::raw(""));
         }
-        rows.push(Line::raw(""));
         rows.push(hint);
         (rows, cursor)
     }
@@ -2298,7 +2313,7 @@ impl Modal {
         (probing, memory): (bool, Option<quip_types::MemoryMode>),
         rows: &mut Vec<Line<'static>>,
         keymap: &Keymap,
-    ) {
+    ) -> usize {
         let muted = role("muted");
         let accent = role("accent");
         let selected_style = accent.add_modifier(Modifier::BOLD);
@@ -2331,15 +2346,43 @@ impl Modal {
         let mut effort = vec![cursor(Focus::Effort), label("Effort", Focus::Effort)];
         match model.and_then(|model| panel.effort_for(state, model).map(|chosen| (model, chosen))) {
             Some((model, chosen)) => {
-                for (index, option) in effort_ids(model).into_iter().enumerate() {
+                let options = effort_ids(model);
+                let adjustable = options.len() > 1 && catalog.is_none();
+                let shortcut = if adjustable
+                    && panel.focus == Focus::List
+                    && state.preferences.scoped_models.is_empty()
+                    && !keymap.matches(
+                        TuiSelectCancel,
+                        &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+                    ) {
+                    "  Tab then ←→"
+                } else {
+                    ""
+                };
+                for (index, option) in options.iter().enumerate() {
                     if index > 0 {
                         effort.push(Span::styled(" · ", muted));
                     }
-                    effort.push(if option == chosen {
-                        Span::styled(format!("●{}", safe_text(&option)), selected_style)
+                    effort.push(if option == &chosen {
+                        Span::styled(format!("●{}", safe_text(option)), selected_style)
                     } else {
-                        Span::styled(safe_text(&option), muted)
+                        Span::styled(safe_text(option), muted)
                     });
+                }
+                let used: usize = effort.iter().map(Span::width).sum();
+                if used > width {
+                    // Keep the selected value visible even at the far end.
+                    effort.truncate(2);
+                    effort.push(Span::styled(
+                        format!("●{}", safe_text(&chosen)),
+                        selected_style,
+                    ));
+                }
+                let room = width.saturating_sub(effort.iter().map(Span::width).sum());
+                if !shortcut.is_empty() && room >= shortcut.width() {
+                    effort.push(Span::styled(shortcut, muted));
+                } else if !shortcut.is_empty() && room >= 5 {
+                    effort.push(Span::styled("  Tab", muted));
                 }
             }
             None => effort.push(Span::styled("not supported by this model", muted)),
@@ -2382,6 +2425,7 @@ impl Modal {
             }
             rows.push(dimmed(Line::from(slider)));
         }
+        let controls = rows.len();
         rows.push(Line::raw(""));
         let detail = match panel.focus {
             Focus::List if catalog.is_some() => catalog.as_ref().map(|row| {
@@ -2513,6 +2557,7 @@ impl Modal {
                 rows.push(Line::styled(format!("  {line}"), role("dim")));
             }
         }
+        controls
     }
 }
 

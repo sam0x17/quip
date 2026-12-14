@@ -351,11 +351,14 @@ async fn serve_with_worker_start(
 }
 
 async fn serve_inner(
-    paths: RuntimePaths,
+    mut paths: RuntimePaths,
     mut options: ServeOptions,
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
+    // Embedded clients may pass the same paths to both ends. A daemon
+    // never inherits the client's prompt or resource filters.
+    paths.launch = Arc::default();
     // Declared first, so the trace ends after everything below has stopped.
     let trace = crate::perf_trace::start("daemon");
     if let Some(error) = trace.error() {
@@ -1068,7 +1071,7 @@ async fn engine_request(
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
-        resources,
+        mut resources,
         ephemeral_chats,
         journal: durable,
         display_profile,
@@ -1092,6 +1095,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let mut bound: Option<Arc<EphemeralChat>> = None;
     let mut transfer = Transfer::default();
     let mut tool_summaries = RequestPace::default();
+    let mut first_request = true;
     let mut stream = BufReader::new(stream);
     loop {
         let idle = idle_limit.map_or(transfer.idle_timeout(), |limit| {
@@ -1174,6 +1178,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         };
         let accepts_lifecycle = request.version == LIFECYCLE_PROTOCOL_VERSION
             && matches!(request.action, ClientAction::Lifecycle(_));
+        let may_set_launch = std::mem::take(&mut first_request);
         let result = if request.version != PROTOCOL_VERSION && !accepts_lifecycle {
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
@@ -1185,6 +1190,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::Busy,
                 "tool summaries are limited to 4 requests a second on one connection",
             ))
+        } else if let ClientAction::SetLaunchResources(launch) = request.action {
+            if may_set_launch {
+                resources.set_launch(launch)
+            } else {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "launch resources must be set on a new connection",
+                ))
+            }
         } else if let ClientAction::SessionTransfer(action) = request.action {
             // Transfers always address the persistent journal, even from a
             // connection bound to an ephemeral chat.
@@ -1236,7 +1250,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         {
             match ephemeral_chats.open(*request, environment, &durable).await {
                 Ok((chat, receipt)) => {
-                    resources.trust().begin_opened(&chat, &receipt, &durable);
+                    resources.trust().begin_opened(
+                        &chat,
+                        &receipt,
+                        &durable,
+                        resources.paths().launch.extensions.clone(),
+                    );
                     bound = Some(chat);
                     Ok(receipt)
                 }
@@ -1342,12 +1361,23 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         } else if let ClientAction::GetProjectTrust { session_id } = request.action {
             resources
                 .trust()
-                .view(journal, bound.as_ref(), session_id)
+                .view(
+                    journal,
+                    bound.as_ref(),
+                    session_id,
+                    resources.paths().launch.extensions.clone(),
+                )
                 .await
         } else if let ClientAction::SetProjectTrust(update) = request.action {
             resources
                 .trust()
-                .choose(&durable, journal, bound.as_ref(), *update)
+                .choose(
+                    &durable,
+                    journal,
+                    bound.as_ref(),
+                    resources.paths().launch.extensions.clone(),
+                    *update,
+                )
                 .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
@@ -1579,6 +1609,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
+        } else if let ClientAction::StartTurn(command) | ClientAction::ResumeTurn(command) =
+            &request.action
+            && let Err(error) = resources
+                .check_launch(journal, bound.as_ref(), command)
+                .await
+        {
+            Err(error)
         } else {
             let (reply, response) = oneshot::channel();
             // Extension commands can run for minutes. A client that hangs up
@@ -1619,6 +1656,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 if let Some(control) = &control {
                     match control.try_send(Control {
                         action: request.action,
+                        launch: resources.paths().launch.clone(),
                         ephemeral: bound.clone(),
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
@@ -1677,26 +1715,45 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     quip_store::MailView::STOPPED
                 };
                 let job = crate::perf_trace::daemon::Job::begin();
-                match journal.0.try_send(Box::new(move |store| {
-                    let _activity = activity;
-                    let result = crate::perf_trace::daemon::Job::run(job, || {
-                        dispatch(store, &blobs, view, request.action).map_err(store_error)
-                    });
-                    let _ = reply.send(result);
-                })) {
-                    Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
-                    Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
+                let destination = match &request.action {
+                    ClientAction::Execute(request) => match request.command {
+                        Command::CreateSession { id, .. } | Command::ForkSession { id, .. } => {
+                            Some(id)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let submitted = ephemeral_chats
+                    .enqueue(destination, || {
+                        journal.0.try_send(Box::new(move |store| {
+                            let _activity = activity;
+                            let result = crate::perf_trace::daemon::Job::run(job, || {
+                                dispatch(store, &blobs, view, request.action).map_err(store_error)
+                            });
+                            let _ = reply.send(result);
+                        }))
+                    })
+                    .await;
+                match submitted {
+                    Err(error) => Err(error),
+                    Ok(Ok(())) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
+                    Ok(Err(mpsc::error::TrySendError::Full(_))) => Err(protocol(
                         ErrorCode::Busy,
                         "journal queue is full; retry the same command ID",
                     )),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Ok(Err(mpsc::error::TrySendError::Closed(_))) => {
                         return Err(RuntimeError::WorkerStopped);
                     }
                 }
             }
         };
         if creates_chat {
-            resources.trust().begin_created(&result, &durable);
+            resources.trust().begin_created(
+                &result,
+                &durable,
+                resources.paths().launch.extensions.clone(),
+            );
         }
         let result = match (result, &settings_hold) {
             (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
@@ -1793,7 +1850,9 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
     match action {
         ClientAction::Execute(request) | ClientAction::StartTurn(request) => match &request.command
         {
-            Command::CreateSession { id, .. } => Some(*id),
+            // A create or fork reserves a destination. Check it under
+            // the private chat lock at enqueue, returning a conflict
+            // rather than asking the caller to bind to another chat.
             Command::BeginTurn { session_id, .. }
             | Command::RenameSession { session_id, .. }
             | Command::ArchiveSession { session_id, .. }
@@ -2096,7 +2155,8 @@ fn dispatch(
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
-        ClientAction::GetSessionResources { .. }
+        ClientAction::SetLaunchResources(_)
+        | ClientAction::GetSessionResources { .. }
         | ClientAction::ExpandPromptTemplate { .. }
         | ClientAction::ReloadSessionResources { .. } => {
             return Err(quip_store::StoreError::Invalid(

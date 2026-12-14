@@ -1129,6 +1129,18 @@ impl App {
         }
         if let Some(goal) = &self.goal {
             cwd.push_str(&format!(" • goal {}", card_status(goal)));
+            if jobs && !self.dialog_open() && self.search.is_none() {
+                match goal.status {
+                    quip_types::GoalStatusKind::Running | quip_types::GoalStatusKind::Waiting => {
+                        let key = self.keymap.text(AppClear);
+                        if !key.is_empty() {
+                            cwd.push_str(&format!(" · {key} pause"));
+                        }
+                    }
+                    quip_types::GoalStatusKind::Paused => cwd.push_str(" · /goal resume"),
+                    _ => {}
+                }
+            }
         }
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));

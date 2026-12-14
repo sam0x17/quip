@@ -8,6 +8,7 @@ const IDLE: Duration = Duration::from_secs(2);
 /// A thinking flag, which a chat created again by a replay would not have.
 fn setup() -> PreparedSetup {
     PreparedSetup {
+        initial_id: None,
         models: ModelChoice {
             model: None,
             thinking: Some(ThinkingLevel::High),
@@ -130,13 +131,17 @@ async fn without_a_keepalive_a_host_that_stops_reading_loses_the_ephemeral_chat(
     drop(client);
     // A keepalive slower than the daemon's idle limit lets the control
     // connection go while the event stream waits for room.
+    let reserved = SessionId::new();
+    let mut launch = setup();
+    launch.initial_id = Some(reserved);
     let options = fixture.options(
         RpcSelection::New { ephemeral: true },
-        setup(),
+        launch,
         tuning(Duration::from_secs(60)),
     );
     let (mut host, ready) = fixture.rpc(options, 64).await;
     let id = session_id(&ready);
+    assert_eq!(id, reserved);
     let state = host.call(json!({"id": "first", "type": "get_state"})).await;
     assert_eq!(data(&state)["sessionId"], id.to_string());
 

@@ -465,6 +465,10 @@ pub struct CapacityStatus {
     /// this field sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<CapacityHealth>,
+    /// Notices for other models served by this generation, keyed by model
+    /// ID. Healthy and withdrawn models are absent. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub other_health: std::collections::BTreeMap<String, CapacityHealth>,
     /// The `[capacity] auto_probe` setting the daemon runs with, which
     /// decides whether clients mention an unmeasured host. A daemon before
     /// it sends none, which reads as `prompt`.

@@ -270,7 +270,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         });
         let error = fixture
             .supervisor
-            .start(request.clone(), true, None)
+            .start(request.clone(), true, None, Default::default())
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Busy);
@@ -292,8 +292,11 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         fixture.supervisor.finished(completion).await.unwrap();
         assert!(!fixture.supervisor.active.contains_key(&run.id));
 
-        let ServerResult::Command(receipt) =
-            fixture.supervisor.start(request, true, None).await.unwrap()
+        let ServerResult::Command(receipt) = fixture
+            .supervisor
+            .start(request, true, None, Default::default())
+            .await
+            .unwrap()
         else {
             panic!("resume did not return its receipt");
         };
@@ -661,6 +664,7 @@ async fn a_capacity_status_waits_for_the_journal_off_the_daemon_loop() {
         current: None,
         run: None,
         work: None,
+        other_health: Default::default(),
         health: None,
         auto_probe: Default::default(),
     };
@@ -745,6 +749,7 @@ done
     );
     let cancellation = Cancellation::new();
     let trust = crate::trust::TrustContext {
+        extensions: Default::default(),
         session_id: session,
         cwd: cwd.clone(),
         environment: environment.to_vec(),
@@ -754,11 +759,14 @@ done
         .supervisor
         .mcp
         .for_turn(session, lease, &environment, false, trust);
-    let extensions =
-        fixture
-            .supervisor
-            .extensions
-            .for_turn(session, lease, &cwd, &environment, None);
+    let extensions = fixture.supervisor.extensions.for_turn(
+        Default::default(),
+        session,
+        lease,
+        &cwd,
+        &environment,
+        None,
+    );
     for tools in [&mcp, &extensions] {
         assert!(tools.definitions(&cancellation).await.is_empty());
         assert_eq!(tools.revision(), None);

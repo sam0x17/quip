@@ -4,7 +4,7 @@
 //! place, as a turn starts after an abort.
 
 use super::App;
-use crate::network::Action;
+use crate::network::{Action, GOAL_RESUME};
 use quip_runtime::prompt::Attachment;
 use quip_types::{Branch, QueuedInputKind, Run, RunState, Session, ToolState};
 
@@ -31,6 +31,9 @@ impl App {
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<Action, &'static str> {
+        if self.started_goal.is_some() && !self.is_working() {
+            return Err("Waiting for the goal to start. Your draft is preserved.");
+        }
         let Some(run) = self
             .run
             .as_ref()
@@ -64,8 +67,17 @@ impl App {
                         tool.run_id == Some(run.id) && tool.state == ToolState::OutcomeUnknown
                     }) =>
             {
-                Err("Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.")
+                if self.live_goal().is_some() {
+                    Err(
+                        "Check the tool outcome. Use /reconcile, then /goal resume. Draft preserved.",
+                    )
+                } else {
+                    Err(
+                        "Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.",
+                    )
+                }
             }
+            _ if self.live_goal().is_some() => Err(GOAL_RESUME),
             RunState::Paused | RunState::Interrupted if replaceable => Ok(Action::Submit {
                 session,
                 branch,
@@ -81,15 +93,13 @@ impl App {
     /// root chat's turn on the branch shown, which no goal that has not ended
     /// holds. Once it stopped, Enter replaces it, and Escape brings the input
     /// queued for it back to the editor. A sub-agent's turn, a goal's and one
-    /// on another branch go on with `/run-resume` and keep their queue.
+    /// on another branch keep their queue. Goals use `/goal resume`.
     pub(super) fn starts_over(&self, session: &Session, branch: &Branch, run: &Run) -> bool {
         self.agent.is_none()
             && session.parent_id.is_none()
             && run.branch_id == branch.id
-            && !self
-                .goal
-                .as_ref()
-                .is_some_and(|goal| !goal.status.is_terminal())
+            && self.started_goal.is_none()
+            && self.live_goal().is_none()
     }
 }
 
@@ -170,7 +180,7 @@ mod tests {
     }
 
     /// A blocked turn, a goal's turn and one on another branch keep the
-    /// prompt in the editor with the `/run-resume` status, and a turn still
+    /// prompt with the applicable resume command, and a turn still
     /// pausing says so.
     #[test]
     fn enter_keeps_the_draft_when_the_turn_cannot_be_replaced_yet() {
@@ -196,12 +206,13 @@ mod tests {
         assert_eq!(
             unfinished(&|app, _| {
                 app.goal = Some(GoalCard {
+                    id: None,
                     objective: "ship it".into(),
                     status: GoalStatusKind::Paused,
                     blocked_on: None,
                 })
             }),
-            kept(UNFINISHED)
+            kept(GOAL_RESUME)
         );
         assert_eq!(
             unfinished(&|_, run| run.branch_id = quip_types::BranchId::new()),
@@ -214,6 +225,7 @@ mod tests {
         // A goal that ended no longer holds the chat's turns.
         let (unsent, _, _) = unfinished(&|app, _| {
             app.goal = Some(GoalCard {
+                id: None,
                 objective: "shipped".into(),
                 status: GoalStatusKind::Complete,
                 blocked_on: None,

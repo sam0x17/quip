@@ -49,12 +49,25 @@ its recorded directory, which must exist. The interactive picker is
 unavailable. Send prompts as commands. Positional prompts, `@file`,
 `--print` and `--json` are invalid in RPC mode.
 
+Use `quip rpc --session-id review-1` to create or reopen the chat with
+that label in the current directory. The `rpc_ready` record reports its
+UUID. You can also give a UUID directly. With `--fork` or `--no-session`,
+the ID must be unused. It applies only to the launch chat. A later
+`new_session` gets a new ID.
+
 Chat flags can precede or follow `rpc`. Model choices apply on each binding.
 `--name` applies to the first chat. A trust choice with `--approve` or
 `--no-approve` applies each time the process binds a chat. Without a choice,
 check stderr for the project's trust notice. Tool processes marked with
 `QUIP_TOOL_PROCESS` cannot use these flags or make trust choices through the
 raw proxy. The daemon checks current permissions as work proceeds.
+
+Resource flags apply to each root chat bound by this process. For
+example, `quip rpc -np --prompt-template ./review.md` exposes only
+that template. The `get_commands` response uses the `temporary` scope
+for explicit templates and skills. Command discovery can start an approved
+extension. Each connection, including a replacement after a disconnect,
+requires confirmation of the selection from the daemon.
 
 ## Records and ordering
 

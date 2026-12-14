@@ -10,8 +10,8 @@
 use quip_runtime::{
     ExecutionSettings, Settings,
     capacity::{
-        AppliedCapacity, CapacityProbeReport, CapacityTarget, ContextCapacity, HostFact,
-        InstancePolicy, ProbeRun, ReceiptLookup, StaleField, SubsetFloor, grouped,
+        AppliedCapacity, AppliedModel, CapacityProbeReport, CapacityTarget, ContextCapacity,
+        HostFact, InstancePolicy, ProbeRun, ReceiptLookup, StaleField, SubsetFloor, grouped,
         health::{HealthRecord, read_health},
         host_facts, read_applied, read_probe_run, read_report, staleness_with_facts, utc_date,
         validations,
@@ -36,7 +36,7 @@ pub(crate) struct CapacityView {
     /// The report of the measurement that applies, if any.
     pub(crate) report: Option<CapacityProbeReport>,
     pub(crate) run: Option<ProbeRun>,
-    pub(crate) applied: Option<AppliedCapacity>,
+    applied: Option<AppliedProfile>,
     /// The engine's capacity health for the receipt that applies, or for
     /// no receipt.
     pub(crate) health: Option<HealthRecord>,
@@ -44,6 +44,45 @@ pub(crate) struct CapacityView {
     pub(crate) auto_probe: quip_types::AutoProbe,
     /// Probe records that exist but cannot be read.
     pub(crate) unreadable: Vec<String>,
+}
+
+/// The saved model's part of the last engine launch. A live default
+/// change can select one of the other models in the same generation.
+struct AppliedProfile {
+    launched_at: quip_types::TimestampMs,
+    split: bool,
+    primary: bool,
+    model: AppliedModel,
+}
+
+impl AppliedProfile {
+    fn for_target(launch: AppliedCapacity, target: &CapacityTarget) -> Option<Self> {
+        if launch.backend != target.profile.backend {
+            return None;
+        }
+        let primary = launch.model == target.profile.model;
+        let model = if primary {
+            AppliedModel {
+                model: launch.model,
+                receipt_digest: launch.receipt_digest,
+                context_tokens: launch.context_tokens,
+                instances: launch.instances,
+                automatic: launch.automatic,
+                reason: launch.reason,
+            }
+        } else {
+            launch
+                .models
+                .into_iter()
+                .find(|row| row.model == target.profile.model)?
+        };
+        Some(Self {
+            launched_at: launch.applied_at_ms,
+            split: launch.gpus.len() > 1,
+            primary,
+            model,
+        })
+    }
 }
 
 /// One fact or profile field that differs from a stale receipt.
@@ -105,6 +144,7 @@ impl CapacityView {
     /// journal-only installation.
     pub(crate) fn read(settings: &Settings, state: &Path, config: &Path) -> Option<Self> {
         let paths = quip_runtime::RuntimePaths {
+            launch: Default::default(),
             state: state.to_owned(),
             config: config.to_owned(),
         };
@@ -165,7 +205,7 @@ impl CapacityView {
             .filter(|run| run.backend == profile.backend && run.model == profile.model);
         let applied = parts
             .applied
-            .filter(|applied| applied.backend == profile.backend && applied.model == profile.model);
+            .and_then(|launch| AppliedProfile::for_target(launch, &target));
         // Only a report of this profile's measurement recommends a count.
         let report = parts.report.filter(|report| match &lookup {
             ReceiptLookup::Matched(receipt) => report.profile == receipt.profile,
@@ -201,6 +241,30 @@ impl CapacityView {
         }
     }
 
+    /// The probe target can differ from the saved chat default. Older
+    /// daemons omit the target and report only the primary model's cap.
+    pub(crate) fn live_cap(&self, status: &CapacityStatus) -> Option<u64> {
+        let profile = &self.target.profile;
+        let backend = match status.backend {
+            quip_types::EngineBackend::Omlx => "omlx",
+            quip_types::EngineBackend::LlamaCpp => "llama.cpp",
+            quip_types::EngineBackend::External => "external",
+            quip_types::EngineBackend::None => return None,
+        };
+        if backend != profile.backend {
+            return None;
+        }
+        let primary = match &status.probe_model {
+            Some(model) => model == &profile.model,
+            None => self.applied.as_ref().is_none_or(|applied| applied.primary),
+        };
+        if primary {
+            status.health.as_ref()?.cap_tokens
+        } else {
+            status.other_health.get(&profile.model)?.cap_tokens
+        }
+    }
+
     /// What the engine's capacity health says now: repeated capacity
     /// errors that call for a lower ceiling, and a suspect receipt, which
     /// names the GPUs when the last launch split the model across several.
@@ -208,10 +272,7 @@ impl CapacityView {
         let Some(health) = &self.health else {
             return Vec::new();
         };
-        let split = self
-            .applied
-            .as_ref()
-            .is_some_and(|applied| applied.gpus.len() > 1);
+        let split = self.applied.as_ref().is_some_and(|applied| applied.split);
         // The daemon's cap itself lives in memory; `quip status` shows it.
         health
             .cap(now)
@@ -468,10 +529,11 @@ impl CapacityView {
                 "updated_at": run.updated_at_ms,
                 "detail": run.detail.as_deref().map(redact_gpu_uuids),
             })),
-            "health": self.applied.as_ref().map(|applied| {
+            "health": self.applied.as_ref().map(|launch| {
+                let applied = &launch.model;
                 let now = quip_runtime::now_ms();
                 json!({
-                    "launched_at": applied.applied_at_ms,
+                    "launched_at": launch.launched_at,
                     "context_tokens": applied.context_tokens,
                     "instances": applied.instances,
                     "receipt_applied": receipt_digest.is_some()
@@ -719,9 +781,20 @@ fn split_marker(gpus: usize) -> String {
 /// unless `auto_probe = "off"`, a suspect receipt's re-probe
 /// suggestion.
 fn health_markers(status: &CapacityStatus) -> String {
-    let Some(health) = &status.health else {
-        return String::new();
-    };
+    let mut markers = String::new();
+    if let Some(health) = &status.health {
+        markers.push_str(&model_markers(health, status.auto_probe.notifies()));
+    }
+    for (model, health) in &status.other_health {
+        let details = model_markers(health, false);
+        if !details.is_empty() {
+            markers.push_str(&format!(" · {model}{details}"));
+        }
+    }
+    markers
+}
+
+fn model_markers(health: &quip_types::CapacityHealth, suggest_probe: bool) -> String {
     let mut markers = String::new();
     if let Some(cap) = health.cap_tokens {
         markers.push_str(&format!(
@@ -735,7 +808,7 @@ fn health_markers(status: &CapacityStatus) -> String {
     if health.pipeline_off.is_some() {
         markers.push_str(" · pipeline parallelism off");
     }
-    if health.suspect.is_some() && status.auto_probe.notifies() {
+    if health.suspect.is_some() && suggest_probe {
         markers.push_str(" · re-probe suggested");
     }
     markers
@@ -939,6 +1012,49 @@ pub(crate) mod tests {
         CapacityView::from_parts(target, lookup, parts)
     }
 
+    #[test]
+    fn doctor_matches_the_receipt_of_the_saved_model_in_a_multi_model_launch() {
+        let mut target = mac_target(true);
+        target.profile.model = "qwen4-standard".into();
+        let lookup = ReceiptLookup::Matched(receipt(&target, 196_608));
+        let second = AppliedModel::new(
+            &target.profile,
+            &lookup,
+            &target.resolve_lookup(lookup.clone()),
+            1,
+        );
+        let primary = mac_target(true);
+        let launch = AppliedCapacity::new(
+            &primary.profile,
+            &ReceiptLookup::Missing,
+            &primary.resolve_lookup(ReceiptLookup::Missing),
+            2,
+            MEASURED_AT,
+        );
+        let health = |applied| {
+            view(
+                target.clone(),
+                lookup.clone(),
+                Parts {
+                    applied: Some(applied),
+                    ..Parts::default()
+                },
+            )
+            .json(None)["health"]
+                .clone()
+        };
+        assert!(health(launch.clone()).is_null());
+        let mut both = launch.serving(vec![second.clone()]);
+        let data = health(both.clone());
+        assert_eq!(data["context_tokens"], 196_608);
+        assert_eq!(data["receipt_applied"], true);
+        assert_eq!(data["instances"], 1);
+        assert_eq!(data["reason"], second.reason);
+        assert_eq!(data["launched_at"], MEASURED_AT);
+        both.backend = "llama.cpp".into();
+        assert!(health(both).is_null());
+    }
+
     /// The suspect receipt's notice says the GPU, or the GPUs when the
     /// last launch split the model across several.
     #[test]
@@ -1086,6 +1202,7 @@ pub(crate) mod tests {
             }),
             run: None,
             work: None,
+            other_health: Default::default(),
             health: None,
             auto_probe: Default::default(),
         };
@@ -1122,6 +1239,19 @@ pub(crate) mod tests {
             status_line(Some(&unhealthy), None).unwrap(),
             "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · held to 387,000 \
              tokens after capacity errors · partly on the CPU · no probe running"
+        );
+        let mut second = measured.clone();
+        second.other_health.insert(
+            "qwen4-standard".into(),
+            quip_types::CapacityHealth {
+                cap_tokens: Some(135_000),
+                ..Default::default()
+            },
+        );
+        assert!(
+            status_line(Some(&second), None)
+                .unwrap()
+                .contains("qwen4-standard · held to 135,000 tokens after capacity errors")
         );
         let mut fell_back = measured.clone();
         fell_back.health = Some(quip_types::CapacityHealth {
@@ -1263,6 +1393,7 @@ pub(crate) mod tests {
             }),
             run: None,
             work: None,
+            other_health: Default::default(),
             health: None,
             auto_probe: Default::default(),
         };

@@ -37,7 +37,10 @@ impl Supervisor {
         let mcp = if session.parent_id.is_some() {
             McpReload::Unavailable
         } else {
-            match self.mcp.reload_chat(session_id) {
+            match self
+                .mcp
+                .reload_chat(ephemeral.as_ref().map_or(session_id, |chat| chat.lifetime))
+            {
                 ChatReload::Restarted => McpReload::Restarted,
                 ChatReload::TurnRunning => McpReload::NotRestarted {
                     reason: TURN_RUNNING.into(),
@@ -88,6 +91,7 @@ async fn restart(
     let (reply, response) = oneshot::channel();
     let sent = control.try_send(Control {
         action: ClientAction::ReloadSessionResources { session_id },
+        launch: Arc::default(),
         reply,
         ephemeral: bound.cloned(),
         _activity: None,

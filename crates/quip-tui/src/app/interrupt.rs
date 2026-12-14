@@ -30,7 +30,91 @@ pub(super) struct Restore {
     run: RunId,
 }
 
+pub(super) enum GoalPause {
+    Starting { pause: bool },
+    BeforeCard(quip_types::RunLease),
+    AfterReceipt(SessionId, quip_types::GoalId),
+    Sent,
+}
+
 impl App {
+    pub(super) fn live_goal(&self) -> Option<&quip_types::GoalCard> {
+        self.goal.as_ref().filter(|card| !card.status.is_terminal())
+    }
+
+    pub(super) fn displayed_goal_id(&self) -> Option<quip_types::GoalId> {
+        self.started_goal
+            .or_else(|| self.live_goal().and_then(|card| card.id))
+    }
+
+    /// The chat's clear key pauses active work without submitting the
+    /// editor, taking steering or arming the double-press exit shortcut.
+    pub(super) fn pause_goal(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        use crate::goal;
+        use quip_types::GoalStatusKind;
+        let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
+            return false;
+        };
+        if self.pending
+            && let Some(GoalPause::Starting { pause }) = &mut self.input.goal_pause
+        {
+            *pause = true;
+            self.input.close_hint_until = None;
+            self.status = "Pausing goal once it starts…".into();
+            return true;
+        }
+        // On attach, the run can arrive before we know who owns it.
+        // Keep the original lease so the next turn cannot be paused.
+        if !self.goal_loaded
+            && self.started_goal.is_none()
+            && !self.switching
+            && self.is_working()
+            && let Some(run) = &self.run
+        {
+            self.input.close_hint_until = None;
+            self.input.goal_pause = Some(GoalPause::BeforeCard(run.lease()));
+            self.status = "Checking for a running goal…".into();
+            return true;
+        }
+        if self.started_goal.is_none()
+            && !self.live_goal().is_some_and(|card| {
+                matches!(
+                    card.status,
+                    GoalStatusKind::Running | GoalStatusKind::Waiting
+                )
+            })
+        {
+            return false;
+        }
+        let id = self.displayed_goal_id();
+        self.input.close_hint_until = None;
+        if self.input.goal_pause.is_some() {
+            return true;
+        }
+        if self.pending || self.switching {
+            if let Some(id) = id {
+                self.input.goal_pause = Some(GoalPause::AfterReceipt(session_id, id));
+                self.status = "Pausing goal after the current command…".into();
+            } else {
+                self.status = "Wait for the current command, then use /goal pause.".into();
+            }
+            return true;
+        }
+        if self.send(
+            actions,
+            Action::Goal {
+                session_id,
+                action: goal::Action::Change(id, goal::Change::Pause),
+                draft: String::new(),
+            },
+        ) {
+            self.pending = true;
+            self.input.goal_pause = Some(GoalPause::Sent);
+            self.status = "Pausing goal…".into();
+        }
+        true
+    }
+
     /// Escape during a turn, and `/pause`: pause the turn and, when the user
     /// can start it over, take its queue once the pause is accepted.
     pub(super) fn interrupt(&mut self, actions: &mpsc::Sender<Action>) {
@@ -63,6 +147,33 @@ impl App {
     /// editor beside the draft, as for Alt+Up; a draft of only whitespace
     /// gives way to it.
     pub(super) fn follow_pause(&mut self, actions: &mpsc::Sender<Action>) {
+        if !self.pending && !self.switching {
+            match self.input.goal_pause.take() {
+                Some(GoalPause::AfterReceipt(session, id))
+                    if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|shown| shown.id == session)
+                        && self.displayed_goal_id() == Some(id) =>
+                {
+                    self.pause_goal(actions);
+                }
+                Some(GoalPause::BeforeCard(lease))
+                    if self.run.as_ref().is_some_and(|run| run.lease() == lease) =>
+                {
+                    if !self.goal_loaded {
+                        self.input.goal_pause = Some(GoalPause::BeforeCard(lease));
+                    } else if self.live_goal().is_some() {
+                        // Bind the stop to the displayed turn. A newer goal
+                        // could already have replaced it on the daemon.
+                        self.pause(actions);
+                    } else {
+                        self.status = "No running goal. Draft preserved.".into();
+                    }
+                }
+                _ => {}
+            }
+        }
         let Some(restore) = self.pause_restore else {
             return;
         };

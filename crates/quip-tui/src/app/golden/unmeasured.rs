@@ -96,6 +96,7 @@ fn unmeasured(auto_probe: AutoProbe) -> CapacityStatus {
         }),
         run: None,
         work: None,
+        other_health: Default::default(),
         health: None,
         auto_probe,
     }

@@ -184,7 +184,7 @@ impl Supervisor {
             .call(move |store| claim(store, &blobs, &lookup))
             .await;
         match claimed {
-            Ok(Some((run, prompt, trigger))) => {
+            Ok(Some((run, turn, trigger))) => {
                 let wake = match trigger {
                     Some(trigger) => self
                         .coordination
@@ -193,7 +193,7 @@ impl Supervisor {
                         .map_err(runtime_error)?,
                     None => None,
                 };
-                self.spawn_run(&run, prepared, Some((record.id, prompt)), wake, false, None);
+                self.spawn_run(&run, prepared, Some(turn), wake, false, None);
             }
             Ok(None) => {}
             Err(
@@ -690,6 +690,12 @@ pub(crate) fn get_goal(
 /// The reason a blocked goal gives, which names the model failure that
 /// ended the last attempt of work that made no progress.
 fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
+    if matches!(block, quip_agent::goals::GoalBlock::Work {
+        reason: BlockReason::Dependency { dependency: DependencyId(1), detail, .. }, ..
+    } if detail == OUTPUT_LIMIT)
+    {
+        return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into();
+    }
     let mut reason = format!("{block:?}");
     if let quip_agent::goals::GoalBlock::NoProgress { item } = block
         && let Some(failure) = goal
@@ -714,6 +720,18 @@ fn blocked_on(goal: &Goal) -> Option<String> {
                     ..
                 },
         } => Some(permissions::label(&next_action)),
+        GoalStatus::Blocked {
+            block:
+                quip_agent::goals::GoalBlock::Work {
+                    reason:
+                        BlockReason::Dependency {
+                            dependency: DependencyId(1),
+                            ref detail,
+                            ..
+                        },
+                    ..
+                },
+        } if detail == OUTPUT_LIMIT => Some("output limit · /goal resume".into()),
         _ => None,
     }
 }
@@ -731,6 +749,7 @@ pub(crate) fn session_card_goal(
         .map(|record| {
             let goal = read_goal(blobs, &record)?;
             Ok(GoalCard {
+                id: Some(record.id),
                 objective: goal.objective().trim().chars().take(512).collect(),
                 status: record.checkpoint.status,
                 blocked_on: blocked_on(&goal),
@@ -739,7 +758,21 @@ pub(crate) fn session_card_goal(
         .transpose()
 }
 
-type GoalClaim = (Run, String, Option<quip_store::AgentTurnTrigger>);
+// Exact persisted run reason, including the error kind. Transport
+// interruptions and incomplete tool calls alone never qualify.
+const OUTPUT_LIMIT: &str = "Truncated: model output reached its length limit";
+
+fn output_cutoff(run: &Run) -> bool {
+    run.state == RunState::Blocked && run.reason.as_deref() == Some(OUTPUT_LIMIT)
+}
+
+pub(super) struct GoalTurn {
+    pub(super) id: GoalId,
+    pub(super) prompt: String,
+    pub(super) retry_output: bool,
+}
+
+type GoalClaim = (Run, GoalTurn, Option<quip_store::AgentTurnTrigger>);
 
 fn claim(
     store: &mut Store,
@@ -767,7 +800,9 @@ fn claim(
                 .ok_or_else(|| StoreError::Conflict("goal is no longer runnable".into()))?;
             let session = tx.get_session(record.session_id)?;
             let trigger = tx.take_agent_wake(session.id)?;
+            let mut retry_output = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
+                retry_output = output_cutoff(&run);
                 if !tx.goal_owns_run(record.id, run.id)? {
                     return Err(StoreError::Busy(
                         "another turn already owns this chat".into(),
@@ -826,7 +861,15 @@ fn claim(
                 instruction
                     .push_str("\nInspect recorded child results with agent_result as needed.");
             }
-            spawn = Some((run, instruction, trigger));
+            spawn = Some((
+                run,
+                GoalTurn {
+                    id,
+                    prompt: instruction,
+                    retry_output,
+                },
+                trigger,
+            ));
             Ok(())
         },
     )?;

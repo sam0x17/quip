@@ -107,6 +107,7 @@ pub struct PreparedSelection {
     /// What a new chat is created with.
     creation: SessionCreation,
     create: Option<ClientAction>,
+    attempted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PreparedSelection {
@@ -124,7 +125,7 @@ impl PreparedSelection {
         let creation = SessionCreation {
             tools: setup.tools.clone(),
             name: setup.name.clone().filter(|_| first).unwrap_or_default(),
-            ..SessionCreation::default()
+            id: setup.initial_id.filter(|_| first),
         };
         let create = match &selection {
             SessionSelection::New {
@@ -142,6 +143,7 @@ impl PreparedSelection {
             selection,
             creation,
             create,
+            attempted: Default::default(),
         })
     }
 }
@@ -219,7 +221,17 @@ async fn find_session(
                     prepared.creation.clone(),
                 )?,
             };
-            let response = request(client, action).await?;
+            let first = !prepared
+                .attempted
+                .swap(true, std::sync::atomic::Ordering::Relaxed);
+            let result = request(client, action).await;
+            if first
+                && let Some(action) = &prepared.create
+                && let Err(RuntimeError::Remote(error)) = &result
+            {
+                EnvironmentStore::discard_refused_creation(&paths.state, action, error);
+            }
+            let response = result?;
             let ServerResult::Command(receipt) = response else {
                 return Err(state("daemon returned the wrong session receipt"));
             };

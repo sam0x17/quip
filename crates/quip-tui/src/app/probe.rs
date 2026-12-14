@@ -482,9 +482,16 @@ impl Probe {
             health.pipeline_off,
             health.suspect.filter(|_| notifies),
         ];
+        // /probe measures the probe target. For a different model point
+        // to the chat setting that can actually change its ceiling.
+        let others = status.other_health.iter().filter_map(|(model, health)| {
+            let limit = health.cap_tokens?;
+            Some(format!("{model} is held to {} tokens after capacity errors. Choose a lower ceiling in /model.", grouped(limit)))
+        });
         if let Some(notice) = notices
             .into_iter()
             .flatten()
+            .chain(others)
             .find(|notice| !self.dismissed.contains(&format!("{generation} {notice}")))
         {
             self.banner_key = Some(BannerKey::Health(format!("{generation} {notice}")));

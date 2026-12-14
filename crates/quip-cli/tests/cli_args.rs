@@ -73,16 +73,8 @@ fn a_flag_quip_does_not_implement_says_so_and_exits_1() {
     let fixture = Fixture::new();
     for (arguments, stderr) in [
         (
-            &["--offline", "hello"][..],
-            "Error: --offline is not supported yet\n",
-        ),
-        (
-            &["-p", "--skill", "./review", "hello"],
-            "Error: --skill is not supported yet\n",
-        ),
-        (
-            &["-e", "./ext.ts", "-ne"],
-            "Error: --extension is not supported yet\nError: --no-extensions is not supported yet\n",
+            &["-p", "--session-dir", "./review", "hello"][..],
+            "Error: --session-dir is not supported; use --state-dir\n",
         ),
         (
             &["--agent-dir", "private"],
@@ -100,19 +92,33 @@ fn a_flag_quip_does_not_implement_says_so_and_exits_1() {
             &["continue", "--api-key", "sk-test"],
             "Error: --api-key is not supported; configure the endpoint's auth in settings\n",
         ),
-        (
-            &["-nc", "-np", "-ns"],
-            "Error: --no-context-files is not supported yet\n\
-             Error: --no-prompt-templates is not supported yet\n\
-             Error: --no-skills is not supported yet\n",
-        ),
         // Refused before the help is printed.
         (
-            &["--system-prompt", "Be brief.", "--help"],
-            "Error: --system-prompt is not supported yet\n",
+            &["--api-key", "secret", "--help"],
+            "Error: --api-key is not supported; configure the endpoint's auth in settings\n",
         ),
     ] {
         fixture.refused(arguments, stderr);
+    }
+}
+
+#[test]
+fn explicit_resources_are_checked_before_opening_a_chat() {
+    let fixture = Fixture::new();
+    for flag in ["--skill", "--prompt-template", "-e", "--extension"] {
+        fixture.refused(
+            &[
+                "-p",
+                "-ns",
+                "-np",
+                "-ne",
+                "-nc",
+                flag,
+                "private-missing",
+                "hello",
+            ],
+            "Error: could not inspect explicit resource path\n",
+        );
     }
 }
 
@@ -247,7 +253,7 @@ fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
         (&["-x", "--foo"], "Error: Unknown option: -x\n".to_owned()),
         (
             &["--offline", "-x"],
-            "Error: --offline is not supported yet\nError: Unknown option: -x\n".to_owned(),
+            "Error: Unknown option: -x\n".to_owned(),
         ),
         // Before the help and the version.
         (
@@ -360,7 +366,17 @@ fn other_commands_and_conflicts_keep_the_parsers_error() {
 #[test]
 fn the_help_and_the_version_print_without_a_refused_option() {
     let fixture = Fixture::new();
-    for arguments in [&["--help"][..], &["-n", "x", "-h"], &["--version"]] {
+    for arguments in [
+        &["--help"][..],
+        &["-n", "x", "-h"],
+        &["--version"],
+        &["--offline", "--help"],
+        &["-ne", "-ns", "-np", "-nc", "--help"],
+        &["continue", "-ne", "-ns", "-np", "-nc", "--help"],
+        &["resume", "--offline", "--help"],
+        &["continue", "--offline", "--help"],
+        &["rpc", "--offline", "--help"],
+    ] {
         let output = fixture.run(arguments);
         assert!(output.status.success(), "{arguments:?}: {output:?}");
         assert!(output.stderr.is_empty(), "{arguments:?}: {output:?}");
@@ -368,6 +384,16 @@ fn the_help_and_the_version_print_without_a_refused_option() {
     }
     let help = String::from_utf8(fixture.run(&["--help"]).stdout).unwrap();
     for line in [
+        "--offline",
+        "-e, --extension <PATH>",
+        "--no-extensions",
+        "--skill <PATH>",
+        "--no-skills",
+        "--prompt-template <PATH>",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--system-prompt <TEXT_OR_FILE>",
+        "--append-system-prompt <TEXT_OR_FILE>",
         "-n, --name <NAME>",
         "-r, --resume",
         "-c, --continue",
@@ -429,10 +455,9 @@ fn another_subcommand_refuses_the_chat_flags_and_aliases() {
             &["--no-mcp", "session", "list"],
             "quip: chat flags apply to chat commands only\n",
         ),
-        // A flag Quip does not support prints its own refusal instead.
         (
             &["-e", "foo", "session", "list"],
-            "Error: --extension is not supported yet\n",
+            "quip: chat flags apply to chat commands only\n",
         ),
         (
             &["-c", "status"],
@@ -540,4 +565,25 @@ fn a_fork_refuses_other_choices_and_empty_values_before_the_daemon() {
     let output = fixture.run(&["--fork", "a", "--session", "b", "--version"]);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn an_invalid_session_id_or_ambiguous_choice_is_refused_locally() {
+    let fixture = Fixture::new();
+    for id in ["", "-a", "a.", "_b", "a/b", "a b", "💡"] {
+        fixture.refused(&["--session-id", id], "Error: Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character\n");
+    }
+    for (choice, flag) in [
+        (&["--session", "abc"][..], "--session"),
+        (&["-c"], "--continue"),
+        (&["resume"], "--resume"),
+        (&["rpc", "--continue"], "--continue"),
+    ] {
+        let mut args = vec!["--session-id", "a"];
+        args.extend_from_slice(choice);
+        fixture.refused(
+            &args,
+            &format!("Error: --session-id cannot be combined with {flag}\n"),
+        );
+    }
 }

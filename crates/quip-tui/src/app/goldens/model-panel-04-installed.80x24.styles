@@ -12,7 +12,7 @@ cursor hidden
 13 2..11 fg=#ef0f31
 13 11..17 fg=#ff14be
 13 17..21 fg=#8b563e bold
-13 21..36 fg=#ff14be
+13 21..49 fg=#ff14be
 14 0..2 fg=#8b563e
 14 2..11 fg=#ef0f31
 14 11..23 fg=#ff14be

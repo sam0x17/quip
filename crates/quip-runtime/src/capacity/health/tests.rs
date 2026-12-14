@@ -368,3 +368,52 @@ fn a_run_counts_once_toward_the_cap() {
     assert_eq!(monitor.cap(), Some(342_000));
     assert_eq!(monitor.record().unwrap().errors.len(), 2);
 }
+
+#[test]
+fn a_second_model_keeps_only_its_own_receipt_history() {
+    let (_root, state) = state_dir();
+    let (clock, read) = Clock::new();
+    let primary = HealthMonitor::with_clock(Some(&state), read);
+    let model = "qwen4-standard";
+    let limits = crate::capacity::ContextCapacity::configured(262_144);
+    let mut launch =
+        applied(Some(digest('a')), 589_824).serving(vec![crate::capacity::AppliedModel {
+            model: model.into(),
+            receipt_digest: Some(digest('b')),
+            context_tokens: limits.limit,
+            instances: 1,
+            automatic: true,
+            reason: "second measurement".into(),
+        }]);
+    primary.launched(&launch, Some(589_824));
+    let open = |launch: &AppliedCapacity| {
+        HealthMonitor::for_other(Some(&primary), Some(launch), model, &limits)
+    };
+    let second = open(&launch);
+    // A large request near the second model's own maximum does not
+    // lower it, even though it is far below the primary's limit.
+    for _ in 0..2 {
+        second.capacity_error(251_000, CapacityErrorKind::MemoryAdmission, None);
+    }
+    assert_eq!(second.cap(), None);
+    for _ in 0..2 {
+        second.capacity_error(100_000, CapacityErrorKind::MemoryAdmission, None);
+    }
+    assert_eq!(second.cap(), Some(90_000));
+    assert_eq!(primary.status(), None);
+    assert!(primary.record().unwrap().errors.is_empty());
+    let restarted = open(&launch);
+    assert_eq!(restarted.cap(), None);
+    let saved = restarted.record().unwrap();
+    assert_eq!(saved.model, model);
+    assert_eq!(saved.receipt_digest, Some(digest('b')));
+    assert_eq!(saved.errors.len(), 4);
+    clock.advance(HOUR);
+    // A preview without an applied measurement must not replace the file.
+    let preview = HealthMonitor::for_other(Some(&primary), None, model, &limits);
+    preview.capacity_error(50_000, CapacityErrorKind::ContextOverflow, None);
+    assert_eq!(open(&launch).record().unwrap(), saved);
+    launch.models[0].receipt_digest = Some(digest('c'));
+    assert!(open(&launch).record().unwrap().errors.is_empty());
+    assert_eq!(primary.record().unwrap().receipt_digest, Some(digest('a')));
+}

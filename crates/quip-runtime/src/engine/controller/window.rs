@@ -129,7 +129,7 @@ impl EngineRoutes {
             && !self.removals.withdrawn(model)
             && !self.windows.stale.load(Ordering::Acquire)
             && (model.is_empty() || (capacity.serves(model) && capacity.is_configured(model)))
-            && self.health.cap().is_none()
+            && self.health_cap(&capacity, model).is_none()
             && self.is_available()
     }
 
@@ -340,8 +340,7 @@ impl Managed {
                         temporary: true,
                         inference,
                         capacity,
-                        revoked: Cancellation::new(),
-                        runs: Arc::default(),
+                        activity: Arc::default(),
                     });
                     if !routes.swap_stop_requested() {
                         let route = routes.route_current(

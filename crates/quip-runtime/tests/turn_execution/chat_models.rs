@@ -903,3 +903,86 @@ async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
     assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn launch_prompt_costs_apply_to_the_root_picker_and_turn_only() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut ordinary) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut ordinary).await;
+    let mut paths = fixture.paths.clone();
+    paths.launch = LaunchResources {
+        append_system_prompt: "Follow the house style. ".repeat(2_600),
+        ..Default::default()
+    }
+    .into();
+    let mut selected = bounded(Client::connect(&paths)).await.unwrap();
+    let (plain, large) = tokio::join!(state(&mut ordinary, root.id), state(&mut selected, root.id));
+    assert_eq!(plain.context_choices, [16_384, 32_768, 65_536]);
+    assert_eq!(large.context_choices, [65_536]);
+    assert!(rejected(
+        selected
+            .request(update(&large, ChatModelChange::Context(Some(32_768))))
+            .await
+    ));
+    let child = command(
+        ask(
+            &mut selected,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: Some(root.id),
+                cwd: root.cwd.clone(),
+                name: "child".into(),
+                environment: root.environment,
+                tools: None,
+            }))),
+        )
+        .await,
+    );
+    let CommandResult::Session(child) = child.result else {
+        panic!("expected the child chat");
+    };
+    let child = state(&mut selected, child.id).await;
+    assert_eq!(child.context_choices, plain.context_choices);
+    let first = finish_turn(&mut selected, &listener, &root).await;
+    assert!(
+        first["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Follow the house style.")
+    );
+    let reopened = state(&mut ordinary, root.id).await;
+    assert_eq!(reopened.context_choices, plain.context_choices);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_launch_prompt_is_reconciled_after_manual_compaction() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut ordinary) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut ordinary).await;
+    let mut paths = fixture.paths.clone();
+    paths.launch = LaunchResources {
+        system_prompt: Some("selected-base".into()),
+        append_system_prompt: "selected-append".into(),
+        ..Default::default()
+    }
+    .into();
+    let mut selected = bounded(Client::connect(&paths)).await.unwrap();
+    let padding = "older-turn-padding|".repeat(480);
+    finish_turn_with(&mut selected, &listener, &root, &padding).await;
+    finish_turn(&mut selected, &listener, &root).await;
+    compact(&mut selected, &listener, &root, true)
+        .await
+        .unwrap();
+    for (client, expected) in [(&mut selected, 1), (&mut ordinary, 0)] {
+        let payload = finish_turn(client, &listener, &root).await;
+        let system = payload["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(system.matches("selected-base").count(), expected);
+        assert_eq!(system.matches("selected-append").count(), expected);
+        assert!(system.contains("Instructions and data"));
+    }
+    daemon.stop().await;
+}
