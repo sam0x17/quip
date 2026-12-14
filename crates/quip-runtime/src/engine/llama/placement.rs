@@ -725,7 +725,11 @@ impl PlacementCheck {
         self
     }
 
-    /// Check the one-card cache placement on every fresh worker before
+    pub(super) fn split_q8(&self) -> bool {
+        self.cache == super::KvCache::Q8 && self.expected.gpus() == 2
+    }
+
+    /// Check the cache placement on every fresh worker before
     /// requesting warmup, recording a successful trial or serving a chat.
     /// The pinned Qwen4 worker's context includes the recurrent state.
     pub fn cache_matches(&self, report: Option<&MemoryReport>) -> bool {
@@ -735,6 +739,20 @@ impl PlacementCheck {
         let Some(report) = report else {
             return false;
         };
+        if self.split_q8() {
+            return report.reported_rows == 3
+                && report.host.context == Some(0)
+                && report.host.model == 12_060_602_368
+                && report.host.compute == Some(super::Q8_PAIR_HOST_COMPUTE)
+                && report.devices.len() == 2
+                && report.devices.iter().zip(super::Q8_PAIR_ROWS).all(
+                    |(row, (model, context, compute))| {
+                        row.model == model
+                            && row.context == Some(context)
+                            && row.compute == Some(compute)
+                    },
+                );
+        }
         const RECURRENT: u64 = 66_158_592;
         const Q8_BYTES_PER_TOKEN: u64 = 25_600 / 64 * 34;
         // b13085 allocates F32 rotations for the K, V and indexer K of

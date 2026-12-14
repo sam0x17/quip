@@ -289,6 +289,19 @@ impl VramModel {
             .kv_bytes_per_attention_block
             .saturating_mul(u64::from(load.attention_blocks))
             .saturating_mul(context);
+        self.predict_device_with_cache(layout, load, context, kv)
+    }
+
+    /// Use the entire measured context allocation on a pinned preset.
+    /// Replicated overhead, including any overlap with this allocation,
+    /// stays in the estimate as a conservative upper bound.
+    pub(crate) fn predict_device_with_cache(
+        &self,
+        layout: &LayerLayout,
+        load: &DeviceLoad,
+        context: u64,
+        kv: u64,
+    ) -> u64 {
         let pipeline = load
             .split
             .map_or(0, |mode| mode.device_bytes(load.projector, context));

@@ -475,7 +475,8 @@ impl CapacityTarget {
         })
     }
 
-    /// Use the smaller cache for a fitted Q3 trial on one GPU only.
+    /// Use the smaller cache for a fitted Q3 trial on one GPU, or for
+    /// the measured full-offload preset on the qualified pair.
     /// A lower admission threshold requires new, separately keyed evidence.
     pub(crate) fn full_context_cache(&self) -> elastic::KvCache {
         use elastic::KvCache;
@@ -492,7 +493,18 @@ impl CapacityTarget {
             || candidate.gguf_architecture != "qwen4exp"
             || self.profile.weights
                 != format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision)
-            || gpus.used.len() != 1
+            || !(gpus.used.len() == 1
+                || (self.profile.model == "qwen4-abliterated"
+                    && gpus.used.len() == 2
+                    && gpus.memory_total_mib.len() == 2
+                    && gpus.split_devices().is_some_and(|devices| {
+                        crate::engine::llama::GpuLayout::for_tier(
+                            entry,
+                            GgufTier::setup(entry).files,
+                            &devices,
+                        )
+                        .is_ok_and(|layout| layout.supports_q8_split())
+                    })))
             || self
                 .llama_set(gpus)
                 .is_none_or(|set| set.backend_revision != self.profile.backend_revision)
@@ -505,6 +517,10 @@ impl CapacityTarget {
     /// The trial always uses one slot. Fitted Linux loads include their
     /// placement options and even a legacy single GPU in the identity.
     pub(crate) fn full_context_profile(&self) -> CapacityProfile {
+        self.window_profile_for(self.full_context_cache())
+    }
+
+    fn window_profile_for(&self, cache: elastic::KvCache) -> CapacityProfile {
         let mut profile = self.profile.clone();
         profile.instances = 1;
         profile.ple_ssd_offload = profile.backend == "omlx";
@@ -518,9 +534,13 @@ impl CapacityTarget {
             use crate::engine::llama::{
                 CPU_PROJECTOR_KEYS, FULL_FIT, Q8_FULL_KEYS, cpu_projector_trial,
             };
-            let cache = self.full_context_cache();
             let fit = match cache {
                 elastic::KvCache::F16 => digest(&[FULL_FIT]),
+                elastic::KvCache::Q8 if self.gpus.known().is_some_and(|s| s.used.len() == 2) => {
+                    // The base preset includes exact layer counts, pipeline
+                    // mode, weights and runtime. Keep the fitted results separate.
+                    digest(&[Q8_FULL_KEYS, "full-split-20-22-q8-v1"])
+                }
                 elastic::KvCache::Q8 if cpu_projector_trial(&profile.model, cache) => {
                     digest(&[FULL_FIT, Q8_FULL_KEYS, "q8-rotation-v1", CPU_PROJECTOR_KEYS])
                 }
@@ -540,12 +560,38 @@ impl CapacityTarget {
     /// and host that passed it. The ordinary instance count and memory
     /// mode can differ. No ordinary receipt is changed by this lookup.
     pub(crate) fn full_window(&self, state: &Path) -> Option<ContextCapacity> {
+        self.validated_window(state).map(|(capacity, _)| capacity)
+    }
+
+    /// Select only an existing validation, carrying its cache to launch.
+    /// A paired fitted validation remains usable until the new preset passes.
+    pub(crate) fn validated_window(
+        &self,
+        state: &Path,
+    ) -> Option<(ContextCapacity, elastic::KvCache)> {
+        use elastic::KvCache;
+        let cache = self.full_context_cache();
+        let paired =
+            cache == KvCache::Q8 && self.gpus.known().is_some_and(|set| set.used.len() == 2);
+        self.lookup_window(state, cache)
+            .map(|c| (c, cache))
+            .or_else(|| {
+                if paired {
+                    self.lookup_window(state, KvCache::F16)
+                        .map(|c| (c, KvCache::F16))
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn lookup_window(&self, state: &Path, cache: elastic::KvCache) -> Option<ContextCapacity> {
         use quip_types::FULL_CONTEXT_TOKENS;
 
         if self.model_limit? < FULL_CONTEXT_TOKENS || self.gpus == GpuFacts::Unknown {
             return None;
         }
-        let profile = self.full_context_profile();
+        let profile = self.window_profile_for(cache);
         let report = records::read_full_context_profile(state, &profile).ok()??;
         if report.profile != profile
             || !report.facts_match_profile()

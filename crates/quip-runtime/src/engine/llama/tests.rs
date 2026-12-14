@@ -1914,3 +1914,50 @@ pub(crate) mod linux {
         assert!(engine_lease(generation.parent().unwrap()).is_ok());
     }
 }
+
+#[test]
+fn paired_q8_requires_the_full_offload_preset_and_two_qualified_devices() {
+    let mut layout = split_layout();
+    assert!(layout.supports_q8_split());
+    layout.counts.reverse();
+    assert!(!layout.supports_q8_split());
+    layout.counts.reverse();
+    layout.pipeline = PipelineMode::On;
+    assert!(!layout.supports_q8_split());
+    let stage = |model: &str, partial, output, qualified, cache| {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.model_id = model.into();
+        fs::write(&config.executable, []).unwrap();
+        config.context_tokens = 1_048_576;
+        config.output_tokens = output;
+        config.kv_cache = cache;
+        config.allow_partial_offload = partial;
+        let mut pair = two_gpus(unreadable_gpu());
+        pair.gpus[1].qualified = qualified;
+        let prepared = config.prepare_blocking(Some(&pair))?;
+        let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
+        Ok::<_, LlamaError>((prepared.preset_digest, preset))
+    };
+    let model = "qwen4-abliterated";
+    let (key, text) = stage(model, false, 32_768, true, KvCache::Q8).unwrap();
+    let (old, fit) = stage(model, true, 32_768, true, KvCache::F16).unwrap();
+    assert_ne!(key, old);
+    assert!(fit.ends_with(FULL_FIT));
+    assert!(text.ends_with(Q8_FULL_KEYS));
+    assert!(text.contains("tensor-split = 20,22\n"));
+    assert!(text.contains("fit = off\n"));
+    assert!(text.contains("override-tensor = ^quip-no-match$=CUDA0\n"));
+    assert!(!text.contains("mmproj-offload"));
+    for (name, partial, output, qualified) in [
+        ("qwen4-standard", false, 32_768, true),
+        (model, true, 32_768, true),
+        (model, false, 16_384, true),
+        (model, false, 32_768, false),
+    ] {
+        assert!(matches!(
+            stage(name, partial, output, qualified, KvCache::Q8),
+            Err(LlamaError::Invalid("unsupported q8_0 full-context profile"))
+        ));
+    }
+}

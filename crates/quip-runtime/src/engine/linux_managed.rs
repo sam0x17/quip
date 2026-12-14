@@ -495,7 +495,7 @@ impl ManagedLlamaPlan {
     ) -> Option<(ContextCapacity, KvCache)> {
         gpus.reading.as_ref()?.selection.launched().first()?;
         let target = self.capacity_target_on(tier, &gpus.host, &gpus.facts())?;
-        Some((target.full_window(state)?, target.full_context_cache()))
+        target.validated_window(state)
     }
 
     pub(crate) async fn start_profile(
@@ -559,7 +559,11 @@ impl ManagedLlamaPlan {
             // Stage the allocation tested by the trial. Chat requests
             // still respect a smaller saved output preference.
             router.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
-            router.allow_partial_offload = true;
+            router.allow_partial_offload = !(cache == KvCache::Q8
+                && router
+                    .gpu_reading
+                    .as_ref()
+                    .is_some_and(|reading| reading.selection.launched().len() == 2));
             router.kv_cache = cache;
             router.health = None;
         }
@@ -632,6 +636,11 @@ impl ManagedLlamaPlan {
             gpus,
             |mut config, preset| {
                 config.kv_cache = kv_cache;
+                if kv_cache == KvCache::Q8
+                    && u64::from(context_tokens) == quip_types::FULL_CONTEXT_TOKENS
+                {
+                    config.output_tokens = quip_types::FULL_CONTEXT_OUTPUT;
+                }
                 ProbeRouter::start(config, preset)
             },
         )

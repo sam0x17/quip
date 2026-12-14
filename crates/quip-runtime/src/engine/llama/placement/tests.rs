@@ -55,6 +55,37 @@ fn q8_needs_a_complete_matching_allocation_across_host_and_devices() {
     report.devices[0].context = Some(expected / 2);
     report.devices[1].context = Some(expected / 2);
     assert!(!split_check.cache_matches(Some(&report)));
+    report.devices[0].model = 8_516_134_144;
+    report.devices[1].model = 8_641_242_368;
+    report.devices[0].compute = Some(4_259_880_448);
+    report.devices[1].compute = Some(4_247_825_920);
+    report.host.compute = Some(305_270_080);
+    report.reported_rows = 3;
+    assert!(!split_check.cache_matches(Some(&report)));
+    report.devices[0].context = Some(7_166_248_832);
+    report.devices[1].context = Some(7_165_953_920);
+    assert!(split_check.cache_matches(Some(&report)));
+    report.devices[0].model -= 1;
+    assert!(!split_check.cache_matches(Some(&report)));
+    report.devices[0].model += 1;
+    report.host.compute = None;
+    assert!(!split_check.cache_matches(Some(&report)));
+    report.host.compute = Some(305_270_080);
+    report.devices.reverse();
+    assert!(!split_check.cache_matches(Some(&report)));
+    report.devices.reverse();
+    report.host.context = Some(1);
+    assert!(!split_check.cache_matches(Some(&report)));
+    report.host.context = Some(0);
+    for n in [2, 4] {
+        report.reported_rows = n;
+        assert!(!split_check.cache_matches(Some(&report)));
+    }
+    report.reported_rows = 3;
+    report.devices[1].context = None;
+    assert!(!split_check.cache_matches(Some(&report)));
+    report.devices.pop();
+    assert!(!split_check.cache_matches(Some(&report)));
 }
 
 fn gib(value: f64) -> u64 {

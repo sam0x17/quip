@@ -178,7 +178,7 @@ impl ProbeRouter {
                     .split_load(config.compute(true), config.context_tokens);
                 Some((
                     device.read.clone(),
-                    ProbeNeed::new(config.placement, split.as_ref()),
+                    ProbeNeed::new(config.placement, split.as_ref()).with_cache(config.kv_cache),
                 ))
             }
             None => None,
@@ -411,8 +411,8 @@ pub(super) struct ProbeNeed {
     /// The free memory each GPU needs at least, in MiB and CUDA order: the
     /// lower bound a production load without an estimate uses, which is
     /// the weights, projector and output layer each GPU holds, a fixed
-    /// overhead and the reserve. The context is left out: its size is what
-    /// the probe measures, and a planning estimate never sets a limit.
+    /// overhead and the reserve. Only the dedicated Q8 pair also needs
+    /// room for its measured full-window peak before probing.
     pub gpu_mib: Vec<u64>,
     /// The available system memory it needs: 16 GiB, and for a split also
     /// its pinned graph inputs at the preset's context.
@@ -420,6 +420,13 @@ pub(super) struct ProbeNeed {
 }
 
 impl ProbeNeed {
+    fn with_cache(mut self, cache: super::KvCache) -> Self {
+        if cache == super::KvCache::Q8 && self.gpu_mib.len() == 2 {
+            super::load::apply_q8_pair_floor(&mut self.gpu_mib);
+        }
+        self
+    }
+
     /// What a load of `placement`'s weights needs on one GPU, or across
     /// `split`'s GPUs.
     pub(super) fn new(placement: WeightPlacement, split: Option<&SplitLoad>) -> Self {

@@ -340,6 +340,17 @@ pub(super) fn lower_bound_mib(weights: WeightPlacement, split: Option<&SplitLoad
         .collect()
 }
 
+/// On b13085 with the 20/22 Q8 split, peak VRAM growth on two 4090s
+/// reached 20,637 and 19,627 MiB, including the projector and allocations
+/// outside the memory report. Round each peak up to 256 MiB before adding
+/// the usual margins. A warm reading can miss the peak of the first load.
+pub(super) fn apply_q8_pair_floor(mib: &mut [u64]) {
+    let margin = RESERVE_MIB + GPU_CREEP_BYTES.div_ceil(MIB);
+    for (need, peak) in mib.iter_mut().zip([20_637_u64, 19_627]) {
+        *need = (*need).max(peak.next_multiple_of(256) + margin);
+    }
+}
+
 pub(super) struct Loader {
     router: Router,
     /// The router's process ID; its only child is the model's worker.
@@ -655,12 +666,20 @@ impl Loader {
         let offload = self.offload.as_ref()?;
         let context = u64::from(self.context_tokens);
         let weights = offload.placement.expected();
-        let (mib, source) = match (offload.expected.last(), offload.estimate, &offload.split) {
-            // A load that fit with less than the reserve free does not wait
-            // for more, on any GPU.
+        let (mut mib, source) = match (offload.expected.last(), offload.estimate, &offload.split) {
+            // Ordinary loads may reuse a smaller observed reserve. A
+            // dedicated Q8 split always keeps both margins on both GPUs.
             (Some(last), _, _) => (
                 last.iter()
-                    .map(|last| last.worker_mib + RESERVE_MIB.min(last.free_after_mib))
+                    .map(|last| {
+                        if offload.placement.split_q8() {
+                            last.worker_mib
+                                .saturating_add(RESERVE_MIB)
+                                .saturating_add(GPU_CREEP_BYTES.div_ceil(MIB))
+                        } else {
+                            last.worker_mib + RESERVE_MIB.min(last.free_after_mib)
+                        }
+                    })
                     .collect(),
                 NeedSource::Measured,
             ),
@@ -674,10 +693,25 @@ impl Loader {
                 split
                     .devices
                     .iter()
-                    .map(|load| {
-                        (estimate.predict_device(&split.layout, load, context)
-                            + GPU_RESERVE_BYTES
-                            + GPU_CREEP_BYTES)
+                    .enumerate()
+                    .map(|(index, load)| {
+                        let bytes = if offload.placement.split_q8() {
+                            super::Q8_PAIR_ROWS
+                                .get(index)
+                                .map_or(u64::MAX, |&(_, kv, _)| {
+                                    estimate.predict_device_with_cache(
+                                        &split.layout,
+                                        load,
+                                        context,
+                                        kv,
+                                    )
+                                })
+                        } else {
+                            estimate.predict_device(&split.layout, load, context)
+                        };
+                        bytes
+                            .saturating_add(GPU_RESERVE_BYTES)
+                            .saturating_add(GPU_CREEP_BYTES)
                             .div_ceil(MIB)
                     })
                     .collect(),
@@ -688,6 +722,9 @@ impl Loader {
                 NeedSource::LowerBound,
             ),
         };
+        if offload.placement.split_q8() {
+            apply_q8_pair_floor(&mut mib);
+        }
         Some(LoadNeed {
             context_tokens: self.context_tokens,
             mib,

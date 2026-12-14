@@ -128,9 +128,18 @@ fn one_gpu_q8_is_separate_from_f16_and_bound_to_the_pin() {
         used: vec![FIRST.into(), SECOND.into()],
         memory_total_mib: vec![Some(24_564), Some(24_564)],
     }));
-    assert_eq!(split.full_context_cache(), KvCache::F16);
+    assert_eq!(split.full_context_cache(), KvCache::Q8);
+    let paired = split.full_context_profile();
+    assert_eq!(paired.instances, 1);
+    assert_ne!(paired.digest(), split.profile.digest());
+    assert_ne!(paired.digest(), selected.full_context_profile().digest());
+    assert!(!paired.backend_revision.contains(" fit:83097ed8 "));
+    assert!(!paired.backend_revision.contains(" fit:31298933 "));
+    let mut different = split;
+    different.profile.weights.push('x');
+    assert_eq!(different.full_context_cache(), KvCache::F16);
     assert!(
-        split
+        different
             .full_context_profile()
             .backend_revision
             .contains(" fit:83097ed8 ")

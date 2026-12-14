@@ -535,6 +535,37 @@ impl CapacityProbeReport {
                     .and_then(|placement| placement.gpu_free_bytes)
                     .is_some_and(|bytes| bytes >= GPU_RESERVE_BYTES);
         }
+        let fit = super::digest(&[crate::engine::llama::Q8_FULL_KEYS, "full-split-20-22-q8-v1"]);
+        if self
+            .profile
+            .backend_revision
+            .split_whitespace()
+            .any(|word| word.strip_prefix("fit:") == Some(super::short_digest(&fit)))
+        {
+            use crate::engine::llama::{Q8_PAIR_HOST_COMPUTE, Q8_PAIR_ROWS};
+            if count != 2
+                || load.pipeline_fell_back
+                || load
+                    .placement
+                    .as_ref()
+                    .is_none_or(|p| p.verdict != PlacementVerdict::Full)
+                || load.host_compute != Some(Q8_PAIR_HOST_COMPUTE)
+                || !load.device_memory.iter().zip(Q8_PAIR_ROWS).all(
+                    |(row, (model, context, compute))| {
+                        row.model == Some(model)
+                            && row.context == Some(context)
+                            && row.compute == Some(compute)
+                            && row.worker_mib.is_some_and(|v| v > 0)
+                            && row.free_mib.is_some_and(|v| {
+                                v >= (GPU_RESERVE_BYTES + super::plan::GPU_CREEP_BYTES)
+                                    .div_ceil(super::plan::MIB)
+                            })
+                    },
+                )
+            {
+                return false;
+            }
+        }
         load.device_memory.len() == count as usize
             && load.device_memory.iter().enumerate().all(|(index, row)| {
                 row.cuda_index as usize == index
@@ -1751,6 +1782,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paired_q8_uses_only_its_verified_rows_and_preserves_fitted_validation() {
+        use crate::capacity::{
+            CapacityTarget, GgufTier, GpuFacts, GpuSetFacts, ManagedLlamaSettings,
+            elastic::KvCache,
+            host::gpu::tests::{FIRST, SECOND},
+            tests::state,
+            validations::tests::host_on,
+        };
+        let (_root, dir) = state();
+        let host = host_on(&[FIRST, SECOND], "595.91.07");
+        let managed = ManagedLlamaSettings::default();
+        let entry = quip_models::catalog::catalog_entry(&managed.model).unwrap();
+        let target = |a: &str, b: &str| {
+            CapacityTarget::llama(
+                &managed,
+                GgufTier::setup(entry),
+                &host,
+                false,
+                &GpuFacts::Known(GpuSetFacts {
+                    listed: 2,
+                    legacy: Some(FIRST.into()),
+                    used: vec![a.into(), b.into()],
+                    memory_total_mib: vec![Some(24_564); 2],
+                }),
+            )
+            .unwrap()
+        };
+        let pair = target(FIRST, SECOND);
+        let mut report = linux_full_report();
+        report.probe_version = crate::capacity::probe::search::PROBE_VERSION;
+        report.host_facts = host.fingerprint_facts();
+        report.profile = pair.window_profile_for(KvCache::F16);
+        let load = &mut report.steps[0];
+        load.host_compute = Some(305_270_080);
+        load.device_memory = vec![
+            ProbeDeviceMemory {
+                cuda_index: 0,
+                model: Some(8_516_134_144),
+                context: Some(7_166_248_832),
+                compute: Some(4_259_880_448),
+                worker_mib: Some(20_000),
+                free_mib: Some(1056),
+            },
+            ProbeDeviceMemory {
+                cuda_index: 1,
+                model: Some(8_641_242_368),
+                context: Some(7_165_953_920),
+                compute: Some(4_247_825_920),
+                worker_mib: Some(19_000),
+                free_mib: Some(1500),
+            },
+        ];
+        let selected = || pair.validated_window(&dir).map(|(_, cache)| cache);
+        assert_eq!(selected(), None);
+        assert!(report.full_context_passed());
+        assert!(report.profile.backend_revision.contains(" fit:83097ed8 "));
+        write_full_context_report(&dir, &report).unwrap();
+        assert_eq!(selected(), Some(KvCache::F16));
+        report.profile = pair.full_context_profile();
+        assert!(report.full_context_passed());
+        for index in 0..8 {
+            let mut invalid = report.clone();
+            let load = &mut invalid.steps[0];
+            match index {
+                0 => load.host_compute = None,
+                1 => load.pipeline_fell_back = true,
+                2 => load.placement.as_mut().unwrap().verdict = PlacementVerdict::Spilled,
+                3 => load.device_memory[0].model = None,
+                4 => load.device_memory[1].compute = None,
+                5 => load.device_memory[0].worker_mib = None,
+                6 => load.device_memory[0].free_mib = Some(1055),
+                _ => load.device_memory[1].context = Some(7_166_248_832),
+            }
+            assert!(!invalid.full_context_passed(), "{index}");
+        }
+        assert_eq!(selected(), Some(KvCache::F16));
+        write_full_context_report(&dir, &report).unwrap();
+        assert_eq!(selected(), Some(KvCache::Q8));
+        assert!(target(SECOND, FIRST).validated_window(&dir).is_none());
+    }
     fn receipt(tokens: u64) -> CapacityReceipt {
         CapacityReceipt::new(profile(), tokens, AT, "quip-probe v1 fixture")
     }

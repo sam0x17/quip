@@ -2381,3 +2381,51 @@ async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_t
     // A spilled load never replaces the records.
     assert_eq!(harness.recorded().unwrap()[1], GPU_1_LOAD);
 }
+
+#[tokio::test]
+async fn paired_q8_admission_keeps_per_device_reserves_after_calibration() {
+    use crate::capacity::elastic::KvCache;
+    let mut harness = Harness::split(1_048_576).await;
+    let loader = &mut harness.gate.loader;
+    let mut offload = loader.offload.take().unwrap();
+    offload.placement = offload.placement.with_cache(KvCache::Q8);
+    loader.offload = Some(offload);
+    let need = loader.need().unwrap();
+    assert_eq!(need.source, NeedSource::Estimated);
+    // The variable-cache planner alone predicts only 19,670 and 18,668.
+    assert_eq!(need.mib, [21_792, 20_768]);
+    let mut gpu = loader.gpu_state().await.unwrap();
+    let host = loader.minimum_ram_kib(true);
+    for (card, &floor) in gpu.devices.iter_mut().zip(&need.mib) {
+        card.free_mib = floor;
+    }
+    assert_eq!(admission(&gpu, Some(&need), host), Admission::Admit);
+    for i in 0..2 {
+        gpu.devices[i].free_mib -= 1;
+        assert!(matches!(
+            admission(&gpu, Some(&need), host),
+            Admission::Wait(_)
+        ));
+        gpu.devices[i].free_mib += 1;
+    }
+    loader
+        .offload
+        .as_ref()
+        .unwrap()
+        .expected
+        .record(vec![
+            FullLoad {
+                worker_mib: 20_000,
+                free_after_mib: 900,
+            },
+            FullLoad {
+                worker_mib: 20_500,
+                free_after_mib: 1300,
+            },
+        ])
+        .await;
+    let need = loader.need().unwrap();
+    assert_eq!(need.source, NeedSource::Measured);
+    // Keep the peak on GPU 0 and the higher measured worker on GPU 1.
+    assert_eq!(need.mib, [21_792, 21_556]);
+}

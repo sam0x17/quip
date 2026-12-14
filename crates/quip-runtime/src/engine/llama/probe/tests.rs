@@ -1360,3 +1360,36 @@ fn router_memory_reads_only_the_named_model_s_figures() {
         RouterMemory::default()
     );
 }
+
+#[test]
+fn paired_q8_probe_requires_the_peak_on_each_device_before_load() {
+    use crate::capacity::elastic::KvCache;
+    let split = split_load(&[20, 22], 1_048_576, PIPELINE_MODE);
+    let need = ProbeNeed::new(EXPECTED, Some(&split)).with_cache(KvCache::Q8);
+    assert_eq!(need.gpu_mib, [21_792, 20_768]);
+    let mut state = GpuState {
+        available_ram_kib: need.ram_kib,
+        devices: need
+            .gpu_mib
+            .iter()
+            .enumerate()
+            .map(|(i, &free_mib)| DeviceState {
+                free_mib,
+                uuid: FIXTURE_GPUS[i].into(),
+                index: Some(i as u32),
+                ..DeviceState::default()
+            })
+            .collect(),
+    };
+    assert_eq!(admit(&state, &need), Ok(()));
+    for i in 0..2 {
+        state.devices[i].free_mib -= 1;
+        assert!(matches!(admit(&state, &need),
+            Err(GpuRefusal::InsufficientVram { need_mib, .. }) if need_mib == need.gpu_mib[i]));
+        state.devices[i].free_mib += 1;
+    }
+    let one = ProbeNeed::new(EXPECTED, None);
+    assert_eq!(one.clone().with_cache(KvCache::Q8), one);
+    let ordinary = ProbeNeed::new(EXPECTED, Some(&split));
+    assert_eq!(ordinary.clone().with_cache(KvCache::F16), ordinary);
+}

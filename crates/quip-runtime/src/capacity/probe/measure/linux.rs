@@ -608,6 +608,18 @@ where
                 {
                     step.outcome = ProbeStepOutcome::ReserveShort;
                 }
+                if cx.full_context {
+                    let passed =
+                        step.outcome == ProbeStepOutcome::Passed && measured.len() == self.gpus();
+                    self.state.steps.push(step);
+                    if !passed {
+                        self.stop_engine(cx).await;
+                        return Ok(LinuxLoad::Failed);
+                    }
+                    self.state.loaded_at = Some(context);
+                    self.state.shallow = Some(loaded.warmup);
+                    return Ok(LinuxLoad::Measured(measured));
+                }
                 // The fitted path returned earlier. Inspect the original
                 // memory report including its row count and CUDA indices.
                 self.state.decode =
@@ -1003,7 +1015,8 @@ where
                 self.inputs.prediction.file_bytes,
                 self.inputs.model.overhead.bytes(context),
                 gpus > 1,
-                crate::engine::llama::cpu_projector_trial(&cx.profile.model, cx.kv_cache),
+                gpus == 1
+                    && crate::engine::llama::cpu_projector_trial(&cx.profile.model, cx.kv_cache),
             )
             .map_err(|reason| End::Failed(reason.into()))?;
             admit_full_window_load(
@@ -1014,9 +1027,12 @@ where
             )
             .await
             .map_err(End::Failed)?;
-            let load = self
-                .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
-                .await?;
+            let purpose = if gpus == 2 && cx.kv_cache == crate::capacity::elastic::KvCache::Q8 {
+                LoadPurpose::Validation
+            } else {
+                LoadPurpose::PartialOffload
+            };
+            let load = self.load(stepper, cx, context, purpose, 0).await?;
             if !matches!(load, LinuxLoad::Measured(_))
                 || !self.validate(stepper, cx, context).await?
             {
@@ -1033,7 +1049,7 @@ where
             if stepper.budget.exhausted() {
                 return Err(End::OutOfTime);
             }
-            // The fit determines actual placement. Keep measured memory
+            // The selected preset determines placement. Keep measured memory
             // per GPU, without claiming the ordinary preset's layer split.
             return Ok(ProbeResult::full_context(
                 false,

@@ -136,6 +136,14 @@ pub(crate) const FULL_FIT: &str = "fit-target = 1280\nfit-ctx = 1048576\n";
 
 pub(crate) const Q8_FULL_KEYS: &str = "cache-type-k = q8_0\ncache-type-v = q8_0\nflash-attn = on\n";
 
+/// Measured on b13085, 20/22 layers, one slot, pipeline disabled.
+/// The router reports the model buffers after CUDA alignment.
+pub(crate) const Q8_PAIR_ROWS: [(u64, u64, u64); 2] = [
+    (8_516_134_144, 7_166_248_832, 4_259_880_448),
+    (8_641_242_368, 7_165_953_920, 4_247_825_920),
+];
+pub(crate) const Q8_PAIR_HOST_COMPUTE: u64 = 305_270_080;
+
 /// Private comparison for the measured one-card model only. The
 /// larger batch needs a separate fit. Keep the F16 projector loaded.
 pub(crate) fn cpu_projector_trial(model: &str, cache: KvCache) -> bool {
@@ -223,6 +231,16 @@ pub(crate) struct GpuLayout {
 }
 
 impl GpuLayout {
+    /// The only split with measured per-device 1M cache allocations.
+    pub(crate) fn supports_q8_split(&self) -> bool {
+        self.gpus == 2
+            && self.counts == [20, 22]
+            && self.pipeline == PipelineMode::Off
+            && self.shares == [8_516_118_784, 8_641_227_008]
+            && self.loads.len() == 2
+            && self.loads.iter().all(|gpu| gpu.attention_blocks == 5)
+    }
+
     /// The whole model on one GPU.
     pub(crate) fn one() -> Self {
         Self {
@@ -766,7 +784,7 @@ impl LlamaEngine {
 
     async fn launch(config: LlamaConfig, device: Option<GpuSet>) -> Result<Self, LlamaError> {
         let host_floor = if device.is_some()
-            && config.allow_partial_offload
+            && (config.allow_partial_offload || config.kv_cache == KvCache::Q8)
             && u64::from(config.context_tokens) == quip_types::FULL_CONTEXT_TOKENS
         {
             let overhead = config
@@ -781,7 +799,8 @@ impl LlamaEngine {
                     files,
                     overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
                     device.as_ref().is_some_and(|set| set.gpus.len() > 1),
-                    cpu_projector_trial(&config.model_id, config.kv_cache),
+                    config.allow_partial_offload
+                        && cpu_projector_trial(&config.model_id, config.kv_cache),
                 )
                 .map_err(LlamaError::Invalid)?,
             )
@@ -1205,9 +1224,13 @@ impl LlamaConfig {
         }
         let layout = self.layout(device)?;
         if self.kv_cache == KvCache::Q8
-            && (self.compute(device.is_some()) != Compute::PartialOffload
-                || layout.gpus != 1
-                || device.is_none_or(|set| set.gpus.iter().any(|gpu| !gpu.qualified))
+            && (!(match self.compute(device.is_some()) {
+                Compute::PartialOffload => layout.gpus == 1,
+                Compute::FullOffload => {
+                    self.model_id == "qwen4-abliterated" && layout.supports_q8_split()
+                }
+                Compute::Cpu => false,
+            }) || device.is_none_or(|set| set.gpus.iter().any(|gpu| !gpu.qualified))
                 || u64::from(self.context_tokens) != quip_types::FULL_CONTEXT_TOKENS
                 || self.output_tokens != quip_types::FULL_CONTEXT_OUTPUT
                 || self.overhead != Some(crate::capacity::plan::QWEN4_B13085_OVERHEAD)
@@ -1294,7 +1317,7 @@ impl LlamaConfig {
         );
         if self.kv_cache == KvCache::Q8 {
             preset.runtime.push_str(Q8_FULL_KEYS);
-            if cpu_projector_trial(&self.model_id, self.kv_cache) {
+            if layout.gpus == 1 && cpu_projector_trial(&self.model_id, self.kv_cache) {
                 preset.runtime.push_str(CPU_PROJECTOR_KEYS);
             }
         }
