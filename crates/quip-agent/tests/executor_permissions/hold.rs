@@ -163,6 +163,97 @@ async fn settings_that_break_during_token_counting_give_the_slot_up_in_place() {
     assert_eq!(system_patches(&fixture).len(), patches, "nothing patched");
 }
 
+#[tokio::test]
+async fn a_gpu_reroute_cannot_interrupt_the_pause_of_a_held_request() {
+    let mut model = ScriptedModel::start(true).await;
+    let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let observer = recorder(&mut fixture);
+    let cancellation = Cancellation::new();
+    let switching = gate.clone();
+    fixture.journal.after_command.lock().unwrap().push_back((
+        |command| {
+            matches!(
+                command,
+                Command::SetRunState {
+                    state: RunState::Paused,
+                    ..
+                }
+            )
+        },
+        Box::new(move |_| switching.reroute_once.notify_one()),
+    ));
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        ceiling.hold(KEYS);
+        count(stream).await;
+        until_held(&observer).await;
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "turn cancelled while waiting for settings".into()
+        }
+    );
+    assert!(fixture.journal.after_command.lock().unwrap().is_empty());
+    assert_eq!(fixture.saved_run().state, RunState::Paused);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.executor.admission.available_permits(), 1);
+    assert!(model.incoming.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_gpu_reroute_can_interrupt_a_settings_wait_and_send_the_request_once() {
+    let mut model = ScriptedModel::start(true).await;
+    let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let observer = recorder(&mut fixture);
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        ceiling.hold(KEYS);
+        count(stream).await;
+        until_held(&observer).await;
+        gate.reroute_once.notify_one();
+        gate.rerouted.notified().await;
+        assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.executor.admission.available_permits(), 1);
+        ceiling.set(AgentPermissions::FULL);
+        let (stream, second) = model.next().await;
+        assert!(is_count(&second));
+        count(stream).await;
+        let (stream, request) = model.next().await;
+        assert!(!is_count(&request));
+        say(stream, "Done.").await;
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    assert_eq!(system_patches(&fixture).len(), 1);
+    assert!(model.incoming.try_recv().is_err());
+}
+
 /// Holds the ceiling while one of the run's tools is in `state`, until
 /// `released`.
 fn hold_while(

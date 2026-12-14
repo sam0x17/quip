@@ -18,7 +18,11 @@ use quip_runtime::{
 
 /// Record the check when the saved settings run managed llama.cpp on
 /// x86_64 Linux.
-pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
+pub(super) async fn check(
+    report: &mut Report,
+    paths: &RuntimePaths,
+    engine: Option<&quip_types::EngineStatus>,
+) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return;
     }
@@ -58,7 +62,21 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
         Ok((read, holdings)) => (Ok(read), holdings),
         Err(error) => (Err(error), None),
     };
-    let (status, detail) = describe(read, &settings.capacity.gpus, holdings.as_deref());
+    let (mut status, mut detail) = describe(read, &settings.capacity.gpus, holdings.as_deref());
+    if let Some(engine) = engine
+        && (engine.next_gpus.is_some() || engine.gpu_switch_error.is_some())
+        && let Some(line) = crate::capacity_view::engine_gpus(engine)
+    {
+        detail = format!("Saved GPU choice. {detail} {line}");
+        if engine.gpu_switch_error.is_some()
+            || engine
+                .next_gpus
+                .as_ref()
+                .is_some_and(|next| next.blocked.is_some())
+        {
+            status = Status::Notice;
+        }
+    }
     report.record("gpus", status, detail);
 }
 

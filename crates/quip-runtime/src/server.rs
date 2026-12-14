@@ -159,6 +159,7 @@ fn settle_change(
                     | SwapEnd::Deferred
                     | SwapEnd::Stopped
                     | SwapEnd::Reverted
+                    | SwapEnd::GpusChanged
                     | SwapEnd::WindowChanged,
                 ) => {}
                 Err(error) => eprintln!(
@@ -485,6 +486,7 @@ async fn serve_inner(
             let window = crate::capacity::auto_probe::AUTO_PROBE_IDLE;
             AutoProbeTimer::new(window)
         });
+        let mut gpu_watch = engine.gpu_watch();
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
         let mut probe: Option<ProbeHandle> = None;
@@ -681,7 +683,7 @@ async fn serve_inner(
                             // One probe runs at a time. The refusal names it,
                             // so a client asking for something else, such as
                             // a dry run, does not take it for its own.
-                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_)) => {
                                 Err(handle.busy())
                             }
                             EngineRequest::Capacity(CapacityCommand::Cancel) => {
@@ -694,7 +696,14 @@ async fn serve_inner(
                         continue;
                     }
                     if engine_change.is_some() {
-                        let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
+                        let reply = match control.request {
+                            EngineRequest::Engine(EngineCommand::Status) => engine_routes
+                                .as_deref()
+                                .and_then(EngineRoutes::switching_gpu_status)
+                                .map(ServerResult::Engine),
+                            _ => None,
+                        };
+                        let _ = control.reply.send(reply.ok_or_else(|| protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
                     }
                     let command = match control.request.clone() {
@@ -723,7 +732,7 @@ async fn serve_inner(
                             }
                             continue;
                         }
-                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::ProbeSavedGpus { .. } | CapacityCommand::FullContext { .. } | CapacityCommand::Apply(_))) => {
                             if !admission.is_open() {
                                 let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
                                 continue;
@@ -732,6 +741,9 @@ async fn serve_inner(
                             let begun = match command {
                                 CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
                                 CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::ProbeSavedGpus { revision, digest } => {
+                                    controller.begin_saved_gpu_probe(&paths, crate::SettingsStamp { revision, digest }).await
+                                }
                                 CapacityCommand::FullContext { start, wait_seconds } => {
                                     let request = CapacityProbeRequest {
                                         start,
@@ -829,6 +841,8 @@ async fn serve_inner(
                 },
                 () = admission.changed() => {},
                 () = inventory.changed() => {},
+                () = async { gpu_watch.as_mut().expect("GPU watcher").changed().await },
+                    if gpu_watch.is_some() => {},
                 () = removal_recovery.wait(), if admission.is_open() && engine_change.is_none() => {
                     if let Err(error) = removal_recovery.attempt(&paths).await {
                         break Err(error);

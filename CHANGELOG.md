@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- Choose which GPUs to use for local inference on Linux in `/settings`.
+  Active requests finish before Quip switches. A chat still waiting for
+  GPU memory can move to the new selection without losing its place.
+
 - See how many input tokens a managed local model has read and the
   estimated time left for the prompt, both in chat and during a hardware
   probe. The estimate adjusts when a long prompt slows down. For up to

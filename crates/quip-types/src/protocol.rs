@@ -126,6 +126,27 @@ pub struct EngineStatus {
     /// held model request waits for. Older daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<Box<CapacityRun>>,
+    /// Live GPU labels in CUDA order on a host with several cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_gpus: Option<NextGpus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_switch_error: Option<String>,
+}
+
+/// A saved GPU choice still waiting to take effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextGpus {
+    pub gpus: Vec<String>,
+    pub waiting_for: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+impl NextGpus {
+    /// The change has started. Neither router is available for new work.
+    pub const SWITCHING: &str = "the GPU switch to finish";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

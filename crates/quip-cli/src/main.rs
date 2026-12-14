@@ -1036,14 +1036,19 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             // whose status waits while it starts or loads a model: a read
             // that times out closes the connection for the reads after it.
             let models = model_cli::jobs::status_models(&mut client).await;
-            let gpu_wait = engine_gpu_wait(&mut client).await;
+            let engine = engine_status(&mut client).await;
             let capacity = capacity_line(&paths, &mut client).await;
             if let Some(data) = status
                 .get_mut("data")
                 .and_then(serde_json::Value::as_object_mut)
             {
-                if let Some(wait) = gpu_wait {
-                    data.insert("gpu_wait".into(), wait.into());
+                if let Some(engine) = &engine {
+                    let mut fields = serde_json::to_value(engine)?;
+                    for key in ["gpu_wait", "gpus", "next_gpus", "gpu_switch_error"] {
+                        if let Some(value) = fields.get_mut(key) {
+                            data.insert(key.into(), value.take());
+                        }
+                    }
                 }
                 if let Some(line) = &capacity {
                     data.insert("capacity".into(), line.clone().into());
@@ -1057,6 +1062,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             // the lines.
             if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
                 if let Some(line) = capacity {
+                    eprintln!("{line}");
+                }
+                if let Some(line) = engine.as_ref().and_then(capacity_view::engine_gpus) {
                     eprintln!("{line}");
                 }
                 for line in models.iter().flat_map(|models| &models.lines) {
@@ -1137,9 +1145,13 @@ const ENGINE_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// from the journal, so this asks the engine. A transition in progress, an
 /// external backend or a daemon from before the GPU wait shows nothing.
 async fn engine_gpu_wait(client: &mut Client) -> Option<String> {
+    engine_status(client).await?.gpu_wait
+}
+
+async fn engine_status(client: &mut Client) -> Option<EngineStatus> {
     let status = client.request(ClientAction::Engine(EngineCommand::Status));
     match tokio::time::timeout(ENGINE_STATUS_TIMEOUT, status).await {
-        Ok(Ok(ServerResult::Engine(status))) => status.gpu_wait,
+        Ok(Ok(ServerResult::Engine(status))) => Some(status),
         _ => None,
     }
 }

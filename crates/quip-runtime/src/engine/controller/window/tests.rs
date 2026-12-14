@@ -47,11 +47,15 @@ impl Fixture {
     }
 
     async fn start_with_context(context_tokens: Option<u32>) -> Self {
+        Self::start_on(context_tokens, false).await
+    }
+
+    async fn start_on(context_tokens: Option<u32>, dual: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let state = private(root.path().join("state"));
         let config = private(root.path().join("config"));
         let runtimes = private(root.path().join("routers"));
-        let (plan, _) = ManagedLlamaPlan::fixture(
+        let (plan, settings) = ManagedLlamaPlan::fixture(
             config.clone(),
             state.clone(),
             ManagedLlamaSettings {
@@ -63,14 +67,24 @@ impl Fixture {
         );
         let paths = RuntimePaths::new(state.clone(), config).unwrap();
         linux_provision::sparse_installed_fixture(&state.join("llama-environments"));
+        let gpu = |id| device(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+        let mut devices = vec![gpu(FIRST)];
+        let plan = if dual {
+            use crate::capacity::host::{GpuChoice, gpu::tests::SECOND};
+            use crate::engine::linux_managed::GpuChoiceReader;
+            devices.push(gpu(SECOND));
+            let store = crate::settings::SettingsStore::open(&paths.config).unwrap();
+            store.initialize(settings).unwrap();
+            let stamp = store.load().unwrap().stamp;
+            store
+                .set(&stamp, "capacity.gpus", Some(&format!("[\"{FIRST}\"]")))
+                .unwrap();
+            plan.with_gpu_choice(GpuChoiceReader::new(Some(store), GpuChoice::All))
+        } else {
+            plan
+        };
         let plan = plan.with_inventory(Arc::new(FakeGpus {
-            devices: vec![device(
-                FIRST,
-                "NVIDIA GeForce RTX 4090",
-                "8.9",
-                24_564,
-                "595.91.07",
-            )],
+            devices,
             details: Some(Vec::new()),
             ..FakeGpus::default()
         }));
@@ -150,7 +164,10 @@ impl Fixture {
             Arc::new(move |config| {
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let runtime = private(runtimes.join(format!("router {index}")));
-                let fails = failure.load(Ordering::SeqCst) == index;
+                let fail = failure.load(Ordering::SeqCst);
+                // Zero is the initial launch, which already succeeded
+                // before a test can ask every replacement to fail.
+                let fails = fail == index || fail == 0;
                 if config.allow_partial_offload {
                     *full_dir.lock().unwrap() = config.working_directory.clone();
                     assert_eq!(u64::from(config.context_tokens), FULL_CONTEXT_TOKENS);
@@ -234,8 +251,9 @@ impl Fixture {
 }
 
 async fn ready(request: tokio::task::JoinHandle<Routing>, tokens: u64) -> Box<InferenceRoute> {
-    let Routing::Ready(route) = bounded(request).await.unwrap() else {
-        panic!("route refused")
+    let route = match bounded(request).await.unwrap() {
+        Routing::Ready(route) => route,
+        Routing::Blocked(reason) => panic!("route refused: {reason}"),
     };
     assert_eq!(route.context_tokens, Some(tokens));
     assert_eq!(route.full_context, tokens == FULL_CONTEXT_TOKENS);
@@ -545,6 +563,7 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
             })
             .await;
             assert!(routes.windows.switching.load(Ordering::Acquire));
+            assert!(routes.switching_gpu_status().is_none());
             let error = crate::server::hold_engine_stop(false, Some(&routes), None).unwrap_err();
             assert_eq!(error.code, ErrorCode::Busy);
             assert!(!routes.swap_stop_requested());
@@ -560,5 +579,581 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
     }
     drop(ready(normal, 32_768).await);
     assert_eq!(routes.requested_activity(), (0, 0));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Fixture {
+    fn save_choice(&self, uuid: Option<&str>) {
+        let store = crate::settings::SettingsStore::open(&self.paths.config).unwrap();
+        let stamp = store.load().unwrap().stamp;
+        let choice = uuid.map(|uuid| format!("[\"{uuid}\"]"));
+        store
+            .set(&stamp, "capacity.gpus", choice.as_deref())
+            .unwrap();
+    }
+
+    async fn choose(&self, uuid: Option<&str>) {
+        self.save_choice(uuid);
+        // An interval's first tick is immediate, then the watcher waits
+        // for its retained inventory task.
+        let mut watch = self.controller.gpu_watch().unwrap();
+        bounded(watch.changed()).await;
+        bounded(watch.changed()).await;
+    }
+
+    async fn status(&mut self) -> EngineStatus {
+        self.controller
+            .command(&self.paths, EngineCommand::Status)
+            .await
+            .unwrap()
+    }
+
+    async fn rerouting(&self, owner: SessionId) -> Box<dyn Send> {
+        let selected = self
+            .routes
+            .route_model(owner, None, false, &self.model, None)
+            .await
+            .unwrap();
+        self.choose(None).await;
+        self.routes.gpus.release_waiters();
+        bounded(selected.gate.as_ref().unwrap().reroute()).await
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_stop_during_a_gpu_launch_or_rollback_never_publishes_the_router() {
+    use crate::engine::{ProbeStop, transitions};
+
+    for (rollback, prepare) in [(false, false), (true, false), (false, true)] {
+        let mut fixture = Fixture::start_on(None, true).await;
+        if rollback {
+            fixture.fail.store(1, Ordering::SeqCst);
+        }
+        fixture.choose(None).await;
+        let routes = fixture.routes.clone();
+        let model = fixture.model.clone();
+        let launches = fixture.launches.clone();
+        let pause = fixture.pause.clone();
+        let hold = pause.acquire().await.unwrap();
+        assert!(routes.switching_gpu_status().is_none());
+        let interrupt = async {
+            while launches.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+            let status = routes.switching_gpu_status().expect("switch in progress");
+            assert!(status.process_id.is_none() && status.gpus.is_empty());
+            assert!(status.gpu_wait.is_none() && status.activity.is_none());
+            let pending = status.next_gpus.unwrap();
+            assert_eq!(pending.gpus.len(), 2);
+            assert_eq!(pending.waiting_for, NextGpus::SWITCHING);
+            let hold = if rollback {
+                // Let the failed target take its turn. Queue this pause
+                // ahead of the rollback on the same FIFO semaphore.
+                drop(hold);
+                let next = pause.acquire().await.unwrap();
+                while launches.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+                let recovery = routes.switching_gpu_status().unwrap().next_gpus.unwrap();
+                assert_eq!(recovery.gpus, routes.gpus.ordinary().unwrap().labels);
+                assert_eq!(recovery.gpus.len(), 1);
+                next
+            } else {
+                hold
+            };
+            let queue = routes.clone();
+            let waiting = tokio::spawn(async move {
+                queue
+                    .routing(SessionId::new(), None, false, &model, None)
+                    .await
+            });
+            while routes.windows.waiters() == 0 {
+                tokio::task::yield_now().await;
+            }
+            if prepare {
+                assert!(transitions::preempt(None, Some(&routes), ProbeStop::Daemon).is_some());
+            } else {
+                assert!(crate::server::hold_engine_stop(true, Some(&routes), None).unwrap());
+            }
+            drop(hold);
+            waiting.await.unwrap()
+        };
+        let (result, waiting) = tokio::join!(fixture.swap(), bounded(interrupt));
+        assert!(matches!(result.unwrap(), SwapEnd::Stopped));
+        assert!(matches!(waiting, Routing::Blocked(_)));
+        assert!(!routes.is_available());
+        assert!(!fixture.controller.has_process());
+        if prepare {
+            // An aborted prepare reopens admission and starts production once.
+            assert!(fixture.controller.needs_relaunch());
+            let status = fixture
+                .controller
+                .relaunch_after_probe(&fixture.paths)
+                .await
+                .unwrap();
+            assert_eq!(status.gpus.len(), 2);
+            assert!(!fixture.controller.needs_relaunch());
+            drop(ready(fixture.request(false), 32_768).await);
+        }
+        fixture.stop().await;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_queued_full_window_does_not_advertise_a_cancelled_gpu_switch() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let routes = fixture.routes.clone();
+    let first = fixture.status().await.gpus;
+    let full = fixture.request(true);
+    bounded(routes.wanted()).await;
+    fixture.choose(None).await;
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+    fixture.controller.begin_swap();
+    let target = routes.switching_gpu_status().unwrap().next_gpus.unwrap();
+    assert_eq!(target.gpus.len(), 2);
+
+    // The watcher can run between scheduling the swap and its first poll.
+    fixture.save_choice(Some(FIRST));
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    assert!(!routes.gpus.pending());
+    let hold = fixture.pause.acquire().await.unwrap();
+    let inspect = async {
+        while fixture.launches.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert!(routes.switching_gpu_status().is_none());
+        drop(hold);
+    };
+    let swap = fixture.controller.swap_inventory(&fixture.paths);
+    let (result, ()) = tokio::join!(bounded(swap), bounded(inspect));
+    fixture.controller.ended_swap();
+    assert!(matches!(result.unwrap(), SwapEnd::WindowChanged));
+    drop(ready(full, FULL_CONTEXT_TOKENS).await);
+    fixture.swap().await.unwrap();
+    assert_eq!(fixture.status().await.gpus, first);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_later_save_does_not_relabel_an_in_flight_gpu_launch() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    fixture.choose(None).await;
+    let store = crate::settings::SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    let routes = fixture.routes.clone();
+    let launches = fixture.launches.clone();
+    let pause = fixture.pause.clone();
+    let hold = pause.acquire().await.unwrap();
+    let save = async {
+        while launches.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let target = routes.switching_gpu_status().unwrap().next_gpus.unwrap();
+        assert_eq!(target.gpus.len(), 2);
+        let stamp = store.load().unwrap().stamp;
+        store
+            .set(&stamp, "capacity.gpus", Some(&format!("[\"{FIRST}\"]")))
+            .unwrap();
+        watch.changed().await;
+        assert!(!routes.gpus.pending());
+        let active = routes.switching_gpu_status().unwrap().next_gpus.unwrap();
+        assert_eq!(active.gpus, target.gpus);
+        drop(hold);
+    };
+    let (result, ()) = tokio::join!(fixture.swap(), bounded(save));
+    assert!(matches!(result.unwrap(), SwapEnd::GpusChanged));
+    assert!(routes.switching_gpu_status().is_none());
+    assert_eq!(fixture.status().await.gpus.len(), 2);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn an_old_gpu_ticket_is_revoked_without_blocking_a_new_generation() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let session = SessionId::new();
+    let ticket = fixture.rerouting(session).await;
+    assert!(fixture.routes.stop_would_interrupt());
+    fixture
+        .controller
+        .command(&fixture.paths, EngineCommand::Restart { force: true })
+        .await
+        .unwrap();
+    assert!(!fixture.routes.stop_would_interrupt());
+    drop(ready(fixture.request(false), 32_768).await);
+    let retry = fixture
+        .routes
+        .routing(session, None, false, &fixture.model, None);
+    assert!(matches!(bounded(retry).await, Routing::Blocked(_)));
+    drop(ticket);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_request_boundary_probe_preserves_gpu_tickets_after_a_switch_or_rollback() {
+    for rollback in [false, true] {
+        let mut fixture = Fixture::start_on(None, true).await;
+        let session = SessionId::new();
+        let ticket = fixture.rerouting(session).await;
+        if rollback {
+            fixture.fail.store(1, Ordering::SeqCst);
+        }
+        let end = fixture.swap().await.unwrap();
+        if rollback {
+            assert!(matches!(end, SwapEnd::Reverted));
+        } else {
+            assert!(matches!(end, SwapEnd::GpusChanged));
+        }
+        let routes = fixture.routes.clone();
+        assert!(routes.gpus.has_tickets() && !routes.gpus.pending());
+        routes.set_owners(2);
+        let later = fixture.request(false);
+        bounded(async {
+            while routes.windows.waiters() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let before = fixture.status().await;
+        assert!(before.process_id.is_some());
+        let script = ProbeScript::new(None);
+        script.release();
+        fixture.controller.script_probes(script.clone());
+        let request = CapacityProbeRequest {
+            start: CapacityStart::RequestBoundary,
+            ..Default::default()
+        };
+        let Ok((_handle, transition)) = fixture
+            .controller
+            .begin_probe(&fixture.paths, request)
+            .await
+        else {
+            panic!("expected a request-boundary probe");
+        };
+        let (controller, end) = bounded(transition).await;
+        fixture.controller = controller;
+        fixture.controller.ended_probe(&end);
+        assert_eq!(end.run.phase, CapacityPhase::Deferred);
+        assert!(end.run.detail.as_deref().unwrap().contains("resuming"));
+        assert!(script.trigger().is_none());
+        assert_eq!(fixture.status().await.process_id, before.process_id);
+        assert!(!routes.dispatch_closed());
+        let resumed = bounded(routes.route_model(session, None, false, &fixture.model, None))
+            .await
+            .expect("the ticket survives the probe");
+        assert!(!later.is_finished());
+        drop((ticket, resumed));
+        drop(ready(later, 32_768).await);
+        routes.set_owners(0);
+        assert!(!routes.stop_would_interrupt());
+        fixture.stop().await;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn unassigned_requests_keep_their_order_through_a_gpu_reroute_and_cancellation() {
+    // Poll exactly once to control arrival order and later try to pass
+    // earlier requests by polling the newest one first.
+    async fn waiting(request: impl Future<Output = Routing>) {
+        tokio::select! {
+            biased;
+            _ = request => panic!("request passed its predecessor"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    for cancel in [false, true] {
+        let mut fixture = Fixture::start_on(None, true).await;
+        let owner = SessionId::new();
+        let ticket = fixture.rerouting(owner).await;
+        let routes = fixture.routes.clone();
+        let model = fixture.model.clone();
+        let request = |full: bool| {
+            Box::pin(routes.routing(
+                SessionId::new(),
+                None,
+                false,
+                &model,
+                full.then_some(FULL_CONTEXT_TOKENS),
+            ))
+        };
+        let mut first = request(true);
+        let mut middle = request(false);
+        let mut last = request(false);
+        waiting(first.as_mut()).await;
+        waiting(middle.as_mut()).await;
+        waiting(last.as_mut()).await;
+        let mut middle = (!cancel).then_some(middle);
+        assert!(matches!(
+            fixture.swap().await.unwrap(),
+            SwapEnd::GpusChanged
+        ));
+        let mut late = request(false);
+        waiting(late.as_mut()).await;
+        let resumed = bounded(routes.route_model(owner, None, false, &model, None))
+            .await
+            .unwrap();
+        drop(ticket);
+        drop(resumed);
+        waiting(late.as_mut()).await;
+        waiting(last.as_mut()).await;
+        if let Some(middle) = &mut middle {
+            waiting(middle.as_mut()).await;
+        }
+        // Only the original single GPU had a matching full trial.
+        assert!(matches!(bounded(first).await, Routing::Blocked(reason) if reason.contains("1M")));
+        if let Some(middle) = middle {
+            waiting(last.as_mut()).await;
+            assert!(matches!(bounded(middle).await, Routing::Ready(_)));
+        }
+        waiting(late.as_mut()).await;
+        assert!(matches!(bounded(last).await, Routing::Ready(_)));
+        assert!(matches!(bounded(late).await, Routing::Ready(_)));
+        assert_eq!(routes.requested_activity(), (0, 0));
+        fixture.stop().await;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_saved_change_waits_for_idle_and_revalidates_the_next_full_request() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let before = fixture.status().await;
+    assert_eq!(before.gpus.len(), 1);
+    let busy = ready(fixture.request(false), 32_768).await;
+    let long = fixture.request(true);
+    bounded(fixture.routes.wanted()).await;
+    fixture.choose(None).await;
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
+    let status = fixture.status().await;
+    assert_eq!(status.process_id, before.process_id);
+    let pending = status.next_gpus.unwrap();
+    assert_eq!(pending.gpus.len(), 2);
+    assert!(pending.blocked.is_none());
+    assert!(!fixture.routes.dispatch_closed());
+    assert!(
+        fixture
+            .controller
+            .command(&fixture.paths, EngineCommand::Stop { force: false })
+            .await
+            .is_err()
+    );
+    drop(busy);
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    let status = fixture.status().await;
+    assert_eq!(status.gpus, pending.gpus);
+    assert!(status.next_gpus.is_none());
+    assert!(status.gpu_switch_error.is_none());
+    assert!(!fixture.routes.offers_full_window(&fixture.model));
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Unchanged));
+    assert!(
+        matches!(bounded(long).await.unwrap(), Routing::Blocked(message) if message.contains("1M"))
+    );
+    fixture.choose(Some(FIRST)).await;
+    fixture.swap().await.unwrap();
+    assert!(fixture.routes.offers_full_window(&fixture.model));
+    assert_eq!(fixture.status().await.gpus, before.gpus);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_switch_failure_rolls_back_once_and_holds_the_saved_choice() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let before = fixture.status().await;
+    fixture.fail.store(1, Ordering::SeqCst);
+    fixture.choose(None).await;
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
+    let restored = fixture.status().await;
+    assert_eq!(restored.gpus, before.gpus);
+    assert!(restored.gpu_switch_error.is_some());
+    assert!(restored.next_gpus.unwrap().blocked.is_some());
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
+    assert!(fixture.routes.offers_full_window(&fixture.model));
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_save_during_a_full_request_is_applied_only_after_release() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let request = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let full = ready(request, FULL_CONTEXT_TOKENS).await;
+    fixture.choose(None).await;
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
+    assert_eq!(fixture.status().await.gpus.len(), 1);
+    assert!(!full.revoked.is_cancelled());
+    drop(full);
+    fixture.swap().await.unwrap();
+    let restored = fixture.status().await;
+    assert_eq!(restored.gpus.len(), 2);
+    assert!(restored.next_gpus.is_none());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_gpu_waiter_releases_its_assignment_and_keeps_priority_over_the_window_queue() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let session = SessionId::new();
+    let model = fixture.model.clone();
+    let selected = fixture
+        .routes
+        .route_model(session, None, false, &model, None)
+        .await
+        .unwrap();
+    let gate = selected.gate.as_ref().unwrap();
+    let lease = gate.acquire().unwrap();
+    let slot = selected.permit.acquire().await.unwrap();
+    let next = fixture.request(true);
+    bounded(fixture.routes.wanted()).await;
+    fixture.routes.set_owners(3);
+    fixture.choose(None).await;
+    // The server sets this when the loader reports a GPU wait.
+    fixture.routes.gpus.release_waiters();
+    let ticket = bounded(gate.reroute()).await;
+    drop((slot, lease));
+    drop(selected);
+    assert_eq!(fixture.routes.local_activity(), (0, 0));
+    let routes = fixture.routes.clone();
+    let retry =
+        tokio::spawn(async move { routes.routing(session, None, false, &model, None).await });
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    let resumed = ready(retry, 32_768).await;
+    drop(ticket);
+    assert!(!next.is_finished());
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
+    drop(resumed);
+    fixture.swap().await.unwrap();
+    assert!(matches!(bounded(next).await.unwrap(), Routing::Blocked(_)));
+    fixture.routes.set_owners(0);
+    assert_eq!(fixture.routes.requested_activity(), (0, 0));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_superseded_switch_revokes_waiters_if_the_previous_router_cannot_start() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let session = SessionId::new();
+    let ticket = fixture.rerouting(session).await;
+    let routes = fixture.routes.clone();
+    assert!(routes.gpus.has_tickets());
+    let waiting = fixture.request(false);
+    bounded(async {
+        while routes.windows.waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    // Split the transition at the old router's exit. Revert the saved
+    // selection after withdrawing the route but before launch_selected
+    // checks whether its target is still current.
+    let lock = routes.transition.lock().await;
+    let managed = fixture.controller.managed.as_mut().unwrap();
+    let mut process = managed.process.take().unwrap();
+    let permit = process.prepare_stop().await.unwrap();
+    routes.current.lock().unwrap().take();
+    process.stop_prepared(permit).await.unwrap();
+    let store = crate::settings::SettingsStore::open(&fixture.paths.config).unwrap();
+    let stamp = store.load().unwrap().stamp;
+    store
+        .set(&stamp, "capacity.gpus", Some(&format!("[\"{FIRST}\"]")))
+        .unwrap();
+    fixture.fail.store(1, Ordering::SeqCst);
+    // This takes the same pending target and runs the post-stop launch
+    // without a window caller that could revoke the tickets for us.
+    assert!(bounded(managed.restore_gpus(&fixture.paths)).await.is_err());
+    drop(lock);
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+    assert!(routes.gpus.ordinary().is_none());
+    assert!(!routes.gpus.has_tickets());
+    let status = fixture.status().await;
+    assert!(status.process_id.is_none());
+    assert!(
+        status
+            .gpu_switch_error
+            .unwrap()
+            .contains("restore the previous GPUs")
+    );
+    assert!(matches!(
+        bounded(waiting).await.unwrap(),
+        Routing::Blocked(_)
+    ));
+    fixture
+        .controller
+        .command(&fixture.paths, EngineCommand::Start)
+        .await
+        .unwrap();
+    drop(ready(fixture.request(false), 32_768).await);
+    assert!(matches!(
+        bounded(routes.routing(session, None, false, &fixture.model, None)).await,
+        Routing::Blocked(_)
+    ));
+    drop(ticket);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_double_gpu_launch_failure_stops_and_wakes_the_queued_chat() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let next = fixture.request(true);
+    bounded(fixture.routes.wanted()).await;
+    fixture.fail.store(0, Ordering::SeqCst);
+    fixture.choose(None).await;
+    assert!(fixture.swap().await.is_err());
+    assert!(matches!(bounded(next).await.unwrap(), Routing::Blocked(_)));
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
+    let status = fixture.status().await;
+    assert!(status.process_id.is_none());
+    assert!(status.gpus.is_empty());
+    assert!(status.gpu_switch_error.unwrap().contains("engine start"));
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_revert_during_inventory_detection_or_before_stop_preserves_the_router() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let store = crate::settings::SettingsStore::open(&fixture.paths.config).unwrap();
+    let save = |value| {
+        let stamp = store.load().unwrap().stamp;
+        store.set(&stamp, "capacity.gpus", value).unwrap();
+    };
+    let prior = format!("[\"{FIRST}\"]");
+    save(None);
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    save(Some(&prior));
+    bounded(watch.changed()).await;
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    fixture.choose(None).await;
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
+    save(Some(&prior));
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Unchanged));
+    assert!(fixture.status().await.next_gpus.is_none());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
     fixture.stop().await;
 }

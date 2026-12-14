@@ -1,0 +1,344 @@
+//! The driver runs only in background jobs, never while opening the editor,
+//! rendering a page or checking an individual key press.
+
+use super::connect;
+use quip_runtime::{
+    ExecutionSettings, RuntimePaths, Settings,
+    capacity::{
+        CapacityTarget, ContextCapacity, HostFact, IgnoredReceipt, grouped,
+        host::{
+            DetectedGpus, Exclusion, GpuChoice, GpuFacts, GpuSetFacts, HostFacts, LLAMA_GPU,
+            NvidiaSmi,
+            choice::lowercase_uuid,
+            gpu::{GpuDetails, GpuDevice},
+        },
+        plan::probe_duration_on,
+        utc_date,
+    },
+};
+use quip_tui::settings::{
+    GpuAvailability, GpuCapacity, GpuDraft, GpuFuture, GpuInventoryView, GpuRow,
+};
+use quip_types::{EngineBackend, EngineStatus};
+
+pub(super) fn supported(settings: &Settings) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && matches!(settings.execution, ExecutionSettings::ManagedLlamaCpp(_))
+}
+
+pub(super) fn draft(settings: &Settings) -> Option<GpuDraft> {
+    supported(settings).then(|| match &settings.capacity.gpus {
+        GpuChoice::All => GpuDraft::All,
+        GpuChoice::Listed(ids) => {
+            let mut sorted = ids.clone();
+            sorted.sort_unstable();
+            GpuDraft::Listed(sorted)
+        }
+    })
+}
+
+fn choice(edit: &GpuDraft) -> GpuChoice {
+    match edit {
+        GpuDraft::All => GpuChoice::All,
+        GpuDraft::Listed(ids) => GpuChoice::listed(ids),
+    }
+}
+
+pub(super) fn apply(settings: &mut Settings, edit: Option<&GpuDraft>) -> Result<(), String> {
+    if let Some(edit) = edit {
+        let saved =
+            draft(settings).ok_or("GPU selection requires managed llama.cpp on x86_64 Linux.")?;
+        if *edit != saved {
+            let choice = choice(edit);
+            choice.validate()?;
+            settings.capacity.gpus = choice;
+        }
+    }
+    Ok(())
+}
+
+async fn detect(
+    paths: &RuntimePaths,
+    settings: &Settings,
+) -> Result<(HostFacts, DetectedGpus), String> {
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+        return Err("Only managed llama.cpp can choose GPUs.".into());
+    };
+    let state = paths.state.clone();
+    let options = managed.gpu_options();
+    let choice = settings.capacity.gpus.clone();
+    tokio::task::spawn_blocking(move || {
+        let host = HostFacts::detect();
+        let read = GpuSetFacts::detect(&state, &host, &NvidiaSmi::system(), options, &choice)
+            .map_err(|error| format!("could not read nvidia-smi ({error})"))?;
+        Ok((host, read))
+    })
+    .await
+    .map_err(|_| "The GPU check was interrupted.".to_string())?
+}
+
+fn check(read: &DetectedGpus) -> Result<(), String> {
+    if !read.choice.is_all()
+        && let Some(gpu) = read.selection.excluded.iter().find(|gpu| {
+            read.choice.includes(&gpu.device.uuid) && matches!(gpu.reason, Exclusion::Ineligible(_))
+        })
+    {
+        return Err(format!(
+            "{} cannot run the model ({}). Reopen /settings.",
+            gpu.label(),
+            gpu.reason.text()
+        ));
+    }
+    if read.selection.launched().is_empty() {
+        return Err(
+            "Choose at least one GPU this host can use. Reopen /settings to refresh the list."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// A device can disappear or change compute mode between opening the
+/// editor and saving. Refuse an unusable choice before the first write.
+pub(super) async fn validate(paths: &RuntimePaths, settings: &Settings) -> Result<(), String> {
+    let (_, read) = detect(paths, settings).await?;
+    check(&read)
+}
+
+pub(super) fn inventory(paths: RuntimePaths, settings: Settings) -> Option<GpuFuture> {
+    if !supported(&settings) {
+        return None;
+    }
+    Some(Box::pin(async move {
+        let status = async {
+            let (mut client, _) = connect(&paths).await.ok()?;
+            crate::engine_status(&mut client).await
+        };
+        let (devices, status) = tokio::join!(detect(&paths, &settings), status);
+        let (host, read) = devices?;
+        Ok(view(paths, settings, host, read, status))
+    }))
+}
+
+fn rows(read: &DetectedGpus) -> Vec<GpuRow> {
+    let row = |gpu: &GpuDevice, details: Option<&GpuDetails>, availability| {
+        let index = details.and_then(|device| device.index);
+        let label = HostFact::gpu_short_label(index, &gpu.uuid);
+        let mut description = format!("{label} · {}", gpu.name);
+        if let Some(memory) = gpu.memory_total_mib {
+            description.push_str(&format!(" · {} MiB", grouped(memory)));
+        }
+        if index.is_some() {
+            description.push_str(&format!(" · {}", HostFact::short_gpu_uuid(&gpu.uuid)));
+        }
+        (
+            index.unwrap_or(u32::MAX),
+            GpuRow {
+                uuid: lowercase_uuid(&gpu.uuid),
+                label,
+                description,
+                availability,
+            },
+        )
+    };
+    let selection = &read.selection;
+    let mut listed: Vec<_> = selection
+        .used
+        .iter()
+        .map(|gpu| row(&gpu.device, gpu.details.as_ref(), GpuAvailability::Eligible))
+        .chain(selection.excluded.iter().map(|gpu| {
+            row(
+                &gpu.device,
+                gpu.details.as_ref(),
+                match &gpu.reason {
+                    Exclusion::NotChosen => GpuAvailability::Eligible,
+                    Exclusion::Ineligible(reason) => GpuAvailability::Ineligible(reason.clone()),
+                },
+            )
+        }))
+        .collect();
+    listed.sort_by_key(|(index, _)| *index);
+    listed
+        .into_iter()
+        .map(|(_, row)| row)
+        .chain(selection.missing.iter().map(|uuid| GpuRow {
+            uuid: uuid.clone(),
+            label: HostFact::short_gpu_uuid(uuid),
+            description: String::new(),
+            availability: GpuAvailability::Missing,
+        }))
+        .collect()
+}
+
+fn short_label(label: &str) -> String {
+    label
+        .split_once(" (GPU-")
+        .map_or(label, |(name, _)| name)
+        .to_owned()
+}
+
+fn active(status: &EngineStatus, rows: &[GpuRow]) -> Option<Vec<String>> {
+    if status.process_id.is_none() {
+        return Some(Vec::new());
+    }
+    if !status.gpus.is_empty() {
+        return Some(status.gpus.iter().map(|label| short_label(label)).collect());
+    }
+    // One-device launches (and older daemons) omit the list. Only a
+    // single listed device can be inferred unambiguously.
+    let mut listed = rows
+        .iter()
+        .filter(|row| !matches!(row.availability, GpuAvailability::Missing));
+    let first = listed.next()?;
+    listed.next().is_none().then(|| vec![first.label.clone()])
+}
+
+fn view(
+    paths: RuntimePaths,
+    settings: Settings,
+    host: HostFacts,
+    read: DetectedGpus,
+    status: Option<EngineStatus>,
+) -> GpuInventoryView {
+    let rows = rows(&read);
+    let status = status.filter(|status| status.backend == EngineBackend::LlamaCpp);
+    let active = status.as_ref().and_then(|status| active(status, &rows));
+    let pending = status
+        .as_ref()
+        .and_then(|status| status.next_gpus.as_ref())
+        .map(|next| {
+            let labels: Vec<_> = next.gpus.iter().map(|label| short_label(label)).collect();
+            let target = match labels.as_slice() {
+                [] => {
+                    return next
+                        .blocked
+                        .clone()
+                        .unwrap_or_else(|| "A GPU switch is pending.".into());
+                }
+                [a, b] => format!("{a} and {b}"),
+                _ => labels.join(", "),
+            };
+            if let Some(reason) = &next.blocked {
+                format!("Switch to {target} is waiting. {reason}")
+            } else if next.waiting_for == quip_types::NextGpus::SWITCHING {
+                format!("Switching the engine to {target}.")
+            } else if next.waiting_for == "the engine to start" {
+                format!("The next start will use {target}.")
+            } else {
+                format!("Switching to {target} when the engine is next idle.")
+            }
+        });
+    let hardware_probe = match resolve(&paths, &settings, &host, read.facts()) {
+        None => "no usable GPU choice".into(),
+        Some(limit) => match limit.measured {
+            Some(measured) => format!(
+                "measured {}, {} tokens",
+                utc_date(measured.at_ms),
+                grouped(measured.tokens)
+            ),
+            None if matches!(limit.ignored, Some(IgnoredReceipt::Stale(_))) => {
+                "stale: measured for another host or profile".into()
+            }
+            None => "not measured".into(),
+        },
+    };
+    GpuInventoryView {
+        rows,
+        active,
+        pending,
+        error: status.and_then(|status| status.gpu_switch_error),
+        hardware_probe,
+        capacity: Box::new(move |edit, model| {
+            let mut desired = settings.clone();
+            let ExecutionSettings::ManagedLlamaCpp(managed) = &mut desired.execution else {
+                unreachable!()
+            };
+            managed.model = model.to_owned();
+            desired.capacity.gpus = choice(edit);
+            let selection = LLAMA_GPU.select_all(
+                &read.devices,
+                read.details.as_deref(),
+                managed.gpu_options(),
+                &desired.capacity.gpus,
+            );
+            if selection.launched().is_empty() {
+                return GpuCapacity {
+                    note: "Select a GPU this host can use.".into(),
+                    confirmation: None,
+                };
+            }
+            let limit = resolve(&paths, &desired, &host, GpuSetFacts::of(&selection));
+            estimate(
+                limit,
+                &probe_duration_on("llama.cpp", selection.launched().len()),
+            )
+        }),
+    }
+}
+
+/// Use the launcher's own receipt, validation and provisional floor
+/// resolution. Never publish a receipt from the settings editor.
+fn resolve(
+    paths: &RuntimePaths,
+    settings: &Settings,
+    host: &HostFacts,
+    set: GpuSetFacts,
+) -> Option<ContextCapacity> {
+    if set.used.is_empty() {
+        return None;
+    }
+    let target =
+        CapacityTarget::for_installation_on(settings, &paths.config, host, &GpuFacts::Known(set))?;
+    Some(
+        target
+            .resolve_earlier(&paths.state, &host.fingerprint_facts())
+            .1,
+    )
+}
+
+fn estimate(limit: Option<ContextCapacity>, duration: &str) -> GpuCapacity {
+    let Some(limit) = limit else {
+        return GpuCapacity {
+            note: "No capacity estimate for this model.".into(),
+            confirmation: Some(format!(
+                "This GPU choice has no capacity estimate. Measuring it takes {duration}."
+            )),
+        };
+    };
+    if let Some(measured) = limit.measured {
+        let mut note = format!(
+            "Measured for this choice on {} at {} tokens.",
+            utc_date(measured.at_ms),
+            grouped(measured.tokens)
+        );
+        if measured.tokens != limit.limit {
+            note.push_str(&format!(
+                " The current limit is {} tokens.",
+                grouped(limit.limit)
+            ));
+        }
+        return GpuCapacity {
+            note,
+            confirmation: None,
+        };
+    }
+    let mut provisional = format!("{} tokens", grouped(limit.limit));
+    if let Some(floor) = limit.floor.filter(|floor| floor.tokens == limit.limit) {
+        let suffix = if floor.gpus == 1 { "GPU" } else { "GPUs" };
+        provisional.push_str(&format!(
+            ", based on a measurement on {} {suffix}",
+            floor.gpus
+        ));
+    }
+    GpuCapacity {
+        note: format!(
+            "Not measured for this choice. Quip uses {provisional} until a probe measures it (Hardware probe · Re-run)."
+        ),
+        confirmation: Some(format!(
+            "This GPU choice has no matching capacity measurement. Quip uses {provisional} until it is measured ({duration})."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests;

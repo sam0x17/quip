@@ -25,7 +25,9 @@ mod tests;
 #[cfg(test)]
 pub(crate) use script::ProbeScript;
 
-use super::{EngineController, EnginePlan, EngineRoutes, IDLE_POLL, Managed};
+use super::{
+    EngineController, EnginePlan, EngineRoutes, IDLE_POLL, Managed, ManagedEngine, Relaunch,
+};
 use crate::{
     RuntimeError, RuntimePaths,
     capacity::{
@@ -44,7 +46,8 @@ use crate::{
         },
         read_applied, read_candidate, read_probe_run,
     },
-    execution::protocol,
+    engine::linux_managed::LaunchedGpus,
+    execution::{GenerationCapacity, protocol},
 };
 use quip_types::*;
 use std::{
@@ -103,6 +106,27 @@ pub(crate) struct ProbeHandle {
 }
 
 impl ProbeHandle {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        request: &ProbeRequest,
+        progress: watch::Receiver<ProbeProgress>,
+    ) -> Self {
+        Self {
+            run_id: request.run_id.clone(),
+            started_at: crate::now_ms(),
+            cancel: request.cancel.clone(),
+            progress,
+            flags: Arc::default(),
+            engine: serde_json::from_value(serde_json::json!({
+                "backend": "omlx", "inhibited": false, "affected_runs": []
+            }))
+            .unwrap(),
+            before: None,
+            auto_probe: AutoProbe::Off,
+            automatic: false,
+        }
+    }
+
     /// Cancel the probe for `stop`. The run ends through `Restoring` and
     /// reopens dispatch.
     pub fn stop(&self, stop: ProbeStop) {
@@ -156,6 +180,7 @@ impl ProbeHandle {
         if stopped {
             status.process_id = None;
             status.activity = None;
+            status.gpus.clear();
         }
         status.affected_runs = Vec::new();
         status.probe = Some(Box::new(self.run()));
@@ -442,7 +467,7 @@ impl EngineController {
             trigger: CapacityTrigger::Automatic,
             ..CapacityProbeRequest::default()
         };
-        self.begin_run(paths, RunKind::Measure(request)).await
+        self.begin_run(paths, RunKind::Measure(request), None).await
     }
 
     /// Keep the run a probe transition ended with.
@@ -459,9 +484,6 @@ impl EngineController {
         &mut self,
         paths: &RuntimePaths,
     ) -> Result<EngineStatus, ProtocolError> {
-        if let Some(managed) = self.managed.as_mut() {
-            managed.relaunch_pending = false;
-        }
         let result = self.command(paths, EngineCommand::Start).await;
         if let Err(error) = &result
             && let Some(run) = self.last_probe.as_mut()
@@ -486,7 +508,7 @@ impl EngineController {
         paths: &RuntimePaths,
         request: CapacityProbeRequest,
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
-        self.begin_run(paths, RunKind::Measure(request)).await
+        self.begin_run(paths, RunKind::Measure(request), None).await
     }
 
     /// Apply the candidate receipt of the dry run `request` names as the
@@ -498,13 +520,27 @@ impl EngineController {
         paths: &RuntimePaths,
         request: CapacityApplyRequest,
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
-        self.begin_run(paths, RunKind::Install(request)).await
+        self.begin_run(paths, RunKind::Install(request), None).await
+    }
+
+    pub(crate) async fn begin_saved_gpu_probe(
+        self,
+        paths: &RuntimePaths,
+        saved: crate::SettingsStamp,
+    ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
+        let request = CapacityProbeRequest {
+            scope: CapacityScope::ContextOnly,
+            ..Default::default()
+        };
+        self.begin_run(paths, RunKind::Measure(request), Some(saved))
+            .await
     }
 
     async fn begin_run(
         mut self,
         paths: &RuntimePaths,
         kind: RunKind,
+        saved: Option<crate::SettingsStamp>,
     ) -> Result<(ProbeHandle, ProbeTransition), Box<(Self, ProtocolError)>> {
         let trigger = match &kind {
             RunKind::Measure(request) => request.trigger,
@@ -543,6 +579,19 @@ impl EngineController {
                 ),
             )));
         };
+        // Check after taking the inventory. An editor can save a new choice
+        // while the request is queued or the driver is still answering.
+        if let Some(saved) = saved
+            && !matches_saved_gpus(paths, &saved, &target.profile.model, gpus.as_deref())
+        {
+            return Err(Box::new((
+                self,
+                protocol(
+                    ErrorCode::Conflict,
+                    "the saved settings or the active model changed, or the GPU selection could not be verified. Reopen /settings to review the selection",
+                ),
+            )));
+        }
         if target.gpus == GpuFacts::Unknown {
             // The receipt would be keyed by the legacy GPU, which may not
             // be the GPU the probe measures.
@@ -563,6 +612,9 @@ impl EngineController {
                 process_id: None,
                 activity: None,
                 affected_runs: Vec::new(),
+                gpus: Vec::new(),
+                next_gpus: None,
+                gpu_switch_error: None,
                 gpu_wait: None,
                 probe: None,
             },
@@ -574,6 +626,8 @@ impl EngineController {
         let routes = managed.routes.clone();
         let run_id = CommandId::new().to_string();
         let plan = managed.plan.clone();
+        let launch_gpus = gpus.as_deref().map(LaunchedGpus::selected);
+        let previous_gpus = routes.gpus.ordinary();
         let (measurement, mode, start, wait_seconds) = match kind {
             RunKind::Measure(request) => {
                 #[cfg(test)]
@@ -659,6 +713,8 @@ impl EngineController {
         let host = DaemonHost {
             controller: self,
             paths: paths.clone(),
+            launch_gpus,
+            previous_gpus,
             policy: start,
             wait,
             cancel: cancel.clone(),
@@ -685,6 +741,24 @@ impl EngineController {
         });
         Ok((handle, transition))
     }
+}
+
+fn matches_saved_gpus(
+    paths: &RuntimePaths,
+    saved: &crate::SettingsStamp,
+    model: &str,
+    reading: Option<&DetectedGpus>,
+) -> bool {
+    let Some(reading) = reading else {
+        return false;
+    };
+    let Ok(snapshot) = crate::SettingsStore::open(&paths.config).and_then(|store| store.load())
+    else {
+        return false;
+    };
+    snapshot.stamp == *saved
+        && matches!(snapshot.settings.execution, crate::ExecutionSettings::ManagedLlamaCpp(managed) if managed.model == model)
+        && snapshot.settings.capacity.gpus == reading.choice
 }
 
 /// What a run does once production has stopped.
@@ -730,6 +804,11 @@ fn installable(
 struct DaemonHost {
     controller: EngineController,
     paths: RuntimePaths,
+    /// Apply on the measured GPUs. The watcher handles a later settings edit
+    /// as a separate switch once this generation is published.
+    launch_gpus: Option<LaunchedGpus>,
+    /// Revoking the routes when production stops clears this snapshot.
+    previous_gpus: Option<LaunchedGpus>,
     policy: CapacityStart,
     wait: Duration,
     cancel: ProbeCancel,
@@ -846,6 +925,30 @@ impl DaemonHost {
     }
 }
 
+impl Managed {
+    async fn show_probe_capacity(
+        &self,
+        paths: &RuntimePaths,
+        expected: Option<&LaunchedGpus>,
+    ) -> Result<(), String> {
+        let (EnginePlan::Llama(plan), Some(snapshot)) = (
+            self.plan.as_ref(),
+            expected.filter(|snapshot| snapshot.probe_receipt.is_some()),
+        ) else {
+            self.show_next_capacity(paths).await;
+            return Ok(());
+        };
+        let mut config = self.plan.unbound_execution().map_err(|e| e.to_string())?;
+        config.capacity = plan
+            .probe_preview(&paths.state, snapshot)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.routes
+            .show_capacity(Arc::new(GenerationCapacity::new(&config)));
+        Ok(())
+    }
+}
+
 impl ProbeHost for DaemonHost {
     async fn drained(&mut self) {
         let routes = self.routes();
@@ -875,6 +978,18 @@ impl ProbeHost for DaemonHost {
         let routes = managed.routes.clone();
         // The controller cannot reload the engine for a queued turn
         // while this probe holds it. Recheck under the transition lock.
+        if routes.gpus.pending() && !routes.is_idle() {
+            return Err(ProductionError::Busy(
+                "A chat is waiting for a GPU change. Retry the probe after it finishes.".into(),
+            ));
+        }
+        // Even after a switch or rollback, a turn can still be preparing
+        // to reclaim its place. Stopping production would revoke its ticket.
+        if routes.gpus.has_tickets() {
+            return Err(ProductionError::Busy(
+                "A chat is resuming after a GPU change. Retry the probe after it finishes.".into(),
+            ));
+        }
         if routes.window_check().is_some() {
             return Err(ProductionError::Busy(
                 "A chat needs the 1M profile. Retry the probe after it finishes.".into(),
@@ -924,9 +1039,22 @@ impl ProbeHost for DaemonHost {
         Ok(())
     }
 
+    async fn launch_measured(
+        &mut self,
+        receipt: &crate::capacity::CapacityReceipt,
+    ) -> Result<(), String> {
+        if let Some(snapshot) = self.launch_gpus.as_mut() {
+            snapshot.probe_receipt = Some(receipt.digest());
+        } else if matches!(self.managed().plan.as_ref(), EnginePlan::Llama(_)) {
+            return Err("the probe could not verify the GPUs for this measurement".into());
+        }
+        self.launch_production().await
+    }
+
     async fn launch_production(&mut self) -> Result<(), String> {
         let paths = self.paths.clone();
         let flags = self.flags.clone();
+        let expected = self.launch_gpus.clone();
         let managed = self.managed();
         if managed.process.is_some() {
             // Production never stopped.
@@ -940,13 +1068,17 @@ impl ProbeHost for DaemonHost {
             {
                 eprintln!("quip: could not record that the engine was stopped: {error}");
             }
-            managed.show_next_capacity(&paths).await;
+            managed
+                .show_probe_capacity(&paths, expected.as_ref())
+                .await?;
             self.left_stopped = true;
             return Ok(());
         }
         if flags.skip_relaunch.load(Ordering::Acquire) {
-            managed.relaunch_pending = true;
-            managed.show_next_capacity(&paths).await;
+            managed
+                .show_probe_capacity(&paths, expected.as_ref())
+                .await?;
+            managed.relaunch_pending = Some(expected.map_or(Relaunch::Saved, Relaunch::Probe));
             self.left_stopped = true;
             return Ok(());
         }
@@ -954,10 +1086,35 @@ impl ProbeHost for DaemonHost {
         if let Some(script) = self.controller.probe_script.clone() {
             script.before_launch().await;
         }
-        self.managed()
-            .relaunch(&paths)
-            .await
-            .map_err(|error| error.to_string())
+        let managed = self.managed();
+        if let (EnginePlan::Llama(plan), Some(expected)) = (managed.plan.as_ref(), expected) {
+            let (config, engine) = plan
+                .start_on(&paths, false, Some(&expected))
+                .await
+                .map_err(|error| error.to_string())?;
+            managed.process = Some(ManagedEngine::Llama(Box::new(engine)));
+            managed.publish(&paths, config);
+            managed.relaunch_pending = None;
+            Ok(())
+        } else {
+            managed
+                .relaunch(&paths)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    async fn restore_production(&mut self) -> Result<(), String> {
+        // A failed apply has already rolled back the receipt. Cancellation
+        // and dry runs also bring back the last ordinary generation.
+        if let Some(previous) = self.previous_gpus.take() {
+            self.launch_gpus = Some(previous);
+        } else if let Some(snapshot) = self.launch_gpus.as_mut() {
+            // No generation was running. Preview the restored receipt
+            // against the latest saved choice while still inhibited.
+            snapshot.probe_receipt = None;
+        }
+        self.launch_production().await
     }
 
     async fn reopen(&mut self) {

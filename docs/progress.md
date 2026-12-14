@@ -2158,3 +2158,29 @@ longer input slowed as the model read it. Quip now compares the time per
 token across two parts of a long prompt. It limits the adjustment to
 50% above the estimate from the average rate. Those hardware timings
 precede the adjustment.
+
+## Switching GPUs on Linux
+
+The GPU picker in `/settings` shows what is running and what a change
+will use. Quip waits for active requests before switching. A waiting
+request can use the newly selected GPUs without losing its place.
+An unsuccessful launch triggers a return to the previous GPUs unless
+the operator has stopped the engine.
+
+Isolated tests cover device selection with a missing or unsuitable card,
+saving a choice while another editor changes the file, a forced stop during
+a switch or recovery, and the order of requests during a dedicated 1M
+chat.
+
+On December 14, 2026, a private installation of `7361d412` on two RTX
+4090s switched a waiting chat to the first GPU while a separate process
+kept memory reserved on the second. The wait cleared in 0.97 seconds.
+The first GPU had a worker after 1.89 seconds and the same turn finished
+after 4.89 seconds. All 36 engine status checks answered within 34 ms.
+
+Switching between one and two GPUs while idle took 1.52 to 2.90 seconds.
+The terminal picker refused to deselect the last GPU and let the user
+cancel a change to an unmeasured set. A selection with only a missing
+GPU failed. A mixed selection used the available card and reported the
+missing one in settings and `quip doctor`. Quip restored the measured
+180,224-token and 925,696-token profiles without another probe.

@@ -372,7 +372,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when the saved settings stay on managed oMLX | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in the oMLX engine](#installed-models-in-the-omlx-engine) |
 | `next_daemon_start` | `[execution]` (with `execution.model` on every other engine, or when the engine changes), `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
@@ -1317,10 +1317,11 @@ removes the table. `quip settings set` changes every key:
   such as `["GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591"]`, which need not be
   installed now. A file with an empty list, an entry that is not such a
   UUID, a repeated entry or more than 16 entries is refused with a message
-  that names the key and never the value. Each engine launch reads it, so a
-  change applies at the next engine start, `quip engine restart` or a
-  probe's relaunch, without a daemon restart. If the settings file cannot be
-  read at a launch, the engine keeps the choice it read last and logs
+  that names the key and never the value. After you save a change, the
+  daemon switches GPUs when the engine is idle. Active requests finish on
+  the current GPUs. If the engine is stopped, the next start uses the saved
+  choice. If the settings file cannot be read at launch, the engine keeps
+  the choice it read last and logs
   `capacity.gpus could not be read (…); the engine keeps the previous GPU
   choice.` The model is split by layers across every chosen GPU that can
   run it, in CUDA order (qualified models first, then each by ascending
@@ -1353,6 +1354,21 @@ removes the table. `quip settings set` changes every key:
   it runs at until a probe measures the choice, whether the choice names
   every listed GPU, so a GPU added later is left out, and which chosen GPUs
   the driver does not list.
+
+On x86-64 Linux with managed llama.cpp, open `/settings` and select GPUs.
+The page lists the GPUs the driver reports and explains why each unavailable
+GPU cannot run the model. Use Space or the selection key to toggle a GPU.
+Keep at least one usable GPU checked. The note below the list tells you
+whether a GPU added later will join automatically. When you leave the page
+with an unmeasured choice, you can apply it and measure the context,
+apply it without a probe, or cancel the change.
+
+For a switch in progress, `quip engine status` reports the current GPUs in
+`gpus` and the saved choice and reason for waiting in `next_gpus`. If a
+launch fails, Quip tries to restore the previous GPUs. Check
+`gpu_switch_error` for the outcome before retrying. A successful switch
+uses the measurements for the selected GPUs, with the same fallback rules
+as an engine start.
 
 The daemon keeps the engine's capacity health in
 `capacity/health-<backend>-<model>.json`, for the receipt the engine runs

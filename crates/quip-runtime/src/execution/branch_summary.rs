@@ -369,123 +369,131 @@ impl Supervisor {
         let candidate = request.clone();
         let kind = request.span_kind();
         let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
-            // Summaries respect the generation's and the chat's own context
-            // ceilings, like its turns.
-            let base = policy;
-            let (limit, ceiling) = inference
-                .context_ceilings(session)
-                .await
-                .map_err(store_error)?;
-            let (maximum, policy) = base
-                .with_ceilings(Some(limit), Some(ceiling))
-                .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
-            let source = tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
-                result = load_source(&journal, &candidate, &options, policy) => result?,
-            };
-            if let SummarySource::Unchanged(result) = source {
-                return Ok(result);
-            }
-            let route = tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(summary_cancelled()),
-                route = inference.route(session, None, private) => match route.map_err(store_error)? {
-                    Routing::Ready(route) => *route,
-                    Routing::Blocked(reason) => return Err(protocol(ErrorCode::Busy, reason)),
-                },
-            };
-            // An external model's route carries its own policy (EP §5.7),
-            // and its shortfall names one of its model's context choices.
-            let routed = route.policy.is_some();
-            let (maximum, policy) = match route.policy {
-                Some(mut routed) => {
-                    routed.replay_thinking = policy.replay_thinking;
-                    (maximum, routed)
+            let mut priority = None;
+            loop {
+                // Summaries respect the generation's and the chat's own context
+                // ceilings, like its turns.
+                let base = policy;
+                let (limit, ceiling) = inference
+                    .context_ceilings(session)
+                    .await
+                    .map_err(store_error)?;
+                let (maximum, policy) = base
+                    .with_ceilings(Some(limit), Some(ceiling))
+                    .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
+                let source = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
+                    result = load_source(&journal, &candidate, &options, policy) => result?,
+                };
+                if let SummarySource::Unchanged(result) = source {
+                    return Ok(result);
                 }
-                // An engine restart since the ceilings were read can route
-                // to a generation with another limit; its requests follow
-                // that one.
-                None => base
-                    .with_ceilings(route.context_limit, route.context_tokens)
-                    .unwrap_or((maximum, policy)),
-            };
-            let model = route
-                .model
-                .unwrap_or_else(|| route.provider.model().to_owned());
-            let (provider, estimator, larger_policies, permit, gate, revoked, _assignment) = (
-                route.provider,
-                route.estimator,
-                route.larger_policies,
-                route.permit,
-                route.gate,
-                route.revoked,
-                route.assignment,
-            );
-            // A large system prompt is counted as the chat's turn counts it.
-            let mut count_options = options.clone();
-            count_options.reasoning = route.reasoning;
-            count_options.max_output_tokens =
-                Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-            let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
-                if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
-            })?;
-            // A turn queued for the same slots counts this summary among
-            // the work ahead of it while it waits.
-            let place = quip_agent::executor::queue_place(&permit);
-            let _permit = tokio::select! {
-                biased;
-                _ = token.cancelled() => return Err(summary_cancelled()),
-                _ = revoked.cancelled() => return Err(engine_disabled()),
-                result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
-            };
-            drop(place);
-            if let Some(gate) = gate {
-                tokio::select! {
+                let route = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(summary_cancelled()),
+                    route = inference.route(session, None, private) => match route.map_err(store_error)? {
+                        Routing::Ready(route) => *route,
+                        Routing::Blocked(reason) => return Err(protocol(ErrorCode::Busy, reason)),
+                    },
+                };
+                drop(priority.take());
+                // An external model's route carries its own policy (EP §5.7),
+                // and its shortfall names one of its model's context choices.
+                let routed = route.policy.is_some();
+                let (maximum, policy) = match route.policy {
+                    Some(mut routed) => {
+                        routed.replay_thinking = policy.replay_thinking;
+                        (maximum, routed)
+                    }
+                    // An engine restart since the ceilings were read can route
+                    // to a generation with another limit; its requests follow
+                    // that one.
+                    None => base
+                        .with_ceilings(route.context_limit, route.context_tokens)
+                        .unwrap_or((maximum, policy)),
+                };
+                let model = route
+                    .model
+                    .unwrap_or_else(|| route.provider.model().to_owned());
+                let (provider, estimator, larger_policies, permit, gate, revoked, _assignment) = (
+                    route.provider,
+                    route.estimator,
+                    route.larger_policies,
+                    route.permit,
+                    route.gate,
+                    route.revoked,
+                    route.assignment,
+                );
+                // A large system prompt is counted as the chat's turn counts it.
+                let mut count_options = options.clone();
+                count_options.reasoning = route.reasoning;
+                count_options.max_output_tokens =
+                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
+                    if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
+                })?;
+                // A turn queued for the same slots counts this summary among
+                // the work ahead of it while it waits.
+                let place = quip_agent::executor::queue_place(&permit);
+                let _permit = tokio::select! {
                     biased;
                     _ = token.cancelled() => return Err(summary_cancelled()),
                     _ = revoked.cancelled() => return Err(engine_disabled()),
-                    result = gate.check_dispatch() => result.map_err(|message| protocol(ErrorCode::Busy, message))?,
+                    result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
+                };
+                drop(place);
+                if let Some(gate) = gate {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(summary_cancelled()),
+                        _ = revoked.cancelled() => return Err(engine_disabled()),
+                        ticket = gate.reroute() => {
+                            priority = Some(ticket);
+                            continue;
+                        }
+                        result = gate.check_dispatch() => result.map_err(|message| protocol(ErrorCode::Busy, message))?,
+                    }
                 }
+                let summarization_cancel = compaction::Cancellation::default();
+                let marks = security().marks();
+                let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
+                let estimator = estimator
+                    .as_deref()
+                    .unwrap_or(LocalEstimator::for_policy(policy));
+                let costs = CompactionCosts {
+                    maximum,
+                    larger_policies: routed.then_some(larger_policies.as_slice()),
+                    block_images,
+                    count: SystemCount {
+                        cache: &system_tokens,
+                        provider: &provider,
+                        model: &model,
+                        options: &count_options,
+                        blobs: &blobs,
+                    },
+                };
+                let summary = summarize_source(
+                    source,
+                    &blobs,
+                    (policy, estimator),
+                    candidate.instructions().0,
+                    &mut summarizer,
+                    &summarization_cancel,
+                    costs,
+                );
+                tokio::pin!(summary);
+                let result = tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        summarization_cancel.cancel();
+                        summary.await
+                    },
+                    _ = revoked.cancelled() => return Err(engine_disabled()),
+                    result = &mut summary => result,
+                };
+                return result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
             }
-            let summarization_cancel = compaction::Cancellation::default();
-            let marks = security().marks();
-            let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
-            let estimator = estimator
-                .as_deref()
-                .unwrap_or(LocalEstimator::for_policy(policy));
-            let costs = CompactionCosts {
-                maximum,
-                larger_policies: routed.then_some(larger_policies.as_slice()),
-                block_images,
-                count: SystemCount {
-                    cache: &system_tokens,
-                    provider: &provider,
-                    model: &model,
-                    options: &count_options,
-                    blobs: &blobs,
-                },
-            };
-            let summary = summarize_source(
-                source,
-                &blobs,
-                (policy, estimator),
-                candidate.instructions().0,
-                &mut summarizer,
-                &summarization_cancel,
-                costs,
-            );
-            tokio::pin!(summary);
-            let result = tokio::select! {
-                biased;
-                _ = token.cancelled() => {
-                    summarization_cancel.cancel();
-                    summary.await
-                },
-                _ = revoked.cancelled() => return Err(engine_disabled()),
-                result = &mut summary => result,
-            };
-            result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
         }));
         if let Some(chat) = &ephemeral {
             chat.set_active(true);

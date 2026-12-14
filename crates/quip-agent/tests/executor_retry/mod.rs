@@ -240,6 +240,33 @@ impl InferenceRouter for ScriptedRouter {
 }
 
 #[tokio::test]
+async fn a_gpu_reroute_releases_admission_and_sends_the_request_once() {
+    let server = FakeServer::start(vec![answer("Ready.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let probe = Arc::new(InferenceProbe::default());
+    probe.reroute_once.notify_one();
+    let mut router = ScriptedRouter::new(&fixture, []);
+    router.gate = Some(probe.clone());
+    let router = Arc::new(router);
+    let permits = router.permit.available_permits();
+    fixture.executor.inference_router = Some(router.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(router.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(router.assignments.load(Ordering::SeqCst), 0);
+    assert_eq!(router.permit.available_permits(), permits);
+    assert_eq!(probe.active.load(Ordering::SeqCst), 0);
+    assert!(clock.delays().is_empty());
+    assert_eq!(fixture.saved_run().model_retry, None);
+    assert_eq!(answers(&fixture, "Ready."), 1);
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_transient_failure_is_retried_after_its_delay_with_the_same_request() {
     let server = FakeServer::start(vec![unavailable(), answer("Recovered.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());

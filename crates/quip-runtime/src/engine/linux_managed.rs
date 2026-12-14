@@ -59,16 +59,18 @@ const ENVIRONMENTS: &str = "llama-environments";
 /// why; one that is missing keeps it quietly.
 pub(crate) struct GpuChoiceReader {
     store: Option<SettingsStore>,
-    last: Mutex<GpuChoice>,
+    last: Mutex<(GpuChoice, bool)>,
+    inventory: Mutex<Option<Arc<DetectedGpus>>>,
 }
 
 impl GpuChoiceReader {
     /// A reader of the settings in `store`, which starts from `initial`, the
     /// choice the daemon started with.
-    fn new(store: Option<SettingsStore>, initial: GpuChoice) -> Self {
+    pub(super) fn new(store: Option<SettingsStore>, initial: GpuChoice) -> Self {
         Self {
             store,
-            last: Mutex::new(initial),
+            last: Mutex::new((initial, false)),
+            inventory: Mutex::default(),
         }
     }
 
@@ -78,15 +80,19 @@ impl GpuChoiceReader {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(store) = &self.store {
             match store.load_cached() {
-                Ok(snapshot) => *last = snapshot.settings.capacity.gpus.clone(),
+                Ok(snapshot) => *last = (snapshot.settings.capacity.gpus.clone(), false),
                 Err(SettingsError::Missing) => {}
-                Err(error) => eprintln!(
-                    "quip: capacity.gpus could not be read ({error}); the engine keeps the \
-                     previous GPU choice."
-                ),
+                Err(_) if last.1 => {}
+                Err(error) => {
+                    last.1 = true;
+                    eprintln!(
+                        "quip: capacity.gpus could not be read ({error}); the engine keeps the \
+                         previous GPU choice."
+                    );
+                }
             }
         }
-        last.clone()
+        last.0.clone()
     }
 }
 
@@ -136,6 +142,52 @@ fn read_launch_gpus(
         .ok()
         .map(Arc::new);
     LaunchGpus { host, reading }
+}
+
+/// The actual launch, including a one-card host whose receipt omits UUIDs.
+#[derive(Clone, Debug)]
+pub(super) struct LaunchedGpus {
+    pub choice: GpuChoice,
+    pub used: Vec<String>,
+    pub labels: Vec<String>,
+    pub multiple: bool,
+    pub profile: Option<String>,
+    /// Only an applying probe requires a specific receipt. Its digest
+    /// covers the measured profile, including the host fingerprint.
+    pub probe_receipt: Option<String>,
+    /// Set only on an actual launch. A candidate has no measured limits yet.
+    pub limit: Option<u64>,
+}
+
+impl LaunchedGpus {
+    pub(super) fn selected(reading: &DetectedGpus) -> Self {
+        let labels = reading
+            .selection
+            .launched()
+            .iter()
+            .map(|gpu| gpu.label())
+            .collect();
+        Self {
+            choice: reading.choice.clone(),
+            used: reading.facts().used,
+            labels,
+            multiple: reading.selection.listed > 1,
+            profile: None,
+            probe_receipt: None,
+            limit: None,
+        }
+    }
+
+    fn check_measurement(&self, applied: Option<&AppliedCapacity>) -> RuntimeResult<()> {
+        if let Some(expected) = self.probe_receipt.as_deref()
+            && applied.and_then(|record| record.receipt_digest.as_deref()) != Some(expected)
+        {
+            return Err(super::state_error(
+                "the host, model or measurement changed during the probe. Run `quip probe` again",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub struct ManagedLlamaPlan {
@@ -295,21 +347,53 @@ impl ManagedLlamaPlan {
     /// cache. Each launch, probe and capacity resolution reads them once,
     /// so the receipt it keys names the GPU its router loads on.
     pub(crate) async fn read_gpus(&self) -> LaunchGpus {
-        let (state, host, inventory, options, choice) = (
+        self.read_choice(self.saved_choice()).await
+    }
+
+    pub(super) fn saved_choice(&self) -> GpuChoice {
+        self.gpu_choice.read()
+    }
+
+    /// Status while inhibited uses the last actual inventory only.
+    pub(super) fn cached_choice(&self, choice: &GpuChoice) -> Option<DetectedGpus> {
+        let mut read = self
+            .gpu_choice
+            .inventory
+            .lock()
+            .expect("GPU inventory")
+            .as_deref()?
+            .clone();
+        read.selection = crate::capacity::host::LLAMA_GPU.select_all(
+            &read.devices,
+            read.details.as_deref(),
+            self.gpu_options(),
+            choice,
+        );
+        read.choice = choice.clone();
+        Some(read)
+    }
+
+    pub(super) async fn read_choice(&self, choice: GpuChoice) -> LaunchGpus {
+        let (state, host, inventory, options) = (
             self.state_dir.clone(),
             self.host.clone(),
             self.inventory.clone(),
             self.gpu_options(),
-            self.gpu_choice.read(),
         );
-        tokio::task::spawn_blocking(move || {
+        let gpus = tokio::task::spawn_blocking(move || {
             read_launch_gpus(&state, &host, &*inventory, options, &choice)
         })
         .await
         .unwrap_or_else(|_| LaunchGpus {
             host: (self.host)(),
             reading: None,
-        })
+        });
+        self.gpu_choice
+            .inventory
+            .lock()
+            .expect("GPU inventory")
+            .clone_from(&gpus.reading);
+        gpus
     }
 
     /// [`Self::read_gpus`] on this thread.
@@ -370,14 +454,37 @@ impl ManagedLlamaPlan {
     /// `state`, for the GPUs it uses, read now. Nothing is written.
     pub(crate) async fn next_capacity(&self, state: &Path) -> ContextCapacity {
         let gpus = self.read_gpus().await;
-        self.resolve_launch(state, self.tier, &gpus, false).0
+        self.resolve_launch(state, self.tier, &gpus).0
+    }
+
+    /// A stopped engine will use the latest saved choice. Only promise
+    /// this measurement on its next start if that same preview resolves it.
+    pub(super) async fn probe_preview(
+        &self,
+        state: &Path,
+        expected: &LaunchedGpus,
+    ) -> RuntimeResult<ContextCapacity> {
+        let gpus = self.read_gpus().await;
+        if expected.used.is_empty()
+            || gpus.reading.as_deref().is_none_or(|reading| {
+                reading.facts().used != expected.used || reading.choice != self.saved_choice()
+            })
+        {
+            return Err(super::state_error(
+                "the selected GPUs changed or are unavailable. Review the GPU selection in /settings",
+            ));
+        }
+        let weights = self.verified_weights().map_err(super::state_error)?;
+        let (capacity, applied, _) = self.resolve_launch(state, weights.tier, &gpus);
+        expected.check_measurement(applied.as_ref())?;
+        Ok(capacity)
     }
 
     /// [`Self::next_capacity`] on this thread.
     #[cfg(test)]
     pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
         let gpus = self.read_gpus_now();
-        self.resolve_launch(state, self.tier, &gpus, false).0
+        self.resolve_launch(state, self.tier, &gpus).0
     }
 
     /// The capacity a launch of `tier` on the host and GPUs of `gpus`
@@ -385,26 +492,26 @@ impl ManagedLlamaPlan {
     /// applying it from one reading of the receipt. A router runs one
     /// instance. Without a matching receipt, an earlier measurement
     /// restores or carries one over, or sets a provisional floor
-    /// ([`validations`]); with `launch`, the restored receipt is written
-    /// and the measurements are recorded, as the launch that uses them.
+    /// ([`validations`]). Commit the receipt only once the router starts.
     fn resolve_launch(
         &self,
         state: &Path,
         tier: GgufTier,
         gpus: &LaunchGpus,
-        launch: bool,
-    ) -> (ContextCapacity, Option<AppliedCapacity>) {
+    ) -> (
+        ContextCapacity,
+        Option<AppliedCapacity>,
+        Option<(CapacityTarget, validations::Earlier)>,
+    ) {
         let Some(target) = self.capacity_target_on(tier, &gpus.host, &gpus.facts()) else {
             return (
                 ContextCapacity::configured(u64::from(self.managed.configured_context_tokens())),
+                None,
                 None,
             );
         };
         let host_facts = gpus.host.fingerprint_facts();
         let earlier = validations::resolve(state, &target, &host_facts, target.lookup(state));
-        if launch {
-            validations::apply(state, &target, &host_facts, &earlier);
-        }
         let mut capacity = target.resolve_with_floor(earlier.lookup.clone(), earlier.floor);
         let mut applied = AppliedCapacity::new(
             &target.profile,
@@ -428,7 +535,7 @@ impl ManagedLlamaPlan {
                     .collect(),
             );
         }
-        (capacity, Some(applied))
+        (capacity, Some(applied), Some((target, earlier)))
     }
 
     /// The `ctx-size` and `predict` a generation with `capacity` launches
@@ -488,11 +595,25 @@ impl ManagedLlamaPlan {
         self.start_profile(paths, false).await
     }
 
-    pub(crate) async fn full_window_available(&self, state: &Path) -> bool {
+    pub(super) async fn full_window_available(
+        &self,
+        state: &Path,
+        expected: Option<&LaunchedGpus>,
+    ) -> bool {
         let Ok(weights) = self.verified_weights() else {
             return false;
         };
-        let gpus = self.read_gpus().await;
+        let gpus = match expected {
+            Some(ordinary) => self.read_choice(GpuChoice::listed(&ordinary.used)).await,
+            None => self.read_gpus().await,
+        };
+        if expected.is_some_and(|ordinary| {
+            gpus.reading
+                .as_deref()
+                .is_none_or(|read| read.facts().used != ordinary.used)
+        }) {
+            return false;
+        }
         self.full_window(state, weights.tier, &gpus).is_some()
     }
 
@@ -512,13 +633,25 @@ impl ManagedLlamaPlan {
         paths: &RuntimePaths,
         full: bool,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
+        self.start_on(paths, full, None).await
+    }
+
+    /// A switch pins the selected devices. A rollback also requires the
+    /// exact profile and resolved ceiling of the last ordinary launch.
+    pub(super) async fn start_on(
+        &self,
+        paths: &RuntimePaths,
+        full: bool,
+        expected: Option<&LaunchedGpus>,
+    ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
         #[cfg(test)]
         if let Some(launch) = self.launch.clone() {
             return self
-                .start_with(paths, full, move |config| launch(config))
+                .start_with(paths, full, expected, move |config| launch(config))
                 .await;
         }
-        self.start_with(paths, full, LlamaEngine::start).await
+        self.start_with(paths, full, expected, LlamaEngine::start)
+            .await
     }
 
     /// [`Self::start`], with `launch` starting the router from its staged
@@ -528,6 +661,7 @@ impl ManagedLlamaPlan {
         &self,
         paths: &RuntimePaths,
         full: bool,
+        expected: Option<&LaunchedGpus>,
         launch: impl FnOnce(LlamaConfig) -> Started,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)>
     where
@@ -546,18 +680,49 @@ impl ManagedLlamaPlan {
         // The capacity profile follows the verified tier, as the launched
         // files do, and the GPUs of one inventory reading, on every used
         // GPU of which the router loads.
-        let gpus = self.read_gpus().await;
+        let gpus = match expected {
+            Some(snapshot) if snapshot.limit.is_none() => {
+                self.read_choice(snapshot.choice.clone()).await
+            }
+            Some(snapshot) => self.read_choice(GpuChoice::listed(&snapshot.used)).await,
+            None => self.read_gpus().await,
+        };
+        let mut devices = gpus.reading.as_deref().map(LaunchedGpus::selected);
+        if let Some(snapshot) = expected {
+            let actual = devices
+                .as_mut()
+                .filter(|actual| !actual.used.is_empty() && actual.used == snapshot.used)
+                .ok_or_else(|| super::state_error("the selected GPUs are no longer available"))?;
+            actual.choice = snapshot.choice.clone();
+        }
         let validated = self.full_window(&paths.state, weights.tier, &gpus);
         let has_full_window = validated.is_some();
-        let (capacity, launched, cache) = if full {
+        let (capacity, launched, cache, resolution) = if full {
             let (capacity, cache) = validated.ok_or_else(|| super::state_error(
                 "The selected GPU or model has no matching 1M trial. Run quip probe --full-context."
             ))?;
-            (capacity, None, cache)
+            (capacity, None, cache, None)
         } else {
-            let (capacity, launched) = self.resolve_launch(&paths.state, weights.tier, &gpus, true);
-            (capacity, launched, KvCache::F16)
+            let (capacity, launched, resolution) =
+                self.resolve_launch(&paths.state, weights.tier, &gpus);
+            (capacity, launched, KvCache::F16, resolution)
         };
+        if let Some(snapshot) = expected.filter(|_| !full) {
+            snapshot.check_measurement(launched.as_ref())?;
+        }
+        if let Some(actual) = &mut devices {
+            actual.profile = resolution
+                .as_ref()
+                .map(|(target, _)| target.profile.digest());
+            actual.limit = Some(capacity.limit);
+            if let Some(snapshot) = expected.filter(|snapshot| !full && snapshot.limit.is_some())
+                && (snapshot.profile != actual.profile || snapshot.limit != actual.limit)
+            {
+                return Err(super::state_error(
+                    "the previous GPU profile or context capacity changed",
+                ));
+            }
+        }
         let mut router = self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
@@ -575,11 +740,20 @@ impl ManagedLlamaPlan {
         }
         let mut engine = launch(router).await.map_err(super::state_error)?;
         engine.store_lease = Some(lease);
+        engine.launched_on = devices;
         // The healthy router holds the lease, so no earlier router can still
         // use an earlier generation, and no probe can be running.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
         generations::remove_leftover_probes(&lease_dir, "llama.cpp");
         let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
+        if let Some((target, earlier)) = resolution {
+            validations::apply(
+                &paths.state,
+                &target,
+                &gpus.host.fingerprint_facts(),
+                &earlier,
+            );
+        }
         config.capacity = capacity;
         config.launched = launched;
         config.full_window = has_full_window;
@@ -1416,7 +1590,15 @@ mod tests {
         };
         let launch = |plan: &ManagedLlamaPlan| {
             let gpus = plan.read_gpus_now();
-            let (capacity, applied) = plan.resolve_launch(&plan.state_dir, plan.tier, &gpus, true);
+            let (capacity, applied, staged) =
+                plan.resolve_launch(&plan.state_dir, plan.tier, &gpus);
+            let (target, earlier) = staged.unwrap();
+            validations::apply(
+                &plan.state_dir,
+                &target,
+                &gpus.host.fingerprint_facts(),
+                &earlier,
+            );
             (capacity, applied.unwrap())
         };
         let root = tempfile::tempdir().unwrap();
@@ -1529,7 +1711,7 @@ mod tests {
     async fn staged_start(plan: &ManagedLlamaPlan, paths: &RuntimePaths) -> u32 {
         let mut staged = None;
         let started = plan
-            .start_with(paths, false, |config| {
+            .start_with(paths, false, None, |config| {
                 staged = Some(config.context_tokens);
                 async { Err(LlamaError::Invalid("the test starts no router")) }
             })
@@ -1538,19 +1720,17 @@ mod tests {
         staged.expect("the launch had its configuration")
     }
 
-    /// An engine start writes what the earlier measurements resolve, and
+    /// A failed launch cannot replace the last known good receipt and
     /// resolving the next start's capacity writes nothing. Adding a GPU to
-    /// a host measured on one records the stale receipt its floor comes
-    /// from, unchecking the new GPU writes the carried-over receipt, and
+    /// a host measured on one stages the stale receipt its floor comes
+    /// from, unchecking the new GPU stages the carried-over receipt, and
     /// after a probe of both, unchecking and checking again restores each
     /// receipt without a probe. The router is staged with each context.
     #[tokio::test]
-    async fn an_engine_start_writes_the_measurements_it_restores_or_carries_over() {
+    async fn a_failed_start_keeps_the_receipt_it_would_restore_or_carry_over() {
         use crate::capacity::{
-            ReceiptLookup,
             host::gpu::tests::{FIRST, SECOND},
-            read_receipt, receipt_path,
-            validations::{Stored, read_validations},
+            receipt_path,
         };
         let root = tempfile::tempdir().unwrap();
         let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
@@ -1558,13 +1738,6 @@ mod tests {
         let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
         let state = plan.state_dir.clone();
         let validations = state.join("capacity/llama.cpp-qwen4-abliterated.validations.json");
-        let stored = || match read_validations(&state, "llama.cpp", "qwen4-abliterated") {
-            Stored::Read(entries) => entries
-                .iter()
-                .map(|entry| entry.receipt())
-                .collect::<Vec<_>>(),
-            other => panic!("{other:?}"),
-        };
         // The receipt and validations files, which resolving the next
         // start's capacity leaves as they are.
         let records = |plan: &ManagedLlamaPlan| {
@@ -1578,61 +1751,30 @@ mod tests {
         };
         let resolves_without_writing = async |plan: &ManagedLlamaPlan, tokens| {
             let before = records(plan);
-            assert_eq!(plan.next_capacity(&state).await.limit, tokens);
+            assert_eq!(plan.next_capacity(&state).await.limit, u64::from(tokens));
             assert_eq!(records(plan), before);
         };
 
-        // One GPU, measured.
+        let checked = async |plan: &ManagedLlamaPlan, tokens| {
+            resolves_without_writing(plan, tokens).await;
+            let before = records(plan);
+            assert_eq!(staged_start(plan, &paths).await, tokens);
+            assert_eq!(records(plan), before);
+        };
         let plan = on_gpus(plan, &[FIRST]);
-        let single = measure_on(&plan, 184_320);
-        assert_eq!(staged_start(&plan, &paths).await, 184_320);
-        assert!(!validations.exists());
-
-        // The second card, both checked: the start floors from the stale
-        // receipt and records it, and writes no receipt.
+        measure_on(&plan, 184_320);
+        checked(&plan, 184_320).await;
         let plan = on_gpus(plan, &[FIRST, SECOND]);
-        resolves_without_writing(&plan, 184_320).await;
-        assert!(!validations.exists());
-        assert_eq!(staged_start(&plan, &paths).await, 184_320);
-        assert_eq!(stored(), std::slice::from_ref(&single));
-        assert!(matches!(next_receipt(&plan), ReceiptLookup::Stale { .. }));
-        assert_eq!(
-            read_receipt(&state, &single.profile),
-            ReceiptLookup::Matched(single.clone())
-        );
-
-        // The new card unchecked: the start writes the carried-over
-        // receipt.
+        checked(&plan, 184_320).await;
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
-        resolves_without_writing(&plan, 184_320).await;
-        assert!(matches!(next_receipt(&plan), ReceiptLookup::Stale { .. }));
-        assert_eq!(staged_start(&plan, &paths).await, 184_320);
-        assert_eq!(
-            current_method(&plan),
-            "fixture probe (carried over from the measurement of 2026-12-09; the host now lists \
-             more GPUs)"
-        );
-
-        // A probe of both, then each choice again restores its receipt.
+        checked(&plan, 184_320).await;
+        measure_on(&plan, 184_320);
         choose(&store, None);
-        let pair = measure_on(&plan, 765_952);
+        measure_on(&plan, 765_952);
         choose(&store, Some(&format!("[\"{FIRST}\"]")));
-        resolves_without_writing(&plan, 184_320).await;
-        assert!(matches!(next_receipt(&plan), ReceiptLookup::Stale { .. }));
-        assert_eq!(staged_start(&plan, &paths).await, 184_320);
-        assert_eq!(
-            current_method(&plan),
-            "fixture probe (restored from the measurement of 2026-12-09)"
-        );
+        checked(&plan, 184_320).await;
         choose(&store, None);
-        resolves_without_writing(&plan, 765_952).await;
-        assert!(matches!(next_receipt(&plan), ReceiptLookup::Stale { .. }));
-        assert_eq!(staged_start(&plan, &paths).await, 765_952);
-        assert_eq!(
-            current_method(&plan),
-            "fixture probe (restored from the measurement of 2026-12-09)"
-        );
-        assert_eq!(stored()[0].context_tokens, pair.context_tokens);
+        checked(&plan, 765_952).await;
     }
 
     /// Save a measurement of `tokens` for `plan`'s profile on this host.
@@ -1666,7 +1808,7 @@ mod tests {
             starts += 1;
             let runtime = private(root.path().join(format!("router-{starts}")));
             let (mut config, mut engine) = plan
-                .start_with(&paths, false, |config| {
+                .start_with(&paths, false, None, |config| {
                     super::super::llama::tests::linux::launch_fixture_router(config, runtime)
                 })
                 .await
@@ -1928,7 +2070,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(probe.directory()).unwrap().count(), 1);
         let production = private(root.path().join("production router"));
         assert!(
-            plan.start_with(&paths, false, |config| launch_fixture_router(
+            plan.start_with(&paths, false, None, |config| launch_fixture_router(
                 config, production
             ))
             .await

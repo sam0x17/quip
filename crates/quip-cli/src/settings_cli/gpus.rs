@@ -218,8 +218,7 @@ pub(crate) fn engine_note(
     host: &HostFacts,
 ) -> String {
     let engine = &choice.label;
-    let mut note =
-        format!("{KEY}: the engine uses {engine} from its next start or quip engine restart");
+    let mut note = format!("{KEY}: the engine switches to {engine} when it is next idle");
     if let Some(target) =
         CapacityTarget::for_installation_on(settings, &paths.config, host, &choice.gpus)
     {

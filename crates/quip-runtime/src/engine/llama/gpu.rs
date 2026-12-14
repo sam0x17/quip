@@ -87,18 +87,6 @@ impl DeviceState {
         HostFact::gpu_short_label(self.index, &self.uuid)
     }
 
-    /// How `quip settings set capacity.gpus` takes the GPU: its index, or
-    /// the start of its UUID, such as `GPU-f3a81c52`, when the index is
-    /// unknown.
-    fn setting(&self) -> String {
-        match self.index {
-            Some(index) => index.to_string(),
-            None => HostFact::short_gpu_uuid(&self.uuid)
-                .trim_end_matches('…')
-                .to_owned(),
-        }
-    }
-
     /// The VRAM of the router's worker with this PID on this GPU, in MiB.
     pub fn worker_mib(&self, pid: u32) -> Option<u64> {
         self.owned
@@ -572,24 +560,15 @@ fn split(devices: &[DeviceState], need: Option<&LoadNeed>) -> Admission {
         return Admission::Admit;
     }
     let mut message = sentences.join(" ");
-    let kept: Vec<String> = devices
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !held.contains(index))
-        .map(|(_, device)| device.setting())
-        .collect();
-    // The engine cannot run without every GPU, so only a GPU that leaves
-    // another behind has a way around it.
-    if !kept.is_empty() {
+    if held.len() < devices.len() {
         let without: Vec<String> = held
             .iter()
             .map(|&index| devices[index].short_label())
             .collect();
         message.push_str(&format!(
-            " To run without {}, run quip settings set capacity.gpus {}, then quip engine \
-             restart --force, which ends this turn.",
+            " To run without {}, uncheck {} in /settings → GPUs. This turn then continues on the remaining GPUs.",
             and_list(&without),
-            kept.join(",")
+            if without.len() == 1 { "it" } else { "them" }
         ));
     }
     Admission::Wait(message)
@@ -1346,8 +1325,7 @@ mod tests {
         }
     }
 
-    const REMEDY_0: &str = " To run without GPU 1, run quip settings set capacity.gpus 0, then \
-                            quip engine restart --force, which ends this turn.";
+    const REMEDY_0: &str = " To run without GPU 1, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs.";
 
     /// Each GPU of a split is judged on its own: its free memory against
     /// its share's need, and other compute jobs on it. The wait names the
@@ -1399,8 +1377,7 @@ mod tests {
             split_wait(&exiting, Some(&measured)),
             "GPU 0 (GPU-00000001…) has 1,200 MiB free; its share of the 933,888-token context \
              needs 24,012 MiB. The previous llama.cpp worker still holds 22,900 MiB on GPU 0. To \
-             run without GPU 0, run quip settings set capacity.gpus 1, then quip engine restart \
-             --force, which ends this turn."
+             run without GPU 0, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs."
         );
         // A build without an estimate needs each GPU's weights, the
         // projector on the first, before the context.
@@ -1410,8 +1387,7 @@ mod tests {
             "GPU 0 (GPU-00000001…) has 10,000 MiB free; its share of the weights and projector \
              needs at least 10,516 MiB before the 933,888-token context. No compute process \
              accounts for the memory in use on GPU 0: it is non-compute GPU memory use (display \
-             or graphics). To run without GPU 0, run quip settings set capacity.gpus 1, then \
-             quip engine restart --force, which ends this turn."
+             or graphics). To run without GPU 0, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs."
         );
         assert!(
             split_wait(&split_reading(&[24_066, 9_000]), Some(&lower)).starts_with(
@@ -1470,14 +1446,11 @@ mod tests {
         let mut three = split_reading(&[24_066, 24_210, 24_210]);
         three.devices[1].foreign = vec![python.clone()];
         assert!(split_wait(&three, None).ends_with(
-            " To run without GPU 1, run quip settings set capacity.gpus 0,2, then quip engine \
-                 restart --force, which ends this turn."
+            " To run without GPU 1, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs."
         ));
         three.devices[2].foreign = vec![python.clone()];
         assert!(split_wait(&three, None).ends_with(
-            " Process 812345 (python3) uses 14,210 MiB on GPU 2. To run without GPU 1 and GPU 2, \
-             run quip settings set capacity.gpus 0, then quip engine restart --force, which ends \
-             this turn."
+            " Process 812345 (python3) uses 14,210 MiB on GPU 2. To run without GPU 1 and GPU 2, uncheck them in /settings → GPUs. This turn then continues on the remaining GPUs."
         ));
 
         let mut unindexed = busy.clone();
@@ -1487,8 +1460,7 @@ mod tests {
         assert_eq!(
             split_wait(&unindexed, None),
             "Another compute job is using GPU-00000002…. Process 812345 (python3) uses 14,210 \
-             MiB on GPU-00000002…. To run without GPU-00000002…, run quip settings set \
-             capacity.gpus GPU-00000001, then quip engine restart --force, which ends this turn."
+             MiB on GPU-00000002…. To run without GPU-00000002…, uncheck it in /settings → GPUs. This turn then continues on the remaining GPUs."
         );
     }
 

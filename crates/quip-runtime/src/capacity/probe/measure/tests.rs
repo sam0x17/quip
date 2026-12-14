@@ -1,6 +1,8 @@
 //! Probe runs through the controller against simulated probe engines,
 //! samplers and production, on a manual clock.
 
+mod status;
+
 use super::*;
 use crate::capacity::{
     AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProfile, CapacityReceipt,

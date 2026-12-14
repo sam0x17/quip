@@ -7,7 +7,7 @@
 
 use super::{EditSession, current_profile, deferred, draft, settings_applied};
 use quip_runtime::{
-    ApplyClass, Settings, SettingsSnapshot,
+    ApplyClass, Settings, SettingsSnapshot, SettingsStamp,
     settings::{
         SettingsChange,
         apply::{applies_live, changes},
@@ -60,7 +60,12 @@ impl From<&str> for Unapplied {
 const DEFAULT_MODEL_SAVED: &str = " A chat without a model of its own moves to the new default \
      once the engine serves it; a chat that chose a model keeps it.";
 
-pub(super) type RestFuture<'a> = Pin<Box<dyn Future<Output = Result<Rest, Unapplied>> + Send + 'a>>;
+/// Pair each outcome with the exact revision this save wrote or applied.
+/// A partial save or an unverified service activation cannot authorize a probe.
+pub(super) type Saved<T> = (T, Option<SettingsStamp>);
+
+pub(super) type RestFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Saved<Rest>, Unapplied>> + Send + 'a>>;
 
 impl EditSession {
     /// Saves `candidate`, the edited settings. The changes the daemon reads
@@ -73,7 +78,7 @@ impl EditSession {
         candidate: Option<Settings>,
         control: &'a SaveControl,
         rest: impl FnOnce(&'a Self, Option<Settings>, &'a SaveControl) -> RestFuture<'a>,
-    ) -> Result<Applied, String> {
+    ) -> Result<Saved<Applied>, String> {
         let (_, baseline) = self.baseline();
         let Some(candidate) = candidate else {
             return whole(rest(self, None, control).await);
@@ -130,7 +135,7 @@ impl EditSession {
             };
             if let Some(message) = message {
                 control.begin_apply()?;
-                self.save_live(&baseline, &candidate).await?;
+                let stamp = self.save_live(&baseline, &candidate).await?.stamp;
                 // A daemon from before the default model applied at the next
                 // turn lists it as waiting for a restart, which the rest
                 // applies as before.
@@ -146,11 +151,14 @@ impl EditSession {
                 } else {
                     None
                 };
-                return Ok(Applied {
-                    message,
-                    profile,
-                    retry: None,
-                });
+                return Ok((
+                    Applied {
+                        message,
+                        profile,
+                        retry: None,
+                    },
+                    Some(stamp),
+                ));
             }
         }
         let applied: Vec<SettingsChange> =
@@ -183,11 +191,15 @@ impl EditSession {
             Ok(rest_settings) => rest(self, Some(rest_settings), control).await,
             Err(error) => Err(Unapplied::Failed(error.to_string())),
         };
+        let (result, stamp) = match result {
+            Ok((rest, stamp)) => (Ok(rest), stamp),
+            Err(error) => (Err(error), None),
+        };
         let mut applied = summary.with_rest(result, model, &saved);
         if refresh && applied.profile.is_none() {
             applied.profile = current_profile(&self.paths).await;
         }
-        Ok(applied)
+        Ok((applied, stamp))
     }
 
     /// Writes the changes `edited` makes to `baseline` onto the current
@@ -214,25 +226,28 @@ impl EditSession {
 
 /// The messages of a save with no live part, or with its live part saved
 /// together with the rest.
-fn whole(result: Result<Rest, Unapplied>) -> Result<Applied, String> {
-    let message = match result {
-        Ok(Rest::Applied(profile, note)) => return Ok(settings_applied(profile, note)),
-        Ok(Rest::ForegroundRestart) => {
+fn whole(result: Result<Saved<Rest>, Unapplied>) -> Result<Saved<Applied>, String> {
+    let (rest, stamp) = result.map_err(|error| match error {
+        Unapplied::Busy => deferred(None),
+        Unapplied::GpuWait(wait) => deferred(Some(&wait)),
+        Unapplied::Staging => "Settings application deferred. Wait for the running setup or model download, then retry.".into(),
+        Unapplied::Failed(error) => error,
+    })?;
+    let message = match rest {
+        Rest::Applied(profile, note) => return Ok((settings_applied(profile, note), stamp)),
+        Rest::ForegroundRestart => {
             "Settings saved. Restart the foreground daemon to apply them.".into()
         }
-        Ok(Rest::Pending(error)) => format!("Settings saved. Application pending. {error}"),
-        Err(Unapplied::Busy) => return Err(deferred(None)),
-        Err(Unapplied::GpuWait(wait)) => return Err(deferred(Some(&wait))),
-        Err(Unapplied::Staging) => {
-            return Err("Settings application deferred. Wait for the running setup or model download, then retry.".into());
-        }
-        Err(Unapplied::Failed(error)) => return Err(error),
+        Rest::Pending(error) => format!("Settings saved. Application pending. {error}"),
     };
-    Ok(Applied {
-        message,
-        profile: None,
-        retry: None,
-    })
+    Ok((
+        Applied {
+            message,
+            profile: None,
+            retry: None,
+        },
+        stamp,
+    ))
 }
 
 /// The live settings a save changes, for its messages.
