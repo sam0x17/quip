@@ -8,7 +8,17 @@
 //! in `/settings` on that level. Enter on a curated model that is not
 //! installed opens the install screens of [`install`].
 
-use super::{App, input::dialog_key, keys, probe::compaction_trigger, render::format_tokens};
+use super::{App, input::dialog_key, probe::compaction_trigger, render::format_tokens};
+use crate::keymap::{
+    Action as KeyAction,
+    Action::{
+        AppModelCycleForward, AppModelsClearAll, AppModelsEnableAll, AppModelsReorderDown,
+        AppModelsReorderUp, AppModelsSave, AppModelsToggleProvider, AppThinkingCycle,
+        AppThinkingSave, TuiSelectCancel, TuiSelectConfirm, TuiSelectDown, TuiSelectPageDown,
+        TuiSelectPageUp, TuiSelectUp,
+    },
+    Keymap, order,
+};
 use crate::{
     editor::Editor,
     network::Action,
@@ -878,9 +888,10 @@ impl App {
             if change.is_some() && revised && self.models.modal.is_some() {
                 // Another client saved first. Keep the drafts so the user can
                 // review the refreshed values and apply again.
-                self.status =
-                    "Chat model settings changed in another client. Review and press Enter to apply."
-                        .into();
+                self.status = match self.keymap.display(TuiSelectConfirm) {
+                    "" => "Chat model settings changed in another client. No confirmation key is bound.".into(),
+                    key => format!("Chat model settings changed in another client. Review and press {key} to apply."),
+                };
             } else if change.is_some() || self.models.requested.take().is_some() {
                 self.status = safe_text(&error);
             }
@@ -992,7 +1003,13 @@ impl App {
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
         let panel = matches!(modal.mode, Mode::Panel(_));
-        match modal.key(key, state, self.models.saving, self.models.probing) {
+        match modal.key(
+            key,
+            state,
+            self.models.saving,
+            self.models.probing,
+            &self.keymap,
+        ) {
             Effect::Stay => {}
             Effect::Probe => self.open_probe_plan(actions),
             Effect::Close => {
@@ -1033,6 +1050,7 @@ impl App {
             height,
             self.models.probing,
             self.models.memory,
+            &self.keymap,
         ))
     }
 
@@ -1597,11 +1615,14 @@ impl Modal {
         state: &ChatModelState,
         saving: bool,
         probing: bool,
+        keymap: &Keymap,
     ) -> Effect {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
-            if matches!(self.mode, Mode::Scope { .. }) && ctrl && !self.search.is_empty() {
+        let selection = keymap.first_match(order::SELECT, &key);
+        if selection == Some(TuiSelectCancel) {
+            if matches!(self.mode, Mode::Scope { .. })
+                && keymap.matches(crate::keymap::Action::AppClear, &key)
+                && !self.search.is_empty()
+            {
                 self.search.clear();
                 self.search_changed(state);
                 return Effect::Stay;
@@ -1612,29 +1633,32 @@ impl Modal {
             return Effect::Stay;
         }
         if matches!(self.mode, Mode::Panel(_)) {
-            return self.panel_key(key, state, probing);
+            return self.panel_key(key, state, probing, keymap);
         }
         let items = self.items(state);
         let count = items.len();
         let selected = self.selected.min(count.saturating_sub(1));
-        match key.code {
-            KeyCode::Up | KeyCode::Down if !alt && !ctrl && count > 0 => {
-                self.selected = if key.code == KeyCode::Up {
+        match selection {
+            Some(direction @ (TuiSelectUp | TuiSelectDown)) if count > 0 => {
+                self.selected = if direction == TuiSelectUp {
                     (selected + count - 1) % count
                 } else {
                     (selected + 1) % count
                 };
                 return Effect::Stay;
             }
-            KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
-                self.selected = page(selected, count, key.code == KeyCode::PageUp);
+            Some(direction @ (TuiSelectPageUp | TuiSelectPageDown)) if count > 0 => {
+                self.selected = page(selected, count, direction == TuiSelectPageUp);
                 return Effect::Stay;
             }
             _ => {}
         }
-        // `app.thinking.save` (keys::THINKING_SAVE) sets the chat's level and
+        // `app.thinking.save` sets the chat's level and
         // opens the default level for new chats in `/settings` on it.
-        if matches!(self.mode, Mode::Thinking) && ctrl && !alt && key.code == KeyCode::Char('s') {
+        if matches!(self.mode, Mode::Thinking)
+            && selection.is_none()
+            && keymap.matches(AppThinkingSave, &key)
+        {
             return match items.get(selected).and_then(Item::change) {
                 Some(
                     change @ (ChatModelChange::Thinking(_) | ChatModelChange::Effort(Some(_))),
@@ -1642,8 +1666,14 @@ impl Modal {
                 _ => Effect::Stay,
             };
         }
+        // Scope edits are saved individually. Save closes the editor once
+        // the current change has been acknowledged.
+        let action = selection.or_else(|| keymap.first_match(order::SCOPE, &key));
+        if matches!(self.mode, Mode::Scope { .. }) && action == Some(AppModelsSave) {
+            return Effect::Close;
+        }
         if let Mode::Scope { enabled } = &mut self.mode
-            && let Some(change) = edit_scope(enabled, state, &items, selected, key)
+            && let Some(change) = edit_scope(enabled, state, &items, selected, action)
         {
             if let Some(selected_id) = items.get(selected).and_then(model_id) {
                 let reordered = self.items(state);
@@ -1654,7 +1684,7 @@ impl Modal {
             }
             return change.map_or(Effect::Stay, Effect::Change);
         }
-        if key.code == KeyCode::Enter {
+        if selection == Some(TuiSelectConfirm) {
             return if matches!(self.mode, Mode::Scope { .. }) {
                 Effect::Stay
             } else {
@@ -1668,22 +1698,36 @@ impl Modal {
                     .unwrap_or(Effect::Stay)
             };
         }
-        self.edit_search(key, state);
+        self.edit_search(key, state, keymap);
         Effect::Stay
     }
 
-    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
+    fn panel_key(
+        &mut self,
+        key: KeyEvent,
+        state: &ChatModelState,
+        probing: bool,
+        keymap: &Keymap,
+    ) -> Effect {
         let before = self.highlighted_id(state);
-        let effect = self.panel_action(key, state, probing);
+        let effect = self.panel_action(key, state, probing, keymap);
         if self.highlighted_id(state) != before {
             self.choose_highlighted(state);
         }
         effect
     }
 
-    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+    fn panel_action(
+        &mut self,
+        key: KeyEvent,
+        state: &ChatModelState,
+        probing: bool,
+        keymap: &Keymap,
+    ) -> Effect {
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        let action = keymap
+            .first_match(order::SELECT, &key)
+            .or_else(|| keymap.matches(AppModelsSave, &key).then_some(AppModelsSave));
         let count = self.items(state).len();
         let selected = self.selected.min(count.saturating_sub(1));
         let target = self.panel_target(state).cloned();
@@ -1711,7 +1755,7 @@ impl Modal {
             }
         };
         match key.code {
-            KeyCode::Tab if !ctrl && !alt => {
+            KeyCode::Tab if plain => {
                 if panel.focus == Focus::List && !state.preferences.scoped_models.is_empty() {
                     panel.scoped = !panel.scoped;
                     self.select_current(state);
@@ -1722,13 +1766,46 @@ impl Modal {
                     };
                 }
             }
-            KeyCode::BackTab if !ctrl && !alt && catalog.is_none() => {
+            KeyCode::BackTab if plain && catalog.is_none() => {
                 panel.focus = match panel.focus {
                     Focus::List => *rows.last().expect("effort row"),
                     focus => next_row(focus, false).unwrap_or(Focus::List),
                 };
             }
-            KeyCode::Up if !ctrl && !alt => match panel.focus {
+            // Bare slider keys stay available even if a selector action
+            // uses the same key. Modified bindings still reach the keymap.
+            KeyCode::Left | KeyCode::Right
+                if key.modifiers.is_empty() && panel.focus == Focus::Effort =>
+            {
+                panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
+            }
+            // While a probe measures, the ceiling it will set is unknown,
+            // so the context row only shows that it is probing.
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
+                if key.modifiers.is_empty()
+                    && probing
+                    && local_context
+                    && panel.focus == Focus::Context => {}
+            KeyCode::Left | KeyCode::Right
+                if key.modifiers.is_empty() && panel.focus == Focus::Context =>
+            {
+                panel.step_context(state, target.as_ref(), key.code == KeyCode::Right);
+            }
+            KeyCode::End
+                if key.modifiers.is_empty() && panel.focus == Focus::Context && local_context =>
+            {
+                if let Some(model) = target.as_ref()
+                    && context_view(state, Some(model)).is_some_and(|view| view.full_available())
+                {
+                    panel.context = Some((model.id.clone(), Some(FULL_CONTEXT_TOKENS)));
+                }
+            }
+            KeyCode::Home if key.modifiers.is_empty() && panel.focus == Focus::Context => {
+                panel.automatic_context(state, target.as_ref());
+            }
+            KeyCode::Home | KeyCode::End
+                if key.modifiers.is_empty() && panel.focus == Focus::Effort => {}
+            _ if action == Some(TuiSelectUp) => match panel.focus {
                 Focus::List if catalog.is_some() && selected == 0 => self.selected = count - 1,
                 Focus::List if selected == 0 || count == 0 => {
                     panel.focus = *rows.last().expect("effort row");
@@ -1736,7 +1813,7 @@ impl Modal {
                 Focus::List => self.selected = selected - 1,
                 focus => panel.focus = next_row(focus, false).unwrap_or(Focus::List),
             },
-            KeyCode::Down if !ctrl && !alt => match panel.focus {
+            _ if action == Some(TuiSelectDown) => match panel.focus {
                 Focus::List if catalog.is_some() && selected + 1 >= count => self.selected = 0,
                 Focus::List if count == 0 || selected + 1 >= count => panel.focus = rows[0],
                 Focus::List => self.selected = selected + 1,
@@ -1747,23 +1824,15 @@ impl Modal {
                     });
                 }
             },
-            KeyCode::PageUp | KeyCode::PageDown if count > 0 => {
+            _ if matches!(action, Some(TuiSelectPageUp | TuiSelectPageDown)) && count > 0 => {
                 panel.focus = Focus::List;
-                self.selected = page(selected, count, key.code == KeyCode::PageUp);
+                self.selected = page(selected, count, action == Some(TuiSelectPageUp));
             }
-            KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Effort => {
-                panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
-            }
-            // While a probe measures, the ceiling it will set is unknown,
-            // so the context row only shows that it is probing.
-            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End
-                if probing && local_context && panel.focus == Focus::Context => {}
             // `p` asks for the probe's plan, which starts nothing before
             // Enter, and does nothing while a probe runs. With a search
             // typed, it types.
             KeyCode::Char('p')
-                if !ctrl
-                    && !alt
+                if plain
                     && local_context
                     && panel.focus == Focus::Context
                     && self.search.is_empty() =>
@@ -1772,24 +1841,10 @@ impl Modal {
                     return Effect::Probe;
                 }
             }
-            KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
-                panel.step_context(state, target.as_ref(), key.code == KeyCode::Right);
-            }
-            KeyCode::End if panel.focus == Focus::Context && !ctrl && !alt && local_context => {
-                if let Some(model) = target.as_ref()
-                    && context_view(state, Some(model)).is_some_and(|view| view.full_available())
-                {
-                    panel.context = Some((model.id.clone(), Some(FULL_CONTEXT_TOKENS)));
-                }
-            }
-            KeyCode::Home if panel.focus == Focus::Context => {
-                panel.automatic_context(state, target.as_ref());
-            }
-            KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
-            KeyCode::Enter if catalog.is_some() => {
+            _ if action == Some(TuiSelectConfirm) && catalog.is_some() => {
                 return catalog.map_or(Effect::Stay, |row| Effect::Catalog(Box::new(row)));
             }
-            KeyCode::Enter => {
+            _ if matches!(action, Some(TuiSelectConfirm | AppModelsSave)) && catalog.is_none() => {
                 // A probe sets the local ceiling, so a local ceiling chosen
                 // while it runs is dropped.
                 if probing
@@ -1812,7 +1867,7 @@ impl Modal {
             }
             _ => {
                 let previous = self.search.text().to_owned();
-                self.edit_search(key, state);
+                self.edit_search(key, state, keymap);
                 if self.search.text() != previous
                     && let Mode::Panel(panel) = &mut self.mode
                 {
@@ -1823,9 +1878,9 @@ impl Modal {
         Effect::Stay
     }
 
-    fn edit_search(&mut self, key: KeyEvent, state: &ChatModelState) {
+    fn edit_search(&mut self, key: KeyEvent, state: &ChatModelState, keymap: &Keymap) {
         let previous = self.search.text().to_owned();
-        dialog_key(&mut self.search, key, true);
+        dialog_key(&mut self.search, key, keymap, true);
         if self.search.text() != previous {
             self.search_changed(state);
         }
@@ -1838,6 +1893,7 @@ impl Modal {
         height: u16,
         probing: bool,
         memory: Option<quip_types::MemoryMode>,
+        keymap: &Keymap,
     ) -> (Vec<Line<'static>>, (u16, u16)) {
         let panel = match &self.mode {
             Mode::Panel(panel) => Some(panel),
@@ -1861,65 +1917,81 @@ impl Modal {
                     "Models available from this daemon"
                 }
                 .to_owned(),
-                Line::styled(
-                    match panel.focus {
-                        Focus::List if catalog.as_ref().is_some_and(|row| row.job.is_some()) => {
-                            " ↑↓ navigate · enter show progress · escape cancel"
-                        }
-                        Focus::List
-                            if catalog.as_ref().is_some_and(|row| {
-                                row.installable() && row.shown_failure().is_some()
-                            }) =>
-                        {
-                            " ↑↓ navigate · enter show result · escape cancel"
-                        }
-                        Focus::List if catalog.as_ref().is_some_and(CatalogRow::installable) => {
-                            " ↑↓ navigate · enter install · escape cancel"
-                        }
-                        Focus::List
-                            if catalog.as_ref().is_some_and(|row| row.command().is_none()) =>
-                        {
-                            " ↑↓ navigate · enter how to switch · escape cancel"
-                        }
-                        Focus::List if catalog.is_some() => {
-                            " ↑↓ navigate · enter copy command · escape cancel"
-                        }
-                        Focus::List => " ↑↓ navigate · enter apply · escape cancel",
-                        Focus::Context if local_context && probing => {
-                            " probing… · ↑↓ navigate · enter apply · escape cancel"
-                        }
-                        Focus::Context if local_context => {
-                            " ←/→ ceiling · Home automatic · p re-probe hardware"
-                        }
-                        Focus::Context | Focus::Effort => {
-                            " ←→ adjust · ↑↓ navigate · enter apply · escape cancel"
-                        }
-                    },
-                    muted,
-                ),
+                {
+                    let hint = |prefix, confirm| {
+                        super::dialog::compact_selector_hint(keymap, prefix, confirm)
+                    };
+                    Line::styled(
+                        match panel.focus {
+                            Focus::List
+                                if catalog.as_ref().is_some_and(|row| row.job.is_some()) =>
+                            {
+                                hint("", "show progress")
+                            }
+                            Focus::List
+                                if catalog.as_ref().is_some_and(|row| {
+                                    row.installable() && row.shown_failure().is_some()
+                                }) =>
+                            {
+                                hint("", "show result")
+                            }
+                            Focus::List
+                                if catalog.as_ref().is_some_and(CatalogRow::installable) =>
+                            {
+                                hint("", "install")
+                            }
+                            Focus::List
+                                if catalog.as_ref().is_some_and(|row| row.command().is_none()) =>
+                            {
+                                hint("", "how to switch")
+                            }
+                            Focus::List if catalog.is_some() => hint("", "copy command"),
+                            Focus::List => hint("", "apply"),
+                            Focus::Context if local_context && probing => hint("probing…", "apply"),
+                            Focus::Context if local_context => {
+                                " ←/→ ceiling · Home automatic · p re-probe hardware".to_owned()
+                            }
+                            Focus::Context | Focus::Effort => hint("←→ adjust", "apply"),
+                        },
+                        muted,
+                    )
+                },
             ),
             // Both lines are built from the keybindings.
             Mode::Thinking => (
                 "Thinking Level",
                 format!(
-                    "{} cycles thinking levels in-session",
-                    keys::display(keys::THINKING_CYCLE)
+                    "{} cycles thinking levels in this chat",
+                    keymap.display(AppThinkingCycle)
                 ),
                 Line::styled(
                     format!(
                         "  {} to select · {} to set as default in /settings · {} to cancel",
-                        keys::display(keys::SELECT_CONFIRM),
-                        keys::display(keys::THINKING_SAVE),
-                        keys::display(keys::SELECT_CANCEL)
+                        keymap.display(TuiSelectConfirm),
+                        keymap.display(AppThinkingSave),
+                        keymap.display(TuiSelectCancel)
                     ),
                     role("dim"),
                 ),
             ),
             Mode::Scope { .. } => (
                 "Scoped Models",
-                "Choose which models Ctrl+P cycles in this chat".to_owned(),
+                format!(
+                    "Choose which models {} cycles in this chat",
+                    keymap.display(AppModelCycleForward)
+                ),
                 Line::styled(
-                    " enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                    format!(
+                        " {} toggle · {} all · {} clear · {} provider · {}/{} reorder · {} save · {} close",
+                        keymap.text(TuiSelectConfirm),
+                        keymap.text(AppModelsEnableAll),
+                        keymap.text(AppModelsClearAll),
+                        keymap.text(AppModelsToggleProvider),
+                        keymap.text(AppModelsReorderUp),
+                        keymap.text(AppModelsReorderDown),
+                        keymap.text(AppModelsSave),
+                        keymap.text(TuiSelectCancel)
+                    ),
                     muted,
                 ),
             ),
@@ -2024,7 +2096,7 @@ impl Modal {
         }
         if let Some(panel) = panel {
             rows.push(Line::raw(""));
-            self.panel_rows(panel, state, width, probing, memory, &mut rows);
+            self.panel_rows(panel, state, width, (probing, memory), &mut rows, keymap);
         }
         rows.push(Line::raw(""));
         rows.push(hint);
@@ -2036,9 +2108,9 @@ impl Modal {
         panel: &Panel,
         state: &ChatModelState,
         width: u16,
-        probing: bool,
-        memory: Option<quip_types::MemoryMode>,
+        (probing, memory): (bool, Option<quip_types::MemoryMode>),
         rows: &mut Vec<Line<'static>>,
+        keymap: &Keymap,
     ) {
         let muted = role("muted");
         let accent = role("accent");
@@ -2119,7 +2191,7 @@ impl Modal {
         let detail = match panel.focus {
             Focus::List if catalog.is_some() => catalog.as_ref().map(|row| {
                 if row.job.is_some() || row.installable() {
-                    row.install_detail()
+                    row.install_detail(keymap.display(TuiSelectConfirm))
                 } else {
                     row.detail()
                 }
@@ -2146,16 +2218,18 @@ impl Modal {
                     .filter(|external| !external.endpoint_label.is_empty())
                     .map(|external| format!(" via {}{login}", external.endpoint_label))
                     .unwrap_or_default();
-                format!(
-                    "Model Name: {}{via}. Enter applies the model, effort and context together.",
-                    model.name
-                )
+                let name = format!("Model Name: {}{via}.", model.name);
+                match keymap.display(TuiSelectConfirm) {
+                    "" => name,
+                    key => format!("{name} {key} applies the model, effort and context together."),
+                }
             }),
             Focus::Effort => model.map(|model| {
-                format!(
-                    "Reasoning effort for {}. Shift+Tab cycles it in the chat.",
-                    model.label()
-                )
+                let effort = format!("Reasoning effort for {}.", model.label());
+                match keymap.display(AppThinkingCycle) {
+                    "" => effort,
+                    key => format!("{effort} {key} cycles it in the chat."),
+                }
             }),
             Focus::Context => context.as_ref().map(|view| {
                 if view.external {
@@ -2880,14 +2954,12 @@ fn edit_scope(
     state: &ChatModelState,
     items: &[Item],
     selected: usize,
-    key: KeyEvent,
+    action: Option<KeyAction>,
 ) -> Option<Option<ChatModelChange>> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
     let selected_id = items.get(selected).and_then(model_id);
     let before = enabled.clone();
-    match key.code {
-        KeyCode::Enter => {
+    match action? {
+        TuiSelectConfirm => {
             let id = selected_id?;
             if enabled.contains(id) {
                 enabled.retain(|value| value != id);
@@ -2895,17 +2967,17 @@ fn edit_scope(
                 enabled.push(id.clone());
             }
         }
-        KeyCode::Char('a') if ctrl => {
+        AppModelsEnableAll => {
             for id in items.iter().filter_map(model_id) {
                 if !enabled.contains(id) {
                     enabled.push(id.clone());
                 }
             }
         }
-        KeyCode::Char('x') if ctrl => {
+        AppModelsClearAll => {
             enabled.retain(|id| !items.iter().any(|item| model_id(item) == Some(id)))
         }
-        KeyCode::Char('p') if ctrl => {
+        AppModelsToggleProvider => {
             let id = selected_id?;
             let provider = &state.models.iter().find(|model| model.id == *id)?.provider;
             let ids: Vec<_> = state
@@ -2924,10 +2996,10 @@ fn edit_scope(
                 }
             }
         }
-        KeyCode::Up | KeyCode::Down if alt => {
+        direction @ (AppModelsReorderUp | AppModelsReorderDown) => {
             let id = selected_id?;
             let index = enabled.iter().position(|value| value == id)?;
-            let next = if key.code == KeyCode::Up {
+            let next = if direction == AppModelsReorderUp {
                 index.saturating_sub(1)
             } else {
                 (index + 1).min(enabled.len() - 1)

@@ -99,6 +99,146 @@ fn press(app: &mut App, actions: &mpsc::Sender<Action>, code: KeyCode) {
     app.key(key(code, KeyModifiers::NONE), actions);
 }
 
+#[test]
+fn rebound_probe_confirmation_ignores_old_keys_and_unrelated_super_shortcuts() {
+    use crate::keymap::{Action::*, Keymap};
+    let mut app = attached();
+    capacity(&mut app, status(None));
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectConfirm, "f1"),
+        (TuiSelectCancel, "f2"),
+        (AppToolsExpand, "super+enter"),
+    ]));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    assert!(matches!(sent(&mut messages)[..], [CapacityCommand::Status]));
+    press(&mut app, &actions, KeyCode::Enter);
+    app.key(key(KeyCode::Enter, KeyModifiers::SUPER), &actions);
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(sent(&mut messages).is_empty());
+    assert!(drawn_screen(&mut app, 110, 40).contains("f1 select"));
+    press(&mut app, &actions, KeyCode::F(1));
+    assert!(matches!(
+        sent(&mut messages)[..],
+        [CapacityCommand::Start(_)]
+    ));
+}
+
+/// An explicit full window and automatic sizing are distinct preferences,
+/// even when both select the same number of tokens.
+#[test]
+fn the_context_row_pins_and_releases_a_full_window() {
+    use quip_types::{ChatModelChange, FULL_CONTEXT_TOKENS, ModelContext};
+
+    for default in [262_144, FULL_CONTEXT_TOKENS] {
+        for pin in [true, false] {
+            let mut app = attached();
+            let mut state = model_state(&app);
+            state.models[0].context = Some(ModelContext {
+                choices: vec![262_144, FULL_CONTEXT_TOKENS],
+                default,
+                reason: String::new(),
+            });
+            state.preferences.context_tokens = (!pin).then_some(FULL_CONTEXT_TOKENS);
+            state.display.context_tokens = state.preferences.context_tokens.unwrap_or(default);
+            chat_model_update(&mut app, &state, None);
+            let (actions, mut messages) = mpsc::channel(8);
+            app.command("/model", &actions);
+            press(&mut app, &actions, KeyCode::Up);
+            let code = if pin { KeyCode::End } else { KeyCode::Home };
+            let before = panel_text(&app, 120);
+            for modifier in [KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
+                app.key(key(code, modifier), &actions);
+                assert_eq!(panel_text(&app, 120), before);
+            }
+            press(&mut app, &actions, code);
+            let draft = panel_text(&app, 120);
+            assert_eq!(draft.contains("1.0M (pinned)"), pin, "{draft}");
+            press(&mut app, &actions, KeyCode::Enter);
+            let updates: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok())
+                .filter_map(|action| match action {
+                    Action::SetChatModels(update) => Some(update.change),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                updates,
+                [ChatModelChange::Context(pin.then_some(FULL_CONTEXT_TOKENS))]
+            );
+        }
+    }
+}
+
+#[test]
+fn context_slider_keeps_bare_keys_and_accepts_modified_confirmation() {
+    use crate::keymap::{Action::*, Keymap};
+    use quip_types::{ChatModelChange, FULL_CONTEXT_TOKENS, ModelContext};
+
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models[0].context = Some(ModelContext {
+        choices: vec![262_144, FULL_CONTEXT_TOKENS],
+        default: 262_144,
+        reason: String::new(),
+    });
+    chat_model_update(&mut app, &state, None);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectDown, "end"),
+        (TuiSelectConfirm, "home ctrl+end"),
+    ]));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/model", &actions);
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::End);
+    assert!(panel_text(&app, 120).contains("1.0M (pinned)"));
+    press(&mut app, &actions, KeyCode::Home);
+    assert!(!panel_text(&app, 120).contains("1.0M (pinned)"));
+    press(&mut app, &actions, KeyCode::End);
+    app.key(key(KeyCode::End, KeyModifiers::CONTROL), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Context(Some(FULL_CONTEXT_TOKENS))
+    );
+}
+
+#[test]
+fn an_external_context_does_not_reserve_end_for_local_pinning() {
+    use crate::keymap::{Action::*, Keymap};
+    let mut app = attached();
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectConfirm, "end")]));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/model", &actions);
+    // BackTab goes directly from the current model to the last slider.
+    press(&mut app, &actions, KeyCode::BackTab);
+    assert!(panel_text(&app, 120).contains("→ Context"));
+    press(&mut app, &actions, KeyCode::End);
+    assert!(app.models.modal.is_none());
+    assert!(
+        !std::iter::from_fn(|| messages.try_recv().ok())
+            .any(|action| matches!(action, Action::SetChatModels(_)))
+    );
+}
+
+#[test]
+fn model_panel_omits_unbound_actions() {
+    use crate::keymap::{Action::*, Keymap};
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectConfirm, ""),
+        (TuiSelectCancel, ""),
+    ]));
+    let (actions, _) = mpsc::channel(4);
+    app.command("/model", &actions);
+    let rows = app.model_rows(120, 40).unwrap().0;
+    assert_eq!(rows.last().unwrap().to_string(), " ↑↓ navigate");
+    assert!(!panel_text(&app, 120).contains(" applies the model"));
+}
+
 /// The plan names the measurement, its duration and disruption, the
 /// capacity now and the chats it would affect; `r` switches the start
 /// policy to the next request boundary, and a Mac may include SSD-backed
@@ -361,7 +501,7 @@ fn the_probe_plan_draws_with_the_shared_dialog_components() {
     capacity(&mut app, status(None));
     let (actions, _messages) = mpsc::channel(8);
     app.command("/probe", &actions);
-    let rows = app.probe.rows(100, 40, '⠋', None).unwrap();
+    let rows = app.probe.rows(100, 40, '⠋', None, &app.keymap).unwrap();
     let (accent, muted) = (
         crate::palette::role("accent"),
         crate::palette::role("muted"),
@@ -907,11 +1047,16 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     let text = panel_text(&app, 120);
     assert!(text.contains("→ Context  probing…"), "{text}");
     assert!(text.contains(" probing… · ↑↓ navigate"), "{text}");
+    app.set_keymap(crate::keymap::Keymap::test_bindings(&[(
+        crate::keymap::Action::AppModelsSave,
+        "end ctrl+end",
+    )]));
     // Neither the slider nor `p` does anything while a probe runs.
     for code in [
         KeyCode::Left,
         KeyCode::Right,
         KeyCode::Home,
+        KeyCode::End,
         KeyCode::Char('p'),
     ] {
         press(&mut app, &actions, code);
@@ -919,7 +1064,7 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     assert!(app.probe.modal.is_none());
     assert_eq!(panel_text(&app, 120), text);
     assert!(sent(&mut messages).is_empty());
-    press(&mut app, &actions, KeyCode::Enter);
+    app.key(key(KeyCode::End, KeyModifiers::CONTROL), &actions);
     assert!(app.models.modal.is_none());
     assert!(messages.try_recv().is_err(), "nothing changed");
 

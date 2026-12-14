@@ -7,8 +7,8 @@
  / for commands
  ! to run bash
  !! to run bash (no context)
- option+enter to queue follow-up
- option+up to edit all queued messages
+ alt+enter to queue follow-up
+ alt+up to edit all queued messages
  ctrl+v to paste files on macOS, images, or text
  drop files to attach
 

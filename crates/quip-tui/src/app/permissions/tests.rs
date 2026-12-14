@@ -102,6 +102,29 @@ fn press(app: &mut App, code: KeyCode, actions: &mpsc::Sender<Action>) {
     assert!(!app.key(key(code, KeyModifiers::NONE), actions));
 }
 
+#[test]
+fn a_rebound_selector_cannot_write_permissions_on_the_old_keys() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectDown, "f1"),
+        (TuiSelectConfirm, "f2"),
+        (TuiSelectCancel, "f3"),
+    ]));
+    let (actions, _) = mpsc::channel(4);
+    app.command("/permissions", &actions);
+    let initial = app.permissions.selector.as_ref().unwrap().selected;
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Esc] {
+        press(&mut app, code, &actions);
+        assert_eq!(app.permissions.selector.as_ref().unwrap().selected, initial);
+    }
+    press(&mut app, KeyCode::F(1), &actions);
+    assert_ne!(app.permissions.selector.as_ref().unwrap().selected, initial);
+    press(&mut app, KeyCode::F(3), &actions);
+    assert!(app.permissions.selector.is_none());
+    assert!(host.writes.lock().unwrap().is_empty());
+}
+
 /// T25: the selector draws the thinking selector's rows, with its own
 /// title, context, items and check mark on the saved value.
 #[test]

@@ -11,10 +11,6 @@ use quip_types::{
     NodePayload, Run, RunId, RunState, TimestampMs, TransientCause, TurnPhase, memory_wait_label,
 };
 
-/// What upstream prints for its default `app.interrupt` binding. themes-keybindings
-/// replaces this with the keymap's text for that action.
-pub(super) const INTERRUPT_KEY_LABEL: &str = "escape";
-
 /// The upstream reason for a retry ended by the user (`_finishCancelledRetry`).
 const RETRY_CANCELLED: &str = "Retry cancelled";
 
@@ -130,8 +126,12 @@ impl App {
             _ => String::new(),
         };
         Some(format!(
-            "{wait}Retrying ({}/{}) in {seconds}s... ({INTERRUPT_KEY_LABEL} to cancel)",
-            retry.attempt, retry.max_attempts
+            "{wait}Retrying ({}/{}) in {seconds}s...{}",
+            retry.attempt,
+            retry.max_attempts,
+            self.keymap
+                .hints
+                .instruction(crate::keymap::Action::AppInterrupt, "cancel")
         ))
     }
 
@@ -369,7 +369,7 @@ mod tests {
             app.clock = at(SCHEDULED_AT + elapsed);
             assert_eq!(
                 progress_text(&mut app).as_deref(),
-                Some(" ⠋ Working"),
+                Some(" ⠋ Working (escape to interrupt)"),
                 "at +{elapsed} ms"
             );
         }
@@ -385,7 +385,11 @@ mod tests {
             );
         }
         app.clock = at(SCHEDULED_AT + 2500);
-        assert!(progress_text(&mut app).unwrap().ends_with(" Working"));
+        assert!(
+            progress_text(&mut app)
+                .unwrap()
+                .ends_with(" Working (escape to interrupt)")
+        );
         // A clock behind the daemon's shows the whole delay.
         app.clock = at(SCHEDULED_AT - 5_000);
         assert!(progress_text(&mut app).unwrap().contains("in 3s..."));
@@ -422,7 +426,11 @@ mod tests {
         let run = running(&app);
         app.clock = at(SCHEDULED_AT);
         app.update(Update::Run(Some(run.clone())));
-        assert!(progress_text(&mut app).unwrap().ends_with("Working"));
+        assert!(
+            progress_text(&mut app)
+                .unwrap()
+                .ends_with("Working (escape to interrupt)")
+        );
         let requesting = Run {
             model_retry: retry(
                 1,
@@ -433,13 +441,21 @@ mod tests {
             ..run.clone()
         };
         app.update(Update::Run(Some(requesting)));
-        assert!(progress_text(&mut app).unwrap().ends_with("Working"));
+        assert!(
+            progress_text(&mut app)
+                .unwrap()
+                .ends_with("Working (escape to interrupt)")
+        );
         // A waiting run without a scheduled retry is still working.
         app.update(Update::Run(Some(Run {
             state: RunState::Waiting,
             ..run.clone()
         })));
-        assert!(progress_text(&mut app).unwrap().ends_with("Working"));
+        assert!(
+            progress_text(&mut app)
+                .unwrap()
+                .ends_with("Working (escape to interrupt)")
+        );
 
         app.update(Update::Run(Some(run.clone())));
         app.update(Update::Preview(TurnPreview {
@@ -461,7 +477,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Auto-compacting... (esc to cancel)")
+                .ends_with("Auto-compacting... (escape to cancel)")
         );
         // A backoff replaces the automatic compaction row.
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
@@ -474,7 +490,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Compacting context... (esc to cancel)")
+                .ends_with("Compacting context... (escape to cancel)")
         );
     }
 
@@ -856,7 +872,7 @@ mod tests {
             let (row, preview) = match phase {
                 // Capacity recovery saves the partial and compacts without
                 // clearing the stream first.
-                TurnPhase::Compacting => ("Auto-compacting... (esc to cancel)", partial),
+                TurnPhase::Compacting => ("Auto-compacting... (escape to cancel)", partial),
                 TurnPhase::WaitingForModel => (
                     "Queued (2 ahead)… (0s · escape to interrupt)",
                     TurnPreview {
@@ -867,7 +883,7 @@ mod tests {
                 ),
                 // A call whose effect is uncertain saves a note to reconcile.
                 _ => (
-                    "Working",
+                    "Working (escape to interrupt)",
                     TurnPreview {
                         text: String::new(),
                         tools: vec![tool.clone()],

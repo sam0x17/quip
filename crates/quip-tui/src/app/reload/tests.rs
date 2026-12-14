@@ -1524,6 +1524,77 @@ fn a_theme_file_loaded_twice_labels_its_skipped_copy_too() {
 }
 
 #[test]
+fn a_bad_keybinding_reload_keeps_the_previous_map_and_replaces_diagnostics() {
+    let config = tempfile::tempdir().unwrap();
+    let file = config.path().join("keybindings.toml");
+    let (tx, _rx) = mpsc::channel(24);
+    let mut app = attached();
+    let apply = |app: &mut App, contents: &str| {
+        std::fs::write(&file, contents).unwrap();
+        reload_with(app, &tx, client_load(config.path(), None));
+        answer(app);
+        assert!(app.poll_reload(&tx));
+    };
+    apply(
+        &mut app,
+        "\"app.exit\" = \"ctrl+q\"\n\"app.tools.expand\" = \"f4\"",
+    );
+    assert_eq!(exit_keys(&app), ["ctrl+q"]);
+    assert!(
+        app.settings_themes()
+            .keybindings
+            .ends_with("keybindings.toml")
+    );
+    apply(&mut app, "\"app.exit\" = [");
+    assert_eq!(exit_keys(&app), ["ctrl+q"]);
+    assert!(
+        app.settings_themes()
+            .keybindings
+            .ends_with("keybindings.toml (1 issue)")
+    );
+    let collapsed = text(app.loaded_resources(200));
+    assert!(
+        collapsed
+            .iter()
+            .any(|row| row == " 1 problem loading keybindings · f4 for details"),
+        "{collapsed:?}"
+    );
+    assert!(!collapsed.iter().any(|row| row.contains("keybindings.toml")));
+    app.startup_expanded = true;
+    let rows = text(app.loaded_resources(200));
+    let at = rows
+        .iter()
+        .position(|row| row == "[Keybinding issues]")
+        .unwrap();
+    assert!(rows[at + 1].ends_with("keybindings.toml"));
+    assert!(rows[at + 2].contains("line 1 column"), "{rows:?}");
+    apply(
+        &mut app,
+        "\"unknown.action\" = \"f2\"\n\"another.action\" = \"f3\"",
+    );
+    assert_eq!(exit_keys(&app), ["ctrl+d"]);
+    assert!(
+        app.settings_themes()
+            .keybindings
+            .ends_with("keybindings.toml (2 issues)")
+    );
+    let rows = text(app.loaded_resources(200));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.contains("unknown keybinding action"))
+            .count(),
+        2
+    );
+    apply(&mut app, "\"app.exit\" = \"f1\"");
+    assert_eq!(exit_keys(&app), ["f1"]);
+    assert!(
+        !text(app.loaded_resources(200))
+            .iter()
+            .any(|row| row == "[Keybinding issues]")
+    );
+}
+
+#[test]
 fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
     let config = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::channel(8);

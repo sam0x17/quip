@@ -536,9 +536,8 @@ the run or the file was edited since the terminal started or last ran
 Opening the panel keeps the theme shown rather than previewing the file's, so
 it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme
 chosen in the submenu, even the saved one, applies it and ends `--use-theme`,
-as in the reference agent. The read-only **Keybindings** row reads `defaults`
-for now, even when the terminal loaded a keybinding file; a later batch will
-make it name the file in use and how many issues it has.
+as in the reference agent. The read-only **Keybindings** row names the file
+the terminal read and counts any issues. With no file it reads `defaults`.
 
 The panel also lists the settings that new turns and goal recovery read.
 **Context policy** shows `automatic compaction` or `compaction off` and opens a
@@ -609,7 +608,7 @@ a separate file.
 | Goal behavior | `goals.resume_after_restart` | **Resume goals after restart** | `next_use` |
 | Images | `images.block_images` | **Block images**, on the Context policy page | `next_use` |
 | Appearance | `[appearance]` | **Appearance** | `client` |
-| Keybindings | `keybindings.toml` or `keybindings.json` in the config directory, not the settings file | **Keybindings** (read-only), on the Appearance page, which reads `defaults` | open: read at start and at `/reload`, but key handling does not use it yet |
+| Keybindings | `keybindings.toml` or `keybindings.json` in the config directory, not the settings file | **Keybindings** (read-only) on the Appearance page | client, applied at startup and at `/reload` |
 | UI preferences | `ui.tui_mode`, `editor_padding_x`, `autocomplete_max_visible`, `quiet_startup`, `double_escape_action`, `tree_filter_mode`, `skill_commands`, `copy_on_select` | **Terminal interface** | `client` |
 | Inline images | `ui.terminal.show_images`, `ui.terminal.image_width_cells` | **Show images** and **Image width** in **Terminal interface** on supported terminals | `client` |
 | Queue delivery | `steering_mode`, `follow_up_mode` | **Steering mode** and **Follow-up mode** in **Terminal interface** | `next_use` |
@@ -635,10 +634,7 @@ one to reopen. A lower limit applies to new assignments and leaves work
 already in progress alone. Before rolling back to a build without
 `agents.root_fan_out`, clear that field or remove the key from the file.
 
-Keybindings stay open until the themes-keybindings batches land: TK9 and TK10
-make key handling read the keymap, and TK11 makes the row name the file in use
-and its issues (see the keybinding file under [Fixtures and live
-qualification](#fixtures-and-live-qualification)).
+See [Keybindings](#keybindings) to change a shortcut and check its effect.
 
 The requested and applied revisions the plan asks to show are not a row. In
 `quip settings show --json`, `desired_stamp` is the saved revision, the one
@@ -743,6 +739,10 @@ configuration for an external endpoint. `quip doctor --json` emits the same
 report for scripts. Failed checks exit with status 1. Notices and warnings,
 such as a fresh configuration, a stopped daemon or an engine `quip engine stop`
 left stopped, exit with status 0 when all other checks pass.
+The `presentation` check names the selected keybinding file, counts loaded
+themes by source and checks the saved theme with the same loader as
+`quip theme check`. It reports problems as notices because the terminal
+can fall back to defaults.
 When the running daemon paused goals at startup because
 `goals.resume_after_restart` is false, a `goals` notice says how many. The
 count describes that startup, so the notice stays while the daemon runs, even
@@ -7900,6 +7900,9 @@ path is taken from the chat's directory, `~` names the home directory, and
 `.` and `..` are resolved. `ls` without a path links the chat's directory.
 In fullscreen, a click on any link opens it, as the Click row below says.
 
+The table lists the default controls. See [Keybindings](#keybindings) to
+change a shortcut and run `/hotkeys` to see the active shortcuts.
+
 | Control | Behavior |
 | --- | --- |
 | Enter | Submit the draft or select a picker row |
@@ -7913,7 +7916,7 @@ In fullscreen, a click on any link opens it, as the Click row below says.
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. It also expands or collapses the startup header and the listing of loaded resources below it. Ctrl-T's choice is saved as the default |
-| Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
+| Page Up / Page Down | Scroll the fullscreen transcript with four rows of overlap. In regular mode, page through the draft. An open completion menu takes these keys first |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
@@ -8430,10 +8433,9 @@ remove, since Quip stores none, and points to
 installed version and source revision with a link to the commit history.
 `/appearance` opens the Appearance page of `/settings`.
 
-`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. The
-Other table includes Alt-O, since it works in both modes. In fullscreen mode a
-Fullscreen table follows the other tables. Regular mode leaves it out
-because its keys work only in fullscreen.
+`/hotkeys` and `/help` show the active shortcuts in the transcript, including
+the key for inspecting one item (Alt-O by default). The Fullscreen table
+appears only in fullscreen mode.
 Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/probe`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
@@ -9224,8 +9226,10 @@ and `quiet_startup`, with its `[ui.terminal]`, and then the saved theme, with
 `--use-theme`
 kept and the fallback notice for a theme that cannot load, the terminal asks
 for its colors again and keeps the earlier value of any it does not report,
-and the startup listing, with its `[Theme conflicts]`, and the slash menu
-follow the new resources. A warning
+and the slash menu and startup listing follow the new resources. If the
+keybindings file fails to load, the previous shortcuts stay active. Expand
+the resource counts for `[Theme conflicts]` and `[Keybinding issues]`.
+A warning
 says when the MCP servers were not restarted because a turn runs, and
 `Reloaded keybindings, extensions, skills, prompts, themes, and context files`
 follows. The terminal then reads the chat's models again and connects its MCP
@@ -9422,6 +9426,66 @@ to the level it had, unless its level changed again in the meantime. Clearing
 the last level removes the emptied `[thinking.models]` and `[thinking]` tables
 unless a comment is attached to them. Without models from the daemon, the list
 says `No models available.` and to start the daemon or run `quip setup`.
+
+### Keybindings
+
+Every terminal reads its shortcuts at startup and on `/reload`. It uses
+the first file it finds, in this order.
+
+1. `keybindings.toml` in the config directory (normally `~/.quip`).
+2. `keybindings.json` in that directory.
+3. `keybindings.json` in the compatible agent directory
+   ([path details](#project-instructions-and-prompt-templates)).
+
+Files must be UTF-8 and at most 256 KiB. When both Quip files exist, the
+terminal uses the TOML file and reports the ignored JSON file. A JSON file
+maps action IDs to keys. TOML accepts quoted IDs or nested tables. Keys
+are case-sensitive. Write `ctrl`, `shift`, `alt` or `super` before a key name
+with a plus sign, for example `ctrl+shift+p` or `alt+enter`. On macOS the
+terminal displays Alt as Option.
+
+Each entry replaces all the keys for that action. A string assigns one key,
+an array assigns alternatives, and an empty array disables the action.
+For example, this `keybindings.toml` moves tool expansion to Ctrl-E, keeps
+End for the end of the line and gives the chat tree two shortcuts.
+
+```toml
+"app.tools.expand" = "ctrl+e"
+"tui.editor.cursorLineEnd" = "end"
+"app.session.tree" = ["ctrl+shift+t", "f5"]
+```
+
+The startup header, transcript expansion hints and working indicator follow
+the active bindings. The first applicable action takes the key. For example,
+binding `tui.editor.historyPrevious` to `ctrl+p` makes it take priority over
+cycling models. `app.exit` only applies when the draft is empty, so Ctrl-D
+can also delete the next character in a draft. A printable character bound
+to an action is unavailable for typing while that action applies.
+The global Shift-Ctrl-D shortcut runs `/debug` before a focused component
+gets the key. This writes the transcript of a persistent chat to a local
+log. Quip warns about bindings it overrides. The reserved actions `app.agents.focus` and
+`app.agents.approval` have no panel in this client and take no keys.
+
+Use `tui.select.up`, `tui.select.down`, `tui.select.pageUp`,
+`tui.select.pageDown`, `tui.select.confirm` and `tui.select.cancel` for
+selectors. The chat picker uses `tui.input.tab` for scope. In the model
+panel Tab and Shift-Tab move focus. On a slider, bare Left and Right
+adjust the value. On the Context row, Home restores automatic sizing and
+End pins an available local 1M window. These keys take precedence over
+selector navigation and confirmation while the slider has focus. A
+modified key such as Ctrl-End can still confirm a choice if bound to
+that action. Deleting a chat requires a literal Y.
+The picker's query and rename fields accept up to 1,024 bytes, including
+text from the kill ring. Using a shortcut to switch chats saves an
+unfinished draft and its attachments, even when it begins with `/new`
+or `/resume`.
+
+Check the file name and issue count on the Appearance page of `/settings`.
+The startup listing counts problems. Expand it with `app.tools.expand`
+(Ctrl-O by default) for the file path, invalid entries, conflicting
+shortcuts and the action that takes priority. With a file it cannot read
+or parse, Quip uses defaults at startup and keeps the active map on
+`/reload`. Run `quip doctor` for a read-only check outside a chat.
 
 ### Theme files
 
@@ -12002,19 +12066,6 @@ or without Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also
 Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
 Shift also matches when the terminal reports the Shift, which the reference
 agent's CSI-u reading does not.
-
-At startup and at `/reload` the terminal reads `keybindings.toml` or
-`keybindings.json` from the config directory, or else `keybindings.json` from
-the compatible agent directory (see [Project instructions and prompt
-templates](#project-instructions-and-prompt-templates)). It notes each entry
-that the reference agent would ignore, and each key that two actions on the
-same screen both claim when the file set one of them. A file that cannot be
-read or parsed leaves the default keys in place at startup and the keymap in
-use at `/reload`, and a parse error gives the parser's line and column. The
-notes leave out the file's path, which is kept beside them to head the list, as
-a theme file's diagnostics are listed under its path. Key handling does not
-read this keymap yet, so the file has no effect, and the Keybindings row of
-`/settings` → Appearance reads `defaults`.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

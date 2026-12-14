@@ -206,8 +206,18 @@ pub struct CheckReport {
 /// did not load, with why, and names that another file also defines. With
 /// no files, it covers every theme file and also the saved theme setting.
 pub fn check(options: &CheckOptions) -> CheckReport {
+    run_check(options, false)
+}
+
+/// Run the same check for the doctor, counting loaded files by source
+/// instead of listing every healthy file.
+pub(crate) fn for_doctor(options: &CheckOptions) -> CheckReport {
+    run_check(options, true)
+}
+
+fn run_check(options: &CheckOptions, summarize: bool) -> CheckReport {
     let cwd = std::env::current_dir().unwrap_or_default();
-    check_in(options, |name| std::env::var_os(name), &cwd)
+    check_in(options, |name| std::env::var_os(name), &cwd, summarize)
 }
 
 /// [`check`] with the environment and working directory given.
@@ -215,6 +225,7 @@ fn check_in(
     options: &CheckOptions,
     var: impl Fn(&str) -> Option<OsString>,
     cwd: &Path,
+    summarize: bool,
 ) -> CheckReport {
     let agent = compat_agent_dir(&var);
     let home = var("HOME")
@@ -282,6 +293,7 @@ fn check_in(
     let mut lines = Vec::new();
     let mut problems = 0;
     let mut loaded = 0;
+    let mut counts = std::collections::BTreeMap::<_, usize>::new();
     if let Some(error) = options.settings_error {
         problems += 1;
         lines.push(safe_text(&format!("settings.toml error: {error}")));
@@ -298,6 +310,10 @@ fn check_in(
             lines.push(format!(
                 "Theme \"{name}\" is never used, because \"system\" always means the theme generated from the terminal's colors: {source}"
             ));
+            continue;
+        }
+        if summarize {
+            *counts.entry(entry.label).or_default() += 1;
             continue;
         }
         let mut about = vec![
@@ -332,6 +348,15 @@ fn check_in(
                 ));
             }
         }
+    }
+    if summarize {
+        let mut sources = vec![format!("{} built-in", BUILTIN_THEMES.len())];
+        sources.extend(
+            counts
+                .into_iter()
+                .map(|(label, count)| format!("{count} {label}")),
+        );
+        lines.insert(0, format!("Themes: {}.", sources.join(", ")));
     }
     if !all && loaded == 0 && resources.diagnostics.is_empty() {
         problems += 1;
@@ -375,12 +400,14 @@ fn check_in(
         lines.push(String::new());
         lines.extend(conflicts);
     }
-    lines.push(String::new());
-    lines.push(match problems {
-        0 => "No problems found.".to_owned(),
-        1 => "1 problem found.".to_owned(),
-        count => format!("{count} problems found."),
-    });
+    if !summarize {
+        lines.push(String::new());
+        lines.push(match problems {
+            0 => "No problems found.".to_owned(),
+            1 => "1 problem found.".to_owned(),
+            count => format!("{count} problems found."),
+        });
+    }
     if lines.first().is_some_and(String::is_empty) {
         lines.remove(0);
     }
@@ -446,6 +473,7 @@ mod tests {
                     _ => None,
                 },
                 &self.home().join("work"),
+                false,
             )
         }
     }
@@ -718,6 +746,7 @@ mod tests {
             },
             |_| None,
             &fixture.home(),
+            false,
         );
         assert_eq!(report.problems, 1);
         assert_eq!(report.lines[0], "settings.toml error: bad toml");

@@ -43,8 +43,8 @@ pub(super) enum LaunchEnd {
 }
 
 impl Prompt {
-    pub(super) fn rows(&self, width: u16) -> Vec<Line<'static>> {
-        self.selector.render(width)
+    pub(super) fn rows(&self, width: u16, keymap: &crate::keymap::Keymap) -> Vec<Line<'static>> {
+        self.selector.render_with(width, keymap)
     }
 }
 
@@ -90,7 +90,7 @@ impl App {
     /// choice is retried.
     pub(super) fn startup_rows(&self, width: u16) -> Vec<Line<'static>> {
         match &self.directory_prompt {
-            Some(prompt) => prompt.rows(width),
+            Some(prompt) => prompt.rows(width, &self.keymap),
             None if super::render::visible_status(&self.status) => {
                 vec![Line::styled(safe_text(&self.status), role("muted"))]
             }
@@ -174,7 +174,7 @@ impl App {
     pub(super) fn directory_key(
         &mut self,
         key: KeyEvent,
-        ctrl_c: bool,
+        clear: bool,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
         let Some(prompt) = self.directory_prompt.as_mut() else {
@@ -182,10 +182,10 @@ impl App {
         };
         let startup = prompt.question.startup;
         // In a chat, a second Ctrl+C quits, as it does in the import question.
-        if ctrl_c && !startup && self.input.press_ctrl_c(Instant::now()) {
+        if clear && !startup && self.input.press_clear(Instant::now()) {
             return true;
         }
-        match prompt.selector.key(key) {
+        match prompt.selector.key_with(key, &self.keymap) {
             SelectorKey::Confirm => match prompt.selector.selected_index() {
                 0 => self.answer_directory(DirectoryChoice::Continue, actions),
                 1 => self.answer_directory(DirectoryChoice::Fork, actions),

@@ -3,7 +3,7 @@
 //! user can do, as `Updating Quip to 1e0240e8… (9s)` or `Queued (2
 //! ahead)… (5s · escape to interrupt)`.
 
-use super::{App, retry::INTERRUPT_KEY_LABEL};
+use super::App;
 use crate::network::ConnectionView;
 use quip_runtime::daemon_state::elapsed_label;
 use quip_types::{RunLease, TURN_WAIT_GRACE_MS, TurnPreview, TurnWait};
@@ -105,9 +105,12 @@ impl App {
             .wait_seen
             .0
             .map_or_else(|| "0s".to_owned(), |(_, since)| self.since(since));
-        Some(format!(
-            "{label}… ({elapsed} · {INTERRUPT_KEY_LABEL} to interrupt)"
-        ))
+        Some(
+            match self.keymap.text(crate::keymap::Action::AppInterrupt) {
+                "" => format!("{label}… ({elapsed})"),
+                key => format!("{label}… ({elapsed} · {key} to interrupt)"),
+            },
+        )
     }
 }
 

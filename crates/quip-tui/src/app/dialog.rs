@@ -8,10 +8,13 @@
 //! notice is the license file in this crate's `src` directory.
 
 use crate::{
+    keymap::{Action::*, Keymap, order},
     palette::role,
     transcript::{safe_text, span_rows, text_rows},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(test)]
+use crossterm::event::KeyModifiers;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -23,10 +26,6 @@ use unicode_width::UnicodeWidthStr;
 #[cfg(test)]
 mod tests;
 
-/// The upstream TUI's default `tui.select.confirm` keys, shown until keymaps load from settings.
-pub(crate) const CONFIRM_KEY: &str = "enter";
-/// The upstream TUI's default `tui.select.cancel` keys.
-pub(crate) const CANCEL_KEY: &str = "escape/ctrl+c";
 /// A framed menu shows at most this many rows before it scrolls (`ui.js` `MAX_VISIBLE_ITEMS`).
 pub(crate) const MENU_ROWS: usize = 12;
 /// The extension selector's visible rows.
@@ -49,14 +48,6 @@ impl Hint {
             label: label.into(),
         }
     }
-
-    pub(crate) fn confirm(label: impl Into<String>) -> Self {
-        Self::new(CONFIRM_KEY, label)
-    }
-
-    pub(crate) fn cancel(label: impl Into<String>) -> Self {
-        Self::new(CANCEL_KEY, label)
-    }
 }
 
 /// Hints joined by `separator`. The reference agent wraps the hints of a frame
@@ -64,7 +55,7 @@ impl Hint {
 /// default color.
 pub(super) fn hint_spans(hints: &[Hint], separator: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    for (index, hint) in hints.iter().enumerate() {
+    for (index, hint) in hints.iter().filter(|hint| !hint.key.is_empty()).enumerate() {
         if index > 0 {
             spans.push(Span::raw(separator.to_owned()));
         }
@@ -72,6 +63,35 @@ pub(super) fn hint_spans(hints: &[Hint], separator: &str) -> Vec<Span<'static>> 
         spans.push(Span::styled(format!(" {}", hint.label), role("muted")));
     }
     spans
+}
+
+/// A single muted line for the model and permission panels.
+pub(super) fn compact_selector_hint(keys: &Keymap, prefix: &str, confirm: &str) -> String {
+    let mut parts = Vec::new();
+    if !prefix.is_empty() {
+        parts.push(prefix.to_owned());
+    }
+    for (key, label) in [
+        (keys.navigation().as_str(), "navigate"),
+        (keys.text(TuiSelectConfirm), confirm),
+        (keys.compact_cancel("escape"), "cancel"),
+    ] {
+        if !key.is_empty() {
+            parts.push(format!("{key} {label}"));
+        }
+    }
+    format!(" {}", parts.join(" · "))
+}
+
+pub(super) fn selector_hints(keys: &Keymap, confirm: &str) -> Vec<Span<'static>> {
+    hint_spans(
+        &[
+            Hint::new(keys.navigation(), "navigate"),
+            Hint::new(keys.text(TuiSelectConfirm), confirm),
+            Hint::new(keys.text(TuiSelectCancel), "cancel"),
+        ],
+        "  ",
+    )
 }
 
 /// Text cut to `width` terminal columns without an ellipsis, as the reference
@@ -290,8 +310,7 @@ pub(crate) enum ListKey {
 
 /// The reference TUI's `SelectList` with its keys: Up and Down wrap around,
 /// Page Up and Page Down move by the visible count and stop at the ends, and
-/// the mouse wheel moves one row without wrapping. Any modifier, Shift
-/// included, makes a key no list key. The reference agent's row
+/// the mouse wheel moves one row without wrapping. The reference agent's row
 /// clicks (a press selects the row, a click confirms it) are not handled yet;
 /// the first dialog that takes clicks adds them here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,33 +381,33 @@ impl SelectList {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn key(&mut self, key: KeyEvent) -> ListKey {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        self.key_with(key, &Keymap::defaults(Default::default()))
+    }
+
+    pub(crate) fn key_with(&mut self, key: KeyEvent, keymap: &Keymap) -> ListKey {
         let count = self.items.len();
-        match key.code {
-            KeyCode::Esc => ListKey::Cancel,
-            KeyCode::Char('c') if control && !alt => ListKey::Cancel,
-            // A modified key is another key: `up` does not match `shift+up`.
-            _ if !key.modifiers.is_empty() => ListKey::Ignored,
-            KeyCode::Up | KeyCode::Down if count == 0 => ListKey::Moved,
-            KeyCode::Up => {
+        match keymap.first_match(order::SELECT, &key) {
+            Some(TuiSelectCancel) => ListKey::Cancel,
+            Some(TuiSelectUp | TuiSelectDown) if count == 0 => ListKey::Moved,
+            Some(TuiSelectUp) => {
                 self.selected = self.selected.checked_sub(1).unwrap_or(count - 1);
                 ListKey::Moved
             }
-            KeyCode::Down => {
+            Some(TuiSelectDown) => {
                 self.selected = (self.selected + 1) % count;
                 ListKey::Moved
             }
-            KeyCode::PageUp => {
+            Some(TuiSelectPageUp) => {
                 self.selected = self.selected.saturating_sub(self.max_visible);
                 ListKey::Moved
             }
-            KeyCode::PageDown => {
+            Some(TuiSelectPageDown) => {
                 self.selected = (self.selected + self.max_visible).min(count.saturating_sub(1));
                 ListKey::Moved
             }
-            KeyCode::Enter if count > 0 => ListKey::Confirm,
+            Some(TuiSelectConfirm) if count > 0 => ListKey::Confirm,
             _ => ListKey::Ignored,
         }
     }
@@ -497,15 +516,19 @@ impl<'a> Frame<'a> {
         empty: &'a str,
         confirm: &str,
         cancel: &str,
+        keys: &Keymap,
     ) -> Self {
         if list.items().is_empty() {
             Self {
-                footer: vec![Hint::cancel(cancel)],
+                footer: vec![Hint::new(keys.text(TuiSelectCancel), cancel)],
                 ..Self::new(title, Body::Text(empty))
             }
         } else {
             Self {
-                footer: vec![Hint::confirm(confirm), Hint::cancel(cancel)],
+                footer: vec![
+                    Hint::new(keys.text(TuiSelectConfirm), confirm),
+                    Hint::new(keys.text(TuiSelectCancel), cancel),
+                ],
                 ..Self::new(title, Body::List(list))
             }
         }
@@ -648,32 +671,53 @@ impl Selector {
         self.options.get(self.selected).map(String::as_str)
     }
 
+    #[cfg(test)]
     pub(crate) fn key(&mut self, key: KeyEvent) -> SelectorKey {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let plain = !control && !alt;
-        match key.code {
-            KeyCode::Char('o') if control && !alt => SelectorKey::ToggleTools,
-            KeyCode::Up | KeyCode::Char('k') if plain => {
-                self.selected = self.selected.saturating_sub(1);
+        self.key_with(key, &Keymap::defaults(Default::default()))
+    }
+
+    pub(crate) fn key_with(&mut self, key: KeyEvent, keymap: &Keymap) -> SelectorKey {
+        let plain = key.modifiers.is_empty();
+        let action = keymap
+            .first_match(order::SELECT, &key)
+            .or_else(|| match key.code {
+                _ if keymap.matches(AppToolsExpand, &key) => Some(AppToolsExpand),
+                KeyCode::Char('k') if plain => Some(TuiSelectUp),
+                KeyCode::Char('j') if plain => Some(TuiSelectDown),
+                _ => None,
+            });
+        match action {
+            Some(AppToolsExpand) => SelectorKey::ToggleTools,
+            Some(TuiSelectUp | TuiSelectPageUp) => {
+                let step = if action == Some(TuiSelectUp) {
+                    1
+                } else {
+                    SELECTOR_ROWS
+                };
+                self.selected = self.selected.saturating_sub(step);
                 SelectorKey::Moved
             }
-            KeyCode::Down | KeyCode::Char('j') if plain => {
-                self.selected = (self.selected + 1).min(self.options.len().saturating_sub(1));
+            Some(TuiSelectDown | TuiSelectPageDown) => {
+                let step = if action == Some(TuiSelectDown) {
+                    1
+                } else {
+                    SELECTOR_ROWS
+                };
+                self.selected = (self.selected + step).min(self.options.len().saturating_sub(1));
                 SelectorKey::Moved
             }
-            KeyCode::Enter if plain && !self.options.is_empty() => SelectorKey::Confirm,
-            // A line feed, which upstream also accepts.
-            KeyCode::Char('j') if control && !alt && !self.options.is_empty() => {
-                SelectorKey::Confirm
-            }
-            KeyCode::Esc => SelectorKey::Cancel,
-            KeyCode::Char('c') if control && !alt => SelectorKey::Cancel,
+            Some(TuiSelectConfirm) if !self.options.is_empty() => SelectorKey::Confirm,
+            Some(TuiSelectCancel) => SelectorKey::Cancel,
             _ => SelectorKey::Ignored,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn render(&self, width: u16) -> Vec<Line<'static>> {
+        self.render_with(width, &Keymap::defaults(Default::default()))
+    }
+
+    pub(crate) fn render_with(&self, width: u16, keymap: &Keymap) -> Vec<Line<'static>> {
         let width = width.max(1);
         let rule = Line::styled("─".repeat(usize::from(width)), role("border"));
         let accent = role("accent");
@@ -716,12 +760,7 @@ impl Selector {
             ));
         }
         lines.push(Line::raw(""));
-        let mut hints = hint_spans(&[Hint::new("↑↓", "navigate")], "");
-        hints.push(Span::raw("  "));
-        hints.extend(hint_spans(
-            &[Hint::confirm("select"), Hint::cancel("cancel")],
-            "  ",
-        ));
+        let hints = selector_hints(keymap, "select");
         lines.extend(span_rows(&hints, width));
         lines.extend([Line::raw(""), rule]);
         lines

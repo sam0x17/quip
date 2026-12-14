@@ -15,7 +15,7 @@
 
  ⠸ Running wc -l data/sample.csv · 12s
 
- ⠸ Working
+ ⠸ Working (escape to interrupt)
 
 ────────────────────────────────────────────────────────────────────────────────
 

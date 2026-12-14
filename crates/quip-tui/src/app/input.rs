@@ -1,12 +1,19 @@
 //! Upstream 1.8.0 keyboard actions and editor dispatch.
 
+#[cfg(test)]
+mod tests;
+
 use super::{
     Action, App, QueuedInputKind, Screen,
     completion::{self, Menu},
     patches::Change,
     search, tree,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::{
+    editor::{EditError, Editor},
+    keymap::{Action as KeyAction, Action::*, Keymap, actions::Context, order},
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use quip_types::DoubleEscapeAction;
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -15,7 +22,6 @@ use tokio::sync::mpsc;
 const DOUBLE_INTERRUPT: Duration = Duration::from_millis(500);
 /// Upstream scrolls a fullscreen page by the viewport height less this overlap.
 const PAGE_OVERLAP: usize = 4;
-const REGULAR_PAGE: isize = 12;
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -30,7 +36,7 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub(super) fn press_ctrl_c(&mut self, now: Instant) -> bool {
+    pub(super) fn press_clear(&mut self, now: Instant) -> bool {
         if self.close_hint_until.take().is_some_and(|end| now < end) {
             return true;
         }
@@ -57,22 +63,36 @@ impl App {
     }
 
     pub(super) fn key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
-        let modifiers = key.modifiers;
-        let control = modifiers.contains(KeyModifiers::CONTROL);
-        let alt = modifiers.contains(KeyModifiers::ALT);
-        let shift = modifiers.contains(KeyModifiers::SHIFT);
-        let other =
-            modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META);
-        let ctrl_c = control && !alt && !other && key.code == KeyCode::Char('c');
-        if !ctrl_c {
+        if key.kind == KeyEventKind::Release
+            || key
+                .modifiers
+                .intersects(KeyModifiers::HYPER | KeyModifiers::META)
+        {
+            return false;
+        }
+        let clear = self.keymap.matches(AppClear, &key);
+        if !clear {
             self.input.close_hint_until = None;
         }
         // A visible mouse selection takes its copy keys, Cmd+C among them, and Esc.
         if self.selection_key(key, actions) {
             return false;
         }
-        if other {
-            return false;
+        // Unmatched Super events must not become typed text, confirm a question or
+        // dismiss a modal. The terminal's native copy keys have already had priority.
+        if key.modifiers.contains(KeyModifiers::SUPER) {
+            // Questions only take explicit selection bindings. A Super
+            // shortcut in the chat must not reach an unrelated confirmation.
+            let question = self.trust_open()
+                || self.directory_prompt.is_some()
+                || self.import_prompt.is_some()
+                || self.delete_dialog.is_some()
+                || self.picker_delete.is_some();
+            if (question && !clear && self.keymap.first_match(order::SELECT, &key).is_none())
+                || self.keymap.first_match(KeyAction::ALL, &key).is_none()
+            {
+                return false;
+            }
         }
         // The upstream TUI's global debug key comes before search, modals and the focused component. Upstream's
         // `--resume` selector sets no debug handler, and upstream has no screen without a session, so
@@ -89,38 +109,40 @@ impl App {
             return self.trust_key(key, actions);
         }
         if self.directory_prompt.is_some() {
-            return self.directory_key(key, ctrl_c, actions);
+            return self.directory_key(key, clear, actions);
         }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
             return false;
         }
-        if search::toggle_key(key) {
-            if self.fullscreen {
-                self.toggle_search();
-                return false;
-            }
-            // Only the fullscreen viewport binds it; the upstream editor ignores
-            // Ctrl+Shift+F, while Ctrl+F still moves the cursor.
-            if shift {
-                return false;
-            }
+        if self.fullscreen
+            && self.screen == Screen::Chat
+            && !self.dialog_open()
+            && self.keymap.matches(TuiAltScreenSearch, &key)
+        {
+            self.toggle_search();
+            return false;
         }
         if self.search.is_some() {
             self.search_key(key);
             return false;
         }
-        if self.restoring_inputs && !(control && !alt && key.code == KeyCode::Char('c')) {
+        if self.restoring_inputs && !clear {
             return false;
         }
-        if self.switching && !matches!(key.code, KeyCode::Esc | KeyCode::Char('c' | 'd')) {
+        let interrupt = self.keymap.matches(AppInterrupt, &key);
+        if self.switching
+            && !(clear
+                || interrupt
+                || (self.editor.is_empty() && self.keymap.matches(AppExit, &key)))
+        {
             self.status = "Opening chat; your draft is preserved.".into();
             return false;
         }
         // The picker draws over both modals, so it also takes their keys.
         let picker = self.screen == Screen::Picker;
         if self.probe.modal.is_some() && !picker {
-            match self.probe.key(key) {
+            match self.probe.key(key, &self.keymap) {
                 super::probe::Effect::Send(command) => {
                     self.probe.requests.push(command);
                     self.send_probe_requests(actions);
@@ -134,7 +156,7 @@ impl App {
         // closes it, or keeps its job in the background, so a second one
         // quits as from the editor.
         if self.models.installs.screen.is_some() && !picker {
-            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+            if clear && self.input.press_clear(Instant::now()) {
                 return true;
             }
             self.install_key(key, actions);
@@ -149,21 +171,21 @@ impl App {
             return false;
         }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
-            let effect = modal.key(key);
+            let effect = modal.key_with(key, &self.keymap);
             self.settings_effect(effect, actions);
             return false;
         }
         if let Some(editor) = &mut self.rename_dialog {
-            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+            if clear && self.input.press_clear(Instant::now()) {
                 return true;
             }
             if self.pending {
                 return false;
             }
-            if key.code == KeyCode::Esc || ctrl_c {
+            if clear || self.keymap.matches(TuiSelectCancel, &key) {
                 self.rename_dialog = None;
                 self.status.clear();
-            } else if dialog_key(editor, key, true) {
+            } else if dialog_key(editor, key, &self.keymap, true) {
                 let name = editor.text().trim().to_owned();
                 if name.is_empty() {
                     self.rename_dialog = None;
@@ -182,17 +204,26 @@ impl App {
             return false;
         }
         if self.delete_dialog.is_some() {
-            return self.delete_dialog_key(key, ctrl_c, actions);
+            // A search shortcut is inert over this dialog. Sending it to the
+            // confirmation would cancel it, since any other key means no.
+            if self.fullscreen
+                && self.keymap.matches(TuiAltScreenSearch, &key)
+                && !clear
+                && !self.keymap.matches(TuiSelectCancel, &key)
+            {
+                return false;
+            }
+            return self.delete_dialog_key(key, clear, actions);
         }
         if self.import_prompt.is_some() {
-            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+            if clear && self.input.press_clear(Instant::now()) {
                 return true;
             }
             self.import_prompt_key(key, actions);
             return false;
         }
         if self.login.dialog.is_some() && !picker {
-            if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
+            if clear && self.input.press_clear(Instant::now()) {
                 return true;
             }
             self.login_key(key, actions);
@@ -208,143 +239,136 @@ impl App {
         // The reference agent's reload box takes the editor's place and every
         // key until the reload ends; a double Ctrl+C still exits.
         if self.reload_shown() {
-            return ctrl_c && self.input.press_ctrl_c(Instant::now());
+            return clear && self.input.press_clear(Instant::now());
         }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
-        if key.code == KeyCode::Esc && self.compaction.is_some() {
+        if interrupt && self.compaction.is_some() {
             self.cancel_compaction(actions);
             return false;
         }
-        if self.tree.is_some() && (!self.branch_summary_working() || key.code == KeyCode::Esc) {
-            if ctrl_c {
-                if self.input.press_ctrl_c(Instant::now()) {
-                    return true;
-                }
-                self.tree_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), actions);
-            } else {
-                self.tree_key(key, actions);
+        if self.tree.is_some()
+            && (!self.branch_summary_working()
+                || interrupt
+                || clear
+                || self.keymap.matches(TuiSelectCancel, &key))
+        {
+            if clear && self.input.press_clear(Instant::now()) {
+                return true;
             }
+            self.tree_key(key, actions);
             return false;
         }
         if let Some(forward) = self.input.jump_forward.take() {
-            if let KeyCode::Char(ch) = key.code
-                && !control
-                && !alt
+            if self
+                .keymap
+                .first_match(&[TuiEditorJumpForward, TuiEditorJumpBackward], &key)
+                .is_some()
             {
+                return false;
+            }
+            if let Some(ch) = printable(key) {
                 self.editor.jump(ch, forward);
+                return false;
             }
-            return false;
+            // A non-printable key cancels a jump and still performs its normal action.
         }
-        if ctrl_c {
-            if self.input.press_ctrl_c(Instant::now()) {
-                return true;
-            }
-            self.input.menu.close();
-            self.editor.clear();
-            return false;
-        }
-        if control && !alt && key.code == KeyCode::Char('d') && self.editor.is_empty() {
-            return true;
-        }
-        if control && !alt && key.code == KeyCode::Char('v') {
-            if self.session.is_some() && !self.switching {
-                self.attachments.paste = Some(super::attachments::Paste::Clipboard);
-            }
-            return false;
-        }
-        // The upstream fullscreen viewport sees these keys before the editor, except
-        // while the completion menu is open: like the upstream
-        // `Editor.capturesViewportInput`, the menu keeps PageUp/PageDown.
-        if !self.input.menu.open() && self.viewport_key(key) {
-            return false;
-        }
-        let input_kind = if alt {
-            QueuedInputKind::FollowUp
-        } else {
-            QueuedInputKind::Steering
-        };
-        if key.code == KeyCode::Esc && self.input.menu.active() {
-            self.input.menu.close();
-            return false;
-        }
-        if self.input.menu.open() {
-            match key.code {
-                KeyCode::Up | KeyCode::Down if !control && !alt => {
-                    self.input
-                        .menu
-                        .move_selection(key.code == KeyCode::Down, false);
-                    return false;
+        let menu_open = self.input.menu.open();
+        let menu_active = self.input.menu.active();
+        let matched = self
+            .keymap
+            .first_enabled(order::CHAT, &key, |action| match action {
+                // Suspend and search are handled before the editor.
+                AppSuspend | TuiAltScreenSearch => false,
+                _ if self.restoring_inputs => action == AppClear,
+                AppExit => self.editor.is_empty(),
+                _ if self.switching => matches!(action, AppInterrupt | AppClear),
+                TuiSelectCancel => menu_active,
+                _ => match action.info().context {
+                    Context::AltScreen => self.fullscreen && !menu_open,
+                    Context::Select => menu_open,
+                    _ => true,
+                },
+            });
+        let Some(action) = matched else {
+            if let Some(ch) = printable(key) {
+                if let Err(error) = self.editor.type_character(ch) {
+                    self.status = error.to_string();
                 }
-                KeyCode::PageUp | KeyCode::PageDown if !alt => {
-                    self.input
-                        .menu
-                        .move_selection(key.code == KeyCode::PageDown, true);
-                    return false;
-                }
-                KeyCode::Tab if !shift => {
-                    self.complete_selection();
-                    return false;
-                }
-                KeyCode::Enter if !shift && !control => {
-                    if self.complete_selection() {
-                        return self.submit(actions, input_kind);
-                    }
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        let menu_was_active = self.input.menu.active();
-        match key.code {
-            KeyCode::Esc if self.is_working() => self.interrupt(actions),
-            KeyCode::Esc if self.running_shell().is_some() => self.cancel_shell(actions),
-            KeyCode::Esc if self.extension_running.is_some() => {
-                self.cancel_extension_command(actions);
-            }
-            // The banner takes an Escape nothing above wants, as the
-            // reference agent's aborts come first.
-            KeyCode::Esc if self.probe.banner.is_some() && self.editor.text().is_empty() => {
-                self.probe.dismiss_banner();
-            }
-            KeyCode::Esc if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
-            // A command still waiting for its receipt keeps the pause
-            // status, and the tree must not replace its pending request.
-            KeyCode::Esc if self.pending || self.switching => self.pause(actions),
-            KeyCode::Esc if self.editor.text().trim().is_empty() => {
-                self.double_escape(Instant::now(), actions);
-            }
-            // As upstream does, Escape does nothing in an idle editor with a draft.
-            KeyCode::Esc => {}
-            KeyCode::BackTab if !control && !alt => {
-                self.request_chat_model(actions, super::models::Request::CycleThinking);
-            }
-            KeyCode::Tab if shift && !control && !alt => {
-                self.request_chat_model(actions, super::models::Request::CycleThinking);
-            }
-            KeyCode::Char('l') if control && !alt => {
-                self.request_chat_model(actions, super::models::Request::Model(String::new()));
-            }
-            KeyCode::Char(ch @ ('p' | 'P')) if control && !alt => {
-                self.request_chat_model(
-                    actions,
-                    super::models::Request::CycleModel {
-                        backwards: shift || ch == 'P',
-                    },
+                self.refresh_completion_mode(
+                    false,
+                    menu_active || completion::triggers_arguments(ch),
                 );
+            } else if raw_newline(key) {
+                self.insert("\n");
             }
-            KeyCode::Char('x') if control && !alt => {
+            return false;
+        };
+        match action {
+            _ if self.viewport_action(action) => return false,
+            AppClipboardPasteImage => {
+                if self.session.is_some() && !self.switching {
+                    self.attachments.paste = Some(super::attachments::Paste::Clipboard);
+                }
+                return false;
+            }
+            AppInterrupt if menu_active => {
+                self.input.menu.close();
+                return false;
+            }
+            AppInterrupt if self.is_working() => self.interrupt(actions),
+            AppInterrupt if self.running_shell().is_some() => self.cancel_shell(actions),
+            AppInterrupt if self.extension_running.is_some() => {
+                self.cancel_extension_command(actions)
+            }
+            AppInterrupt if self.probe.banner.is_some() && self.editor.is_empty() => {
+                self.probe.dismiss_banner()
+            }
+            AppInterrupt if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
+            AppInterrupt if self.pending || self.switching => self.pause(actions),
+            AppInterrupt if self.editor.text().trim().is_empty() => {
+                self.double_escape(Instant::now(), actions)
+            }
+            AppInterrupt => {}
+            AppExit => return true,
+            AppMessageFollowUp => {
+                if menu_open && !self.complete_selection() {
+                    return false;
+                }
+                return self.submit(actions, QueuedInputKind::FollowUp);
+            }
+            AppClear => {
+                if self.input.press_clear(Instant::now()) {
+                    return true;
+                }
+                self.input.menu.close();
+                self.editor.clear();
+                return false;
+            }
+            AppThinkingCycle => {
+                self.request_chat_model(actions, super::models::Request::CycleThinking)
+            }
+            AppModelSelect => {
+                self.request_chat_model(actions, super::models::Request::Model(String::new()))
+            }
+            AppModelCycleForward | AppModelCycleBackward => self.request_chat_model(
+                actions,
+                super::models::Request::CycleModel {
+                    backwards: action == AppModelCycleBackward,
+                },
+            ),
+            AppMessageCopy => {
                 if !self.copy_selection_key(actions) {
                     self.copy_last_assistant(actions, self.fullscreen);
                 }
             }
-            KeyCode::Char('g') if control && !alt => {
+            AppEditorExternal => {
                 self.input.menu.close();
                 self.input.edit_external = true;
                 return false;
             }
-            KeyCode::Char('t') if control && !alt => {
+            AppThinkingToggle => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
                 self.save_hide_thinking(!self.thinking);
@@ -357,86 +381,81 @@ impl App {
                     true,
                 );
             }
-            KeyCode::Char('o') if alt && !control => {
+            AppItemsInspect => {
                 self.start_focus();
                 return false;
             }
-            KeyCode::Char('o') if control && !alt => self.toggle_tool_output(),
-            KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
-            KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),
-            KeyCode::PageUp | KeyCode::PageDown => {
-                self.editor
-                    .page(key.code == KeyCode::PageDown, self.editor.layout_width(), 5);
+            AppToolsExpand => self.toggle_tool_output(),
+            AppMessageDequeue => self.restore_queued_inputs(actions),
+            AppSessionNew | AppSessionTree | AppSessionFork | AppSessionResume => {
+                // Share command handlers, without recording a synthetic command or taking
+                // the draft. A chat switch saves it through the normal send path.
+                if self.pending {
+                    self.status =
+                        "Waiting for the command receipt; your draft is preserved.".into();
+                    return false;
+                }
+                self.input.menu.close();
+                match action {
+                    AppSessionNew => {
+                        self.new_chat(actions, None);
+                    }
+                    AppSessionTree => self.open_tree(tree::Mode::Tree, actions),
+                    AppSessionFork => self.open_tree(tree::Mode::Fork, actions),
+                    AppSessionResume => {
+                        self.send(actions, Action::Picker);
+                    }
+                    _ => unreachable!(),
+                }
+                return false;
             }
-            KeyCode::Enter if shift => self.insert("\n"),
-            KeyCode::Char('j') if control && !alt => self.insert("\n"),
-            // Upstream accepts backslash + Enter when the terminal can't report Shift+Enter.
-            KeyCode::Enter
-                if !alt && self.editor.text()[..self.editor.cursor()].ends_with('\\') =>
-            {
+            TuiInputCopy => return false,
+            TuiSelectCancel => {
+                self.input.menu.close();
+                return false;
+            }
+            TuiSelectUp | TuiSelectDown | TuiSelectPageUp | TuiSelectPageDown => {
+                self.input.menu.move_selection(
+                    matches!(action, TuiSelectDown | TuiSelectPageDown),
+                    matches!(action, TuiSelectPageUp | TuiSelectPageDown),
+                );
+                return false;
+            }
+            TuiInputTab => {
+                if menu_open {
+                    self.complete_selection();
+                } else {
+                    self.refresh_completion_mode(true, false);
+                }
+                return false;
+            }
+            TuiSelectConfirm => {
+                return self.complete_selection()
+                    && self.submit(actions, QueuedInputKind::Steering);
+            }
+            TuiInputNewLine => self.insert("\n"),
+            // Backslash + submit works even when a terminal cannot report Shift+Enter.
+            TuiInputSubmit if self.editor.text()[..self.editor.cursor()].ends_with('\\') => {
                 self.editor.backspace();
                 self.insert("\n");
             }
-            KeyCode::Enter => return self.submit(actions, input_kind),
-            KeyCode::Up if alt => self.restore_queued_inputs(actions),
-            KeyCode::Up => self.editor.navigate_up(self.editor.layout_width()),
-            KeyCode::Down if !alt => self.editor.navigate_down(self.editor.layout_width()),
-            KeyCode::Left if alt || control => self.editor.word_left(),
-            KeyCode::Right if alt || control => self.editor.word_right(),
-            KeyCode::Char('b') if alt && !control => self.editor.word_left(),
-            KeyCode::Char('f') if alt && !control => self.editor.word_right(),
-            KeyCode::Left => self.editor.left(),
-            KeyCode::Right => self.editor.right(),
-            KeyCode::Char('b') if control && !alt => self.editor.left(),
-            KeyCode::Char('f') if control && !alt => self.editor.right(),
-            KeyCode::Home => self.editor.home(),
-            KeyCode::End => self.editor.end(),
-            KeyCode::Char('a') if control && !alt => self.editor.home(),
-            KeyCode::Char('e') if control && !alt => self.editor.end(),
-            KeyCode::Char('w') if control && !alt => self.editor.kill_word_left(),
-            KeyCode::Backspace if alt => self.editor.kill_word_left(),
-            KeyCode::Char('d') if alt && !control => self.editor.kill_word_right(),
-            KeyCode::Delete if alt => self.editor.kill_word_right(),
-            KeyCode::Char('u') if control && !alt => self.editor.kill_to_start(),
-            KeyCode::Char('k') if control && !alt => self.editor.kill_to_end(),
-            KeyCode::Char('d') if control && !alt => self.editor.delete(),
-            KeyCode::Char('-' | '_') if control && !alt => self.editor.undo(),
-            KeyCode::Char('y') if control ^ alt => {
-                let result = if control {
-                    self.editor.yank()
-                } else {
-                    self.editor.yank_pop()
-                };
-                if let Err(error) = result {
+            TuiInputSubmit => return self.submit(actions, QueuedInputKind::Steering),
+            TuiEditorJumpForward | TuiEditorJumpBackward => {
+                self.input.jump_forward = Some(action == TuiEditorJumpForward);
+            }
+            _ => {
+                if let Err(error) = edit(&mut self.editor, action) {
                     self.status = error.to_string();
                 }
             }
-            KeyCode::Char(']') if control => self.input.jump_forward = Some(!alt),
-            KeyCode::Backspace => self.editor.backspace(),
-            KeyCode::Delete => self.editor.delete(),
-            KeyCode::Tab if !shift => {
-                self.refresh_completion_mode(true, false);
-                return false;
-            }
-            KeyCode::Char(ch) if !control && !alt => {
-                if let Err(error) = self.editor.type_character(ch) {
-                    self.status = error.to_string();
-                }
-                let arguments = menu_was_active || completion::triggers_arguments(ch);
-                self.refresh_completion_mode(false, arguments);
-                return false;
-            }
-            _ => {}
         }
-        // The reference TUI's editor reopens a closed menu after deleting one
-        // character either way (Backspace, Delete, Ctrl+D), but not after
-        // deleting a word.
-        let deleted_character = match key.code {
-            KeyCode::Backspace | KeyCode::Delete => !alt,
-            KeyCode::Char('d') => control && !alt,
-            _ => false,
-        };
-        if menu_was_active || deleted_character {
+        // Deleting one character reopens closed completions. Deleting a word does not.
+        if menu_active
+            || matches!(
+                action,
+                TuiEditorDeleteCharBackward | TuiEditorDeleteCharForward
+            )
+        {
             self.refresh_completion();
         }
         false
@@ -460,11 +479,6 @@ impl App {
         }
     }
 
-    /// The transcript is on screen unless the standalone picker owns it.
-    fn transcript_visible(&self) -> bool {
-        !(self.screen == Screen::Picker && self.session.is_none())
-    }
-
     /// Ctrl+O, which the upstream agent's questions in a chat and its extension
     /// selector pass on too, and in fullscreen a click on a startup listing
     /// row. It expands or collapses the startup header and listing, and sets
@@ -480,13 +494,9 @@ impl App {
     }
 
     fn toggle_search(&mut self) {
-        self.search = match self.search.take() {
-            Some(_) => None,
-            None if self.transcript_visible() && !self.dialog_open() => {
-                Some(search::Search::default())
-            }
-            None => None,
-        };
+        if self.search.take().is_none() {
+            self.search = Some(search::Search::new(&self.keymap));
+        }
     }
 
     /// Whether a question, a dialog, a modal or the tree is open. Each takes
@@ -510,41 +520,41 @@ impl App {
             || self.tree.is_some()
     }
 
-    /// While search is open, upstream routes navigation and viewport keys first and
-    /// gives every other key to the search input, never to the chat draft.
+    /// Search navigation and viewport keys take precedence over the query input.
     fn search_key(&mut self, key: KeyEvent) {
-        match search::command(key) {
-            Some(search::Command::Close) => self.search = None,
-            Some(search::Command::Navigate(direction)) => {
+        let action = self.keymap.first_match(order::SEARCH, &key);
+        match action {
+            Some(TuiAltScreenSearchClose) => self.search = None,
+            Some(action) if self.viewport_action(action) => {}
+            _ => {
                 if let Some(search) = &mut self.search {
-                    search.navigate(direction);
-                }
-            }
-            None if self.viewport_key(key) => {}
-            None => {
-                if let Some(search) = &mut self.search {
-                    search.key(key);
+                    match action {
+                        Some(TuiAltScreenSearchNext) => search.navigate(search::Direction::Next),
+                        Some(TuiAltScreenSearchPrevious) => {
+                            search.navigate(search::Direction::Previous)
+                        }
+                        _ => search.key(key, action),
+                    }
                 }
             }
         }
     }
 
-    /// Upstream 1.8.0 `tui.altScreen` page, top/bottom and prompt keys. Plain
-    /// Home/End and Ctrl+PageUp/PageDown stay with the editor.
-    fn viewport_key(&mut self, key: KeyEvent) -> bool {
-        if !self.fullscreen {
-            return false;
-        }
+    fn viewport_action(&mut self, action: KeyAction) -> bool {
         let page = self.scroll.height().saturating_sub(PAGE_OVERLAP).max(1) as isize;
-        match (key.code, key.modifiers) {
-            (KeyCode::PageUp, KeyModifiers::NONE) => self.scroll.scroll_by(-page),
-            (KeyCode::PageDown, KeyModifiers::NONE) => self.scroll.scroll_by(page),
-            (KeyCode::Home, KeyModifiers::CONTROL) => self.scroll.scroll_to_start(),
-            (KeyCode::End, KeyModifiers::CONTROL) => self.scroll.scroll_to_end(),
-            _ => match search::prompt_jump(key) {
-                Some(direction) => self.jump_to_prompt(direction),
-                None => return false,
-            },
+        let half = (self.scroll.height() / 2).max(1) as isize;
+        match action {
+            TuiAltScreenPageUp => self.scroll.scroll_by(-page),
+            TuiAltScreenPageDown => self.scroll.scroll_by(page),
+            TuiAltScreenHalfPageUp => self.scroll.scroll_by(-half),
+            TuiAltScreenHalfPageDown => self.scroll.scroll_by(half),
+            TuiAltScreenLineUp => self.scroll.scroll_by(-1),
+            TuiAltScreenLineDown => self.scroll.scroll_by(1),
+            TuiAltScreenTop => self.scroll.scroll_to_start(),
+            TuiAltScreenBottom => self.scroll.scroll_to_end(),
+            TuiAltScreenPreviousPrompt => self.jump_to_prompt(search::Direction::Previous),
+            TuiAltScreenNextPrompt => self.jump_to_prompt(search::Direction::Next),
+            _ => return false,
         }
         true
     }
@@ -610,43 +620,114 @@ impl App {
     }
 }
 
-pub(super) fn dialog_key(
-    editor: &mut crate::editor::Editor,
+/// Crossterm decodes a legacy ESC CR as Alt+Enter. Let a named binding
+/// (usually follow-up) take it first. A literal line feed can also reach the editor.
+fn raw_newline(key: KeyEvent) -> bool {
+    matches!(
+        (key.code, key.modifiers),
+        (KeyCode::Char('\n'), KeyModifiers::NONE) | (KeyCode::Enter, KeyModifiers::ALT)
+    )
+}
+
+fn printable(key: KeyEvent) -> Option<char> {
+    if let KeyCode::Char(ch) = key.code
+        && !ch.is_control()
+        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+    {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+/// Editor operations shared by the chat draft, search, and dialog fields.
+fn edit(editor: &mut Editor, action: KeyAction) -> Result<(), EditError> {
+    let width = editor.layout_width();
+    match action {
+        TuiEditorHistoryPrevious => editor.history_previous(),
+        TuiEditorHistoryNext => editor.history_next(),
+        TuiEditorCursorUp => editor.navigate_up(width),
+        TuiEditorCursorDown => editor.navigate_down(width),
+        TuiEditorPageUp | TuiEditorPageDown => editor.page(action == TuiEditorPageDown, width, 5),
+        TuiEditorCursorWordLeft => editor.word_left(),
+        TuiEditorCursorWordRight => editor.word_right(),
+        TuiEditorCursorLeft => editor.left(),
+        TuiEditorCursorRight => editor.right(),
+        TuiEditorCursorLineStart => editor.home(),
+        TuiEditorCursorLineEnd => editor.end(),
+        TuiEditorDeleteWordBackward => editor.kill_word_left(),
+        TuiEditorDeleteWordForward => editor.kill_word_right(),
+        TuiEditorDeleteToLineStart => editor.kill_to_start(),
+        TuiEditorDeleteToLineEnd => editor.kill_to_end(),
+        TuiEditorDeleteCharBackward => editor.backspace(),
+        TuiEditorDeleteCharForward => editor.delete(),
+        TuiEditorUndo => editor.undo(),
+        TuiEditorYank => editor.yank()?,
+        TuiEditorYankPop => editor.yank_pop()?,
+        TuiInputNewLine => editor.insert("\n")?,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn edit_field(editor: &mut Editor, key: KeyEvent, action: Option<KeyAction>) {
+    if let Some(action) = action {
+        let _ = edit(editor, action);
+    } else if let Some(ch) = printable(key) {
+        let _ = editor.type_character(ch);
+    }
+}
+
+/// Tree and picker fields have tighter byte budgets than the main composer. An
+/// insertion from the kill ring can be larger than a single keypress.
+pub(super) fn edit_bounded(
+    editor: &mut Editor,
     key: KeyEvent,
+    action: Option<KeyAction>,
+    limit: usize,
+) {
+    if matches!(action, Some(TuiEditorYank | TuiEditorYankPop)) {
+        let before = editor.clone();
+        edit_field(editor, key, action);
+        if editor.text().len() > limit {
+            *editor = before;
+        }
+        return;
+    }
+    let extra = match action {
+        None => printable(key).map_or(0, char::len_utf8),
+        Some(TuiInputNewLine) => 1,
+        _ => 0,
+    };
+    if editor.text().len() + extra <= limit {
+        edit_field(editor, key, action);
+    }
+}
+
+/// A single-line input has its own deletion and movement priority. Multiline fields
+/// use editor priority, without the app or its completion menu.
+pub(super) fn dialog_key(
+    editor: &mut Editor,
+    key: KeyEvent,
+    keymap: &Keymap,
     single_line: bool,
 ) -> bool {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let insert_line = !single_line && (key.modifiers.contains(KeyModifiers::SHIFT) || alt);
-    let width = editor.layout_width();
-    match key.code {
-        KeyCode::Enter if insert_line => {
-            let _ = editor.insert("\n");
-        }
-        KeyCode::Enter => return true,
-        KeyCode::Up => editor.navigate_up(width),
-        KeyCode::Down => editor.navigate_down(width),
-        KeyCode::Left if ctrl || alt => editor.word_left(),
-        KeyCode::Right if ctrl || alt => editor.word_right(),
-        KeyCode::Left => editor.left(),
-        KeyCode::Right => editor.right(),
-        KeyCode::Char('a') if ctrl => editor.home(),
-        KeyCode::Char('e') if ctrl => editor.end(),
-        KeyCode::Char('u') if ctrl => editor.kill_to_start(),
-        KeyCode::Char('k') if ctrl => editor.kill_to_end(),
-        KeyCode::Char('w') if ctrl => editor.kill_word_left(),
-        KeyCode::Char('d') if ctrl => editor.delete(),
-        KeyCode::Char('y') if ctrl => {
-            let _ = editor.yank();
-        }
-        KeyCode::Home => editor.home(),
-        KeyCode::End => editor.end(),
-        KeyCode::Backspace => editor.backspace(),
-        KeyCode::Delete => editor.delete(),
-        KeyCode::Char(ch) if !ctrl && !alt => {
-            let _ = editor.type_character(ch);
-        }
-        _ => {}
+    let action = if single_line {
+        keymap.first_match(order::INPUT, &key)
+    } else {
+        keymap.first_enabled(order::CHAT, &key, |action| {
+            matches!(action.info().context, Context::Editor | Context::Input)
+        })
+    };
+    if action == Some(TuiInputSubmit)
+        || (single_line && key.code == KeyCode::Char('\n') && key.modifiers.is_empty())
+    {
+        return true;
+    }
+    if !single_line && action.is_none() && raw_newline(key) {
+        let _ = editor.insert("\n");
+    } else {
+        edit_field(editor, key, action);
     }
     false
 }
@@ -659,12 +740,12 @@ mod close_hint_tests {
     fn second_press_must_precede_the_displayed_deadline() {
         let now = Instant::now();
         let mut input = Input::default();
-        assert!(!input.press_ctrl_c(now));
+        assert!(!input.press_clear(now));
         let end = now + DOUBLE_INTERRUPT;
         assert_eq!(input.close_hint_until, Some(end));
-        assert!(!input.press_ctrl_c(end));
+        assert!(!input.press_clear(end));
         assert_eq!(input.close_hint_until, Some(end + DOUBLE_INTERRUPT));
-        assert!(input.press_ctrl_c(end + DOUBLE_INTERRUPT - Duration::from_millis(1)));
+        assert!(input.press_clear(end + DOUBLE_INTERRUPT - Duration::from_millis(1)));
         assert!(input.close_hint_until.is_none());
     }
 }

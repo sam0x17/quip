@@ -130,7 +130,7 @@ fn the_thinking_selector_names_its_keys_and_marks_the_saved_default() {
     app.command("/thinking", &actions);
     let (rows, _) = app.model_rows(110, 40).unwrap();
     let text: Vec<_> = rows.iter().map(ToString::to_string).collect();
-    assert!(text.contains(&" Shift+Tab cycles thinking levels in-session".to_owned()));
+    assert!(text.contains(&" Shift+Tab cycles thinking levels in this chat".to_owned()));
     let hint = rows.last().unwrap();
     assert_eq!(
         hint.to_string(),
@@ -158,6 +158,48 @@ fn the_thinking_selector_names_its_keys_and_marks_the_saved_default() {
         app.command("/thinking", &actions);
         assert!(!panel_text(&app, 110).contains(" · default"));
     }
+}
+
+#[test]
+fn thinking_labels_and_keys_change_together() {
+    use crate::keymap::{KeyId, Platform};
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::new(
+        Platform::default(),
+        vec![
+            (AppThinkingCycle, vec![KeyId::parse("f1").unwrap()]),
+            (AppThinkingSave, vec![KeyId::parse("f2").unwrap()]),
+            (TuiSelectConfirm, vec![KeyId::parse("f3").unwrap()]),
+            (TuiSelectCancel, vec![KeyId::parse("super+c").unwrap()]),
+        ],
+    ));
+    app.command("/thinking", &tx);
+    let rows = app.model_rows(110, 40).unwrap().0;
+    assert!(
+        rows.iter()
+            .any(|row| row.to_string().contains("F1 cycles thinking levels"))
+    );
+    assert_eq!(
+        rows.last().unwrap().to_string(),
+        "  F3 to select · F2 to set as default in /settings · Super+C to cancel"
+    );
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    app.key(ctrl_s(), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.models.modal.is_some());
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::Char('c'), KeyModifiers::SUPER), &tx);
+    assert!(app.models.modal.is_none());
+    app.command("/thinking", &tx);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::F(2), KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
 }
 
 /// Ctrl+S sets the chat's level at once, as Enter does, and opens
@@ -1359,4 +1401,82 @@ fn model_search_ranks_rows_with_the_slash_menu_matcher() {
     assert_eq!(rows("4o"), ["mini-4o", "mini-o4"]);
     assert_eq!(rows("mini/external"), ["mini-4o", "mini-o4"]);
     assert_eq!(rows("abliterated   QWEN"), ["qwen-abliterated"]);
+}
+
+#[test]
+fn scoped_shortcuts_reorder_only_on_the_chosen_key_and_use_the_same_hint() {
+    use crate::keymap::{KeyId, Platform};
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::new(
+        Platform::default(),
+        vec![
+            (AppModelsReorderUp, vec![KeyId::parse("f6").unwrap()]),
+            (TuiSelectDown, vec![KeyId::parse("f7").unwrap()]),
+            (AppModelsSave, vec![KeyId::parse("f8").unwrap()]),
+        ],
+    ));
+    app.command("/scoped-models", &tx);
+    let hint = app
+        .model_rows(160, 40)
+        .unwrap()
+        .0
+        .last()
+        .unwrap()
+        .to_string();
+    assert!(hint.contains("f6/") && hint.contains("f8 save"), "{hint}");
+    app.key(ctrl_s(), &tx);
+    assert!(app.models.modal.is_some());
+    app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+    assert!(app.models.modal.is_none());
+    app.command("/scoped-models", &tx);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::F(7), KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Up, KeyModifiers::ALT), &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::F(6), KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Scope(vec![
+            "qwen-standard".into(),
+            "qwen-abliterated".into(),
+            "non-reasoning".into()
+        ])
+    );
+}
+
+#[test]
+fn the_model_panel_uses_select_bindings_and_literal_effort_arrows() {
+    use crate::keymap::{KeyId, Platform};
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::new(
+        Platform::default(),
+        vec![
+            (TuiSelectDown, vec![KeyId::parse("f1").unwrap()]),
+            (TuiSelectConfirm, vec![KeyId::parse("f2").unwrap()]),
+            (
+                KeyAction::TuiEditorCursorLeft,
+                vec![KeyId::parse("f3").unwrap()],
+            ),
+        ],
+    ));
+    app.command("/model", &tx);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::F(1), KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    let before = panel_text(&app, 110);
+    assert!(before.contains("●high"), "{before}");
+    app.key(key(KeyCode::F(3), KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 110).contains("●high"));
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 110).contains("●low"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_err());
+    app.key(key(KeyCode::F(2), KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_ok());
 }

@@ -79,7 +79,7 @@ cursor hidden
 30 65..120 bg=#2b2b2b
 31 0..120 bg=#2b2b2b
 33 1..2 fg=#e45be2
-33 3..10 fg=#9d9d9d
+33 3..32 fg=#9d9d9d
 35 0..120 fg=#d51dd4
 36 0..1 reversed
 37 0..120 fg=#d51dd4

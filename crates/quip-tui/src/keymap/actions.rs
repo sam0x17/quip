@@ -27,8 +27,6 @@ pub(crate) enum Context {
     ModelSelector,
     /// The scoped models selector.
     ScopedModels,
-    /// The agents panel.
-    AgentPanel,
 }
 
 /// The keys an action has before any user configuration.
@@ -260,6 +258,7 @@ actions! {
 }
 
 /// The number of upstream actions, which come first in [`Action::ALL`].
+#[cfg(test)]
 pub(crate) const UPSTREAM_ACTIONS: usize = 90;
 
 /// The upstream `KEYBINDING_NAME_MIGRATIONS`: names that upstream keybinding files used before action IDs.
@@ -366,6 +365,7 @@ impl Action {
     }
 
     /// Whether upstream has this action. Quip's own actions follow the upstream ones.
+    #[cfg(test)]
     pub(crate) fn is_upstream(self) -> bool {
         self.index() < UPSTREAM_ACTIONS
     }

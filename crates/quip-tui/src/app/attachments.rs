@@ -1,6 +1,7 @@
 use super::App;
 use crate::clipboard::{self, Clipboard};
-use crossterm::event::{Event, KeyCode};
+use crate::keymap::{Action::*, Keymap};
+use crossterm::event::Event;
 use quip_runtime::prompt::{Attachment, UserPrompt};
 use quip_types::{MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, SessionId};
 use std::{
@@ -59,10 +60,12 @@ impl Attachments {
         self.queued_bytes = 0;
     }
 
-    pub(super) fn discard_submits(&mut self) {
+    /// A failed paste must never send the partial draft, even with rebound
+    /// submission or acceptance keys in the queued input.
+    pub(super) fn discard_submits(&mut self, keymap: &Keymap) {
         let before = self.queued.len();
         self.queued
-            .retain(|e| !matches!(e, Event::Key(k) if k.code == KeyCode::Enter));
+            .retain(|e| !matches!(e, Event::Key(k) if keymap.first_match(&[TuiInputSubmit, TuiSelectConfirm, AppMessageFollowUp], k).is_some()));
         self.queued_bytes -= before - self.queued.len();
     }
 

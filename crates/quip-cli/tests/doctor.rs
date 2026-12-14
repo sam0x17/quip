@@ -63,6 +63,58 @@ fn doctor_reports_fresh_state_without_initializing_it() {
 }
 
 #[test]
+fn presentation_reports_the_terminal_files_without_failing_or_rewriting_them() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let run = || {
+        let output = command(&paths)
+            .env("HOME", root.path())
+            .env_remove(quip_types::compat::AGENT_DIR_VAR)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let fresh = run();
+    assert_eq!(diagnostic(&fresh, "presentation"), "ok");
+    let text = detail(&fresh, "presentation");
+    assert!(text.contains("Keybindings: defaults (0 issues)"));
+    assert!(text.contains("Themes: 2 built-in."));
+    assert!(text.contains("The theme setting \"system\" loads."));
+    assert!(!paths.config.exists());
+
+    let dir = paths.config.join("themes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut mint: Value = serde_json::from_str(quip_tui::theme_files::BUILTIN_THEMES[0].1).unwrap();
+    mint["name"] = "mint".into();
+    std::fs::write(dir.join("mint.json"), mint.to_string()).unwrap();
+    std::fs::write(dir.join("broken.json"), "{").unwrap();
+    let file = paths.config.join("keybindings.toml");
+    let bindings = "\"app.missing\" = \"ctrl+q\"\n";
+    std::fs::write(&file, bindings).unwrap();
+    let issues = run();
+    assert_eq!(diagnostic(&issues, "presentation"), "notice");
+    let text = detail(&issues, "presentation");
+    assert!(text.contains("keybindings.toml (1 issue)"), "{text}");
+    assert!(text.contains("unknown keybinding action"));
+    assert!(
+        text.contains("Themes: 2 built-in, 1 auto (user)."),
+        "{text}"
+    );
+    assert!(text.contains("broken.json"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), bindings);
+
+    std::fs::remove_file(dir.join("broken.json")).unwrap();
+    std::fs::write(&file, "\"app.exit\" = [").unwrap();
+    let rejected = run();
+    assert_eq!(diagnostic(&rejected, "presentation"), "notice");
+    assert!(detail(&rejected, "presentation").contains("line 1 column"));
+    assert!(!paths.state.exists());
+}
+
+#[test]
 fn doctor_counts_the_saved_project_trust_decisions_and_reports_an_unusable_store() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();

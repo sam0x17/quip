@@ -1,6 +1,7 @@
 pub(super) mod summary;
 
 use super::{Action, App, render::truncate};
+use crate::keymap::{Action::*, Keymap, actions::Context, order};
 use crate::{editor::Editor, network::TreeMutation, palette::role, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
@@ -398,9 +399,10 @@ impl Picker {
         &mut self,
         width: u16,
         height: u16,
+        keys: &Keymap,
     ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
         if let Some(summary) = &self.summary {
-            return summary.rows(width, height);
+            return summary.rows(width, height, keys);
         }
         let width = usize::from(width);
         let border = || Line::styled("─".repeat(width), role("border"));
@@ -410,13 +412,29 @@ impl Picker {
             lines.push(border());
             lines.push(Line::styled("   Session Tree", Modifier::BOLD));
             let hints = [
-                "  ↑/↓ move · ←/→ page · option+←/→ branch · ctrl+x copy · shift+l label · shift+t label time",
-                "  filters ctrl+d/t/u/l/a · cycle ctrl+o/shift+ctrl+o",
+                format!(
+                    "  {}/{} move · {}/{} page · {} copy · {} label · {} time",
+                    keys.text(TuiSelectUp),
+                    keys.text(TuiSelectDown),
+                    keys.text(TuiSelectPageUp),
+                    keys.text(TuiSelectPageDown),
+                    keys.text(AppMessageCopy),
+                    keys.text(AppTreeEditLabel),
+                    keys.text(AppTreeToggleLabelTimestamp)
+                ),
+                format!(
+                    "  {}/{} branch · {} filter · {}/{} cycle",
+                    keys.text(AppTreeFoldOrUp),
+                    keys.text(AppTreeUnfoldOrDown),
+                    keys.text(AppTreeFilterDefault),
+                    keys.text(AppTreeFilterCycleForward),
+                    keys.text(AppTreeFilterCycleBackward)
+                ),
             ];
             lines.extend(
                 hints
                     .into_iter()
-                    .map(|hint| Line::styled(truncate(hint, width, ""), muted)),
+                    .map(|hint| Line::styled(truncate(&hint, width, ""), muted)),
             );
             let prompt = "  Type to search: ";
             let available = width.saturating_sub(UnicodeWidthStr::width(prompt));
@@ -452,7 +470,14 @@ impl Picker {
                 "  {}",
                 value.lines.into_iter().next().unwrap_or_default()
             )));
-            lines.push(Line::styled("  Enter save  Esc cancel", muted));
+            lines.push(Line::styled(
+                format!(
+                    "  {} save  {} cancel",
+                    keys.display(TuiInputSubmit),
+                    keys.display(TuiSelectCancel)
+                ),
+                muted,
+            ));
             lines.push(Line::raw(""));
             lines.push(border());
             return (lines, cursor);
@@ -665,9 +690,6 @@ impl App {
         let Some(tree) = self.tree.as_mut() else {
             return;
         };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if tree.label_edit.is_some() {
             self.tree_label_key(key, actions);
             return;
@@ -678,15 +700,32 @@ impl App {
         }
         let selection = tree.selected_id();
         let mut rebuild = false;
-        match key.code {
-            KeyCode::Esc if !tree.query.is_empty() => {
+        let action = self
+            .keymap
+            .first_enabled(order::TREE, &key, |action| {
+                action != AppSuspend
+                    && (tree.mode == Mode::Tree
+                        || action == AppClear
+                        || order::SELECT.contains(&action))
+            })
+            .or_else(|| match (key.code, key.modifiers) {
+                (KeyCode::Left, KeyModifiers::NONE) if tree.mode == Mode::Fork => {
+                    Some(TuiSelectPageUp)
+                }
+                (KeyCode::Right, KeyModifiers::NONE) if tree.mode == Mode::Fork => {
+                    Some(TuiSelectPageDown)
+                }
+                _ => None,
+            });
+        match action {
+            Some(AppClear | TuiSelectCancel) if !tree.query.is_empty() => {
                 tree.query.clear();
                 tree.folded.clear();
                 rebuild = true;
             }
-            KeyCode::Esc => self.tree = None,
+            Some(AppClear | TuiSelectCancel) => self.tree = None,
             _ if self.pending => {}
-            KeyCode::Enter => {
+            Some(TuiSelectConfirm) => {
                 if let (Some(node), Some((session, branch))) = (selection, tree.snapshot.clone()) {
                     let same = tree.mode == Mode::Tree
                         && branch.head == Some(node)
@@ -713,10 +752,10 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Left | KeyCode::Right if tree.mode == Mode::Tree && (alt || control) => {
-                tree.branch_key(key.code == KeyCode::Right);
+            Some(AppTreeFoldOrUp | AppTreeUnfoldOrDown) => {
+                tree.branch_key(action == Some(AppTreeUnfoldOrDown));
             }
-            KeyCode::PageUp | KeyCode::Left if tree.selected == 0 && tree.next.is_some() => {
+            Some(TuiSelectPageUp) if tree.selected == 0 && tree.next.is_some() => {
                 let request = Action::ReadTree {
                     session_id: tree.id,
                     after: tree.next,
@@ -724,22 +763,22 @@ impl App {
                 self.pending = self.send(actions, request);
                 return;
             }
-            KeyCode::PageUp | KeyCode::Left => {
-                tree.selected = tree.selected.saturating_sub(tree.page_size)
-            }
-            KeyCode::PageDown | KeyCode::Right => {
+            Some(TuiSelectPageUp) => tree.selected = tree.selected.saturating_sub(tree.page_size),
+            Some(TuiSelectPageDown) => {
                 tree.selected =
                     (tree.selected + tree.page_size).min(tree.rows.len().saturating_sub(1));
             }
-            KeyCode::Up if tree.selected == 0 => tree.selected = tree.rows.len().saturating_sub(1),
-            KeyCode::Up => tree.selected -= 1,
-            KeyCode::Down if !tree.rows.is_empty() => {
+            Some(TuiSelectUp) if tree.selected == 0 => {
+                tree.selected = tree.rows.len().saturating_sub(1)
+            }
+            Some(TuiSelectUp) => tree.selected -= 1,
+            Some(TuiSelectDown) if !tree.rows.is_empty() => {
                 tree.selected = (tree.selected + 1) % tree.rows.len()
             }
-            KeyCode::Char('t' | 'T') if shift && !control && !alt && tree.mode == Mode::Tree => {
+            Some(AppTreeToggleLabelTimestamp) => {
                 tree.show_label_times = !tree.show_label_times;
             }
-            KeyCode::Char('l' | 'L') if shift && !control && !alt && tree.mode == Mode::Tree => {
+            Some(AppTreeEditLabel) => {
                 if let Some(id) = selection {
                     let mut edit = Editor::new();
                     let label = tree.entries[tree.rows[tree.selected].entry]
@@ -750,7 +789,7 @@ impl App {
                     tree.label_edit = Some((id, edit));
                 }
             }
-            KeyCode::Char('x') if control && tree.mode == Mode::Tree => {
+            Some(AppMessageCopy) => {
                 if let Some(node_id) = selection {
                     let request = Action::CopyTreeEntry {
                         session_id: tree.id,
@@ -760,37 +799,36 @@ impl App {
                 }
                 return;
             }
-            KeyCode::Char(ch) if control && tree.mode == Mode::Tree => {
-                tree.filter = match ch.to_ascii_lowercase() {
-                    'd' => Filter::Default,
-                    't' if tree.filter != Filter::NoTools => Filter::NoTools,
-                    'u' if tree.filter != Filter::User => Filter::User,
-                    'l' if tree.filter != Filter::Labeled => Filter::Labeled,
-                    'a' if tree.filter != Filter::All => Filter::All,
-                    't' | 'u' | 'l' | 'a' => Filter::Default,
-                    'o' => {
+            Some(filter) if filter.info().context == Context::TreeFilter => {
+                tree.filter = match filter {
+                    AppTreeFilterDefault => Filter::Default,
+                    AppTreeFilterNoTools if tree.filter != Filter::NoTools => Filter::NoTools,
+                    AppTreeFilterUserOnly if tree.filter != Filter::User => Filter::User,
+                    AppTreeFilterLabeledOnly if tree.filter != Filter::Labeled => Filter::Labeled,
+                    AppTreeFilterAll if tree.filter != Filter::All => Filter::All,
+                    AppTreeFilterNoTools
+                    | AppTreeFilterUserOnly
+                    | AppTreeFilterLabeledOnly
+                    | AppTreeFilterAll => Filter::Default,
+                    AppTreeFilterCycleForward | AppTreeFilterCycleBackward => {
                         let index = FILTERS
                             .iter()
                             .position(|filter| *filter == tree.filter)
                             .unwrap_or_default();
-                        FILTERS[(index + if shift { FILTERS.len() - 1 } else { 1 }) % FILTERS.len()]
+                        let step = if filter == AppTreeFilterCycleBackward {
+                            FILTERS.len() - 1
+                        } else {
+                            1
+                        };
+                        FILTERS[(index + step) % FILTERS.len()]
                     }
                     _ => return,
                 };
                 tree.folded.clear();
                 rebuild = true;
             }
-            KeyCode::Backspace if tree.mode == Mode::Tree => {
-                tree.query.backspace();
-                rebuild = true;
-            }
-            KeyCode::Char(ch)
-                if !control
-                    && !alt
-                    && tree.mode == Mode::Tree
-                    && tree.query.text().len() + ch.len_utf8() <= QUERY_LIMIT =>
-            {
-                let _ = tree.query.type_character(ch);
+            _ if tree.mode == Mode::Tree => {
+                super::input::edit_bounded(&mut tree.query, key, action, QUERY_LIMIT);
                 rebuild = true;
             }
             _ => {}
@@ -807,14 +845,12 @@ impl App {
         let Some((id, editor)) = &mut tree.label_edit else {
             return;
         };
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if self.pending {
             return;
         }
-        match key.code {
-            KeyCode::Esc => tree.label_edit = None,
-            KeyCode::Enter => {
+        match self.keymap.first_match(order::RENAME, &key) {
+            Some(TuiSelectCancel | AppClear) => tree.label_edit = None,
+            Some(TuiInputSubmit) => {
                 if let Some((session, branch)) = tree.snapshot.as_ref() {
                     let text = editor.text().trim();
                     let request = Action::SetTreeLabel {
@@ -827,23 +863,7 @@ impl App {
                     self.pending = self.send(actions, request);
                 }
             }
-            KeyCode::Left => editor.left(),
-            KeyCode::Right => editor.right(),
-            KeyCode::Char('a') if control => editor.home(),
-            KeyCode::Char('e') if control => editor.end(),
-            KeyCode::Char('u') if control => editor.clear(),
-            KeyCode::Home => editor.home(),
-            KeyCode::End => editor.end(),
-            KeyCode::Backspace => editor.backspace(),
-            KeyCode::Delete => editor.delete(),
-            KeyCode::Char(ch)
-                if !control
-                    && !alt
-                    && editor.text().len() + ch.len_utf8() <= MAX_TREE_LABEL_BYTES =>
-            {
-                let _ = editor.type_character(ch);
-            }
-            _ => {}
+            action => super::input::edit_bounded(editor, key, action, MAX_TREE_LABEL_BYTES),
         }
     }
 
@@ -953,7 +973,7 @@ mod tests {
     }
 
     fn rows(app: &mut App) -> Vec<String> {
-        let (lines, _) = app.tree.as_mut().unwrap().rows(100, 30);
+        let (lines, _) = app.tree.as_mut().unwrap().rows(100, 30, &app.keymap);
         lines.iter().map(ToString::to_string).collect()
     }
 
@@ -963,6 +983,87 @@ mod tests {
         app.open_tree(mode, &actions);
         assert!(app.pending);
         receiver
+    }
+
+    #[test]
+    fn tree_labels_and_summaries_use_their_own_active_bindings() {
+        let mut app = attached();
+        let _receiver = open(&mut app, Mode::Tree, TreeFilterMode::UserOnly);
+        app.tree_page(chat(&app), None);
+        app.set_keymap(Keymap::test_bindings(&[
+            (AppTreeEditLabel, "f1"),
+            (AppTreeFilterDefault, "f2"),
+            (TuiSelectConfirm, "f3"),
+            (TuiSelectPageDown, "f4"),
+            (TuiSelectCancel, "f5"),
+            (TuiInputSubmit, "f6"),
+            (TuiInputNewLine, "f7"),
+            (AppInterrupt, "f8"),
+        ]));
+        let (actions, mut sent) = mpsc::channel(4);
+        let press = |app: &mut App, code| {
+            assert!(!app.key(key(code, KeyModifiers::NONE), &actions));
+        };
+        assert!(rows(&mut app).iter().any(|line| line.contains("f1 label")));
+        app.key(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &actions);
+        assert!(app.tree.as_ref().unwrap().filter == Filter::User);
+        press(&mut app, KeyCode::F(2));
+        assert!(app.tree.as_ref().unwrap().filter == Filter::Default);
+        press(&mut app, KeyCode::F(1));
+        assert!(
+            rows(&mut app)
+                .iter()
+                .any(|line| line.contains("F6 save  F5 cancel"))
+        );
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter);
+        assert!(sent.try_recv().is_err());
+        press(&mut app, KeyCode::F(6));
+        assert!(
+            matches!(sent.try_recv(), Ok(Action::SetTreeLabel { label: Some(text), .. }) if text == "a")
+        );
+        app.pending = false;
+        press(&mut app, KeyCode::F(5));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.tree.as_ref().unwrap().summary.is_none());
+        press(&mut app, KeyCode::F(3));
+        press(&mut app, KeyCode::PageDown);
+        assert!(matches!(
+            app.tree.as_ref().unwrap().summary,
+            Some(summary::Summary::Choice { selected: 0, .. })
+        ));
+        press(&mut app, KeyCode::F(4));
+        press(&mut app, KeyCode::F(3));
+        assert!(
+            rows(&mut app)
+                .iter()
+                .any(|line| line.contains("f6 submit  f7 newline  f5 cancel"))
+        );
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::F(7),
+            KeyCode::Char('b'),
+            KeyCode::Enter,
+        ] {
+            press(&mut app, code);
+        }
+        assert!(sent.try_recv().is_err());
+        press(&mut app, KeyCode::F(6));
+        assert!(
+            matches!(sent.try_recv(), Ok(Action::SummarizeBranch(request)) if request.instructions.as_deref() == Some("a\nb"))
+        );
+        assert!(
+            app.tree
+                .as_ref()
+                .unwrap()
+                .summary_progress(&app.keymap)
+                .unwrap()
+                .contains("f8 to cancel")
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(sent.try_recv().is_err());
+        press(&mut app, KeyCode::F(8));
+        assert!(matches!(sent.try_recv(), Ok(Action::CancelSummary(_))));
     }
 
     #[test]

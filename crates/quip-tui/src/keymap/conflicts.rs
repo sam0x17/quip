@@ -18,6 +18,7 @@ use std::collections::HashSet;
 /// them. An earlier action takes a key from a later one.
 pub(crate) struct Surface {
     pub name: &'static str,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub contexts: &'static [Context],
     pub order: &'static [Action],
 }
@@ -33,78 +34,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             Context::Editor,
             Context::Input,
         ],
-        order: &[
-            AppSuspend,
-            // The fullscreen layer.
-            TuiAltScreenSearch,
-            TuiAltScreenPageUp,
-            TuiAltScreenPageDown,
-            TuiAltScreenHalfPageUp,
-            TuiAltScreenHalfPageDown,
-            TuiAltScreenLineUp,
-            TuiAltScreenLineDown,
-            TuiAltScreenPreviousPrompt,
-            TuiAltScreenNextPrompt,
-            TuiAltScreenTop,
-            TuiAltScreenBottom,
-            // The upstream custom editor, with the completion menu's paging first.
-            TuiSelectPageUp,
-            TuiSelectPageDown,
-            AppClipboardPasteImage,
-            AppInterrupt,
-            AppExit,
-            TuiEditorHistoryPrevious,
-            TuiEditorHistoryNext,
-            AppMessageFollowUp,
-            // The upstream `onAction` handlers, then Quip's.
-            AppClear,
-            AppThinkingCycle,
-            AppModelCycleForward,
-            AppModelCycleBackward,
-            AppModelSelect,
-            AppToolsExpand,
-            AppThinkingToggle,
-            AppEditorExternal,
-            AppMessageCopy,
-            AppMessageDequeue,
-            AppSessionNew,
-            AppSessionTree,
-            AppSessionFork,
-            AppSessionResume,
-            AppAgentsFocus,
-            AppItemsInspect,
-            AppAgentsApproval,
-            // The upstream TUI editor, with the completion menu's keys first.
-            TuiInputCopy,
-            TuiEditorUndo,
-            TuiSelectCancel,
-            TuiSelectUp,
-            TuiSelectDown,
-            TuiInputTab,
-            TuiSelectConfirm,
-            TuiEditorDeleteToLineEnd,
-            TuiEditorDeleteToLineStart,
-            TuiEditorDeleteWordBackward,
-            TuiEditorDeleteWordForward,
-            TuiEditorDeleteCharBackward,
-            TuiEditorDeleteCharForward,
-            TuiEditorYank,
-            TuiEditorYankPop,
-            TuiEditorCursorLineStart,
-            TuiEditorCursorLineEnd,
-            TuiEditorCursorWordLeft,
-            TuiEditorCursorWordRight,
-            TuiInputNewLine,
-            TuiInputSubmit,
-            TuiEditorCursorUp,
-            TuiEditorCursorDown,
-            TuiEditorCursorRight,
-            TuiEditorCursorLeft,
-            TuiEditorPageUp,
-            TuiEditorPageDown,
-            TuiEditorJumpForward,
-            TuiEditorJumpBackward,
-        ],
+        order: super::order::CHAT,
     },
     Surface {
         name: "transcript search",
@@ -115,41 +45,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             Context::Editor,
             Context::Input,
         ],
-        order: &[
-            AppSuspend,
-            TuiAltScreenSearch,
-            TuiAltScreenSearchNext,
-            TuiAltScreenSearchPrevious,
-            TuiAltScreenSearchClose,
-            TuiAltScreenPageUp,
-            TuiAltScreenPageDown,
-            TuiAltScreenHalfPageUp,
-            TuiAltScreenHalfPageDown,
-            TuiAltScreenLineUp,
-            TuiAltScreenLineDown,
-            TuiAltScreenPreviousPrompt,
-            TuiAltScreenNextPrompt,
-            TuiAltScreenTop,
-            TuiAltScreenBottom,
-            // The upstream `Input`.
-            TuiSelectCancel,
-            TuiEditorUndo,
-            TuiInputSubmit,
-            TuiEditorDeleteCharBackward,
-            TuiEditorDeleteCharForward,
-            TuiEditorDeleteWordBackward,
-            TuiEditorDeleteWordForward,
-            TuiEditorDeleteToLineStart,
-            TuiEditorDeleteToLineEnd,
-            TuiEditorYank,
-            TuiEditorYankPop,
-            TuiEditorCursorLeft,
-            TuiEditorCursorRight,
-            TuiEditorCursorLineStart,
-            TuiEditorCursorLineEnd,
-            TuiEditorCursorWordLeft,
-            TuiEditorCursorWordRight,
-        ],
+        order: super::order::SEARCH,
     },
     Surface {
         name: "rename dialog",
@@ -159,27 +55,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             Context::Editor,
             Context::Input,
         ],
-        order: &[
-            AppSuspend,
-            AppClear,
-            TuiSelectCancel,
-            TuiEditorUndo,
-            TuiInputSubmit,
-            TuiEditorDeleteCharBackward,
-            TuiEditorDeleteCharForward,
-            TuiEditorDeleteWordBackward,
-            TuiEditorDeleteWordForward,
-            TuiEditorDeleteToLineStart,
-            TuiEditorDeleteToLineEnd,
-            TuiEditorYank,
-            TuiEditorYankPop,
-            TuiEditorCursorLeft,
-            TuiEditorCursorRight,
-            TuiEditorCursorLineStart,
-            TuiEditorCursorLineEnd,
-            TuiEditorCursorWordLeft,
-            TuiEditorCursorWordRight,
-        ],
+        order: super::order::RENAME,
     },
     Surface {
         name: "session picker",
@@ -190,39 +66,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             Context::Editor,
             Context::Input,
         ],
-        order: &[
-            AppSuspend,
-            TuiInputTab,
-            AppSessionToggleSort,
-            AppSessionToggleNamedFilter,
-            AppSessionTogglePath,
-            AppSessionDelete,
-            AppSessionRename,
-            AppSessionDeleteNoninvasive,
-            TuiSelectUp,
-            TuiSelectDown,
-            TuiSelectPageUp,
-            TuiSelectPageDown,
-            TuiSelectConfirm,
-            TuiSelectCancel,
-            // The query's `Input`.
-            TuiEditorUndo,
-            TuiInputSubmit,
-            TuiEditorDeleteCharBackward,
-            TuiEditorDeleteCharForward,
-            TuiEditorDeleteWordBackward,
-            TuiEditorDeleteWordForward,
-            TuiEditorDeleteToLineStart,
-            TuiEditorDeleteToLineEnd,
-            TuiEditorYank,
-            TuiEditorYankPop,
-            TuiEditorCursorLeft,
-            TuiEditorCursorRight,
-            TuiEditorCursorLineStart,
-            TuiEditorCursorLineEnd,
-            TuiEditorCursorWordLeft,
-            TuiEditorCursorWordRight,
-        ],
+        order: super::order::PICKER,
     },
     Surface {
         name: "session tree",
@@ -231,29 +75,10 @@ pub(crate) const SURFACES: &[Surface] = &[
             Context::Tree,
             Context::TreeFilter,
             Context::Select,
+            Context::Editor,
+            Context::Input,
         ],
-        order: &[
-            AppSuspend,
-            AppClear,
-            AppTreeFoldOrUp,
-            AppTreeUnfoldOrDown,
-            AppTreeEditLabel,
-            AppTreeToggleLabelTimestamp,
-            AppMessageCopy,
-            AppTreeFilterDefault,
-            AppTreeFilterNoTools,
-            AppTreeFilterUserOnly,
-            AppTreeFilterLabeledOnly,
-            AppTreeFilterAll,
-            AppTreeFilterCycleForward,
-            AppTreeFilterCycleBackward,
-            TuiSelectUp,
-            TuiSelectDown,
-            TuiSelectPageUp,
-            TuiSelectPageDown,
-            TuiSelectConfirm,
-            TuiSelectCancel,
-        ],
+        order: super::order::TREE,
     },
     Surface {
         name: "model selector",
@@ -349,31 +174,6 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiSelectCancel,
         ],
     },
-    Surface {
-        name: "agent panel",
-        contexts: &[Context::App, Context::AgentPanel, Context::Select],
-        order: &[
-            AppSuspend,
-            TuiSelectCancel,
-            AppClear,
-            AppThinkingCycle,
-            AppModelCycleForward,
-            AppModelCycleBackward,
-            AppModelSelect,
-            AppToolsExpand,
-            AppThinkingToggle,
-            AppEditorExternal,
-            AppMessageCopy,
-            AppMessageDequeue,
-            AppSessionNew,
-            AppSessionTree,
-            AppSessionFork,
-            AppSessionResume,
-            AppAgentsFocus,
-            AppItemsInspect,
-            AppAgentsApproval,
-        ],
-    },
 ];
 
 /// The pairs of actions whose default keys overlap on a surface on some platform. The
@@ -383,7 +183,9 @@ pub(crate) const SURFACES: &[Surface] = &[
 pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (TuiEditorCursorUp, TuiSelectUp),
     (TuiEditorCursorDown, TuiSelectDown),
-    (TuiEditorCursorDown, AppAgentsFocus),
+    (TuiEditorCursorLineStart, AppTreeFilterAll),
+    (TuiEditorCursorWordLeft, AppTreeFoldOrUp),
+    (TuiEditorCursorWordRight, AppTreeUnfoldOrDown),
     // On WSL, where the upstream Windows keys make search ctrl+f.
     (TuiEditorCursorRight, TuiAltScreenSearch),
     (TuiEditorCursorLineStart, AppModelsEnableAll),
@@ -393,6 +195,8 @@ pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (TuiEditorPageDown, TuiAltScreenPageDown),
     (TuiEditorDeleteCharForward, AppExit),
     (TuiEditorDeleteCharForward, AppSessionDelete),
+    (TuiEditorDeleteCharForward, AppTreeFilterDefault),
+    (TuiEditorDeleteToLineStart, AppTreeFilterUserOnly),
     // A legacy line feed (ctrl+j) is also enter.
     (TuiInputNewLine, TuiInputSubmit),
     (TuiInputNewLine, TuiSelectConfirm),
@@ -400,7 +204,6 @@ pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (TuiInputSubmit, TuiAltScreenSearchNext),
     (TuiInputCopy, TuiSelectCancel),
     (TuiInputCopy, AppClear),
-    (TuiSelectDown, AppAgentsFocus),
     (TuiSelectPageUp, TuiAltScreenPageUp),
     (TuiSelectPageDown, TuiAltScreenPageDown),
     (TuiSelectCancel, TuiAltScreenSearchClose),
@@ -475,6 +278,41 @@ pub(crate) fn conflicts(keymap: &Keymap) -> Vec<String> {
     let defaults = Reach::new(&Keymap::defaults(keymap.platform()));
     let mut reported: HashSet<(Action, Action, &str)> = HashSet::new();
     let mut lines = Vec::new();
+    // Suspend is taken before the global debug command. All focused
+    // components come after it, even when their keys are customized.
+    let debug_active = !keymap
+        .keys(AppSuspend)
+        .iter()
+        .any(|key| key.same_key(&super::DEBUG_KEY));
+    for &action in Action::ALL {
+        if !keymap.configured(action)
+            || keymap.keys(action).is_empty()
+            || keymap
+                .keys(action)
+                .iter()
+                .map(super::KeyId::raw)
+                .eq(action.default_keys(keymap.platform()).iter().copied())
+        {
+            continue;
+        }
+        if matches!(action, AppAgentsFocus | AppAgentsApproval) {
+            lines.push(format!(
+                "{}: the agents panel is unavailable in this client",
+                action.id()
+            ));
+        } else if debug_active
+            && let Some(key) = keymap
+                .keys(action)
+                .iter()
+                .find(|key| key.same_key(&super::DEBUG_KEY))
+        {
+            lines.push(format!(
+                "{}: the global debug command writes the chat log before {} can run",
+                key.raw(),
+                action.id()
+            ));
+        }
+    }
     for surface in SURFACES {
         for (index, &winner) in surface.order.iter().enumerate() {
             for &loser in &surface.order[index + 1..] {
@@ -575,7 +413,9 @@ mod tests {
             .filter(|action| !covered.contains(action))
             .map(|action| action.id())
             .collect();
-        assert!(missing.is_empty(), "{missing:?}");
+        // These IDs are reserved for the future agents panel. Neither
+        // intercepts a key in the current client.
+        assert_eq!(missing, ["app.agents.focus", "app.agents.approval"]);
     }
 
     #[test]
@@ -616,6 +456,50 @@ mod tests {
                 .collect();
             assert_eq!(conflicts(&keymap(platform, &every)), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn tree_queries_follow_tree_actions_and_reserved_actions_claim_no_keys() {
+        assert_eq!(
+            conflicts(&keymap(
+                Platform::default(),
+                &[(AppTreeEditLabel, &["backspace"])]
+            )),
+            [
+                "backspace: tui.editor.deleteCharBackward and app.tree.editLabel both apply in the session tree; app.tree.editLabel runs first"
+            ]
+        );
+        assert_eq!(
+            conflicts(&keymap(Platform::default(), &[(TuiEditorUndo, &["alt+a"])])),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            conflicts(&keymap(
+                Platform::default(),
+                &[(AppAgentsFocus, &["ctrl+o"])]
+            )),
+            ["app.agents.focus: the agents panel is unavailable in this client"]
+        );
+    }
+
+    #[test]
+    fn the_global_debug_key_preempts_component_bindings_but_yields_to_suspend() {
+        assert_eq!(
+            conflicts(&keymap(
+                Platform::default(),
+                &[(AppSessionNew, &["ctrl+shift+d"])]
+            )),
+            [
+                "ctrl+shift+d: the global debug command writes the chat log before app.session.new can run"
+            ]
+        );
+        assert_eq!(
+            conflicts(&keymap(
+                Platform::default(),
+                &[(AppSuspend, &["shift+ctrl+d"])]
+            )),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

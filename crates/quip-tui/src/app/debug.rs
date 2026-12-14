@@ -4,7 +4,7 @@
 
 use super::{App, Screen};
 use crate::{
-    keymap::{KeyId, Platform},
+    keymap::{DEBUG_KEY, Platform},
     links::RowLinks,
     terminal::line_to_ansi,
     terminal_caps::TerminalCapabilities,
@@ -18,7 +18,6 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 use time::OffsetDateTime;
 
@@ -35,14 +34,10 @@ const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 /// What an ephemeral chat's rows and messages are replaced by.
 const OMITTED: &str = "<omitted: ephemeral chat>";
 
-/// The upstream TUI's global debug key. Upstream hardcodes it rather than binding it as an action.
-static KEY: LazyLock<KeyId> =
-    LazyLock::new(|| KeyId::parse("shift+ctrl+d").expect("the debug key follows the key grammar"));
-
 /// Whether a key press is Shift+Ctrl+D. Only terminals that report Shift with Ctrl can send it;
 /// elsewhere it arrives as Ctrl+D, as upstream does.
 pub(super) fn is_key(event: &KeyEvent, platform: &Platform) -> bool {
-    KEY.matches(event, platform)
+    DEBUG_KEY.matches(event, platform)
 }
 
 /// Whether a submitted draft is `/debug`: upstream compares the text trimmed of JavaScript whitespace,

@@ -38,6 +38,42 @@ fn text(menu: &Menu, width: u16) -> Vec<String> {
 }
 
 #[test]
+fn rebound_theme_keys_update_the_hint_and_control_the_preview() {
+    let mut menu = Menu::open("dark", names(), Appearance::Dark);
+    let map = Keymap::test_bindings(&[
+        (TuiSelectDown, "f1"),
+        (TuiSelectConfirm, "f2"),
+        (TuiSelectCancel, "f3"),
+        (TuiSelectPageDown, "f4"),
+    ]);
+    let lines = menu.rows_with(100, 30, &map).0;
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.to_string().contains("f2 to select · f3 to go back"))
+    );
+    for code in [
+        KeyCode::Char('j'),
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Esc,
+        KeyCode::PageDown,
+    ] {
+        assert_eq!(menu.key_with(key(code), &map), Outcome::Stay);
+        assert_eq!(menu.preview(), None);
+    }
+    menu.key_with(key(KeyCode::F(1)), &map);
+    assert_eq!(menu.preview(), Some("light"));
+    menu.key_with(key(KeyCode::F(4)), &map);
+    assert_eq!(menu.preview(), Some("solarized"));
+    assert_eq!(
+        menu.key_with(key(KeyCode::F(2)), &map),
+        Outcome::Choose("solarized".into())
+    );
+    assert_eq!(menu.key_with(key(KeyCode::F(3)), &map), Outcome::Cancel);
+}
+
+#[test]
 fn single_mode_lists_system_then_automatic_then_the_themes_as_upstream_does() {
     let menu = Menu::open("dark", names(), Appearance::Dark);
     assert_eq!(

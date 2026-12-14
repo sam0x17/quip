@@ -5,6 +5,27 @@ use crossterm::event::Event;
 use quip_types::*;
 use ratatui::{Terminal, backend::TestBackend};
 
+const WORKING: &str = "This chat is still working. Press Esc to stop it, then delete it.";
+const SHELL_RUNNING: &str = "A shell command in this chat is still running. Wait for it or press Esc to stop it, then delete the chat.";
+const SUMMARIZING: &str =
+    "This chat is still summarizing. Wait for it or press Esc to stop it, then delete it.";
+const EXTENSION_RUNNING: &str = "An extension command in this chat is still running. Press Esc to cancel it, then delete the chat.";
+
+#[test]
+fn delete_refusals_point_to_the_active_interrupt_or_the_pause_command() {
+    let mut app = attached();
+    app.run = Some(running(&app));
+    for (binding, instruction) in [("f7", "Press F7"), ("", "Use /pause")] {
+        app.set_keymap(crate::keymap::Keymap::test_bindings(&[(
+            AppInterrupt,
+            binding,
+        )]));
+        assert!(!app.open_delete_dialog(""));
+        assert!(app.status.contains(instruction), "{}", app.status);
+        assert!(!app.status.contains("Esc"));
+    }
+}
+
 fn screen(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();

@@ -13,6 +13,13 @@ use super::dialog::joined_lines;
 use super::models::grouped;
 use crate::{
     editor::Editor,
+    keymap::{
+        Action::{
+            TuiInputNewLine, TuiInputSubmit, TuiSelectCancel, TuiSelectConfirm, TuiSelectDown,
+            TuiSelectPageDown, TuiSelectPageUp, TuiSelectUp,
+        },
+        Keymap,
+    },
     settings::{
         Draft, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, Overview, ProfileFuture,
         SaveControl, SaveStatus, Session, Snapshot, Source,
@@ -23,7 +30,9 @@ use crate::{
     },
     transcript::safe_text,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(test)]
+use crossterm::event::KeyModifiers;
+use crossterm::event::{KeyCode, KeyEvent};
 use immediate::{Setting, Shown};
 use quip_runtime::RuntimePaths;
 use quip_types::{ChatModelState, DisplayProfile, MemoryMode, ThinkingLevel, TranscriptPreset};
@@ -36,17 +45,6 @@ use tokio::sync::{oneshot, watch};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const SELECT_HINT: &[(&str, &str)] = &[
-    ("↑↓", "navigate"),
-    ("enter", "select"),
-    ("escape/ctrl+c", "cancel"),
-];
-const EDIT_HINT: &[(&str, &str)] = &[
-    ("enter", "submit"),
-    ("shift+enter", "newline"),
-    ("escape/ctrl+c", "cancel"),
-];
-const INPUT_HINT: &[(&str, &str)] = &[("enter", "submit"), ("escape/ctrl+c", "cancel")];
 const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply and probe", "Apply", "Cancel"];
@@ -191,6 +189,8 @@ pub(super) struct Outcome {
 /// The terminal's themes, which the Appearance page shows beside the draft and the app fills
 /// in when the panel opens.
 pub(super) struct Themes {
+    /// The read-only keybinding file and issue count beside the theme controls.
+    pub(super) keybindings: String,
     /// The themes the Theme submenu offers, `system` first.
     pub(super) names: Vec<String>,
     /// The terminal's appearance, which picks the theme of a `light/dark` pair.
@@ -205,6 +205,7 @@ pub(super) struct Themes {
 impl Default for Themes {
     fn default() -> Self {
         Self {
+            keybindings: "defaults".to_owned(),
             names: Registry::default()
                 .names()
                 .into_iter()
@@ -231,8 +232,7 @@ enum AppearanceRow {
     CollapseOther,
     CollapseMail,
     Theme,
-    /// Read only: the keybindings in use, the upstream defaults until key
-    /// handling reads the keymap.
+    /// Read-only placeholder until the panel shows the file and its issues.
     Keybindings,
     Back,
 }
@@ -736,68 +736,43 @@ impl Modal {
                 self.theme_outcome(outcome);
                 return Effect::Stay;
             }
+            if self.result.is_some() || matches!(self.mode, Mode::Edit(_) | Mode::Prompt(_)) {
+                return Effect::Stay;
+            }
+            self.error = None;
             self.selected = index;
-            return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            return self.activate(true, false);
         }
         Effect::Stay
     }
 
-    /// One mouse wheel step. The upstream theme lists move without wrapping; the other pages take it
-    /// as an arrow key.
+    /// The wheel invokes movement directly, even with the arrow keys unbound.
     pub(super) fn wheel(&mut self, down: bool) -> Effect {
-        if self.result.is_none()
-            && let Mode::Theme(menu) = &mut self.mode
-        {
-            menu.wheel(down);
-            return Effect::Stay;
-        }
-        let code = if down { KeyCode::Down } else { KeyCode::Up };
-        self.key(KeyEvent::new(code, KeyModifiers::NONE))
-    }
-
-    pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
-        let controls = key.modifiers;
-        let cancel = key.code == KeyCode::Esc
-            || (controls.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
-        if let Some(save) = &self.result {
-            if cancel {
-                save.control.cancel();
-            }
+        if self.result.is_some() {
             return Effect::Stay;
         }
         self.error = None;
-        if let Mode::Theme(menu) = &mut self.mode {
-            let outcome = menu.key(key);
-            self.theme_outcome(outcome);
-            return Effect::Stay;
-        }
-        if cancel {
-            if matches!(self.mode, Mode::Main) {
-                return Effect::Close;
+        match &mut self.mode {
+            Mode::Theme(menu) => menu.wheel(down),
+            Mode::Edit(edit) => {
+                let width = edit.editor.layout_width();
+                if down {
+                    edit.editor.navigate_down(width);
+                } else {
+                    edit.editor.navigate_up(width);
+                }
             }
-            self.back();
-            return Effect::Stay;
+            Mode::Prompt(view) => view.step(down),
+            _ => self.move_selection(down),
         }
-        if let Mode::Edit(edit) = &mut self.mode {
-            if super::input::dialog_key(&mut edit.editor, key, edit.field.single_line()) {
-                self.finish_edit();
-            }
-            return Effect::Stay;
-        }
-        if matches!(self.mode, Mode::Prompt(_)) {
-            self.prompt_key(key);
-            return Effect::Stay;
-        }
-        if matches!(self.mode, Mode::Models) && self.models_key(key) {
-            return Effect::Stay;
-        }
+        Effect::Stay
+    }
 
-        let choose = matches!(key.code, KeyCode::Enter | KeyCode::Char('\n'));
-        let step = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => -1,
-            KeyCode::Down | KeyCode::Char('j') => 1,
-            _ => 0,
-        };
+    fn move_selection(&mut self, down: bool) {
+        self.move_by(down, 1)
+    }
+
+    fn move_by(&mut self, down: bool, count: usize) {
         let size = match self.mode {
             Mode::Main => self.main_rows().len(),
             Mode::Agents(page) => page.len(),
@@ -818,12 +793,98 @@ impl Modal {
             Mode::Unavailable(..) | Mode::Note(..) => 1,
             Mode::Theme(_) | Mode::Edit(_) | Mode::Prompt(_) => unreachable!(),
         };
-        self.selected = self
-            .selected
-            .saturating_add_signed(step)
-            .min(size.saturating_sub(1));
+        self.selected = if count == 1 && matches!(self.mode, Mode::Models) && size > 0 {
+            if down {
+                (self.selected + 1) % size
+            } else {
+                (self.selected + size - 1) % size
+            }
+        } else {
+            if down {
+                self.selected
+                    .saturating_add(count)
+                    .min(size.saturating_sub(1))
+            } else {
+                self.selected.saturating_sub(count)
+            }
+        };
+    }
+
+    #[cfg(test)]
+    pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
+        self.key_with(key, &Keymap::defaults(crate::keymap::Platform::default()))
+    }
+
+    pub(super) fn key_with(&mut self, key: KeyEvent, keymap: &Keymap) -> Effect {
+        let action = keymap.first_match(crate::keymap::order::SELECT, &key);
+        let cancel = action == Some(TuiSelectCancel);
+        if let Some(save) = &self.result {
+            if cancel {
+                save.control.cancel();
+            }
+            return Effect::Stay;
+        }
+        self.error = None;
+        if let Mode::Theme(menu) = &mut self.mode {
+            let outcome = menu.key_with(key, keymap);
+            self.theme_outcome(outcome);
+            return Effect::Stay;
+        }
+        if cancel {
+            if matches!(self.mode, Mode::Main) {
+                return Effect::Close;
+            }
+            self.back();
+            return Effect::Stay;
+        }
+        if let Mode::Edit(edit) = &mut self.mode {
+            if super::input::dialog_key(&mut edit.editor, key, keymap, edit.field.single_line()) {
+                self.finish_edit();
+            }
+            return Effect::Stay;
+        }
+        if let Some(direction @ (TuiSelectUp | TuiSelectDown)) = action {
+            return self.wheel(direction == TuiSelectDown);
+        }
+        if matches!(self.mode, Mode::Prompt(_)) {
+            self.prompt_key(key, action);
+            return Effect::Stay;
+        }
+        if let Some(page @ (TuiSelectPageUp | TuiSelectPageDown)) = action {
+            // The model filter has its own fixed page size, including before
+            // the first render. Page keys stop at either end even when Up and Down wrap.
+            let rows = if matches!(self.mode, Mode::Models) {
+                levels::PAGE
+            } else {
+                self.hit_rows.len().max(1)
+            };
+            self.move_by(page == TuiSelectPageDown, rows);
+            return Effect::Stay;
+        }
+        let choose = action == Some(TuiSelectConfirm)
+            || (key.code == KeyCode::Char('\n')
+                && key.modifiers.is_empty()
+                && !keymap.configured(TuiSelectConfirm));
+        if !choose {
+            if matches!(self.mode, Mode::Models) && self.models_key(key, keymap) {
+                return Effect::Stay;
+            }
+            if let KeyCode::Char(ch @ ('j' | 'k')) = key.code
+                && key.modifiers.is_empty()
+            {
+                self.move_selection(ch == 'j');
+                return Effect::Stay;
+            }
+        }
+        self.activate(
+            choose,
+            key.code == KeyCode::Char(' ') && key.modifiers.is_empty(),
+        )
+    }
+
+    fn activate(&mut self, choose: bool, space: bool) -> Effect {
         // Keep focus on a checkbox after changing it, including on repeated Space.
-        if choose || (key.code == KeyCode::Char(' ') && controls.is_empty()) {
+        if choose || space {
             if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) && self.agent_toggle() {
                 return Effect::Stay;
             }
@@ -1772,10 +1833,9 @@ impl Modal {
                             checkbox("Collapse agent mail", collapse.mail)
                         }
                         AppearanceRow::Theme => self.theme_label(),
-                        // Key handling uses the upstream defaults until it
-                        // reads the keymap, which brings the file and its
-                        // issues here.
-                        AppearanceRow::Keybindings => "Keybindings: defaults".into(),
+                        AppearanceRow::Keybindings => {
+                            format!("Keybindings: {}", joined_lines(&self.themes.keybindings))
+                        }
                         AppearanceRow::Back => "Back to settings".into(),
                     })
                     .collect();
@@ -1816,6 +1876,7 @@ impl Modal {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn rows(
         &mut self,
         width: u16,
@@ -1823,6 +1884,32 @@ impl Modal {
         accent: Style,
         muted: Style,
     ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+        self.rows_with(
+            width,
+            height,
+            accent,
+            muted,
+            &Keymap::defaults(Default::default()),
+        )
+    }
+
+    pub(super) fn rows_with(
+        &mut self,
+        width: u16,
+        height: u16,
+        accent: Style,
+        muted: Style,
+        keys: &Keymap,
+    ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+        let cancel = keys.text(TuiSelectCancel);
+        let confirm = keys.text(TuiSelectConfirm);
+        let short_cancel = keys.compact_cancel("esc");
+        let navigation = keys.navigation();
+        let toggle = if confirm.is_empty() {
+            "space".to_owned()
+        } else {
+            format!("space/{confirm}")
+        };
         self.hit_rows.clear();
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
@@ -1889,7 +1976,7 @@ impl Modal {
                 }
             }
             if matches!(*state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
-                rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                rows.push(hint(&[(cancel, "cancel")], muted));
             }
         } else {
             match &self.mode {
@@ -1934,26 +2021,41 @@ impl Modal {
                     };
                     let footer = if selection_is_checkbox {
                         hint(
-                            &[("↑↓", "move"), ("space/enter", "toggle"), ("esc", escape)],
+                            &[
+                                (&navigation, "move"),
+                                (&toggle, "toggle"),
+                                (short_cancel, escape),
+                            ],
                             muted,
                         )
                     } else if self.preference_row().is_some() {
                         hint(
-                            &[("↑↓", "move"), ("space/enter", "change"), ("esc", escape)],
+                            &[
+                                (&navigation, "move"),
+                                (&toggle, "change"),
+                                (short_cancel, escape),
+                            ],
                             muted,
                         )
                     } else if self.filters_models() {
                         hint(
                             &[
                                 ("type", "filter"),
-                                ("↑↓", "move"),
-                                ("enter", "select"),
-                                ("esc", escape),
+                                (&navigation, "move"),
+                                (confirm, "select"),
+                                (short_cancel, escape),
                             ],
                             muted,
                         )
                     } else {
-                        hint(SELECT_HINT, muted)
+                        hint(
+                            &[
+                                (&navigation, "navigate"),
+                                (confirm, "select"),
+                                (cancel, "cancel"),
+                            ],
+                            muted,
+                        )
                     };
                     let mut note_rows = Vec::new();
                     if let Some(note) = note {
@@ -1986,7 +2088,7 @@ impl Modal {
                 Mode::Theme(menu) => {
                     let room = usize::from(height)
                         .saturating_sub(2 + error_height(self.error.as_deref(), width, muted));
-                    let (lines, hits) = menu.rows(width, room);
+                    let (lines, hits) = menu.rows_with(width, room, keys);
                     let start = rows.len();
                     self.hit_rows = hits
                         .into_iter()
@@ -1999,16 +2101,18 @@ impl Modal {
                     rows.push(Line::raw(""));
                     push_text(&mut rows, explanation, " ", width, muted);
                     rows.push(Line::raw(""));
-                    rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                    rows.push(hint(&[(cancel, "cancel")], muted));
                 }
                 Mode::Note(title, explanation) => {
                     push_text(&mut rows, title, " ", width, accent);
                     rows.push(Line::raw(""));
                     push_text(&mut rows, explanation, " ", width, muted);
                     rows.push(Line::raw(""));
-                    rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                    rows.push(hint(&[(cancel, "cancel")], muted));
                 }
-                Mode::Prompt(_) => self.prompt_rows(&mut rows, (width, height), accent, muted),
+                Mode::Prompt(_) => {
+                    self.prompt_rows(&mut rows, (width, height), accent, muted, keys)
+                }
                 Mode::Edit(edit) => {
                     push_text(&mut rows, &edit.field.title(), " ", width, accent);
                     rows.push(Line::raw(""));
@@ -2027,12 +2131,17 @@ impl Modal {
                         start + edit_view.cursor.1,
                     ));
                     rows.push(Line::raw(""));
-                    let keys = if edit.field.single_line() {
-                        INPUT_HINT
-                    } else {
-                        EDIT_HINT
-                    };
-                    rows.push(hint(keys, muted));
+                    let mut shortcuts = vec![(keys.text(TuiInputSubmit), "submit")];
+                    if !edit.field.single_line() {
+                        let newline = if keys.configured(TuiInputNewLine) {
+                            keys.text(TuiInputNewLine)
+                        } else {
+                            "shift+enter"
+                        };
+                        shortcuts.push((newline, "newline"));
+                    }
+                    shortcuts.push((cancel, "cancel"));
+                    rows.push(hint(&shortcuts, muted));
                 }
             }
         }
@@ -2147,17 +2256,17 @@ fn instance_count(count: u32) -> String {
     format!("{count} instance{}", if count == 1 { "" } else { "s" })
 }
 
-pub(super) fn input_hint(muted: Style) -> Line<'static> {
-    hint(INPUT_HINT, muted)
-}
-
-pub(super) fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
+pub(super) fn hint(entries: &[(&str, &str)], muted: Style) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
-    for (index, &(key, action)) in entries.iter().enumerate() {
+    for (index, &(key, action)) in entries
+        .iter()
+        .filter(|(key, _)| !key.is_empty())
+        .enumerate()
+    {
         if index > 0 {
             spans.push(Span::raw("  "));
         }
-        spans.push(Span::styled(key, muted));
+        spans.push(Span::styled(key.to_owned(), muted));
         spans.push(Span::raw(format!(" {action}")));
     }
     Line::from(spans)
@@ -2665,6 +2774,32 @@ mod tests {
     fn screen(modal: &mut Modal, width: u16, height: u16) -> Vec<String> {
         let (rows, _) = modal.rows(width, height, Style::default(), Style::default());
         rows.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn mouse_wheel_steps_work_with_both_selection_keys_rebound() {
+        use crate::keymap::{KeyId, Platform};
+        let (_, mut modal) = fixture(false);
+        let map = Keymap::new(
+            Platform::default(),
+            vec![
+                (TuiSelectUp, vec![KeyId::parse("f1").unwrap()]),
+                (TuiSelectDown, vec![KeyId::parse("f2").unwrap()]),
+            ],
+        );
+        let first = modal.selected;
+        modal.key_with(key(KeyCode::Down), &map);
+        assert_eq!(modal.selected, first);
+        modal.wheel(true);
+        assert_eq!(modal.selected, first + 1);
+        modal.key_with(key(KeyCode::Up), &map);
+        assert_eq!(modal.selected, first + 1);
+        modal.key_with(key(KeyCode::F(1)), &map);
+        assert_eq!(modal.selected, first);
+        modal.key_with(key(KeyCode::F(2)), &map);
+        assert_eq!(modal.selected, first + 1);
+        modal.wheel(false);
+        assert_eq!(modal.selected, first);
     }
 
     #[test]

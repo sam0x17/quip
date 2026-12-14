@@ -746,6 +746,21 @@ fn check_settings(
             return;
         }
     };
+    let saved = snapshot.as_ref().map(|snapshot| &snapshot.settings);
+    let presentation = quip_tui::presentation::check(
+        &paths.config,
+        saved.map_or(&[], |settings| settings.theme_paths.as_slice()),
+        saved.and_then(|settings| settings.appearance.theme.as_deref()),
+    );
+    report.record(
+        "presentation",
+        if presentation.problems == 0 {
+            Status::Ok
+        } else {
+            Status::Notice
+        },
+        presentation.lines.join("\n"),
+    );
     let desired = snapshot.as_ref().map(|snapshot| &snapshot.stamp);
     let mut runs_saved = false;
     match store.load_applied(&paths.state) {

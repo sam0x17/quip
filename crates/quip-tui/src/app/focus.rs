@@ -23,6 +23,7 @@
 //! reprint for another reason draws them again (design 3.13).
 
 use super::{App, Screen, patches::Change};
+use crate::keymap::Action::*;
 use crate::{
     palette::role,
     transcript::{Drawn, Item},
@@ -160,22 +161,27 @@ impl App {
     /// A key while an item has focus. Returns whether focus took it. Any
     /// other key ends focus first, and the caller handles it as usual.
     pub(super) fn focus_key(&mut self, key: KeyEvent) -> bool {
-        let modifiers = key.modifiers;
-        let plain = modifiers.is_empty();
-        let alt_o = key.code == KeyCode::Char('o')
-            && modifiers.contains(KeyModifiers::ALT)
-            && !modifiers.contains(KeyModifiers::CONTROL);
         if !self.focus_allowed() {
             self.focus = None;
             return false;
         }
-        match key.code {
-            KeyCode::Esc if plain => self.focus = None,
-            _ if alt_o => self.focus = None,
-            KeyCode::Up | KeyCode::Down if plain => self.move_focus(key.code == KeyCode::Down),
-            KeyCode::Enter if plain => self.toggle_focus(),
-            KeyCode::Char(' ')
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        match self.keymap.first_match(
+            &[
+                AppItemsInspect,
+                AppInterrupt,
+                TuiSelectUp,
+                TuiSelectDown,
+                TuiSelectConfirm,
+            ],
+            &key,
+        ) {
+            Some(AppItemsInspect | AppInterrupt) => self.focus = None,
+            Some(direction @ (TuiSelectUp | TuiSelectDown)) => {
+                self.move_focus(direction == TuiSelectDown)
+            }
+            Some(TuiSelectConfirm) => self.toggle_focus(),
+            None if key.code == KeyCode::Char(' ')
+                && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
             {
                 self.toggle_focus();
             }

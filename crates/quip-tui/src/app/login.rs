@@ -7,13 +7,16 @@
 //! The upstream MIT notice is in this crate's `src` directory.
 
 use super::{App, Screen, input::dialog_key};
+use crate::keymap::{Action::*, Keymap, order};
 use crate::{
     editor::Editor,
     network::Action,
     palette::role,
     transcript::{safe_text, span_rows, text_rows},
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
+#[cfg(test)]
+use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{
     ChatModelState, CheckLevel, ExternalProviderId, PlanUsage, ProviderAuth, ProviderCheckReport,
     ProviderState, ProviderStatus, ProviderTransport, SessionId, fuzzy::fuzzy_filter,
@@ -280,9 +283,9 @@ fn truncated(spans: Vec<Span<'static>>, width: u16) -> Line<'static> {
 }
 
 /// A key hint: the keys dim, the description muted.
-fn key_hint(keys: &'static str, description: &'static str) -> [Span<'static>; 2] {
+fn key_hint(keys: &str, description: &'static str) -> [Span<'static>; 2] {
     [
-        Span::styled(keys, role("dim")),
+        Span::styled(keys.to_owned(), role("dim")),
         Span::styled(format!(" {description}"), role("muted")),
     ]
 }
@@ -380,7 +383,7 @@ fn check_level(level: CheckLevel) -> (&'static str, Style) {
 
 impl Login {
     /// The rows of the open dialog and where its cursor is.
-    fn rows(&self, state: &ChatModelState, width: u16) -> Option<Rows> {
+    fn rows(&self, state: &ChatModelState, width: u16, keys: &Keymap) -> Option<Rows> {
         let dialog = self.dialog.as_ref()?;
         Some(match &dialog.view {
             View::Selector { search, selected } => {
@@ -388,7 +391,7 @@ impl Login {
                 (rows, Some(cursor))
             }
             View::Panel { provider, .. } => (
-                panel_rows(state, *provider, self.checks.get(provider), width),
+                panel_rows(state, *provider, self.checks.get(provider), width, keys),
                 None,
             ),
         })
@@ -474,6 +477,7 @@ fn panel_rows(
     provider: ExternalProviderId,
     check: Option<&Check>,
     width: u16,
+    keys: &Keymap,
 ) -> Vec<Line<'static>> {
     let rule = Line::styled("─".repeat(usize::from(width)), role("border"));
     let mut rows = vec![rule.clone()];
@@ -540,11 +544,11 @@ fn panel_rows(
     rows.push(Line::raw(""));
     let mut hint = vec![Span::raw("(")];
     hint.extend(key_hint(
-        "enter",
+        keys.text(TuiSelectConfirm),
         if off { "to check anyway" } else { "to recheck" },
     ));
     hint.push(Span::raw(", "));
-    hint.extend(key_hint("escape/ctrl+c", "to close"));
+    hint.extend(key_hint(keys.text(TuiSelectCancel), "to close"));
     hint.push(Span::raw(")"));
     rows.extend(span_rows(&hint, width));
     rows.push(rule);
@@ -662,17 +666,17 @@ impl App {
             Recheck(ExternalProviderId),
             Open(ExternalProviderId),
         }
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let cancel =
-            key.code == KeyCode::Esc || (control && !alt && key.code == KeyCode::Char('c'));
+        let action = self.keymap.first_match(order::SELECT, &key);
+        let cancel = action == Some(TuiSelectCancel);
         let Some(dialog) = self.login.dialog.as_mut() else {
             return;
         };
         let next = match &mut dialog.view {
             View::Panel { back: true, .. } if cancel => Next::Back,
             View::Panel { .. } if cancel => Next::Close,
-            View::Panel { provider, .. } if key.code == KeyCode::Enter => Next::Recheck(*provider),
+            View::Panel { provider, .. } if action == Some(TuiSelectConfirm) => {
+                Next::Recheck(*provider)
+            }
             View::Panel { .. } => Next::Stay,
             View::Selector { .. } if cancel => Next::Close,
             View::Selector { search, selected } => {
@@ -681,22 +685,22 @@ impl App {
                 };
                 let all = providers(state);
                 let count = filtered(&all, search.text()).len();
-                match key.code {
-                    KeyCode::Up if !control && !alt => {
+                match action {
+                    Some(TuiSelectUp) => {
                         if count > 0 {
                             *selected = selected.saturating_sub(1);
                         }
                         Next::Stay
                     }
-                    KeyCode::Down if !control && !alt => {
+                    Some(TuiSelectDown) => {
                         if count > 0 {
                             *selected = (*selected + 1).min(count - 1);
                         }
                         Next::Stay
                     }
-                    KeyCode::PageUp | KeyCode::PageDown => {
+                    Some(TuiSelectPageUp | TuiSelectPageDown) => {
                         if count > 0 {
-                            *selected = if key.code == KeyCode::PageUp {
+                            *selected = if action == Some(TuiSelectPageUp) {
                                 selected.saturating_sub(MAX_VISIBLE)
                             } else {
                                 (*selected + MAX_VISIBLE).min(count - 1)
@@ -704,12 +708,12 @@ impl App {
                         }
                         Next::Stay
                     }
-                    KeyCode::Enter => filtered(&all, search.text())
+                    Some(TuiSelectConfirm) => filtered(&all, search.text())
                         .get(*selected)
                         .map_or(Next::Stay, |status| Next::Open(status.provider_id)),
                     _ => {
                         let previous = search.text().to_owned();
-                        dialog_key(search, key, true);
+                        dialog_key(search, key, &self.keymap, true);
                         if search.text() != previous {
                             Self::search_changed(search, selected, &all);
                         }
@@ -769,7 +773,7 @@ impl App {
 
     pub(super) fn login_rows(&self, width: u16) -> Option<Rows> {
         let state = self.models.state()?;
-        self.login.rows(state, width)
+        self.login.rows(state, width, &self.keymap)
     }
 
     /// A Recheck finished for `session_id`.

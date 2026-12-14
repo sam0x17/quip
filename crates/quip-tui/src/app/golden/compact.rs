@@ -598,7 +598,7 @@ fn regular_mode_keeps_a_live_row_in_scrollback_still() {
     assert!(moving.contains(" · 2s"), "{moving:?}");
 
     // `/hotkeys` pushes the row into scrollback.
-    app.transcript.show_hotkeys(false);
+    app.transcript.show_hotkeys(app.keymap.hotkeys(false));
     let (_, pushed) = draw(&mut app, 2_600);
     for millis in [2_700, 3_500, 9_000] {
         let (plan, still) = draw(&mut app, millis);

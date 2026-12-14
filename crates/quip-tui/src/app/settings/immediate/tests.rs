@@ -411,6 +411,10 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
         Platform::default(),
         vec![
             (
+                KeyAction::AppThinkingToggle,
+                vec![KeyId::parse("f8").unwrap()],
+            ),
+            (
                 KeyAction::AppMessageFollowUp,
                 vec![KeyId::parse("f7").unwrap()],
             ),
@@ -422,6 +426,12 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
     );
     let (actions, _) = mpsc::channel(4);
     app.command("/settings", &actions);
+    open(&mut app, MainRow::Appearance, &actions);
+    assert_eq!(
+        modal(&app).preference_note().unwrap(),
+        "Saves at once. F8 switches it too."
+    );
+    press(&mut app, KeyCode::Esc, &actions);
     open(&mut app, MainRow::Interface, &actions);
     change(&mut app, Setting::SkillCommands, &actions);
     assert!(!app.input.menu.skill_commands);
@@ -461,6 +471,7 @@ fn unbound_shortcuts_have_complete_descriptions() {
     let keys = Keymap::new(
         Default::default(),
         vec![
+            (KeyAction::AppThinkingToggle, Vec::new()),
             (KeyAction::TuiInputSubmit, Vec::new()),
             (KeyAction::AppMessageFollowUp, Vec::new()),
             (KeyAction::AppMessageCopy, Vec::new()),
@@ -468,6 +479,7 @@ fn unbound_shortcuts_have_complete_descriptions() {
     );
     let interface = Interface::new(false, &keys);
     for setting in [
+        Setting::HideThinking,
         Setting::SteeringMode,
         Setting::FollowUpMode,
         Setting::CopyOnSelect,
@@ -1410,6 +1422,28 @@ async fn the_models_page_filters_and_pages_through_the_models() {
     press(&mut app, KeyCode::Enter, &actions);
     assert!(matches!(modal(&app).mode, Mode::Models));
     assert_eq!(context(&app)[2], "Type to filter the models.");
+}
+
+#[tokio::test]
+async fn rebound_paging_in_the_model_filter_stops_at_both_ends() {
+    use crate::keymap::{Action::*, Keymap};
+    let (mut app, _) = levels_open(None);
+    let (actions, _) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectPageDown, "f1"),
+        (TuiSelectPageUp, "f2"),
+    ]));
+    for (code, index) in [
+        (KeyCode::PageDown, 0),
+        (KeyCode::F(1), 3),
+        (KeyCode::F(1), 3),
+        (KeyCode::PageUp, 3),
+        (KeyCode::F(2), 0),
+        (KeyCode::F(2), 0),
+    ] {
+        press(&mut app, code, &actions);
+        assert_eq!(modal(&app).selected, index);
+    }
 }
 
 /// Without the chat's models, the first page says how to get one, and Esc

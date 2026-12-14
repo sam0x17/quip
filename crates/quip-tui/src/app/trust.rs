@@ -16,7 +16,7 @@
 
 use super::{
     App, Screen,
-    dialog::{CANCEL_KEY, CONFIRM_KEY, Hint, Selector, SelectorKey, hint_spans},
+    dialog::{Selector, SelectorKey, selector_hints},
     listing::TrustListing,
 };
 use crate::{
@@ -261,7 +261,7 @@ impl Manage {
         }
     }
 
-    fn rows(&self, width: u16) -> Vec<Line<'static>> {
+    fn rows(&self, width: u16, keys: &crate::keymap::Keymap) -> Vec<Line<'static>> {
         let view = &self.view;
         let width = width.max(1);
         let rule = Line::styled("─".repeat(usize::from(width)), role("border"));
@@ -339,15 +339,7 @@ impl Manage {
             lines.extend(span_rows(&spans, width));
         }
         lines.push(Line::raw(""));
-        let mut hints = hint_spans(&[Hint::new("↑↓", "navigate")], "");
-        hints.push(Span::raw("  "));
-        hints.extend(hint_spans(
-            &[
-                Hint::new(CONFIRM_KEY, "save"),
-                Hint::new(CANCEL_KEY, "cancel"),
-            ],
-            "  ",
-        ));
+        let hints = selector_hints(keys, "save");
         lines.extend(span_rows(&hints, width));
         lines.extend([Line::raw(""), rule]);
         lines
@@ -417,8 +409,8 @@ impl App {
     /// The open dialog's rows, which take the editor's place.
     pub(super) fn trust_rows(&self, width: u16) -> Option<Vec<Line<'static>>> {
         Some(match self.trust.dialog.as_ref()? {
-            Dialog::Question(question) => question.selector.render(width),
-            Dialog::Manage(manage) => manage.rows(width),
+            Dialog::Question(question) => question.selector.render_with(width, &self.keymap),
+            Dialog::Manage(manage) => manage.rows(width, &self.keymap),
         })
     }
 
@@ -433,7 +425,7 @@ impl App {
                 if question.sent {
                     return false;
                 }
-                let action = match question.selector.key(key) {
+                let action = match question.selector.key_with(key, &self.keymap) {
                     SelectorKey::Confirm => {
                         let option = &question.options[question.selector.selected_index()];
                         Action::TrustChoice(Box::new(Choice {
@@ -462,7 +454,7 @@ impl App {
                     self.status = "Client queue is busy; try again shortly.".into();
                 }
             }
-            Some(Dialog::Manage(manage)) => match manage.selector.key(key) {
+            Some(Dialog::Manage(manage)) => match manage.selector.key_with(key, &self.keymap) {
                 SelectorKey::Confirm => {
                     let option = &manage.options[manage.selector.selected_index()];
                     let action = Action::TrustChoice(Box::new(Choice {

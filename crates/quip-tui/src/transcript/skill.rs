@@ -87,7 +87,11 @@ pub(super) fn skill_card(
             // The reference agent's bold ends before the space after the label.
             Span::styled(" ", label.remove_modifier(Modifier::BOLD)),
             Span::styled(section.title.as_str(), text),
-            Span::styled(" (ctrl+o to expand)", rows.theme.dim),
+            Span::styled(
+                rows.hints
+                    .instruction(crate::keymap::Action::AppToolsExpand, "expand"),
+                rows.theme.dim,
+            ),
         ];
         rows.styled(&spans, width, style, true);
     } else {

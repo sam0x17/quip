@@ -21,7 +21,12 @@ impl App {
             return false;
         }
         if self.running_shell().is_some() {
-            self.status = "A bash command is already running. Press esc to cancel it first.".into();
+            self.status = match self.keymap.text(crate::keymap::Action::AppInterrupt) {
+                "" => "A bash command is already running. Wait for it to finish.".into(),
+                key => {
+                    format!("A bash command is already running. Press {key} to cancel it first.")
+                }
+            };
             return true;
         }
         let (Some(session), Some(branch)) = (&self.session, &self.branch) else {

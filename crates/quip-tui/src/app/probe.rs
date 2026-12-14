@@ -21,8 +21,9 @@ use super::{
     settings::{CHECKED, UNCHECKED, checkbox, hint, push_choices, push_text},
     tree::summary::progress_row,
 };
+use crate::keymap::{Action::*, Keymap};
 use crate::{palette::role, settings::InstancesCheck, transcript::safe_text};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use quip_types::{
     AutoProbe, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun, CapacityScope,
     CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, EngineBackend, MemoryMode,
@@ -486,13 +487,13 @@ impl Probe {
     }
 
     /// A key while the modal shows.
-    pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
+    pub(super) fn key(&mut self, key: KeyEvent, keys: &Keymap) -> Effect {
         let backend = self.status.as_ref().map(|status| status.backend);
         let running = self.running().is_some();
         let Some(modal) = &mut self.modal else {
             return Effect::Stay;
         };
-        let effect = modal.key(key, backend, running);
+        let effect = modal.key(key, backend, running, keys);
         match &effect {
             Effect::Close => self.modal = None,
             Effect::Hide => self.modal = None,
@@ -514,9 +515,17 @@ impl Probe {
         height: u16,
         spinner: char,
         open_chat: Option<OpenChat<'_>>,
+        keys: &Keymap,
     ) -> Option<Vec<Line<'static>>> {
         let modal = self.modal.as_ref()?;
-        Some(modal.rows(self.status.as_ref(), width, height, spinner, open_chat))
+        Some(modal.rows(
+            self.status.as_ref(),
+            width,
+            height,
+            spinner,
+            open_chat,
+            keys,
+        ))
     }
 }
 
@@ -562,28 +571,34 @@ impl Modal {
         })
     }
 
-    fn key(&mut self, key: KeyEvent, backend: Option<EngineBackend>, running: bool) -> Effect {
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let cancel = key.code == KeyCode::Esc
-            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        backend: Option<EngineBackend>,
+        running: bool,
+        keys: &Keymap,
+    ) -> Effect {
+        let plain = key.modifiers.is_empty();
+        let action = keys.selection_with_letters(&key);
+        let cancel = action == Some(TuiSelectCancel);
         match self.view {
             View::Plan => {
                 if cancel {
                     return Effect::Close;
                 }
                 let choices = Self::choices(backend);
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') if plain => {
-                        self.selected = self.selected.saturating_sub(1);
+                let enter = action == Some(TuiSelectConfirm);
+                match action {
+                    Some(TuiSelectUp) => self.selected = self.selected.saturating_sub(1),
+                    Some(TuiSelectDown) => {
+                        self.selected = (self.selected + 1).min(choices.len() - 1)
                     }
-                    KeyCode::Down | KeyCode::Char('j') if plain => {
-                        self.selected = (self.selected + 1).min(choices.len() - 1);
+                    Some(TuiSelectPageUp) => self.selected = 0,
+                    Some(TuiSelectPageDown) => self.selected = choices.len() - 1,
+                    None if plain && key.code == KeyCode::Char('r') => {
+                        self.request_boundary = !self.request_boundary
                     }
-                    KeyCode::Char('r') if plain => self.request_boundary = !self.request_boundary,
-                    KeyCode::Char(' ') | KeyCode::Enter => {
-                        let enter = key.code == KeyCode::Enter;
+                    _ if enter || (plain && key.code == KeyCode::Char(' ')) => {
                         match choices[self.selected.min(choices.len() - 1)] {
                             Choice::Start if enter => return Effect::Send(self.request()),
                             Choice::Cancel if enter => return Effect::Close,
@@ -601,15 +616,12 @@ impl Modal {
                 Effect::Stay
             }
             View::Progress => match key.code {
-                KeyCode::Char('c') if plain && running => Effect::Send(CapacityCommand::Cancel),
                 _ if cancel => Effect::Hide,
+                KeyCode::Char('c') if plain && running => Effect::Send(CapacityCommand::Cancel),
                 _ => Effect::Stay,
             },
-            View::Result => match key.code {
-                KeyCode::Enter => Effect::Close,
-                _ if cancel => Effect::Close,
-                _ => Effect::Stay,
-            },
+            View::Result if cancel || action == Some(TuiSelectConfirm) => Effect::Close,
+            View::Result => Effect::Stay,
         }
     }
 
@@ -620,6 +632,7 @@ impl Modal {
         height: u16,
         spinner: char,
         open_chat: Option<OpenChat<'_>>,
+        keys: &Keymap,
     ) -> Vec<Line<'static>> {
         let accent = role("accent");
         let muted = role("muted");
@@ -759,24 +772,29 @@ impl Modal {
                 let toggle = [CHECKED, UNCHECKED]
                     .iter()
                     .any(|marker| options[selected].starts_with(marker));
-                rows.push(hint(
-                    if toggle {
-                        &[
-                            ("↑↓", "move"),
-                            ("space/enter", "toggle"),
-                            ("r", "request boundary"),
-                            ("esc", "cancel"),
-                        ]
-                    } else {
-                        &[
-                            ("↑↓", "navigate"),
-                            ("enter", "select"),
-                            ("r", "request boundary"),
-                            ("escape/ctrl+c", "cancel"),
-                        ]
-                    },
-                    muted,
-                ));
+                let navigation = keys.navigation();
+                let confirm = keys.text(TuiSelectConfirm);
+                let toggle_key = if confirm.is_empty() {
+                    "space".to_owned()
+                } else {
+                    format!("space/{confirm}")
+                };
+                let shortcuts = if toggle {
+                    [
+                        (navigation.as_str(), "move"),
+                        (toggle_key.as_str(), "toggle"),
+                        ("r", "request boundary"),
+                        (keys.compact_cancel("esc"), "cancel"),
+                    ]
+                } else {
+                    [
+                        (navigation.as_str(), "navigate"),
+                        (confirm, "select"),
+                        ("r", "request boundary"),
+                        (keys.text(TuiSelectCancel), "cancel"),
+                    ]
+                };
+                rows.push(hint(&shortcuts, muted));
             }
             View::Progress => {
                 let progress = run.and_then(|run| run.progress.as_ref());
@@ -802,7 +820,10 @@ impl Modal {
                     }
                 }
                 rows.push(Line::raw(""));
-                rows.push(hint(&[("c", "cancel probe"), ("esc", "hide")], muted));
+                rows.push(hint(
+                    &[("c", "cancel probe"), (keys.compact_cancel("esc"), "hide")],
+                    muted,
+                ));
             }
             View::Result => {
                 if let Some(run) = run {
@@ -855,7 +876,10 @@ impl Modal {
                 push_choices(&mut rows, &["Close".into()], 0, width, 1, accent, muted);
                 rows.push(Line::raw(""));
                 rows.push(hint(
-                    &[("enter", "close"), ("escape/ctrl+c", "close")],
+                    &[
+                        (keys.text(TuiSelectConfirm), "close"),
+                        (keys.text(TuiSelectCancel), "close"),
+                    ],
                     muted,
                 ));
             }
@@ -1077,7 +1101,7 @@ fn clock(seconds: u64) -> String {
 }
 
 /// The banner's dock rows: the offer and how to dismiss it.
-pub(super) fn banner_rows(text: &str, width: u16) -> Vec<Line<'static>> {
+pub(super) fn banner_rows(text: &str, width: u16, keys: &Keymap) -> Vec<Line<'static>> {
     let muted = role("muted");
     let mut rows = Vec::new();
     // Rows break between words, after a one-column margin on each side.
@@ -1090,13 +1114,11 @@ pub(super) fn banner_rows(text: &str, width: u16) -> Vec<Line<'static>> {
             ]));
         }
     }
-    rows.push(Line::from(vec![
-        Span::raw(" "),
-        Span::styled("/probe", muted),
-        Span::raw(" measure"),
-        Span::raw("  "),
-        Span::styled("esc", muted),
-        Span::raw(" dismiss"),
-    ]));
+    let dismiss = if keys.configured(AppInterrupt) {
+        keys.text(AppInterrupt)
+    } else {
+        "esc"
+    };
+    rows.push(hint(&[("/probe", "measure"), (dismiss, "dismiss")], muted));
     rows
 }

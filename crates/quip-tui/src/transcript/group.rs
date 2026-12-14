@@ -387,6 +387,7 @@ impl Rows {
 pub(super) struct Cache {
     width: u16,
     theme: Option<TranscriptTheme>,
+    hints: crate::keymap::Hints,
     links: super::Links,
     images: super::ImageDisplay,
     pieces: HashMap<Key, (Piece, Rendered)>,
@@ -1053,12 +1054,14 @@ impl Transcript {
     pub(super) fn assemble(&mut self, pieces: &[Piece], width: u16, rows: &mut Rows) {
         if self.cache.width != width
             || self.cache.theme != Some(self.theme)
+            || !self.cache.hints.same_generation(&self.hints)
             || self.cache.links != self.links
             || self.cache.images != self.images.display
         {
             self.cache.pieces.clear();
             self.cache.width = width;
             self.cache.theme = Some(self.theme);
+            self.cache.hints = self.hints.clone();
             self.cache.links = self.links.clone();
             self.cache.images = self.images.display;
         }

@@ -54,6 +54,7 @@ pub(in crate::app) enum Setting {
 #[derive(Default)]
 pub(super) struct Interface {
     images: bool,
+    show_thinking: String,
     steering: String,
     follow_up: String,
     copy: String,
@@ -63,11 +64,17 @@ impl Interface {
     fn new(images: bool, keys: &Keymap) -> Self {
         const DELIVERY: &str =
             "'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.";
+        let thinking = keys.display(KeyAction::AppThinkingToggle);
         let submit = keys.display(KeyAction::TuiInputSubmit);
         let follow_up = keys.display(KeyAction::AppMessageFollowUp);
         let copy = keys.display(KeyAction::AppMessageCopy);
         Self {
             images,
+            show_thinking: if thinking.is_empty() {
+                "Saves at once. No thinking shortcut is bound.".into()
+            } else {
+                format!("Saves at once. {thinking} switches it too.")
+            },
             steering: if submit.is_empty() {
                 format!("No submit shortcut is bound. {DELIVERY}")
             } else {
@@ -157,7 +164,7 @@ impl Setting {
             Self::BlockImages => {
                 "Replaces each image with a note in model requests, from the next request. Saves at once."
             }
-            Self::HideThinking => "Saves at once. Ctrl+T switches it too.",
+            Self::HideThinking => &interface.show_thinking,
             Self::ShowImages => "Render images inline in terminal",
             Self::ImageWidth => "Preferred inline image width in terminal cells",
             Self::SkillCommands => "Register skills as /skill:name commands",

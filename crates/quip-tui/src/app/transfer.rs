@@ -65,8 +65,8 @@ impl Prompt {
         }
     }
 
-    pub(super) fn rows(&self, width: u16) -> Vec<Line<'static>> {
-        self.selector().render(width)
+    pub(super) fn rows(&self, width: u16, keymap: &crate::keymap::Keymap) -> Vec<Line<'static>> {
+        self.selector().render_with(width, keymap)
     }
 }
 
@@ -90,7 +90,7 @@ impl App {
         let Some(prompt) = self.import_prompt.as_mut() else {
             return;
         };
-        match prompt.selector_mut().key(key) {
+        match prompt.selector_mut().key_with(key, &self.keymap) {
             SelectorKey::Confirm => {
                 let choice = prompt.selector().selected_index();
                 match self.import_prompt.take() {
