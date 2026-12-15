@@ -258,7 +258,7 @@ pub(crate) struct EngineRoutes {
     generations: watch::Sender<u64>,
     /// Woken when a request waits for such a model, or the installed
     /// models are to be read again.
-    wanted: tokio::sync::Notify,
+    wanted: Arc<tokio::sync::Notify>,
     /// A client listed the chat models, or a turn's saved default model is
     /// not listed: the installed models are to be read again, as a model
     /// may have been installed outside the daemon since.
@@ -425,15 +425,28 @@ impl InferenceGate for HealthGate {
         self.gate.check_dispatch()
     }
 
+    fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
+        let ticket = self.gate.reassign_before_send()?;
+        Some(Box::new((ticket, self.claim.clone())))
+    }
+
     fn reroute(&self) -> quip_agent::executor::Reroute<'_> {
         Box::pin(async move {
-            match &self.order {
-                Some(order) => {
-                    let ticket = order.reroute().await;
-                    Box::new((ticket, self.claim.clone())) as Box<dyn Send>
+            // Admitted streams can finish. Wake unsent assignments for
+            // every alias on the same router, including settings holds
+            // that are currently outside the admission queue.
+            let switch = async {
+                match &self.order {
+                    Some(order) => order.reroute().await,
+                    None => std::future::pending().await,
                 }
-                None => std::future::pending().await,
-            }
+            };
+            let ticket = tokio::select! {
+                biased;
+                ticket = switch => ticket,
+                () = self.activity.retiring.cancelled() => Box::new(()) as Box<dyn Send>,
+            };
+            Box::new((ticket, self.claim.clone())) as Box<dyn Send>
         })
     }
 
@@ -499,6 +512,8 @@ struct Generation {
 #[derive(Default)]
 struct GenerationActivity {
     revoked: Cancellation,
+    // Unlike revocation, retirement only redirects unsent work.
+    retiring: Cancellation,
     runs: Mutex<BTreeSet<RunId>>,
 }
 
@@ -513,7 +528,7 @@ impl EngineRoutes {
             inventory: Mutex::new(Inventory::new()),
             removals: Default::default(),
             generations: watch::channel(0).0,
-            wanted: tokio::sync::Notify::new(),
+            wanted: Arc::default(),
             reread: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
             swap_stopped: AtomicBool::new(false),
@@ -633,6 +648,7 @@ impl EngineRoutes {
         let activity = Arc::new(GenerationActivity::default());
         let observer = Arc::downgrade(&activity);
         let health = self.health.clone();
+        inference.observe_fixed(&self.wanted, &activity.retiring);
         inference.observe_pool(move |kind| {
             // Polling a cancelled stream can outlive publication. Serialize
             // with withdrawal just as for a single request's capacity error.
@@ -686,6 +702,7 @@ impl EngineRoutes {
                     .runs
                     .lock()
                     .expect("engine activity mutex");
+                generation.inference.close_fixed();
                 generation.activity.revoked.cancel();
                 runs.iter().copied().collect()
             })
@@ -714,7 +731,7 @@ impl EngineRoutes {
         served.iter().chain(added).cloned().collect()
     }
 
-    /// A fixed Mac launch has one instance even when it can serve many
+    /// A fixed pool has one instance even when it can serve many
     /// requests. Only its live ledger can raise the ordinary instance
     /// count. An inventory preview or dedicated window cannot do that.
     pub(crate) fn agent_sequences(&self) -> u32 {
@@ -863,6 +880,20 @@ impl EngineRoutes {
         if let Some(check) = self.window_check() {
             return check;
         }
+        // Uncertain fixed-slot sends can outlive priority status reads.
+        // Replace this router once other requests and drain leases settle,
+        // even when the installed model list has not changed.
+        if self.retiring_fixed() {
+            let delayed = self
+                .inventory()
+                .retry_at
+                .is_some_and(|at| Instant::now() < at);
+            return if !delayed && self.local_activity() == (0, 0) {
+                SwapCheck::Due
+            } else {
+                SwapCheck::Waiting
+            };
+        }
         let (wanted_since, swap_wait) = {
             let inventory = self.inventory();
             if inventory.added.is_empty()
@@ -894,7 +925,7 @@ impl EngineRoutes {
     /// Whether a swap gains anything now: a request waits for an added
     /// model, or no model is loaded, so no chat reloads its model for it.
     fn swap_wanted(&self) -> bool {
-        self.inventory().waiters > 0 || self.resident().is_none()
+        self.retiring_fixed() || self.inventory().waiters > 0 || self.resident().is_none()
     }
 
     /// The swap's generation did not start for `reason`, and the engine
@@ -1044,6 +1075,14 @@ impl EngineRoutes {
             .is_some_and(|generation| generation.inference.has_orphaned_rows())
     }
 
+    fn retiring_fixed(&self) -> bool {
+        self.current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .is_some_and(|generation| generation.inference.retiring_fixed())
+    }
+
     fn local_activity(&self) -> (u64, u64) {
         self.current
             .lock()
@@ -1118,7 +1157,7 @@ impl EngineRoutes {
                     self.gpus.wait((session, run), turn.1.as_deref()).await;
                     continue;
                 }
-                if !self.temporary_window() {
+                if !self.temporary_window() && !self.retiring_fixed() {
                     break transition;
                 }
                 // The original profile is restored before any other

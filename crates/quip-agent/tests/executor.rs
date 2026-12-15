@@ -436,6 +436,7 @@ struct InferenceProbe {
     saw_tool: AtomicBool,
     deny: bool,
     deny_dispatch: AtomicBool,
+    retire_before_send: bool,
     /// Wait in the dispatch check until the check is dropped, like a GPU
     /// wait.
     hold_dispatch: bool,
@@ -471,6 +472,15 @@ impl InferenceGate for InferenceProbe {
             self.rerouted.notify_one();
             Box::new(()) as Box<dyn Send>
         })
+    }
+
+    fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
+        if self.retire_before_send && self.deny_dispatch.swap(false, Ordering::SeqCst) {
+            assert_eq!(self.active.load(Ordering::SeqCst), 1);
+            Some(Box::new(()))
+        } else {
+            None
+        }
     }
 
     fn acquire(&self) -> Result<Box<dyn Send>, String> {

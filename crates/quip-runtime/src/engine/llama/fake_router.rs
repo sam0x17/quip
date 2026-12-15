@@ -277,6 +277,8 @@ pub(super) struct RouterState {
     pub properties: Value,
     pub slots: Value,
     pub slot_reads: usize,
+    /// A sibling changes state between the slot and metric reads.
+    pub after_slots: Option<(Value, u64)>,
     /// The worker's work counters. A new worker starts at zero, and each
     /// request it answers adds to all of them.
     pub prompt_tokens: u64,
@@ -302,6 +304,7 @@ pub(super) struct RouterState {
     pub recall: RecallScript,
     /// The `ignore_eos` and `max_tokens` of each streamed chat request.
     pub chats: Vec<(Option<bool>, Option<u64>)>,
+    pub chat_markers: Vec<String>,
     pub chat_slots: Vec<Option<u64>>,
     pub model: Option<Child>,
     /// Process IDs of every worker a load started.
@@ -344,6 +347,7 @@ impl Default for RouterState {
             properties: Value::Null,
             slots: Value::Null,
             slot_reads: 0,
+            after_slots: None,
             prompt_tokens: 0,
             predicted_tokens: 0,
             prompt_seconds: 0.0,
@@ -361,6 +365,7 @@ impl Default for RouterState {
             margin: None,
             recall: RecallScript::Echo,
             chats: Vec::new(),
+            chat_markers: Vec::new(),
             chat_slots: Vec::new(),
             model: None,
             workers: Vec::new(),
@@ -719,6 +724,7 @@ impl FakeRouter {
             if request["stream"] == true {
                 let answer = self.with(|state| {
                     (state.status == "loaded").then(|| {
+                        state.chat_markers.push(markers(&request).join(" "));
                         state.chat_slots.push(request["id_slot"].as_u64());
                         state.chats.push((
                             request["ignore_eos"].as_bool(),
@@ -797,7 +803,12 @@ impl FakeRouter {
             }
             ("GET", "/slots?model=local-qwen4&autoload=false") => {
                 state.slot_reads += 1;
-                ("200 OK", state.slots.to_string())
+                let observed = state.slots.to_string();
+                if let Some((slots, processing)) = state.after_slots.take() {
+                    state.slots = slots;
+                    state.processing = processing;
+                }
+                ("200 OK", observed)
             }
             ("GET", "/props?model=local-qwen4&autoload=false") => {
                 ("200 OK", state.properties.to_string())

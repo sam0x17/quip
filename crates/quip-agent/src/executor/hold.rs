@@ -248,6 +248,9 @@ impl Executor {
                 result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
             };
             if let Err(reason) = dispatch {
+                if let Some(ticket) = gate.reassign_before_send() {
+                    return Ok(Readmission::Rerouted(ticket));
+                }
                 return self.block(lease, reason).await.map(Readmission::Ended);
             }
         }

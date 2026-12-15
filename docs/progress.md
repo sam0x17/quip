@@ -26,7 +26,12 @@ tools and manual and automatic compaction show durations in the transcript.
 The terminal title uses the chat name with a spinner during work.
 The picker reads each chat's badges in one snapshot. Automatic limits on
 a Mac can use checked slots and fall back as memory pressure increases.
-Additional Linux worker layouts are staged for qualification only.
+Linux still uses one managed slot. In tests, two requests with the
+same output limit keep separate slots through compaction. An interrupted
+request with an uncertain outcome retires the worker, since status
+checks can miss a request waiting behind another answer. A request
+still waiting for admission can switch workers before sending its
+prompt. These layouts still need managed hardware tests.
 
 Quip can install [conversation transfer skills](interchange.md) for
 Claude Code and Codex. Those skills stay out of Quip's own catalog.

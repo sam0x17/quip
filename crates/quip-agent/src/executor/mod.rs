@@ -290,6 +290,14 @@ pub trait InferenceGate: Send + Sync {
         Box::pin(std::future::pending())
     }
 
+    /// Called only after check_dispatch refused a request that has not
+    /// sent any model input. A retiring pool can return a ticket to
+    /// release this route and wait for a new generation. Other refusals
+    /// remain terminal. Never use this to replay an interrupted stream.
+    fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// Recheck host conditions after waiting for an inference slot.
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
@@ -1094,6 +1102,10 @@ impl Executor {
                     result = waits::named(progress, TurnWait::Model, gate.check_dispatch()) => result,
                 };
                 if let Err(reason) = dispatch {
+                    if let Some(ticket) = gate.reassign_before_send() {
+                        priority = Some(ticket);
+                        continue 'request;
+                    }
                     return self.block(lease, reason).await;
                 }
             }

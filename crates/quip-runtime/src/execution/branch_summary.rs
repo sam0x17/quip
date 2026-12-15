@@ -483,7 +483,15 @@ impl Supervisor {
                             priority = Some(ticket);
                             continue;
                         }
-                        result = gate.check_dispatch() => result.map_err(|message| protocol(ErrorCode::Busy, message))?,
+                        result = gate.check_dispatch() => {
+                            if let Err(message) = result {
+                                if let Some(ticket) = gate.reassign_before_send() {
+                                    priority = Some(ticket);
+                                    continue;
+                                }
+                                return Err(protocol(ErrorCode::Busy, message));
+                            }
+                        }
                     }
                 }
                 let summarization_cancel = compaction::Cancellation::default();

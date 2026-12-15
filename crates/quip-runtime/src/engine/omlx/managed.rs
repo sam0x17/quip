@@ -6,7 +6,7 @@ use super::{
     config::{OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
     verified_model::ready_model_path_for,
 };
-use crate::engine::weight_removal::Serving;
+use crate::engine::{llama::FixedPool, weight_removal::Serving};
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
     capacity::{
@@ -1034,6 +1034,7 @@ impl InferenceGate for ResidencyGate {
 }
 
 struct Slot {
+    fixed: Option<FixedPool>,
     model_id: String,
     provider: OpenAiProvider,
     permit: Arc<Semaphore>,
@@ -1100,6 +1101,7 @@ impl ManagedInference {
                     .map_err(engine_error)?
             };
             slots.push(Slot {
+                fixed: None,
                 model_id: model.clone(),
                 provider: provider.with_omlx_thinking_budget(),
                 permit: Arc::new(Semaphore::new(
@@ -1130,6 +1132,7 @@ impl ManagedInference {
     ) -> Self {
         Self {
             slots: Arc::from([Slot {
+                fixed: None,
                 model_id: provider.profile().model.clone(),
                 provider,
                 permit: Arc::new(Semaphore::new(1)),
@@ -1161,6 +1164,7 @@ impl ManagedInference {
             slots: slots
                 .into_iter()
                 .map(|(model, provider, gate)| Slot {
+                    fixed: None,
                     model_id: model.to_owned(),
                     provider,
                     permit: Arc::new(Semaphore::new(1)),
@@ -1176,6 +1180,58 @@ impl ManagedInference {
     /// These routes with a shared residency controller.
     pub(crate) fn with_residency(self, residency: Arc<Residency>) -> Self {
         Self { residency, ..self }
+    }
+
+    /// Bind only a staged multi-sequence worker to its own alias and
+    /// gate. A mismatched inventory cannot fall back to an unbound route.
+    pub(in crate::engine) fn with_fixed_pool(mut self, pool: FixedPool) -> RuntimeResult<Self> {
+        let invalid =
+            || RuntimeError::State("the staged llama.cpp worker does not match the route".into());
+        let slots = Arc::get_mut(&mut self.slots).ok_or_else(invalid)?;
+        let mut candidates = slots
+            .iter_mut()
+            .filter(|s| pool.matches(&s.model_id, &s.gate));
+        let slot = candidates.next().ok_or_else(invalid)?;
+        if candidates.next().is_some()
+            || slot.stores.is_some()
+            || slot.fixed.is_some()
+            || slot.provider.profile().model != slot.model_id
+            || slot.provider.profile().protocol != quip_models::ProviderProtocol::LlamaCpp
+        {
+            return Err(invalid());
+        }
+        slot.fixed = Some(pool);
+        Ok(self)
+    }
+
+    fn fixed_pool(&self, model: &str) -> Option<&FixedPool> {
+        self.slots
+            .iter()
+            .find(|slot| slot.model_id == model)?
+            .fixed
+            .as_ref()
+    }
+
+    pub(in crate::engine) fn observe_fixed(
+        &self,
+        wake: &Arc<tokio::sync::Notify>,
+        retiring: &quip_tools::native::Cancellation,
+    ) {
+        for pool in self.slots.iter().filter_map(|slot| slot.fixed.as_ref()) {
+            pool.observe(wake, retiring);
+        }
+    }
+
+    pub(in crate::engine) fn close_fixed(&self) {
+        for pool in self.slots.iter().filter_map(|slot| slot.fixed.as_ref()) {
+            pool.close();
+        }
+    }
+
+    pub(in crate::engine) fn retiring_fixed(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.fixed.as_ref().is_some_and(FixedPool::retiring))
     }
 
     /// Fixed rows currently require one slot serving one model.
@@ -1201,6 +1257,9 @@ impl ManagedInference {
     }
 
     pub(crate) fn pool_status(&self, model: &str) -> Option<quip_types::PoolStatus> {
+        if let Some(pool) = self.fixed_pool(model) {
+            return pool.status();
+        }
         Some(self.checked_pool(model)?.pool_status())
     }
 
@@ -1210,9 +1269,12 @@ impl ManagedInference {
         Some(self.checked_pool(model)?.rows)
     }
 
-    /// Only a checked single-alias pool can grant more than one
-    /// sequence per instance. Other installed models never add slots.
+    /// Only a checked pool can grant more than one sequence per instance.
+    /// Other installed models never add slots.
     pub(crate) fn checked_sequences(&self, model: &str) -> Option<u32> {
+        if let Some(pool) = self.fixed_pool(model) {
+            return Some(pool.sequences());
+        }
         Some(self.checked_pool(model)?.agent_sequences())
     }
 
@@ -1245,9 +1307,10 @@ impl ManagedInference {
     fn count_activity(&self, include_orphans: bool) -> (u64, u64) {
         self.slots.iter().fold((0, 0), |(active, queued), slot| {
             let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
-            let (active_here, serving) = match &slot.stores {
-                Some(gate) => gate.activity(include_orphans),
-                None => {
+            let (active_here, serving) = match (&slot.stores, &slot.fixed) {
+                (Some(gate), _) => gate.activity(include_orphans),
+                (_, Some(pool)) => pool.activity(),
+                (None, None) => {
                     let active = 1 - slot.permit.available_permits() as u64;
                     (active, active)
                 }
@@ -1278,12 +1341,26 @@ impl ManagedInference {
             .chain(self.slots[..start].iter())
             .filter(|slot| slot.model_id == model_id)
             .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))?;
-        if exclusive && slot.stores.is_some() {
+        if exclusive && (slot.stores.is_some() || slot.fixed.is_some()) {
             // A dedicated 1M worker must have its own generation.
             return None;
         }
         slot.assigned.fetch_add(1, Ordering::Relaxed);
         let mut provider = slot.provider.clone().with_prompt_progress();
+        if let Some(pool) = &slot.fixed {
+            let (provider, gate) = pool.route(
+                provider,
+                self.residency.clone(),
+                session,
+                slot.model_id.clone(),
+            );
+            return Some(ManagedRoute {
+                provider,
+                permit: slot.permit.clone(),
+                gate,
+                assignment: SlotAssignment(slot.assigned.clone()),
+            });
+        }
         let gate = Arc::new(ResidencyGate {
             exclusive,
             gate: slot.gate.clone(),

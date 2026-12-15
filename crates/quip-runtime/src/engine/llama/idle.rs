@@ -9,10 +9,10 @@
 //! and the next request loads the model again.
 //!
 //! A dispatch that waits for the GPU holds its lease but sends the router
-//! nothing between two readings, and every other lease queues behind it. So
-//! the idle period also runs while that wait sleeps, and a model loaded before
-//! another compute job appeared is released after the same period instead of
-//! holding its VRAM for as long as the other job runs. Each reading holds idle
+//! nothing between two readings. A fixed slot still serving or draining
+//! another request holds the worker through that wait. Otherwise the idle
+//! period also runs while that wait sleeps, so a model loaded before another
+//! compute job appeared can be released. Each reading holds idle
 //! release off and waits for an unload in progress, so the dispatch never
 //! proceeds to an exiting worker.
 //!
@@ -29,8 +29,11 @@
 #[cfg(test)]
 mod tests;
 
-use super::{LlamaError, ModelState, Router, WorkCounters};
-use std::{sync::Arc, time::Duration};
+use super::{LlamaError, LlamaGate, ModelState, Router, WorkCounters};
+use std::{
+    sync::{Arc, OnceLock, Weak},
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, MutexGuard, OwnedRwLockReadGuard, RwLock, watch},
     time::{Instant, sleep, sleep_until, timeout},
@@ -43,8 +46,10 @@ const UNLOAD_POLL: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy)]
 struct ActivityState {
     leases: usize,
-    /// A dispatch is waiting for the GPU. Between its readings no lease has
-    /// work at the router: the other leases queue behind the waiting one.
+    /// A fixed slot can be streaming or draining while another request
+    /// holds the loader and waits for a GPU reading.
+    fixed: usize,
+    /// A dispatch is waiting for the GPU. Ordinary leases queue behind it.
     waiting: bool,
     /// When the last lease ended, a GPU wait began, or the router last showed
     /// work outside Quip's leases.
@@ -55,7 +60,7 @@ struct ActivityState {
 impl ActivityState {
     /// Whether a lease may have work at the router.
     fn holds_model(&self) -> bool {
-        self.leases > 0 && !self.waiting
+        self.fixed > 0 || self.leases > 0 && !self.waiting
     }
 }
 
@@ -65,6 +70,9 @@ impl ActivityState {
 /// router has finished it.
 pub(super) struct Activity {
     state: watch::Sender<ActivityState>,
+    /// One gate per model. The gate owns this activity, so the idle
+    /// controller must not keep the gate alive.
+    fixed_gate: OnceLock<Weak<LlamaGate>>,
     /// Held by each reading of a GPU wait and by the start of an idle unload,
     /// so the two never overlap.
     reading: Mutex<()>,
@@ -74,12 +82,14 @@ impl Activity {
     pub fn new() -> Arc<Self> {
         let state = ActivityState {
             leases: 0,
+            fixed: 0,
             waiting: false,
             last_activity: Instant::now(),
             unloading: false,
         };
         Arc::new(Self {
             state: watch::channel(state).0,
+            fixed_gate: OnceLock::new(),
             reading: Mutex::new(()),
         })
     }
@@ -87,6 +97,15 @@ impl Activity {
     pub fn lease(self: &Arc<Self>) -> ActivityLease {
         self.state.send_modify(|state| state.leases += 1);
         ActivityLease(self.clone())
+    }
+
+    pub(super) fn track_fixed(&self, gate: &Arc<LlamaGate>) {
+        self.fixed_gate.get_or_init(|| Arc::downgrade(gate));
+    }
+
+    pub(super) fn hold_fixed(self: &Arc<Self>) -> FixedLease {
+        self.state.send_modify(|state| state.fixed += 1);
+        FixedLease(self.clone())
     }
 
     /// Wait for an idle unload in progress, so a new request cannot reach the
@@ -103,7 +122,19 @@ impl Activity {
     pub(super) async fn release(&self, router: &Router) -> Result<Release, LlamaError> {
         let _reading = self.reading.lock().await;
         self.settled().await;
-        router.release().await
+        self.release_worker(router).await
+    }
+
+    /// Both a switch and an idle unload exclude a new dispatch until
+    /// this returns. Invalidate the old worker before lifting that fence.
+    async fn release_worker(&self, router: &Router) -> Result<Release, LlamaError> {
+        let outcome = router.release().await?;
+        if outcome == Release::Unloaded
+            && let Some(gate) = self.fixed_gate.get().and_then(Weak::upgrade)
+        {
+            gate.slots.unloaded();
+        }
+        Ok(outcome)
     }
 
     /// Mark the dispatch holding the loader as waiting for the GPU. The idle
@@ -145,6 +176,17 @@ impl Activity {
                 activity: self.clone(),
                 transition: Some(transition),
             })
+    }
+}
+
+pub(super) struct FixedLease(Arc<Activity>);
+
+impl Drop for FixedLease {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| {
+            state.fixed -= 1;
+            state.last_activity = Instant::now();
+        });
     }
 }
 
@@ -352,7 +394,7 @@ pub(super) async fn run(
         // next GPU wait starts a new check.
         if let Some(_unloading) = unloading {
             // A failed check leaves the model as it is. The next period retries.
-            let _ = router.release().await;
+            let _ = activity.release_worker(&router).await;
             last_check = Instant::now();
             baseline = None;
         }

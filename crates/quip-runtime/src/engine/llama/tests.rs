@@ -123,6 +123,7 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         probe_claim,
         expected,
         split,
+        pool,
         others,
     } = config
         .prepare_blocking(Some(&device(unreadable_gpu())))
@@ -130,6 +131,7 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
     assert!(others.is_empty());
     assert_eq!(expected, placement::Expectation::one(config.placement));
     assert_eq!(split, None);
+    assert!(pool.is_none());
     assert!(probe_claim.is_none());
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;

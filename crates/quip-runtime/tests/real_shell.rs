@@ -660,7 +660,8 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
     host.send(json!({"id": "check", "type": "prompt", "message": "Run the slow check."}))
         .await;
     let (mut call, _) = request(&listener).await;
-    let arguments = json!({"command": "sleep 30"}).to_string();
+    let marker = daemon.cwd.join("called");
+    let arguments = json!({"command": "echo entered >> called; sleep 30"}).to_string();
     reply(
         &mut call,
         json!({"tool_calls":[{"index":0,"id":"slow","type":"function","function":{"name":"bash","arguments":arguments}}]}),
@@ -677,6 +678,15 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
             break;
         }
     }
+    // The start event can precede the shell's exec gate. Cancelling
+    // there can safely pause the turn. Exercise the uncertain case by
+    // waiting for the command itself to have changed the project.
+    bounded(async {
+        while fs::read(&marker).unwrap_or_default().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
     host.send(json!({"id": "abort", "type": "abort"})).await;
     let mut records = Vec::new();
     let aborted = loop {
@@ -763,6 +773,7 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
     }
     let (resumed, settled) = (resumed.unwrap(), settled.unwrap());
     assert_eq!(resumed["data"]["runId"], run_id, "{resumed}");
+    assert_eq!(fs::read(marker).unwrap(), b"entered\n", "the call ran once");
     assert_eq!(settled["aborted"], false, "{settled}");
 
     drop(host);

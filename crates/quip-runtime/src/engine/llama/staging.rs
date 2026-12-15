@@ -106,6 +106,91 @@ impl Section {
         // At most 16 slots of at most the model context.
         u32::try_from(pool).map_err(|_| LlamaError::Invalid("fixed-slot pool is too large"))
     }
+
+    /// A distinct cache or several slots need their own load floor and
+    /// context proof. Keep the ordinary one-slot and partial paths intact.
+    fn pool_budget(
+        self,
+        model: &LlamaConfig,
+        device: Option<&GpuSet>,
+        layout: &GpuLayout,
+        pool: u32,
+    ) -> Result<Option<load::PoolBudget>, LlamaError> {
+        use crate::capacity::plan::{
+            GPU_CREEP_BYTES, MIB, Q8Estimate, QWEN4_B13085_OVERHEAD, SplitEstimate,
+        };
+
+        let slots = self.worker.sequences();
+        let q8 = self.worker.kv_cache == KvCache::Q8;
+        if slots == 1 && !q8 {
+            return Ok(None);
+        }
+        // The context allocations below describe only Qwen4 Q3_K_M on
+        // b13085 with five attention blocks per card, in CUDA order.
+        let layers = layout
+            .layer_layout
+            .as_ref()
+            .ok_or(LlamaError::Invalid("missing split layer layout"))?;
+        if model.overhead != Some(QWEN4_B13085_OVERHEAD)
+            || model.placement.gpu_bytes != 17_157_345_792
+            || model.placement.projector_bytes != 899_263_424
+            || layers.allocated_bytes() != model.placement.gpu_bytes
+            || layers.allocated_blocks != 40
+            || device
+                .is_none_or(|set| set.gpus.len() != 2 || set.gpus.iter().any(|gpu| !gpu.qualified))
+            || layout.gpus != 2
+            || layout.counts != [20, 22]
+            || layout.blocks != [0..20, 20..40]
+            || layout.loads.len() != 2
+            || layout.loads.iter().any(|load| load.attention_blocks != 5)
+        {
+            return Err(LlamaError::Invalid("unsupported split cache geometry"));
+        }
+
+        // Keep the conservative compute fit, 63.1 MiB per extra slot on
+        // each card, and 90 MiB of growth above predicted worker usage.
+        const GROWTH: u64 = 90 * MIB;
+        let estimate = SplitEstimate::new(
+            self.worker,
+            (631 * MIB).div_ceil(10),
+            911,
+            GROWTH - GPU_CREEP_BYTES,
+            q8.then_some(Q8Estimate {
+                kv_per_block_token: placement::Q8_BLOCK_TOKEN,
+                conversion_per_token: 2_048,
+            }),
+        )
+        .map_err(|_| LlamaError::Invalid("missing split cache estimate"))?;
+        let vram = VramModel {
+            weights_bytes: model.placement.gpu_bytes,
+            projector_bytes: model.placement.projector_bytes,
+            overhead: QWEN4_B13085_OVERHEAD,
+        };
+        let pool = u64::from(pool);
+        let reserve = self.worker.reserve();
+        let rotations = if q8 { 5 * placement::Q8_BLOCK_FIXED } else { 0 };
+        let free_mib = std::array::from_fn(|i| {
+            vram.predict_device_for(layers, &layout.loads[i], pool, estimate)
+                .saturating_add(rotations + GROWTH + reserve)
+                .div_ceil(MIB)
+        });
+
+        // Compare actual cache bytes separately from the forecast. The
+        // worker charges KV per pool token, recurrent state per sequence
+        // and Q8 rotations and padding once on each device.
+        let kv = 5 * if q8 {
+            placement::Q8_BLOCK_TOKEN
+        } else {
+            vram.overhead.kv_bytes_per_attention_block
+        };
+        let context_bytes = [33_226_752_u64, 32_931_840]
+            .map(|recurrent| recurrent * u64::from(slots) + pool * kv + rotations);
+        Ok(Some(load::PoolBudget {
+            context_bytes,
+            free_mib,
+            reserve_mib: reserve / MIB,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +259,7 @@ impl Inventory {
     ) -> Result<PreparedModel, LlamaError> {
         let compute = model.compute(device.is_some());
         let context = section.context(model, compute, layout)?;
+        let pool = section.pool_budget(model, device, layout, context)?;
         let weights = model.weights.canonicalize()?;
         let projector = model.projector.canonicalize()?;
         if !weights.is_file() || !projector.is_file() || weights == projector {
@@ -267,6 +353,7 @@ impl Inventory {
             preset_digest,
             expected,
             split,
+            pool,
         })
     }
 
@@ -296,6 +383,27 @@ impl Inventory {
         }
         result
     }
+}
+
+/// Exercise the actual staged split and budget in the fake router.
+#[cfg(test)]
+pub(super) fn fixed_pair_fixture(window: u32) -> PreparedModel {
+    use super::tests::{fixture, private_temp, two_gpus, unreadable_gpu};
+
+    let root = private_temp();
+    let mut model = fixture(root.path());
+    model.context_tokens = window;
+    let devices = two_gpus(unreadable_gpu());
+    let layout = model.validated_layout(Some(&devices)).unwrap();
+    let worker = LinuxLayout::new(2, Layout::Fixed, KvCache::Q8).unwrap();
+    Inventory::default()
+        .add_section(
+            &model,
+            Some(&devices),
+            &layout,
+            Section::for_model(worker, true),
+        )
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -393,6 +501,54 @@ mod tests {
     }
 
     #[test]
+    fn fixed_slots_price_the_pool_but_keep_the_chat_window_and_per_card_reserves() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        model.context_tokens = 524_288;
+        let devices = two_gpus(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let budget = |cache| {
+            let worker = LinuxLayout::new(2, Layout::Fixed, cache).unwrap();
+            Inventory::default()
+                .add_section(
+                    &model,
+                    Some(&devices),
+                    &layout,
+                    Section::for_model(worker, true),
+                )
+                .unwrap()
+                .pool
+                .unwrap()
+        };
+        // At this window each card pays for 1,048,576 KV tokens and two
+        // recurrent states. Q8 also needs conversion for the entire pool.
+        let q8 = budget(KvCache::Q8);
+        assert_eq!(q8.context_bytes, [7_199_475_584, 7_198_885_760]);
+        let cold = q8.need(model.context_tokens, None);
+        assert_eq!(cold.context_tokens, 524_288);
+        assert_eq!(cold.mib, [21_343, 20_341]);
+        let f16 = budget(KvCache::F16);
+        assert_eq!(f16.context_bytes, [13_488_226_304, 13_487_636_480]);
+        assert_eq!(f16.need(model.context_tokens, None).mib, [25_293, 24_291]);
+
+        // A previous load can only raise the floor on its own card.
+        let previous = [
+            vram::FullLoad {
+                worker_mib: 19_000,
+                free_after_mib: 300,
+            },
+            vram::FullLoad {
+                worker_mib: 20_000,
+                free_after_mib: 300,
+            },
+        ];
+        assert_eq!(
+            q8.need(model.context_tokens, Some(&previous)).mib,
+            [21_343, 21_088]
+        );
+    }
+
+    #[test]
     fn fixed_slots_single_q8_changes_only_the_cache_on_an_ordinary_split() {
         let temp = private_temp();
         let mut model = fixture(temp.path());
@@ -411,6 +567,10 @@ mod tests {
         assert_eq!(section.arguments(&ROUTER_ARGUMENTS), ROUTER_ARGUMENTS);
         assert_eq!(proposed.text, format!("{}{Q8_FULL_KEYS}", ordinary.text));
         assert_eq!(base.split, q8.split);
+        assert!(base.pool.is_none());
+        let pool = q8.pool.unwrap();
+        assert_eq!(pool.context_bytes, [481_576_832, 481_281_920]);
+        assert_eq!(pool.need(model.context_tokens, None).mib, [11_608, 10_606]);
         assert_ne!(base.preset_digest, q8.preset_digest);
     }
 
@@ -433,6 +593,7 @@ mod tests {
                 let staged = inventory
                     .add_section(model, Some(&devices), &layout, section)
                     .unwrap();
+                assert_eq!(staged.pool.is_some(), target);
                 let text = &inventory.text[start..];
                 assert_eq!(text.matches("parallel = ").count(), 1);
                 assert_eq!(text.matches("cache-ram = 0\n").count(), 1);
@@ -506,6 +667,12 @@ mod tests {
             &layout,
             LinuxLayout::new(4, Layout::Shared, KvCache::F16).unwrap(),
         );
+        let mut changed = layout.clone();
+        changed.counts = vec![21, 21];
+        refused(&model, &changed, fixed);
+        let original = model.overhead.take();
+        refused(&model, &layout, fixed);
+        model.overhead = original;
         model.output_tokens = model.context_tokens;
         refused(&model, &layout, fixed);
         model.output_tokens = 1_024;

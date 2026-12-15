@@ -57,6 +57,32 @@ fn q8_needs_a_complete_matching_allocation_across_host_and_devices() {
     assert!(!split_check.cache_matches(Some(&report)));
 }
 
+#[test]
+fn fixed_slots_require_exact_context_on_both_cards_and_none_on_host() {
+    let expected = [7_199_475_584_u64, 7_198_885_760];
+    let mut memory = split_memory(&[20, 22], 1_048_576, 1);
+    let rows = memory["devices"].as_array_mut().unwrap();
+    rows[0]["context"] = json!(expected[0]);
+    rows[1]["context"] = json!(expected[1]);
+    rows.swap(0, 1);
+    let mut report = memory_report(memory, 2).unwrap();
+    assert!(report.matches_pool(expected));
+    assert!(!report.matches_pool([expected[1], expected[0]]));
+    assert!(!report.matches_pool([expected[0] - 1, expected[1] + 1]));
+    for host in [None, Some(1)] {
+        report.host.context = host;
+        assert!(!report.matches_pool(expected));
+    }
+    report.host.context = Some(0);
+    report.reported_rows += 1;
+    assert!(!report.matches_pool(expected));
+    report.reported_rows -= 1;
+    report.devices[1].context = None;
+    assert!(!report.matches_pool(expected));
+    report.devices.pop();
+    assert!(!report.matches_pool(expected));
+}
+
 fn gib(value: f64) -> u64 {
     (value * GIB) as u64
 }

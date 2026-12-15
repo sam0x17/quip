@@ -2383,6 +2383,7 @@ async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_t
 }
 
 mod fixed_slots {
+    mod routes;
     use super::*;
     use crate::engine::{
         llama::FixedSlots,
@@ -2401,24 +2402,113 @@ mod fixed_slots {
             {"id":1,"is_processing":false,"n_ctx":CONTEXT,"id_task":22}])
     }
 
-    async fn loaded() -> Harness {
+    async fn staged() -> Harness {
+        let prepared = crate::engine::llama::staging::fixed_pair_fixture(CONTEXT);
         let mut harness = Harness::split(CONTEXT).await;
-        harness
-            .gate
-            .loader
-            .offload
-            .as_mut()
-            .unwrap()
-            .split
-            .as_mut()
-            .unwrap()
-            .fixed_slots = Some(2);
-        harness.dispatch().await.unwrap();
+        harness.gate.loader.offload.as_mut().unwrap().split = prepared.split;
+        harness.gate.loader = harness.gate.loader.with_pool(prepared.pool);
+        assert_eq!(harness.gate.loader.fixed_count(), Some(2));
+        // Per-card Q8 allocations for two 184,320-token slots. Keep the
+        // fixture independent of the budget the loader will verify.
+        let mut memory = split_memory(&[20, 22], 2 * u64::from(CONTEXT), 1);
+        memory["devices"][0]["context"] = json!(2_575_910_784_u64);
+        memory["devices"][1]["context"] = json!(2_575_320_960_u64);
         harness.fake.with(|state| {
+            state.memory = Some(memory);
             state.properties = properties();
             state.slots = idle();
         });
         harness
+    }
+
+    async fn loaded() -> Harness {
+        let harness = staged().await;
+        harness.dispatch().await.unwrap();
+        harness
+    }
+
+    #[tokio::test]
+    async fn the_cold_forecast_does_not_replace_the_live_reserve_on_each_gpu() {
+        let harness = staged().await;
+        harness.fake.with(|state| {
+            state.gpu.idle_free_mib = WORKER_MIB + 1_088;
+            state.more_gpus[0].idle_free_mib = WORKER_MIB + 1_087;
+        });
+        let (error, worker) = blocked(&harness).await;
+        assert!(
+            error.contains("1,088 MiB") && error.contains("1,087 MiB remain on GPU 1"),
+            "{error}"
+        );
+        assert_eq!(harness.recorded().unwrap()[1].free_after_mib, 1_087);
+        assert_eq!(harness.fake.unload_requests(), 0);
+        harness
+            .fake
+            .with(|state| state.more_gpus[0].idle_free_mib += 1);
+        harness.dispatch().await.unwrap();
+        assert_eq!(harness.fake.load_requests(), 1);
+        assert_eq!(harness.fake.model_pid(), Some(worker));
+    }
+
+    #[tokio::test]
+    async fn temporary_use_by_a_sibling_does_not_unload_the_checked_worker() {
+        let harness = loaded().await;
+        let worker = harness.fake.model_pid().unwrap();
+        let _sibling = harness.gate.acquire().unwrap();
+        harness.fake.with(|state| {
+            state.processing = 1;
+            state.slots[0]["is_processing"] = json!(true);
+            state.slots[0]["id_task"] = json!(23);
+            state.gpu.worker_mib = Some(state.gpu.idle_free_mib - 1_087);
+        });
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("1,087 MiB remain on GPU 0"), "{error}");
+        assert_eq!(harness.fake.unload_requests(), 0);
+        harness
+            .fake
+            .with(|state| state.gpu.worker_mib = Some(WORKER_MIB));
+        harness.dispatch().await.unwrap();
+        assert_eq!(harness.fake.model_pid(), Some(worker));
+        assert_eq!(harness.fake.load_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_matching_cache_total_on_the_wrong_cards_fails_placement() {
+        let harness = staged().await;
+        harness.fake.with(|state| {
+            let rows = &mut state.memory.as_mut().unwrap()["devices"];
+            let first = rows[0]["context"].take();
+            rows[0]["context"] = rows[1]["context"].take();
+            rows[1]["context"] = first;
+        });
+        let (error, worker) = blocked(&harness).await;
+        assert!(error.contains("context allocation on each GPU"), "{error}");
+        assert_eq!(harness.recorded(), None);
+        assert_unloaded(&harness, worker).await;
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_split_keeps_its_existing_post_load_policy() {
+        let harness = Harness::split(CONTEXT).await;
+        harness
+            .fake
+            .with(|state| state.more_gpus[0].idle_free_mib = WORKER_MIB + 1_087);
+        harness.dispatch().await.unwrap();
+        assert_eq!(harness.recorded().unwrap()[1].free_after_mib, 1_087);
+    }
+
+    #[tokio::test]
+    async fn a_fixed_worker_requires_a_budget_and_complete_live_readings() {
+        let mut harness = staged().await;
+        let pool = harness.gate.loader.pool.take();
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("no staged memory budget"), "{error}");
+        assert_eq!(harness.fake.load_requests(), 0);
+        harness.gate.loader.pool = pool;
+        harness.dispatch().await.unwrap();
+        harness.fake.with(|state| state.more_gpus.clear());
+        let error = harness.dispatch().await.unwrap_err();
+        assert!(error.contains("every GPU"), "{error}");
+        assert_eq!(harness.fake.unload_requests(), 0);
     }
 
     fn request() -> Request {
@@ -2440,7 +2530,7 @@ mod fixed_slots {
     }
 
     #[tokio::test]
-    async fn only_the_draining_slot_needs_to_be_idle() {
+    async fn an_idle_snapshot_alone_never_releases_an_interrupted_slot() {
         let harness = loaded().await;
         let gate = Arc::new(harness.gate);
         let checked = FixedSlots::bind(gate.clone()).await.unwrap();
@@ -2456,24 +2546,21 @@ mod fixed_slots {
             state.slots[1]["is_processing"] = json!(true);
         });
         let again = FixedSlots::bind(gate).await.unwrap();
-        assert!(!again.poll_drains().await.unwrap());
+        assert_eq!(again.active().await.unwrap(), 3);
         assert_eq!(ledger.drains().len(), 1);
         harness.fake.with(|state| {
             state.processing = 1;
             state.slots[1]["is_processing"] = json!(false);
             state.deferred = 1;
         });
-        assert!(checked.poll_drains().await.is_err());
+        assert!(checked.active().await.is_err());
         assert_eq!(ledger.drains().len(), 1);
         harness.fake.with(|state| state.deferred = 0);
-        assert!(again.poll_drains().await.unwrap());
-        assert!(ledger.drains().is_empty());
+        assert_eq!(again.active().await.unwrap(), 1);
+        assert_eq!(ledger.drains().len(), 1);
         assert_eq!(ledger.activity().in_flight, 1);
-        let next = again.reserve(request()).await.unwrap();
-        assert_eq!(next.slot(), 1);
         sibling.finish(1024);
-        drop(next);
-        assert!(ledger.activity().drained());
+        assert_eq!(ledger.activity().draining, 1);
     }
 
     #[tokio::test]
@@ -2512,7 +2599,7 @@ mod fixed_slots {
                 state.properties = properties();
                 state.properties[key] = value;
             });
-            assert!(checked.poll_drains().await.is_err());
+            assert!(checked.active().await.is_err());
         }
         harness.fake.with(|state| state.properties = properties());
         for broken in [
@@ -2526,16 +2613,16 @@ mod fixed_slots {
             json!([{"id":0,"is_processing":true,"n_ctx":CONTEXT},idle()[1]]),
         ] {
             harness.fake.with(|state| state.slots = broken);
-            assert!(checked.poll_drains().await.is_err());
+            assert!(checked.active().await.is_err());
         }
         harness.fake.with(|state| {
             state.slots = idle();
             state.status = "unloaded";
         });
-        assert!(checked.poll_drains().await.is_err());
+        assert!(checked.active().await.is_err());
         harness.fake.with(|state| state.status = "loaded");
         gate.accepting.store(false, Ordering::Release);
-        assert!(checked.poll_drains().await.is_err());
+        assert!(checked.active().await.is_err());
         assert_eq!(checked.ledger().drains().len(), 1);
         assert_eq!(harness.fake.load_requests(), 1);
     }
@@ -2565,7 +2652,7 @@ mod fixed_slots {
             std::fs::write(stat, original.replace(&format!("{pid}77 "), "42 ")).unwrap();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(checked.poll_drains(), change)
+            tokio::join!(checked.active(), change)
         })
         .await
         .unwrap();

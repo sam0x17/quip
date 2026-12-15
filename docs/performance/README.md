@@ -6,17 +6,18 @@ workspace package `crates/quip-bench`; its `quip-perf` binary renders,
 compares, checks and publishes reports. Raw runs stay in `.local/perf/`, which
 Git ignores.
 
-Status: one full run on the M5 Max Mac, with the microbenchmarks, is
-published (see the [index](#reports-index)). It is unqualified: the host
-read as on battery at the start, 1.5 to 18 cores outside the measured
-processes were busy during the cases, against a limit of 0.5, and memory
-pressure stayed at `warn`. Nothing has been measured on a qualified host, on Linux
-or against a real engine, so no baseline is accepted, no calibration
-constant is chosen and there is no hardware requirement; the calibration
-table and the hardware requirements below hold that run's figures apart,
-as provisional evidence. Each performance fix also publishes a run before
-it and one after it of the cases it affects, so far unqualified as well; see
-[Performance fixes](../development.md#performance-fixes). `quip-perf` has
+The [Linux run on December 15](reports/2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057.md) established
+the first qualified baseline. It covers the terminal, daemon, allocation
+checks, traces and microbenchmarks with a simulated model. All 67 checks
+with absolute budgets passed. Opening the picker over 4,096 chats took
+326 ms at p95. Idle memory after activity was 69.5 MiB at the median.
+The [index](#reports-index) also includes the earlier Mac measurements.
+Battery power, background activity and memory pressure prevented the
+first full Mac run from qualifying. Keep those measurements provisional
+until a quiet run on AC power and a separate live engine trial. See
+[Performance fixes](../development.md#performance-fixes).
+
+The `quip-perf` harness has
 the `smoke` and `run` commands, which run the terminal scenarios (B1-B3),
 the `live` command, which times turns against a real engine, the
 `report`, `baseline` and `fixtures` commands and the internal `__daemon`,
@@ -26,8 +27,7 @@ microbenchmarks and the allocation gates B4 and B4a, which every test run
 checks, and a traced pass that measures B2f, B4i, the idle-frame gate and
 a turn's timing breakdown. CI's `perf-smoke` job runs
 `quip-perf smoke` on macOS and Linux.
-The first qualified baselines will fill the calibration table's "Chosen by"
-column and the hardware requirements below.
+See [Calibration](#calibration) for the evidence needed to change a constant.
 
 ## Budgets
 
@@ -643,6 +643,16 @@ TUI's. `poll_load_daemon_cpu/{1,4,16}_tuis` sends the idle rounds to
 time in place of wall time, so its "time" per iteration is daemon CPU per
 round.
 
+On Linux, a short sample can start and finish between CPU clock ticks.
+Quip uses Criterion's flat sampling for these three CPU cases so every
+sample covers the same number of rounds. The December 15 Linux build
+predates that change. Its first run produced 61 of 63 measurements.
+Criterion rejected zero-duration samples at one and four terminals.
+We repeated all three CPU cases with the same binaries and CPU affinity,
+using `--sample-size 512 --measurement-time 20`. Each sample covered
+77, 22 or 6 rounds at one, four or sixteen terminals respectively.
+The report uses those three results and the other 60 original cases.
+
 The `search` and `tui` groups drive `quip-tui`'s headless client (its `bench`
 feature) at 120x40 with no terminal and no daemon. Their history is the
 newest page an attach reads, 100 nodes of the shared tail, with the display
@@ -822,13 +832,15 @@ nothing.
 
 ## Hardware requirements
 
-For each qualified hardware profile: the daemon and TUI footprint, idle CPU
-and attach latency, and whether it met B1-B3. The smallest profile that met
-every budget is the harness's hardware requirement. No profile has
-qualified yet, so the table is empty and there is no requirement.
+The table records each qualified profile that met the fixed budgets.
+The Linux run used two logical CPUs on separate cores. It measures
+Quip with a simulated model. Sizing a real model requires separate RAM
+and GPU measurements. The first run establishes the idle CPU baseline
+for future comparisons.
 
 | Profile | Idle footprint (daemon + TUI) | Idle CPU | Attach p95 | B1-B3 |
 | --- | --- | --- | --- | --- |
+| [Linux, Core i9-13900KF, 123 GiB](reports/2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057.md) | 63.3 MiB PSS (34.7 + 28.5), 69.5 MiB after activity | 2.0% median | 52.3 ms direct | All fixed budgets passed |
 
 ### Provisional evidence
 
@@ -844,6 +856,7 @@ Model and engine hardware floors are not restated here; see
 ## Reports index
 
 <!-- quip-perf:reports -->
+- [2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057](reports/2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057.md): full, qualified, 67 pass, 0 fail
 - [2026-12-13-mac-m5max-128g-54d3564](reports/2026-12-13-mac-m5max-128g-54d3564.md): full, unqualified, 5 pass, 0 fail
 - [2026-12-13-mac-m5max-128g-0fc46e9](reports/2026-12-13-mac-m5max-128g-0fc46e9.md): full, unqualified, 5 pass, 0 fail
 - [2026-12-12-mac-m5max-128g-fd54208](reports/2026-12-12-mac-m5max-128g-fd54208.md): full, unqualified, 12 pass, 0 fail

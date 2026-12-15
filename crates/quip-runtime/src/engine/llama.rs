@@ -11,7 +11,9 @@ mod gpu;
 mod idle;
 mod inventory;
 mod slots;
-pub use slots::FixedSlots;
+pub(super) use slots::FixedPool;
+#[cfg(test)]
+use slots::FixedSlots;
 mod load;
 mod placement;
 mod probe;
@@ -586,6 +588,7 @@ struct PreparedModel {
     preset_digest: String,
     expected: placement::Expectation,
     split: Option<load::SplitLoad>,
+    pool: Option<load::PoolBudget>,
 }
 
 /// A staged generation, ready to start.
@@ -606,6 +609,7 @@ struct Prepared {
     /// What each GPU of a split holds, which sizes what a production load
     /// needs on it; `None` on one GPU or none.
     split: Option<load::SplitLoad>,
+    pool: Option<load::PoolBudget>,
     /// Additional workers in the order supplied to `prepare_inventory`.
     others: Vec<PreparedModel>,
 }
@@ -689,7 +693,7 @@ pub struct LlamaShutdownPermit {
 }
 
 struct LlamaGate {
-    slots: tokio::sync::OnceCell<Arc<slots::Binding>>,
+    slots: slots::Bindings,
     transition: Arc<RwLock<()>>,
     accepting: Arc<AtomicBool>,
     pid: u32,
@@ -727,7 +731,11 @@ impl InferenceGate for LlamaGate {
             self.loader
                 .ensure_loaded(&self.activity)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if self.loader.fixed_count().is_some() {
+                self.slots.after_load(self).await;
+            }
+            Ok(())
         })
     }
 }
@@ -834,6 +842,7 @@ impl LlamaEngine {
             preset_digest,
             expected,
             split,
+            pool,
             others: prepared,
             ..
         } = config.prepare_inventory(device.as_ref(), &others).await?;
@@ -859,6 +868,7 @@ impl LlamaEngine {
             preset_digest,
             expected,
             split,
+            pool,
         };
         for ((worker, staged), host_floor) in std::iter::once((&config, first))
             .chain(others.iter().zip(prepared))
@@ -904,6 +914,7 @@ impl LlamaEngine {
                 offload,
                 load::LOAD_TIMING,
             )
+            .with_pool(staged.pool)
             .with_health(worker.health.clone(), worker.allow_partial_offload)
             .with_host_floor(host_floor);
             let gate = Arc::new(LlamaGate {
@@ -988,9 +999,16 @@ impl LlamaEngine {
             .find_map(|gate| gate.loader.wait_status())
     }
 
+    fn close_gates(&self) {
+        self.gate.accepting.store(false, Ordering::Release);
+        for gate in self.gates.values() {
+            gate.slots.close();
+        }
+    }
+
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
         let result = self.child.wait().await;
-        self.gate.accepting.store(false, Ordering::Release);
+        self.close_gates();
         self.idle.clear();
         self.reports.clear();
         result?;
@@ -1031,7 +1049,7 @@ impl LlamaEngine {
     }
 
     pub(crate) async fn stop_owned(&mut self) -> Result<(), LlamaError> {
-        self.gate.accepting.store(false, Ordering::Release);
+        self.close_gates();
         self.terminate(true).await
     }
 
@@ -1097,7 +1115,7 @@ impl LlamaEngine {
         // A timed-out shutdown can leave the owned process alive after its
         // listener closes. A retry can still signal that child.
         self.stopping = true;
-        self.gate.accepting.store(false, Ordering::Release);
+        self.close_gates();
         match timeout(STOP_TIMEOUT, self.child.wait()).await {
             Ok(result) => {
                 result?;
@@ -1121,7 +1139,7 @@ impl LlamaEngine {
     fn running(&mut self) -> Result<bool, LlamaError> {
         let running = self.child.try_wait()?.is_none();
         if !running {
-            self.gate.accepting.store(false, Ordering::Release);
+            self.close_gates();
         }
         Ok(running)
     }
@@ -1129,7 +1147,7 @@ impl LlamaEngine {
 
 impl Drop for LlamaEngine {
     fn drop(&mut self) {
-        self.gate.accepting.store(false, Ordering::Release);
+        self.close_gates();
     }
 }
 
@@ -1406,6 +1424,7 @@ impl LlamaConfig {
             preset_digest,
             expected,
             split,
+            pool,
         } = inventory.add(self, device, &layout)?;
         let others = others
             .iter()
@@ -1477,6 +1496,7 @@ impl LlamaConfig {
             probe_claim,
             expected,
             split,
+            pool,
             others,
         })
     }

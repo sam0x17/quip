@@ -241,12 +241,27 @@ impl InferenceRouter for ScriptedRouter {
 
 #[tokio::test]
 async fn a_gpu_reroute_releases_admission_and_sends_the_request_once() {
+    let probe = Arc::new(InferenceProbe::default());
+    probe.reroute_once.notify_one();
+    assert_one_send_after_reroute(probe).await;
+}
+
+#[tokio::test]
+async fn a_retiring_worker_refusing_dispatch_releases_the_route_and_sends_once() {
+    let probe = Arc::new(InferenceProbe {
+        deny_dispatch: AtomicBool::new(true),
+        retire_before_send: true,
+        ..Default::default()
+    });
+    assert_one_send_after_reroute(probe.clone()).await;
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+}
+
+async fn assert_one_send_after_reroute(probe: Arc<InferenceProbe>) {
     let server = FakeServer::start(vec![answer("Ready.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
     let clock = Arc::new(TestClock::default());
     enable_retry(&mut fixture, clock.clone());
-    let probe = Arc::new(InferenceProbe::default());
-    probe.reroute_once.notify_one();
     let mut router = ScriptedRouter::new(&fixture, []);
     router.gate = Some(probe.clone());
     let router = Arc::new(router);

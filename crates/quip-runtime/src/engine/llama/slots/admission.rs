@@ -1,0 +1,283 @@
+//! The controller creates one of these gates per assigned route. Its
+//! provider can consume only that route's next preparation.
+
+use super::{FixedPool, FixedSlots};
+use crate::engine::{
+    pool::{ORPHAN_AFTER, Position, Request, Reservation},
+    residency::{Admission, Residency},
+};
+use quip_agent::{
+    compaction::SummaryRetry,
+    executor::{InferenceGate, PoolAdmission, PoolRetry},
+};
+use quip_models::{ErrorKind, LlamaSlot, ModelError, OpenAiProvider};
+use quip_types::SessionId;
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex, atomic::Ordering},
+};
+
+struct Route {
+    worker: FixedPool,
+    residency: Arc<Residency>,
+    session: SessionId,
+    model: String,
+    request: Mutex<(SessionId, bool, Option<Position>)>,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    lease: Option<Arc<()>>,
+    dispatch: Option<Dispatch>,
+}
+
+struct Dispatch {
+    worker: FixedSlots,
+    reservation: Reservation,
+    pending: Option<LlamaSlot>,
+    residency: Admission,
+    engine: Box<dyn Send>,
+}
+
+struct Lease(Arc<Mutex<State>>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let dispatch = {
+            let mut state = self.0.lock().expect("fixed slot lease");
+            state.lease = None;
+            state.dispatch.take()
+        };
+        let Some(dispatch) = dispatch else {
+            return;
+        };
+        // Dropping the reservation races a just-prepared send. Inspect
+        // the ticket only after Drop has fenced that send under the lock.
+        if !dispatch.reservation.release_fixed() {
+            return;
+        }
+        // The server handles priority /slots and /metrics during decode
+        // while a previously delivered completion may still be invisible.
+        // Its fate is ambiguous until this router is retired. Never grant
+        // an interrupted slot on the strength of a quiet sample.
+        let worker = dispatch.worker;
+        worker.gate.slots.retire();
+        tokio::spawn(async move {
+            tokio::time::sleep(ORPHAN_AFTER).await;
+            worker.binding.ledger.activity();
+            drop((dispatch.residency, dispatch.engine));
+            worker.gate.slots.notify();
+        });
+    }
+}
+
+fn expired() -> ModelError {
+    ModelError::new(
+        ErrorKind::Backend,
+        "the checked llama.cpp request is no longer available",
+    )
+}
+
+impl FixedPool {
+    pub(in crate::engine) fn route(
+        &self,
+        provider: OpenAiProvider,
+        residency: Arc<Residency>,
+        session: SessionId,
+        model: String,
+    ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
+        let gate = Arc::new(Route {
+            worker: self.clone(),
+            residency,
+            session,
+            model,
+            request: Mutex::new((session, false, None)),
+            state: Arc::default(),
+        });
+        let state = Arc::downgrade(&gate.state);
+        let provider = provider.with_llama_slot_dispatch(move || {
+            let state = state.upgrade().ok_or_else(expired)?;
+            let mut guard = state.lock().expect("fixed slot lease");
+            guard
+                .dispatch
+                .as_mut()
+                .and_then(|dispatch| dispatch.pending.take())
+                .ok_or_else(expired)
+        });
+        (provider, gate)
+    }
+}
+
+impl InferenceGate for Route {
+    fn acquire(&self) -> Result<Box<dyn Send>, String> {
+        let mut state = self.state.lock().expect("fixed slot lease");
+        if state.lease.is_some() {
+            return Err("the llama.cpp route is already in use".into());
+        }
+        state.lease = Some(Arc::new(()));
+        Ok(Box::new(Lease(self.state.clone())))
+    }
+
+    fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
+        let state = self.state.lock().expect("fixed slot lease");
+        if state.lease.is_some() && state.dispatch.is_none() && self.worker.retiring() {
+            // The controller waits for a replacement before routing
+            // again. Do not retain either the slot or a generation lease.
+            Some(Box::new(()))
+        } else {
+            None
+        }
+    }
+
+    fn pool(&self) -> Option<&dyn PoolAdmission> {
+        Some(self)
+    }
+
+    fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            // A caller may still be waiting for residency or GPU memory
+            // and hold the very lease needed to replace this router.
+            // Closing the ledger alone would never wake that caller.
+            tokio::select! {
+                biased;
+                () = self.worker.0.slots.closing.cancelled() => Err("the llama.cpp slot pool closed".into()),
+                result = self.admit() => result,
+            }
+        })
+    }
+}
+
+impl Route {
+    async fn admit(&self) -> Result<(), String> {
+        let lease = {
+            let state = self.state.lock().expect("fixed slot lease");
+            state
+                .lease
+                .clone()
+                .filter(|_| state.dispatch.is_none())
+                .ok_or("invalid llama.cpp dispatch lease")?
+        };
+        let (root, exclusive, position) = self.request.lock().expect("fixed slot request").clone();
+        // Load and verify placement under both leases. The selected
+        // worker's ledger is authoritative only after this check.
+        let residency = self
+            .residency
+            .admit_window(&self.model, self.session, false)
+            .await?;
+        let gate = &self.worker.0;
+        if gate.slots.closed.load(Ordering::Acquire) {
+            return Err("the llama.cpp slot pool is retiring".into());
+        }
+        let lease_guard = gate.acquire()?;
+        gate.check_dispatch().await?;
+        let engine: Box<dyn Send> = Box::new((lease_guard, gate.activity.hold_fixed()));
+        let worker = FixedSlots::bind(gate.clone())
+            .await
+            .map_err(|err| err.to_string())?;
+        let request = Request {
+            root,
+            session: self.session,
+            copy: 0,
+            tokens: worker.binding.identity.window,
+            exclusive,
+        };
+        let reservation = worker
+            .reserve_at(request, position)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut state = self.state.lock().expect("fixed slot lease");
+        if state.dispatch.is_some()
+            || !state
+                .lease
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &lease))
+        {
+            return Err("the llama.cpp dispatch lease ended".into());
+        }
+        state.dispatch = Some(Dispatch {
+            worker,
+            reservation,
+            residency,
+            engine,
+            pending: None,
+        });
+        Ok(())
+    }
+}
+
+impl PoolAdmission for Route {
+    fn prepare(&self, root: SessionId, exclusive: bool) {
+        *self.request.lock().expect("fixed slot request") = (root, exclusive, None);
+    }
+
+    fn prepare_retry(&self, root: SessionId, prior: &PoolRetry) {
+        *self.request.lock().expect("fixed slot request") =
+            (root, true, prior.position::<Position>().cloned());
+    }
+
+    fn summary_retry(&self) -> Option<SummaryRetry> {
+        self.state
+            .lock()
+            .expect("fixed slot lease")
+            .dispatch
+            .as_ref()
+            .map(|d| d.reservation.summary.clone())
+    }
+
+    fn retry_position(&self) -> PoolRetry {
+        self.state
+            .lock()
+            .expect("fixed slot lease")
+            .dispatch
+            .as_ref()
+            .map(|d| PoolRetry::new(d.reservation.position()))
+            .unwrap_or_default()
+    }
+
+    fn begin_count(&self) {
+        let mut state = self.state.lock().expect("fixed slot lease");
+        if let Some(dispatch) = state.dispatch.as_mut() {
+            dispatch.reservation.begin_count();
+        }
+    }
+
+    fn end_count(&self, error: Option<&mut ModelError>) {
+        let mut state = self.state.lock().expect("fixed slot lease");
+        if let Some(dispatch) = state.dispatch.as_mut() {
+            let memory = error.filter(|e| e.kind == ErrorKind::MemoryAdmission);
+            if dispatch.reservation.end_count(memory.is_some())
+                && let Some(error) = memory
+            {
+                error.kind = ErrorKind::PoolPressure;
+            }
+        }
+    }
+
+    fn begin(&self, prompt: u64, output: u64) -> Result<(), ModelError> {
+        let mut state = self.state.lock().expect("fixed slot lease");
+        let dispatch = state.dispatch.as_mut().ok_or_else(expired)?;
+        let slot = dispatch.reservation.slot();
+        let worker = dispatch.worker.clone();
+        let prepared = dispatch.reservation.prepare_fixed(prompt, output)?;
+        dispatch.pending = Some(
+            prepared
+                .with_worker_check(async move { worker.check(slot).await.map_err(|_| expired()) }),
+        );
+        Ok(())
+    }
+
+    fn end(&self, error: Option<&mut ModelError>) {
+        let mut state = self.state.lock().expect("fixed slot lease");
+        if let Some(dispatch) = state.dispatch.as_mut()
+            && dispatch.reservation.streaming()
+        {
+            let memory = error.filter(|e| e.kind == ErrorKind::MemoryAdmission);
+            if dispatch.reservation.stream_ended(memory.is_some())
+                && let Some(error) = memory
+            {
+                error.kind = ErrorKind::PoolPressure;
+            }
+        }
+    }
+}

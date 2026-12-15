@@ -1,16 +1,19 @@
 //! Verify a staged fixed pool against the owned, already-loaded worker.
 //! No discovery, load, worker replacement or fallback on this path.
 
+mod admission;
+
 use super::{CONTROL_TIMEOUT, LlamaEngine, LlamaError, LlamaGate, ModelState, placement::Worker};
-use crate::engine::pool::{Layout, Ledger, Plan, Refusal, Request, Reservation};
+use crate::engine::pool::{Layout, Ledger, Plan, Position, Refusal, Request, Reservation};
 use quip_agent::executor::{InferenceGate, name_route_wait};
+use quip_tools::native::Cancellation;
 use quip_types::TurnWait;
 use serde::Deserialize;
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
+use std::sync::{
+    Arc, Mutex, OnceLock, Weak,
+    atomic::{AtomicBool, Ordering},
 };
-use tokio::time::{sleep, timeout};
+use tokio::{sync::Notify, time::timeout};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Identity {
@@ -20,64 +23,221 @@ pub(super) struct Identity {
     pub devices: usize,
 }
 
-pub(super) struct Binding {
+struct Binding {
     identity: Identity,
     ledger: Ledger,
 }
 
-/// All checks for this model in this router generation share one ledger.
-/// Retirement invalidates the binding even if the next worker is identical.
-pub struct FixedSlots {
+/// A clean idle unload may be followed by another worker in this router.
+/// An uncertain dispatch needs replacement of the entire router, since an
+/// outstanding HTTP request could otherwise reach a later worker.
+#[derive(Default)]
+pub(super) struct Bindings {
+    current: Mutex<Option<Arc<Binding>>>,
+    refresh: tokio::sync::Mutex<()>,
+    closed: AtomicBool,
+    closing: Cancellation,
+    retiring: AtomicBool,
+    wake: OnceLock<(Weak<Notify>, Cancellation)>,
+}
+
+impl Bindings {
+    fn current(&self) -> std::sync::MutexGuard<'_, Option<Arc<Binding>>> {
+        self.current.lock().expect("fixed worker mutex")
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.closing.cancel();
+        if let Some(worker) = self.current().as_ref() {
+            worker.ledger.close();
+        }
+    }
+
+    /// A dispatch may have reloaded a model on the same router. Close
+    /// the old ledger before any more callers enter its queue.
+    pub(super) async fn after_load(&self, gate: &LlamaGate) {
+        let Some(previous) = self.current().clone() else {
+            return;
+        };
+        if let Ok(Ok(identity)) = timeout(CONTROL_TIMEOUT, gate.loader.fixed_worker()).await
+            && identity != previous.identity
+        {
+            previous.ledger.close();
+        }
+    }
+
+    fn retire(&self) {
+        // A waiter can receive its refusal on another thread as soon
+        // as close wakes it. Publish the replacement decision first.
+        self.retiring.store(true, Ordering::Release);
+        if let Some((_, retiring)) = self.wake.get() {
+            retiring.cancel();
+        }
+        self.close();
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Some(wake) = self.wake.get().and_then(|(wake, _)| wake.upgrade()) {
+            wake.notify_one();
+        }
+    }
+
+    fn bind(&self, identity: Identity, active: u16) -> Result<Arc<Binding>, LlamaError> {
+        let mut current = self.current();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(LlamaError::Busy);
+        }
+        if let Some(worker) = current.as_ref() {
+            if worker.identity == identity {
+                return Ok(worker.clone());
+            }
+            // Close before inspecting outstanding grants. Late checks,
+            // queued callers and prepared sends are all fenced by close.
+            worker.ledger.close();
+            let activity = worker.ledger.activity();
+            if !activity.drained() || activity.orphaned > 0 {
+                return Err(LlamaError::Busy);
+            }
+        }
+        if active != 0 {
+            return Err(LlamaError::Busy);
+        }
+        let pool = identity.window * identity.count as u64;
+        let ledger = Ledger::new(Plan::Llama {
+            devices: vec![pool; identity.devices],
+            sequences: identity.count,
+            layout: Layout::Fixed,
+            host_cache: false,
+        })
+        .map_err(|_| LlamaError::InvalidStatus)?;
+        let binding = Arc::new(Binding { identity, ledger });
+        *current = Some(binding.clone());
+        Ok(binding)
+    }
+
+    /// Only the current worker left. Keep the router open for a freshly
+    /// checked load and retain any outstanding charges until settlement.
+    pub(super) fn unloaded(&self) {
+        let mut current = self.current();
+        if let Some(worker) = current.as_ref() {
+            worker.ledger.close();
+            let activity = worker.ledger.activity();
+            if activity.drained() && activity.orphaned == 0 {
+                *current = None;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::engine) struct FixedPool(Arc<LlamaGate>);
+
+impl LlamaEngine {
+    pub(in crate::engine) fn fixed_pools(&self) -> impl Iterator<Item = FixedPool> + '_ {
+        self.gates.values().filter_map(FixedPool::new)
+    }
+}
+
+impl FixedPool {
+    pub(super) fn new(gate: &Arc<LlamaGate>) -> Option<Self> {
+        gate.loader.fixed_count()?;
+        gate.activity.track_fixed(gate);
+        Some(Self(gate.clone()))
+    }
+
+    pub(in crate::engine) fn matches(&self, alias: &str, gate: &Arc<dyn InferenceGate>) -> bool {
+        let staged: Arc<dyn InferenceGate> = self.0.clone();
+        self.0.loader.router.model_id == alias && Arc::ptr_eq(&staged, gate)
+    }
+
+    pub(in crate::engine) fn observe(&self, wake: &Arc<Notify>, retiring: &Cancellation) {
+        self.0
+            .slots
+            .wake
+            .get_or_init(|| (Arc::downgrade(wake), retiring.clone()));
+    }
+
+    pub(in crate::engine) fn close(&self) {
+        self.0.slots.close();
+    }
+
+    pub(in crate::engine) fn retiring(&self) -> bool {
+        self.0.slots.retiring.load(Ordering::Acquire)
+    }
+
+    pub(in crate::engine) fn activity(&self) -> (u64, u64) {
+        let current = self.0.slots.current();
+        let Some(worker) = current.as_ref() else {
+            return (0, 0);
+        };
+        let a = worker.ledger.activity();
+        // An orphan is never reused. Once its drain lease ends a graceful
+        // stop still requires an authenticated idle check by the router.
+        ((a.in_flight + a.draining) as u64, a.in_flight as u64)
+    }
+
+    fn limits(&self) -> (u32, Option<quip_types::PoolStatus>) {
+        let current = self.0.slots.current();
+        let Some(worker) = current.as_ref() else {
+            return (1, None);
+        };
+        let (accepting, mut status) = worker.ledger.admission_status();
+        if !accepting
+            || self.0.slots.closed.load(Ordering::Acquire)
+            || !self.0.accepting.load(Ordering::Acquire)
+        {
+            // Preserve the cancellation notice while the router retires,
+            // without advertising the previous worker's pressure cap.
+            status.max_requests = None;
+            return (1, status.waiting_for_idle.then_some(status));
+        }
+        let checked = worker.identity.count;
+        let sequences = status.max_requests.unwrap_or(checked).min(checked) as u32;
+        (sequences, Some(status))
+    }
+
+    pub(in crate::engine) fn status(&self) -> Option<quip_types::PoolStatus> {
+        self.limits().1
+    }
+
+    pub(in crate::engine) fn sequences(&self) -> u32 {
+        self.limits().0
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct FixedSlots {
     gate: Arc<LlamaGate>,
     binding: Arc<Binding>,
 }
 
-impl LlamaEngine {
-    /// After a checked load, validate the staged slots before any admission.
-    /// The ordinary one-sequence profile cannot create a fixed pool.
-    pub async fn checked_fixed_slots(&self, model: &str) -> Result<FixedSlots, LlamaError> {
-        let gate = self.gates.get(model).ok_or(LlamaError::InvalidStatus)?;
-        FixedSlots::bind(gate.clone()).await
-    }
-}
-
 impl FixedSlots {
     pub(super) async fn bind(gate: Arc<LlamaGate>) -> Result<Self, LlamaError> {
-        let (identity, active) = observe(&gate).await?;
-        let binding = gate
-            .slots
-            .get_or_try_init(|| async {
-                if active != 0 {
-                    return Err(LlamaError::Busy);
-                }
-                // The approved window is already net of the safety margin.
-                // Each GPU holds its share of the same pool.
-                let pool = identity.window * identity.count as u64;
-                let ledger = Ledger::new(Plan::Llama {
-                    devices: vec![pool; identity.devices],
-                    sequences: identity.count,
-                    layout: Layout::Fixed,
-                    host_cache: false,
-                })
-                .map_err(|_| LlamaError::InvalidStatus)?;
-                Ok::<_, LlamaError>(Arc::new(Binding { identity, ledger }))
-            })
-            .await?
-            .clone();
-        if identity != binding.identity {
-            return Err(LlamaError::InvalidStatus);
-        }
+        let binding = {
+            let _refresh = gate.slots.refresh.lock().await;
+            let (identity, active) = observe(&gate).await?;
+            gate.slots.bind(identity, active)?
+        };
         Ok(Self { gate, binding })
     }
 
-    /// Keep the engine and residency leases from admission through settlement.
-    /// Check the selected slot again after any wait behind another request.
-    pub async fn reserve(&self, request: Request) -> Result<Reservation, LlamaError> {
+    #[cfg(test)]
+    pub(super) async fn reserve(&self, request: Request) -> Result<Reservation, LlamaError> {
+        self.reserve_at(request, None).await
+    }
+
+    async fn reserve_at(
+        &self,
+        request: Request,
+        position: Option<Position>,
+    ) -> Result<Reservation, LlamaError> {
         let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
         let grant = self
             .binding
             .ledger
-            .acquire_reporting(request, Some(&report))
+            .acquire_at(request, position, Some(&report))
             .await
             .map_err(|error| match error {
                 Refusal::Draining => LlamaError::Busy,
@@ -86,41 +246,22 @@ impl FixedSlots {
                 }
                 Refusal::InvalidPlan | Refusal::UnknownCopy => LlamaError::InvalidStatus,
             })?;
-        if self.active().await? & (1 << grant.slot()) != 0 {
-            return Err(LlamaError::Busy);
-        }
+        name_route_wait(TurnWait::Model);
+        self.check(grant.slot()).await?;
         Ok(grant)
     }
 
-    /// The caller retains the residency and engine leases across a drain.
-    /// Poll all interrupted slots together. The tickets are captured before
-    /// either observation, so a late reply cannot release a new occupant.
-    /// Busy siblings do not block confirmation of an idle slot.
-    /// Returns true when no interrupted slots remain.
-    pub async fn poll_drains(&self) -> Result<bool, LlamaError> {
-        let drains = self.binding.ledger.drains();
-        if drains.is_empty() {
-            return Ok(true);
+    async fn check(&self, slot: usize) -> Result<(), LlamaError> {
+        if self.active().await? & (1 << slot) != 0 {
+            return Err(LlamaError::Busy);
         }
-        // /slots is a priority read. Do not recycle a slot on a single
-        // idle sample that might have overtaken a queued completion.
-        let first = self.active().await?;
-        if drains.iter().all(|drain| first & (1 << drain.slot) != 0) {
-            return Ok(false);
-        }
-        sleep(Duration::from_millis(250)).await;
-        let active = first | self.active().await?;
-        for drain in drains {
-            if active & (1 << drain.slot) == 0 {
-                self.binding.ledger.confirm_idle(drain);
-            }
-        }
-        Ok(self.binding.ledger.drains().is_empty())
+        Ok(())
     }
 
-    async fn active(&self) -> Result<u16, LlamaError> {
+    pub(super) async fn active(&self) -> Result<u16, LlamaError> {
         let (identity, active) = observe(&self.gate).await?;
         if identity != self.binding.identity {
+            self.binding.ledger.close();
             return Err(LlamaError::InvalidStatus);
         }
         Ok(active)
@@ -138,7 +279,8 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, u16), LlamaError> {
         gate.activity.settled().await;
         let router = &gate.loader.router;
         let check = || {
-            if !gate.accepting.load(Ordering::Acquire) {
+            if !gate.accepting.load(Ordering::Acquire) || gate.slots.closed.load(Ordering::Acquire)
+            {
                 return Err(LlamaError::ListenerUnverified);
             }
             router.verify()
@@ -149,32 +291,40 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, u16), LlamaError> {
         }
         let identity = gate.loader.fixed_worker().await?;
         let id = &router.model_id;
-        check()?;
-        let props = router
-            .control
-            .get(&format!("/props?model={id}&autoload=false"))
-            .await?;
-        check_properties(&props, id, identity)?;
-        check()?;
-        let slots = router
-            .control
-            .get(&format!("/slots?model={id}&autoload=false"))
-            .await?;
-        let active = active_slots(&slots, identity)?;
-        check()?;
-        // A deferred request could still be waiting to occupy a slot.
-        let (processing, deferred) = router.control.requests(id).await?;
-        if deferred != 0 || processing != u64::from(active.count_ones()) {
-            return Err(LlamaError::Busy);
+        // The slot list and request gauges are separate reads. A
+        // sibling can start or finish between them. Only that mismatch
+        // merits a fresh observation, within the same control deadline.
+        for _ in 0..3 {
+            check()?;
+            let props = router
+                .control
+                .get(&format!("/props?model={id}&autoload=false"))
+                .await?;
+            check_properties(&props, id, identity)?;
+            check()?;
+            let slots = router
+                .control
+                .get(&format!("/slots?model={id}&autoload=false"))
+                .await?;
+            let active = active_slots(&slots, identity)?;
+            check()?;
+            // A deferred request could still be waiting to occupy a slot.
+            let (processing, deferred) = router.control.requests(id).await?;
+            if deferred != 0 {
+                return Err(LlamaError::Busy);
+            }
+            check()?;
+            if router.state().await? != ModelState::Loaded
+                || gate.loader.fixed_worker().await? != identity
+            {
+                return Err(LlamaError::InvalidStatus);
+            }
+            check()?;
+            if processing == u64::from(active.count_ones()) {
+                return Ok((identity, active));
+            }
         }
-        check()?;
-        if router.state().await? != ModelState::Loaded
-            || gate.loader.fixed_worker().await? != identity
-        {
-            return Err(LlamaError::InvalidStatus);
-        }
-        check()?;
-        Ok((identity, active))
+        Err(LlamaError::Busy)
     })
     .await
     .map_err(|_| LlamaError::Unreachable)?

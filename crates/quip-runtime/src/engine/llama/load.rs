@@ -196,8 +196,7 @@ impl Failure {
     }
 }
 
-/// What the loader keeps between dispatches. Holding its lock also
-/// serializes dispatch checks.
+/// What the loader keeps between dispatches and GPU polls.
 #[derive(Default)]
 struct LoadState {
     /// The worker last classified as fully offloaded, or kept partly on
@@ -313,6 +312,58 @@ pub(super) struct SplitLoad {
     pub host_bytes: u64,
 }
 
+/// Per-device forecast and exact context counters derived together from
+/// one staged model section. The ordinary single-slot path has no pool.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PoolBudget {
+    pub context_bytes: [u64; 2],
+    pub free_mib: [u64; 2],
+    pub reserve_mib: u64,
+}
+
+impl PoolBudget {
+    /// The forecast admits a cold load. Only the current reading can
+    /// establish that every card still has its reserve after loading.
+    /// A sibling can temporarily consume headroom, so refuse this dispatch
+    /// without unloading or invalidating the checked worker.
+    fn check_reserve(self, gpu: Option<&GpuState>) -> Result<(), LoadError> {
+        let Some(gpu) = gpu.filter(|gpu| gpu.devices.len() == self.free_mib.len()) else {
+            return Err(LoadError::Host(
+                "Could not verify free memory on every GPU of the fixed-slot worker.".into(),
+            ));
+        };
+        if let Some(device) = gpu
+            .devices
+            .iter()
+            .find(|device| device.free_mib < self.reserve_mib)
+        {
+            return Err(LoadError::Host(format!(
+                "The fixed-slot worker needs {} MiB free on each GPU after loading. Only {} MiB remain on {}.",
+                grouped(self.reserve_mib),
+                grouped(device.free_mib),
+                device.label()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Keep the mixed-workload reserve even when a previous cold load
+    /// fitted with less free memory. A larger observed load raises the floor.
+    pub(super) fn need(self, context_tokens: u32, previous: Option<&[FullLoad]>) -> LoadNeed {
+        let mut mib = self.free_mib;
+        if let Some(previous) = previous {
+            for (required, last) in mib.iter_mut().zip(previous) {
+                *required = (*required).max(last.worker_mib.saturating_add(self.reserve_mib));
+            }
+        }
+        LoadNeed {
+            context_tokens,
+            mib: mib.to_vec(),
+            source: NeedSource::Estimated,
+        }
+    }
+}
+
 /// The free memory a load needs at least on each GPU, in MiB and CUDA
 /// order, when nothing better is known: what `weights` puts on the GPU, or
 /// for a split each GPU's blocks with the projector on the first and the
@@ -350,9 +401,14 @@ pub(super) struct Loader {
     /// Only GPU offload is checked; the CPU profile holds everything in host
     /// memory by design.
     offload: Option<Offload>,
+    pool: Option<PoolBudget>,
     timing: LoadTiming,
     clock: Arc<dyn WaitClock>,
     waiting: WaitStatus,
+    /// Only one admission can load, poll the GPU or publish a wait.
+    /// An already admitted sibling can still verify its worker while
+    /// this dispatch sleeps between polls.
+    dispatch: Mutex<()>,
     state: Mutex<LoadState>,
     /// Where loads that are not entirely on the GPU are reported.
     health: Option<Arc<HealthMonitor>>,
@@ -375,14 +431,21 @@ impl Loader {
             router_pid,
             context_tokens,
             offload,
+            pool: None,
             timing,
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
+            dispatch: Mutex::default(),
             state: Mutex::default(),
             health: None,
             keep_partial: false,
             host_floor: None,
         }
+    }
+
+    pub(super) fn with_pool(mut self, pool: Option<PoolBudget>) -> Self {
+        self.pool = pool;
+        self
     }
 
     pub fn with_host_floor(mut self, floor: Option<u64>) -> Self {
@@ -413,6 +476,10 @@ impl Loader {
         self.router.model_id.clone()
     }
 
+    pub(super) fn fixed_count(&self) -> Option<u8> {
+        self.offload.as_ref()?.split.as_ref()?.fixed_slots
+    }
+
     /// Use the exact worker whose full load was checked. A new server
     /// process, including one with the same PID, has different slots.
     pub(super) async fn fixed_worker(&self) -> Result<super::slots::Identity, LlamaError> {
@@ -426,7 +493,7 @@ impl Loader {
             .fixed_slots
             .filter(|n| (2..=16).contains(n))
             .ok_or(LlamaError::InvalidStatus)?;
-        let state = self.state.try_lock().map_err(|_| LlamaError::Busy)?;
+        let state = self.state.lock().await;
         let worker = state.worker.ok_or(LlamaError::InvalidStatus)?;
         if state.failure.is_some()
             || self
@@ -473,7 +540,7 @@ impl Loader {
     /// While the dispatch waits, `activity` lets the idle release unload the
     /// model between readings.
     pub async fn ensure_loaded(&self, activity: &Activity) -> Result<(), LoadError> {
-        let mut state = self.state.lock().await;
+        let _dispatch = self.dispatch.lock().await;
         let _waiting = Waiting(&self.waiting);
         let mut dispatch = Dispatch::default();
         let mut wait: Option<GpuWait<'_>> = None;
@@ -482,6 +549,7 @@ impl Loader {
                 Some(wait) => Some(wait.reading().await),
                 None => None,
             };
+            let mut state = self.state.lock().await;
             let message = match self.pass(&mut state, &mut dispatch).await {
                 Ok(Pass::Wait(message)) => message,
                 Ok(Pass::Failed(failed)) => {
@@ -500,6 +568,7 @@ impl Loader {
                     return done.map(|_| ());
                 }
             };
+            drop(state);
             dispatch.waited = true;
             if wait.is_none() {
                 wait = Some(activity.wait_for_gpu());
@@ -516,6 +585,12 @@ impl Loader {
         state: &mut LoadState,
         dispatch: &mut Dispatch,
     ) -> Result<Pass, LoadError> {
+        let fixed_pool = match self.fixed_count() {
+            Some(_) => Some(self.pool.ok_or_else(|| {
+                LoadError::Host("The fixed-slot worker has no staged memory budget.".into())
+            })?),
+            None => None,
+        };
         let started = Instant::now();
         let (mut progress, mut progressed) = (self.progress(), started);
         let mut requests = 0;
@@ -571,6 +646,9 @@ impl Loader {
                     return Ok(match self.admit(None, false, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
                         Admit::Go(gpu) => {
+                            if let Some(pool) = fixed_pool {
+                                pool.check_reserve(gpu.as_ref())?;
+                            }
                             if full_window
                                 && let Some(state) = gpu
                                 && let Some(device) = state
@@ -688,6 +766,9 @@ impl Loader {
             return None;
         }
         let offload = self.offload.as_ref()?;
+        if let Some(pool) = self.pool {
+            return Some(pool.need(self.context_tokens, offload.expected.last().as_deref()));
+        }
         let context = u64::from(self.context_tokens);
         let weights = offload.placement.expected();
         let (mib, source) = match (offload.expected.last(), offload.estimate, &offload.split) {
@@ -897,13 +978,22 @@ impl Loader {
             Some(mark) => placement.report_after(mark).await,
             None => placement.current_report().await,
         };
-        if !placement.cache_matches(report.as_ref()) {
+        let error = if self.pool.is_some_and(|pool| {
+            report
+                .as_ref()
+                .is_none_or(|r| !r.matches_pool(pool.context_bytes))
+        }) {
+            Some("The worker did not confirm the expected context allocation on each GPU.")
+        } else if !placement.cache_matches(report.as_ref()) {
+            Some("The worker did not confirm the expected q8_0 context allocation.")
+        } else {
+            None
+        };
+        if let Some(message) = error {
             state.worker = None;
             state.kept = None;
             let _ = self.unload().await;
-            return Err(LoadError::Host(
-                "The worker did not confirm the expected q8_0 context allocation.".into(),
-            ));
+            return Err(LoadError::Host(message.into()));
         }
         let resident = match worker {
             Some(worker) => placement.rss_file(worker).await,

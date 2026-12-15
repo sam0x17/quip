@@ -827,7 +827,7 @@ impl ManagedLlamaPlan {
         // run for the idle timeout, and the route's residency follows it.
         let idle = (self.managed.idle_timeout_seconds > 0)
             .then(|| std::time::Duration::from_secs(u64::from(self.managed.idle_timeout_seconds)));
-        config.managed_inference = Some(if others.is_empty() {
+        let mut inference = if others.is_empty() {
             ManagedInference::single(config.provider.clone(), engine.gate(), idle)
         } else {
             let mut slots = vec![(self.catalog.id, config.provider.clone(), engine.gate())];
@@ -846,7 +846,11 @@ impl ManagedLlamaPlan {
                 );
             }
             ManagedInference::serving(slots).with_residency(engine.residency(idle))
-        });
+        };
+        for pool in engine.fixed_pools() {
+            inference = inference.with_fixed_pool(pool)?;
+        }
+        config.managed_inference = Some(inference);
         if let Some(actual) = &mut devices {
             actual.snapshot = Some(Arc::new(gpus));
         }

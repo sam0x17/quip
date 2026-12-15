@@ -498,14 +498,21 @@ impl Ledger {
     /// Snapshot a fixed-row pool without scheduling work on a model
     /// refresh. The drain task advances expired rows itself.
     pub(crate) fn pool_status(&self) -> quip_types::PoolStatus {
+        self.admission_status().1
+    }
+
+    /// Sample closure and capacity together. A ledger can outlive its
+    /// worker while old grants are released or a stream is draining.
+    pub(crate) fn admission_status(&self) -> (bool, quip_types::PoolStatus) {
         let state = self.lock();
-        quip_types::PoolStatus {
+        let status = quip_types::PoolStatus {
             waiting_for_idle: state
                 .rows
                 .values()
                 .any(|row| matches!(row.phase, Phase::Orphaned)),
             max_requests: state.row_cap,
-        }
+        };
+        (state.accepting, status)
     }
 
     pub fn activity(&self) -> Activity {
@@ -732,6 +739,22 @@ impl Reservation {
 
     pub fn slot(&self) -> usize {
         self.slot
+    }
+
+    /// Drop and invalidate unsent preparations first, then inspect the
+    /// ticket. A stream already marked sent keeps its drain charge.
+    pub(crate) fn release_fixed(self) -> bool {
+        let ledger = self.ledger.clone();
+        let ticket = self.order.ticket;
+        drop(self);
+        ledger.lock().rows.contains_key(&ticket)
+    }
+
+    pub(crate) fn streaming(&self) -> bool {
+        matches!(
+            self.ledger.lock().rows[&self.order.ticket].phase,
+            Phase::Streaming
+        )
     }
 
     pub fn overlapped(&self) -> bool {

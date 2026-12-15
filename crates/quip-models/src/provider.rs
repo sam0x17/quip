@@ -157,11 +157,14 @@ impl RowStores {
     }
 }
 
+type WorkerCheck = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
 /// One prepared request, tied to its reservation until the send boundary.
 /// A rejected encoding drops the check without marking a stream active.
 pub struct LlamaSlot {
     id: u32,
     output: u32,
+    check: Option<WorkerCheck>,
     dispatch: Box<dyn FnOnce() -> Result<()> + Send>,
 }
 
@@ -174,8 +177,19 @@ impl LlamaSlot {
         Self {
             id,
             output,
+            check: None,
             dispatch: Box::new(dispatch),
         }
+    }
+
+    /// Verify the worker after encoding and before marking the stream sent.
+    /// Cancellation here leaves the reservation undispatched.
+    pub fn with_worker_check(
+        mut self,
+        check: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Self {
+        self.check = Some(Box::pin(check));
+        self
     }
 }
 
@@ -576,6 +590,9 @@ impl OpenAiProvider {
             None => None,
         };
         if let Some(slot) = slot {
+            if let Some(check) = slot.check {
+                check.await?;
+            }
             (slot.dispatch)()?;
         }
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())

@@ -231,6 +231,14 @@ pub(super) struct ReportedBytes {
     pub compute: Option<u64>,
 }
 
+/// Qwen4 on b13085, per attention block. F32 rotations cover K, V
+/// and the indexer K. Only the 256-wide indexer needs padding to a
+/// 512-wide final CUDA row. Eight q8_0 blocks of 34 bytes occupy 384
+/// bytes after the allocator's 128-byte alignment.
+pub(super) const Q8_BLOCK_TOKEN: u64 = 2_560 / 64 * 34;
+pub(super) const Q8_BLOCK_FIXED: u64 =
+    4 * (256 * 256 + 64 * 64 + 256 * 256) + (8 * 34_u64).next_multiple_of(128);
+
 /// The router's memory report holds the GPU rows in CUDA order and the host row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct MemoryReport {
@@ -241,6 +249,19 @@ pub(super) struct MemoryReport {
 }
 
 impl MemoryReport {
+    /// For a split with measured cache geometry, prove each CUDA row
+    /// separately. A matching aggregate can hide a different split.
+    pub(super) fn matches_pool(&self, expected: [u64; 2]) -> bool {
+        self.reported_rows == 3
+            && self.host.context == Some(0)
+            && self.devices.len() == 2
+            && self
+                .devices
+                .iter()
+                .zip(expected)
+                .all(|(row, bytes)| row.context == Some(bytes))
+    }
+
     /// The weight bytes on every GPU together.
     pub fn gpu_model(&self) -> u64 {
         self.devices
@@ -736,15 +757,8 @@ impl PlacementCheck {
             return false;
         };
         const RECURRENT: u64 = 66_158_592;
-        const Q8_BYTES_PER_TOKEN: u64 = 25_600 / 64 * 34;
-        // b13085 allocates F32 rotations for the K, V and indexer K of
-        // each attention block. Only the 256-wide indexer needs padding
-        // to a 512-wide final CUDA row. Eight q8_0 blocks of 34 bytes
-        // occupy 384 bytes after the allocator's 128-byte alignment.
-        const ROTATIONS: u64 = 10 * 4 * (256 * 256 + 64 * 64 + 256 * 256);
-        const PADDING: u64 = 10 * (8 * 34_u64).next_multiple_of(128);
         let expected =
-            RECURRENT + Q8_BYTES_PER_TOKEN * quip_types::FULL_CONTEXT_TOKENS + ROTATIONS + PADDING;
+            RECURRENT + 10 * (Q8_BLOCK_TOKEN * quip_types::FULL_CONTEXT_TOKENS + Q8_BLOCK_FIXED);
         self.expected.gpus() == 1
             && report.reported_rows == 2 // CUDA0 and Host only
             && report.devices.len() == 1
