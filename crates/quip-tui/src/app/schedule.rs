@@ -143,7 +143,8 @@ impl App {
     /// animates, or while something is polled. `probe` is the terminal's
     /// color probe.
     pub(super) fn ticking(&self, probe: &Probe) -> bool {
-        self.is_working()
+        self.attachments.reading
+            || self.is_working()
             || self.running_shell().is_some()
             || self.branch_summary_working()
             || self.compaction.is_some()

@@ -1238,6 +1238,7 @@ fn probe_plan_reports_the_supplied_host_without_a_daemon_or_engine() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let paths = RuntimePaths {
+            remote: false,
             launch: Default::default(),
             state: root.path().join("state"),
             config: root.path().join("config"),

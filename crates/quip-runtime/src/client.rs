@@ -48,6 +48,11 @@ impl Client {
         Ok(client)
     }
 
+    /// Whether this connection reaches a remote daemon over SSH.
+    pub fn is_remote(&self) -> bool {
+        self.paths.is_remote()
+    }
+
     pub async fn request(&mut self, action: ClientAction) -> Result<ServerResult> {
         let request = ClientRequest {
             version: if matches!(action, ClientAction::Lifecycle(_)) {
@@ -169,6 +174,18 @@ impl Client {
     }
 
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
+        if self.paths.is_remote()
+            && matches!(
+                &request.action,
+                ClientAction::OpenAnonymous { .. }
+                    | ClientAction::OpenEphemeral { .. }
+                    | ClientAction::SessionEnvironment(_)
+            )
+        {
+            return Err(RuntimeError::State(
+                "A connected chat must use the remote environment.".into(),
+            ));
+        }
         // A socket identifies only the state directory. Verify both roots
         // on this very stream before a change or its preview. Two different
         // configurations can even have the same model as their probe target.
@@ -201,6 +218,114 @@ impl Client {
 
     /// [`exchange`](Self::exchange), recording the round trip in `trace`.
     pub(crate) async fn exchange_traced(
+        &mut self,
+        request: ClientRequest,
+        trace: Option<&crate::perf_trace::Trace>,
+    ) -> Result<ServerResponse> {
+        self.exchange_upload(request, trace, &mut |_| {}).await
+    }
+
+    /// Report only bytes acknowledged by the daemon. The final receipt
+    /// also checks the hash, media type and length against the local copy.
+    pub async fn upload(
+        &mut self,
+        upload: &crate::prompt::PromptUpload,
+        mut progress: impl FnMut(usize) + Send + Sync,
+    ) -> Result<()> {
+        let request = ClientRequest {
+            version: PROTOCOL_VERSION,
+            request_id: CommandId::new(),
+            action: upload.action(),
+        };
+        let response = self
+            .exchange_upload(request, crate::perf_trace::get(), &mut progress)
+            .await?;
+        upload.check(&response.result?)?;
+        progress(upload.reference.byte_length as usize);
+        Ok(())
+    }
+
+    async fn exchange_upload(
+        &mut self,
+        request: ClientRequest,
+        trace: Option<&crate::perf_trace::Trace>,
+        progress: &mut (dyn FnMut(usize) + Send + Sync),
+    ) -> Result<ServerResponse> {
+        const PART: usize = UPLOAD_PART_BYTES / 3 * 4;
+        let (encoded, image) = match &request.action {
+            ClientAction::StoreImageBlob { base64 } if base64.len() > PART => (base64, true),
+            ClientAction::StoreTextBlob { base64 } if base64.len() > PART => (base64, false),
+            _ => return self.exchange_one(request, trace).await,
+        };
+        let limit = if image {
+            MAX_UPLOAD_IMAGE_BYTES
+        } else {
+            MAX_STORED_TEXT_BYTES
+        };
+        // Keep the rejection correlated just like a single-part upload.
+        // A bad attachment is not a transport error that needs a reconnect.
+        let invalid = || ServerResponse {
+            version: request.version,
+            request_id: request.request_id,
+            result: Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "Invalid or oversized attachment.",
+            )),
+        };
+        if encoded.len() > limit.div_ceil(3) * 4
+            || !encoded.len().is_multiple_of(4)
+            || !encoded.is_ascii()
+            || encoded.trim_end_matches('=').contains('=')
+        {
+            return Ok(invalid());
+        }
+        let padding = encoded.len() - encoded.trim_end_matches('=').len();
+        let total = encoded.len() / 4 * 3 - padding;
+        if total > limit || padding > 2 {
+            return Ok(invalid());
+        }
+        let upload_id = request.request_id;
+        for (index, chunk) in encoded.as_bytes().chunks(PART).enumerate() {
+            let offset = index * UPLOAD_PART_BYTES;
+            let last = offset + UPLOAD_PART_BYTES >= total;
+            let action = ClientAction::StoreBlobPart {
+                upload_id,
+                image,
+                offset,
+                total,
+                base64: std::str::from_utf8(chunk).expect("ASCII").to_owned(),
+            };
+            let mut response = self
+                .exchange_one(
+                    ClientRequest {
+                        version: request.version,
+                        request_id: if last { upload_id } else { CommandId::new() },
+                        action,
+                    },
+                    trace,
+                )
+                .await?;
+            if last || response.result.is_err() {
+                response.request_id = upload_id;
+                return Ok(response);
+            }
+            match response.result {
+                Ok(ServerResult::BlobProgress { received })
+                    if received == offset + UPLOAD_PART_BYTES =>
+                {
+                    progress(received)
+                }
+                _ => {
+                    return Err(RuntimeError::State(
+                        "Unexpected attachment progress receipt.".into(),
+                    ));
+                }
+            }
+        }
+        unreachable!("at least two parts")
+    }
+
+    async fn exchange_one(
         &mut self,
         request: ClientRequest,
         trace: Option<&crate::perf_trace::Trace>,

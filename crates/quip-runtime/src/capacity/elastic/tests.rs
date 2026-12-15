@@ -381,6 +381,72 @@ fn a_device_pin_and_an_automatic_validation_follow_the_measured_card() {
 }
 
 #[test]
+fn equal_automatic_single_gpu_plans_prefer_the_higher_driver_index() {
+    use crate::capacity::host::{
+        DetectedGpus, GpuChoice, LLAMA_GPU,
+        gpu::tests::{FIRST, SECOND, THIRD, device, indexed},
+    };
+    let host = profile("llama.cpp");
+    let devices = [FIRST, SECOND, THIRD]
+        .map(|id| device(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07"))
+        .to_vec();
+    let details = vec![indexed(SECOND, 0), indexed(FIRST, 1), indexed(THIRD, 3)];
+    let mut inventory = DetectedGpus {
+        choice: GpuChoice::All,
+        selection: LLAMA_GPU.select_all(
+            &devices,
+            Some(&details),
+            Default::default(),
+            &GpuChoice::All,
+        ),
+        devices,
+        details: Some(details),
+    };
+    let card = |inventory: &DetectedGpus, uuid: &str, pinned: bool, prefill, validated: bool| {
+        let mut spec = plan(1, Memory::SsdPle);
+        spec.copies[0].devices = pinned.then(|| vec![uuid.to_owned()]);
+        let mut memory = gpu_memory(1);
+        let MemoryBudget::Gpu(gpu) = &mut memory else {
+            unreachable!()
+        };
+        gpu.device_uuid = uuid.into();
+        let mut data = measurements(&host, &spec);
+        data.prefill = prefill;
+        data.validated_plan = validated.then(|| spec.validation_digest(&host, &memory));
+        Candidate::from_inventory(&host, spec, &memory, &data, inventory).unwrap()
+    };
+    let second_wins = |pair: [Candidate; 2]| {
+        let selected = select(&host, &pair, &CapacityPins::default(), None);
+        std::ptr::eq(selected.recommended.unwrap(), &pair[1])
+    };
+    // UUID order, input order and the current driver indexes disagree.
+    let zero = card(&inventory, SECOND, false, 6000., true);
+    let one = card(&inventory, FIRST, false, 6000., true);
+    assert!(second_wins([zero.clone(), one.clone()]));
+    assert!(!second_wins([one.clone(), zero.clone()]));
+    assert!(second_wins([
+        one,
+        card(&inventory, THIRD, false, 6000., true)
+    ]));
+    // A slower prefill changes the score even inside the 1% band.
+    for other in [
+        card(&inventory, FIRST, true, 6000., true),
+        card(&inventory, FIRST, false, 5950., true),
+        card(&inventory, FIRST, false, 6000., false),
+    ] {
+        assert!(!second_wins([zero.clone(), other]));
+    }
+    assert!(second_wins([
+        card(&inventory, FIRST, false, 5950., true),
+        zero.clone()
+    ]));
+    // Without both indexes, keep the original order.
+    inventory.selection.used[0].details = None;
+    let unknown = card(&inventory, FIRST, false, 6000., true);
+    assert!(!second_wins([unknown, zero]));
+}
+
+#[test]
 fn an_agent_only_copy_cannot_evade_the_validation_or_health_limit() {
     let host = profile("omlx");
     let mut spec = plan(1, Memory::Resident);

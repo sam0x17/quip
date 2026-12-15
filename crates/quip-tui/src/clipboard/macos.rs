@@ -2,19 +2,16 @@
 //! supplying its data, so the terminal supervises the whole read, including TIFF decode.
 
 use super::{Clipboard, MAX_FILES_BYTES, MAX_PATHS, files, image, output, text};
-use ::image::{
-    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::png::PngEncoder,
-};
+use crate::images::fit::SOURCE_BYTES;
+#[cfg(test)]
+use ::image::ImageFormat;
 use objc2_app_kit::NSPasteboard;
 use objc2_foundation::{NSString, NSURL};
-use quip_types::{MAX_STORED_TEXT_BYTES, MAX_UPLOAD_IMAGE_BYTES};
-use std::{
-    io::{Cursor, Write},
-    path::Path,
-};
+use quip_types::MAX_STORED_TEXT_BYTES;
+use std::{io::Write, path::Path};
 
 pub(super) async fn read_from(executable: &Path) -> Result<Clipboard, String> {
-    let limit = MAX_UPLOAD_IMAGE_BYTES.max(MAX_STORED_TEXT_BYTES);
+    let limit = SOURCE_BYTES.max(MAX_STORED_TEXT_BYTES);
     let bytes = output(executable.as_os_str(), &["__clipboard-read"], limit + 1)
         .await?
         .ok_or("Could not read the macOS pasteboard.")?;
@@ -26,7 +23,7 @@ pub(super) async fn read_from(executable: &Path) -> Result<Clipboard, String> {
             serde_json::from_slice(payload)
                 .map_err(|_| "Invalid file list on the macOS pasteboard.")?,
         ),
-        b'I' => image(payload.to_vec()),
+        b'I' => Ok(Clipboard::Image(payload.to_vec())),
         b'T' => text(payload.to_vec()),
         b'E' => Err(String::from_utf8_lossy(payload).into_owned()),
         _ => Err("Invalid response from the macOS pasteboard reader.".into()),
@@ -101,11 +98,11 @@ fn read_board(board: &NSPasteboard) -> Result<Clipboard, String> {
         let data = board
             .dataForType(&NSString::from_str(format))
             .ok_or("Clipboard image is unavailable.")?;
-        if data.len() > MAX_UPLOAD_IMAGE_BYTES {
-            return Err("Clipboard image exceeds 4 MiB.".into());
+        if data.len() > SOURCE_BYTES {
+            return Err("Clipboard image exceeds the decoding budget.".into());
         }
         if format == "public.tiff" {
-            image(tiff_to_png(&data.to_vec())?)?
+            Clipboard::Image(data.to_vec())
         } else {
             image(data.to_vec())?
         }
@@ -124,38 +121,13 @@ fn read_board(board: &NSPasteboard) -> Result<Clipboard, String> {
     Ok(result)
 }
 
-fn tiff_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Tiff);
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-    let decoder = reader
-        .into_decoder()
-        .map_err(|_| "Cannot read the clipboard TIFF.")?;
-    let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > 16_777_216 || decoder.total_bytes() > 64 * 1024 * 1024
-    {
-        return Err("Clipboard TIFF exceeds the decoded image limit.".into());
-    }
-    let pixels =
-        DynamicImage::from_decoder(decoder).map_err(|_| "Cannot decode the clipboard TIFF.")?;
-    // A slice writer refuses output beyond the wire limit while the encoder is running.
-    let mut encoded = vec![0; MAX_UPLOAD_IMAGE_BYTES];
-    let mut cursor = Cursor::new(&mut encoded[..]);
-    pixels
-        .write_with_encoder(PngEncoder::new(&mut cursor))
-        .map_err(|_| "Cannot encode clipboard TIFF as a PNG within 4 MiB.")?;
-    let size = cursor.position() as usize;
-    encoded.truncate(size);
-    Ok(encoded)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::images::fit::prepare;
     use objc2_foundation::NSData;
+    use quip_types::MAX_UPLOAD_IMAGE_BYTES;
+    use std::io::Cursor;
 
     #[test]
     fn native_appkit_reads_file_image_text_and_tiff_from_a_private_board() {
@@ -209,6 +181,7 @@ mod tests {
         let Clipboard::Image(bytes) = read_board(&board).unwrap() else {
             panic!("expected PNG")
         };
+        let bytes = prepare(bytes).unwrap();
         let decoded = ::image::load_from_memory_with_format(&bytes, ImageFormat::Png).unwrap();
         assert_eq!(decoded.to_rgb8(), rgb);
         set("public.png", &vec![0; MAX_UPLOAD_IMAGE_BYTES + 1]);

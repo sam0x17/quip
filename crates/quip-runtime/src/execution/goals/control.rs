@@ -102,6 +102,14 @@ pub(crate) fn apply_at(
                             )?;
                             return Ok(());
                         }
+                        GoalUserCommand::StopAfterTool { target, cancel, .. } => (
+                            *target,
+                            if *cancel {
+                                GoalCommand::Cancel
+                            } else {
+                                GoalCommand::Pause(PauseReason::UserRequested)
+                            },
+                        ),
                         GoalUserCommand::Pause { target } => {
                             (*target, GoalCommand::Pause(PauseReason::UserRequested))
                         }
@@ -162,9 +170,19 @@ pub(crate) fn apply_at(
                     }
                     if let GoalCommand::Resume { retry_item } = &operation {
                         record =
-                            retry_output_limit(tx, blobs, record, &mut goal, *retry_item, now)?;
+                            retry_model_output(tx, blobs, record, &mut goal, *retry_item, now)?;
                     }
-                    if matches!(operation, GoalCommand::Pause(_) | GoalCommand::Cancel) {
+                    if let GoalUserCommand::StopAfterTool { lease, .. } = command {
+                        // The executor observes the halt between calls. Do not
+                        // interrupt a tool or fence its result out of the journal.
+                        if record.slot != GoalSlot::Active
+                            || goal.attempt().is_none_or(|attempt| attempt.lease != *lease)
+                        {
+                            return Err(StoreError::Conflict(
+                                "The goal attempt changed before the stop was queued.".into(),
+                            ));
+                        }
+                    } else if matches!(operation, GoalCommand::Pause(_) | GoalCommand::Cancel) {
                         cancellation = request_pause(tx, &goal)?;
                     }
                     if matches!(operation, GoalCommand::Cancel) && goal.attempt().is_none() {
@@ -325,9 +343,9 @@ fn reconcile_goal(
     Ok(record)
 }
 
-/// Older daemons persisted output cutoffs as a generic dependency. Only an
+/// Output cutoffs and empty replies were saved as generic dependencies. Only an
 /// explicit retry of the matching goal and run can release that dependency.
-fn retry_output_limit(
+fn retry_model_output(
     tx: &mut GoalTransaction<'_>,
     blobs: &BlobStore,
     record: GoalRecord,
@@ -335,19 +353,35 @@ fn retry_output_limit(
     retry_item: Option<WorkItemId>,
     now: TimestampMs,
 ) -> StoreResult<GoalRecord> {
-    let Some(item) = goal.work().values().find(|item| {
-        retry_item.is_none_or(|id| item.id == id)
-            && matches!(&item.availability, WorkAvailability::Blocked {
-                reason: BlockReason::Dependency { dependency: DependencyId(1), detail, .. }
-            } if detail == OUTPUT_LIMIT)
-    }) else {
+    let Some((item, reason)) = goal
+        .work()
+        .values()
+        .find_map(|item| match &item.availability {
+            WorkAvailability::Blocked {
+                reason:
+                    BlockReason::Dependency {
+                        dependency: DependencyId(1),
+                        detail,
+                        ..
+                    },
+            } if retry_item.is_none_or(|id| item.id == id)
+                && matches!(detail.as_str(), OUTPUT_LIMIT | EMPTY_ANSWER) =>
+            {
+                Some((item, detail.as_str()))
+            }
+            _ => None,
+        })
+    else {
         return Ok(record);
     };
     if record.slot != GoalSlot::Active
         || goal.attempt().is_some()
         || !match tx.active_run(record.session_id)? {
-            Some(run) => output_cutoff(&run) && tx.goal_owns_run(record.id, run.id)?,
-            None => yielded_cutoff(tx, &record)?,
+            Some(run) => {
+                retryable_output(&run, RunState::Blocked) == Some(reason)
+                    && tx.goal_owns_run(record.id, run.id)?
+            }
+            None => yielded_output(tx, &record)?.as_deref() == Some(reason),
         }
     {
         return Ok(record);

@@ -369,7 +369,7 @@ impl Supervisor {
         let system_tokens = self.config.system_tokens.clone();
         let security = self.security_sampler();
         let retry_policy = self.retry_sampler();
-        let cancellation = Cancellation::new();
+        let cancellation = EphemeralChat::cancellation(ephemeral.as_ref());
         let token = cancellation.clone();
         let candidate = request.clone();
         let kind = request.span_kind();

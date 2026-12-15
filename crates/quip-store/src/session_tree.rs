@@ -307,19 +307,124 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
         },
         now,
     )?;
-    copy_path(c, source.id, id, branch_id, head, now)?;
+    copy_path(c, (c, source.id), id, branch_id, head, now, |_| Ok(()))?;
     chat_models::copy(c, source.id, id)?;
     chat_tools::copy(c, source.id, id)?;
     Ok(result)
 }
 
+impl Store {
+    /// Copy the exact displayed ancestry into a new in-memory journal and
+    /// blob store. Only the newly created stores can receive writes. The
+    /// caller publishes them together after every attachment verifies.
+    pub fn anonymous_copy(
+        &self,
+        expected: &Branch,
+        mut request: CommandRequest,
+        blobs: &BlobStore,
+        now: TimestampMs,
+    ) -> Result<(Self, BlobStore, CommandOutcome)> {
+        let Command::CreateSession {
+            id,
+            branch_id,
+            parent_id: None,
+            environment: None,
+            ref mut tools,
+            ..
+        } = request.command
+        else {
+            return Err(StoreError::Invalid(
+                "anonymous creation needs a new root chat".into(),
+            ));
+        };
+        let from = self.connection.unchecked_transaction()?;
+        let source = commands::writable_session(&from, expected.session_id)?;
+        let active = commands::own_branch(&from, source.id, source.active_branch)?;
+        if &active != expected {
+            return Err(StoreError::Conflict(
+                "the conversation changed before it could be copied".into(),
+            ));
+        }
+        if source.id == id || branch_id == active.id || source.parent_id.is_some() {
+            return Err(StoreError::Invalid(
+                "anonymous copying needs separate root chats".into(),
+            ));
+        }
+        require_idle(&from, source.id)?;
+        legacy_import::require_editable(&from, &active)?;
+
+        // Keep the source's model and saved restrictions. A selection
+        // supplied for a new chat must never silently widen those tools.
+        let flags = self.chat_tool_flags(source.id)?.flags;
+        if !flags.is_default() {
+            if tools.as_ref().is_some_and(|new| *new != flags) {
+                return Err(StoreError::Conflict(
+                    "the new tool selection differs from the source chat".into(),
+                ));
+            }
+            *tools = Some(flags);
+        }
+        let mut preferences = self.chat_model_preferences(source.id)?;
+        preferences.revision = 0;
+        let mut memory = Store::in_memory()?;
+        let outcome = memory.execute(&request, now)?;
+        memory.set_chat_model_preferences(id, preferences, now)?;
+        let tx = memory.connection.transaction()?;
+        if schema::system_blobs_active(&from)? {
+            schema::activate_system_blobs(&tx, None)?;
+        }
+        let mut references = HashMap::<String, BlobRef>::new();
+        let mut remember = |blob: &BlobRef| {
+            let previous = references
+                .entry(blob.sha256.clone())
+                .or_insert_with(|| blob.clone());
+            if previous.byte_length != blob.byte_length {
+                return Err(StoreError::Corrupt("inconsistent attachment length".into()));
+            }
+            Ok(())
+        };
+        copy_path(
+            &tx,
+            (&from, source.id),
+            id,
+            branch_id,
+            active.head,
+            now,
+            |payload| {
+                for blob in commands::section_blobs(payload) {
+                    remember(blob)?;
+                }
+                transfer::payload_blobs(payload, &mut remember)
+            },
+        )?;
+        tx.commit()?;
+        from.commit()?;
+
+        let attachments = BlobStore::in_memory();
+        for blob in references.into_values() {
+            let copied = attachments.put(
+                blobs.open_reader(&blob)?,
+                &blob.media_type,
+                blob.byte_length,
+            )?;
+            if copied != blob {
+                return Err(StoreError::Corrupt(
+                    "attachment changed while copying".into(),
+                ));
+            }
+        }
+        Ok((memory, attachments, outcome))
+    }
+}
+
 fn copy_path(
     c: &Connection,
-    source: SessionId,
+    (from, source): (&Connection, SessionId),
     target: SessionId,
     branch_id: BranchId,
     mut head: Option<NodeId>,
     now: TimestampMs,
+    mut visit: impl FnMut(&NodePayload) -> Result<()>,
 ) -> Result<()> {
     let mut entries = Vec::new();
     let mut mapping = HashMap::new();
@@ -328,7 +433,7 @@ fn copy_path(
     let source_key = source.to_string();
     let target_key = target.to_string();
     let branch_key = branch_id.to_string();
-    let mut parent_query = c.prepare(
+    let mut parent_query = from.prepare(
         "SELECT parent_id, COALESCE(json_extract(record, '$.payload.type') = 'imported_metadata'
                  AND json_extract(record, '$.payload.data.type') = 'label', false)
          FROM nodes WHERE id = ?1 AND session_id = ?2",
@@ -362,9 +467,10 @@ fn copy_path(
         "INSERT INTO nodes(id, session_id, branch_id, parent_id, record) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
     let targets = mapping.keys().copied().collect();
-    let mut labels = resolved_labels(c, source, &targets)?;
+    let mut labels = resolved_labels(from, source, &targets)?;
     for &id in entries.iter().rev() {
-        let mut copied = node(c, id)?;
+        let mut copied = node(from, id)?;
+        visit(&copied.payload)?;
         copied.id = mapping[&id];
         copied.session_id = target;
         copied.branch_id = branch_id;
@@ -461,8 +567,15 @@ fn remap_payload(
         NodePayload::Compaction {
             first_kept,
             source_revision,
+            controller_notes,
             ..
         } => {
+            if let Some(mail) = controller_notes
+                .as_mut()
+                .and_then(|notes| notes.excerpted_mail.as_mut())
+            {
+                *mail = *mapping.get(mail).ok_or_else(missing)?;
+            }
             if let Some(target) = first_kept {
                 if let Some(mapped) = mapping.get(target) {
                     *target = *mapped;

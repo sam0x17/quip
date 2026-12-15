@@ -70,6 +70,11 @@ impl ConnectionView {
 /// extension commands and resource reads use, with the service's state read
 /// now. `None` when `error` is not a missing or draining daemon.
 pub(super) fn away_from(paths: &RuntimePaths, error: &RuntimeError) -> Option<String> {
+    if paths.is_remote()
+        && (is_connection_dropped(error) || is_daemon_absent(error) || is_draining(error))
+    {
+        return Some("The SSH connection is unavailable. Quip is reconnecting.".into());
+    }
     let draining = is_draining(error);
     if !(draining || is_daemon_absent(error)) {
         return None;
@@ -104,6 +109,7 @@ pub(super) enum Failure {
 
 #[derive(Default)]
 pub(super) struct Link {
+    pub(super) retry_picker: bool,
     outage: Option<Outage>,
     /// The last request lost its connection, and no answer came since.
     dropped: bool,
@@ -151,7 +157,12 @@ impl Worker {
     pub(super) fn is_outage(&self, error: &TuiError) -> bool {
         match error {
             TuiError::Runtime(error) if is_daemon_absent(error) || is_draining(error) => true,
-            TuiError::Runtime(error) if is_connection_dropped(error) => self.link.outage.is_some(),
+            TuiError::Runtime(error) if is_connection_dropped(error) => {
+                self.paths.is_remote() || self.link.outage.is_some()
+            }
+            TuiError::Runtime(RuntimeError::Io(error)) if self.paths.is_remote() => {
+                error.kind() == std::io::ErrorKind::TimedOut
+            }
             _ => false,
         }
     }
@@ -191,6 +202,9 @@ impl Worker {
     pub(super) async fn away(&mut self, error: &TuiError) -> Option<String> {
         if !self.connection_failed(error).await {
             return None;
+        }
+        if self.paths.is_remote() {
+            return Some("The SSH connection is unavailable. Quip is reconnecting.".into());
         }
         Some(match &self.link.outage {
             Some(outage) => outage.view.away(&outage.error),
@@ -261,7 +275,8 @@ impl Worker {
         // publication. Keep a socket error out of the status line.
         let awaiting = outage.view.transition == DaemonTransition::AwaitingActivation;
         let clear = awaiting && std::mem::take(&mut outage.announced);
-        let announce = !awaiting
+        let announce = !self.paths.is_remote()
+            && !awaiting
             && !outage.announced
             && !outage.error.is_empty()
             && waited >= outage.view.transition.patience();
@@ -303,6 +318,9 @@ impl Worker {
     /// every two seconds: an update that is installing, or one that waits
     /// for the daemon to be free.
     pub(super) async fn poll_service(&mut self) {
+        if self.paths.is_remote() {
+            return;
+        }
         let now = Instant::now();
         if self
             .link

@@ -1,10 +1,12 @@
 #[cfg(test)]
 mod agent_mail_tests;
+mod anonymous;
 mod attachments;
 #[cfg(feature = "bench")]
 pub mod bench;
 #[cfg(test)]
 mod chat_flags_tests;
+mod close;
 mod collate;
 mod compaction;
 pub(crate) mod completion;
@@ -17,7 +19,9 @@ mod environment;
 mod extensions;
 mod focus;
 mod frame_trace;
+mod fresh;
 mod git;
+mod goal_commands;
 #[cfg(test)]
 mod golden;
 mod images;
@@ -103,6 +107,53 @@ pub(crate) async fn run(
 ) -> Result<(), TuiError> {
     // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
     let _trace = quip_runtime::perf_trace::start("tui");
+    // Leaving an anonymous chat starts with fresh channels and a fresh
+    // editor. No old worker, delayed upload or terminal history can reach
+    // the next chat. Retain launch preferences, never the launch prompt.
+    let mut launch = launch;
+    let mut setup = launch.setup.clone();
+    setup.initial_id = None;
+    setup.name = None;
+    let ephemeral = matches!(
+        launch.mode,
+        LaunchMode::New {
+            ephemeral: true,
+            ..
+        }
+    );
+    loop {
+        let Some(mut mode) = Box::pin(run_client(
+            paths.clone(),
+            launch,
+            requested_mode,
+            settings_source.clone(),
+            presentation.clone(),
+        ))
+        .await?
+        else {
+            return Ok(());
+        };
+        if let LaunchMode::New {
+            ephemeral: private, ..
+        } = &mut mode
+        {
+            *private = ephemeral;
+        }
+        launch = Launch {
+            mode,
+            setup: setup.clone(),
+            warnings: Vec::new(),
+        };
+    }
+}
+
+async fn run_client(
+    paths: RuntimePaths,
+    launch: Launch,
+    requested_mode: Option<TerminalMode>,
+    settings_source: Option<Arc<dyn crate::settings::Source>>,
+    presentation: crate::Presentation,
+) -> Result<Option<LaunchMode>, TuiError> {
     // An update or restart of the user service leaves no daemon for a
     // while; the chat waits for the next one, saying what it waits for,
     // before the terminal changes.
@@ -120,7 +171,8 @@ pub(crate) async fn run(
         Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
         _ => None,
     };
-    let directory_question = network::asks_at_launch(&mut client, &launch.mode).await;
+    let directory_question =
+        !paths.is_remote() && network::asks_at_launch(&mut client, &launch.mode).await;
     drop(client);
     let ephemeral = matches!(
         launch.mode,
@@ -151,11 +203,15 @@ pub(crate) async fn run(
             self.0.abort();
         }
     }
-    let _worker = Worker(worker);
+    let mut worker = Worker(worker);
     let mut app = App {
         ephemeral,
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
+        ssh_tip: !paths.is_remote()
+            && ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty())),
         paths: Some(paths),
         settings_source,
         picker_all: standalone_picker,
@@ -247,7 +303,7 @@ pub(crate) async fn run(
                 dirty |= app.poll_pointer(Instant::now());
             }
             _ = interrupts.recv() => {
-                if !app.pause_goal(&actions) {
+                if app.interrupt_signal(&actions) {
                     break;
                 }
                 dirty = true;
@@ -262,7 +318,7 @@ pub(crate) async fn run(
             }
             _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
                 frames.receive(Cause::Tick, dirty);
-                app.input.close_hint_until = None;
+                app.input.disarm_close();
                 dirty = true;
             }
             result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
@@ -292,7 +348,8 @@ pub(crate) async fn run(
                 let _ = actions.try_send(Action::CheckEphemeral);
             }
             changed = app.git_watch.refresh(&mut git_tick, &mut app.git_branch),
-                if app.screen == Screen::Chat && app.session.is_some() && !app.switching => {
+                if app.screen == Screen::Chat && app.session.is_some() && !app.switching
+                    && !app.paths.as_ref().is_some_and(RuntimePaths::is_remote) => {
                 if changed {
                     frames.receive(Cause::Update, dirty);
                     dirty = true;
@@ -343,12 +400,17 @@ pub(crate) async fn run(
                 Some(update) if app.unchanged_mcp_view(&update) => {}
                 Some(update) => {
                     frames.receive(Cause::Update, dirty);
-                    if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
+                    // The alternate screen keeps private rows out of normal
+                    // terminal scrollback, even in a regular-mode launch.
+                    if matches!(update, Update::AnonymousOpened(_)) {
+                        terminal_mode = TerminalMode::Fullscreen;
+                    }
+                    if matches!(update, Update::Attached { .. } | Update::AnonymousOpened(_)) && layout != terminal_mode {
                         terminal.activate_fullscreen()?;
                         layout = terminal_mode;
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
-                    app.worker_update(update, &actions);
+                    if app.worker_update(update, &actions) { break; }
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -387,6 +449,9 @@ pub(crate) async fn run(
                 dirty = app.search.as_mut().is_some_and(search::Search::take_pending);
             },
         }
+        if app.anonymous.next.is_some() || app.anonymous.lost {
+            break;
+        }
         dirty |= app.sync_theme_preview();
         // `/reload` asks the terminal for its colors again, keeping those it reported before.
         if std::mem::take(&mut app.query_colors) {
@@ -417,7 +482,17 @@ pub(crate) async fn run(
             frames.receive(Cause::Paste, dirty);
             app.attachments.reading = true;
             app.status = "Reading attachment…".into();
-            paste_read = Some(attachments::Read::start(session.id, paste));
+            let remote = app
+                .paths
+                .as_ref()
+                .filter(|p| p.is_remote() && !app.ephemeral)
+                .cloned();
+            paste_read = Some(attachments::Read::start(
+                session.id,
+                paste,
+                remote,
+                &mut app.attachments,
+            ));
             dirty = true;
         }
         if std::mem::take(&mut app.input.suspend) {
@@ -456,23 +531,37 @@ pub(crate) async fn run(
             dirty = true;
             frames.resumed();
         }
-        if app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)? {
+        if !app.anonymous.active()
+            && app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)?
+        {
             dirty = true;
             frames.resumed();
         }
     }
     app.hide_terminal_notice();
+    if app.anonymous.active() || app.anonymous.lost {
+        // Drop the owning socket before any new client can start.
+        worker.0.abort();
+        let _ = (&mut worker.0).await;
+    }
     app.finish_preference_writes(&actions).await;
     if layout == TerminalMode::Fullscreen {
         app.release_images();
     }
     let size = terminal.terminal.size()?;
-    // Leaving fullscreen prints every row afresh, with the images the client holds, as the
-    // reference agent does.
+    if app.anonymous.active() || app.anonymous.lost {
+        terminal.finish(size.width, size.height, Vec::new(), Vec::new(), Vec::new())?;
+        if app.anonymous.lost {
+            eprintln!("Quip lost the anonymous connection. The private chat was discarded.");
+        }
+        return Ok(app.anonymous.next.take());
+    }
+    // Only ordinary sessions print their transcript back to the main screen.
     let mut lines = app.exit_document(size.width, size.height);
     let images = app.inline_images(&mut lines);
     let links = app.composed_links();
-    terminal.finish(size.width, size.height, lines, links, images)
+    terminal.finish(size.width, size.height, lines, links, images)?;
+    Ok(None)
 }
 
 /// Sleep until `deadline`, or forever without one.
@@ -556,8 +645,11 @@ impl PickerSort {
 struct App {
     attachments: attachments::Attachments,
     ephemeral: bool,
+    anonymous: anonymous::State,
+    fresh: fresh::State,
     input: input::Input,
     paths: Option<RuntimePaths>,
+    ssh_tip: bool,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
     /// The `/mcp` manager and the server messages it keeps for the chat.
@@ -774,8 +866,11 @@ impl Default for App {
         Self {
             attachments: Default::default(),
             ephemeral: false,
+            anonymous: anonymous::State::default(),
+            fresh: Default::default(),
             input: input::Input::default(),
             paths: None,
+            ssh_tip: false,
             settings_source: None,
             settings: None,
             mcp: mcp::Manager::default(),
@@ -1188,7 +1283,7 @@ impl App {
         if self.session.is_none() || self.switching {
             return Err("Wait for the chat to open before launching an external editor.".into());
         }
-        if self.ephemeral {
+        if self.ephemeral && self.fresh.id.is_none() {
             return Err("Use the built-in editor for an ephemeral chat. External editors write the draft to a file.".into());
         }
         let command = match (&self.paths, &self.settings_source) {
@@ -1252,7 +1347,7 @@ impl App {
         if let Event::Key(key) = &event
             && self.keymap.matches(KeyAction::AppSuspend, key)
         {
-            self.input.close_hint_until = None;
+            self.input.disarm_close();
             self.input.suspend = true;
             self.before_terminal_stop();
             return (false, true);
@@ -1284,11 +1379,15 @@ impl App {
                 // A paste is input other than a focus key, so it leaves
                 // Alt+O's item focus, as a typed character does.
                 self.focus = None;
-                let had_hint = self.input.close_hint_until.take().is_some();
+                let had_hint = self.input.close_hint_until.is_some();
+                self.input.disarm_close();
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if self.directory_prompt.is_some() || self.trust_open() {
+                if self.directory_prompt.is_some()
+                    || self.trust_open()
+                    || self.anonymous.prompt.is_some()
+                {
                     // The selector ignores pasted text.
                     return (false, had_hint);
                 }
@@ -1409,7 +1508,7 @@ impl App {
             .filter(|_| self.screen != Screen::Picker)
         {
             let effect = match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
+                MouseEventKind::Down(MouseButton::Left) => modal.click_at(mouse.column, mouse.row),
                 MouseEventKind::ScrollUp => modal.wheel(false),
                 MouseEventKind::ScrollDown => modal.wheel(true),
                 _ => return false,
@@ -1489,6 +1588,10 @@ impl App {
 
     fn update(&mut self, update: Update) {
         match update {
+            Update::Fresh(id) => self.fresh.id = Some(id),
+            Update::FirstReady(_) => {} // handled by worker_update with the action channel
+            Update::AnonymousOpened(id) => self.anonymous_opened(id),
+            Update::AnonymousLost => self.anonymous.lost = true,
             Update::Attached {
                 ephemeral,
                 session,
@@ -1498,7 +1601,9 @@ impl App {
                 summaries,
                 names,
             } => {
-                if (self.ephemeral || ephemeral)
+                let first = self.bind_first(session.id, ephemeral);
+                if !first
+                    && (self.ephemeral || ephemeral)
                     && self
                         .session
                         .as_ref()
@@ -1522,7 +1627,9 @@ impl App {
                 }
                 self.ephemeral = ephemeral;
                 self.transcript.set_ephemeral(ephemeral);
-                self.shells.clear();
+                if !first {
+                    self.shells.clear();
+                }
                 self.resources = ResourceInventory::default();
                 self.input.menu.set_inventory(&self.resources);
                 self.extension_commands.clear();
@@ -1543,7 +1650,7 @@ impl App {
                 self.focus = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
-                    if !keep_summary_draft {
+                    if !keep_summary_draft && !first {
                         self.restore_chat_draft(session.id);
                     }
                 }
@@ -1552,7 +1659,9 @@ impl App {
                 self.login = login::Login::default();
                 self.usage = None;
                 self.totals.restart();
-                self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
+                if !self.paths.as_ref().is_some_and(RuntimePaths::is_remote) {
+                    self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
+                }
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -1561,7 +1670,9 @@ impl App {
                 self.goal = None;
                 self.goal_loaded = false;
                 self.started_goal = None;
-                self.input.goal_pause = None;
+                if !first {
+                    self.input.goal_pause = None;
+                }
                 self.agent = None;
                 self.mailbox = None;
                 self.transcript.set_agent_names(&names);
@@ -1577,11 +1688,16 @@ impl App {
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
                 self.older = false;
-                self.pending = false;
+                self.pending = first;
                 self.permissions_attached();
-                self.status = "Attached. /quit detaches. /pause pauses active work.".into();
+                if self.anonymous.active() {
+                    self.status.clear();
+                    self.notice(anonymous::NOTICE.into());
+                } else {
+                    self.status = "Attached. /quit detaches. /pause pauses active work.".into();
+                }
                 self.show_startup_error();
-                self.switching = false;
+                self.switching = first;
                 self.directory_attached();
             }
             Update::History {
@@ -1910,7 +2026,8 @@ impl App {
                 self.input.menu.close();
                 // A standalone resume searches every project. The picker
                 // opened from a chat starts in the current folder.
-                self.picker_all = self.session.is_none();
+                self.picker_all = self.session.is_none()
+                    || self.paths.as_ref().is_some_and(RuntimePaths::is_remote);
                 self.picker_collapsed.clear();
                 self.rows = rows;
                 self.selected = 0;
@@ -2064,6 +2181,7 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.started_goal = Some(id);
+                    self.input.goal_commands.started(session_id, id);
                     if let Some(interrupt::GoalPause::Starting { pause }) = self.input.goal_pause {
                         self.input.goal_pause =
                             pause.then_some(interrupt::GoalPause::AfterReceipt(session_id, id));
@@ -2110,6 +2228,7 @@ impl App {
                 }
             }
             Update::Error { message, draft } => {
+                let draft = self.reject_first().or(draft);
                 self.compaction = None;
                 self.delete_dialog = None;
                 self.copy_flash = false;
@@ -2259,6 +2378,7 @@ impl App {
             .as_ref()
             .is_some_and(|current| current.id == session.id || current.root_id == session.id);
         if left {
+            self.input.disarm_close();
             self.session = None;
             self.branch = None;
             self.run = None;
@@ -2349,7 +2469,9 @@ impl App {
         {
             // Another client continued the chat in another directory, or a
             // refresh moved it: the footer's branch follows where it runs.
-            if current.effective_cwd() != session.effective_cwd() {
+            if current.effective_cwd() != session.effective_cwd()
+                && !self.paths.as_ref().is_some_and(RuntimePaths::is_remote)
+            {
                 self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
             }
             self.session = Some(session);
@@ -2379,6 +2501,9 @@ impl App {
     }
 
     fn save_draft(&mut self) -> bool {
+        if self.anonymous.active() {
+            return true;
+        }
         if let Some(session) = &self.session {
             let text = self.editor.text();
             if text.is_empty() {
@@ -2441,11 +2566,22 @@ impl App {
         action: Action,
         command: Option<&str>,
     ) -> bool {
+        if self.anonymous.active()
+            && let Some(accepted) = self.anonymous_transition(&action)
+        {
+            return accepted;
+        }
+        if let Some(id) = self.fresh.id
+            && fresh::owner(&action) == Some(id)
+        {
+            return self.stage_first(actions, id, action);
+        }
         // An import attaches the chat it makes, so it saves the draft and
         // holds typing like any other switch.
         let switching = matches!(
             action,
             Action::New { .. }
+                | Action::Anonymous { .. }
                 | Action::Attach(_)
                 | Action::Move { .. }
                 | Action::Picker
@@ -2533,13 +2669,32 @@ impl App {
         }
         if self.pending {
             let input = self.editor.text().trim();
-            if self.compaction.is_some() && input == "/quit" {
-                return true;
-            }
-            // `/permissions` writes the settings itself, without the daemon.
-            if input.split(char::is_whitespace).next() == Some("/permissions") {
-                let input = input.to_owned();
-                return self.command(&input, actions);
+            if !follow_up
+                && self.session.as_ref().is_none_or(|session| {
+                    !UserPrompt::starts_with_attachment(
+                        input,
+                        &self.attachments.selected(session.id, input),
+                    )
+                })
+            {
+                let mut parts = input.split_whitespace();
+                let verb = parts.next();
+                let local = match verb {
+                    Some("/close") => input == "/close",
+                    Some("/quit") => self.compaction.is_some() && input == "/quit",
+                    Some(
+                        "/goal" | "/permissions" | "/settings" | "/effort" | "/thinking"
+                        | "/scoped-models",
+                    ) => !self.switching,
+                    Some("/model") => {
+                        !self.switching && !matches!(parts.next(), Some("install" | "remove"))
+                    }
+                    _ => false,
+                };
+                if local {
+                    let input = input.to_owned();
+                    return self.command(&input, actions);
+                }
             }
             if let Some(quit) = self.reload_while_pending(actions) {
                 return quit;
@@ -2687,6 +2842,15 @@ impl App {
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
+            "/close" if argument.is_empty() => return true,
+            "/close" => return self.command_error(text, "Usage: /close"),
+            "/anon" if !argument.is_empty() => return self.command_error(text, "Usage: /anon"),
+            "/anon" => return self.anonymous_command(actions),
+            "/clone" | "/fork" | "/move" | "/delete" | "/mcp" | "/login"
+                if self.anonymous.active() =>
+            {
+                return self.command_error(text, anonymous::UNAVAILABLE);
+            }
             "/reload" => {
                 if !self.start_reload(actions) {
                     return false;
@@ -2735,62 +2899,8 @@ impl App {
                 .into();
             }
             "/goal" => {
-                let mut action = match goal::Action::parse(argument) {
-                    Ok(action) => action,
-                    Err(message) => {
-                        self.status = message.into();
-                        return false;
-                    }
-                };
-                // The queue can advance before the worker reads the goal's
-                // revision. Keep implicit changes on the displayed goal.
-                if let goal::Action::Change(target @ None, _) = &mut action {
-                    *target = self.displayed_goal_id();
-                }
-                if let goal::Action::Change(_, goal::Change::Resume(_, seen)) = &mut action {
-                    *seen = self
-                        .run
-                        .as_ref()
-                        .filter(|r| !r.state.is_terminal())
-                        .map(Run::lease);
-                }
-                if matches!(action, goal::Action::Help) {
-                    self.status.clear();
-                    self.scroll.scroll_to_end();
-                    self.notice(goal::HELP.into());
-                } else {
-                    let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
-                        self.status = "Open a chat before using /goal.".into();
-                        return false;
-                    };
-                    let starts = matches!(
-                        action,
-                        goal::Action::Create(_)
-                            | goal::Action::Change(
-                                _,
-                                goal::Change::Resume(..)
-                                    | goal::Change::Replace(_)
-                                    | goal::Change::Reopen
-                            )
-                    ) || (matches!(action, goal::Action::Queue(_))
-                        && self.live_goal().is_none()
-                        && self.started_goal.is_none());
-                    if !self.send(
-                        actions,
-                        Action::Goal {
-                            session_id,
-                            action,
-                            draft: text.into(),
-                        },
-                    ) {
-                        return false;
-                    }
-                    self.pending = true;
-                    if starts {
-                        self.input.goal_pause =
-                            Some(interrupt::GoalPause::Starting { pause: false });
-                    }
-                    self.status = "Contacting the goal controller...".into();
+                if !self.goal_command(actions, argument, text) {
+                    return false;
                 }
             }
             "/mcp" => {
@@ -2821,16 +2931,26 @@ impl App {
                 self.model_remove_command(argument["remove".len()..].trim(), actions);
             }
             "/model" => {
-                self.request_chat_model(actions, models::Request::Model(argument.into()));
+                if !self.queue_chat_model(actions, models::Request::Model(argument.into())) {
+                    return false;
+                }
                 self.send_install_requests(actions);
             }
-            "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
+            "/effort" => {
+                if !self.queue_chat_model(actions, models::Request::Effort(argument.into())) {
+                    return false;
+                }
+            }
             "/thinking" => {
-                self.request_chat_model(actions, models::Request::Thinking(argument.into()))
+                if !self.queue_chat_model(actions, models::Request::Thinking(argument.into())) {
+                    return false;
+                }
             }
             "/permissions" => self.permissions_command(argument),
             "/scoped-models" if argument.is_empty() => {
-                self.request_chat_model(actions, models::Request::Scope);
+                if !self.queue_chat_model(actions, models::Request::Scope) {
+                    return false;
+                }
             }
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
             "/appearance" => {
@@ -3007,7 +3127,7 @@ impl App {
                 let Some(path) = path_argument(argument) else {
                     return self.command_error(text, "Usage: /import <path.jsonl>");
                 };
-                if self.ephemeral {
+                if self.ephemeral && self.fresh.id.is_none() {
                     return self.command_error(
                         text,
                         "Failed to import session: start Quip without --ephemeral to import a saved chat",
@@ -5241,9 +5361,19 @@ mod tests {
         assert!(!app.input.suspend);
     }
 
+    /// Attached terminals have already subscribed before the first key.
+    pub(super) fn prime_patch_subscription(app: &mut App) {
+        let (tx, mut rx) = mpsc::channel(1);
+        app.sync_patches(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::ToolPatches {tool_ids,..}) if tool_ids.is_empty())
+        );
+    }
+
     #[test]
-    fn ctrl_c_clears_then_detaches_without_interrupting_the_run() {
+    fn double_clear_waits_for_the_exact_pause_receipt_before_exiting() {
         let mut app = attached();
+        prime_patch_subscription(&mut app);
         app.update(Update::GoalCard {
             session_id: app.session.as_ref().unwrap().id,
             goal: None,
@@ -5252,7 +5382,7 @@ mod tests {
         app.editor.set_text("discard draft").unwrap();
         let (tx, mut rx) = mpsc::channel(2);
         let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let hint = "Press ctrl+c again to close";
+        let hint = "Press ctrl+c again to pause and close · /close leaves saved work running";
         app.status = "Current task status".into();
         assert!(!app.key(ctrl_c, &tx));
         assert!(app.editor.is_empty());
@@ -5262,7 +5392,16 @@ mod tests {
                 .any(|line| line.to_string() == hint)
         );
         assert_eq!(app.status, "Current task status");
-        assert!(app.key(ctrl_c, &tx));
+        assert!(rx.try_recv().is_err());
+        assert!(!app.key(ctrl_c, &tx));
+        let mut paused = app.run.clone().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(target)) if target == paused.lease()));
+        assert!(app.pending);
+        assert!(!app.key(ctrl_c, &tx));
+        assert!(!app.worker_update(Update::Status("Reconnecting…".into()), &tx));
+        paused.pause_requested = true;
+        assert!(!app.worker_update(Update::Run(Some(paused)), &tx));
+        assert!(app.worker_update(Update::Accepted, &tx));
         assert!(
             app.exit_document(100, 32)
                 .iter()

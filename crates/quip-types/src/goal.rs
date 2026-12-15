@@ -130,6 +130,13 @@ pub enum GoalUserCommand {
     Pause {
         target: GoalTarget,
     },
+    /// Record a halt now. The exact attempt may finish its next tool or
+    /// final response before yielding. Immediate interrupts use Pause.
+    StopAfterTool {
+        target: GoalTarget,
+        lease: RunLease,
+        cancel: bool,
+    },
     Resume {
         target: GoalTarget,
         retry_item: Option<u64>,

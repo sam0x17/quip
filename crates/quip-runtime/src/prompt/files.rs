@@ -52,7 +52,7 @@ impl UserPrompt {
             let limit = MAX_STORED_TEXT_BYTES.max(MAX_UPLOAD_IMAGE_BYTES);
             if !metadata.is_file() || metadata.len() > limit as u64 {
                 return Err(RuntimeError::State(format!(
-                    "attachments must be regular files up to 4 MiB: {}",
+                    "expected a regular file up to 16 MiB (4 MiB for text): {}",
                     path.display()
                 )));
             }
@@ -63,7 +63,7 @@ impl UserPrompt {
             }
             if bytes.len() > limit {
                 return Err(RuntimeError::State(format!(
-                    "attachment exceeds 4 MiB: {}",
+                    "attachment exceeds 16 MiB: {}",
                     path.display()
                 )));
             }

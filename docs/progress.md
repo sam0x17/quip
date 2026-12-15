@@ -4,6 +4,31 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Saved chats continue in the daemon after a terminal closes. Multiple
+terminals share the timeline and keep separate drafts. `quip connect`
+keeps terminal input local, transfers attachments over SSH and reconnects
+to the same chat after a network interruption. `/anon` opens a temporary
+in-memory chat. A plain blank launch defers saving until the first use.
+
+During generation, you can queue goal changes, open model and permission
+controls, and steer work. A goal pause or clear can wait for the first
+tool result even when a response contains several calls. The daemon records
+the stop for that attempt. Ctrl-C still interrupts immediately. Rejected
+verification reports give the model a reason to recheck the current files.
+Goal reports stay expandable in the transcript.
+
+The settings tabs include system prompt and skill counts for the most
+recent request. When Gent is installed, saved chats discover its tools
+automatically. You can turn this off in settings. The context indicator
+shows how much of the window is in use. A tie between comparable eligible
+GPU placements now favors the higher device index.
+
+During an update, terminals show a spinner and a time-based build
+estimate. A second `quip update` shares the first build's clock.
+The bar starts with ten minutes and learns from up to eight verified
+builds per installation type. If a build takes longer, the display
+keeps counting elapsed time. Redirected output stays free of animation.
+
 The footer follows Git branch changes made in other terminals. In a
 Linux terminal test, eight switches appeared in 220–385 ms without
 keyboard input. The client wrote no terminal bytes during the following
@@ -28,8 +53,10 @@ The scheduler now prefers the last free slot that served a returning
 chat. It checks prompt counts on the next worker observation before
 assigning a slot. An older reading cannot invalidate a newer turn's
 prefix. The tests cover return visits, eviction, delayed readings
-and failed sends. The hardware measurements above predate this routing
-change. Reuse by a returning chat still needs a hardware check.
+and failed sends. In a later private trial on the same pair, two returning chats
+reused 13,683 and 9,588 tokens on their respective slots. Each
+processed only 43 new tokens. A separate streamed tool call returned
+the requested arguments in 34 fragments without executing a tool.
 
 The performance harness checks history pages close to 2 MiB and the
 8 MiB frame limit. It rejects a duplicate report ID before writing

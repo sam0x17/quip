@@ -4,6 +4,7 @@ mod agent;
 mod compact;
 mod diff;
 mod follow;
+mod goal_report;
 mod group;
 mod notices;
 mod session;
@@ -269,7 +270,7 @@ pub(crate) enum Item {
     Thinking { node: NodeId, run: usize },
     /// A skill card: its message and section.
     Skill { node: NodeId, section: usize },
-    /// A compaction or branch-summary card.
+    /// A compaction, branch summary or goal report.
     Card(NodeId),
     /// The `item`th message of a mail node: its row, or its card.
     Mail { node: NodeId, item: usize },
@@ -329,6 +330,7 @@ enum Tone {
 enum Kind {
     Plain,
     Markdown,
+    GoalReport,
     Reasoning,
     /// The reference agent's skill card, titled with the skill's name.
     Skill(SkillCard),
@@ -1256,7 +1258,7 @@ impl Transcript {
         let mut rows = self.new_rows();
         let mut builder = Builder::new();
         builder.reasoning("", thinking, 2048, 0);
-        builder.section("", text, Kind::Markdown, Tone::Default);
+        builder.streaming_text(text);
         let mut entry = builder.finish(NodeId::new(), EntryKind::Assistant);
         entry.step_time = elapsed.filter(|d| d.as_secs() > 0);
         let display = Display {
@@ -1983,6 +1985,25 @@ impl Entry {
                             };
                             let expanded = display.expanded(&item);
                             skill_card(rows, width, section, card, item, expanded);
+                            needs_spacer = true;
+                        }
+                        Kind::GoalReport => {
+                            if needs_spacer {
+                                rows.blank(base);
+                            }
+                            let item = Item::Card(self.id);
+                            let expanded = display.expanded(&item);
+                            let start = rows.pushed;
+                            let label = format!(
+                                "{}{}",
+                                compact::disclosure(expanded, width),
+                                section.title
+                            );
+                            rows.padded(&label, width, rows.theme.dim, base, true);
+                            if expanded {
+                                rows.padded(&section.body, width, rows.theme.dim, base, true);
+                            }
+                            rows.region(start..rows.pushed, false, item, expanded);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -3048,7 +3069,7 @@ fn entry(node: &ConversationNode) -> Entry {
                 kind = EntryKind::Assistant;
                 model = message.model.as_deref().map(fragment);
                 builder.bytes += model.as_ref().map_or(0, String::len);
-                builder.content(&message.content, true, Tone::Default, false);
+                builder.assistant_content(&message.content, false);
             }
             Role::Tool => {
                 let id = message.tool_call_id.as_deref().and_then(bounded_call_id);
@@ -3121,7 +3142,7 @@ fn entry(node: &ConversationNode) -> Entry {
             // error, with no interrupted-output header. The store keeps tool
             // calls out of `content`; the calls the reply had started are in
             // `partial_response`.
-            builder.content(content, true, Tone::Default, true);
+            builder.assistant_content(content, true);
             failed_calls(&mut builder, partial_response);
             let message = safe_text(&failure.message);
             builder.bytes += message.len();
@@ -3163,7 +3184,7 @@ fn entry(node: &ConversationNode) -> Entry {
                 Kind::Plain,
                 Tone::Error,
             );
-            builder.content(content, true, Tone::Default, true);
+            builder.assistant_content(content, true);
             if !partial_response.is_null() {
                 builder.section(
                     "",
@@ -3542,6 +3563,209 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    const GOAL_REPORT: &str = concat!(
+        "```quip-goal\n",
+        r#"{"revision":1,"criteria":{"1":{"assessment":"examined","checks":["cargo test"]}},"limitations":["Linux only"]}"#,
+        "\n```",
+    );
+
+    #[test]
+    fn goal_report_is_one_reversible_card_on_append_and_replay() {
+        let answer = format!("Finished the review.\n\n{GOAL_REPORT}\n");
+        let saved = node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            &answer,
+        )));
+        let original = saved.clone();
+        for replay in [false, true] {
+            let mut transcript = Transcript::new();
+            if replay {
+                transcript.replace(std::slice::from_ref(&saved));
+            } else {
+                transcript.append(&saved);
+            }
+            let folded = lines(&mut transcript, 80);
+            assert!(folded.contains("Finished the review."));
+            assert!(
+                folded.contains("[+] Goal report · 1 check · 1 limitation"),
+                "{folded}"
+            );
+            assert!(!folded.contains("revision") && !folded.contains("examined"));
+            let (row, item) = region_row(&mut transcript, |item| *item == Item::Card(saved.id));
+            assert!(transcript.click(row, 3, 80));
+            let expanded = lines(&mut transcript, 80);
+            assert!(
+                expanded.contains("[-] Goal report") && expanded.contains("examined"),
+                "{expanded}"
+            );
+            assert!(transcript.toggle(&item));
+            assert_eq!(lines(&mut transcript, 80), folded);
+            transcript.set_visibility(false, true);
+            assert!(lines(&mut transcript, 80).contains("examined"));
+            transcript.set_visibility(false, false);
+            assert_eq!(lines(&mut transcript, 80), folded);
+        }
+        assert_eq!(saved, original);
+    }
+
+    #[test]
+    fn goal_report_counts_recent_checks_in_stream_and_history() {
+        for (last, fence) in [
+            (1, "quip-goal"),
+            (1, "json"),
+            (2, "quip-goal"),
+            (32, "quip-goal"),
+        ] {
+            let report = GOAL_REPORT
+                .replace("quip-goal", fence)
+                .replace(r#"["cargo test"]"#, &format!(r#"{{"last":{last}}}"#));
+            let mut transcript = Transcript::new();
+            let (rows, _) = transcript.assistant_preview_rows(&report, "", false, None, 80);
+            let live = rows.iter().map(ToString::to_string).collect::<String>();
+            transcript.append(&node(NodePayload::Message(Message::text(
+                Role::Assistant,
+                report,
+            ))));
+            for visible in [live, lines(&mut transcript, 80)] {
+                assert!(
+                    visible.contains(&format!("Goal report · {last} check")),
+                    "{visible}"
+                );
+                assert!(!visible.contains("examined"), "{visible}");
+            }
+        }
+        for invalid in [
+            r#"{"last":0}"#,
+            r#"{"last":33}"#,
+            r#"{"last":"2"}"#,
+            r#"{"last":2,"skip":1}"#,
+        ] {
+            let mut transcript = Transcript::new();
+            transcript.append(&node(NodePayload::Message(Message::text(
+                Role::Assistant,
+                GOAL_REPORT.replace(r#"["cargo test"]"#, invalid),
+            ))));
+            assert!(lines(&mut transcript, 120).contains("examined"));
+        }
+    }
+
+    #[test]
+    fn goal_report_only_and_repeated_proposals_never_claim_success() {
+        let mut transcript = Transcript::new();
+        let twice = format!("{GOAL_REPORT}\n\n{GOAL_REPORT}");
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            twice,
+        ))));
+        let visible = lines(&mut transcript, 80);
+        assert!(visible.contains("[+] Goal reports (2)"), "{visible}");
+        assert!(!visible.contains("examined") && !visible.contains("complete"));
+        let needs = "```quip-goal\n{\"revision\":2,\"needs\":[\"shell\"]}\n```";
+        transcript.append(&node(NodePayload::Message(Message::text(
+            Role::Assistant,
+            needs,
+        ))));
+        assert!(lines(&mut transcript, 80).contains("Goal report · 1 permission request"));
+    }
+
+    #[test]
+    fn goal_report_stream_never_prints_the_json_as_the_fence_arrives() {
+        let transcript = Transcript::new();
+        for end in "```quip-goal\n".len()..=GOAL_REPORT.len() {
+            let partial = format!("Verified code.\n{}", &GOAL_REPORT[..end]);
+            let (rows, sources) = transcript.assistant_preview_rows(&partial, "", false, None, 80);
+            assert_eq!(rows.len(), sources.len());
+            let visible = rows.iter().map(ToString::to_string).collect::<String>();
+            assert!(visible.contains("Verified code."));
+            assert!(
+                !visible.contains('{')
+                    && !visible.contains("revision")
+                    && !visible.contains("examined"),
+                "{visible}"
+            );
+            assert!(
+                visible.contains("goal report") || visible.contains("Goal report"),
+                "{visible}"
+            );
+        }
+        let mut interrupted = Transcript::new();
+        interrupted.interrupted_preview(&format!("Verified code.\n{GOAL_REPORT}"));
+        let visible = lines(&mut interrupted, 80);
+        assert!(visible.contains("Goal report interrupted") && visible.contains("Verified code."));
+        assert!(!visible.contains("revision"));
+    }
+
+    #[test]
+    fn goal_report_blob_preview_keeps_the_saved_reference_and_partial_diagnostics() {
+        let mut message = Message::text(Role::Assistant, "Visible answer.");
+        message.content.push(ContentBlock::TextBlob {
+            source: BlobRef {
+                sha256: "a".repeat(64),
+                byte_length: 19_000,
+                media_type: "text/plain".into(),
+            },
+            preview: GOAL_REPORT.trim_end_matches('`').to_owned(),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        });
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(message)));
+        transcript.append(&node(NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content: vec![ContentBlock::text(GOAL_REPORT)],
+            reason: "stream ended".into(),
+            partial_response: serde_json::Value::Null,
+            usage: None,
+            model: None,
+            failure: None,
+        }));
+        let visible = lines(&mut transcript, 120);
+        assert!(visible.contains("Visible answer.") && visible.contains("Goal report preview"));
+        assert!(visible.contains("Full saved text: 19000 bytes"));
+        assert!(visible.contains("stream ended") && !visible.contains("examined"));
+    }
+
+    #[test]
+    fn goal_report_filter_keeps_an_assistant_tool_example() {
+        let mut message = tool_call("call", "read", serde_json::json!({"path":"example"}));
+        message.content.push(ContentBlock::text(GOAL_REPORT));
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::Message(message)));
+        let visible = lines(&mut transcript, 120);
+        assert!(
+            visible.contains("examined") && !visible.contains("Goal report"),
+            "{visible}"
+        );
+    }
+
+    #[test]
+    fn goal_report_filter_preserves_user_text_normal_json_and_code_samples() {
+        for (role, text) in [
+            (Role::User, GOAL_REPORT.to_owned()),
+            (Role::Assistant, GOAL_REPORT.replace("quip-goal", "json")),
+            (Role::Assistant, GOAL_REPORT.replace("quip-goal", "")),
+            (Role::Assistant, GOAL_REPORT.replace("revision", "version")),
+            (
+                Role::Assistant,
+                format!("````markdown\n{GOAL_REPORT}\n````"),
+            ),
+            (Role::Assistant, format!("{GOAL_REPORT}\nMore explanation.")),
+            (
+                Role::Assistant,
+                GOAL_REPORT.trim_end_matches('`').to_owned(),
+            ),
+        ] {
+            let mut transcript = Transcript::new();
+            transcript.append(&node(NodePayload::Message(Message::text(role, text))));
+            let visible = lines(&mut transcript, 120);
+            assert!(
+                visible.contains("examined") && !visible.contains("Goal report"),
+                "{visible}"
+            );
+        }
     }
 
     #[test]

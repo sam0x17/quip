@@ -577,6 +577,12 @@ impl PreferenceWrites {
         self.queue.outstanding().next().is_some() || self.revert.is_some()
     }
 
+    /// A refused level save can still change this chat until its rollback
+    /// finishes. Appearance changes can finish across a chat switch.
+    pub(in crate::app) fn saving_chat_level(&self) -> bool {
+        !self.queue.chat.is_empty() || self.revert.is_some()
+    }
+
     /// Follows whether a save is running or queued.
     pub(in crate::app) fn watch(&self) -> watch::Receiver<bool> {
         self.busy.subscribe()

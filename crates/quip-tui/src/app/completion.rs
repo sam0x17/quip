@@ -70,6 +70,11 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Reload keybindings, extensions, skills, prompts, themes, and context files",
     ),
     ("quit", "Quit Quip"),
+    ("close", "Close Quip and leave saved work running"),
+    (
+        "anon",
+        "Open a private chat in memory and discard it on exit",
+    ),
     (
         "move",
         "[directory] — Move this chat to a directory (default: launch folder)",
@@ -250,6 +255,7 @@ impl App {
             ("status", "Show progress"),
             ("pause", "Pause the goal and its current turn"),
             ("resume", "Resume the goal"),
+            ("clear", "Cancel the goal and keep the chat"),
             ("cancel", "Cancel the goal"),
             ("list", "List this chat's goals"),
             ("queue", "Add an objective for later"),
@@ -1055,7 +1061,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/38)",
+                "  (1/40)",
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.
@@ -1678,6 +1684,7 @@ mod tests {
                 "ps",
                 "resume",
                 "trust",
+                "close",
                 "jobs",
                 "agents",
                 "permissions",
@@ -1692,6 +1699,7 @@ mod tests {
                 "skill:security-review",
                 "scoped-models",
                 "share",
+                "close",
                 "resume",
             ]
         );

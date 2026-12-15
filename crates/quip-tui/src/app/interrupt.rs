@@ -40,7 +40,8 @@ pub(super) struct Restore {
 
 pub(super) enum GoalPause {
     Starting { pause: bool },
-    BeforeCard(quip_types::RunLease),
+    BeforeCard(RunLease),
+    TurnSent(RunLease),
     AfterReceipt(SessionId, quip_types::GoalId),
     Sent,
 }
@@ -55,11 +56,19 @@ impl App {
             .or_else(|| self.live_goal().and_then(|card| card.id))
     }
 
-    /// The chat's clear key pauses active work without submitting the
-    /// editor, taking steering or arming the double-press exit shortcut.
+    pub(super) fn active_goal(&self) -> bool {
+        use quip_types::GoalStatusKind;
+        self.live_goal().is_some_and(|card| {
+            matches!(
+                card.status,
+                GoalStatusKind::Running | GoalStatusKind::Waiting
+            )
+        })
+    }
+
+    /// The chat's clear key pauses active goals without taking steering.
     pub(super) fn pause_goal(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         use crate::goal;
-        use quip_types::GoalStatusKind;
         let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
             return false;
         };
@@ -67,7 +76,6 @@ impl App {
             && let Some(GoalPause::Starting { pause }) = &mut self.input.goal_pause
         {
             *pause = true;
-            self.input.close_hint_until = None;
             self.status = "Pausing goal once it starts…".into();
             return true;
         }
@@ -79,40 +87,47 @@ impl App {
             && self.is_working()
             && let Some(run) = &self.run
         {
-            self.input.close_hint_until = None;
             self.input.goal_pause = Some(GoalPause::BeforeCard(run.lease()));
             self.status = "Checking for a running goal…".into();
             return true;
         }
-        if self.started_goal.is_none()
-            && !self.live_goal().is_some_and(|card| {
-                matches!(
-                    card.status,
-                    GoalStatusKind::Running | GoalStatusKind::Waiting
-                )
-            })
-        {
+        if self.started_goal.is_none() && !self.active_goal() {
             return false;
         }
         let id = self.displayed_goal_id();
-        self.input.close_hint_until = None;
         if self.input.goal_pause.is_some() {
             return true;
         }
-        if self.pending || self.switching {
-            if let Some(id) = id {
-                self.input.goal_pause = Some(GoalPause::AfterReceipt(session_id, id));
-                self.status = "Pausing goal after the current command…".into();
+        let Some(id) = id else {
+            // Older goal cards omit the goal ID. Never look up a replacement
+            // goal by session when the shortcut reaches the daemon.
+            if self.is_working()
+                && let Some(run) = &self.run
+            {
+                let lease = run.lease();
+                if self.pending || self.switching {
+                    self.input.goal_pause = Some(GoalPause::BeforeCard(lease));
+                } else {
+                    self.pause(actions);
+                    if self.pending {
+                        self.input.goal_pause = Some(GoalPause::TurnSent(lease));
+                    }
+                }
             } else {
-                self.status = "Wait for the current command, then use /goal pause.".into();
+                self.status = "Goal ID unavailable. Use /goal pause.".into();
             }
+            return true;
+        };
+        if self.pending || self.switching {
+            self.input.goal_pause = Some(GoalPause::AfterReceipt(session_id, id));
+            self.status = "Pausing goal after the current command…".into();
             return true;
         }
         if self.send(
             actions,
             Action::Goal {
                 session_id,
-                action: goal::Action::Change(id, goal::Change::Pause),
+                action: goal::Action::Change(Some(id), goal::Change::Pause),
                 draft: String::new(),
             },
         ) {
@@ -257,10 +272,19 @@ impl App {
                 {
                     if !self.goal_loaded {
                         self.input.goal_pause = Some(GoalPause::BeforeCard(lease));
-                    } else if self.live_goal().is_some() {
+                    } else if self.active_goal() {
                         // Bind the stop to the displayed turn. A newer goal
                         // could already have replaced it on the daemon.
                         self.pause(actions);
+                        if self.pending {
+                            self.input.goal_pause = Some(GoalPause::TurnSent(lease));
+                            if matches!(self.input.close_target, super::close::Target::Turn(requested) if requested == lease)
+                            {
+                                self.input.close_target = super::close::Target::Requested(lease);
+                            }
+                        } else {
+                            self.input.disarm_close();
+                        }
                     } else {
                         self.status = "No running goal. Draft preserved.".into();
                     }

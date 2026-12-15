@@ -269,6 +269,16 @@ async fn a_write_refused_by_a_narrowing_blocks_on_file_writes() {
     let goal = create(&mut client, &session).await;
     let (mut call, first) = request(&listener).await;
     assert!(advertised(&first, "write"));
+    // A concurrent effort change leaves this reply in flight. The permission
+    // change must still refuse its write before the next model request.
+    assert_eq!(first["reasoning_effort"], "high");
+    let before = chat_models::state(&mut client, session.id).await;
+    chat_models::change(
+        &mut client,
+        &before,
+        ChatModelChange::Thinking(ReasoningLevel::Off),
+    )
+    .await;
     set_permissions(&store, AgentPermissions::RESEARCH);
     reply(
         &mut call,
@@ -279,7 +289,9 @@ async fn a_write_refused_by_a_narrowing_blocks_on_file_writes() {
         ),
     )
     .await;
-    let (mut call, _) = request(&listener).await;
+    let (mut call, second) = request(&listener).await;
+    assert_eq!(second["reasoning_effort"], "off");
+    assert!(!advertised(&second, "write"));
     say(&mut call, "The write was refused.").await;
     blocked(
         &mut client,
@@ -294,6 +306,7 @@ async fn a_write_refused_by_a_narrowing_blocks_on_file_writes() {
     set_permissions(&store, AgentPermissions::FULL);
     let (mut call, body) = resumed(&listener).await;
     assert!(advertised(&body, "write"));
+    assert_eq!(body["reasoning_effort"], "off");
     say(&mut call, &completion(&[])).await;
     complete(&mut client, &session, goal).await;
     daemon.stop().await;

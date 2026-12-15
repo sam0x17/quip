@@ -36,6 +36,7 @@ pub(super) enum External {
 /// longer than the screen can be read to its end, and wraps the prompt
 /// again only when the width changes, since a 1 MiB prompt takes a while.
 pub(super) struct View {
+    heading: Option<(&'static str, String)>,
     /// The prompt, terminal-safe.
     text: String,
     /// How many lines the prompt has.
@@ -59,9 +60,17 @@ struct Row {
 }
 
 impl View {
+    pub(super) fn inspection(text: &str, title: &'static str, note: String) -> Self {
+        Self {
+            heading: Some((title, note)),
+            ..Self::new(text)
+        }
+    }
+
     fn new(prompt: &str) -> Self {
         let text = safe_text_whole(prompt);
         Self {
+            heading: None,
             lines: text.lines().count(),
             text,
             width: 0,
@@ -264,14 +273,18 @@ impl Modal {
         let Mode::Prompt(view) = &mut self.mode else {
             return;
         };
-        push_text(rows, TITLE, " ", width, accent);
+        let (title, note) = view
+            .heading
+            .as_ref()
+            .map_or((TITLE, None), |(title, note)| (*title, Some(note)));
+        push_text(rows, title, " ", width, accent);
         rows.push(Line::raw(""));
         let description = format!(
             "Edit prompts over 64 KiB with an external editor \
              ({} settings) or quip settings update --system-prompt-stdin.",
             keys.display(crate::keymap::Action::AppEditorExternal),
         );
-        push_text(rows, &description, " ", width, muted);
+        push_text(rows, note.unwrap_or(&description), " ", width, muted);
         rows.push(Line::raw(""));
         // Room for the position, a blank row, the controls, the bottom
         // padding and any error.

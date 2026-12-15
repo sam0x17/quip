@@ -189,6 +189,19 @@ impl Residency {
         state.resident.clone().filter(|_| !idled)
     }
 
+    /// A background inspection never joins the admission queue, delays a
+    /// model switch, or tries to count across the engine's idle deadline.
+    pub(crate) fn can_inspect(&self, model: &str, budget: Duration) -> bool {
+        let state = self.lock();
+        state.resident.as_deref() == Some(model)
+            && !state.switching
+            && !state.waiting.iter().any(|waiter| waiter.model != model)
+            && self
+                .idle
+                .zip(state.idle_since)
+                .is_none_or(|(idle, since)| since.elapsed().saturating_add(budget) < idle)
+    }
+
     /// How long the engine keeps an idle model loaded, when it unloads
     /// models by itself.
     #[cfg(test)]

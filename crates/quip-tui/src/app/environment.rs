@@ -25,7 +25,7 @@ impl App {
             self.status = "Open a chat before using /move.".into();
             return false;
         };
-        if self.ephemeral {
+        if self.ephemeral && self.fresh.id.is_none() {
             self.status = "Only saved chats can be moved.".into();
             return false;
         }
@@ -79,7 +79,9 @@ impl App {
                 self.pending = self.send(actions, Action::ShowEnvironment(id));
                 return self.pending;
             }
-            "refresh" if self.ephemeral => self.status = EPHEMERAL_REFRESH.into(),
+            "refresh" if self.ephemeral && self.fresh.id.is_none() => {
+                self.status = EPHEMERAL_REFRESH.into()
+            }
             "refresh" => {
                 if !self.send(actions, Action::RefreshEnvironment(id)) {
                     return false;

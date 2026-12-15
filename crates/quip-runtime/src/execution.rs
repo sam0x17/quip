@@ -384,6 +384,9 @@ struct ActiveRun {
     /// Cancelled to pause the run at its next boundary; a child of
     /// `cancellation`.
     generation_stop: Cancellation,
+    /// The goal controller already recorded a halt. Let this attempt
+    /// finish its next tool before stopping, even if the client left.
+    stop_after_tool: Option<Cancellation>,
     task: Id,
     goal: Option<GoalId>,
     /// For a goal attempt, the settings ceiling its checks last read.
@@ -1739,10 +1742,12 @@ impl Supervisor {
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
         let preparation_admission = self.preparation_admission.clone();
-        let cancellation = Cancellation::new();
+        let cancellation = EphemeralChat::cancellation(ephemeral.as_ref());
         let token = cancellation.clone();
         let generation_stop = cancellation.child_token();
         let stop = generation_stop.clone();
+        let stop_after_tool = goal_id.map(|_| Cancellation::new());
+        let boundary = stop_after_tool.clone();
         let steering = if answering {
             None
         } else {
@@ -1827,6 +1832,7 @@ impl Supervisor {
                             goal_attempt: goal_id.is_some(),
                             retry_output,
                             generation_stop: Some(stop),
+                            stop_after_tool: boundary,
                             steering,
                             answer,
                         },
@@ -1851,6 +1857,7 @@ impl Supervisor {
                 coordinated_turn,
                 cancellation,
                 generation_stop,
+                stop_after_tool,
                 task: task.id(),
                 goal: goal_id,
                 last_ceiling,

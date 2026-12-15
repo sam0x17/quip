@@ -8,15 +8,29 @@ const MAX_SERVERS: usize = 16;
 const MAX_ITEMS: usize = 128;
 const MAX_VALUE_BYTES: usize = 4096;
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpSettings {
+    /// Discover the local Gent installation unless the file names its own
+    /// server. A generated definition never becomes a saved server.
+    #[serde(skip_serializing_if = "super::is_enabled")]
+    pub auto_gent: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub servers: BTreeMap<String, McpServerSettings>,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            auto_gent: true,
+            servers: BTreeMap::new(),
+        }
+    }
 }
 
 impl McpSettings {
     pub(super) fn is_empty(&self) -> bool {
-        self.servers.is_empty()
+        self.auto_gent && self.servers.is_empty()
     }
 
     pub(super) fn validate(&self) -> SettingsResult<()> {

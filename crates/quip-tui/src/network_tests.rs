@@ -44,7 +44,9 @@ fn worker(paths: RuntimePaths) -> Worker {
         paths,
         chat_flags: Default::default(),
         ephemeral_launch: false,
+        fresh: Default::default(),
         private_scope: None,
+        anonymous: None,
         client: None,
         updates,
         attached: None,
@@ -1298,6 +1300,174 @@ fn goal_changed() -> ProtocolError {
     )
 }
 
+/// A slow read, then two conflicts across a gap between attempts. Only
+/// Ctrl+C interrupts an active attempt. A lost reply retries the exact
+/// command, even if the next goal has started by the time it arrives.
+#[tokio::test]
+async fn deferred_goal_stops_keep_the_boundary_and_identity_across_refreshes() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for cancel in [false, true] {
+            let (_directory, paths, listener) = fixture();
+            let (chat, _) = session();
+            let session_id = chat.id;
+            let goal = GoalId::new();
+            let seen = RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            };
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let mut command_id = None;
+                let resumed = RunLease { epoch: 3, ..seen };
+                let next = RunLease {
+                    run_id: RunId::new(),
+                    epoch: 1,
+                };
+                for (revision, lease) in [(7, Some(resumed)), (8, None), (9, Some(next))] {
+                    let query = read_request(&mut stream).await;
+                    assert!(matches!(query.action, ClientAction::GetGoal {
+                        session_id: owner, goal_id: Some(id)
+                    } if owner == session_id && id == goal));
+                    let ServerResult::Goal(Some(mut view)) =
+                        running_goal(goal, session_id, revision)
+                    else {
+                        unreachable!()
+                    };
+                    view.record.checkpoint.attempt =
+                        lease.map(|lease| GoalAttempt { item: 1, lease });
+                    reply(&mut stream, &query, ServerResult::Goal(Some(view))).await;
+                    let request = read_request(&mut stream).await;
+                    let ClientAction::GoalCommand(command) = &request.action else {
+                        panic!("expected a goal stop");
+                    };
+                    assert_eq!(command.session_id, session_id);
+                    assert_eq!(*command_id.get_or_insert(command.id), command.id);
+                    let target = GoalTarget { id: goal, revision };
+                    let expected = match lease {
+                        Some(lease) => GoalUserCommand::StopAfterTool {
+                            target,
+                            lease,
+                            cancel,
+                        },
+                        None if cancel => GoalUserCommand::Cancel { target },
+                        None => GoalUserCommand::Pause { target },
+                    };
+                    assert_eq!(command.command, expected);
+                    if revision < 9 {
+                        reply_result(&mut stream, &request, Err(goal_changed())).await;
+                    } else {
+                        drop(stream);
+                        let mut reconnect = BufReader::new(listener.accept().await.unwrap().0);
+                        let retry = read_request(&mut reconnect).await;
+                        assert!(matches!(&retry.action, ClientAction::GoalCommand(replayed)
+                            if replayed == command));
+                        reply(
+                            &mut reconnect,
+                            &retry,
+                            ServerResult::GoalCommand(GoalOperationOutcome {
+                                command_id: command.id,
+                                first_event: 20,
+                                last_event: 20,
+                            }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            });
+            let mut client = worker(paths);
+            let (updates, mut received) = mpsc::channel(8);
+            client.attached = Some(chat);
+            client.updates = updates;
+            client
+                .handle(Action::Goal {
+                    session_id,
+                    action: goal::Action::Change(
+                        Some(goal),
+                        goal::Change::StopAfterTool {
+                            lease: seen,
+                            cancel,
+                        },
+                    ),
+                    draft: if cancel { "/goal clear" } else { "/goal pause" }.into(),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(received.recv().await, Some(Update::Status(_))));
+            client.finish_pending().await.unwrap();
+            assert!(client.pending.is_none());
+            assert!(
+                matches!(received.recv().await, Some(Update::GoalNotice(text))
+                if text.contains("after the next tool"))
+            );
+            server.await.unwrap();
+        }
+    })
+    .await
+    .expect("a late receipt must resolve the original deferred stop");
+}
+
+#[tokio::test]
+async fn a_conflicting_deferred_stop_cannot_follow_a_different_goal() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let session_id = chat.id;
+        let goal = GoalId::new();
+        let lease = running_run(&chat).lease();
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let query = read_request(&mut stream).await;
+            let ServerResult::Goal(Some(mut view)) = running_goal(goal, session_id, 7) else {
+                unreachable!()
+            };
+            view.record.checkpoint.attempt = Some(GoalAttempt { item: 1, lease });
+            reply(&mut stream, &query, ServerResult::Goal(Some(view))).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(&request.action, ClientAction::GoalCommand(command)
+                if matches!(command.command, GoalUserCommand::StopAfterTool { target, .. }
+                    if target.id == goal)));
+            reply_result(&mut stream, &request, Err(goal_changed())).await;
+            let refresh = read_request(&mut stream).await;
+            assert!(
+                matches!(refresh.action, ClientAction::GetGoal { goal_id: Some(id), .. }
+                if id == goal)
+            );
+            reply(
+                &mut stream,
+                &refresh,
+                running_goal(GoalId::new(), session_id, 8),
+            )
+            .await;
+        });
+        let mut client = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        client.attached = Some(chat);
+        client.updates = updates;
+        client
+            .handle(Action::Goal {
+                session_id,
+                action: goal::Action::Change(
+                    Some(goal),
+                    goal::Change::StopAfterTool {
+                        lease,
+                        cancel: true,
+                    },
+                ),
+                draft: "/goal clear".into(),
+            })
+            .await
+            .unwrap();
+        assert!(client.pending.is_none());
+        assert!(matches!(received.recv().await, Some(Update::Error {
+            draft: Some(draft), ..
+        }) if draft == "/goal clear"));
+        server.await.unwrap();
+    })
+    .await
+    .expect("a different goal must leave the original draft available");
+}
+
 /// A running goal advances its revision at every attempt, so one can start
 /// between `/goal pause` reading the goal and the pause arriving. The pause
 /// or cancel then goes again, with the same command ID, to the goal it read,
@@ -1355,12 +1525,18 @@ async fn a_goal_stop_goes_again_to_the_same_goal_when_it_moved_on() {
                         query.action,
                         ClientAction::GetGoal { goal_id: Some(id), .. } if id == goal_id
                     ));
-                    reply(
-                        &mut stream,
-                        &query,
-                        running_goal(goal_id, session_id, revision + 1),
-                    )
-                    .await;
+                    // An immediate interrupt (including Ctrl+C) stays
+                    // immediate even if an attempt began during the read.
+                    let ServerResult::Goal(Some(mut current)) =
+                        running_goal(goal_id, session_id, revision + 1)
+                    else {
+                        unreachable!()
+                    };
+                    current.record.checkpoint.attempt = Some(GoalAttempt {
+                        item: 1,
+                        lease: stopped.lease(),
+                    });
+                    reply(&mut stream, &query, ServerResult::Goal(Some(current))).await;
                 }
                 let card = read_request(&mut stream).await;
                 assert!(matches!(
@@ -7242,6 +7418,68 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
 }
 
 #[tokio::test]
+async fn model_updates_have_their_own_reply_during_a_pending_receipt() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let read = read_request(&mut stream).await;
+            assert!(matches!(read.action, ClientAction::GetChatModels { session_id } if session_id == id));
+            let mut state = launch_chat_models(id, 3);
+            reply(&mut stream, &read, ServerResult::ChatModels(state.clone())).await;
+            let write = read_request(&mut stream).await;
+            let ClientAction::SetChatModels(change) = &write.action else {
+                panic!("expected a model update");
+            };
+            assert_eq!((change.session_id, change.expected_revision), (id, 3));
+            assert_eq!(change.change, ChatModelChange::Thinking(ReasoningLevel::Low));
+            state.preferences.revision = 4;
+            state.preferences.thinking = Some(ReasoningLevel::Low);
+            state.display.thinking = "low".into();
+            reply(&mut stream, &write, ServerResult::ChatModels(state)).await;
+        });
+        let mut worker = worker(paths);
+        let (tx, mut rx) = mpsc::channel(8);
+        worker.updates = tx;
+        worker.attached = Some(session);
+        let pause = CommandRequest::new(Command::RequestRunPause {
+            lease: RunLease { run_id: RunId::new(), epoch: 1 },
+        });
+        worker.pending = Some(Pending {
+            action: ClientAction::CancelTurn(Box::new(pause.clone())),
+            after: After::RunControl,
+        });
+        worker.handle(Action::ReadChatModels(id)).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::ChatModels {
+            state: Some(state), change: None, error: None, ..
+        }) if state.preferences.revision == 3));
+        let change = Action::SetChatModels(ChatModelUpdate {
+            session_id: id,
+            expected_revision: 3,
+            change: ChatModelChange::Thinking(ReasoningLevel::Low),
+        });
+        worker.handle(change).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::ChatModels {
+            state: Some(state), change: Some(ChatModelChange::Thinking(ReasoningLevel::Low)), error: None, ..
+        }) if state.preferences.revision == 4));
+        server.await.unwrap();
+        // Reads cannot cross into a different chat during a rebind.
+        worker.pending_attach = Some(SessionId::new());
+        worker.handle(Action::ReadChatModels(id)).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::ChatModels {
+            state: None, error: Some(_), ..
+        })));
+        assert!(matches!(worker.pending, Some(Pending {
+            action: ClientAction::CancelTurn(request),
+            after: After::RunControl,
+        }) if *request == pause));
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_once() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
@@ -8505,7 +8743,7 @@ async fn whole_images_are_read_in_chunks_and_made_ready_for_the_terminal() {
             panic!("expected an image that cannot be drawn");
         };
         assert_eq!(sha256, large.sha256);
-        assert_eq!(reason, "the image is larger than 4 MiB");
+        assert_eq!(reason, "the image is larger than 16 MiB");
         worker
             .handle(Action::FetchImage(refused.clone(), ImageProtocol::Kitty))
             .await
@@ -11406,4 +11644,390 @@ async fn restored_literals_skip_template_and_skill_lookup_on_send_and_requeue() 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_open_uses_the_original_socket_and_never_retries_a_lost_upload() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let mut app = worker(paths);
+        let (old, source) = session();
+        app.attached = Some(old);
+        let (tx, mut rx) = mpsc::channel(32);
+        app.updates = tx;
+        let expected = source.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let open = read_request(&mut stream).await;
+            let ClientAction::OpenAnonymous { request, source, .. } = &open.action else {
+                panic!("missing anonymous open")
+            };
+            assert_eq!(source.as_ref(), Some(&expected));
+            let Command::CreateSession { id, branch_id, environment: None, .. } = request.command else {
+                panic!("expected creation without a stored environment")
+            };
+            let (mut chat, mut branch) = session();
+            chat.id = id;
+            chat.root_id = id;
+            chat.active_branch = branch_id;
+            branch.id = branch_id;
+            branch.session_id = id;
+            reply(&mut stream, &open, ServerResult::Command(Box::new(CommandOutcome {
+                command_id: request.id, first_event: 1, last_event: 1,
+                result: CommandResult::Session(chat.clone()),
+            }))).await;
+            let bound = read_request(&mut stream).await;
+            assert!(matches!(bound.action, ClientAction::BindSession { session_id } if session_id == id));
+            reply(&mut stream, &bound, ServerResult::BoundSession { session: chat, ephemeral: true }).await;
+            answer_trust(&mut stream, id).await;
+            for _ in 0..6 {
+                let read = read_request(&mut stream).await;
+                let response = match &read.action {
+                    ClientAction::GetBranch { .. } => ServerResult::Branch(branch.clone()),
+                    ClientAction::ReadBranch { .. } => ServerResult::Nodes(Vec::new()),
+                    ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
+                    ClientAction::GetChatModels { .. } => ServerResult::ChatModels(launch_chat_models(id, 3)),
+                    ClientAction::GetSessionResources { .. } => ServerResult::SessionResources(Default::default()),
+                    ClientAction::GetQueuedInputs { .. } => ServerResult::QueuedInputs(Vec::new()),
+                    _ => panic!("unexpected read while opening anonymous chat"),
+                };
+                reply(&mut stream, &read, response).await;
+            }
+            let upload = read_request(&mut stream).await;
+            assert!(matches!(upload.action, ClientAction::StoreTextBlob { .. }));
+            drop(stream);
+            assert!(tokio::time::timeout(Duration::from_millis(150), listener.accept()).await.is_err());
+        });
+        app.handle(Action::Anonymous { cwd: "/".into(), source: Some(source) }).await.unwrap();
+        let id = app.anonymous.unwrap();
+        assert_eq!(app.private_scope, Some(id));
+        assert_eq!(app.attached.as_ref().unwrap().id, id);
+        assert!(matches!(rx.try_recv(), Ok(Update::AnonymousOpened(owner)) if owner == id));
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(
+            |update| matches!(update, Update::Attached { ephemeral: true, session, .. } if session.id == id)
+        ));
+        let upload = ClientAction::StoreTextBlob { base64: "Zml4dHVyZQ==".into() };
+        assert!(app.ask(upload.clone()).await.is_err());
+        assert!(app.client.is_none());
+        assert!(app.ask(upload).await.is_err());
+        assert!(app.ask(ClientAction::BindSession { session_id: id }).await.is_err());
+        assert!(app.pending.is_none() && app.pending_attach.is_none());
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_lost_open_cannot_replay_and_refusal_preserves_the_previous_binding() {
+    for refuse in [false, true] {
+        let (_directory, paths, listener) = fixture();
+        let (old, _) = session();
+        let mut app = worker(paths);
+        app.attached = Some(old.clone());
+        let (tx, mut rx) = mpsc::channel(4);
+        app.updates = tx;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let open = read_request(&mut stream).await;
+            assert!(matches!(
+                open.action,
+                ClientAction::OpenAnonymous { source: None, .. }
+            ));
+            if refuse {
+                reply_result(
+                    &mut stream,
+                    &open,
+                    Err(ProtocolError::new(ErrorCode::Conflict, "source changed")),
+                )
+                .await;
+            }
+        });
+        app.handle(Action::Anonymous {
+            cwd: "/".into(),
+            source: None,
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert!(app.pending.is_none() && app.pending_attach.is_none());
+        if refuse {
+            assert!(app.anonymous.is_none() && app.client.is_some());
+            assert_eq!(app.attached, Some(old));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Update::Error { draft: None, .. })
+            ));
+        } else {
+            assert!(app.anonymous.is_some() && app.client.is_none());
+            assert!(
+                app.ask(ClientAction::GetActiveRun { session_id: old.id })
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ssh_reconnect_binds_the_same_chat_and_preserves_uploads_and_receipts() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (_directory, mut paths, listener) = fixture();
+        paths.remote = true;
+        let (mut chat, branch) = session();
+        chat.cwd = "/remote-only/unavailable-here".into();
+        let mut worker = worker(paths);
+        assert!(worker.directory_ready(&mut chat).await);
+        worker.attached = Some(chat.clone());
+        let document = Attachment::text("notes.txt".into(), "test document".into());
+        let image_bytes = b"\x89PNG\r\n\x1a\nfixture";
+        let image = Attachment::image("local.png".into(), image_bytes.to_vec()).unwrap();
+        let prompt = UserPrompt::new("compare".into(), vec![document.clone(), image.clone()]);
+        worker.pending = Some(prompt_pending(chat.clone(), branch.clone(), &prompt, None, None, None).unwrap());
+        let server = tokio::spawn(async move {
+            let mut original = None;
+            for turn in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let bind = read_request(&mut stream).await;
+                assert!(matches!(bind.action, ClientAction::BindSession { session_id } if session_id == chat.id));
+                reply(&mut stream, &bind, ServerResult::BoundSession { session: chat.clone(), ephemeral: false }).await;
+                if turn == 0 {
+                    let text = read_request(&mut stream).await;
+                    assert!(matches!(&text.action, ClientAction::StoreTextBlob { base64 } if *base64 == base64::engine::general_purpose::STANDARD.encode("test document")));
+                    reply(&mut stream, &text, ServerResult::StoredBlob(document.item.source.clone())).await;
+                    let picture = read_request(&mut stream).await;
+                    assert!(matches!(&picture.action, ClientAction::StoreImageBlob { base64 } if *base64 == base64::engine::general_purpose::STANDARD.encode(image_bytes)));
+                    reply(&mut stream, &picture, ServerResult::StoredBlob(image.item.source.clone())).await;
+                }
+                let request = read_request(&mut stream).await;
+                let ClientAction::StartTurn(command) = &request.action else { panic!("expected one durable turn") };
+                if turn == 0 {
+                    original = Some(command.clone());
+                    continue;
+                }
+                assert_eq!(original.as_ref(), Some(command));
+                let Command::BeginTurn { id, .. } = command.command else { panic!("expected a begin turn") };
+                reply(&mut stream, &request, ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: command.id, first_event: 1, last_event: 2,
+                    result: CommandResult::Run(Run {
+                        id, session_id: chat.id, branch_id: branch.id, epoch: 1, state: RunState::Running,
+                        reason: None, pause_requested: false, pause_reason: None, final_response: None,
+                        attempt_started_at: None, model_retry: None,
+                    }),
+                }))).await;
+                // Drop the refresh after the receipt. The turn is no
+                // longer pending, even if the next read needs a reconnect.
+                let refresh = read_request(&mut stream).await;
+                assert!(matches!(refresh.action, ClientAction::GetSession { session_id } if session_id == chat.id));
+            }
+        });
+        // Each acknowledged file yields to the worker loop before the
+        // next upload. Lose the connection on the turn itself.
+        for _ in 0..2 {
+            assert!(matches!(worker.pending.as_ref().map(|p| &p.after), Some(After::Upload { .. })));
+            worker.finish_pending().await.unwrap();
+            assert!(worker.link.connection().is_none());
+        }
+        assert!(matches!(worker.pending.as_ref().map(|p| &p.after), Some(After::Submit { .. })));
+        worker.finish_pending().await.unwrap();
+        assert!(worker.link.connection().is_some());
+        assert!(worker.pending.is_some());
+        while worker.link.hold().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let dropped = worker.finish_pending().await.unwrap_err();
+        assert!(worker.is_outage(&dropped));
+        assert!(worker.pending.is_none());
+        assert!(worker.link.connection().is_none());
+        assert!(worker.run.is_some());
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn ssh_rejects_local_environment_capture() {
+    let (_directory, mut paths, _listener) = fixture();
+    paths.remote = true;
+    let mut worker = worker(paths);
+    let (updates, mut received) = mpsc::channel(8);
+    worker.updates = updates;
+    let (chat, _) = session();
+    for action in [
+        Action::Anonymous {
+            cwd: worker.paths.state.clone(),
+            source: None,
+        },
+        Action::New {
+            cwd: worker.paths.state.clone(),
+            prompt: None,
+        },
+        Action::RefreshEnvironment(chat.id),
+        Action::ShowEnvironment(chat.id),
+        Action::Move {
+            session_id: chat.id,
+            revision: chat.metadata_revision,
+            path: worker.paths.state.clone(),
+            draft: "/move".into(),
+        },
+    ] {
+        worker.handle(action).await.unwrap();
+        assert!(matches!(received.try_recv(), Ok(Update::Error { .. })));
+    }
+    assert!(!worker.paths.state.join("environments").exists());
+    assert!(worker.client.is_none());
+}
+
+#[tokio::test]
+async fn ssh_retries_the_picker_even_before_a_chat_is_attached() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, mut paths, listener) = fixture();
+        paths.remote = true;
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let mut first = BufReader::new(first);
+            assert!(matches!(
+                read_request(&mut first).await.action,
+                ClientAction::ListSessionPage { .. }
+            ));
+            drop(first);
+            let (second, _) = listener.accept().await.unwrap();
+            let mut second = BufReader::new(second);
+            let query = read_request(&mut second).await;
+            assert!(matches!(query.action, ClientAction::ListSessionPage { .. }));
+            reply(&mut second, &query, ServerResult::Sessions(Vec::new())).await;
+        });
+        let mut worker = worker(paths);
+        let error = worker.picker().await.unwrap_err();
+        assert!(worker.connection_failed(&error).await);
+        assert!(worker.link.retry_picker);
+        while worker.link.hold().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        worker.refresh().await.unwrap();
+        assert!(!worker.link.retry_picker);
+        assert!(worker.link.connection().is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn fresh_only_defers_a_blank_local_launch_without_an_explicit_identity() {
+    let mode = |ephemeral, initial_prompt| LaunchMode::New {
+        ephemeral,
+        cwd: "/".into(),
+        initial_prompt,
+    };
+    let setup = PreparedSetup::default();
+    assert!(
+        fresh::State::launch(&mode(false, None), &setup, false)
+            .id
+            .is_some()
+    );
+    for other in [
+        mode(true, None),
+        mode(false, Some(UserPrompt::from("hello"))),
+        LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        },
+        LaunchMode::Continue {
+            cwd: "/".into(),
+            initial_prompt: None,
+        },
+    ] {
+        assert!(fresh::State::launch(&other, &setup, false).id.is_none());
+    }
+    for explicit in [
+        PreparedSetup {
+            initial_id: Some(SessionId::new()),
+            ..Default::default()
+        },
+        PreparedSetup {
+            name: Some("named".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            fresh::State::launch(&mode(false, None), &explicit, false)
+                .id
+                .is_none()
+        );
+    }
+    assert!(
+        fresh::State::launch(&mode(false, None), &setup, true)
+            .id
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn fresh_launch_opens_in_memory_and_first_save_uses_a_different_connection() {
+    tokio::time::timeout(Duration::from_secs(5),async {
+        let (_dir,paths,listener)=fixture();
+        let mode=LaunchMode::New{ephemeral:false,cwd:"/".into(),initial_prompt:None};
+        let (_actions,receiver)=mpsc::channel(4);
+        let (updates,_rx)=mpsc::channel(8);
+        let client=tokio::spawn(work(paths.clone(),Launch{mode,setup:Default::default(),warnings:Vec::new()},receiver,updates));
+        let mut stream=BufReader::new(listener.accept().await.unwrap().0);
+        let open=read_request(&mut stream).await;
+        let ClientAction::OpenEphemeral{request,..}=open.action else {panic!("expected an in-memory launch")};
+        let Command::CreateSession{id,environment:None,..}=request.command else {panic!("expected no environment file")};
+        client.abort();
+        let _=client.await;
+        let mut app=worker(paths);
+        let (mut preview,mut branch)=session();
+        preview.id=id;
+        preview.root_id=id;
+        branch.session_id=id;
+        app.fresh.id=Some(id);
+        app.private_scope=Some(id);
+        app.attached=Some(preview);
+        app.branch=Some(branch);
+        app.client=Some(connect(&app.paths).await.unwrap());
+        let _original=listener.accept().await.unwrap();
+        let target=SessionId::new();
+        let save=app.handle(Action::SaveFirst{draft:id,target});
+        let read=async {
+            let mut durable=BufReader::new(listener.accept().await.unwrap().0);
+            let save=read_request(&mut durable).await;
+            assert!(matches!(save.action,ClientAction::Execute(command)
+                if matches!(command.command,Command::CreateSession{id,environment:Some(_),..} if id==target)));
+        };
+        tokio::select! {
+            () = read => {}
+            result=save => panic!("first save ended before receipt: {result:?}")
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn fresh_first_ready_waits_for_model_settings_on_the_saved_revision() {
+    tokio::time::timeout(Duration::from_secs(5),async {
+        let (_dir,paths,listener)=fixture();
+        let mut app=worker(paths);
+        let (updates,mut rx)=mpsc::channel(8);
+        app.updates=updates;
+        let id=SessionId::new();
+        app.fresh.target=Some(id);
+        app.fresh.changes.push(ChatModelChange::Context(Some(262_144)));
+        app.chat_model_state=Some(Box::new(launch_chat_models(id,7)));
+        let server=tokio::spawn(async move{
+            let mut stream=BufReader::new(listener.accept().await.unwrap().0);
+            let change=read_request(&mut stream).await;
+            assert!(matches!(change.action,ClientAction::SetChatModels(ChatModelUpdate{session_id,expected_revision:7,change:ChatModelChange::Context(Some(262_144))}) if session_id==id));
+            reply(&mut stream,&change,ServerResult::ChatModels(launch_chat_models(id,8))).await;
+            let refresh=read_request(&mut stream).await;
+            assert!(matches!(refresh.action,ClientAction::GetChatModels{session_id} if session_id==id));
+            reply(&mut stream,&refresh,ServerResult::ChatModels(launch_chat_models(id,8))).await;
+        });
+        app.finish_first(id,true).await.unwrap();
+        server.await.unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Update::ChatModels{state:Some(state),..}) if state.preferences.revision==8));
+        assert!(matches!(rx.try_recv(),Ok(Update::FirstReady(target)) if target==id));
+        assert!(app.finish_first(id,false).await.is_err());
+        assert!(rx.try_recv().is_err());
+    }).await.unwrap();
 }

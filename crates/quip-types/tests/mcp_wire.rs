@@ -44,8 +44,8 @@ fn the_mcp_controls_bump_the_local_protocol() {
     // selections and the environment pause cause, 12, for system sections
     // stored as blobs and for reads of the nodes after a shown one, the
     // picker's cards and the chat `quip continue` opens, and 13, for explicit
-    // local 1M windows, keep them.
-    assert_eq!(PROTOCOL_VERSION, 13);
+    // local 1M windows, and 14, for anonymous chats, keep them.
+    assert_eq!(PROTOCOL_VERSION, 14);
 }
 
 #[test]

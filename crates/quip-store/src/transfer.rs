@@ -212,7 +212,7 @@ fn valid_digest(digest: &str) -> bool {
 
 /// Call `visit` for each attachment a payload references. Embedded JSON values,
 /// such as tool arguments and opaque imported records, are never interpreted.
-fn payload_blobs(
+pub(super) fn payload_blobs(
     payload: &NodePayload,
     mut visit: impl FnMut(&BlobRef) -> Result<()>,
 ) -> Result<()> {

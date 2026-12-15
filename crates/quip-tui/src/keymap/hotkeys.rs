@@ -34,7 +34,12 @@ impl Keymap {
     }
 
     /// The upstream 1.8.0 tables in their original order and spelling.
+    #[cfg(test)]
     pub(super) fn upstream_hotkeys(&self) -> String {
+        self.shortcut_tables("Clear editor (first) / exit (second)")
+    }
+
+    fn shortcut_tables(&self, clear: &str) -> String {
         let mut out = String::new();
         self.table(
             &mut out,
@@ -85,7 +90,7 @@ impl Keymap {
                 (&[TuiInputTab], "Path completion / accept autocomplete"),
                 (&[TuiSelectCancel], "Cancel autocomplete"),
                 (&[AppInterrupt], "Abort streaming or running bash command"),
-                (&[AppClear], "Clear editor (first) / exit (second)"),
+                (&[AppClear], clear),
                 (&[AppExit], "Exit (when editor is empty)"),
                 (&[AppSuspend], "Suspend to background"),
                 (&[AppThinkingCycle], "Cycle thinking level"),
@@ -114,7 +119,9 @@ impl Keymap {
     }
 
     pub(crate) fn hotkeys(&self, fullscreen: bool) -> String {
-        let mut out = self.upstream_hotkeys();
+        let mut out =
+            self.shortcut_tables("Clear draft or pause goal. Press twice to pause and exit.");
+        out.push_str("\n| `/close` | Exit and leave saved work running |");
         write!(
             out,
             "\n| {} | Inspect items: {}/{} select one, {}/Space show more of it, {} leaves |",

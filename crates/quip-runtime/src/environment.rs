@@ -240,6 +240,28 @@ impl EnvironmentStore {
         }
     }
 
+    /// Start an anonymous chat with an inline environment. Pass the exact
+    /// active branch only when the user chose to carry its history over.
+    pub fn create_anonymous(
+        state: &Path,
+        cwd: &Path,
+        creation: SessionCreation,
+        source: Option<quip_types::Branch>,
+    ) -> Result<ClientAction> {
+        let ClientAction::OpenEphemeral {
+            request,
+            environment,
+        } = Self::create_session_with(state, cwd, true, creation)?
+        else {
+            unreachable!("inline environment requested")
+        };
+        Ok(ClientAction::OpenAnonymous {
+            request,
+            environment,
+            source,
+        })
+    }
+
     /// Drop the fresh, unbound snapshot after a definite refusal of a first
     /// create request. After any unanswered attempt it may already be bound.
     pub fn discard_refused_creation(

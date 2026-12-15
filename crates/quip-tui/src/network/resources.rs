@@ -147,6 +147,9 @@ impl Worker {
         self.attached
             .as_ref()
             .filter(|session| session.id == session_id)?;
+        if self.anonymous == Some(session_id) {
+            return Some(Route::Worker);
+        }
         if self.private_scope != Some(session_id) {
             return Some(Route::Side(None));
         }

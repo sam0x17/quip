@@ -23,7 +23,8 @@ use quip_types::{
     AgentFileAccess, AgentPermissions, Run, RunState, SessionId, fuzzy::fuzzy_filter,
 };
 use ratatui::text::{Line, Span};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::{mpsc, oneshot, oneshot::error::TryRecvError};
 
 const VISIBLE_ITEMS: usize = 10;
 const TITLE: &str = "Agent Permissions";
@@ -32,8 +33,7 @@ const CONTEXT: &str = "Changes apply at the next tool call, including in running
 #[derive(Default)]
 pub(super) struct Permissions {
     pub(super) selector: Option<Selector>,
-    /// The write in flight: the preset's name and what it reports.
-    pending: Option<(String, oneshot::Receiver<Result<PermissionsSaved, String>>)>,
+    pending: Option<PendingSave>,
     /// The saved permissions the chat's extension commands were listed
     /// under. Extensions need full permissions, so a change lists them again.
     listed_under: Option<AgentPermissions>,
@@ -50,6 +50,29 @@ pub(super) struct Permissions {
     /// The warning that opening the chat added to the transcript, which a
     /// change to full permissions removes.
     warning: Option<String>,
+}
+
+struct PendingSave {
+    name: &'static str,
+    /// The latest preset the writer has yet to start. Only taking a preset
+    /// or reporting completion holds this lock, never the settings write.
+    next: Arc<Mutex<Option<AgentPermissions>>>,
+    result: oneshot::Receiver<Result<PermissionsSaved, String>>,
+}
+
+impl PendingSave {
+    fn replace(&mut self, name: &'static str, permissions: AgentPermissions) -> bool {
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        // The writer sends its final result under this same lock. Even if
+        // the draw tick hasn't collected it yet, a new request then needs
+        // its own writer.
+        if !matches!(self.result.try_recv(), Err(TryRecvError::Empty)) {
+            return false;
+        }
+        *next = Some(permissions);
+        self.name = name;
+        true
+    }
 }
 
 /// The settings file's device, inode, size and timestamps, as the daemon's
@@ -367,20 +390,39 @@ impl App {
             self.status = "Global settings are unavailable.".into();
             return;
         };
-        if self.permissions.pending.is_some() {
-            self.status = "Agent permissions are still being saved.".into();
+        if let Some(pending) = &mut self.permissions.pending
+            && pending.replace(name, permissions)
+        {
+            self.status = format!("Saving agent permissions... Requested {name}.");
             return;
         }
-        let (sender, receiver) = oneshot::channel();
+        let next = Arc::new(Mutex::new(Some(permissions)));
+        let queued = Arc::clone(&next);
+        let (sender, result) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let _ = sender.send(source.set_agent_permissions(&paths, permissions));
+            // Drain changes here, even if the terminal closes before its
+            // next draw. A failed write must not discard a later revocation.
+            let mut slot = queued.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(choice) = slot.take() {
+                drop(slot);
+                let saved = source.set_agent_permissions(&paths, choice);
+                slot = queued.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    let _ = sender.send(saved);
+                    return;
+                }
+            }
         });
-        self.permissions.pending = Some((name.to_owned(), receiver));
+        self.permissions.pending = Some(PendingSave { name, next, result });
         self.status = "Saving agent permissions...".into();
     }
 
+    pub(super) fn saving_permissions(&self) -> bool {
+        self.permissions.pending.is_some()
+    }
+
     pub(super) fn permissions_pending(&self) -> bool {
-        self.permissions.pending.is_some() || self.permissions.check
+        self.saving_permissions() || self.permissions.check
     }
 
     /// Notes the permissions the worker lists a chat's extension commands
@@ -463,7 +505,7 @@ impl App {
     pub(super) fn relisting_extension_commands(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         self.check_saved_permissions(actions);
         let session = self.session.as_ref().map(|session| session.id);
-        session.is_some() && self.permissions.relisting == session
+        session.is_some() && (self.permissions.check || self.permissions.relisting == session)
     }
 
     /// The chat's commands arrived, listed under the permissions in force.
@@ -497,12 +539,15 @@ impl App {
         self.permissions.check = false;
         if now != self.permissions.listed_under
             && let Some(session) = &self.session
-            && actions
-                .try_send(Action::RefreshExtensionCommands(session.id))
-                .is_ok()
         {
-            self.permissions.listed_under = now;
-            self.permissions.relisting = Some(session.id);
+            match actions.try_send(Action::RefreshExtensionCommands(session.id)) {
+                Ok(()) => {
+                    self.permissions.listed_under = now;
+                    self.permissions.relisting = Some(session.id);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => self.permissions.check = true,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
     }
 
@@ -522,23 +567,22 @@ impl App {
     /// screen. A check or a write that changes the permissions lists the
     /// extension commands again.
     pub(super) fn poll_permissions(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        use oneshot::error::TryRecvError;
         let checked = self.permissions.check && self.check_saved_permissions(actions);
-        let Some((name, receiver)) = &mut self.permissions.pending else {
+        let Some(pending) = &mut self.permissions.pending else {
             return checked;
         };
-        let result = match receiver.try_recv() {
+        let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return checked,
             Err(TryRecvError::Closed) => {
                 Err("Saving agent permissions stopped. Check them with /permissions.".into())
             }
         };
-        let name = std::mem::take(name);
+        let name = pending.name;
         self.permissions.pending = None;
         self.status = match result {
             Ok(saved) => {
-                let permissions = AgentPermissions::preset(&name);
+                let permissions = AgentPermissions::preset(name);
                 self.relist_extension_commands(actions, permissions);
                 if permissions == Some(AgentPermissions::FULL) && saved.problem.is_none() {
                     self.permissions_now_full();
@@ -559,7 +603,11 @@ impl App {
                     format!("Agent permissions: {name}. {}", notes.join(" "))
                 }
             }
-            Err(error) => safe_text(&error),
+            Err(error) => {
+                // An earlier preset may have landed before this one failed.
+                self.check_saved_permissions(actions);
+                safe_text(&error)
+            }
         };
         true
     }

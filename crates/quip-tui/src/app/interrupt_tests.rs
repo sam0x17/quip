@@ -505,6 +505,8 @@ fn automatic_and_explicit_restore_keep_literal_messages_out_of_command_dispatch(
             "/debug",
             "/goal resume",
             "/quit",
+            "/close",
+            "/anon",
             "/skill:review",
         ] {
             let mut app = attached();

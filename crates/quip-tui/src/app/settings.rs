@@ -5,6 +5,8 @@ pub(super) mod immediate;
 mod info;
 mod levels;
 mod prompt;
+mod tabs;
+use tabs::Tab;
 mod theme;
 mod thinking;
 
@@ -76,6 +78,7 @@ pub(super) enum Effect {
     /// The custom prompt is too long for the inline editor: open it in the
     /// external editor, or read-only without one.
     EditPrompt,
+    InspectPrompt,
 }
 
 /// The rows of the main page, in order. Code finds a row by what it is,
@@ -93,6 +96,9 @@ enum MainRow {
     Backend,
     Lightpanda,
     Prompt,
+    InspectPrompt,
+    AdvertisedSkills,
+    RefreshPrompt,
     SkillDiscovery,
     CodexSkills,
     ClaudeSkills,
@@ -107,6 +113,7 @@ enum MainRow {
     Interface,
     Agents,
     McpServers,
+    Gent,
     Extensions,
     AutoUpdate,
     /// `[retry] enabled`, a checkbox.
@@ -115,7 +122,7 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 28] = [
+const MAIN_ROWS: [MainRow; 29] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
@@ -139,6 +146,7 @@ const MAIN_ROWS: [MainRow; 28] = [
     MainRow::Interface,
     MainRow::Agents,
     MainRow::McpServers,
+    MainRow::Gent,
     MainRow::Extensions,
     MainRow::AutoUpdate,
     MainRow::AutoRetry,
@@ -263,6 +271,9 @@ impl AppearanceRow {
 }
 
 pub(super) struct Modal {
+    tab: Tab,
+    tab_hits: Vec<(usize, std::ops::Range<usize>, Tab)>,
+    inspection: tabs::Inspection,
     path: PathBuf,
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
@@ -428,6 +439,9 @@ impl Modal {
                 ..Live::default()
             },
             selected: 0,
+            tab: Tab::All,
+            tab_hits: Vec::new(),
+            inspection: tabs::Inspection::default(),
             main_selection: 0,
             agents_selection: 0,
             context_selection: 0,
@@ -504,8 +518,15 @@ impl Modal {
     /// hardware probe rows only with a managed engine that reports them.
     fn main_rows(&self) -> Vec<MainRow> {
         let managed = self.draft.managed_omlx.is_some();
-        MAIN_ROWS
+        let inspect = [
+            MainRow::InspectPrompt,
+            MainRow::AdvertisedSkills,
+            MainRow::RefreshPrompt,
+        ];
+        inspect
             .into_iter()
+            .filter(|_| self.tab == Tab::Prompt)
+            .chain(MAIN_ROWS.into_iter().filter(|row| self.tab.includes(*row)))
             .filter(|row| match row {
                 MainRow::Memory => managed && self.memory.is_some(),
                 MainRow::Probe => managed && self.hardware_probe.is_some(),
@@ -653,12 +674,12 @@ impl Modal {
     pub(super) fn polling(&self, attached: bool) -> bool {
         self.pending()
             || self.gpus.as_ref().is_some_and(gpus::Panel::reading)
-            || attached && self.refreshing()
+            || attached && (self.refreshing() || self.inspection.pending())
     }
 
     /// Did the save, inventory read or daemon profile change the panel?
     pub(super) fn progress_changed(&mut self) -> bool {
-        let refreshed = self.poll_profile();
+        let refreshed = self.poll_profile() | self.inspection.poll();
         let inventory = self.poll_gpus();
         let progressed = self.result.as_mut().is_some_and(|save| {
             if save.progress.has_changed().unwrap_or(false) {
@@ -863,6 +884,12 @@ impl Modal {
             }
             return Effect::Stay;
         }
+        if matches!(self.mode, Mode::Main)
+            && action.is_none()
+            && let Some(tab) = self.tab.pressed(keymap, &key)
+        {
+            return self.switch_tab(tab);
+        }
         if let Some(direction @ (TuiSelectUp | TuiSelectDown)) = action {
             return self.wheel(direction == TuiSelectDown);
         }
@@ -919,6 +946,7 @@ impl Modal {
             let toggle = match (&self.mode, self.selected) {
                 (Mode::Main, row) => match self.main_rows()[row] {
                     MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
+                    MainRow::Gent => Some(&mut self.draft.gent_enabled),
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
                     MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
                     MainRow::ClaudeSkills => Some(&mut self.draft.claude_skills),
@@ -988,6 +1016,9 @@ impl Modal {
                     "Enable Lightpanda web search and browsing",
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
+                MainRow::InspectPrompt => return self.open_inspection(false),
+                MainRow::AdvertisedSkills => return self.open_inspection(true),
+                MainRow::RefreshPrompt => return Effect::InspectPrompt,
                 MainRow::Prompt if self.long_prompt() => return Effect::EditPrompt,
                 MainRow::Prompt => self.edit(Field::Prompt),
                 MainRow::SkillDirectories => self.edit(Field::Directories),
@@ -1002,7 +1033,8 @@ impl Modal {
                 MainRow::Save => self.save(),
                 MainRow::Close => return Effect::Close,
                 // Checkboxes change above.
-                MainRow::SkillDiscovery
+                MainRow::Gent
+                | MainRow::SkillDiscovery
                 | MainRow::CodexSkills
                 | MainRow::ClaudeSkills
                 | MainRow::UserSkills
@@ -1618,6 +1650,9 @@ impl Modal {
             "requires managed oMLX"
         };
         match row {
+            MainRow::InspectPrompt => self.inspection.label(false),
+            MainRow::AdvertisedSkills => self.inspection.label(true),
+            MainRow::RefreshPrompt => "Refresh prompt and skill counts".into(),
             MainRow::Model if self.draft.managed_omlx.is_some() => {
                 let name = self
                     .models
@@ -1719,6 +1754,7 @@ impl Modal {
             MainRow::Appearance => "Appearance".into(),
             MainRow::Interface => "Terminal interface".into(),
             MainRow::Agents => agents::Page::Permissions.title().into(),
+            MainRow::Gent => checkbox("Gent MCP", self.draft.gent_enabled),
             MainRow::McpServers => info::Page::McpServers.row(&self.overview),
             MainRow::Extensions => info::Page::Extensions.row(&self.overview),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
@@ -1746,7 +1782,11 @@ impl Modal {
                     "Quip settings (unsaved changes)"
                 }
                 .into(),
-                context: vec![self.path.to_string_lossy().into_owned()],
+                context: match self.tab {
+                    Tab::All => vec![self.path.to_string_lossy().into_owned()],
+                    Tab::Prompt => self.inspection.context(),
+                    _ => Vec::new(),
+                },
                 options: self.main_options(),
                 note: None,
             },
@@ -1949,6 +1989,7 @@ impl Modal {
             format!("space/{confirm}")
         };
         self.hit_rows.clear();
+        self.tab_hits.clear();
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
         if let Some(save) = &self.result {
@@ -1997,6 +2038,9 @@ impl Modal {
                         width,
                         accent.add_modifier(Modifier::BOLD),
                     );
+                    if matches!(self.mode, Mode::Main) {
+                        self.tab_hits = self.tab.render(&mut rows, width, accent, muted, keys);
+                    }
                     for line in &context {
                         push_text(&mut rows, line, " ", width, muted);
                     }
@@ -2233,6 +2277,7 @@ impl Draft {
         refresh!(
             model_alias,
             lightpanda,
+            gent_enabled,
             auto_update,
             external_inference_slots,
             gpus,
@@ -2637,6 +2682,13 @@ impl super::App {
                 self.open_probe_plan(actions);
             }
             Effect::Change { setting, previous } => self.change_preference(setting, previous),
+            Effect::InspectPrompt => {
+                if let Some(modal) = &mut self.settings {
+                    modal
+                        .inspection
+                        .read(self.session.as_ref().map(|s| s.id), actions);
+                }
+            }
             Effect::OpenLevels => {
                 let state = self.models.state();
                 if let Some(modal) = &mut self.settings {
@@ -2870,6 +2922,7 @@ mod tests {
         let host = Host {
             initial: Draft {
                 model_alias: Some("local-qwen4".into()),
+                gent_enabled: true,
                 system_prompt: "one\tline".into(),
                 skills_enabled: true,
                 codex_skills: true,
@@ -2954,23 +3007,101 @@ mod tests {
     }
 
     #[test]
+    fn tabs_preserve_drafts_and_show_only_the_skills_in_the_request() {
+        let (_, mut modal) = fixture(false);
+        assert_eq!(modal.key(key(KeyCode::Tab)), Effect::Stay);
+        assert_eq!(modal.tab, Tab::Model);
+        assert_eq!(modal.key(key(KeyCode::Right)), Effect::InspectPrompt);
+        assert_eq!(modal.tab, Tab::Prompt);
+        let (tx, mut receiver) = tokio::sync::mpsc::channel(1);
+        let id = quip_types::SessionId::new();
+        modal.inspection.read(Some(id), &tx);
+        let super::super::Action::InspectPrompt { session_id, reply } =
+            receiver.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(session_id, id);
+        reply
+            .send(Ok(quip_types::PromptInspection {
+                model: "local".into(),
+                source: "Latest request".into(),
+                prompt: "A measured instruction".into(),
+                prompt_bytes: 22,
+                skills: vec!["build".into(), "review".into()],
+                tokens: Some(432),
+                skill_tokens: Some(64),
+                token_note: "Includes role formatting.".into(),
+            }))
+            .unwrap();
+        assert!(modal.progress_changed());
+        let content = screen(&mut modal, 100, 32).join("\n");
+        assert!(content.contains("432 tokens"), "{content}");
+        assert!(content.contains("Advertised skills (2) · 64 tokens"));
+        modal.key(key(KeyCode::Enter));
+        assert!(
+            screen(&mut modal, 100, 32)
+                .join("\n")
+                .contains("A measured instruction")
+        );
+        modal.key(key(KeyCode::Esc));
+        select_row(&mut modal, MainRow::AdvertisedSkills);
+        let list = screen(&mut modal, 100, 32).join("\n");
+        assert!(
+            list.contains("1. build") && list.contains("2. review"),
+            "{list}"
+        );
+        modal.key(key(KeyCode::Esc));
+        let enabled = modal.draft.skills_enabled;
+        select_row(&mut modal, MainRow::SkillDiscovery);
+        modal.key(key(KeyCode::Right));
+        assert_eq!(modal.tab, Tab::Tools);
+        select_row(&mut modal, MainRow::Gent);
+        assert!(!modal.draft.gent_enabled);
+        assert_eq!(modal.key(key(KeyCode::Left)), Effect::InspectPrompt);
+        assert_ne!(modal.draft.skills_enabled, enabled);
+        assert!(!modal.draft.gent_enabled);
+    }
+
+    #[test]
+    fn prompt_tab_clicks_report_a_missing_request_without_an_estimate() {
+        let (_, mut modal) = fixture(false);
+        let lines = screen(&mut modal, 100, 32);
+        let x = lines[2].find("Prompt & skills").unwrap();
+        assert_eq!(modal.click_at(x as u16, 2), Effect::InspectPrompt);
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        modal.inspection.read(None, &tx);
+        let content = screen(&mut modal, 60, 26).join("\n");
+        assert!(
+            content.contains("Send a message first") && !content.contains("0 tokens"),
+            "{content}"
+        );
+        assert!(
+            screen(&mut modal, 32, 20)
+                .iter()
+                .any(|line| line.contains("[Prompt & skills]"))
+        );
+    }
+
+    #[test]
     fn settings_separates_rows_and_preserves_the_external_alias() {
         let (host, mut modal) = fixture(false);
-        let (rows, cursor) = modal.rows(100, 32, Style::default(), Style::default());
+        let (rows, cursor) = modal.rows(100, 34, Style::default(), Style::default());
         assert!(cursor.is_none());
         let text = rows
             .into_iter()
             .map(|line| line.to_string())
             .collect::<Vec<_>>();
         assert_eq!(text[1], " Quip settings");
-        assert_eq!(text[2], " /quip-test-config/settings.toml");
-        assert!(text[4].starts_with(" ▸ External model") && text[4].ends_with("local-qwen4"));
-        assert_eq!(text[5], "");
-        assert!(text[6].contains("Separate model instances"));
+        assert!(text[2].contains("[All]") && text[2].contains("Prompt & skills"));
+        assert_eq!(text[3], " /quip-test-config/settings.toml");
+        assert!(text[5].starts_with(" ▸ External model") && text[5].ends_with("local-qwen4"));
+        assert_eq!(text[6], "");
+        assert!(text[7].contains("Separate model instances"));
         assert!(text.iter().any(|row| row.contains("[✔]  Codex skills")));
         let skills: Vec<_> = text
             .iter()
-            .filter(|row| row.contains(" skills"))
+            .filter(|row| row.contains(" skills") && row.contains("✔"))
             .map(|row| row.trim_start_matches([' ', '▸']).trim_end())
             .collect();
         assert_eq!(
@@ -3178,6 +3309,16 @@ mod tests {
         assert!(modal.draft.claude_skills && modal.draft.skills_enabled);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+    }
+
+    #[test]
+    fn gent_can_be_toggled_with_enter_and_space() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::Gent);
+        assert_eq!(option(&modal, MainRow::Gent), "[ ]  Gent MCP");
+        assert!(!modal.draft.gent_enabled);
+        modal.key(key(KeyCode::Char(' ')));
+        assert!(modal.draft.gent_enabled);
     }
 
     #[test]
@@ -4579,6 +4720,7 @@ mod tests {
                 "Terminal interface",
                 "Agent permissions and coordination",
                 "MCP servers: 1 of 2 enabled",
+                "[✔]  Gent MCP",
                 "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
                 "[ ]  Automatic model retry",

@@ -18,7 +18,6 @@ use crate::{
 use crossterm::event::KeyEvent;
 use quip_types::{QueuedInputKind, SessionId};
 use ratatui::text::Line;
-use std::time::Instant;
 use tokio::sync::mpsc;
 
 pub(super) struct Prompt {
@@ -187,14 +186,19 @@ impl App {
         clear: bool,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
+        if clear
+            && self
+                .directory_prompt
+                .as_ref()
+                .is_some_and(|prompt| !prompt.question.startup)
+            && self.clear_dialog(actions)
+        {
+            return true;
+        }
         let Some(prompt) = self.directory_prompt.as_mut() else {
             return false;
         };
         let startup = prompt.question.startup;
-        // In a chat, a second Ctrl+C quits, as it does in the import question.
-        if clear && !startup && self.input.press_clear(Instant::now()) {
-            return true;
-        }
         match prompt.selector.key_with(key, &self.keymap) {
             SelectorKey::Confirm => match prompt.selector.selected_index() {
                 0 => self.answer_directory(DirectoryChoice::Continue, actions),

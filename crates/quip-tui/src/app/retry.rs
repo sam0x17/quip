@@ -135,7 +135,7 @@ impl App {
             return;
         }
         if !preview.text.trim().is_empty() {
-            self.transcript.add_notice(preview.text.clone(), false);
+            self.transcript.interrupted_preview(&preview.text);
         }
         self.transcript.add_error(
             "Error: Reply interrupted by a daemon restart. The preview was not saved.".into(),

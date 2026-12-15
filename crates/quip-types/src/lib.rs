@@ -126,7 +126,11 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// protocol answers an unknown command with `invalid_request`. A client
 /// can show [`models::older_service_state`] for an unknown install request,
 /// and an older client ignores the new probe field in engine status.
-pub const PROTOCOL_VERSION: u32 = 13;
+///
+/// Version 14 adds acknowledged attachment parts, prompt inspection and
+/// anonymous chats owned by one connection. Earlier daemons cannot provide
+/// the same privacy or cancellation guarantees.
+pub const PROTOCOL_VERSION: u32 = 14;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

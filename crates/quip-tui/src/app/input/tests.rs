@@ -1,7 +1,9 @@
 //! Dispatch through the same action IDs, keys and ordered matches that the client loads.
 
 use super::*;
-use crate::app::tests::{attached, fullscreen_chat, key, redraw, running, screen};
+use crate::app::tests::{
+    attached, fullscreen_chat, key, prime_patch_subscription, redraw, running, screen,
+};
 use crate::keymap::Platform;
 use crossterm::event::Event;
 
@@ -764,7 +766,7 @@ fn rename_before_attachment_leaves_the_draft_in_place() {
 }
 
 #[test]
-fn clear_pauses_a_working_goal_once_without_clearing_or_exiting() {
+fn double_clear_pauses_the_goal_once_and_exits_only_after_its_receipt() {
     use quip_types::GoalStatusKind::{Running, Waiting};
     for (state, press) in [(Running, ctrl('c')), (Waiting, function(2))] {
         let mut app = goal_chat(state);
@@ -774,16 +776,21 @@ fn clear_pauses_a_working_goal_once_without_clearing_or_exiting() {
         }
         app.editor.set_text("unfinished draft").unwrap();
         let (tx, mut rx) = mpsc::channel(4);
-        for _ in 0..2 {
-            assert!(!app.key(press, &tx));
-            assert!(app.input.close_hint_until.is_none());
-            assert_eq!(app.editor.text(), "unfinished draft");
-        }
+        let shown = app.displayed_goal_id().unwrap();
+        assert!(!app.key(press, &tx));
+        assert!(app.input.close_hint_until.is_some());
         assert!(matches!(rx.try_recv(), Ok(Action::Goal {
             session_id,
-            action: crate::goal::Action::Change(_, crate::goal::Change::Pause),
+            action: crate::goal::Action::Change(Some(id), crate::goal::Change::Pause),
             ..
-        }) if session_id == app.session.as_ref().unwrap().id));
+        }) if session_id == app.session.as_ref().unwrap().id && id == shown));
+        assert!(!app.key(press, &tx));
+        assert!(app.input.close_hint_until.is_none());
+        assert_eq!(app.editor.text(), "unfinished draft");
+        assert!(app.worker_update(
+            crate::network::Update::GoalNotice("Goal paused.".into()),
+            &tx
+        ));
         assert!(rx.try_recv().is_err());
     }
 }
@@ -867,6 +874,7 @@ fn goal_controls_do_not_confuse_a_blocked_goal_with_a_standalone_run() {
         ("/goal resume", "resume"),
         ("/goal pause", "pause"),
         ("/goal cancel", "cancel"),
+        ("/goal clear", "cancel"),
     ] {
         app.pending = false;
         app.editor.set_text(text).unwrap();
@@ -896,6 +904,91 @@ fn goal_controls_do_not_confuse_a_blocked_goal_with_a_standalone_run() {
     assert!(matches!(rx.try_recv(), Ok(Action::Goal {
         action: GoalAction::Change(Some(id), Change::Cancel), ..
     }) if id == explicit));
+}
+
+#[test]
+fn goal_clear_during_thinking_only_cancels_the_displayed_goal() {
+    use crate::{
+        goal::{Action as GoalAction, Change},
+        network::Update,
+    };
+    use quip_types::{GoalStatusKind, TurnPhase, TurnPreview};
+    for (pending, advanced) in [(false, false), (true, false), (true, true)] {
+        let mut app = goal_chat(GoalStatusKind::Running);
+        let id = app.displayed_goal_id().unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.update(Update::Preview(TurnPreview {
+            steerable: true,
+            cache_apart: None,
+            lease: app.run.as_ref().unwrap().lease(),
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: String::new(),
+            thinking: "working".into(),
+            tools: Vec::new(),
+            usage: Default::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            prefill: None,
+            wait: None,
+        }));
+        assert!(app.is_working());
+        app.pending = pending;
+        for ch in "/goal clear".chars() {
+            app.key(plain(KeyCode::Char(ch)), &tx);
+        }
+        assert!(!app.key(plain(KeyCode::Enter), &tx));
+        assert!(app.editor.is_empty());
+        if pending {
+            assert!(rx.try_recv().is_err());
+            app.editor.set_text("next draft").unwrap();
+            if advanced {
+                app.goal.as_mut().unwrap().id = Some(quip_types::GoalId::new());
+            }
+            app.update(Update::GoalNotice("accepted".into()));
+            app.follow_goal_commands(&tx);
+            assert_eq!(app.editor.text(), "next draft");
+        }
+        if !advanced {
+            assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+                action: GoalAction::Change(Some(target), Change::StopAfterTool {lease,cancel:true}), ..
+            }) if target == id && lease == app.run.as_ref().unwrap().lease()));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn goal_clear_while_starting_waits_for_the_accepted_goal_id() {
+    use crate::network::Update;
+    let goal = quip_types::GoalId::new();
+    let mut app = attached();
+    let session = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    for command in ["/goal finish a fixture", "/goal clear"] {
+        app.editor.set_text(command).unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(app.editor.is_empty());
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Goal {
+            action: crate::goal::Action::Create(_),
+            ..
+        })
+    ));
+    app.update(Update::GoalStarted(session, goal));
+    app.follow_goal_commands(&tx);
+    assert!(rx.try_recv().is_err());
+    app.update(Update::GoalNotice("Goal started".into()));
+    app.follow_goal_commands(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+        action: crate::goal::Action::Change(Some(id), crate::goal::Change::Cancel), ..
+    }) if id == goal));
 }
 
 #[test]
@@ -957,9 +1050,7 @@ fn clear_before_the_first_card_preserves_the_draft_and_checks_the_lease() {
         app.goal_loaded = false;
         let (tx, mut rx) = mpsc::channel(4);
         app.editor.set_text("keep me").unwrap();
-        for _ in 0..2 {
-            assert!(!app.key(ctrl('c'), &tx));
-        }
+        assert!(!app.key(ctrl('c'), &tx));
         if changed {
             app.run.as_mut().unwrap().epoch += 1;
         }
@@ -972,8 +1063,7 @@ fn clear_before_the_first_card_preserves_the_draft_and_checks_the_lease() {
         assert!(rx.try_recv().is_err());
         if !has_goal {
             assert!(!app.key(ctrl('c'), &tx));
-            assert!(app.editor.is_empty());
-            assert!(app.key(ctrl('c'), &tx));
+            assert!(matches!(rx.try_recv(), Ok(Action::Pause(target)) if target == lease));
         }
     }
 }
@@ -1060,4 +1150,241 @@ fn shift_left_edits_only_the_displayed_last_message_when_the_editor_is_empty() {
     assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInput {
         branch_id, id, ..
     }) if id == last && branch_id == branch));
+}
+
+#[test]
+fn close_is_a_local_command_even_during_saved_work() {
+    let (tx, mut rx) = mpsc::channel(8);
+    assert!(completion::is_builtin("close"));
+    assert!(crate::prompt_template_name("/close").is_none());
+    for pending in [false, true] {
+        let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+        app.pending = pending;
+        let run = app.run.clone();
+        let goal = app.goal.clone();
+        app.editor.set_text("/close").unwrap();
+        app.refresh_completion();
+        assert!(app.input.menu.open());
+        assert!(document(&mut app).contains("leave saved work running"));
+        assert!(app.key(plain(KeyCode::Enter), &tx));
+        assert_eq!(app.run, run);
+        assert_eq!(app.goal, goal);
+        assert!(rx.try_recv().is_err());
+    }
+    assert!(attached().keymap.hotkeys(false).contains("`/close`"));
+}
+
+#[test]
+fn close_as_an_attached_path_never_detaches() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(2);
+    let file = quip_runtime::prompt::Attachment::text("/close".into(), "example".into());
+    assert!(app.finish_paste(
+        id,
+        crate::app::attachments::Pasted::Files("/close".into(), vec![file])
+    ));
+    app.pending = true;
+    assert!(!app.key(plain(KeyCode::Enter), &tx));
+    assert!(rx.try_recv().is_err());
+    app.pending = false;
+    assert!(!app.key(plain(KeyCode::Enter), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Submit { text, .. }) if text.trim() == "/close"));
+}
+
+#[test]
+fn double_clear_across_a_dialog_still_stops_the_same_turn() {
+    let mut app = goal_chat(quip_types::GoalStatusKind::Blocked);
+    let lease = app.run.as_ref().unwrap().lease();
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(!app.command("/rename", &tx));
+    assert!(app.rename_dialog.is_some());
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(app.rename_dialog.is_none());
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(target)) if target == lease));
+}
+
+#[test]
+fn the_second_clear_can_follow_a_fast_goal_pause_receipt() {
+    use crate::network::Update;
+    let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+    prime_patch_subscription(&mut app);
+    let (tx, mut rx) = mpsc::channel(8);
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+    // The fresh goal card may lag the command receipt.
+    assert!(!app.worker_update(Update::GoalNotice("Goal paused.".into()), &tx));
+    assert!(app.key(ctrl('c'), &tx));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn double_clear_during_goal_start_waits_for_both_receipts() {
+    use crate::network::Update;
+    let mut app = attached();
+    prime_patch_subscription(&mut app);
+    let session = app.session.as_ref().unwrap().id;
+    let id = quip_types::GoalId::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    app.editor.set_text("/goal finish this").unwrap();
+    assert!(!app.key(plain(KeyCode::Enter), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(!app.worker_update(Update::GoalStarted(session, id), &tx));
+    assert!(rx.try_recv().is_err());
+    assert!(!app.worker_update(Update::GoalNotice("Goal started.".into()), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+        action: crate::goal::Action::Change(Some(target), crate::goal::Change::Pause), ..
+    }) if target == id));
+    assert!(app.worker_update(Update::GoalNotice("Goal paused.".into()), &tx));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn before_the_first_card_or_without_a_goal_id_only_the_observed_run_is_paused() {
+    use crate::network::Update;
+    for card in [true, false] {
+        let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut run = app.run.clone().unwrap();
+        if card {
+            app.goal.as_mut().unwrap().id = None;
+        } else {
+            app.goal = None;
+            app.goal_loaded = false;
+        }
+        assert!(!app.key(ctrl('c'), &tx));
+        if !card {
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+        run.pause_requested = true;
+        assert!(!app.worker_update(Update::Run(Some(run)), &tx));
+        assert!(app.worker_update(Update::Accepted, &tx));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_pending_command_cannot_redirect_a_double_clear_to_another_run() {
+    use crate::network::Update;
+    for changed in [false, true] {
+        let mut app = goal_chat(quip_types::GoalStatusKind::Blocked);
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        app.pending = true;
+        let mut run = app.run.clone().unwrap();
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(rx.try_recv().is_err());
+        if changed {
+            run.epoch += 1;
+            assert!(!app.worker_update(Update::Run(Some(run.clone())), &tx));
+        }
+        assert_eq!(app.worker_update(Update::Accepted, &tx), changed);
+        if !changed {
+            assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+            run.pause_requested = true;
+            assert!(!app.worker_update(Update::Run(Some(run)), &tx));
+            assert!(app.worker_update(Update::Accepted, &tx));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn pause_rejection_keeps_chat_open_and_preserves_the_error() {
+    use crate::network::Update;
+    for status in [
+        quip_types::GoalStatusKind::Running,
+        quip_types::GoalStatusKind::Paused,
+    ] {
+        let mut app = goal_chat(status);
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(!app.key(ctrl('c'), &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Pause(_) | Action::Goal { .. })
+        ));
+        assert!(!app.worker_update(
+            Update::Error {
+                message: "Pause refused.".into(),
+                draft: None
+            },
+            &tx
+        ));
+        assert!(!app.input.closing);
+        assert_eq!(app.status, "Pause refused.");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn full_control_queue_cannot_make_double_clear_detach() {
+    let mut app = goal_chat(quip_types::GoalStatusKind::Paused);
+    let (tx, mut rx) = mpsc::channel(1);
+    assert!(tx.try_send(Action::CheckEphemeral).is_ok());
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(!app.key(ctrl('c'), &tx));
+    assert!(!app.pending && !app.input.closing && app.status.contains("busy"));
+    assert!(matches!(rx.try_recv(), Ok(Action::CheckEphemeral)));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn interrupt_signal_and_rebound_clear_wait_for_the_original_turn() {
+    use crate::network::Update;
+    for signal in [true, false] {
+        let mut app = attached();
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        bind(&mut app, &[(AppClear, "f8")]);
+        let mut run = running(&app);
+        run.state = quip_types::RunState::Waiting;
+        app.run = Some(run.clone());
+        app.goal_loaded = true;
+        for _ in 0..2 {
+            let exited = if signal {
+                app.interrupt_signal(&tx)
+            } else {
+                app.key(function(8), &tx)
+            };
+            assert!(!exited);
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+        let mut stale = run;
+        stale.epoch += 1;
+        stale.pause_requested = true;
+        assert!(!app.worker_update(Update::Run(Some(stale)), &tx));
+        assert!(!app.worker_update(Update::Accepted, &tx));
+        assert!(!app.input.closing);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn ssh_tip_uses_the_bound_key_and_yields_to_running_work() {
+    let (mut app, mut terminal) = fullscreen_chat(0, 112, 25);
+    bind(&mut app, &[(AppInterrupt, "f6")]);
+    assert!(!app.show_ssh_tip());
+    app.ssh_tip = true;
+    assert!(app.show_ssh_tip());
+    let (tx, mut rx) = mpsc::channel(4);
+    redraw(&mut app, &mut terminal);
+    let screen = screen(&terminal).join("\n");
+    assert!(
+        screen.contains("quip connect") && screen.to_lowercase().contains("f6 dismiss"),
+        "{screen}"
+    );
+    app.event(Event::Key(function(6)), &tx);
+    assert!(!app.ssh_tip && rx.try_recv().is_err());
+    app.ssh_tip = true;
+    app.run = Some(running(&app));
+    assert!(!app.show_ssh_tip());
 }

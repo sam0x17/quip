@@ -119,6 +119,11 @@ impl App {
         };
         let now = self.clock.since(self.started);
         for node in &nodes[start..] {
+            if matches!(&node.payload, NodePayload::Message(message) if message.role == Role::Tool)
+                && let Some(run) = &self.run
+            {
+                self.input.goal_commands.after_tool(run.lease());
+            }
             let elapsed = self
                 .compaction
                 .as_ref()
@@ -206,6 +211,92 @@ mod tests {
             summaries: Vec::new(),
             names: Default::default(),
         });
+    }
+
+    #[test]
+    fn goal_commands_wait_for_a_recorded_tool_then_dispatch_in_order() {
+        use crate::app::tests::prime_patch_subscription;
+        use crate::goal::{Action as GoalAction, Change};
+        use quip_types::{GoalCard, GoalId, GoalStatusKind};
+        let (mut app, preview) = start();
+        let id = GoalId::new();
+        app.goal_loaded = true;
+        app.goal = Some(GoalCard {
+            id: Some(id),
+            objective: "first".into(),
+            status: GoalStatusKind::Running,
+            blocked_on: None,
+        });
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        app.update(Update::Preview(preview));
+        for command in ["/goal edit revise this", "/goal queue later"] {
+            app.editor.set_text(command).unwrap();
+            assert!(!app.command(command, &tx));
+            assert!(app.editor.is_empty());
+        }
+        app.editor.set_text("another draft").unwrap();
+        assert!(screen(&mut app).contains("After the next tool call"));
+        assert!(rx.try_recv().is_err());
+        let mut branch = app.branch.clone().unwrap();
+        let mut message = Message::text(Role::Tool, "done");
+        message.tool_call_id = Some("one".into());
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            parent: branch.head,
+            created_at: 1,
+            payload: NodePayload::Message(message),
+            step_ms: Some(151),
+        };
+        branch.head = Some(node.id);
+        app.worker_update(
+            Update::History {
+                branch,
+                nodes: vec![node],
+                older: false,
+                summaries: vec![],
+                names: Default::default(),
+            },
+            &tx,
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::Goal {action:GoalAction::Change(Some(target),Change::Edit(_)),..}) if target==id)
+        );
+        assert!(rx.try_recv().is_err());
+        app.worker_update(Update::GoalNotice("Updated".into()), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: GoalAction::Queue(_),
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editor.text(), "another draft");
+    }
+
+    #[test]
+    fn a_goal_can_start_after_an_ordinary_reply_without_tools() {
+        use crate::app::tests::prime_patch_subscription;
+        let (mut app, preview) = start();
+        app.goal_loaded = true;
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        app.update(Update::Preview(preview));
+        app.editor.set_text("/goal do the work").unwrap();
+        app.command("/goal do the work", &tx);
+        assert!(rx.try_recv().is_err());
+        app.worker_update(Update::Run(None), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: crate::goal::Action::Create(_),
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

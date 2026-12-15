@@ -5,14 +5,17 @@ use quip_runtime::RuntimePaths;
 use quip_types::{
     ChatModelState, ExtensionCommandInfo, ExtensionCommandList, ReasoningLevel, SessionId,
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
+
+struct Delay {
+    started: oneshot::Sender<AgentPermissions>,
+    finish: oneshot::Receiver<Result<(), String>>,
+}
 
 /// Saved settings whose agent permissions `/permissions` reads and writes.
 #[derive(Default)]
 pub(in crate::app) struct Host {
+    delay: Mutex<Option<Delay>>,
     pub(in crate::app) saved: Mutex<Option<AgentPermissions>>,
     pub(in crate::app) writes: Mutex<Vec<AgentPermissions>>,
     pub(in crate::app) refusal: Mutex<Option<String>>,
@@ -47,6 +50,11 @@ impl Source for Host {
         _paths: &RuntimePaths,
         permissions: AgentPermissions,
     ) -> Result<PermissionsSaved, String> {
+        let delay = self.delay.lock().unwrap().take();
+        if let Some(delay) = delay {
+            delay.started.send(permissions).unwrap();
+            delay.finish.blocking_recv().unwrap()?;
+        }
         if let Some(refusal) = self.refusal.lock().unwrap().clone() {
             return Err(refusal);
         }
@@ -58,6 +66,25 @@ impl Source for Host {
             problem: self.problem.lock().unwrap().clone(),
         })
     }
+}
+
+/// Hold the first grant inside the blocking writer, after it chose its
+/// preset but before the settings change.
+async fn delay_grant(
+    host: &Host,
+    app: &mut App,
+    actions: &mpsc::Sender<Action>,
+) -> oneshot::Sender<Result<(), String>> {
+    let (started, start) = oneshot::channel();
+    let (release, finish) = oneshot::channel();
+    *host.delay.lock().unwrap() = Some(Delay { started, finish });
+    app.command("/permissions full", actions);
+    let first = tokio::time::timeout(Duration::from_secs(5), start)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, AgentPermissions::FULL);
+    release
 }
 
 /// A chat attached while `host` holds its settings.
@@ -266,7 +293,8 @@ fn the_search_ranks_rows_with_the_slash_menu_matcher() {
 async fn a_preset_argument_writes_without_the_selector_and_sets_the_status() {
     let host = Host::new(AgentPermissions::RESEARCH);
     let mut app = with_host(&host);
-    let (actions, _messages) = mpsc::channel(4);
+    // Keep room for each refresh. This status test has no network consumer.
+    let (actions, _messages) = mpsc::channel(16);
     app.command("/permissions full", &actions);
     assert!(app.permissions.selector.is_none());
     assert_eq!(app.status, "Saving agent permissions...");
@@ -348,6 +376,128 @@ async fn a_preset_argument_writes_without_the_selector_and_sets_the_status() {
         app.status,
         "settings.toml has a syntax error; fix it first (quip doctor shows where)."
     );
+}
+
+#[tokio::test]
+async fn a_permission_save_keeps_first_and_anonymous_drafts_in_the_editor() {
+    for text in ["first message", "/anon"] {
+        let host = Host::new(AgentPermissions::FULL);
+        let mut app = with_host(&host);
+        let id = app.session.as_ref().unwrap().id;
+        app.ephemeral = true;
+        app.update(Update::Fresh(id));
+        let (tx, mut rx) = mpsc::channel(4);
+        app.command("/permissions read-only", &tx);
+        app.editor.set_text(text).unwrap();
+        assert!(!app.submit(&tx, quip_types::QueuedInputKind::Steering));
+        assert_eq!(app.editor.text(), text);
+        assert!(!app.pending && !app.switching);
+        assert!(rx.try_recv().is_err());
+        settle(&mut app, &tx).await;
+        assert_eq!(
+            *host.saved.lock().unwrap(),
+            Some(AgentPermissions::RESEARCH)
+        );
+        assert_eq!(app.editor.text(), text);
+        while let Ok(action) = rx.try_recv() {
+            assert!(matches!(action, Action::RefreshExtensionCommands(_)));
+        }
+        assert!(!app.submit(&tx, quip_types::QueuedInputKind::Steering));
+        if text == "/anon" {
+            assert!(matches!(rx.try_recv(), Ok(Action::Anonymous { .. })));
+        } else {
+            assert!(matches!(rx.try_recv(), Ok(Action::SaveFirst { .. })));
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_latest_preset_follows_a_delayed_grant_even_when_the_grant_fails() {
+    for failed in [false, true] {
+        let host = Host::new(AgentPermissions::NO_SHELL);
+        let mut app = with_host(&host);
+        let (actions, _messages) = mpsc::channel(4);
+        let release = delay_grant(&host, &mut app, &actions).await;
+        for preset in ["no-shell", "read-only"] {
+            app.editor
+                .set_text(&format!("/permissions {preset}"))
+                .unwrap();
+            assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+            assert!(app.editor.is_empty());
+            assert!(app.status.contains(preset), "{}", app.status);
+        }
+        assert!(host.writes.lock().unwrap().is_empty());
+        release
+            .send(if failed {
+                Err("grant failed".into())
+            } else {
+                Ok(())
+            })
+            .unwrap();
+        settle(&mut app, &actions).await;
+        let mut expected = Vec::new();
+        if !failed {
+            expected.push(AgentPermissions::FULL);
+        }
+        expected.push(AgentPermissions::RESEARCH);
+        assert_eq!(*host.writes.lock().unwrap(), expected);
+        assert_eq!(app.agent_permissions(), Some(AgentPermissions::RESEARCH));
+        assert!(
+            app.status.starts_with("Agent permissions: read-only"),
+            "{}",
+            app.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_revocation_from_the_selector_reaches_the_writer_without_another_draw() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    let release = delay_grant(&host, &mut app, &actions).await;
+    app.command("/permissions", &actions);
+    // Read-only is still marked while the grant waits. Confirming it must
+    // still supersede the grant.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.permissions.selector.is_none());
+    assert!(app.status.contains("read-only"));
+    drop(app);
+    release.send(Ok(())).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.writes.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("both saves finish after the chat closes");
+    assert_eq!(
+        *host.saved.lock().unwrap(),
+        Some(AgentPermissions::RESEARCH)
+    );
+}
+
+#[tokio::test]
+async fn a_finished_but_unpolled_grant_does_not_swallow_a_revocation() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    let (finished, result) = oneshot::channel();
+    app.permissions.pending = Some(PendingSave {
+        name: "full",
+        next: Arc::new(Mutex::new(None)),
+        result,
+    });
+    finished
+        .send(host.set_agent_permissions(app.paths.as_ref().unwrap(), AgentPermissions::FULL))
+        .unwrap();
+    app.command("/permissions read-only", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(
+        *host.writes.lock().unwrap(),
+        [AgentPermissions::FULL, AgentPermissions::RESEARCH]
+    );
+    assert!(app.status.starts_with("Agent permissions: read-only"));
 }
 
 /// T25: an unknown preset is named, and nothing is written; without the
@@ -457,6 +607,34 @@ fn refreshed(messages: &mut mpsc::Receiver<Action>) -> Option<SessionId> {
         Action::RefreshExtensionCommands(session_id) => Some(session_id),
         _ => None,
     })
+}
+
+#[test]
+fn a_full_action_queue_retries_the_extension_refresh_without_another_settings_change() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let id = app.session.as_ref().unwrap().id;
+    let (actions, mut messages) = mpsc::channel(1);
+    assert!(actions.try_send(Action::ReadChatModels(id)).is_ok());
+    *host.saved.lock().unwrap() = Some(AgentPermissions::FULL);
+    app.check_permissions();
+    app.poll_permissions(&actions);
+    assert!(app.permissions_pending());
+    app.editor.set_text("/hello Ada").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert!(app.status.starts_with("Agent permissions changed;"));
+    assert_eq!(app.editor.text(), "/hello Ada");
+    assert!(matches!(messages.try_recv(), Ok(Action::ReadChatModels(_))));
+    app.poll_permissions(&actions);
+    assert_eq!(refreshed(&mut messages), Some(id));
+    assert!(!app.permissions_pending());
+    app.poll_permissions(&actions);
+    assert_eq!(refreshed(&mut messages), None);
+    app.update(Update::ExtensionCommandsRefreshed {
+        session_id: id,
+        result: Ok(hello()),
+    });
+    assert!(app.extension_command("/hello Ada").is_some());
 }
 
 /// T26: a widening from `/permissions` lists the extension commands again,
@@ -753,8 +931,31 @@ async fn an_idle_chat_lists_commands_again_after_a_change_elsewhere() {
     assert_eq!(refreshed(&mut messages), Some(id));
 }
 
-/// `/permissions` writes the settings itself, so it works while the
-/// terminal waits for a receipt from the daemon; other commands wait.
+/// A permission revocation must reach the settings writer even while
+/// the chat has both a command and a model preference waiting for replies.
+#[tokio::test]
+async fn revocation_does_not_wait_for_a_model_change_or_a_turn_receipt() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    let run = running(&app);
+    app.run = Some(run.clone());
+    app.pending = true;
+    let state = model_state(&app);
+    super::super::tests::chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.editor.set_text("/effort low").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    assert!(matches!(messages.try_recv(), Ok(Action::SetChatModels(_))));
+    app.editor.set_text("/permissions read-only").unwrap();
+    assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+    settle(&mut app, &actions).await;
+    assert_eq!(*host.writes.lock().unwrap(), [AgentPermissions::RESEARCH]);
+    assert!(app.pending && app.chat_change_pending());
+    assert_eq!(app.run.as_ref().unwrap().lease(), run.lease());
+}
+
+/// `/permissions` writes the settings itself while the terminal waits for
+/// a receipt from the daemon. Similar-looking names still wait.
 #[tokio::test]
 async fn permissions_work_while_a_receipt_is_pending() {
     let host = Host::new(AgentPermissions::RESEARCH);

@@ -26,6 +26,16 @@ impl App {
     /// unavailable, and the status line says what to do.
     pub(super) fn connection_progress(&self) -> Option<(&'static str, String)> {
         let view: &ConnectionView = self.connection.as_ref()?;
+        if self
+            .paths
+            .as_ref()
+            .is_some_and(quip_runtime::RuntimePaths::is_remote)
+        {
+            return Some((
+                "warning",
+                format!("Reconnecting over SSH… ({})", self.since(view.since_ms)),
+            ));
+        }
         if view.transition == DaemonTransition::AwaitingActivation {
             return Some(("warning", view.label()));
         }

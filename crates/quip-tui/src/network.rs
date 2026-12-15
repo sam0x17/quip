@@ -1,12 +1,14 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+mod anonymous;
 pub(crate) mod binding;
 mod chat_flags;
 mod clipboard;
 mod directory;
 mod environment;
 mod extensions;
+mod fresh;
 mod goals;
 mod images;
 mod interrupt;
@@ -78,6 +80,14 @@ enum PromptOrigin {
 }
 
 pub(crate) enum Action {
+    SaveFirst {
+        draft: SessionId,
+        target: SessionId,
+    },
+    Anonymous {
+        cwd: PathBuf,
+        source: Option<Branch>,
+    },
     New {
         cwd: PathBuf,
         prompt: Option<UserPrompt>,
@@ -88,6 +98,10 @@ pub(crate) enum Action {
     /// Reads the attached chat's inventory again, as after a `/settings`
     /// save, without a status. It arrives as [`Update::Resources`].
     ReadResources(SessionId),
+    InspectPrompt {
+        session_id: SessionId,
+        reply: tokio::sync::oneshot::Sender<Result<quip_types::PromptInspection, String>>,
+    },
     /// `/reload` for the attached chat: restarts its extensions and reloads
     /// its resources in the daemon. The answer arrives as
     /// [`Update::Reloaded`].
@@ -327,6 +341,10 @@ pub(crate) enum SummaryUpdate {
 }
 
 pub(crate) enum Update {
+    Fresh(SessionId),
+    FirstReady(SessionId),
+    AnonymousOpened(SessionId),
+    AnonymousLost,
     Attached {
         ephemeral: bool,
         session: Box<Session>,
@@ -663,6 +681,9 @@ enum After {
     Goal {
         draft: String,
         uncertain: bool,
+        /// Keep the requested boundary even when a refresh finds the
+        /// goal between attempts, where the wire command has no lease.
+        stop_after_tool: Option<RunLease>,
         /// How often a refused pause or cancel went again at the goal's
         /// new revision.
         refreshes: u32,
@@ -799,9 +820,11 @@ pub(crate) async fn work(
     let picker = matches!(mode, LaunchMode::Resume { session: None, .. });
     // `--approve` and `--no-approve` apply through the trust state, once to
     // each chat the client opens; the other flags through `chat_flags`.
+    let fresh = fresh::State::launch(&mode, &setup, paths.is_remote());
     let approve = setup.approve;
     let setup = quip_runtime::chat_setup::PreparedSetup {
         approve: None,
+        initial_id: fresh.id.or(setup.initial_id),
         ..setup
     };
     let mut worker = Worker {
@@ -814,7 +837,9 @@ pub(crate) async fn work(
                 ..
             }
         ),
+        fresh,
         private_scope: None,
+        anonymous: None,
         client: None,
         updates,
         attached: None,
@@ -928,6 +953,10 @@ pub(crate) async fn work(
             }
             _ = tick.tick() => worker.tick().await,
         };
+        if worker.anonymous.is_some() && worker.client.is_none() {
+            worker.emit(Update::AnonymousLost).await;
+            break;
+        }
         if let Err(error) = result
             && !worker.connection_failed(&error).await
         {
@@ -945,7 +974,10 @@ struct Worker {
     /// to next.
     chat_flags: chat_flags::ChatFlags,
     ephemeral_launch: bool,
+    fresh: fresh::State,
     private_scope: Option<SessionId>,
+    /// An anonymous binding is valid only on its original socket.
+    anonymous: Option<SessionId>,
     client: Option<Client>,
     updates: mpsc::Sender<Update>,
     attached: Option<Session>,
@@ -1079,11 +1111,22 @@ fn refusal(error: &ProtocolError) -> String {
         .to_owned()
 }
 
+fn connection_timeout(remote: bool, message: &str) -> TuiError {
+    if remote {
+        TuiError::Runtime(RuntimeError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "SSH connection timed out",
+        )))
+    } else {
+        TuiError::Message(message.into())
+    }
+}
+
 async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
     Ok(
         tokio::time::timeout(Duration::from_secs(2), Client::connect(paths))
             .await
-            .map_err(|_| TuiError::Message("daemon connection timed out".into()))??,
+            .map_err(|_| connection_timeout(paths.is_remote(), "daemon connection timed out"))??,
     )
 }
 
@@ -1118,9 +1161,10 @@ async fn exchange_within(
     action: ClientAction,
     limit: Duration,
 ) -> Result<ServerResult, TuiError> {
+    let remote = client.is_remote();
     Ok(tokio::time::timeout(limit, client.request(action))
         .await
-        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??)
+        .map_err(|_| connection_timeout(remote, "daemon response timed out; reconnecting"))??)
 }
 
 impl Worker {
@@ -1161,7 +1205,16 @@ impl Worker {
     }
 
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
-        self.ask_within(action, REQUEST_TIMEOUT).await
+        let limit = if self.paths.is_remote()
+            && matches!(
+                action,
+                ClientAction::StoreImageBlob { .. } | ClientAction::StoreTextBlob { .. }
+            ) {
+            Duration::from_secs(120)
+        } else {
+            REQUEST_TIMEOUT
+        };
+        self.ask_within(action, limit).await
     }
 
     /// Asks on the worker's own connection, waiting up to `limit` for the
@@ -1171,6 +1224,18 @@ impl Worker {
         action: ClientAction,
         limit: Duration,
     ) -> Result<ServerResult, TuiError> {
+        if let Some(id) = self.anonymous
+            && (self.client.is_none()
+                || matches!(
+                    action,
+                    ClientAction::OpenAnonymous { .. } | ClientAction::OpenEphemeral { .. }
+                )
+                || matches!(action, ClientAction::BindSession { session_id } if session_id != id))
+        {
+            return Err(TuiError::Message(
+                "Anonymous chats cannot be rebound.".into(),
+            ));
+        }
         let scope_change = matches!(
             action,
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
@@ -1187,7 +1252,24 @@ impl Worker {
             self.capacity.reconnected = self.capacity.asked;
             self.model_jobs.reconnected();
             let mut client = connect(&self.paths).await?;
-            if let Some(session_id) = self.private_scope
+            // An archive may have committed before the reply was lost.
+            // Its exact receipt is still readable on an unbound connection.
+            let archive = matches!(&action, ClientAction::Execute(request) if matches!(request.command, Command::ArchiveSession { .. }));
+            if self.paths.is_remote()
+                && !scope_change
+                && !archive
+                && let Some(session_id) = self
+                    .pending_attach
+                    .or_else(|| self.attached.as_ref().map(|session| session.id))
+            {
+                let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+                if !matches!(bound, ServerResult::BoundSession { session, ephemeral: false } if session.id == session_id)
+                {
+                    return Err(TuiError::Message(
+                        "The selected remote chat is unavailable.".into(),
+                    ));
+                }
+            } else if let Some(session_id) = self.private_scope
                 && !scope_change
             {
                 let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
@@ -1348,6 +1430,12 @@ impl Worker {
         }
         if state.is_some() {
             self.chat_model_state = state.clone();
+        }
+        if self.fresh.id == Some(session_id)
+            && error.is_none()
+            && let Some(update) = &change
+        {
+            self.fresh.changes.push(update.change.clone());
         }
         self.emit(Update::ChatModels {
             session_id,
@@ -1600,6 +1688,63 @@ impl Worker {
     }
 
     async fn dispatch(&mut self, action: Action) -> Result<(), TuiError> {
+        // The remote daemon cannot resolve a local environment snapshot,
+        // and local environment variables must never be sent over SSH.
+        if self.paths.is_remote()
+            && matches!(
+                &action,
+                Action::Anonymous { .. }
+                    | Action::SaveFirst { .. }
+                    | Action::New { .. }
+                    | Action::Move { .. }
+                    | Action::RefreshEnvironment(_)
+                    | Action::AnswerDirectory { .. }
+                    | Action::ShowEnvironment(_)
+                    | Action::Import { .. }
+                    | Action::CommitImport
+            )
+        {
+            let message = if matches!(action, Action::New { .. }) {
+                "To create a remote chat, use quip connect --new HOST [DIR] [CHAT]."
+            } else {
+                "This action needs the remote filesystem and environment. Run it on the remote host."
+            };
+            let draft = match action {
+                Action::New { prompt, .. } => prompt.map(|prompt| prompt.text),
+                Action::Move { draft, .. } => Some(draft),
+                _ => None,
+            };
+            self.emit(Update::Error {
+                message: message.into(),
+                draft,
+            })
+            .await;
+            return Ok(());
+        }
+        if self.anonymous.is_some()
+            && matches!(
+                action,
+                Action::Anonymous { .. }
+                    | Action::SaveFirst { .. }
+                    | Action::New { .. }
+                    | Action::Picker
+                    | Action::Attach(_)
+                    | Action::Import { .. }
+                    | Action::Export { .. }
+                    | Action::CommitImport
+                    | Action::AnswerDirectory { .. }
+                    | Action::Move { .. }
+                    | Action::Delete { .. }
+                    | Action::ApplyTree {
+                        mutation: TreeMutation::Clone | TreeMutation::Fork(_),
+                        ..
+                    }
+            )
+        {
+            return Err(TuiError::Message(
+                "Close the anonymous chat before switching sessions.".into(),
+            ));
+        }
         if let Action::RunShell(request) = action {
             return self.start_shell(request).await;
         }
@@ -1627,7 +1772,11 @@ impl Worker {
             seen,
         } = action
         {
-            self.want_patches(session_id, tool_ids, seen);
+            if self.anonymous == Some(session_id) {
+                self.anonymous_patches(tool_ids, seen).await;
+            } else if self.anonymous.is_none() {
+                self.want_patches(session_id, tool_ids, seen);
+            }
             return Ok(());
         }
         if let Action::CancelImport = action {
@@ -1692,6 +1841,31 @@ impl Worker {
         }
         // So do a chat's inventory reads and reloads, except an idle
         // ephemeral chat's, which use the worker's connection.
+        if let Action::InspectPrompt { session_id, reply } = action {
+            if reply.is_closed() {
+                return Ok(());
+            }
+            let result = if !self.attached.as_ref().is_some_and(|s| s.id == session_id)
+                || self.pending.is_some()
+                || self.pending_attach.is_some()
+            {
+                Err("Wait for this chat to finish connecting.".into())
+            } else {
+                match self
+                    .ask_within(
+                        ClientAction::InspectPrompt { session_id },
+                        Duration::from_secs(5),
+                    )
+                    .await
+                {
+                    Ok(ServerResult::PromptInspection(view)) => Ok(view),
+                    Ok(_) => Err("The daemon could not inspect this prompt.".into()),
+                    Err(error) => Err(error.to_string()),
+                }
+            };
+            let _ = reply.send(result);
+            return Ok(());
+        }
         if let Action::ReadResources(session_id) = action {
             self.read_resources(session_id).await;
             return Ok(());
@@ -1739,11 +1913,12 @@ impl Worker {
                 Action::SetChatModels(update) => Some(update),
                 _ => None,
             };
+            // This read or revision-checked update has its own reply. Keep
+            // any pending command intact for its normal receipt retry.
             if self
                 .attached
                 .as_ref()
                 .is_some_and(|session| session.id == session_id)
-                && self.pending.is_none()
                 && self.pending_attach.is_none()
             {
                 self.chat_models(session_id, change, false).await;
@@ -1777,9 +1952,12 @@ impl Worker {
             return Ok(());
         }
         match action {
+            Action::Anonymous { cwd, source } => {
+                self.open_anonymous(cwd, source).await?;
+            }
+            Action::SaveFirst { draft, target } => self.save_first(draft, target).await?,
             Action::New { cwd, prompt } => {
                 self.chat_flags.user_opens();
-                let ephemeral = self.ephemeral_launch || self.private_scope.is_some();
                 // A chat made before the launch flags applied, the launch chat,
                 // is created with their tool selection, so it never runs
                 // without it, and with their name.
@@ -1792,6 +1970,11 @@ impl Worker {
                         .initial_id
                         .filter(|_| self.chat_flags.opens_launch_chat()),
                 };
+                let ephemeral = self.ephemeral_launch
+                    || self
+                        .private_scope
+                        .is_some_and(|id| self.fresh.id != Some(id))
+                    || creation.id.is_some_and(|id| self.fresh.id == Some(id));
                 let action = EnvironmentStore::create_session_with(
                     &self.paths.state,
                     &cwd,
@@ -1950,6 +2133,7 @@ impl Worker {
             | Action::McpCommand { .. }
             | Action::McpReconnect(_)
             | Action::McpReloaded(_)
+            | Action::InspectPrompt { .. }
             | Action::ReadResources(_)
             | Action::Reload(_)
             | Action::RefreshExtensionCommands(_) => {
@@ -1977,7 +2161,9 @@ impl Worker {
                 self.emit(Update::TreePage { page, after }).await;
             }
             Action::SessionStats(session_id) => {
-                if self.attached.as_ref().is_some_and(|s| s.id == session_id) {
+                if self.anonymous == Some(session_id) {
+                    self.anonymous_report(session_id).await;
+                } else if self.attached.as_ref().is_some_and(|s| s.id == session_id) {
                     self.report.begin(
                         &self.paths,
                         session_id,
@@ -2369,8 +2555,17 @@ impl Worker {
     }
 
     async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
+        // A private upload and its command always use the opening socket.
+        if self.anonymous.is_some() {
+            return self.ask(pending.action.clone()).await;
+        }
         // The chat shown may be ephemeral, and its connection reaches only it.
-        if matches!(pending.after, After::Directory(_)) && self.private_scope.is_some() {
+        if self.private_scope.is_some()
+            && (matches!(pending.after, After::Directory(_))
+                || (self.private_scope == self.fresh.id
+                    && matches!(pending.after, After::Create { .. })
+                    && matches!(pending.action, ClientAction::Execute(_))))
+        {
             let mut client = connect(&self.paths).await?;
             return exchange(&mut client, pending.action.clone()).await;
         }
@@ -2504,7 +2699,8 @@ impl Worker {
                     (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
                     _ => None,
                 };
-                if let Some(refused) = refused
+                if !self.paths.is_remote()
+                    && let Some(refused) = refused
                     && let Some(question) =
                         directory::refused_question(&error, self.private_scope.is_some(), refused)
                 {
@@ -2938,6 +3134,12 @@ impl Worker {
     }
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
+        if self.anonymous.is_some_and(|owner| owner != id) {
+            return Err(TuiError::Message(
+                "Anonymous chats cannot change bindings.".into(),
+            ));
+        }
+        self.link.retry_picker = false;
         self.pending_attach = Some(id);
         let leaving_private = self.private_scope.is_some_and(|scope| scope != id);
         if leaving_private && !self.directory_ready_before_bind(id).await {
@@ -2966,6 +3168,13 @@ impl Worker {
             }
             Err(error) => return Err(error),
         };
+        if self.paths.is_remote() && ephemeral {
+            self.client = None;
+            self.pending_attach = None;
+            return Err(TuiError::Message(
+                "Choose a saved remote chat to allow reconnection.".into(),
+            ));
+        }
         if self.private_scope == Some(id) && !ephemeral {
             self.client = None;
             self.pending_attach = None;
@@ -3069,6 +3278,18 @@ impl Worker {
         self.totals = totals::Totals::default();
         self.update_totals(&branch, &nodes).await;
         let shown = window::Shown::new(branch.id, nodes.clone());
+        let first = self.fresh.target == Some(id);
+        let ready = !ephemeral
+            && flags_error.is_none()
+            && setup_error.is_none()
+            && unfinished.is_none()
+            && branch.head.is_none()
+            && session.parent_id.is_none();
+        if self.fresh.id == Some(id) && ephemeral {
+            self.emit(Update::Fresh(id)).await;
+        } else if !first {
+            self.fresh = Default::default();
+        }
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -3087,6 +3308,7 @@ impl Worker {
         }
         self.directory_shown(&session).await;
         if !ephemeral
+            && !self.paths.is_remote()
             && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
         {
             self.emit(Update::Status(warning.into())).await;
@@ -3142,14 +3364,22 @@ impl Worker {
             .refresh_input_queue(session.id, session.active_branch)
             .await
         {
-            // The chat is shown, so its prompt returns to the editor now.
+            // The chat is shown. A first send still waits for FirstReady,
+            // so even a quiet connection loss must release the editor.
+            if first {
+                self.fresh = Default::default();
+                self.error(error, None).await;
+                return Ok(());
+            }
             let Some(prompt) = prompt else {
                 return Err(error);
             };
             self.return_launch_prompt(id, prompt, error).await;
             return Ok(());
         }
-        if offer_draft {
+        if first {
+            self.finish_first(id, ready).await?;
+        } else if offer_draft {
             self.restore_queued_draft(&session).await;
         }
         self.refresh_agent_card(&session).await;
@@ -3315,6 +3545,12 @@ impl Worker {
     }
 
     async fn refresh(&mut self) -> Result<(), TuiError> {
+        if self.link.retry_picker {
+            if let Some(error) = self.link.hold() {
+                return Err(error);
+            }
+            return self.picker().await;
+        }
         // An attach waiting at the trust question shows nothing yet.
         if self.trust.holds_attach() {
             return self.poll_trust().await;

@@ -175,6 +175,9 @@ enum Command {
 impl Worker {
     /// The task for `session_id`, started when the chat is attached.
     fn mcp_task(&mut self, session_id: SessionId) -> Option<&mut Task> {
+        if self.anonymous.is_some() {
+            return None;
+        }
         let private = self
             .attached
             .as_ref()

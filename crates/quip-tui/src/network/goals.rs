@@ -3,7 +3,7 @@ use crate::{TuiError, goal};
 use quip_runtime::RuntimeError;
 use quip_types::{
     ClientAction, CommandId, ErrorCode, GoalId, GoalRequest, GoalTarget, GoalUserCommand, GoalView,
-    ServerResult, SessionId,
+    RunLease, ServerResult, SessionId,
 };
 use std::time::Instant;
 
@@ -56,6 +56,10 @@ impl Worker {
             .await;
             return Ok(());
         }
+        let stop_after_tool = match &action {
+            goal::Action::Change(_, goal::Change::StopAfterTool { lease, .. }) => Some(*lease),
+            _ => None,
+        };
         match self.resolve_goal_action(session_id, action).await {
             Ok(GoalEffect::Show(message)) => self.emit(Update::GoalNotice(message)).await,
             Ok(GoalEffect::ResumeChat(lease)) => {
@@ -80,6 +84,7 @@ impl Worker {
                     after: After::Goal {
                         draft,
                         uncertain: false,
+                        stop_after_tool,
                         refreshes: 0,
                     },
                 });
@@ -133,6 +138,9 @@ impl Worker {
             goal::Action::Create(spec) => GoalUserCommand::Create { spec },
             goal::Action::Queue(spec) => GoalUserCommand::Queue { spec },
             goal::Action::Change(id, change) => {
+                if id.is_none() && matches!(change, goal::Change::StopAfterTool { .. }) {
+                    return Err(turn_changed());
+                }
                 let view = self
                     .get_goal(session_id, id)
                     .await?
@@ -176,6 +184,9 @@ impl Worker {
                             }
                         }
                     },
+                    goal::Change::StopAfterTool { lease, cancel } => {
+                        stop_command(&view, Some(lease), cancel)?
+                    }
                     goal::Change::Cancel => GoalUserCommand::Cancel { target },
                     goal::Change::Reopen => GoalUserCommand::Reopen { target },
                 }
@@ -200,35 +211,32 @@ impl Worker {
             After::Goal {
                 draft,
                 uncertain,
+                stop_after_tool,
                 refreshes,
             },
         ) = (&pending.action, &pending.after)
         else {
             return None;
         };
-        let (GoalUserCommand::Pause { target } | GoalUserCommand::Cancel { target }) =
-            &request.command
-        else {
-            return None;
+        let (target, cancel) = match &request.command {
+            GoalUserCommand::Pause { target } => (target, false),
+            GoalUserCommand::Cancel { target } => (target, true),
+            GoalUserCommand::StopAfterTool { target, cancel, .. } => (target, *cancel),
+            _ => return None,
         };
-        if *refreshes >= STOP_REFRESHES {
+        // Preserve the exact request on a lost receipt. Only a definitive
+        // refusal can authorize a different body under this command ID.
+        if *uncertain || *refreshes >= STOP_REFRESHES {
             return None;
         }
         let current = self
             .get_goal(request.session_id, Some(target.id))
             .await
             .ok()??;
-        if current.record.revision == target.revision {
+        if current.record.revision <= target.revision {
             return None;
         }
-        let target = GoalTarget {
-            id: current.record.id,
-            revision: current.record.revision,
-        };
-        let command = match request.command {
-            GoalUserCommand::Pause { .. } => GoalUserCommand::Pause { target },
-            _ => GoalUserCommand::Cancel { target },
-        };
+        let command = stop_command(&current, *stop_after_tool, cancel).ok()?;
         Some(Pending {
             action: ClientAction::GoalCommand(Box::new(GoalRequest {
                 id: request.id,
@@ -238,6 +246,7 @@ impl Worker {
             after: After::Goal {
                 draft: draft.clone(),
                 uncertain: *uncertain,
+                stop_after_tool: *stop_after_tool,
                 refreshes: refreshes + 1,
             },
         })
@@ -268,6 +277,38 @@ impl Worker {
     }
 }
 
+/// The user selected a goal, which can advance while its status is in
+/// flight. Bind a deferred stop to the attempt at the revision we send.
+/// An idle revision can stop directly, as can an explicit interrupt.
+fn stop_command(
+    view: &GoalView,
+    after_tool: Option<RunLease>,
+    cancel: bool,
+) -> Result<GoalUserCommand, TuiError> {
+    let target = GoalTarget {
+        id: view.record.id,
+        revision: view.record.revision,
+    };
+    if let Some(seen) = after_tool
+        && let Some(attempt) = view.record.checkpoint.attempt
+    {
+        let lease = attempt.lease;
+        if lease.run_id == seen.run_id && lease.epoch < seen.epoch {
+            return Err(turn_changed());
+        }
+        return Ok(GoalUserCommand::StopAfterTool {
+            target,
+            lease,
+            cancel,
+        });
+    }
+    Ok(if cancel {
+        GoalUserCommand::Cancel { target }
+    } else {
+        GoalUserCommand::Pause { target }
+    })
+}
+
 fn turn_changed() -> TuiError {
     TuiError::Message("The chat turn changed. Check the current turn and try again.".into())
 }
@@ -286,6 +327,10 @@ pub(super) fn goal_receipt(request: &GoalRequest, started: bool) -> String {
         GoalUserCommand::Queue { .. } => ("added to the queue", new_goal_id),
         GoalUserCommand::Replace { .. } => ("replaced", new_goal_id),
         GoalUserCommand::Edit { target, .. } => ("updated", target.id),
+        GoalUserCommand::StopAfterTool { cancel, .. } => {
+            let action = if *cancel { "clear" } else { "pause" };
+            return format!("Goal will {action} after the next tool call or response.");
+        }
         GoalUserCommand::Pause { target } => ("paused", target.id),
         GoalUserCommand::Resume { target, .. }
         | GoalUserCommand::ResumeAfterChat { target, .. } => ("resumed", target.id),

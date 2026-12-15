@@ -21,4 +21,4 @@
  ↑↓ navigate · enter show progress · escape cancel
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
-0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high
+○ 0.0%/1.0M (auto)                               (oMLX) qwen4-abliterated • high
