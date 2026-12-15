@@ -36,6 +36,7 @@ struct Dispatch {
     worker: FixedSlots,
     reservation: Reservation,
     pending: Option<LlamaSlot>,
+    refused: Arc<std::sync::atomic::AtomicBool>,
     residency: Admission,
     engine: Box<dyn Send>,
 }
@@ -130,6 +131,19 @@ impl InferenceGate for Route {
         }
     }
 
+    fn reassign_refused(&self) -> Option<Box<dyn Send>> {
+        let state = self.state.lock().expect("fixed slot lease");
+        let dispatch = state.dispatch.as_ref()?;
+        if self.worker.retiring()
+            && dispatch.refused.swap(false, Ordering::AcqRel)
+            && !dispatch.reservation.streaming()
+        {
+            Some(Box::new(()))
+        } else {
+            None
+        }
+    }
+
     fn pool(&self) -> Option<&dyn PoolAdmission> {
         Some(self)
     }
@@ -201,6 +215,7 @@ impl Route {
             residency,
             engine,
             pending: None,
+            refused: Arc::default(),
         });
         Ok(())
     }
@@ -259,10 +274,29 @@ impl PoolAdmission for Route {
         let dispatch = state.dispatch.as_mut().ok_or_else(expired)?;
         let slot = dispatch.reservation.slot();
         let worker = dispatch.worker.clone();
-        let prepared = dispatch.reservation.prepare_fixed(prompt, output)?;
+        // One signal per preparation. A stale handle can never attest
+        // that a later send on a reused reservation was refused.
+        dispatch.refused = Arc::default();
+        let refused = dispatch.refused.clone();
+        let prepared = dispatch
+            .reservation
+            .prepare_fixed(prompt, output)
+            .inspect_err(|_| {
+                if self.worker.retiring() {
+                    refused.store(true, Ordering::Release);
+                }
+            })?;
         dispatch.pending = Some(
             prepared
-                .with_worker_check(async move { worker.check(slot).await.map_err(|_| expired()) }),
+                .with_worker_check(async move {
+                    worker.check(slot).await.map_err(|err| match err {
+                        super::LlamaError::Admission(reason) => {
+                            ModelError::new(ErrorKind::Backend, reason)
+                        }
+                        _ => expired(),
+                    })
+                })
+                .on_refusal(move || refused.store(true, Ordering::Release)),
         );
         Ok(())
     }

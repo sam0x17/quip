@@ -31,7 +31,11 @@ same output limit keep separate slots through compaction. An interrupted
 request with an uncertain outcome retires the worker, since status
 checks can miss a request waiting behind another answer. A request
 still waiting for admission can switch workers before sending its
-prompt. These layouts still need managed hardware tests.
+prompt. In tests, waiting requests check each GPU again after admission
+and before sending. A worker that retires during preparation can return
+an unsent request to the queue. A submitted request never takes this
+path. Probes yield while the worker retires. These layouts still need
+managed hardware tests.
 
 Quip can install [conversation transfer skills](interchange.md) for
 Claude Code and Codex. Those skills stay out of Quip's own catalog.
@@ -100,6 +104,15 @@ installation and reinstallation. An explicit chat model switch still
 takes effect on the next request. A probe or dedicated 1M chat restores
 the workers that ran before it. New models wait for a separate idle
 transition. Linux tests use fixture routers and sparse model files.
+
+[Model installation](development.md#model-install-jobs) tests cover a
+chat continuing during a download, a daemon restart with a partial file,
+a simulated full disk and removal with shared files. TUI tests cover
+install screens, switching a chat to another model and opening its
+settings. On a Mac, verify an installation of `qwen4-standard` through
+`/model`, two chats using different models and a default change without
+a service restart. Check `quip status`, authenticated unload during
+loading, SSD cache sharing, memory use and load time.
 
 A [Mac concurrency plan](development.md#simultaneous-requests-on-a-mac)
 can cap simultaneous requests on one resident copy. Quip checks the
@@ -196,7 +209,7 @@ scope in `/mcp` and extension controls in `/settings` remain separate work.
 | 2: first useful agent | Provider streaming, native tools, context projection/compaction, skills, TUI/print clients, real Mac coding and skill turns, service-managed tool and environment smoke tests, ephemeral TUI/print sessions, [session RPC v1](rpc.md) through `quip rpc` and `--mode rpc`, one-turn session events through `--mode json`, live settings and retry controls, bounded event replay and paged history | Remaining overflow fixtures |
 | 3: goals and children | Daemon goal loops, single-slot scheduling, durable two-way mail, restart recovery, isolated Git worktrees, explicit integration, child controls and resume picker, real Qwen parent/child question and reply | Live mail and interrupt checks with one inference slot |
 | 4: interface and settings | Terminal chat and resume, Ctrl-G, rename, tree/fork/clone with branch summaries, chat export and import (HTML, native JSONL, v3 session files), goal and agent controls, managed model, instance and idle-time settings, prompt and skill settings, `SYSTEM.md` and `APPEND_SYSTEM.md` files, context, thinking, goal, image and terminal preferences applied without a restart, `/settings` rows that save at once, failed-request and retry screens, compared with the reference agent's in a terminal except for where the status row sits, per-chat Lightpanda and configured MCP, steering and follow-ups, global native extensions with an SDK-only example, project MCP servers and extensions behind project trust (startup question, `/trust`, `quip trust`, `--approve`/`--no-approve`, the Default project trust row in `/settings`), with the reference agent's two trust dialogs matched in a captured comparison and a child agent's inheritance of its root chat's resources covered by resolver tests only, since child agents get no MCP servers or extensions yet, transcript colors from theme tokens, a theme file reader with built-in `dark` and `light` themes and light/dark terminal detection, matched against a captured reference oracle, the theme setting and theme paths applied from the settings file at startup in the reference agent's precedence, with its fallback notice and `[Theme conflicts]` section, theme choice and preview in `/settings`, a watched custom theme file, the theme setting and theme files read again at `/reload`, and the `--theme`, `--use-theme` and `--no-themes` chat flags, keybinding actions, key matching and keybinding files (Quip's TOML or JSON, else the compatible agent directory's JSON) with conflict reports, checked against a captured reference oracle and applied to chat, search, selectors and dialogs, generated shortcut help and client diagnostics, an `[Image: [type] WxH]` fallback line for tool-result images, a `/debug` log with Quip's client state and its Shift+Ctrl+D key, fullscreen mouse selection (drag, word and line clicks, edge scrolling) with copy on release and its `Copied!` flash, matched against a captured reference oracle except for word bounds in Japanese and Chinese text, what the terminal can show (kitty or iTerm2 images, 24-bit color, OSC 8 links) detected in the reference agent's order with environment and `[ui.terminal]` overrides, the `[ui]` `skill_commands` and `copy_on_select` switches, OSC 8 links in replies and in file tools' paths that a fullscreen click opens, and tool-result images inline on kitty terminals in both layouts and on iTerm2 terminals in the regular layout, compared in PTY captures with the reference agent 1.8.0 but not on a real kitty or iTerm2 | Attachments, themes/templates, project servers in the `/mcp` manager, extension controls in `/settings`, the working and retry status inside the editor's top border, remaining parity checks against the reference agent |
-| 5: installation and migration | Mac Git install and setup, on-demand inference and idle unload, resumable model downloads, verified updates, reviewed v3 session imports, Mac legacy service cutover and rollback, Linux setup with verified weight reuse, on-demand inference and idle unload on an RTX 4090 | Reporting a degraded Linux load |
+| 5: installation and migration | Mac Git install and setup, on-demand inference and idle unload, resumable model downloads, [model install jobs](development.md#model-install-jobs) and model switching tests, verified updates, reviewed v3 session imports, Mac legacy service cutover and rollback, Linux setup with verified weight reuse, on-demand inference and idle unload on an RTX 4090 | Live install and model switching on a Mac, reporting a degraded Linux load |
 | 6: qualification | CI on macOS ARM64 and Linux x86_64, Mac packaged-crate install on both compilers, Mac 1M-context test with SSD offload, RTX 4090 context ceiling and decode measurements | [On-demand 1M context](implementation-plan.md#12-verification-and-performance) through installed Quip on each supported Mac and Linux profile, including queue recovery, full parity evidence, Linux catalog qualification, live recovery checks and performance measurements |
 
 The pinned llama.cpp candidate passed CUDA toolchain assembly and CMake configuration for the RTX 4090. The CPU-only build reached 17% before its supervisor stopped it at the host memory reserve. The shared GPU remains in use. Linux Lightpanda passed checksum verification, discovered all 13 MCP tools, and read a loopback page in x86_64 emulation.

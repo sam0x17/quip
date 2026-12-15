@@ -252,6 +252,14 @@ impl FixedSlots {
     }
 
     async fn check(&self, slot: usize) -> Result<(), LlamaError> {
+        // The previous reading may predate an arbitrarily long queue.
+        // Check identity again *after* any new GPU wait, including when
+        // the provider calls this for a later summary on the same lease.
+        tokio::select! {
+            biased;
+            () = self.gate.slots.closing.cancelled() => return Err(LlamaError::Busy),
+            result = self.gate.loader.fixed_dispatch() => result?,
+        }
         if self.active().await? & (1 << slot) != 0 {
             return Err(LlamaError::Busy);
         }

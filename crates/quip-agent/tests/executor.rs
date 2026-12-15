@@ -437,6 +437,10 @@ struct InferenceProbe {
     deny: bool,
     deny_dispatch: AtomicBool,
     retire_before_send: bool,
+    /// One-based pool preparation to refuse, including recovery summaries.
+    retire_on_prepare: Option<usize>,
+    preparations: AtomicUsize,
+    refused_preparation: AtomicBool,
     /// Wait in the dispatch check until the check is dropped, like a GPU
     /// wait.
     hold_dispatch: bool,
@@ -465,7 +469,38 @@ impl Drop for ProbeLease {
     }
 }
 
+impl quip_agent::executor::PoolAdmission for InferenceProbe {
+    fn prepare(&self, _: quip_types::SessionId, _: bool) {}
+
+    fn begin(&self, _: u64, _: u64) -> Result<(), quip_models::ModelError> {
+        let preparation = self.preparations.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.retire_on_prepare == Some(preparation) {
+            self.refused_preparation.store(true, Ordering::SeqCst);
+            return Err(quip_models::ModelError::new(
+                quip_models::ErrorKind::Backend,
+                "the test worker retired before preparation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn end(&self, _: Option<&mut quip_models::ModelError>) {
+        assert_eq!(self.active.load(Ordering::SeqCst), 1);
+        assert!(!self.refused_preparation.load(Ordering::SeqCst));
+    }
+}
+
 impl InferenceGate for InferenceProbe {
+    fn pool(&self) -> Option<&dyn quip_agent::executor::PoolAdmission> {
+        self.retire_on_prepare.is_some().then_some(self)
+    }
+
+    fn reassign_refused(&self) -> Option<Box<dyn Send>> {
+        self.refused_preparation
+            .swap(false, Ordering::SeqCst)
+            .then(|| Box::new(()) as Box<dyn Send>)
+    }
+
     fn reroute(&self) -> quip_agent::executor::Reroute<'_> {
         Box::pin(async move {
             self.reroute_once.notified().await;

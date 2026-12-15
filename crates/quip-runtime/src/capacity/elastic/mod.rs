@@ -77,6 +77,47 @@ pub struct CapacityPlan {
     pub sub_agents: Option<u8>,
 }
 
+/// Effective pins used for selection and saving. The legacy SSD preference
+/// applies to every copy without choosing how many copies the engine runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CapacityPins {
+    Plan(CapacityPlanSettings),
+    AutomaticSsd,
+}
+
+impl From<CapacityPlanSettings> for CapacityPins {
+    fn from(plan: CapacityPlanSettings) -> Self {
+        Self::Plan(plan)
+    }
+}
+
+impl Default for CapacityPins {
+    fn default() -> Self {
+        Self::Plan(CapacityPlanSettings::default())
+    }
+}
+
+impl CapacityPins {
+    fn matches(&self, plan: &CapacityPlan) -> bool {
+        match self {
+            Self::Plan(pins) => pins.matches(plan),
+            Self::AutomaticSsd => {
+                !plan.copies.is_empty()
+                    && plan.copies.iter().all(|copy| copy.memory == Memory::SsdPle)
+            }
+        }
+    }
+
+    fn ssd_pinned(&self, index: usize) -> bool {
+        match self {
+            Self::Plan(pins) => {
+                pins.copies.get(index).and_then(|pin| pin.memory) == Some(Memory::SsdPle)
+            }
+            Self::AutomaticSsd => true,
+        }
+    }
+}
+
 /// User pins. An absent field remains automatic. A pool pin only lowers
 /// the measured capacity, never increases it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

@@ -298,6 +298,13 @@ pub trait InferenceGate: Send + Sync {
         None
     }
 
+    /// A prepared request failed before the send marker. Only its own
+    /// route can prove this and request a replacement. Never infer it
+    /// from an empty response or a transport error.
+    fn reassign_refused(&self) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// Recheck host conditions after waiting for an inference slot.
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
@@ -1432,6 +1439,11 @@ impl Executor {
                             break Attempt::Summary(failure);
                         }
                         Err(error) => {
+                            if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
+                                retry.compact_first = true;
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
                         }
@@ -1488,6 +1500,12 @@ impl Executor {
                                         break Attempt::Summary(failure);
                                     }
                                     Err(error) => {
+                                        if let Some(ticket) =
+                                            gate.and_then(InferenceGate::reassign_refused)
+                                        {
+                                            priority = Some(ticket);
+                                            continue 'request;
+                                        }
                                         drop(permit);
                                         return self
                                             .compaction_failure(lease, error, &cancellation)
@@ -1597,6 +1615,12 @@ impl Executor {
                                     break Attempt::Summary(failure);
                                 }
                                 Err(error) => {
+                                    if let Some(ticket) =
+                                        gate.and_then(InferenceGate::reassign_refused)
+                                    {
+                                        priority = Some(ticket);
+                                        continue 'request;
+                                    }
                                     drop(permit);
                                     return self
                                         .compaction_failure(lease, error, &cancellation)
@@ -1687,6 +1711,10 @@ impl Executor {
                         Ok(Compacted::Skipped) => retry.recovered_capacity = true,
                         Ok(Compacted::Transient(failure)) => break Attempt::Summary(failure),
                         Err(error) => {
+                            if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
                         }
@@ -1720,23 +1748,37 @@ impl Executor {
                             .await;
                     };
                     if let Err(error) = pool.begin(input_tokens, u64::from(output)) {
+                        if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
+                            priority = Some(ticket);
+                            continue 'request;
+                        }
                         drop(permit);
                         return self.block(lease, error.to_string()).await;
                     }
                 }
-                notice.sent();
-                requests = requests.saturating_add(1);
-                boundary_policy = Some(policy);
                 progress.generation();
                 let stream = progress.stream_id();
                 // Keep the provider's stream future out of the enclosing
                 // request state machine. It can be large on debug builds.
                 let generated =
                     Box::pin(self.generate(provider, request, &stop, revoked, progress));
-                let Some(mut generation) = self
+                let generated = self
                     .generate_until_steered(generated, &mut steering, stream, lease, policy)
-                    .await?
-                else {
+                    .await?;
+                if let Some(Generation::Interrupted { partial, .. }) = &generated
+                    && !has_partial(partial)
+                    && let Some(ticket) = gate.and_then(InferenceGate::reassign_refused)
+                {
+                    progress.end_generation();
+                    progress.clear_stream();
+                    progress.phase(TurnPhase::WaitingForModel);
+                    priority = Some(ticket);
+                    continue 'request;
+                }
+                notice.sent();
+                requests = requests.saturating_add(1);
+                boundary_policy = Some(policy);
+                let Some(mut generation) = generated else {
                     // The new input is durable. Its larger prompt can need its
                     // own compaction. Keep staged mail and the retry limits.
                     retry.recovered_capacity = false;
@@ -1834,6 +1876,11 @@ impl Executor {
                             break Attempt::Summary(failure);
                         }
                         Err(error) => {
+                            if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
+                                retry.compact_first = true;
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
                             drop(permit);
                             return self.compaction_failure(lease, error, &cancellation).await;
                         }

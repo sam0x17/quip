@@ -223,6 +223,11 @@ struct Dispatch {
 /// at the 5-second poll.
 const UNREADABLE_READINGS: u32 = 12;
 
+/// A fixed grant prevents idle unload. Allow two polls for a sibling's
+/// temporary allocation, then release the unsent grant. Waiting longer
+/// cannot fix a worker whose own retained allocation is too large.
+const LOW_RESERVE_READINGS: u8 = 3;
+
 /// How the GPU answered one admission check.
 enum Admit {
     /// Go ahead; with GPU offload, the reading that admitted the dispatch.
@@ -409,6 +414,10 @@ pub(super) struct Loader {
     /// An already admitted sibling can still verify its worker while
     /// this dispatch sleeps between polls.
     dispatch: Mutex<()>,
+    // A checked slot can wait for the GPU while another request is
+    // trying to load. Never tie its wakeup to the loading mutex.
+    fixed_check: Mutex<()>,
+    fixed_wait: WaitStatus,
     state: Mutex<LoadState>,
     /// Where loads that are not entirely on the GPU are reported.
     health: Option<Arc<HealthMonitor>>,
@@ -436,6 +445,8 @@ impl Loader {
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
             dispatch: Mutex::default(),
+            fixed_check: Mutex::default(),
+            fixed_wait: WaitStatus::default(),
             state: Mutex::default(),
             health: None,
             keep_partial: false,
@@ -469,7 +480,39 @@ impl Loader {
 
     /// Why a dispatch is waiting for the GPU, while one is.
     pub fn wait_status(&self) -> Option<String> {
-        self.waiting.get()
+        self.fixed_wait.get().or_else(|| self.waiting.get())
+    }
+
+    /// A long slot wait or prompt encoding can outlive a GPU reading.
+    /// Recheck without loading or unloading the worker under its siblings.
+    pub(super) async fn fixed_dispatch(&self) -> Result<(), LlamaError> {
+        let pool = self.pool.ok_or(LlamaError::InvalidStatus)?;
+        let _guard = self.fixed_check.lock().await;
+        let _waiting = Waiting(&self.fixed_wait);
+        let mut dispatch = Dispatch::default();
+        let mut short = 0;
+        loop {
+            let message = match self.admit(None, false, None, &mut dispatch).await {
+                Ok(Admit::Wait(reason)) => reason,
+                Ok(Admit::Go(Some(gpu))) if gpu.devices.len() == pool.free_mib.len() => {
+                    match pool.check_reserve(Some(&gpu)) {
+                        Ok(()) => return Ok(()),
+                        Err(reason) => {
+                            short += 1;
+                            if short >= LOW_RESERVE_READINGS {
+                                return Err(LlamaError::Admission(reason.to_string()));
+                            }
+                            reason.to_string()
+                        }
+                    }
+                }
+                Ok(Admit::Go(_)) => return Err(LlamaError::InvalidStatus),
+                Err(error) => return Err(LlamaError::Admission(error.to_string())),
+            };
+            dispatch.waited = true;
+            self.fixed_wait.replace(Some(message));
+            self.clock.sleep(self.timing.gpu_poll).await;
+        }
     }
 
     fn model(&self) -> String {

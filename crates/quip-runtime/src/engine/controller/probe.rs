@@ -1068,6 +1068,11 @@ impl ProbeHost for DaemonHost {
         let routes = managed.routes.clone();
         // The controller cannot reload the engine for a queued turn
         // while this probe holds it. Recheck under the transition lock.
+        if routes.retiring_fixed() {
+            return Err(ProductionError::Busy(
+                "Quip is replacing the local worker. Retry the probe after it restarts.".into(),
+            ));
+        }
         if routes.gpus.pending() && !routes.is_idle() {
             return Err(ProductionError::Busy(
                 "A chat is waiting for a GPU change. Retry the probe after it finishes.".into(),

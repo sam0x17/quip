@@ -532,6 +532,13 @@ impl Supervisor {
                     _ = revoked.cancelled() => return Err(engine_disabled()),
                     result = &mut summary => result,
                 };
+                if result.is_err()
+                    && !token.is_cancelled()
+                    && let Some(ticket) = gate.as_ref().and_then(|gate| gate.reassign_refused())
+                {
+                    priority = Some(ticket);
+                    continue;
+                }
                 if pool.is_some()
                     && let Err(compaction::CompactionError::Provider(
                         compaction::SummaryFailure::PoolExhausted { message, retry_after_ms },

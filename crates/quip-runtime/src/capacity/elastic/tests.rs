@@ -147,7 +147,7 @@ fn only_a_measured_gain_at_the_larger_count_earns_priority() {
         make(8, false),
         make(16, false),
     ];
-    let default = CapacityPlanSettings::default();
+    let default = CapacityPins::default();
     let best = select(&host, &candidates, &default, None)
         .recommended
         .unwrap();
@@ -168,7 +168,8 @@ fn only_a_measured_gain_at_the_larger_count_earns_priority() {
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }
+    .into();
     assert_eq!(
         select(&host, &candidates, &pins, None)
             .recommended
@@ -177,6 +178,18 @@ fn only_a_measured_gain_at_the_larger_count_earns_priority() {
             .agent_sequences,
         8
     );
+}
+
+#[test]
+fn automatic_ssd_accepts_different_copy_counts_but_requires_ssd_on_each() {
+    let pins = CapacityPins::AutomaticSsd;
+    let mut spec = plan(1, Memory::SsdPle);
+    assert!(pins.matches(&spec));
+    spec.copies.resize(4, spec.copies[0].clone());
+    assert!(pins.matches(&spec));
+    assert!(pins.ssd_pinned(3));
+    spec.copies[3].memory = Memory::Resident;
+    assert!(!pins.matches(&spec));
 }
 
 #[tokio::test]
@@ -199,13 +212,13 @@ async fn a_separately_validated_full_window_keeps_the_normal_plan_and_admits_one
     )
     .unwrap();
     let plans = [normal, alternative];
-    let pins = CapacityPlanSettings::default();
+    let pins = CapacityPins::default();
     let choice = select(&profile, &plans, &pins, None);
     assert_eq!(choice.recommended.unwrap().plan(), &resident);
     let rows = select(
         &profile,
         &plans,
-        &CapacityPlanSettings::rows(8, 65_536),
+        &CapacityPlanSettings::rows(8, 65_536).into(),
         None,
     );
     assert!(rows.recommended.is_none());
@@ -244,7 +257,8 @@ async fn a_separately_validated_full_window_keeps_the_normal_plan_and_admits_one
             ..Default::default()
         }],
         ..Default::default()
-    };
+    }
+    .into();
     assert!(select(&profile, &plans, &pins, None).full_context.is_none());
 }
 
@@ -357,7 +371,7 @@ fn a_device_pin_and_an_automatic_validation_follow_the_measured_card() {
     data.validated_plan = Some(spec.validation_digest(&host, &memory));
     let first = Candidate::new(&host, spec.clone(), &memory, &data).unwrap();
     let second = Candidate::new(&host, spec.clone(), &other, &data).unwrap();
-    let pins = CapacityPlanSettings::default();
+    let pins = CapacityPins::default();
     assert!(select(&host, &[first], &pins, None).recommended.is_some());
     assert!(select(&host, &[second], &pins, None).recommended.is_none());
     let mut pinned = spec;

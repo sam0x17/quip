@@ -10,10 +10,18 @@ journal format or the library APIs.
 
 ### Added
 
-- An edit that cannot find the exact text now tells the model to read
-  the file again and correct the edit. An earlier blocked chat turn
-  with a verified receipt for that mismatch can continue with
-  `/run-resume`. Older goal attempts still require reconciliation.
+- Shell commands can wait for completion or use a timeout longer than
+  two minutes. When an edit cannot find the exact text, Quip asks the
+  model to read the file and retry. Quip can also recover a saved chat
+  turn when its records prove an older version rejected the edit or
+  timeout before applying the change or running the command.
+- Press Enter to chat while a goal is on hold, or use `/goal resume`
+  to continue it. If a tool result went missing, Quip checks for a
+  running process and tells the model which effects to verify. It skips
+  the remaining calls from that interrupted group. A single pending
+  message from a blocked goal can reopen as an editable draft.
+- Thinking, tools and compaction show elapsed time in the transcript.
+  The terminal title shows the chat name and a spinner while Quip works.
 - On a Mac with one resident oMLX model, try [simultaneous
   requests](docs/development.md#simultaneous-requests-on-a-mac)
   with a fixed context per chat. This requires an explicit plan and a
@@ -113,14 +121,17 @@ journal format or the library APIs.
   Face mirror: where it would apply, the job stops as `needs_terminal` and
   names `quip model download ID`. A restarting service is waited for; without
   a running service, `quip model install` downloads in the terminal, or with
-  `--detach` says so and exits 8. An installed model is used by choosing it
-  in `/settings` on the Model row.
+  `--detach` says so and exits 8. Choose the installed model for this chat
+  in `/model` or change the default in `/settings` once the engine serves it.
 - `quip model pause JOB` pauses a model install job: it keeps the files
   downloaded so far, lets the next queued model download, and stays paused
   when the Quip service restarts until `quip model resume JOB` continues it.
   `quip model install` resumes its model's paused job.
-- `quip status` adds `data.models`, and at a terminal a Models block, while a
-  model install job has not ended, with each job's state and progress.
+- `quip status` shows unfinished installs, resumable failures and jobs that
+  need a terminal. Check the Models section or `data.models` in JSON.
+- Use `/model remove ID` to preview which model files Quip would remove.
+  From the command line, `quip model remove ID --keep-files` unregisters
+  the model and keeps the weights.
 - `quip model list` and `quip model available` show each model's unfinished
   install job, with a running download's progress, from the Quip service when
   it answers and from its records otherwise. `--json` adds `service` and each
@@ -198,8 +209,7 @@ journal format or the library APIs.
   that is not installed there and name the `quip model download` command.
   The `/settings` Model row offers the installed models and marks the others
   `Install it from /model`; it no longer downloads one itself, and `quip
-  setup --model ID` reuses an earlier install's copy. Managed llama.cpp on
-  Linux still restarts to change the model.
+  setup --model ID` reuses an earlier install's copy.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
   otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set

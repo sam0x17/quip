@@ -257,6 +257,17 @@ async fn a_retiring_worker_refusing_dispatch_releases_the_route_and_sends_once()
     assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test]
+async fn retirement_after_the_grant_before_preparation_routes_and_sends_once() {
+    let probe = Arc::new(InferenceProbe {
+        retire_on_prepare: Some(1),
+        ..Default::default()
+    });
+    assert_one_send_after_reroute(probe.clone()).await;
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    assert!(!probe.refused_preparation.load(Ordering::SeqCst));
+}
+
 async fn assert_one_send_after_reroute(probe: Arc<InferenceProbe>) {
     let server = FakeServer::start(vec![answer("Ready.")]).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
@@ -980,6 +991,71 @@ async fn a_transient_summary_failure_after_capacity_compacts_once_after_the_retr
                 .to_string()
                 .contains(summary)
         );
+    }
+}
+
+#[tokio::test]
+async fn retirement_before_a_recovery_summary_never_repeats_the_overflowing_generation() {
+    let summary = "The requested file was written.";
+    // Refuse preparation of either the first summary or its retry after a 503.
+    for failed_summaries in [0, 1] {
+        let mut replies = vec![
+            tool_reply(
+                "write-1",
+                "write",
+                json!({"path":"result.txt","content":"once\n"}),
+            ),
+            capacity_error(),
+        ];
+        replies.extend((0..failed_summaries).map(|_| unavailable()));
+        replies.extend([answer(summary), answer("Finished.")]);
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let probe = Arc::new(InferenceProbe {
+            retire_on_prepare: Some(3 + failed_summaries),
+            ..Default::default()
+        });
+        let mut router = ScriptedRouter::new(&fixture, []);
+        router.gate = Some(probe.clone());
+        let router = Arc::new(router);
+        fixture.executor.inference_router = Some(router.clone());
+
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(router.calls.load(Ordering::SeqCst), 3 + failed_summaries);
+        assert_eq!(router.assignments.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.active.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.capacity_errors.lock().unwrap().len(), 1);
+        assert_eq!(clock.delays(), [2_000][..failed_summaries]);
+        assert_eq!(checkpoints(&fixture), 1);
+        assert_eq!(answers(&fixture, "Finished."), 1);
+        assert_eq!(fixture.saved_run().model_retry, None);
+        assert_eq!(fixture.journal.starts.load(Ordering::SeqCst), 1);
+        let tools = fixture.tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].state, ToolState::Settled);
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.path().join("result.txt")).unwrap(),
+            "once\n"
+        );
+
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 4 + failed_summaries);
+        let overflow = &requests[1];
+        assert!(overflow.get("tools").is_some());
+        let replacement = &requests[2 + failed_summaries];
+        assert!(replacement.get("tools").is_none(), "expected a summary");
+        assert_eq!(replacement["max_tokens"], 4_096);
+        if failed_summaries == 1 {
+            assert_eq!(replacement, &requests[2]);
+        }
+        let generation = requests.last().unwrap();
+        assert_eq!(generation["tools"], overflow["tools"]);
+        assert!(generation["messages"].to_string().contains(summary));
     }
 }
 

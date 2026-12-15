@@ -641,6 +641,8 @@ pub enum LlamaError {
     /// [`GpuSelection::unusable_choice`](crate::capacity::host::GpuSelection::unusable_choice).
     #[error("{0}")]
     ChosenGpusUnavailable(String),
+    #[error("{0}")]
+    Admission(String),
     /// A GPU of a probe router's set, read at the probe's start, is no
     /// longer listed by the driver.
     #[error("{0} is no longer listed by the NVIDIA driver")]

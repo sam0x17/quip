@@ -1462,3 +1462,56 @@ async fn fixed_dispatch_never_claims_a_slot_for_counting_or_rejected_requests() 
         ErrorKind::Cancelled
     );
 }
+
+#[tokio::test]
+async fn a_refusal_is_reported_only_before_the_dispatch_marker() {
+    use quip_models::{LlamaSlot, ModelError};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let (config, server) = fake_server(
+        503,
+        "application/json",
+        vec![br#"{"error":{"message":"unavailable"}}"#.to_vec()],
+    )
+    .await;
+    let refusals = Arc::new(AtomicUsize::new(0));
+    let sends = Arc::new(AtomicUsize::new(0));
+    for phase in 0..3 {
+        let provider = llama_provider(config.clone()).with_llama_slot_dispatch({
+            let refusals = refusals.clone();
+            let sends = sends.clone();
+            move || {
+                let refused = refusals.clone();
+                let sent = sends.clone();
+                Ok(LlamaSlot::new(0, 512, move || {
+                    assert_ne!(phase, 0, "worker check must run before dispatch");
+                    if phase == 1 {
+                        return Err(ModelError::new(ErrorKind::Cancelled, "expired grant"));
+                    }
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .with_worker_check(async move {
+                    if phase == 0 {
+                        return Err(ModelError::new(ErrorKind::Cancelled, "worker retired"));
+                    }
+                    Ok(())
+                })
+                .on_refusal(move || {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                }))
+            }
+        });
+        let failure = provider.stream(llama_replay()).await.unwrap_err();
+        if phase < 2 {
+            assert_eq!(failure.kind, ErrorKind::Cancelled);
+        } else {
+            assert_eq!(failure.status, Some(503));
+        }
+        assert_eq!(refusals.load(Ordering::SeqCst), (phase + 1).min(2));
+        assert_eq!(sends.load(Ordering::SeqCst), usize::from(phase == 2));
+    }
+    assert_eq!(server.await.unwrap()["id_slot"], 0);
+}

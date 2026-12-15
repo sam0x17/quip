@@ -1422,3 +1422,42 @@ async fn a_revert_during_inventory_detection_or_before_stop_preserves_the_router
     assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
     fixture.stop().await;
 }
+
+impl EngineRoutes {
+    /// Use a real probe transition and a second test router whose worker
+    /// is being retired. The owner cannot end its turn until replacement.
+    pub(in crate::engine) async fn check_retiring_probe(
+        inference: ManagedInference,
+        capacity: Arc<GenerationCapacity>,
+        start: CapacityStart,
+    ) {
+        let mut fixture = Fixture::start().await;
+        fixture.routes.relaunch(inference, capacity);
+        fixture.routes.set_owners(1);
+        assert!(fixture.routes.retiring_fixed());
+        assert!(!fixture.routes.is_idle());
+        let script = super::super::probe::ProbeScript::new(None);
+        fixture.controller.script_probes(script);
+        let request = CapacityProbeRequest {
+            start,
+            ..Default::default()
+        };
+        let Ok((_handle, transition)) = fixture
+            .controller
+            .begin_probe(&fixture.paths, request)
+            .await
+        else {
+            panic!("expected a probe transition");
+        };
+        let (controller, end) = tokio::time::timeout(Duration::from_secs(5), transition)
+            .await
+            .expect("a probe cannot wait on a turn that needs its controller");
+        fixture.controller = controller;
+        fixture.controller.ended_probe(&end);
+        assert_eq!(end.run.phase, CapacityPhase::Deferred);
+        assert!(!fixture.routes.dispatch_closed());
+        assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+        fixture.routes.set_owners(0);
+        fixture.stop().await;
+    }
+}

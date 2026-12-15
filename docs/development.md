@@ -670,17 +670,20 @@ and a full probe, which chooses the count, for **Automatic**. A foreground
 daemon, which applies settings only when restarted, is not probed, and the
 message names the probe to run after the restart. **Apply** saves and
 applies without a probe, and **Cancel** returns to the counts. Use `0` to
-keep models loaded while the daemon runs. When you select a model whose weights are missing,
-choose **Save and apply changes** to download and verify it. The panel shows
-bytes, speed and ETA. Esc cancels the transfer and keeps the draft. Saving
-again resumes a partial download when the source still matches.
+keep models loaded while the daemon runs.
 
-Managed edits use the setup transaction. If active work prevents the service
-from stopping, the draft stays open so you can retry. If the new service
-fails to start, Quip restores the prior settings and service. Foreground
-daemons apply saved `next_daemon_start` changes on restart. External inference uses its own model
-alias, instance count, and unload policy. Select a catalog entry for the
-command to switch to managed oMLX.
+To install a missing model, open `/model` and choose it under **Available**.
+Once Quip verifies it, use the Model row in `/settings` to change the
+default. Saving only that choice on the same managed engine takes effect
+on the next turn for chats that follow the default.
+
+Managed edits that require a restart use the setup transaction. If active
+work prevents the service from stopping, the draft stays open so you can
+retry. If the new service fails to start, Quip restores the prior settings
+and service. Foreground daemons apply saved `next_daemon_start` changes on
+restart. External inference uses its own model alias, instance count and
+unload policy. Select a catalog entry for the command to switch to managed
+oMLX.
 
 When the draft has no changes, the row above **Close** reads **Apply saved
 settings / reload resources**. It applies the saved settings and then reloads
@@ -1281,8 +1284,12 @@ run until it ends and prints the context and instances before and after:
 
 #### Simultaneous requests on a Mac
 
-For most chats, leave the plan unset. To try several requests at once
-on one resident copy of a model with managed oMLX, open
+For most chats, leave the plan unset. On a Mac, `execution.instances`
+still sets the number of copies and `execution.qwen4_ple_ssd_offload`
+controls SSD backing. Only managed oMLX accepts `[capacity.plan]`. On
+Linux an existing `execution.context_tokens` limit stays in place.
+
+To try several requests at once on one resident copy with oMLX, open
 `quip settings edit`. Remove any pins for `execution.instances`,
 `execution.context_tokens` and `execution.qwen4_ple_ssd_offload`.
 For four requests with a 128K window each, add this at the end of the file.
@@ -2171,10 +2178,10 @@ after an idle unload. While a turn waits for the GPU, `gpu_wait` holds the
 reason. External endpoints support inspection through this command. `quip
 daemon status` reports the service registration and lifecycle. `quip status`
 reports the daemon and its durable event cursor, with the engine's `gpu_wait`
-while a turn waits for the GPU, the capacity line in `data.capacity`, and,
-only while a model install job has not ended, `data.models` ([Model install
-jobs](#model-install-jobs)). The terminal chat shows the same reason in its
-footer.
+while a turn waits for the GPU. The terminal chat shows that reason in
+its footer. Status reports capacity in `data.capacity`. Look for
+`data.models` for unfinished [model installs](#model-install-jobs),
+resumable failures and downloads that require a terminal.
 
 The Cargo install from the official Git repository follows `main`. Opening a
 terminal chat starts a background check at most once an hour. If a new commit
@@ -4124,15 +4131,15 @@ command that downloads each, `quip model download ID`. The states are `not
 downloaded`; `partial, 12.3 GB present` for a stopped download; `downloaded,
 not verified` when every file is present at its pinned size but no receipt
 matches, as after a restore from a backup, which the same command verifies
-without downloading; `in the earlier install` on a Mac when nothing is at the
-model's location, no location is saved for it and the earlier install has it,
-which `/settings` and `quip setup` verify and reuse; and `could not check:
-REASON`, such as `permission denied`, `not a private directory` (a link or a
-directory others can read, which a download refuses), `settings.toml is
-invalid` or `the config directory is not private`. With an external endpoint it
-first says that the inference server manages its models. The last lines say
-how a model becomes every chat's for the saved engine, as above. When the
-config directory is not the one a bare `quip` uses, every printed command adds
+without downloading. On a Mac, `in the earlier install` means the model
+exists at its old location, its new location is empty and no override is
+saved. Use `quip setup --model ID` to verify and reuse it. The state
+`could not check: REASON` covers errors such as `permission denied`,
+`not a private directory` (a link or a directory others can read),
+`settings.toml is invalid` or `the config directory is not private`. With an
+external endpoint, the command first says that the inference server manages
+its models. The last lines explain how to change the default for the saved
+engine. For a custom config directory, every printed command includes
 `--config-dir PATH`.
 
 Both commands also show each model's unfinished
@@ -4312,7 +4319,7 @@ resumes from its verified files.
 | `failed` | Stopped, with a `failure.kind`: `disk_space`, `download` (such as HTTP 404), `integrity`, `verification`, `storage` or `unsupported`, a message and a next step. |
 | `cancelled` | Stopped by `quip model cancel`. The message says how much is kept and where; the next install continues from it. |
 | `needs_terminal` | Hugging Face failed in a way the Pirate Face fallback could get around (`fallback_reason` above). The next step is `quip model download ID`, which keeps the files already downloaded; after a dropped connection, a timeout or a 5xx, which may pass, it first suggests running `quip model install ID` again later. |
-| `paused` | Paused by `quip model pause`: `Paused. 12.3 GB of NAME is kept in DIR.`, with `quip model resume ID` as the next step. The verified and partial files are kept, the download slot goes to the next queued job, and the job stays paused when the service restarts. It has not finished: an install of its model gets it back as it is, `resume` queues it again, and `cancel` ends it. |
+| `paused` | Quip keeps verified and partial files, lets the next download start and preserves the pause across service restarts. Use `quip model resume JOB` or `quip model install ID` to continue, or `quip model cancel JOB` to end the job. |
 
 Before downloading, a job needs room for what it still writes plus a
 margin of 2 GiB or 1% of the file system, whichever is more. It checks the
@@ -9188,11 +9195,12 @@ ID and shows **Downloading model**: the job's message, a 40-cell bar with the
 percentage, a line such as `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s`,
 and the hint `esc stop`; **Verifying model** follows, and **Installing
 model** while the job waits in the queue, checks its files or waits for the
-service. The worker reads the jobs four times a second while a progress
-screen shows, once a second while a job runs, and every 30 seconds
-otherwise, so a job another terminal or `quip model install` starts reaches
-the footer, with each read naming the last revision so an unchanged list
-costs one small answer. Esc asks **Stop download?** (**Stop verifying?** or
+service. The worker checks a running job several times a second on screen
+and once a second in the background. It sends the last revision so the
+service can give a short answer if nothing changed. With no active job
+or open progress screen, it checks every 30 seconds for new jobs.
+
+Esc asks **Stop download?** (**Stop verifying?** or
 **Stop install?** for a job doing that), whose text starts with what Yes
 stops: **Yes** sends `ModelCommand::Cancel` on a connection of its own, since
 the service may take ten seconds to stop, and keeps the files downloaded so
@@ -9216,9 +9224,9 @@ pausing model installs; …"), and one that answers with the job still paused,
 as when another terminal paused it again at once, says `The install is still
 paused; Resume tries again.` The TUI offers no pause of its own: Esc's
 **Keep in background** already hides a running download, and the service
-keeps going. A paused job does not change by itself, so the worker reads the
-jobs at the idle pace while only paused ones are left. When the job ends the
-screen shows its result. **Switch this chat** appears once the service
+keeps going. A paused screen checks once a second for another client
+to resume or cancel the job. When the job ends the screen shows its
+result. **Switch this chat** appears once the service
 lists the model as selectable. **Set as default** opens the Model row of
 `/settings` with the model selected. Save there to make it the default.
 On either managed engine the change applies to chats following the default

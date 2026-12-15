@@ -165,6 +165,7 @@ pub struct LlamaSlot {
     id: u32,
     output: u32,
     check: Option<WorkerCheck>,
+    refused: Option<Box<dyn FnOnce() + Send>>,
     dispatch: Box<dyn FnOnce() -> Result<()> + Send>,
 }
 
@@ -178,6 +179,7 @@ impl LlamaSlot {
             id,
             output,
             check: None,
+            refused: None,
             dispatch: Box::new(dispatch),
         }
     }
@@ -189,6 +191,14 @@ impl LlamaSlot {
         check: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         self.check = Some(Box::pin(check));
+        self
+    }
+
+    /// Notify the route only if the worker check or the final, atomic
+    /// dispatch check refused this preparation. A missing response, a
+    /// failed connection, and a dropped future provide no such proof.
+    pub fn on_refusal(mut self, refused: impl FnOnce() + Send + 'static) -> Self {
+        self.refused = Some(Box::new(refused));
         self
     }
 }
@@ -590,10 +600,16 @@ impl OpenAiProvider {
             None => None,
         };
         if let Some(slot) = slot {
-            if let Some(check) = slot.check {
-                check.await?;
+            let checked = match slot.check {
+                Some(check) => check.await,
+                None => Ok(()),
+            };
+            if let Err(error) = checked.and_then(|()| (slot.dispatch)()) {
+                if let Some(refused) = slot.refused {
+                    refused();
+                }
+                return Err(error);
             }
-            (slot.dispatch)()?;
         }
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await

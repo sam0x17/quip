@@ -260,7 +260,7 @@ pub struct Selection<'a> {
 pub fn select<'a>(
     profile: &CapacityProfile,
     candidates: &'a [Candidate],
-    pins: &CapacityPlanSettings,
+    pins: &CapacityPins,
     health_cap: Option<u64>,
 ) -> Selection<'a> {
     let mut selection = Selection::default();
@@ -272,7 +272,8 @@ pub fn select<'a>(
             continue;
         }
         let matches = pins.matches(&candidate.plan);
-        let separate_window = profile.backend == "omlx" && pins.window_tokens.is_some();
+        let separate_window = profile.backend == "omlx"
+            && matches!(pins, CapacityPins::Plan(plan) if plan.window_tokens.is_some());
         if (matches || separate_window)
             && candidate.validation
             && !candidate.static_rows
@@ -295,8 +296,7 @@ pub fn select<'a>(
                     copy.on_demand
                         || (profile.backend == "omlx"
                             && copy.memory == Memory::SsdPle
-                            && pins.copies.get(index).and_then(|pin| pin.memory)
-                                != Some(Memory::SsdPle))
+                            && !pins.ssd_pinned(index))
                 })
         {
             continue;

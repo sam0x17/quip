@@ -1,7 +1,7 @@
 //! Keep legacy capacity pins in their original settings. A rows plan must
 //! be explicit and cannot compete with another source of truth.
 
-use super::{CapacityPlanSettings, CopySettings, Memory, rows_check::Rows};
+use super::{CapacityPins, CapacityPlanSettings, CopySettings, Memory, rows_check::Rows};
 use crate::settings::{ExecutionSettings, Settings, SettingsError, SettingsResult};
 use std::num::NonZeroU32;
 
@@ -49,25 +49,25 @@ impl CapacityPlanSettings {
 
 impl Settings {
     /// Translate the legacy pins for evaluation without rewriting the file.
-    /// When only memory is pinned the caller supplies the candidate count.
-    pub fn capacity_plan(&self, automatic_instances: u8) -> CapacityPlanSettings {
+    pub fn capacity_plan(&self) -> CapacityPins {
         if let Some(plan) = &self.capacity.plan {
-            return plan.clone();
+            return plan.clone().into();
         }
         let copies = match &self.execution {
-            ExecutionSettings::ManagedOmlx(mac)
-                if mac.instances.is_some() || mac.qwen4_ple_ssd_offload =>
-            {
-                let count = mac
-                    .instances
-                    .map_or(automatic_instances.into(), NonZeroU32::get)
-                    .clamp(1, 16);
+            ExecutionSettings::ManagedOmlx(mac) => {
+                let Some(count) = mac.instances else {
+                    return if mac.qwen4_ple_ssd_offload {
+                        CapacityPins::AutomaticSsd
+                    } else {
+                        CapacityPins::default()
+                    };
+                };
                 vec![
                     CopySettings {
                         memory: mac.qwen4_ple_ssd_offload.then_some(Memory::SsdPle),
                         ..Default::default()
                     };
-                    count as usize
+                    count.get().min(16) as usize
                 ]
             }
             ExecutionSettings::ManagedLlamaCpp(linux) if linux.context_tokens.is_some() => {
@@ -82,13 +82,24 @@ impl Settings {
             copies,
             ..Default::default()
         }
+        .into()
     }
 
     /// Save expressible choices with the original keys. Validate a copy
     /// first so a refused plan cannot clear an existing pin.
-    pub fn set_capacity_plan(&mut self, plan: CapacityPlanSettings) -> SettingsResult<()> {
+    pub fn set_capacity_plan(&mut self, plan: impl Into<CapacityPins>) -> SettingsResult<()> {
         let mut next = self.clone();
         next.capacity.plan = None;
+        let CapacityPins::Plan(plan) = plan.into() else {
+            let ExecutionSettings::ManagedOmlx(mac) = &mut next.execution else {
+                return Err(SettingsError::Invalid("SSD backing requires managed oMLX"));
+            };
+            mac.instances = None;
+            mac.qwen4_ple_ssd_offload = true;
+            next.validate()?;
+            *self = next;
+            return Ok(());
+        };
         let legacy = plan.window_tokens.is_none() && plan.sub_agents.is_none();
         match &mut next.execution {
             ExecutionSettings::ManagedOmlx(mac) => {
@@ -157,14 +168,16 @@ mod tests {
     #[test]
     fn legacy_pins_round_trip_with_the_original_keys() {
         let mut settings = mac();
-        assert_eq!(settings.capacity_plan(4), CapacityPlanSettings::default());
+        assert_eq!(settings.capacity_plan(), CapacityPins::default());
         let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution else {
             unreachable!()
         };
         managed.instances = NonZeroU32::new(2);
         managed.qwen4_ple_ssd_offload = true;
         let mut restored = mac();
-        let plan = settings.capacity_plan(4);
+        let CapacityPins::Plan(plan) = settings.capacity_plan() else {
+            panic!("expected an explicit plan");
+        };
         assert_eq!(plan.copies.len(), 2);
         assert!(plan.copies.iter().all(|c| c.memory == Some(Memory::SsdPle)));
         restored.set_capacity_plan(plan).unwrap();
@@ -175,10 +188,37 @@ mod tests {
             ..Default::default()
         });
         restored.execution = ExecutionSettings::ManagedLlamaCpp(Default::default());
-        let plan = settings.capacity_plan(1);
+        let CapacityPins::Plan(plan) = settings.capacity_plan() else {
+            panic!("expected an explicit plan");
+        };
         assert_eq!(plan.copies[0].pool_tokens, Some(184_320));
         restored.set_capacity_plan(plan).unwrap();
         assert_eq!(settings.to_toml().unwrap(), restored.to_toml().unwrap());
+    }
+
+    #[test]
+    fn ssd_only_preserves_automatic_copies_and_rejects_other_engines() {
+        let mut settings = mac();
+        let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution else {
+            unreachable!()
+        };
+        managed.qwen4_ple_ssd_offload = true;
+        let encoded = settings.to_toml().unwrap();
+        let pins = Settings::from_toml(&encoded).unwrap().capacity_plan();
+        assert_eq!(pins, CapacityPins::AutomaticSsd);
+        let mut restored = mac();
+        restored
+            .set_capacity_plan(CapacityPlanSettings::rows(4, 131_072))
+            .unwrap();
+        restored.set_capacity_plan(pins.clone()).unwrap();
+        assert_eq!(restored.to_toml().unwrap(), encoded);
+        restored.execution = ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+            context_tokens: Some(184_320),
+            ..Default::default()
+        });
+        let before = restored.to_toml().unwrap();
+        assert!(restored.set_capacity_plan(pins).is_err());
+        assert_eq!(restored.to_toml().unwrap(), before);
     }
 
     #[test]

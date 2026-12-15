@@ -430,6 +430,11 @@ impl InferenceGate for HealthGate {
         Some(Box::new((ticket, self.claim.clone())))
     }
 
+    fn reassign_refused(&self) -> Option<Box<dyn Send>> {
+        let ticket = self.gate.reassign_refused()?;
+        Some(Box::new((ticket, self.claim.clone())))
+    }
+
     fn reroute(&self) -> quip_agent::executor::Reroute<'_> {
         Box::pin(async move {
             // Admitted streams can finish. Wake unsent assignments for
@@ -605,7 +610,10 @@ impl EngineRoutes {
     /// A probe owns the controller while draining. Give it back when
     /// a waiting chat needs a profile switch to finish its turn.
     fn drain_ready(&self) -> bool {
-        self.is_idle() || self.window_check().is_some() || self.gpus.pending()
+        self.is_idle()
+            || self.window_check().is_some()
+            || self.gpus.pending()
+            || self.retiring_fixed()
     }
 
     async fn idle(&self) {
