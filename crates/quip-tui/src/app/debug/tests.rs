@@ -27,6 +27,7 @@ fn at() -> OffsetDateTime {
 
 fn node(session: SessionId, branch: BranchId, role: Role, text: &str) -> ConversationNode {
     ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: session,
         branch_id: branch,

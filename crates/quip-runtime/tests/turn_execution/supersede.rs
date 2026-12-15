@@ -88,6 +88,7 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
         expected_revision: 1,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "start over"),
+        from_queue: None,
         supersede: Some(RunLease {
             run_id: run.id,
             epoch: run.epoch + 1,

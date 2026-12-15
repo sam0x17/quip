@@ -29,6 +29,7 @@ pub(super) async fn start(dirs: &RuntimeDirs, rpc: &mut Client) -> Run {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Run the fixture tool once."),
+        from_queue: None,
         supersede: None,
     });
     let CommandResult::Run(run) = receipt(rpc, ClientAction::StartTurn(Box::new(begin)))

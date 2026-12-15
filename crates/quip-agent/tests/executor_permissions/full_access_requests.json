@@ -166,7 +166,7 @@
         "type": "function",
         "function": {
           "name": "bash",
-          "description": "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Timeout is in seconds.",
+          "description": "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Optional timeout in seconds. Omit it to wait for completion.",
           "parameters": {
             "type": "object",
             "properties": {
@@ -463,7 +463,7 @@
         "type": "function",
         "function": {
           "name": "bash",
-          "description": "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Timeout is in seconds.",
+          "description": "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Optional timeout in seconds. Omit it to wait for completion.",
           "parameters": {
             "type": "object",
             "properties": {

@@ -38,6 +38,100 @@ async fn automatic_root_limits_use_all_external_inference_slots() {
     }
 }
 
+/// A measured Mac serves multiple sequences on a single instance. A
+/// pressure cap changes the limits for new children at the next decision.
+#[tokio::test]
+async fn automatic_root_limits_follow_the_live_mac_pool() {
+    use crate::{
+        capacity::{ContextCapacity, elastic::rows_check::Rows},
+        engine::{EngineRoutes, omlx::ManagedInference},
+    };
+    use quip_models::{ErrorKind, ModelError};
+
+    const MODEL: &str = "qwen4-abliterated";
+    let rows = Rows::new(16, 32_768).unwrap();
+    let fixture = Fixture::with(|_, config| {
+        config.configure_chat_models("oMLX", [MODEL]);
+        config.policy = CompactionPolicy::for_capacity(rows.window, 4096).unwrap();
+        config.capacity = ContextCapacity::configured(rows.window);
+        config.managed_inference = Some(ManagedInference::checked_row_fixture(rows));
+        let capacity = Arc::new(GenerationCapacity::new(config));
+        config.engine_routes = Some(Arc::new(EngineRoutes::launched(
+            config.managed_inference.take().unwrap(),
+            capacity,
+        )));
+    })
+    .await;
+    let supervisor = &fixture.supervisor;
+    let routes = supervisor.config.engine_routes.as_ref().unwrap();
+    let policy = |settings| supervisor.coordination.policy(settings);
+    let catalog = || {
+        let choices = supervisor.context_choices(&supervisor.turn_settings());
+        let catalog = supervisor.config.chat_model_catalog(None, &choices);
+        let model = &catalog.models[0];
+        assert_eq!(model.context_tokens, rows.window);
+        let context = model.context.as_ref().unwrap();
+        assert_eq!(context.default, rows.window);
+        assert!(context.reason.contains("16 simultaneous requests"));
+        model.local.unwrap().pool
+    };
+    let limits = || {
+        let policy = policy(AgentSettings::default());
+        (
+            policy.root_fan_out.unwrap().get(),
+            policy.root_descendants.get(),
+        )
+    };
+    assert_eq!(routes.capacity().capacity.instances, 1);
+    assert_eq!(limits(), (32, 32));
+    assert_eq!(catalog(), Some(PoolStatus::default()));
+    for (per_agent, pinned, expected) in [(2, None, 2), (4, Some(7), 7)] {
+        let policy = policy(AgentSettings {
+            max_fan_out: std::num::NonZeroU16::new(per_agent).unwrap(),
+            root_fan_out: pinned.and_then(std::num::NonZeroU16::new),
+            ..Default::default()
+        });
+        assert_eq!(policy.root_fan_out.unwrap().get(), expected);
+        assert_eq!(policy.max_fan_out.get(), per_agent);
+    }
+
+    let mut streams = Vec::new();
+    for _ in 0..2 {
+        let route = routes
+            .route_model(SessionId::new(), None, false, MODEL, None)
+            .await
+            .unwrap();
+        let gate = route.gate.as_ref().unwrap();
+        let lease = gate.acquire().unwrap();
+        gate.check_dispatch().await.unwrap();
+        let pool = gate.pool().unwrap();
+        pool.begin(4096, 4096).unwrap();
+        pool.dispatched().unwrap();
+        streams.push((route, lease));
+    }
+    assert_eq!(limits(), (32, 32), "occupied rows still count");
+    let mut error = ModelError::new(ErrorKind::MemoryAdmission, "out of memory");
+    for (index, (route, _)) in streams.iter().enumerate() {
+        let pool = route.gate.as_ref().unwrap().pool().unwrap();
+        pool.end((index == 0).then_some(&mut error));
+    }
+    assert_eq!(error.kind, ErrorKind::PoolPressure);
+    assert_eq!(catalog().unwrap().max_requests, Some(15));
+    assert_eq!(limits(), (30, 30));
+    drop(streams);
+    routes.stopped();
+    assert_eq!(catalog(), None);
+    assert_eq!(limits(), (4, 20));
+    routes.relaunch(
+        ManagedInference::checked_row_fixture(rows),
+        routes.capacity(),
+    );
+    assert_eq!(limits(), (32, 32));
+    assert_eq!(catalog(), Some(PoolStatus::default()));
+    routes.withdraw(MODEL);
+    assert_eq!(limits(), (4, 20));
+}
+
 impl Fixture {
     pub(super) async fn new() -> Self {
         Self::with(|_, _| {}).await
@@ -261,6 +355,7 @@ async fn ephemeral_supersede_requires_a_settled_turn() {
             expected_revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "next"),
+            from_queue: None,
             supersede,
         };
         let CommandResult::Run(run) = execute(turn(0, None)).await.unwrap().outcome.result else {

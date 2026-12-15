@@ -458,6 +458,8 @@ fn capacity_notice(paths: &RuntimePaths) -> Option<String> {
 /// Activation never starts a measurement or asks for input. A user who
 /// explicitly enabled capacity notices still sees the status.
 fn after_activation(paths: &RuntimePaths, progress: &progress::Progress) {
+    // The updater is still the old binary and can outlive the launching
+    // terminal. Refresh embedded skills on the next eligible new client.
     if let Some(notice) = capacity_notice(paths) {
         progress.write(format!("{notice}\n").as_bytes());
     }

@@ -155,7 +155,7 @@ fn qualified(inputs: &LinuxProbeInputs, profile: &CapacityProfile) -> bool {
         source: candidate.backend_source_revision,
         binary: &linux_provision::binary_identity(),
         cuda: &linux_provision::runtime_identity(),
-        preset: &capacity_preset_digest(entry.id, files, &layout),
+        preset: &capacity_preset_digest(entry.id, files, &layout, Default::default()),
         repository: artifact.repository,
         revision: artifact.revision,
         weights: file(TierFileRole::Weights),

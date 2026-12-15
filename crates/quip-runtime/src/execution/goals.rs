@@ -868,6 +868,13 @@ pub(crate) fn session_card_goal(
         Some(record) => Some(record),
         None => store.latest_historical_goal(session)?,
     };
+    render_card_goal(blobs, record)
+}
+
+pub(crate) fn render_card_goal(
+    blobs: &BlobStore,
+    record: Option<GoalRecord>,
+) -> StoreResult<Option<GoalCard>> {
     record
         .map(|record| {
             let goal = read_goal(blobs, &record)?;
@@ -964,6 +971,7 @@ fn claim(
                     expected_revision: branch.context_revision,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, goal.objective()),
+                    from_queue: None,
                     supersede: None,
                 }
             };

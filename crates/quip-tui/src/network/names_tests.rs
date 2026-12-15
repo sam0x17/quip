@@ -42,6 +42,7 @@ fn family() -> Family {
 
 fn node(branch: &Branch, payload: NodePayload) -> ConversationNode {
     ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent: None,
         session_id: branch.session_id,
@@ -210,6 +211,7 @@ async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
         let mut longer = nodes.clone();
         // A reply after the window, which the next read brings.
         longer.push(ConversationNode {
+            step_ms: None,
             parent: nodes.last().map(|node| node.id),
             ..node(&family.branch, mail(family.grandchild))
         });
@@ -282,6 +284,7 @@ async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
         let mut longer = nodes.clone();
         // A reply after the window, which the next read brings.
         longer.push(ConversationNode {
+            step_ms: None,
             parent: nodes.last().map(|node| node.id),
             ..node(&family.branch, mail(family.grandchild))
         });

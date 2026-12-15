@@ -22,7 +22,39 @@ pub trait TurnObserver: Send + Sync {
     fn observe(&self, preview: &TurnPreview);
 }
 
+#[derive(Default)]
+struct ThinkingTime {
+    start: Option<Instant>,
+    elapsed: Option<Duration>,
+    multiple: bool,
+}
+
+impl ThinkingTime {
+    fn finish(&mut self) {
+        if let Some(start) = self.start.take() {
+            self.elapsed = Some(start.elapsed());
+        }
+    }
+
+    fn observe(&mut self, event: &ModelEvent) {
+        match event {
+            ModelEvent::Thinking(text) if !text.is_empty() => {
+                self.multiple |= self.elapsed.is_some();
+                self.start.get_or_insert_with(Instant::now);
+            }
+            ModelEvent::Text(_)
+            | ModelEvent::ToolCallFragment { .. }
+            | ModelEvent::Boundary(BlockKind::Text | BlockKind::ToolCall)
+            | ModelEvent::Finish(_) => {
+                self.finish();
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) struct Progress {
+    thinking: ThinkingTime,
     state: Option<Live>,
 }
 
@@ -40,6 +72,7 @@ struct Live {
 impl Progress {
     pub(super) fn new(lease: RunLease, observer: Option<Arc<dyn TurnObserver>>) -> Self {
         Self {
+            thinking: ThinkingTime::default(),
             state: observer.map(|observer| Live {
                 observer,
                 preview: TurnPreview {
@@ -89,6 +122,7 @@ impl Progress {
     /// is durable history once persisted, so it must not stay in the preview.
     /// The next publish carries the cleared stream.
     pub(super) fn clear_stream(&mut self) {
+        self.thinking = ThinkingTime::default();
         let Some(state) = &mut self.state else {
             return;
         };
@@ -207,7 +241,24 @@ impl Progress {
         self.publish(false);
     }
 
+    /// A failed stream can end without sending Finish. Stop its clock
+    /// before retry scheduling and journal writes.
+    pub(super) fn end_generation(&mut self) {
+        self.thinking.finish();
+    }
+
+    pub(super) fn thinking_ms(&self) -> Option<u64> {
+        if self.thinking.multiple {
+            return None;
+        }
+        self.thinking
+            .elapsed
+            .or_else(|| self.thinking.start.map(|start| start.elapsed()))
+            .map(|duration| duration.as_millis() as u64)
+    }
+
     pub(super) fn event(&mut self, event: &ModelEvent) {
+        self.thinking.observe(event);
         let Some(state) = &mut self.state else {
             return;
         };
@@ -462,6 +513,34 @@ mod tests {
             assert_eq!(&whole[offset as usize..], tail);
         }
         (tail, offset)
+    }
+
+    #[test]
+    fn thinking_time_excludes_the_answer_and_resets_even_without_a_preview() {
+        let mut progress = Progress::new(
+            RunLease {
+                run_id: quip_types::RunId::new(),
+                epoch: 1,
+            },
+            None,
+        );
+        progress.generation();
+        assert_eq!(progress.thinking_ms(), None);
+        progress.event(&ModelEvent::Thinking("plan".into()));
+        progress.thinking.start = Some(Instant::now() - Duration::from_secs(2));
+        progress.event(&ModelEvent::Text("done".into()));
+        let duration = progress.thinking_ms().unwrap();
+        assert!(duration >= 2000);
+        progress.event(&ModelEvent::Text("!".into()));
+        assert_eq!(progress.thinking_ms(), Some(duration));
+        progress.event(&ModelEvent::Thinking("again".into()));
+        assert_eq!(progress.thinking_ms(), None);
+        progress.generation();
+        assert_eq!(progress.thinking_ms(), None);
+        progress.event(&ModelEvent::Thinking("new".into()));
+        progress.end_generation();
+        assert!(progress.thinking.start.is_none());
+        assert!(progress.thinking_ms().is_some());
     }
 
     #[test]

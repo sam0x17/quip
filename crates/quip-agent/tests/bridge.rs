@@ -32,6 +32,7 @@ fn path(payloads: Vec<NodePayload>) -> Vec<ConversationNode> {
         .into_iter()
         .map(|payload| {
             let node = ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id,
                 branch_id,

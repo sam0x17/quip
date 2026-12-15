@@ -122,6 +122,8 @@ pub(super) struct OpenChat<'a> {
 pub(super) struct Probe {
     /// The daemon's latest capacity status.
     pub(super) status: Option<CapacityStatus>,
+    /// Last typed model-pool read, independent of the dismissible banner.
+    pub(super) pool: Option<quip_types::PoolStatus>,
     /// Local monotonic time of the last successful status poll.
     received: Duration,
     /// The daemon generation that answered it.

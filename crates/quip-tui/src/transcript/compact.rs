@@ -121,6 +121,9 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>], open: 
             row.diff = Some(Diff { totals, edits });
         }
     }
+    if let [call] = calls {
+        row.time = call.duration();
+    }
     row.push(rows, width, Some(open));
 }
 
@@ -224,9 +227,6 @@ fn single(call: &CallView<'_>) -> Row {
         ToolKind::Shell => {
             let mut row = Row::target("Ran", target);
             row.lines = shell_lines(call);
-            row.time = summary
-                .and_then(|summary| summary.wall_ms)
-                .and_then(elapsed);
             if let Some(code) = call.exit_failure() {
                 row.mark = Some(format!(" · exit {code}"));
             }
@@ -242,6 +242,7 @@ fn single(call: &CallView<'_>) -> Row {
             None => Row::new(vec![Phrase::text(&format!("Called {}", call.name))]),
         },
     };
+    row.time = call.duration();
     if row.phrase.is_empty() {
         row.phrase = group_phrase(std::slice::from_ref(call));
     }
@@ -769,33 +770,54 @@ pub(super) fn clip(spans: Vec<Span<'static>>, columns: usize) -> Vec<Span<'stati
     clipped
 }
 
+impl CallView<'_> {
+    /// A detached command only has its provisional result. Its final
+    /// duration is still unknown.
+    pub(super) fn duration(&self) -> Option<String> {
+        let result = self.result?;
+        if self.detached().is_some() || self.unknown() {
+            return None;
+        }
+        if let Some(ms) = self.summary.and_then(|summary| summary.wall_ms) {
+            elapsed(ms).or_else(|| result.step_time.map(finished))
+        } else {
+            result.step_time.map(finished)
+        }
+    }
+}
+
 /// A wall time as rows show it, or `None` under one second. Tenths are
 /// rounded before the unit is chosen, so 59.96 seconds is `1m 0s`.
 fn elapsed(milliseconds: u64) -> Option<String> {
     if milliseconds < 1000 {
         return None;
     }
-    let tenths = (milliseconds + 50) / 100;
+    let tenths = milliseconds.saturating_add(50) / 100;
     if tenths < 600 {
         return Some(format!("{}.{}s", tenths / 10, tenths % 10));
     }
-    let seconds = (milliseconds / 1000).max(60);
-    Some(if seconds < 3600 {
-        format!("{}m {}s", seconds / 60, seconds % 60)
-    } else {
-        format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)
-    })
+    running(Duration::from_secs((milliseconds / 1000).max(60)))
+}
+
+/// A completed step has an observed duration even for fast local work.
+pub(super) fn finished(duration: Duration) -> String {
+    running(duration).unwrap_or_else(|| "<1s".to_owned())
 }
 
 /// How long a live call has run, in whole seconds so that it changes once
 /// a second, or `None` under one second.
-fn running(elapsed: Duration) -> Option<String> {
+pub(super) fn running(elapsed: Duration) -> Option<String> {
     let seconds = elapsed.as_secs();
     match seconds {
         0 => None,
         1..60 => Some(format!("{seconds}s")),
         60..3600 => Some(format!("{}m {}s", seconds / 60, seconds % 60)),
-        _ => Some(format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)),
+        _ => Some(format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )),
     }
 }
 
@@ -829,7 +851,7 @@ mod tests {
         assert_eq!(elapsed(60_000).as_deref(), Some("1m 0s"));
         assert_eq!(elapsed(65_000).as_deref(), Some("1m 5s"));
         assert_eq!(elapsed(3_599_999).as_deref(), Some("59m 59s"));
-        assert_eq!(elapsed(3_725_000).as_deref(), Some("1h 02m"));
+        assert_eq!(elapsed(3_725_000).as_deref(), Some("1h 02m 05s"));
     }
 
     #[test]

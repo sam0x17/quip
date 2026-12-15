@@ -34,6 +34,7 @@ use std::{
     io::Write,
     ops::Range,
     sync::Arc,
+    time::Duration,
 };
 use tool::{BoxState, call_details, call_path, render_tool, tool_argument_preview};
 
@@ -425,6 +426,9 @@ enum EntryKind {
 
 struct Entry {
     id: NodeId,
+    /// One thinking run, a tool result, or a compaction. Prefer the
+    /// recorded duration to this terminal's partial observation.
+    step_time: Option<Duration>,
     kind: EntryKind,
     sections: Vec<Section>,
     bytes: usize,
@@ -435,6 +439,14 @@ struct Entry {
     /// For a tool result: the lines that look like instructions aimed at
     /// the agent, when they are worth a notice.
     instructions: Option<String>,
+}
+
+/// Keep labels unchanged during the first second and on older history.
+pub(crate) fn timed_label(label: &str, duration: Option<Duration>) -> String {
+    match duration.and_then(compact::running) {
+        Some(time) => format!("{label} ({time})..."),
+        None => format!("{label}..."),
+    }
 }
 
 /// What the security notices know of the current turn.
@@ -773,6 +785,19 @@ impl Transcript {
             None => matches!(item, Item::Tool(id) if self.shows_call(id)),
         });
         self.overrides = overrides;
+    }
+
+    /// Supplement a new entry if the daemon did not report the duration.
+    /// Only keep the measurement as long as its entry is in the window.
+    pub(crate) fn observed_time(&mut self, node: NodeId, elapsed: Duration) {
+        if elapsed.as_secs() != 0
+            && let Some(entry) = self.entries.iter_mut().rev().find(|entry| entry.id == node)
+            && entry.step_time.is_none()
+        {
+            entry.step_time = Some(elapsed);
+            self.forget_entries(&HashSet::from([node]));
+            self.cached_width = None;
+        }
     }
 
     /// Immutable nodes already present in the window are ignored.
@@ -1225,13 +1250,15 @@ impl Transcript {
         text: &str,
         thinking: &str,
         show_thinking: bool,
+        elapsed: Option<Duration>,
         width: u16,
     ) -> (Vec<Line<'static>>, Vec<RowSource>) {
         let mut rows = self.new_rows();
         let mut builder = Builder::new();
         builder.reasoning("", thinking, 2048, 0);
         builder.section("", text, Kind::Markdown, Tone::Default);
-        let entry = builder.finish(NodeId::new(), EntryKind::Assistant);
+        let mut entry = builder.finish(NodeId::new(), EntryKind::Assistant);
+        entry.step_time = elapsed.filter(|d| d.as_secs() > 0);
         let display = Display {
             thinking: show_thinking,
             tools: false,
@@ -1922,6 +1949,19 @@ impl Entry {
                             run += 1;
                             let start = rows.pushed;
                             let open = display.expanded(&item);
+                            // Only one duration is recorded for this message.
+                            // Never repeat it on later thinking blocks.
+                            let elapsed = self.step_time.filter(|_| run == 1);
+                            if !open || elapsed.is_some() {
+                                let label = match elapsed {
+                                    Some(time) => {
+                                        format!("Thinking ({})...", compact::finished(time))
+                                    }
+                                    None => "Thinking...".to_owned(),
+                                };
+                                rows.padded(&label, width, rows.theme.thinking, base, false);
+                                rows.synthetic_since(start);
+                            }
                             if open {
                                 rows.markdown_cached(
                                     &paragraphs.join("\n\n"),
@@ -1930,11 +1970,6 @@ impl Entry {
                                     MarkdownOptions::default(),
                                     preview.as_deref_mut().map(|cache| &mut cache.thinking),
                                 );
-                            } else {
-                                // A label for the closed block, which a copy leaves out.
-                                let label = rows.pushed;
-                                rows.padded("Thinking...", width, rows.theme.thinking, base, false);
-                                rows.synthetic_since(label);
                             }
                             rows.region(start..rows.pushed, false, item, open);
                             needs_spacer = true;
@@ -2021,7 +2056,12 @@ impl Entry {
                 let start = rows.pushed;
                 for section in &self.sections {
                     if !section.title.is_empty() {
-                        rows.padded(&section.title, width, rows.theme.custom_label, card, true);
+                        if let Some(time) = self.step_time.map(compact::finished) {
+                            let title = format!("{} ({time})", section.title);
+                            rows.padded(&title, width, rows.theme.custom_label, card, true);
+                        } else {
+                            rows.padded(&section.title, width, rows.theme.custom_label, card, true);
+                        }
                         rows.blank(card);
                     }
                     if let Some(label) = collapsed.filter(|_| !expanded) {
@@ -2083,6 +2123,7 @@ fn failed_result(message: &str) -> Entry {
     let body = if message.is_empty() { "Error" } else { message };
     Entry {
         id: NodeId::new(),
+        step_time: None,
         kind: EntryKind::Tool {
             id: None,
             failed: true,
@@ -2886,6 +2927,7 @@ impl Builder {
         }
         Entry {
             id,
+            step_time: None,
             kind,
             sections: self.sections,
             bytes: self.bytes,
@@ -2899,6 +2941,7 @@ impl Builder {
 fn preview(node: &ConversationNode) -> Entry {
     let mut entry = entry(node);
     entry.turn = turn_mark(node);
+    entry.step_time = node.step_ms.map(Duration::from_millis);
     entry
 }
 
@@ -3480,6 +3523,7 @@ mod tests {
 
     fn node(payload: NodePayload) -> ConversationNode {
         ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),
@@ -5636,8 +5680,8 @@ mod streaming {
                 let reply = &text[..end.saturating_sub(thought.len())];
                 let show = end % 5 != 0;
                 assert_eq!(
-                    transcript.assistant_preview_rows(reply, thought, show, width),
-                    Transcript::default().assistant_preview_rows(reply, thought, show, width),
+                    transcript.assistant_preview_rows(reply, thought, show, None, width),
+                    Transcript::default().assistant_preview_rows(reply, thought, show, None, width),
                     "offset {end}, width {width}",
                 );
             }

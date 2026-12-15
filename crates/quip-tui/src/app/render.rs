@@ -638,7 +638,7 @@ impl App {
             .or_else(|| {
                 self.compaction
                     .as_ref()
-                    .map(|state| ("accent", state.progress(hints)))
+                    .map(|state| ("accent", state.progress(hints, self.clock.since(self.started))))
             })
             .or_else(|| {
                 self.retry_progress()
@@ -646,10 +646,11 @@ impl App {
             })
             .or_else(|| {
                 working.then(|| match self.preview.as_ref() {
-                    Some(preview) if preview.phase == TurnPhase::Compacting => (
-                        "accent",
-                        format!("Auto-compacting...{}", hints.instruction(AppInterrupt, "cancel")),
-                    ),
+                    Some(preview) if preview.phase == TurnPhase::Compacting => {
+                        let elapsed = self.steps.compacting(self.clock.since(self.started));
+                        let label = crate::transcript::timed_label("Auto-compacting", elapsed);
+                        ("accent", format!("{label}{}", hints.instruction(AppInterrupt, "cancel")))
+                    }
                     Some(preview) if preview.phase == TurnPhase::WaitingForSettings => (
                         "accent",
                         format!(
@@ -773,13 +774,6 @@ impl App {
         let cached = self.transcript.rows(width).len();
         let at = self.transcript.live_row().unwrap_or(cached).min(cached);
         let now = self.clock.since(self.started);
-        let executing = self.executing_call();
-        if let Some(id) = &executing {
-            self.live_seen.retain(|seen, _| seen == id);
-            self.live_seen.entry(id.clone()).or_insert(now);
-        } else {
-            self.live_seen.clear();
-        }
         // In regular mode, a live row the last draw left in scrollback keeps
         // the spinner frame and time it was drawn with: a change there would
         // take a full reprint on every frame. Rows still on the screen move.
@@ -794,10 +788,7 @@ impl App {
         };
         let time = |id: Option<&str>| id.and_then(|id| still.get(id).copied()).unwrap_or(now);
         let spinner = |id: Option<&str>| spinner_at(time(id));
-        let elapsed = |id: &str| {
-            let seen = self.live_seen.get(id)?;
-            Some(time(Some(id)).saturating_sub(*seen))
-        };
+        let elapsed = |id: &str| self.steps.tool(id, time(Some(id)));
         let live = Live {
             spinner: &spinner,
             elapsed: &elapsed,
@@ -829,6 +820,22 @@ impl App {
             .iter()
             .map(|&row| row + offset + if row >= at { shift } else { 0 })
             .collect();
+        // In regular mode, changing the header of a long expanded
+        // thought after it entered scrollback would reprint the whole
+        // document each second. Keep its last frame until the reply saves.
+        let thinking_row = tail_start
+            + 1
+            + usize::from(
+                self.preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.truncated),
+            );
+        self.thinking_drawn = match self.steps.thinking(now) {
+            Some(elapsed) if !self.fullscreen && thinking_row < self.view.shown.start => {
+                Some(self.thinking_drawn.unwrap_or(elapsed).min(elapsed))
+            }
+            elapsed => elapsed,
+        };
         if !self.older {
             let Preview {
                 lines: preview,
@@ -1304,20 +1311,8 @@ impl App {
             .is_some_and(super::tree::Picker::summary_running)
     }
 
-    fn spinner(&self) -> char {
+    pub(super) fn spinner(&self) -> char {
         spinner_at(self.clock.since(self.started))
-    }
-
-    /// The call the run is executing: the executor's preview names it,
-    /// under its durable ID, from the moment it starts the call. Quip runs
-    /// a message's calls in order, so the calls after it wait.
-    fn executing_call(&self) -> Option<String> {
-        let preview = self.preview.as_ref()?;
-        if !self.is_working() || preview.phase != TurnPhase::ExecutingTool {
-            return None;
-        }
-        let call_id = &preview.tools.first()?.call_id;
-        (!call_id.is_empty()).then(|| call_id.clone())
     }
 
     /// The tool calls of the reply streaming below the transcript, or `None`
@@ -1393,6 +1388,7 @@ impl App {
             &preview.text,
             &preview.thinking,
             self.thinking,
+            self.thinking_drawn,
             width,
         );
         sources.resize(first, RowSource::default());

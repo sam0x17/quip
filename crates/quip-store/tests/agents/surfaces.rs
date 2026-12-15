@@ -490,6 +490,78 @@ fn a_root_stopped_during_a_command_holds_mail_until_it_is_reconciled() {
 }
 
 #[test]
+fn picker_cards_refresh_mail_and_agent_state_between_reads() {
+    fn check(store: &Store, id: SessionId, now: TimestampMs) -> SessionCard {
+        let (card, goal) = store.picker_card(id, ENGINE, now).unwrap();
+        assert!(goal.is_none());
+        let mut expected = store.session_card(id).unwrap();
+        expected.mail = store.mail_badges(id, ENGINE, now).unwrap();
+        assert_eq!(card, expected);
+        card
+    }
+
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    // The first card predates activation of the agent tables.
+    assert_eq!(check(&fixture.store, root, 1).mail, None);
+    let (child, actor) = running_child(&mut fixture);
+    assert!(check(&fixture.store, child.id, 2).agent.is_some());
+    assert_eq!(check(&fixture.store, root, 2).mail, None);
+
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Which file?",
+    );
+    assert_eq!(
+        check(&fixture.store, root, 10).mail.unwrap().open_questions,
+        1
+    );
+    assert_eq!(check(&fixture.store, child.id, 10).mail, None);
+    root_reads(&mut fixture, 1_000);
+    assert_eq!(
+        check(&fixture.store, root, 1_001).mail.unwrap().mail_turns,
+        1
+    );
+}
+
+#[test]
+fn a_picker_card_without_mail_still_validates_its_session() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let _ = running_child(&mut fixture);
+    assert!(matches!(
+        fixture.store.picker_card(SessionId::new(), ENGINE, 10),
+        Err(StoreError::NotFound {
+            kind: "session",
+            ..
+        })
+    ));
+    assert_eq!(
+        fixture.store.picker_card(root, ENGINE, 10).unwrap().0.mail,
+        None
+    );
+
+    // A saved row with invalid content cannot be treated as an absent card.
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE sessions SET record = '{}' WHERE id = ?1",
+            [root.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    assert!(matches!(
+        fixture.store.picker_card(root, ENGINE, 11),
+        Err(StoreError::Serialization(_))
+    ));
+}
+
+#[test]
 fn badge_probes_see_the_first_message_and_do_not_reuse_another_chats_counts() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
@@ -688,6 +760,10 @@ fn a_malformed_user_timestamp_cannot_silently_hide_a_mail_badge() {
     );
     assert!(matches!(
         fixture.store.mail_badges(root, ENGINE, 1_200),
+        Err(StoreError::Database(rusqlite::Error::InvalidColumnType(..)))
+    ));
+    assert!(matches!(
+        fixture.store.picker_card(root, ENGINE, 1_200),
         Err(StoreError::Database(rusqlite::Error::InvalidColumnType(..)))
     ));
 }

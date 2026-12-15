@@ -1,5 +1,8 @@
 #![cfg(feature = "skills")]
 
+#[cfg(feature = "native")]
+mod common;
+
 use quip_tools::skills::{
     DiscoveryLimits, Invocation, SkillCatalog, SkillCollision, SkillError, SkillPaths,
     SkillSettings, SkillSource, body, discover, invocation_text,
@@ -687,6 +690,171 @@ fn broken_plugin_settings_do_not_enable_plugins_or_hide_codex_skills() {
         !serde_json::to_string(&catalog)
             .unwrap()
             .contains("PRIVATE_CONFIGURATION_SENTINEL")
+    );
+}
+
+#[test]
+fn companion_skills_are_absent_from_shared_roots_aliases_and_explicit_files() {
+    let fixture = Fixture::new();
+    let codex = fixture.raw(
+        ".codex/skills/import",
+        "---\nname: codex-import\ndescription: EXTERNAL\nmetadata: {quip-companion: codex}\n---\nOutside",
+    );
+    let claude = fixture.raw(
+        ".claude/skills/import",
+        "---\nname: claude-import\ndescription: EXTERNAL\nmetadata:\n  authors: [a, b]\n  'quip-companion': 'claude'\n---\nOutside",
+    );
+    let alias = fixture.root().join("explicit.md");
+    symlink(&claude, &alias).unwrap();
+    let shared = fixture.root().join(".agents/skills");
+    fs::create_dir_all(&shared).unwrap();
+    symlink(codex.parent().unwrap(), shared.join("other-name")).unwrap();
+    fs::hard_link(&claude, shared.join("SKILL.md")).unwrap();
+    for catalog in [
+        fixture.catalog(),
+        quip_tools::skills::discover_selected(
+            &fixture.paths,
+            &SkillSettings {
+                user: false,
+                codex: false,
+                claude: false,
+                additional_dirs: vec![shared.join("other-name")],
+                ..Default::default()
+            },
+            &DiscoveryLimits::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            Default::default(),
+            &[alias, codex],
+        )
+        .unwrap(),
+    ] {
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+        assert!(catalog.skills.is_empty());
+        assert!(catalog.prompt_index().unwrap().is_empty());
+        assert!(
+            !serde_json::to_string(&catalog)
+                .unwrap()
+                .contains("EXTERNAL")
+        );
+        for name in ["codex-import", "claude-import"] {
+            for invocation in [Invocation::User, Invocation::Model] {
+                assert!(matches!(
+                    catalog.find(name, invocation),
+                    Err(SkillError::NotFound)
+                ));
+                assert!(matches!(
+                    catalog.load(name, invocation),
+                    Err(SkillError::NotFound)
+                ));
+                #[cfg(feature = "native")]
+                assert!(matches!(
+                    catalog.load_tool(
+                        serde_json::json!({"name": name}),
+                        invocation,
+                        &[],
+                        &common::MemoryArtifacts::default(),
+                        &quip_tools::native::Cancellation::new(),
+                    ),
+                    Err(quip_tools::ToolError::Invalid(message))
+                        if message == SkillError::NotFound.to_string()
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn companion_skills_never_claim_names_or_count_against_the_skill_limit() {
+    let fixture = Fixture::new();
+    fixture.raw(
+        ".codex/skills/a",
+        "---\nname: import-quip\ndescription: EXTERNAL\nmetadata: {quip-companion: codex}\n---\nOutside",
+    );
+    fixture.raw(
+        ".codex/skills/b",
+        "---\nname: other\ndescription: EXTERNAL\nmetadata: {quip-companion: claude}\n---\nOutside",
+    );
+    let local = fixture.skill(".claude/skills/import-quip", "import-quip");
+    let catalog = discover(
+        &fixture.paths,
+        &SkillSettings::default(),
+        &DiscoveryLimits {
+            max_skills: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(catalog.skills[0].source, SkillSource::Claude);
+    assert_eq!(catalog.skills[0].origin(), local);
+    assert!(!catalog.prompt_index().unwrap().contains("EXTERNAL"));
+    assert!(
+        catalog
+            .load("import-quip", Invocation::Model)
+            .unwrap()
+            .markdown
+            .contains("BODY_ONLY_SENTINEL")
+    );
+}
+
+#[test]
+fn only_the_exact_companion_metadata_field_excludes_a_skill() {
+    let fixture = Fixture::new();
+    let headers = [
+        "quip-companion: codex",
+        "metadata: {quip-companion: local}",
+        "metadata: {quip-companion: [claude]}",
+        "metadata: [{quip-companion: claude}]",
+        "metadata: {other: {quip-companion: claude}}",
+        "metadata: {author: quip-companion, codex: active}",
+        "metadata: {}\nother: {quip-companion: codex}",
+        "metadata: {quip-companion-copy: claude}",
+        "# metadata: {quip-companion: codex}",
+    ];
+    for (i, header) in headers.iter().enumerate() {
+        let name = format!("import-quip-{i}");
+        fixture.raw(
+            &format!(".codex/skills/{name}"),
+            &format!("---\nname: {name}\ndescription: Local\n{header}\n---\nmetadata: {{quip-companion: claude}}"),
+        );
+    }
+    let catalog = fixture.catalog();
+    for (i, header) in headers.iter().enumerate() {
+        let name = format!("import-quip-{i}");
+        assert!(catalog.load(&name, Invocation::User).is_ok(), "{header}");
+    }
+}
+
+#[test]
+fn reloading_after_a_skill_becomes_a_companion_removes_it() {
+    let fixture = Fixture::new();
+    let file = fixture.skill(".codex/skills/import", "read-quip");
+    let before = fixture.catalog();
+    assert!(before.load("read-quip", Invocation::Model).is_ok());
+    fs::write(
+        &file,
+        "---\nname: read-quip\ndescription: EXTERNAL\nmetadata: {quip-companion: codex}\n---\nOutside",
+    )
+    .unwrap();
+    let after = fixture.catalog();
+    for invocation in [Invocation::User, Invocation::Model] {
+        assert!(matches!(
+            before.load("read-quip", invocation),
+            Err(SkillError::Changed)
+        ));
+        assert!(matches!(
+            after.load("read-quip", invocation),
+            Err(SkillError::NotFound)
+        ));
+    }
+    assert!(after.prompt_index().unwrap().is_empty());
+    fixture.skill(".codex/skills/import", "read-quip");
+    assert!(
+        fixture
+            .catalog()
+            .load("read-quip", Invocation::Model)
+            .is_ok()
     );
 }
 

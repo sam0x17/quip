@@ -192,6 +192,7 @@ impl PreparedForeignEntry {
     /// Placement is assigned by the import transaction.
     pub fn into_node(self, session_id: SessionId, branch_id: BranchId) -> ConversationNode {
         ConversationNode {
+            step_ms: None,
             id: self.id,
             session_id,
             branch_id,

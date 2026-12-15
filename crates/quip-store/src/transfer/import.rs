@@ -453,6 +453,7 @@ impl Visitor for Importer<'_> {
         }
         let branch_id = self.branch_id(record.branch);
         let node = ConversationNode {
+            step_ms: None,
             id: self.node_id(record.id),
             session_id: self.session_id,
             branch_id,

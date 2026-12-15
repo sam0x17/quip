@@ -29,6 +29,7 @@ pub(super) async fn finished(mut stream: BufReader<UnixStream>) {
 /// One assistant message making `calls`, followed by results for `results`.
 fn nodes(branch: &Branch, calls: &[&str], results: &[&str]) -> Vec<ConversationNode> {
     let node = |message| ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent: None,
         session_id: branch.session_id,

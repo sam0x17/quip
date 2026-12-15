@@ -1,5 +1,6 @@
 //! Bounded plain-text editing. Byte offsets always refer to grapheme boundaries.
 
+use quip_types::QueuedDraftId;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -39,7 +40,10 @@ pub(crate) struct Editor {
     history: VecDeque<String>,
     history_bytes: usize,
     history_index: Option<usize>,
-    draft: Option<(String, usize)>,
+    // The queue entry belongs to this draft only. Recalling history,
+    // submitting or clearing the editor must not tag an unrelated prompt.
+    pub(crate) queued: Option<QueuedDraftId>,
+    draft: Option<(String, usize, Option<QueuedDraftId>)>,
     layout: RefCell<LayoutCache>,
     edits: EditHistory,
     /// The other end of a mouse selection, whose moving end is the cursor.
@@ -63,6 +67,7 @@ enum LastEdit {
 
 #[derive(Clone, Debug)]
 struct UndoEdit {
+    queued: Option<QueuedDraftId>,
     start: usize,
     inserted: usize,
     removed: String,
@@ -246,6 +251,7 @@ impl Editor {
         self.reset_undo();
         self.cursor = normalized.len();
         self.text = normalized;
+        self.queued = None;
         self.preferred_column = None;
         Ok(())
     }
@@ -258,6 +264,7 @@ impl Editor {
         self.reset_undo();
         self.cursor = 0;
         self.preferred_column = None;
+        self.queued = None;
         std::mem::take(&mut self.text)
     }
 
@@ -399,6 +406,7 @@ impl Editor {
         self.text
             .replace_range(edit.start..edit.start + edit.inserted, &edit.removed);
         self.invalidate_edit(edit.start);
+        self.queued = edit.queued;
         self.cursor = edit.cursor;
         self.preferred_column = None;
         self.edits.last = LastEdit::Other;
@@ -506,6 +514,7 @@ impl Editor {
         } else {
             self.edits.undo_bytes += removed.len();
             self.edits.undo.push_back(UndoEdit {
+                queued: self.queued,
                 start,
                 inserted: value.len(),
                 removed,
@@ -518,6 +527,9 @@ impl Editor {
             }
         }
         self.text.replace_range(start..end, value);
+        if self.text.is_empty() {
+            self.queued = None;
+        }
         self.invalidate_edit(start);
         self.cursor = next_boundary(&self.text, start + value.len());
         self.preferred_column = None;
@@ -677,7 +689,7 @@ impl Editor {
         let index = match self.history_index {
             Some(index) => index - 1,
             None => {
-                self.draft = Some((self.text.clone(), self.cursor));
+                self.draft = Some((self.text.clone(), self.cursor, self.queued.take()));
                 self.history.len() - 1
             }
         };
@@ -703,7 +715,8 @@ impl Editor {
             self.text.clone_from(&self.history[index + 1]);
             self.cursor = self.text.len();
         } else {
-            let (text, cursor) = self.draft.take().unwrap_or_default();
+            let (text, cursor, queued) = self.draft.take().unwrap_or_default();
+            self.queued = queued;
             self.text = text;
             self.cursor = cursor;
             self.history_index = None;

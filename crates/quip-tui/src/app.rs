@@ -34,6 +34,7 @@ mod permissions;
 mod picker;
 mod preferences;
 mod probe;
+mod queued_draft;
 pub(crate) mod reload;
 pub(crate) mod render;
 mod retry;
@@ -44,8 +45,10 @@ mod selection;
 mod service;
 mod settings;
 mod shell;
+mod step_time;
 mod steps;
 mod supersede;
+mod title;
 mod totals;
 mod transfer;
 mod tree;
@@ -321,6 +324,7 @@ pub(crate) async fn run(
                     if exit { break; }
                     frames.receive(Cause::Palette, dirty);
                     dirty |= app.take_palette(&mut probe);
+                    terminal.set_title(app.window_title())?;
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
@@ -351,6 +355,7 @@ pub(crate) async fn run(
                 if exit { break; }
                 frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
+                terminal.set_title(app.window_title())?;
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     schedule.drew(Instant::now());
                     if layout == TerminalMode::Regular {
@@ -633,6 +638,8 @@ struct App {
     startup_expanded: bool,
     older: bool,
     drafts: HashMap<SessionId, String>,
+    saved_queue_ids: HashMap<SessionId, QueuedDraftId>,
+    submitted_queue_id: Option<QueuedDraftId>,
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
@@ -671,9 +678,10 @@ struct App {
     clock: render::Clock,
     /// The retry-end or blocked-run error, until the History that may hold the run's last attempt.
     retry_end: Option<retry::RetryEnd>,
-    /// When the call the run is executing was first seen executing, as
-    /// `clock.since(started)`.
-    live_seen: HashMap<String, Duration>,
+    /// Step timers start when this client first observes the work.
+    steps: step_time::Steps,
+    /// How long the last frame showed on the streaming thinking header.
+    thinking_drawn: Option<Duration>,
     /// Each call last drawn live, with its first document row and the time
     /// it was drawn at, which regular mode keeps while the row is in
     /// scrollback, where a change would take a reprint.
@@ -816,6 +824,8 @@ impl Default for App {
             startup_expanded: false,
             older: false,
             drafts: HashMap::new(),
+            saved_queue_ids: HashMap::new(),
+            submitted_queue_id: None,
             switching: false,
             model: None,
             usage: None,
@@ -844,7 +854,8 @@ impl Default for App {
             started: Instant::now(),
             clock: render::Clock::System,
             retry_end: None,
-            live_seen: HashMap::new(),
+            steps: step_time::Steps::default(),
+            thinking_drawn: None,
             live_drawn: HashMap::new(),
             logo_frame: 0,
             logo_visible: false,
@@ -1105,6 +1116,7 @@ impl App {
             Ok(mut modal) => {
                 modal.set_themes(self.settings_themes());
                 modal.follow_daemon(self.models.state(), source.display_profile(paths));
+                modal.follow_pool(self.probe.pool);
                 modal.wait_for_writes(self.preference_writes.watch());
                 self.settings = Some(modal);
                 self.prepare_preferences();
@@ -1447,6 +1459,7 @@ impl App {
     fn observe_run(&mut self, run: Option<Run>) {
         if self.run.as_ref().map(Run::lease) != run.as_ref().map(Run::lease) {
             self.run_seen_at = run.as_ref().map(|_| self.clock.now_ms());
+            self.steps = step_time::Steps::default();
         }
         self.run = run;
     }
@@ -1514,8 +1527,7 @@ impl App {
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
-                        let draft = self.drafts.remove(&session.id).unwrap_or_default();
-                        let _ = self.editor.set_text(&draft);
+                        self.restore_chat_draft(session.id);
                     }
                 }
                 self.model = None;
@@ -1543,6 +1555,7 @@ impl App {
                 }
                 self.reset_selection();
                 self.nodes = nodes;
+                self.steps = step_time::Steps::default();
                 self.preview = None;
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
@@ -1590,7 +1603,9 @@ impl App {
                 self.transcript.set_agent_names(&names);
                 if live {
                     self.transcript.follow(&self.nodes, &nodes);
+                    self.finish_steps(&nodes);
                 } else {
+                    self.steps = step_time::Steps::default();
                     self.transcript.replace(&nodes);
                 }
                 self.observe_history(&nodes, older);
@@ -1704,12 +1719,19 @@ impl App {
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
                     self.preview = None;
+                    self.steps = step_time::Steps::default();
                     self.gpu_wait = None;
                 }
                 self.observe_run(run);
             }
             Update::GpuWait(message) => self.gpu_wait = message,
-            Update::PoolNotice(notice) => self.probe.pool_notice(notice),
+            Update::Pool(pool) => {
+                self.probe.pool = pool;
+                self.probe.pool_notice(pool.and_then(PoolStatus::notice));
+                if let Some(modal) = &mut self.settings {
+                    modal.follow_pool(pool);
+                }
+            }
             Update::Capacity {
                 status,
                 generation,
@@ -1746,6 +1768,11 @@ impl App {
                 let running = matches!(run.state, RunState::Running | RunState::Waiting);
                 self.run_notices(preview.lease, &preview.notices);
                 if running {
+                    self.steps.observe(
+                        self.preview.as_ref(),
+                        &preview,
+                        self.clock.since(self.started),
+                    );
                     self.note_wait(&preview);
                     self.preview_head = self.transcript.latest_id();
                     self.preview = Some(preview);
@@ -1913,6 +1940,7 @@ impl App {
                     self.accept_steering(branch_id, input_id, preview);
                 }
                 self.attachments.submitted = None;
+                self.submitted_queue_id = None;
                 if let Some(session) = &self.session {
                     let keep = self.attachments.selected(session.id, self.editor.text());
                     self.attachments.forget(session.id);
@@ -1924,7 +1952,23 @@ impl App {
                 self.status.clear();
             }
             Update::InputQueue { branch_id, items } => {
+                // A changed queue must never turn an existing draft into a new send.
+                // Keep its ID until the draft is explicitly cleared or accepted.
+                if self.branch.as_ref().is_some_and(|b| b.id == branch_id)
+                    && let Some(draft) = self.editing_queued()
+                    && !Self::sole_draft(&items, draft)
+                {
+                    self.status = queued_draft::STALE.into();
+                }
                 self.input_queue = Some((branch_id, items));
+            }
+            Update::QueuedDraft {
+                session_id,
+                branch_id,
+                draft,
+                input,
+            } => {
+                self.offer_queued_draft(session_id, branch_id, draft, *input);
             }
             Update::RestoredInputs(items) => {
                 if let Some(session) = &self.session {
@@ -2051,8 +2095,11 @@ impl App {
                 self.switching = false;
                 self.status = safe_text(&message);
                 if let Some(text) = draft {
+                    let queued = self.submitted_queue_id.take();
                     if self.editor.is_empty() {
-                        let _ = self.editor.set_text(&text);
+                        if self.editor.set_text(&text).is_ok() {
+                            self.editor.queued = queued;
+                        }
                     } else {
                         self.editor.record_history(&text);
                         self.status
@@ -2158,6 +2205,7 @@ impl App {
             .min(self.filtered_rows().len().saturating_sub(1));
         for id in removed {
             self.drafts.remove(&id);
+            self.saved_queue_ids.remove(&id);
             self.attachments.forget(id);
             self.picker_collapsed.remove(&id);
         }
@@ -2296,6 +2344,7 @@ impl App {
         if let Some(session) = &self.session {
             let text = self.editor.text();
             if text.is_empty() {
+                self.saved_queue_ids.remove(&session.id);
                 self.drafts.remove(&session.id);
                 self.attachments.forget(session.id);
                 return true;
@@ -2313,6 +2362,11 @@ impl App {
                 return false;
             }
             self.drafts.insert(session.id, text.to_owned());
+            if let Some(draft) = self.editor.queued {
+                self.saved_queue_ids.insert(session.id, draft);
+            } else {
+                self.saved_queue_ids.remove(&session.id);
+            }
         }
         true
     }
@@ -2373,6 +2427,7 @@ impl App {
             Ok(()) => {
                 if submitted && let Some(session) = &self.session {
                     self.drafts.remove(&session.id);
+                    self.saved_queue_ids.remove(&session.id);
                     self.attachments.forget(session.id);
                 }
                 self.switching |= switching;
@@ -2408,7 +2463,14 @@ impl App {
                 || self.displayed_goal_id().is_some());
         // Otherwise `/debug` is handled before every other command, template and prompt,
         // whatever the chat is doing, and leaves it out of the input history.
-        if !follow_up && debug::is_command(self.editor.text()) {
+        // A queued prompt may contain a literal shell command or slash command.
+        // Restoring it does not authorize a local action.
+        let queued = self.editing_queued();
+        if queued.is_some() && self.pending {
+            self.status = "Waiting for the command receipt. Your draft is preserved.".into();
+            return false;
+        }
+        if queued.is_none() && !follow_up && debug::is_command(self.editor.text()) {
             // Upstream always has a session here. Without a chat, the screen may still name one just
             // deleted, which must not reach the file if it was ephemeral.
             if self.session.is_none() {
@@ -2420,7 +2482,10 @@ impl App {
             self.write_debug_log();
             return false;
         }
-        if (!self.pending || self.compaction.is_some()) && !follow_up && self.submit_shell(actions)
+        if (!self.pending || self.compaction.is_some())
+            && queued.is_none()
+            && !follow_up
+            && self.submit_shell(actions)
         {
             return false;
         }
@@ -2451,7 +2516,10 @@ impl App {
             .map(|session| self.attachments.selected(session.id, &text))
             .unwrap_or_default();
         let input = text.trim_start();
-        if input.starts_with('/') && !UserPrompt::starts_with_attachment(input, &files) {
+        if queued.is_none()
+            && input.starts_with('/')
+            && !UserPrompt::starts_with_attachment(input, &files)
+        {
             // Built-ins resolve first, then extension commands, then templates.
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 return self.run_extension_command(extension, command, arguments, actions);
@@ -2489,6 +2557,7 @@ impl App {
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
+            self.submitted_queue_id = queued;
             self.attachments.submitted = submitted;
             self.editor.record_history(&text);
             self.editor.take();
@@ -2513,10 +2582,17 @@ impl App {
         }
         // Follow-ups are shown last, below steering. Never take a different
         // message if a turn or another client wins the race.
-        items.last()?.id
+        items
+            .last()?
+            .id
+            .filter(|id| self.editing_queued().is_none_or(|d| d.input_id != *id))
     }
 
     fn restore_queued_inputs(&mut self, actions: &mpsc::Sender<Action>, id: Option<NodeId>) {
+        if self.editing_queued().is_some() && !self.editor.is_empty() {
+            self.status = "The queued message is already in the editor.".into();
+            return;
+        }
         if self.pending {
             return;
         }
@@ -4475,6 +4551,7 @@ mod tests {
         assert!(app.running_shell().is_none());
         let branch = app.branch.clone().unwrap();
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId(request.id.0),
             parent: None,
             session_id: request.session_id,
@@ -4575,6 +4652,7 @@ mod tests {
             item: None,
         }];
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: session.id,
             branch_id: branch.id,
@@ -4701,6 +4779,7 @@ mod tests {
         let nodes = [call, result]
             .into_iter()
             .map(|message| ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id: branch.session_id,
                 branch_id: branch.id,
@@ -5736,6 +5815,7 @@ mod tests {
         let mut app = attached();
         let branch = app.branch.clone().unwrap();
         let node = |payload| ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             parent: None,
             session_id: branch.session_id,
@@ -6149,6 +6229,7 @@ mod tests {
     fn message(app: &App, role: Role, text: &str) -> ConversationNode {
         let branch = app.branch.as_ref().unwrap();
         ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             parent: None,
             session_id: branch.session_id,

@@ -93,6 +93,7 @@ impl ChatWindow {
             .iter()
             .map(|node| {
                 let node = ConversationNode {
+                    step_ms: None,
                     id: NodeId::new(),
                     session_id,
                     branch_id,
@@ -144,6 +145,7 @@ impl ChatWindow {
                     Message::text(Role::Assistant, text)
                 };
                 let node = ConversationNode {
+                    step_ms: None,
                     id: NodeId::new(),
                     session_id: self.session.id,
                     branch_id: self.branch.id,
@@ -187,6 +189,7 @@ impl ChatWindow {
             .iter()
             .map(|answer| {
                 let node = ConversationNode {
+                    step_ms: None,
                     id: NodeId::new(),
                     session_id: branch.session_id,
                     branch_id: branch.id,

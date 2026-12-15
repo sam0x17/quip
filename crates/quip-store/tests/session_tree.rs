@@ -183,6 +183,7 @@ fn branch_summary_uses_only_abandoned_ancestry_and_replays_after_restart() {
         Err(StoreError::Conflict(_))
     ));
     let unrelated_command = CommandRequest {
+        step_ms: None,
         id: request.id,
         command: Command::NavigateTree {
             session_id: session.id,

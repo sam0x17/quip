@@ -139,6 +139,7 @@ fn begin(chat: &Session, expected_revision: u64) -> ClientAction {
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Exercise the fixture."),
         supersede: None,
+        from_queue: None,
     })))
 }
 

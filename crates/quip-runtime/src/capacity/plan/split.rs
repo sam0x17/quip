@@ -20,7 +20,7 @@
 //! measures.
 
 use super::{
-    MIB, MINIMUM_CONTEXT, largest_context,
+    MIB, SplitEstimate,
     vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, VramModel},
 };
 pub use quip_models::catalog::LayerLayout;
@@ -160,7 +160,7 @@ pub struct DeviceShare {
     /// GPU allocates.
     pub blocks: Range<u32>,
     pub load: DeviceLoad,
-    /// [`SplitDevice::usable_bytes`].
+    /// [`SplitDevice::usable_bytes`] less any extra layout allowances.
     pub usable_bytes: u64,
     /// The GPU's predicted share at the static ceiling, when there is one.
     pub predicted_bytes: Option<u64>,
@@ -282,6 +282,29 @@ pub fn plan_split(
     pipeline: PipelineMode,
     model_limit: u64,
 ) -> SplitPlan {
+    plan_split_for(
+        devices,
+        layout,
+        projector_bytes,
+        overhead,
+        pipeline,
+        model_limit,
+        SplitEstimate::single(),
+    )
+}
+
+/// As [`plan_split`], with explicit costs for the worker layout. The
+/// ceiling is aggregate storage. Fixed slots must each fit the model
+/// limit, while a unified pool must fit that limit as a whole.
+pub fn plan_split_for(
+    devices: &[SplitDevice],
+    layout: &LayerLayout,
+    projector_bytes: u64,
+    overhead: &OverheadEstimate,
+    pipeline: PipelineMode,
+    model_limit: u64,
+    estimate: SplitEstimate,
+) -> SplitPlan {
     if devices.is_empty() {
         return SplitPlan {
             counts: Vec::new(),
@@ -289,9 +312,11 @@ pub fn plan_split(
             devices: Vec::new(),
         };
     }
-    let planner = Planner::new(devices, layout, projector_bytes, overhead, pipeline);
-    let static_ceiling = largest_context(model_limit, |context| planner.fits(context))
-        .filter(|context| *context >= MINIMUM_CONTEXT);
+    let mut planner = Planner::new(devices, layout, projector_bytes, overhead, pipeline);
+    planner.estimate = estimate;
+    let static_ceiling = estimate
+        .shape
+        .largest_pool(model_limit, None, |context| planner.fits(context));
     let counts = static_ceiling
         .and_then(|context| planner.counts(context))
         .unwrap_or_else(|| planner.proportional());
@@ -312,6 +337,7 @@ struct Planner<'a> {
     devices: &'a [SplitDevice],
     layout: &'a LayerLayout,
     model: VramModel,
+    estimate: SplitEstimate,
     split: Option<PipelineMode>,
     /// `block_bytes[k]`: bytes of the allocated blocks in slots `0..k`.
     block_bytes: Vec<u64>,
@@ -342,6 +368,7 @@ impl<'a> Planner<'a> {
         Self {
             devices,
             layout,
+            estimate: SplitEstimate::single(),
             model: VramModel {
                 weights_bytes: layout.allocated_bytes(),
                 projector_bytes,
@@ -372,11 +399,21 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn usable(&self, device: &SplitDevice) -> u64 {
+        device
+            .usable_bytes()
+            .saturating_sub(self.estimate.shape.reserve() - GPU_RESERVE_BYTES)
+            .saturating_sub(self.estimate.extra_creep)
+    }
+
     /// The headroom of `device` holding `slots` at `context` tokens.
     fn slack(&self, device: usize, slots: Range<usize>, context: u64) -> i128 {
         let load = self.load(device, slots);
-        i128::from(self.devices[device].usable_bytes())
-            - i128::from(self.model.predict_device(self.layout, &load, context))
+        i128::from(self.usable(&self.devices[device]))
+            - i128::from(
+                self.model
+                    .predict_device_for(self.layout, &load, context, self.estimate),
+            )
     }
 
     /// `best[g][start]`: over the splits of slots `start..` among GPUs `g..`
@@ -434,7 +471,7 @@ impl<'a> Planner<'a> {
         let mut weights: Vec<u128> = self
             .devices
             .iter()
-            .map(|device| u128::from(device.usable_bytes()))
+            .map(|device| u128::from(self.usable(device)))
             .collect();
         if weights.iter().all(|weight| *weight == 0) {
             weights.fill(1);
@@ -494,9 +531,11 @@ impl<'a> Planner<'a> {
                     blocks: slots.start.min(allocated)..slots.end.min(allocated),
                     slots,
                     load,
-                    usable_bytes: device.usable_bytes(),
-                    predicted_bytes: ceiling
-                        .map(|context| self.model.predict_device(self.layout, &load, context)),
+                    usable_bytes: self.usable(device),
+                    predicted_bytes: ceiling.map(|context| {
+                        self.model
+                            .predict_device_for(self.layout, &load, context, self.estimate)
+                    }),
                 }
             })
             .collect()

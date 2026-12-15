@@ -118,6 +118,7 @@ impl SummaryRequest {
         &self,
         store: &mut Store,
         prepared: PreparedSummary,
+        step_ms: u64,
     ) -> quip_store::Result<ServerResult> {
         match (self, prepared) {
             (Self::Branch(request), PreparedSummary::Branch(summary)) => {
@@ -128,10 +129,11 @@ impl SummaryRequest {
                 )))
             }
             (Self::Compaction(request), PreparedSummary::Compaction(checkpoint)) => {
-                let state = store.commit_compaction(
+                let state = store.commit_compaction_timed(
                     request,
                     checkpoint.map(|payload| *payload),
                     crate::now_ms(),
+                    Some(step_ms),
                 )?;
                 Ok(ServerResult::Compaction(state))
             }
@@ -150,6 +152,7 @@ enum SummaryState {
 }
 
 struct ActiveSummary {
+    started: std::time::Instant,
     ephemeral: Option<Arc<EphemeralChat>>,
     request: SummaryRequest,
     cancel: Cancellation,
@@ -207,8 +210,9 @@ impl Supervisor {
                         .ephemeral
                         .as_ref()
                         .map_or(&self.journal, |chat| &chat.journal);
+                    let step_ms = active.started.elapsed().as_millis() as u64;
                     match journal
-                        .call(move |store| request.commit(store, summary))
+                        .call(move |store| request.commit(store, summary, step_ms))
                         .await
                     {
                         Ok(status) => status,
@@ -369,6 +373,7 @@ impl Supervisor {
         let token = cancellation.clone();
         let candidate = request.clone();
         let kind = request.span_kind();
+        let started = std::time::Instant::now();
         let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
             let mut priority = None;
             let mut pool_retries = 0;
@@ -544,6 +549,7 @@ impl Supervisor {
         self.branch_summaries.active.insert(
             id,
             ActiveSummary {
+                started,
                 ephemeral,
                 request,
                 cancel: cancellation,

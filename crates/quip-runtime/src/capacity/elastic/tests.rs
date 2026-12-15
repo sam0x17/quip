@@ -398,3 +398,179 @@ fn an_agent_only_copy_cannot_evade_the_validation_or_health_limit() {
     data.validated_window = 131_072;
     assert!(!check(&data, None));
 }
+
+/// The design's arithmetic examples. These are projection inputs only.
+/// The base intercept includes the first recurrent state. Of the
+/// additional 90 MiB, the mixed reserve already accounts for 64 MiB.
+fn split_projection(
+    n: u8,
+    layout: Layout,
+    q4: bool,
+    cache: KvCache,
+) -> (CapacityPlan, MemoryBudget) {
+    let mut spec = plan(n, Memory::SsdPle);
+    spec.copies[0].layout = layout;
+    spec.copies[0].kv_cache = cache;
+    let state = (631 * MIB).div_ceil(10);
+    let card = |uuid: &str, base: u64, delta: u64| GpuMemory {
+        device_uuid: uuid.into(),
+        available: (22_996 + 1_024) * MIB,
+        intercept: (base + if q4 { delta } else { 0 }) * MIB - state,
+        per_sequence: state,
+        // Conversion scales with the whole pool, including on fixed slots.
+        kv_per_token: if cache == KvCache::Q8 {
+            6_800 + 2_048
+        } else {
+            12_800
+        },
+        compute_per_token: 1_044,
+        compute_per_sequence_token: 911,
+        creep: if n > 1 { 26 * MIB } else { 0 },
+        kv_cache: cache,
+    };
+    (
+        spec,
+        MemoryBudget::Split(vec![
+            card("GPU-A", 9_812, 2_476),
+            card("GPU-B", 8_810, 2_323),
+        ]),
+    )
+}
+
+#[test]
+fn linux_layout_split_projects_the_pool_and_never_sums_fixed_windows_for_one_chat() {
+    use KvCache::{F16, Q8};
+    use Layout::{Fixed, Shared};
+    for (q4, cache, layout, cases) in [
+        (
+            false,
+            F16,
+            Shared,
+            &[
+                (1, 933_888),
+                (2, 868_352),
+                (4, 770_048),
+                (8, 626_688),
+                (9, 598_016),
+            ][..],
+        ),
+        (
+            true,
+            F16,
+            Shared,
+            &[
+                (1, 757_760),
+                (2, 704_512),
+                (4, 622_592),
+                (7, 528_384),
+                (8, 503_808),
+            ],
+        ),
+        (
+            true,
+            Q8,
+            Shared,
+            &[(1, 1_036_288), (2, 942_080), (4, 806_912), (8, 618_496)],
+        ),
+        (
+            false,
+            Q8,
+            Shared,
+            &[(1, 1_048_576), (8, 770_048), (10, 688_128)],
+        ),
+        (false, F16, Fixed, &[(7, 946_176), (14, 917_504)]),
+        (true, F16, Fixed, &[(5, 778_240), (11, 720_896)]),
+        (true, Q8, Fixed, &[(8, 1_077_248), (15, 983_040)]),
+        (false, Q8, Fixed, &[(10, 1_331_200), (16, 1_294_336)]),
+    ] {
+        for &(n, tokens) in cases {
+            let (spec, budget) = split_projection(n, layout, q4, cache);
+            let eval = evaluate(&spec, &budget).unwrap();
+            assert_eq!(eval.pool_tokens, tokens, "{q4} {cache:?} {layout:?} {n}");
+            let n = u64::from(n);
+            if layout == Fixed {
+                assert!(eval.largest_single.is_multiple_of(256));
+                assert_eq!(eval.largest_single * n, tokens);
+            } else {
+                assert_eq!(
+                    eval.largest_single,
+                    tokens - if n > 1 { 1_024 + 256 * n } else { 0 }
+                );
+            }
+            assert!(eval.free_mib.unwrap() >= if n > 1 { 1088 } else { 1024 });
+            Ledger::new(eval.admission).unwrap();
+        }
+    }
+}
+
+#[test]
+fn linux_layout_unqualified_splits_are_forecasts_only_and_rank_by_useful_concurrency() {
+    let host = profile("llama.cpp");
+    for (q4, cache, shared, fixed, expected) in [
+        (true, KvCache::F16, 7, 5, Layout::Shared),
+        (true, KvCache::Q8, 8, 8, Layout::Fixed),
+        (false, KvCache::F16, 9, 7, Layout::Shared),
+        (false, KvCache::Q8, 10, 10, Layout::Fixed),
+    ] {
+        let forecast = |n, layout, basis| {
+            let (spec, memory) = split_projection(n, layout, q4, cache);
+            let mut data = measurements(&host, &spec);
+            data.validated_plan = Some(spec.validation_digest(&host, &memory));
+            data.basis = basis;
+            Candidate::new(&host, spec, &memory, &data).unwrap()
+        };
+        for basis in [Basis::Predicted, Basis::Derived] {
+            let candidates = [
+                forecast(shared, Layout::Shared, basis),
+                forecast(fixed, Layout::Fixed, basis),
+            ];
+            let selection = select(&host, &candidates, &Default::default(), None);
+            assert!(selection.recommended.is_none());
+            assert!(selection.full_context.is_none());
+            assert_eq!(
+                selection.would_suggest.unwrap().plan().copies[0].layout,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_layout_limits_the_split_to_its_weakest_member_and_binds_device_order() {
+    let host = profile("llama.cpp");
+    let (mut spec, budget) = split_projection(4, Layout::Shared, false, KvCache::F16);
+    let digest = spec.validation_digest(&host, &budget);
+    let MemoryBudget::Split(mut cards) = budget else {
+        unreachable!()
+    };
+    cards[1].available -= 3_000 * MIB;
+    let result = evaluate(&spec, &MemoryBudget::Split(cards.clone())).unwrap();
+    let pool::Plan::Llama { devices, .. } = result.admission else {
+        unreachable!()
+    };
+    assert!(devices[0] > devices[1]);
+    assert_eq!(result.pool_tokens, devices[1]);
+    cards.reverse();
+    let reversed = MemoryBudget::Split(cards.clone());
+    assert_ne!(spec.validation_digest(&host, &reversed), digest);
+    spec.copies[0].devices = Some(vec!["GPU-A".into(), "GPU-B".into()]);
+    assert!(evaluate(&spec, &reversed).is_err());
+    spec.copies[0].devices = None;
+    spec.copies[0].pool_tokens = Some(184_320);
+    assert_eq!(evaluate(&spec, &reversed).unwrap().pool_tokens, 184_320);
+    for bad in 0..6 {
+        let mut invalid = cards.clone();
+        match bad {
+            0 => invalid.truncate(1),
+            1 => invalid[1].device_uuid = "gpu-b".into(),
+            2 => invalid[0].kv_cache = KvCache::Q8,
+            3 => invalid[0].available = 0,
+            4 => invalid[0].compute_per_sequence_token = u64::MAX,
+            _ => invalid[1].kv_per_token = 0,
+        }
+        assert!(
+            evaluate(&spec, &MemoryBudget::Split(invalid)).is_err(),
+            "{bad}"
+        );
+    }
+}

@@ -1039,6 +1039,7 @@ fn a_new_prompt_reuses_only_a_verified_answer_placeholder() {
         expected_revision: before.context_revision,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "What changed?"),
+        from_queue: None,
         supersede: Some(ended.lease()),
     });
     let refused = |store: &mut Store| {
@@ -2921,6 +2922,7 @@ fn a_new_turn_replaces_no_agent_turn_and_no_unfinished_answer_run() {
                     .context_revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "Start over"),
+                from_queue: None,
                 supersede: Some(run.lease()),
             }),
             20,

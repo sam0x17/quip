@@ -206,6 +206,7 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
     let (tx, _rx) = mpsc::channel(4);
     let branch = app.branch.clone().unwrap();
     let node = |content: Vec<ContentBlock>, role| ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: branch.session_id,
         branch_id: branch.id,

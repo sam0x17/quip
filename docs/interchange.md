@@ -43,6 +43,47 @@ A skill of your own named `conversation-transfer` replaces the built-in one.
 `~/.quip/settings.toml` hides it alone, and `builtin = false` there stops Quip
 from writing or offering any of its built-in skills, this one included. Changes apply when the next turn starts.
 
+## From Claude Code or Codex
+
+Ask the destination tool to “bring over my Quip chat from this folder.”
+Quip installs a companion skill in each existing profile on successful
+setup and on eligible interactive launches. The first such launch after
+an upgrade refreshes the instructions. A tool installed later gets its
+skill the next time you open Quip.
+
+| Destination | Skill | Profile |
+| --- | --- | --- |
+| Claude Code | `import-quip-to-claude` | `$CLAUDE_CONFIG_DIR` or `~/.claude` |
+| Codex | `import-quip-to-codex` | `$CODEX_HOME` or `~/.codex` |
+
+The skill lists Quip chats and previews the selected history in the
+destination folder. Review the source, folder, model, history fit and
+omissions before confirming. Each confirmed export creates a separate
+conversation. Run the returned resume command from the indicated
+folder. The copy and the original can then diverge.
+
+Use the following commands to check the installation or manage a tool.
+Omit the final tool name to apply an action to both.
+
+```sh
+quip skills companion status
+quip skills companion remove claude
+quip skills companion install claude
+```
+
+Removal also disables automatic installation. Explicit installation
+re-enables it after a successful write. Quip preserves user edits and
+skips links, absent profiles and folders it cannot safely update.
+If a profile is read-only, chat still starts. Use the status command
+to check which skill is available.
+
+`--no-skills`, disabling skills in settings, disabling the destination
+under `[skills]` or listing its exact skill name in `disabled_skills`
+skips automatic installation on that launch. Use `remove` to withdraw
+a previously installed copy. Quip excludes destination skills from its
+own catalog and direct loads, including when directories are shared.
+To bring a conversation into Quip, use `conversation-transfer`.
+
 ## From a shell
 
 ```sh

@@ -33,6 +33,31 @@ pub(super) struct Metadata {
     pub implicit_name: bool,
     pub description: String,
     pub disable_model_invocation: bool,
+    pub external_companion: bool,
+}
+
+/// Only a direct key of the frontmatter's `metadata` mapping can mark a
+/// companion. Nested collections count as one key or value, regardless of
+/// how many events they contain.
+enum MetadataSlot {
+    Outside,
+    Key,
+    Destination,
+    OtherValue,
+}
+
+impl MetadataSlot {
+    fn item(&mut self, text: Option<&str>) -> bool {
+        let companion =
+            matches!(self, Self::Destination) && matches!(text, Some("claude" | "codex"));
+        *self = match self {
+            Self::Outside => Self::Outside,
+            Self::Key if text == Some("quip-companion") => Self::Destination,
+            Self::Key => Self::OtherValue,
+            Self::Destination | Self::OtherValue => Self::Key,
+        };
+        companion
+    }
 }
 
 /// A skill file's frontmatter as discovery reads it.
@@ -144,6 +169,8 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
     let mut name = None;
     let mut description = None;
     let mut disable_model_invocation = false;
+    let mut metadata_slot = MetadataSlot::Outside;
+    let mut external_companion = false;
     for _ in 0..16_384 {
         // Do not use Parser::load: that API recursively walks nested containers.
         let (event, _) = parser
@@ -180,6 +207,7 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
                     implicit_name,
                     description,
                     disable_model_invocation,
+                    external_companion,
                 });
             }
             Event::DocumentStart => {
@@ -209,6 +237,11 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
                     ) {
                         return Err(SkillError::Invalid("skill metadata fields must be scalars"));
                     }
+                    if mapping_start && key == "metadata" {
+                        metadata_slot = MetadataSlot::Key;
+                    }
+                } else if depth == 2 {
+                    metadata_slot.item(None);
                 }
                 depth += 1;
                 if depth > 32 {
@@ -218,6 +251,9 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
             Event::MappingEnd | Event::SequenceEnd => {
                 if depth == 0 || (depth == 1 && key.is_some()) {
                     return Err(SkillError::Invalid("invalid frontmatter mapping"));
+                }
+                if depth == 2 {
+                    metadata_slot = MetadataSlot::Outside;
                 }
                 depth -= 1;
             }
@@ -231,6 +267,9 @@ pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata
                 let scalar = scalar(value, style, tag)?;
                 if depth == 0 {
                     return Err(SkillError::Invalid("skill frontmatter must be a mapping"));
+                }
+                if depth == 2 {
+                    external_companion |= metadata_slot.item(scalar.as_str());
                 }
                 if depth != 1 {
                     continue;

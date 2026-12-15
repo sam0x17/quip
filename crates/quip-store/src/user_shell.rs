@@ -290,6 +290,7 @@ pub(super) fn publish_ready(c: &Connection, branch_id: BranchId, now: TimestampM
         }
         let id = record.request.id;
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId(id.0),
             session_id: session.id,
             branch_id,

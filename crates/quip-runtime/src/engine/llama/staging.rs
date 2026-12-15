@@ -3,6 +3,111 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// The command line overrides all preset sections. When one worker has
+/// multiple slots, every model must specify its own parallelism and cache
+/// budget, including ordinary one-slot companions.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Section {
+    worker: LinuxLayout,
+    per_model: bool,
+}
+
+impl Section {
+    pub(super) fn for_model(worker: LinuxLayout, selected: bool) -> Self {
+        Self {
+            worker: if selected {
+                worker
+            } else {
+                LinuxLayout::default()
+            },
+            per_model: worker.sequences() > 1,
+        }
+    }
+
+    /// Production options only. Probe options belong to the router and
+    /// never to the worker identity.
+    pub(super) fn arguments<'a>(self, arguments: &[&'a str]) -> Vec<&'a str> {
+        if !self.per_model {
+            return arguments.to_vec();
+        }
+        let mut args = arguments.iter().copied();
+        let mut production = Vec::new();
+        while let Some(arg) = args.next() {
+            if matches!(arg, "--parallel" | "--cache-ram") {
+                let _ = args.next();
+            } else {
+                production.push(arg);
+            }
+        }
+        production
+    }
+
+    /// The very same suffix is used in the staged section and both
+    /// digests. An ordinary one-slot section on its own adds no keys.
+    pub(super) fn keys(self) -> String {
+        let mut keys = String::new();
+        let slots = self.worker.sequences();
+        if self.per_model {
+            keys.push_str(&format!("parallel = {slots}\ncache-ram = 0\n"));
+        }
+        if self.worker.layout == Layout::Fixed || slots > 1 {
+            keys.push_str(if self.worker.layout == Layout::Fixed {
+                "kv-unified = false\n"
+            } else {
+                "kv-unified = true\n"
+            });
+        }
+        if slots > 1 {
+            keys.push_str("ctx-checkpoints = 8\nslot-prompt-similarity = 0\nbatch-size = 2048\n");
+        }
+        if self.worker.kv_cache == KvCache::Q8 {
+            keys.push_str(Q8_FULL_KEYS);
+        }
+        keys
+    }
+
+    /// A fixed layout stages the entire pool as ctx-size. The per-chat
+    /// limit and output budget still apply to a single slot.
+    fn context(
+        self,
+        model: &LlamaConfig,
+        compute: Compute,
+        layout: &GpuLayout,
+    ) -> Result<u32, LlamaError> {
+        use crate::capacity::plan::{GRANULARITY, MINIMUM_CONTEXT};
+
+        if !self.per_model && self.worker == LinuxLayout::default() {
+            return Ok(model.context_tokens);
+        }
+        // Keep the dedicated partial-offload cache and projector options
+        // separate from the ordinary full-offload proposal.
+        if compute != Compute::FullOffload
+            || model.kv_cache != KvCache::F16
+            || layout.gpus < 2
+            || layout.pipeline != PipelineMode::Off
+            || (self.worker.sequences() > 1 && self.worker.layout != Layout::Fixed)
+        {
+            return Err(LlamaError::Invalid("unsupported fixed-slot worker"));
+        }
+        if self.worker == LinuxLayout::default() {
+            return Ok(model.context_tokens);
+        }
+        let slot = u64::from(model.context_tokens);
+        let pool = slot * u64::from(self.worker.sequences());
+        if !(MINIMUM_CONTEXT..=model.model_limit.min(quip_types::FULL_CONTEXT_TOKENS))
+            .contains(&slot)
+            || model.output_tokens == 0
+            || model.output_tokens >= model.context_tokens
+            || !slot.is_multiple_of(256)
+            || !pool.is_multiple_of(GRANULARITY)
+        {
+            return Err(LlamaError::Invalid("invalid fixed-slot window"));
+        }
+        // At most 16 slots of at most the model context.
+        u32::try_from(pool).map_err(|_| LlamaError::Invalid("fixed-slot pool is too large"))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Inventory {
     text: String,
@@ -56,6 +161,19 @@ impl Inventory {
         device: Option<&GpuSet>,
         layout: &GpuLayout,
     ) -> Result<PreparedModel, LlamaError> {
+        // Current generations always use the existing one-slot worker.
+        self.add_section(model, device, layout, Section::default())
+    }
+
+    fn add_section(
+        &mut self,
+        model: &LlamaConfig,
+        device: Option<&GpuSet>,
+        layout: &GpuLayout,
+        section: Section,
+    ) -> Result<PreparedModel, LlamaError> {
+        let compute = model.compute(device.is_some());
+        let context = section.context(model, compute, layout)?;
         let weights = model.weights.canonicalize()?;
         let projector = model.projector.canonicalize()?;
         if !weights.is_file() || !projector.is_file() || weights == projector {
@@ -80,12 +198,11 @@ impl Inventory {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
-        let compute = model.compute(device.is_some());
         let id = &model.model_id;
         let mut preset = PresetText::new(
             id,
             weight_name,
-            model.context_tokens,
+            context,
             model.output_tokens,
             compute,
             layout,
@@ -107,6 +224,7 @@ impl Inventory {
                 .map(|(device, uuids)| (uuids, device.driver.as_str())),
             model: &preset.model,
             runtime: &preset.runtime,
+            section,
             // The router strips probe-only arguments before starting a worker.
             router_arguments: &ROUTER_ARGUMENTS,
             placement: model.placement,
@@ -116,6 +234,7 @@ impl Inventory {
             ],
         }
         .digest();
+        preset.runtime.push_str(&section.keys());
         let (weight_link, projector_link) = if self.text.is_empty() {
             ("weights".to_owned(), "projector.gguf".to_owned())
         } else {
@@ -128,15 +247,25 @@ impl Inventory {
         self.links.push((projector_link, projector));
         self.text.push_str(&preset.text());
         let expected = match device {
-            Some(device) => {
-                layout.expectation(device, model.placement, compute, model.context_tokens)
-            }
+            Some(device) => layout.expectation(device, model.placement, compute, context),
             None => placement::Expectation::one(model.placement),
         };
+        let mut split = layout.split_load(compute, context);
+        if let Some(load) = &mut split
+            && section.worker.sequences() > 1
+        {
+            // The split's graph inputs scale with sequences and pool
+            // size. Price eight host checkpoints of 63.1 MiB per slot
+            // above the existing host reserve. Every cache budget is zero.
+            let slots = u64::from(section.worker.sequences());
+            let inputs = layout.pipeline.host_bytes(slots * u64::from(context));
+            let checkpoints = (slots * 8 * 631 * (1 << 20)).div_ceil(10);
+            load.host_bytes = inputs + checkpoints;
+        }
         Ok(PreparedModel {
             preset_digest,
             expected,
-            split: layout.split_load(compute, model.context_tokens),
+            split,
         })
     }
 
@@ -192,6 +321,197 @@ mod tests {
     fn next_generation(root: &Path, first: &mut LlamaConfig, second: &mut LlamaConfig, name: &str) {
         first.working_directory = directory(&root.join(name));
         second.working_directory = first.working_directory.clone();
+    }
+
+    #[test]
+    fn fixed_slots_digest_the_staged_pool_cache_and_router_arguments() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        let entry = quip_models::catalog::catalog_entry("qwen4-abliterated").unwrap();
+        let files = quip_models::catalog::linux_model_files(entry);
+        model.model_id = entry.id.into();
+        let weights = model.weights.with_file_name(files.weights);
+        fs::rename(&model.weights, &weights).unwrap();
+        model.weights = weights;
+        model.placement = WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes);
+        model.context_tokens = 135_168;
+        let devices = two_gpus(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let mut records = BTreeSet::new();
+        let mut capacities = BTreeSet::new();
+        for slots in [2, 4, 8] {
+            for cache in [KvCache::F16, KvCache::Q8] {
+                let worker = LinuxLayout::new(slots, Layout::Fixed, cache).unwrap();
+                let section = Section::for_model(worker, true);
+                let mut inventory = Inventory::default();
+                let prepared = inventory
+                    .add_section(&model, Some(&devices), &layout, section)
+                    .unwrap();
+                let text = &inventory.text;
+                let pool = u64::from(slots) * u64::from(model.context_tokens);
+                assert!(text.contains(&format!("ctx-size = {pool}\npredict = 256\n")));
+                assert!(
+                    text.contains(
+                        "device = CUDA0,CUDA1\nsplit-mode = layer\ntensor-split = 20,22\n"
+                    )
+                );
+                assert!(text.contains(&format!(
+                    "parallel = {slots}\ncache-ram = 0\nkv-unified = false\nctx-checkpoints = 8\nslot-prompt-similarity = 0\nbatch-size = 2048\n"
+                )));
+                assert_eq!(
+                    text.matches("cache-type-").count(),
+                    if cache == KvCache::Q8 { 2 } else { 0 }
+                );
+                assert_eq!(text.ends_with(Q8_FULL_KEYS), cache == KvCache::Q8);
+                assert!(!text.contains("mmproj-offload"));
+                assert!(!text.contains("ubatch-size"));
+                assert!(!text.contains("fit-target"));
+                let digest = capacity_digest_for(text, model.placement, 2, section);
+                assert_eq!(
+                    digest,
+                    capacity_preset_digest(entry.id, files, &layout, worker)
+                );
+                assert!(capacities.insert(digest));
+                assert!(records.insert(prepared.preset_digest));
+                let n = u64::from(slots);
+                let checkpoints = (n * 8 * 631 * 1_048_576).div_ceil(10);
+                assert_eq!(
+                    prepared.split.unwrap().host_bytes,
+                    21_105_984 + 271 * n * pool + checkpoints
+                );
+            }
+        }
+        assert_eq!(model.context_tokens, 135_168);
+        assert!(
+            fs::read_dir(model.working_directory)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fixed_slots_single_q8_changes_only_the_cache_on_an_ordinary_split() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        model.model_id = "qwen4-abliterated".into();
+        model.context_tokens = 65_536;
+        let devices = two_gpus(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let mut ordinary = Inventory::default();
+        let base = ordinary.add(&model, Some(&devices), &layout).unwrap();
+        let mut proposed = Inventory::default();
+        let worker = LinuxLayout::new(1, Layout::Shared, KvCache::Q8).unwrap();
+        let section = Section::for_model(worker, true);
+        let q8 = proposed
+            .add_section(&model, Some(&devices), &layout, section)
+            .unwrap();
+        assert_eq!(section.arguments(&ROUTER_ARGUMENTS), ROUTER_ARGUMENTS);
+        assert_eq!(proposed.text, format!("{}{Q8_FULL_KEYS}", ordinary.text));
+        assert_eq!(base.split, q8.split);
+        assert_ne!(base.preset_digest, q8.preset_digest);
+    }
+
+    #[test]
+    fn fixed_slots_only_the_selected_section_gets_multiple_slots_in_either_order() {
+        let temp = private_temp();
+        let (mut selected, other) = pair(temp.path());
+        selected.context_tokens = 65_536;
+        let worker = LinuxLayout::new(4, Layout::Fixed, KvCache::Q8).unwrap();
+        let devices = two_gpus(unreadable_gpu());
+        let mut baseline = None;
+        for models in [[&selected, &other], [&other, &selected]] {
+            let mut inventory = Inventory::default();
+            let mut records = BTreeMap::new();
+            for model in models {
+                let target = model.model_id == selected.model_id;
+                let section = Section::for_model(worker, target);
+                let layout = model.validated_layout(Some(&devices)).unwrap();
+                let start = inventory.text.len();
+                let staged = inventory
+                    .add_section(model, Some(&devices), &layout, section)
+                    .unwrap();
+                let text = &inventory.text[start..];
+                assert_eq!(text.matches("parallel = ").count(), 1);
+                assert_eq!(text.matches("cache-ram = 0\n").count(), 1);
+                assert_eq!(text.contains(Q8_FULL_KEYS), target);
+                assert_eq!(text.contains("kv-unified"), target);
+                assert_eq!(text.contains("ctx-checkpoints"), target);
+                if target {
+                    assert!(text.contains("parallel = 4\n"));
+                    assert!(text.contains("ctx-size = 262144\n"));
+                } else {
+                    assert!(text.ends_with("parallel = 1\ncache-ram = 0\n"));
+                    assert!(text.contains("ctx-size = 65536\n"));
+                    let ordinary = Inventory::default()
+                        .add(model, Some(&devices), &layout)
+                        .unwrap();
+                    assert_ne!(staged.preset_digest, ordinary.preset_digest);
+                    assert_eq!(staged.split, ordinary.split);
+                }
+                assert_eq!(
+                    section.arguments(&ROUTER_ARGUMENTS),
+                    [
+                        "--host",
+                        "127.0.0.1",
+                        "--models-preset",
+                        "models.ini",
+                        "--no-models-autoload",
+                        "--models-max",
+                        "1",
+                        "--metrics",
+                        "--offline",
+                        "--no-webui",
+                    ]
+                );
+                records.insert(&model.model_id, staged.preset_digest);
+            }
+            assert_eq!(inventory.text.matches("version = 1\n").count(), 1);
+            assert_eq!(records.len(), 2);
+            if let Some(previous) = &baseline {
+                assert_eq!(&records, previous);
+            } else {
+                baseline = Some(records);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_slots_reject_unsafe_windows_and_dedicated_profiles_before_staging() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        let devices = two_gpus(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let fixed = LinuxLayout::new(4, Layout::Fixed, KvCache::Q8).unwrap();
+        let refused = |model: &LlamaConfig, layout: &GpuLayout, worker| {
+            let mut inventory = Inventory::default();
+            let section = Section::for_model(worker, true);
+            assert!(matches!(
+                inventory.add_section(model, Some(&devices), layout, section),
+                Err(LlamaError::Invalid(_))
+            ));
+            assert!(inventory.text.is_empty());
+            assert!(inventory.links.is_empty());
+        };
+        for slot in [0, 16_384, 65_537, 65_792, 1_052_672, u32::MAX] {
+            model.context_tokens = slot;
+            refused(&model, &layout, fixed);
+        }
+        model.context_tokens = 65_536;
+        refused(&model, &GpuLayout::one(), fixed);
+        refused(
+            &model,
+            &layout,
+            LinuxLayout::new(4, Layout::Shared, KvCache::F16).unwrap(),
+        );
+        model.output_tokens = model.context_tokens;
+        refused(&model, &layout, fixed);
+        model.output_tokens = 1_024;
+        model.allow_partial_offload = true;
+        refused(&model, &layout, fixed);
+        model.allow_partial_offload = false;
+        model.kv_cache = KvCache::Q8;
+        refused(&model, &layout, fixed);
     }
 
     #[tokio::test]

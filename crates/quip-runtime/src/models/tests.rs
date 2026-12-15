@@ -2148,6 +2148,7 @@ async fn a_chat_answers_while_a_model_installs() {
                 expected_revision: 0,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "Are you there?"),
+                from_queue: None,
                 supersede: None,
             },
         )))),

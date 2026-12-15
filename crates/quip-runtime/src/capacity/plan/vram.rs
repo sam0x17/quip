@@ -1,7 +1,7 @@
 //! Worker VRAM at full offload: `V(ctx) = weights + projector + overhead(ctx)`,
 //! and each GPU's share when the model is split by layers.
 
-use super::{MIB, largest_context, split::PipelineMode};
+use super::{MIB, MINIMUM_CONTEXT, SplitEstimate, largest_context, split::PipelineMode};
 use crate::capacity::{OverheadPoint, VramFit};
 use quip_models::catalog::{
     LLAMA_CPP_CANDIDATE_REVISION, LayerLayout, QWEN4_GGUF_ARCHITECTURE, QuantEngine, QuantTier,
@@ -284,17 +284,50 @@ impl VramModel {
     /// [`Self::predict`] exactly, which grows with the context as the
     /// overhead does. A planning estimate, like the overhead it builds on.
     pub fn predict_device(&self, layout: &LayerLayout, load: &DeviceLoad, context: u64) -> u64 {
-        let kv = self
-            .overhead
-            .kv_bytes_per_attention_block
+        self.predict_device_for(layout, load, context, SplitEstimate::single())
+    }
+
+    /// Forecast with explicit costs for the requested shape. KV and Q8
+    /// conversion cover the pool. Compute covers the per-sequence window.
+    /// The base estimate already includes one sequence of recurrent state
+    /// and compute. Keep its conservative envelope and pipeline charges.
+    pub fn predict_device_for(
+        &self,
+        layout: &LayerLayout,
+        load: &DeviceLoad,
+        context: u64,
+        estimate: SplitEstimate,
+    ) -> u64 {
+        let n = u64::from(estimate.shape.sequences());
+        let mut window = estimate.shape.compute_window(context);
+        if estimate.shape != super::LinuxLayout::default() {
+            // Search points below the minimum window must stay monotone
+            // even where the base estimate has no short-context fit.
+            window = window.max(MINIMUM_CONTEXT);
+        }
+        let (kv_block, conversion) = estimate
+            .q8
+            .map_or((self.overhead.kv_bytes_per_attention_block, 0), |q8| {
+                (q8.kv_per_block_token, q8.conversion_per_token)
+            });
+        let kv = kv_block
             .saturating_mul(u64::from(load.attention_blocks))
+            .saturating_add(conversion)
             .saturating_mul(context);
+        let extra = estimate
+            .extra_compute_per_token
+            .saturating_mul(window)
+            .saturating_add(estimate.extra_sequence)
+            .saturating_mul(n - 1);
         let pipeline = load
             .split
             .map_or(0, |mode| mode.device_bytes(load.projector, context));
         let replicated = match load.split {
-            Some(_) => self.overhead.split_bytes(layout, load.projector, context),
-            None => self.overhead.without_kv(layout, context),
+            Some(_) => self.overhead.split_bytes(layout, load.projector, window),
+            None if estimate.shape == super::LinuxLayout::default() => {
+                self.overhead.without_kv(layout, window)
+            }
+            None => self.overhead.replicated_bytes(layout, window),
         };
         load.block_bytes
             .saturating_add(if load.projector {
@@ -305,6 +338,7 @@ impl VramModel {
             .saturating_add(if load.output { layout.output_bytes } else { 0 })
             .saturating_add(replicated)
             .saturating_add(pipeline)
+            .saturating_add(extra)
             .saturating_add(kv)
     }
 

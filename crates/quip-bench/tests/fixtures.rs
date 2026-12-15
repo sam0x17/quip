@@ -218,6 +218,7 @@ fn a_tail_fixture_opens_from_a_copy_with_its_tail_and_snapshot() {
     store
         .execute(
             &CommandRequest {
+                step_ms: None,
                 id: CommandId::new(),
                 command: Command::ArchiveSession {
                     session_id: session.id,

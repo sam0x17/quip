@@ -14,6 +14,7 @@ mod asset_download;
 mod capacity_view;
 mod cargo_install;
 mod chat_flags;
+mod companion;
 mod daemon_cli;
 mod deliver_cli;
 mod diagnostics;
@@ -349,6 +350,11 @@ enum Action {
     Settings {
         #[command(subcommand)]
         command: SettingsAction,
+    },
+    /// Manage Quip conversation import skills in other coding tools.
+    Skills {
+        #[command(subcommand)]
+        command: companion::Skills,
     },
     /// Inspect and manage configured MCP servers.
     Mcp {
@@ -1020,6 +1026,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Probe(args) => probe_cli::run(&paths, &args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
+        Action::Skills { command } => companion::run(&paths, command)?,
         Action::Mcp { command } => mcp_cli::run(paths, command).await?,
         Action::Extension { command } => extension_cli::run(paths, command).await?,
         Action::Trust { command } => trust_cli::run(paths, command).await?,
@@ -1127,6 +1134,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Setup(_)
                 | Action::Probe(_)
                 | Action::Settings { .. }
+                | Action::Skills { .. }
                 | Action::Mcp { .. }
                 | Action::Extension { .. }
                 | Action::Trust { .. }
@@ -1406,6 +1414,9 @@ async fn run_chat(
         )
         .await;
     }
+    // This also covers upgrades from builds without companion skills
+    // and tools the user installed after Quip.
+    companion::refresh(&paths);
     if !flags.offline {
         update_cli::on_launch(&paths);
         if let Some(code) = release_update::before_chat(&paths, updated).await {

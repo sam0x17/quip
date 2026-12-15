@@ -701,6 +701,7 @@ mod tests {
                     (Role::Assistant, format!("Answer {index}, in two words."))
                 };
                 let node = ConversationNode {
+                    step_ms: None,
                     id: NodeId::new(),
                     session_id: branch.session_id,
                     branch_id: branch.id,

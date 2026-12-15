@@ -290,6 +290,7 @@ async fn root_continues_after_a_bash_timeout() {
             expected_revision: 0,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "Run the slow check."),
+            from_queue: None,
             supersede: None,
         }))),
     )

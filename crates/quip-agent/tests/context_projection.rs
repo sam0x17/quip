@@ -263,6 +263,7 @@ impl NativePath {
     fn push(&mut self, payload: NodePayload) -> NodeId {
         let id = NodeId::new();
         self.nodes.push(ConversationNode {
+            step_ms: None,
             id,
             session_id: self.session,
             branch_id: self.branch,

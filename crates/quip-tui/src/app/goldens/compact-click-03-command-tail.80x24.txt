@@ -1,5 +1,5 @@
                                                                                │
- $ sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py           │
+ $ sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py · 3.1s    │
                                                                                │
  ... (57 earlier lines, ctrl+o to expand)                                      │
  56 checks, 0 failed                                                           │

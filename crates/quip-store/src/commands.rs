@@ -1,7 +1,7 @@
 use crate::*;
 
 pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
-    apply_with_waiting(c, None, command, now, false, None)
+    apply_with_waiting(c, None, command, now, false, None, None)
 }
 
 /// Apply the command of a journal request. Only this entry point can take a
@@ -12,6 +12,7 @@ pub(super) fn apply_request(
     command: &Command,
     now: TimestampMs,
     process_exited: Option<&ExitCheck>,
+    step_ms: Option<u64>,
 ) -> Result<CommandResult> {
     apply_with_waiting(
         tx,
@@ -20,6 +21,7 @@ pub(super) fn apply_request(
         now,
         false,
         process_exited,
+        step_ms,
     )
 }
 
@@ -107,6 +109,7 @@ fn apply_with_waiting(
     now: TimestampMs,
     allow_waiting_append: bool,
     process_exited: Option<&ExitCheck>,
+    step_ms: Option<u64>,
 ) -> Result<CommandResult> {
     match command {
         Command::CreateSession {
@@ -241,6 +244,7 @@ fn apply_with_waiting(
                 request_steps(steps)?.system_blobs()?;
             }
             let node = ConversationNode {
+                step_ms,
                 id: *id,
                 session_id: *session_id,
                 branch_id: *branch_id,
@@ -444,6 +448,7 @@ fn apply_with_waiting(
             expected_revision,
             user_node_id,
             message,
+            from_queue,
             supersede,
         } => {
             if message.role != Role::User
@@ -463,6 +468,14 @@ fn apply_with_waiting(
             {
                 return Err(StoreError::Invalid(
                     "a turn must begin with a user message".into(),
+                ));
+            }
+            if let Some(draft) = from_queue
+                && input_queue::editable(c, *session_id, *branch_id, *draft)?.is_none()
+            {
+                return Err(StoreError::Conflict(
+                    "The queued message or its goal changed. Review the draft before sending."
+                        .into(),
                 ));
             }
             let expected_revision = match supersede {
@@ -501,7 +514,11 @@ fn apply_with_waiting(
                 },
                 now,
             )?;
-            input_queue::consume_retyped_steering(c, *session_id, *branch_id, message, now)?;
+            if let Some(draft) = from_queue {
+                input_queue::take_one(c, *session_id, *branch_id, draft.input_id, usize::MAX, now)?;
+            } else {
+                input_queue::consume_retyped_steering(c, *session_id, *branch_id, message, now)?;
+            }
             Ok(CommandResult::Run(run))
         }
         Command::BeginRun {
@@ -816,6 +833,7 @@ fn apply_with_waiting(
                 now,
                 true,
                 None,
+                step_ms,
             )?;
             invocation.result_node_id = Some(*node_id);
             put_tool(c, &invocation)?;

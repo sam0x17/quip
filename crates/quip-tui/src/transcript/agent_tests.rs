@@ -39,6 +39,7 @@ impl Default for Chat {
 impl Chat {
     fn push(&mut self, payload: NodePayload) -> NodeId {
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: self.session,
             branch_id: BranchId::new(),

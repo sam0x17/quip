@@ -80,7 +80,7 @@ impl Candidate {
     ) -> Result<Self, String> {
         let backend = match memory {
             MemoryBudget::Mac(_) => "omlx",
-            MemoryBudget::Gpu(_) => "llama.cpp",
+            MemoryBudget::Gpu(_) | MemoryBudget::Split(_) => "llama.cpp",
         };
         if profile.backend != backend
             || profile.validate().is_err()
@@ -103,8 +103,12 @@ impl Candidate {
         let four = aggregate(n.min(4));
         let validation_digest = plan.validation_digest(profile, memory);
         let same_profile = data.validated_plan.as_deref() == Some(validation_digest.as_str());
+        // A split needs an actual check on these devices. Derived
+        // single-card or other-layout costs are useful for forecasts.
+        let verified = data.basis == Basis::Measured
+            || (data.basis == Basis::Derived && !matches!(memory, MemoryBudget::Split(_)));
         let validation = same_profile
-            && matches!(data.basis, Basis::Measured | Basis::Derived)
+            && verified
             && data.validated_window >= evaluation.largest_routable
             && data.validated_window <= FULL_CONTEXT_TOKENS
             && (evaluation.largest_routable != FULL_CONTEXT_TOKENS

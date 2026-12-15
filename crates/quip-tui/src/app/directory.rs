@@ -23,11 +23,13 @@ use tokio::sync::mpsc;
 pub(super) struct Prompt {
     question: Box<DirectoryQuestion>,
     selector: Selector,
+    queued: Option<quip_types::QueuedDraftId>,
 }
 
 /// A refused command waiting for the chat a choice opens.
 pub(super) struct Resend {
     source: SessionId,
+    queued: Option<quip_types::QueuedDraftId>,
     refused: Refused,
     shown: bool,
 }
@@ -101,6 +103,7 @@ impl App {
     /// The worker found the chat's directory missing. A question asked from
     /// the session picker returns to the chat shown, with its draft.
     pub(super) fn ask_directory(&mut self, question: Box<DirectoryQuestion>) {
+        let mut queued = None;
         if let Some(refused) = &question.refused {
             // A refusal from a chat no longer shown has nothing to resend.
             if self
@@ -110,12 +113,23 @@ impl App {
             {
                 return;
             }
+            if matches!(refused, Refused::Turn(_)) {
+                queued = self.submitted_queue_id.take();
+            }
+            let empty = self.editor.is_empty();
             self.take_back(refused);
+            if empty {
+                self.editor.queued = queued;
+            }
         }
         self.leave_picker_for_question();
         self.directory_startup = question.startup;
         let selector = Selector::new(question.title.clone(), question.options());
-        self.directory_prompt = Some(Prompt { question, selector });
+        self.directory_prompt = Some(Prompt {
+            question,
+            selector,
+            queued,
+        });
     }
 
     /// No choice could be made. At launch the client exits with the error;
@@ -161,8 +175,7 @@ impl App {
         self.input.menu.close();
         if self.screen == Screen::Picker {
             if let Some(session) = &self.session {
-                let draft = self.drafts.remove(&session.id).unwrap_or_default();
-                let _ = self.editor.set_text(&draft);
+                self.restore_chat_draft(session.id);
             }
             self.screen = Screen::Chat;
         }
@@ -213,6 +226,7 @@ impl App {
         self.status.clear();
         let resend = prompt.question.refused.clone().map(|refused| Resend {
             source: prompt.question.session_id(),
+            queued: prompt.queued,
             refused,
             shown: false,
         });
@@ -275,7 +289,10 @@ impl App {
             return;
         }
         let Some(Resend {
-            source, refused, ..
+            source,
+            refused,
+            queued,
+            ..
         }) = self.directory_resend.take()
         else {
             return;
@@ -291,11 +308,21 @@ impl App {
                 self.attachments.restore(target, files);
             }
             self.drafts.remove(&source);
+            self.saved_queue_ids.remove(&source);
             if refused == Refused::RunResume {
                 return;
             }
         }
         let _ = self.editor.set_text(&draft);
+        if let Some(id) = queued {
+            // A queue item cannot be taken on a different branch. Keep the
+            // draft visible without dispatching it as a new command.
+            self.editor.queued = Some(id);
+            if target != source {
+                self.status = "This message is still queued in the original chat.".into();
+                return;
+            }
+        }
         match refused {
             Refused::Turn(_) => self.resend_prompt(actions),
             Refused::Extension(request) => {
@@ -341,6 +368,7 @@ impl App {
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
+            self.submitted_queue_id = self.editing_queued();
             self.attachments.submitted = submitted;
             self.editor.record_history(&text);
             self.editor.take();

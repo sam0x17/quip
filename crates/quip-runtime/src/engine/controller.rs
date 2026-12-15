@@ -714,6 +714,24 @@ impl EngineRoutes {
         served.iter().chain(added).cloned().collect()
     }
 
+    /// A fixed Mac launch has one instance even when it can serve many
+    /// requests. Only its live ledger can raise the ordinary instance
+    /// count. An inventory preview or dedicated window cannot do that.
+    pub(crate) fn agent_sequences(&self) -> u32 {
+        let active = self.current.lock().expect("engine routes mutex");
+        if let Some(current) = active.as_ref().filter(|current| !current.temporary) {
+            return current
+                .capacity
+                .models
+                .first()
+                .filter(|model| !self.removals.withdrawn(&model.id))
+                .and_then(|model| current.inference.checked_sequences(&model.id))
+                .unwrap_or(current.capacity.capacity.instances);
+        }
+        drop(active);
+        self.capacity().capacity.instances
+    }
+
     /// Use each model's dispatch limit for its child grants too.
     pub(crate) fn child_grants(&self, policy: &mut quip_store::AgentPolicy, default: Option<&str>) {
         // A temporary profile serves one request. It must never change

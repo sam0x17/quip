@@ -26,6 +26,15 @@ impl App {
         text: String,
         attachments: Vec<Attachment>,
     ) -> Result<Action, &'static str> {
+        let from_queue = self.editing_queued();
+        if let Some(draft) = from_queue {
+            if !self.can_send_draft(branch.id, draft) {
+                return Err(super::queued_draft::STALE);
+            }
+            if kind == QueuedInputKind::FollowUp {
+                return Err("Press Enter to send this queued message while the goal is on hold.");
+            }
+        }
         // A goal can start another attempt while this message is in
         // flight. Use its stable ID even if there is no current lease.
         // While held, Enter chats and Alt+Enter leaves a follow-up.
@@ -60,6 +69,7 @@ impl App {
                 branch,
                 text,
                 attachments,
+                from_queue,
                 supersede: None,
             });
         };
@@ -88,6 +98,7 @@ impl App {
                     branch,
                     text,
                     attachments,
+                    from_queue,
                     supersede: Some(run.lease()),
                 })
             }

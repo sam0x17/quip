@@ -1181,7 +1181,12 @@ fn only_the_unambiguous_legacy_gpu_omits_the_set_token() {
         .collect();
     let layout =
         crate::engine::llama::GpuLayout::for_tier(entry, setup_tier().files, &devices).unwrap();
-    let split = crate::engine::llama::capacity_preset_digest(entry.id, setup_tier().files, &layout);
+    let split = crate::engine::llama::capacity_preset_digest(
+        entry.id,
+        setup_tier().files,
+        &layout,
+        Default::default(),
+    );
     let (prefix, _) = plain.rsplit_once(" preset:").unwrap();
     assert_eq!(
         revision(&pair, &GpuChoice::All),
@@ -1223,4 +1228,44 @@ fn only_the_unambiguous_legacy_gpu_omits_the_set_token() {
     )
     .unwrap();
     assert_eq!(unknown.profile.backend_revision, plain);
+}
+
+#[test]
+fn linux_layout_marks_only_the_plan_when_the_worker_changes() {
+    use crate::capacity::elastic::{KvCache, Layout};
+    use crate::engine::llama::GpuLayout;
+    use host::gpu::tests::{FIRST, SECOND};
+    let target = llama_target(None);
+    let entry = quip_models::catalog::catalog_entry(&target.profile.model).unwrap();
+    let gpu = GpuFacts::Known(GpuSetFacts {
+        listed: 2,
+        legacy: Some(FIRST.into()),
+        used: vec![SECOND.into()],
+        memory_total_mib: vec![Some(24_564)],
+    });
+    let profile = |worker| CapacityProfile {
+        backend_revision: LlamaSet::for_layout(
+            entry,
+            setup_tier(),
+            &gpu,
+            &GpuLayout::one(),
+            worker,
+        )
+        .backend_revision,
+        ..target.profile.clone()
+    };
+    let default = profile(plan::LinuxLayout::default());
+    let shape = plan::LinuxLayout::new(1, Layout::Shared, KvCache::Q8).unwrap();
+    let q8 = profile(shape);
+    assert!(plan_token(&default.backend_revision).is_none());
+    let token = format!("plan:{}", short_digest(&shape.load_digest()));
+    assert_eq!(plan_token(&q8.backend_revision), Some(token.as_str()));
+    assert!(q8.backend_revision.contains(&format!(" {token} gpus:")));
+    assert_ne!(default.digest(), q8.digest());
+    let changes = ProfileChanges::between(&default, &q8, target.instances);
+    assert_eq!(changes.fields().collect::<Vec<_>>(), [ProfileField::Plan]);
+    let changes = ProfileChanges::between(&target.profile, &q8, target.instances);
+    assert!(changes.contains(ProfileField::Plan));
+    assert!(changes.contains(ProfileField::Gpus));
+    assert!(!changes.contains(ProfileField::BackendRevision));
 }

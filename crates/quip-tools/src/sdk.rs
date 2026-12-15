@@ -81,7 +81,7 @@ pub struct EditReplacement {
 #[serde(deny_unknown_fields)]
 pub struct BashArgs {
     pub command: String,
-    /// Seconds, including fractional seconds.
+    /// Seconds, including fractional seconds. Omit to wait until completion or cancellation.
     pub timeout: Option<f64>,
 }
 

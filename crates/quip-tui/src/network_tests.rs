@@ -399,6 +399,7 @@ async fn incorrect_private_upload_receipt_restores_the_typed_template_without_st
         worker.handle(Action::Submit {
             session, branch, text: original.into(), attachments: vec![image],
             supersede: None,
+            from_queue: None,
         }).await.unwrap();
         assert!(worker.pending.is_none());
         assert!(matches!(rx.recv().await, Some(Update::Error { message, draft: Some(draft) })
@@ -499,6 +500,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         worker.handle(Action::Submit {
             session: child, branch, text: format!("{prefix}{draft}"), attachments: vec![image],
             supersede: None,
+            from_queue: None,
         }).await.unwrap();
         worker.finish_pending().await.unwrap();
         assert!(matches!(
@@ -528,6 +530,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
             session.clone(),
             branch.clone(),
             &"preserve λ input".into(),
+            None,
             None,
             None,
         )
@@ -609,6 +612,7 @@ async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command(
                 session.clone(),
                 branch.clone(),
                 &"after the probe".into(),
+                None,
                 None,
                 None,
             )
@@ -917,6 +921,7 @@ async fn summary_inspects_after_a_lost_start_and_retries_a_lost_cancel() {
             assert!(matches!(query.action, ClientAction::GetSessionNode { session_id, node_id }
                 if session_id == expected.session_id && node_id == expected.node_id));
             reply(&mut stream, &query, ServerResult::SessionNode(Box::new(ConversationNode {
+                step_ms: None,
                 id: expected.node_id,
                 session_id: expected.session_id,
                 branch_id: branch.id,
@@ -1720,6 +1725,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             text: corrected.clone(),
             attachments: Vec::new(),
             supersede: None,
+            from_queue: None,
         }).await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Error {draft: Some(draft), ..}) if draft == corrected));
         server.await.unwrap();
@@ -1973,6 +1979,7 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
                 text: draft.into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             })
             .await
             .unwrap();
@@ -2016,6 +2023,7 @@ async fn copy_last_reply_skips_interrupted_output_and_stops_at_an_empty_complete
     let (_directory, paths, listener) = fixture();
     let (session, branch) = session();
     let node = |payload| ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: session.id,
         branch_id: branch.id,
@@ -4960,6 +4968,7 @@ fn submit(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
         text: typed.into(),
         attachments: Vec::new(),
         supersede: None,
+        from_queue: None,
     }
 }
 
@@ -5650,12 +5659,22 @@ async fn model_refresh_tracks_shared_pool_notices_without_extra_requests() {
         worker.chat_model_state = Some(Box::new(initial.clone()));
         let (updates, mut received) = mpsc::channel(8);
         worker.updates = updates;
+        let healthy = PoolStatus::default();
         let active = PoolStatus { waiting_for_idle: false, max_requests: Some(1) };
         let waiting = PoolStatus { waiting_for_idle: true, ..active };
+        let readings = [
+            Some(healthy),
+            Some(active),
+            Some(active),
+            Some(waiting),
+            Some(active),
+            Some(healthy),
+            None,
+        ];
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
-            for pool in [Some(active), Some(active), Some(waiting), Some(active), None] {
+            for pool in readings {
                 let request = read_request(&mut stream).await;
                 assert!(matches!(request.action, ClientAction::GetChatModels { session_id } if session_id == id));
                 let mut state = initial.clone();
@@ -5666,11 +5685,13 @@ async fn model_refresh_tracks_shared_pool_notices_without_extra_requests() {
         worker.client = Some(connect(&worker.paths).await.unwrap());
         worker.capacity.generation = Some("same daemon".into());
         worker.capacity.asked = true;
-        for event in [Some(active.notice()), None, Some(waiting.notice()), Some(active.notice()), Some(None)] {
+        let mut previous = None;
+        for expected in readings {
             worker.chat_models(id, None, true).await;
             worker.poll_capacity().await;
-            if let Some(expected) = event {
-                assert!(matches!(received.try_recv().unwrap(), Update::PoolNotice(notice) if notice == expected));
+            if previous != expected {
+                assert!(matches!(received.try_recv().unwrap(), Update::Pool(pool) if pool == expected));
+                previous = expected;
             }
             assert!(received.try_recv().is_err());
         }
@@ -6260,6 +6281,7 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
                 text: "Keep the old API.".into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             })
             .await
             .unwrap();
@@ -8282,6 +8304,7 @@ async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
             Message::text(Role::User, "hello"),
             "hello".into(),
             None,
+            None,
         ));
         worker
             .handle(Action::ImageDimensions(sources.clone()))
@@ -8945,6 +8968,7 @@ impl DirectoryDaemon {
             } => {
                 let (_, branch) = chat(&self.chats, *session_id).ok_or_else(missing)?;
                 Ok(ServerResult::SessionNode(Box::new(ConversationNode {
+                    step_ms: None,
                     id: *node_id,
                     session_id: *session_id,
                     branch_id: branch.id,
@@ -10088,6 +10112,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 text: "draft text".into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             })
             .await
             .unwrap();
@@ -10178,6 +10203,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 text: "again".into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             })
             .await
             .unwrap();
@@ -10198,6 +10224,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 text: "private".into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             })
             .await
             .unwrap();
@@ -10422,6 +10449,7 @@ async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command(
                 text: "draft text".into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             })
             .await
             .unwrap();
@@ -11034,6 +11062,7 @@ async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
             &"during the update".into(),
             None,
             None,
+            None,
         )
         .unwrap();
         let ClientAction::StartTurn(request) = &pending.action else {
@@ -11247,6 +11276,7 @@ async fn reads_during_an_update_name_the_update_instead_of_the_connection_error(
                 text: "during the update".into(),
                 attachments: Vec::new(),
                 supersede: None,
+                from_queue: None,
             },
             Action::CapacityCheck,
         ],

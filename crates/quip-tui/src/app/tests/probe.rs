@@ -926,9 +926,13 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     capacity(&mut app, off.clone());
     // Under `off` the suspect measurement waits for doctor.
     assert!(app.probe.banner.is_none());
-    app.update(Update::PoolNotice(Some("Waiting for the engine.".into())));
-    assert_eq!(app.probe.banner.as_deref(), Some("Waiting for the engine."));
-    app.update(Update::PoolNotice(None));
+    let waiting = quip_types::PoolStatus {
+        waiting_for_idle: true,
+        max_requests: None,
+    };
+    app.update(Update::Pool(Some(waiting)));
+    assert_eq!(app.probe.banner, waiting.notice());
+    app.update(Update::Pool(None));
     assert!(app.probe.banner.is_none());
     assert_eq!(app.probe.status.as_ref().unwrap().health, off.health);
     let mut shared = off.clone();
@@ -1069,6 +1073,7 @@ fn attach_with_context(app: &mut App, used: u64) {
         cache_write: 0,
     });
     let node = ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: session.id,
         branch_id: branch.id,

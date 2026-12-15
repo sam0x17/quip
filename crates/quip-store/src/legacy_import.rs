@@ -844,6 +844,7 @@ fn publish(
             continue;
         }
         let node = ConversationNode {
+            step_ms: None,
             id: entry.id,
             session_id,
             branch_id: branches[graph.branch_for_entry[index]].id,

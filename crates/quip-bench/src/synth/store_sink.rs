@@ -295,7 +295,14 @@ impl<'a> StoreSink<'a> {
 
     fn execute(&mut self, command: Command, at: TimestampMs) -> Result<CommandResult, Error> {
         let id = self.command_id(at);
-        let outcome = self.store.execute(&CommandRequest { id, command }, at)?;
+        let outcome = self.store.execute(
+            &CommandRequest {
+                id,
+                command,
+                step_ms: None,
+            },
+            at,
+        )?;
         self.commands += 1;
         Ok(outcome.result)
     }

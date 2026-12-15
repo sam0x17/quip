@@ -16,6 +16,10 @@ pub const QUEUED_INPUTS_TOO_LARGE: &str = "the queued messages exceed the remain
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandRequest {
+    /// Display metadata for a node appended by this request. A replay
+    /// returns the original receipt regardless of the observer’s timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<u64>,
     pub id: CommandId,
     pub command: Command,
 }
@@ -24,6 +28,7 @@ impl CommandRequest {
     pub fn new(command: Command) -> Self {
         Self {
             id: CommandId::new(),
+            step_ms: None,
             command,
         }
     }
@@ -181,6 +186,10 @@ pub enum Command {
         /// that executor's, as after the run was resumed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supersede: Option<RunLease>,
+        /// Consume this queued draft only if this turn is accepted and
+        /// the original goal still holds the selected branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_queue: Option<QueuedDraftId>,
     },
     QueueInput {
         session_id: SessionId,

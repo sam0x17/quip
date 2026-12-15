@@ -460,6 +460,7 @@ fn begin_turn(session: &Session) -> CommandRequest {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Read notes.txt and report it."),
+        from_queue: None,
         supersede: None,
     })
 }

@@ -99,6 +99,7 @@ impl PreparedLegacyEntry {
     /// branch IDs. A shared ancestor needs only one durable native node.
     pub fn into_node(self, session_id: SessionId, branch_id: BranchId) -> ConversationNode {
         ConversationNode {
+            step_ms: None,
             id: self.id,
             session_id,
             branch_id,
@@ -375,6 +376,7 @@ fn validate_branches(
         while let Some(index) = current {
             let entry = &entries[graph.position(index)];
             path.push(ConversationNode {
+                step_ms: None,
                 session_id,
                 branch_id,
                 id: entry.id,

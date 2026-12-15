@@ -7396,6 +7396,19 @@ both keys address that turn. Let the current turn finish or
 pause it before resuming the goal. If the ordinary turn is stopped,
 `/run-resume` continues that turn and `/goal resume` ends it and returns
 to the goal. With no separate turn, `/run-resume` also resumes the goal.
+When you reopen a saved chat with a blocked goal and a single pending
+steering message or untargeted follow-up, Quip puts its full text and
+attachments in the empty editor. You can edit it and press Enter to start
+a regular turn. Opening the chat leaves the original in the journal.
+Quip takes it only when your edited message is accepted. A draft already
+in the editor, several queued messages, or a goal-specific follow-up keep
+the queue visible instead. Clearing the editor returns the message to
+the queue display. A restored message stays a prompt even when its
+first character is `!` or `/`. An unchanged template keeps its saved
+expansion. If another client sends the message first, Quip keeps your
+edits in the editor and prevents a duplicate send. Clear the draft to
+start a different message.
+
 If you send a saved steering message verbatim while the goal is on hold,
 Quip consumes one matching plain-text entry with the new prompt. It leaves
 attachments, expanded templates, other drafts and follow-ups alone.
@@ -7747,13 +7760,21 @@ chat's row shows its held mail, open questions, deferred wakes and the turns
 agent mail started since you last wrote there, for example `2 held messages ·
 1 open question · 3 turns started by agent mail`.
 
+In interactive mode the terminal title shows the chat name, or Quip
+for unnamed chats. A spinner marks ongoing work. On terminals that
+support a title stack, leaving or suspending Quip restores the previous
+title. The transcript shows how long thinking, tool calls and compaction
+take. A live timer starts when the terminal observes the step. Completed
+steps use the duration recorded by the executor when available. Older
+messages without a measurement keep their original labels.
+
 A `bash` call that has run for 10 seconds moves to the background when mail
 that needs a reply waits for its chat: a question, a redirect, or anything the
 user sent. Updates and status mail wait for the call to end. The call then
 settles with a known, provisional result: `"status": "detached"` with the job
 ID, the PID, the output so far and a note that the exit will be delivered. The
 turn goes on and reads the mail in its next model request. The command keeps
-the call's timeout, and reaching it stops the command as a failure. When the
+any explicit timeout across detachment and daemon restarts. When the
 command ends, Quip sends its chat a status message about itself, such as
 ``Your background command `cargo build` (job ...) failed with exit code
 101.`` with the end of its output, and the whole output attached when that end
@@ -10610,13 +10631,21 @@ the file again and retry with exact, unique text. The rejected call
 changes nothing, even when a later replacement in the batch fails.
 Quip never guesses at a near match.
 
-An earlier daemon could mark an exact-match failure as unknown. On
-startup, Quip checks the saved command receipt against the blocked
-run, prior lease, edit ID, argument index and exact failure reason.
+An earlier daemon could mark an exact-match failure or a shell timeout
+above 120 seconds as unknown before starting the tool. On startup, Quip
+checks the saved command receipt against the blocked run, prior lease,
+tool ID, arguments and exact failure reason. For a rejected shell command
+it also checks the original events and looks for evidence of execution.
 When they match and this was the only unknown call in the run,
 Quip records the failure without running the tool. Send a new message
 or use `/run-resume` to continue that ordinary turn. A held goal stays
 on hold. Without the receipt, Quip keeps the outcome uncertain.
+
+By default, `bash` and `!` commands wait for completion with no execution
+deadline. You can interrupt them. A model can set a positive `timeout` in
+seconds, including fractional values and durations above 120 seconds.
+Quip returns invalid shell arguments to the model for correction before
+starting the command. Limits on startup, output and cleanup still apply.
 
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified
@@ -13488,9 +13517,13 @@ it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
 builds the fixture in the default cache when it is missing.
 
 The store reuses prepared SQLite statements on the journal connection.
-It reads each summary in a short transaction and checks the current
-schema version each time it needs an optional table. The mailbox read
-uses its own snapshot. Two indexed lookups tell it whether the chat ever
+For each saved chat in a picker page it reads the summary, goal record
+and mail badges in a single transaction. It releases that snapshot before
+reading a goal blob or starting the next card. A chat without incoming mail
+needs only the summary's session check. A standalone badge request still
+checks the session itself. The store checks the current schema version
+each time it needs an optional table.
+Two indexed lookups tell it whether the chat ever
 received mail and whether mail ever started a turn there. Only chats
 with incoming mail need the hold, deferral and open-question checks.
 Only chats with mail-started turns need a scan for the last user message.

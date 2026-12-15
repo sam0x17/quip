@@ -129,7 +129,9 @@ impl Executor {
                 display: false,
             };
             let id = quip_store::external_reply_node_id(branch.session_id, *mail);
-            branch = self.append_node(lease, &branch, id, payload, None).await?;
+            branch = self
+                .append_node(lease, &branch, id, payload, None, None)
+                .await?;
         }
         Ok(!owed.is_empty())
     }

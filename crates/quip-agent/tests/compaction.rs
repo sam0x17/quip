@@ -21,6 +21,7 @@ fn nodes(payloads: Vec<NodePayload>) -> Vec<ConversationNode> {
         .into_iter()
         .map(|payload| {
             let node = ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id: session,
                 branch_id: branch,
@@ -247,6 +248,7 @@ async fn abandoned_branch_summary_honors_edits_and_custom_focus_without_tool_res
         (omitted, None),
     ] {
         path.push(ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id,
             branch_id,
@@ -1960,6 +1962,7 @@ async fn summarizing_a_message_frees_its_image_tokens() {
         .unwrap();
     let head = chain.last().unwrap().clone();
     chain.push(ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent: Some(head.id),
         payload: prepared.into_payload(),
@@ -2591,6 +2594,7 @@ fn mail_batch(bodies: &[String]) -> (NodePayload, Vec<MailId>) {
 fn append(history: &mut Vec<ConversationNode>, payload: NodePayload) {
     let last = history.last().unwrap();
     let node = ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: last.session_id,
         branch_id: last.branch_id,

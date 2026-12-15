@@ -487,6 +487,7 @@ fn imported_turn_requires_explicit_binding_and_daemon_lock() {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "new turn"),
+        from_queue: None,
         supersede: None,
     });
     let mut store = Store::open(fixture.paths.database()).unwrap();

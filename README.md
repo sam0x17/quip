@@ -228,6 +228,10 @@ The tool flags save a selection with the chat, so its later turns, goals and sub
 
 In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `disabled_skills = ["conversation-transfer"]` under `[skills]` to turn this skill off, or `builtin = false` to turn off all of Quip's built-in skills. [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md)
 
+You can also ask Claude Code or Codex to import a Quip chat. Quip installs
+[companion skills](docs/interchange.md#from-claude-code-or-codex) in existing
+profiles. Run `quip skills companion status` to check them.
+
 ### Extensions
 
 Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on with `quip extension enable NAME`. [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions) explains the settings, [hello-extension](https://github.com/sam0x17/quip/tree/main/examples/hello-extension) is a small example, and the [`quip-tools` SDK](https://docs.rs/quip-tools) documents the protocol.

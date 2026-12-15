@@ -54,6 +54,7 @@ fn turn(
         expected_revision: revision(store, session.active_branch),
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, text),
+        from_queue: None,
         supersede,
     })
 }

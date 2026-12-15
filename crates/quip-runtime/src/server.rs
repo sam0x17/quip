@@ -1973,6 +1973,11 @@ fn dispatch(
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
+        ClientAction::GetQueuedDraft {
+            session_id,
+            branch_id,
+            draft,
+        } => ServerResult::QueuedDraft(store.queued_draft(session_id, branch_id, draft)?),
         ClientAction::GetQueuedInputs {
             session_id,
             branch_id,

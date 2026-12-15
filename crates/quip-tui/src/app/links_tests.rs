@@ -24,6 +24,7 @@ const TARGET: &str = "https://e.example/docs";
 fn reply(app: &App, text: &str) -> ConversationNode {
     let branch = app.branch.as_ref().unwrap();
     ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent: None,
         session_id: branch.session_id,

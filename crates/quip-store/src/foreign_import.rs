@@ -872,6 +872,7 @@ fn publish(
         let payload = transfer::with_reserved_kinds(without_system_prompt(entry.payload));
         append(
             ConversationNode {
+                step_ms: None,
                 id: entry.id,
                 session_id,
                 branch_id,
@@ -898,6 +899,7 @@ fn publish(
         };
         append(
             ConversationNode {
+                step_ms: None,
                 id,
                 session_id,
                 branch_id,
@@ -1107,6 +1109,7 @@ mod tests {
     #[test]
     fn node_events_match_their_serialized_form() {
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),

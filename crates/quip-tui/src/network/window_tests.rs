@@ -15,6 +15,7 @@ fn chain(branch: &Branch, after: Option<NodeId>, texts: &[String]) -> Vec<Conver
         .iter()
         .map(|text| {
             let node = ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 parent,
                 session_id: branch.session_id,

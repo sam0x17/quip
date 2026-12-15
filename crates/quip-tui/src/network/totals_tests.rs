@@ -22,6 +22,7 @@ fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsa
 
 fn node(branch: &Branch, parent: Option<NodeId>, payload: NodePayload) -> ConversationNode {
     ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent,
         session_id: branch.session_id,

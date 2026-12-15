@@ -55,6 +55,7 @@ impl Fixture {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message,
+                    from_queue: None,
                     supersede: None,
                 }),
                 2,
@@ -110,6 +111,7 @@ fn nodes(messages: Vec<Message>) -> Vec<ConversationNode> {
         .into_iter()
         .map(|message| {
             let node = ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id,
                 branch_id,
@@ -455,6 +457,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
             }],
         ),
         supersede: None,
+        from_queue: None,
     });
     assert!(matches!(
         fixture.store.execute(&rejected, 2),

@@ -784,6 +784,7 @@ fn fork_and_open(drained: bool) {
         context_revision: 3,
     };
     let node = ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: copy_id,
         branch_id: BranchId::new(),

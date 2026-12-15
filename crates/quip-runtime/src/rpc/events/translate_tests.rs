@@ -138,6 +138,7 @@ impl Chat {
 
     fn node(&mut self, payload: NodePayload) -> Vec<Value> {
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: self.session.id,
             branch_id: self.session.active_branch,
@@ -1030,6 +1031,7 @@ impl Chat {
     /// Appends the node `id` with `payload` to `branch_id`.
     fn node_at(&mut self, id: NodeId, branch_id: BranchId, payload: NodePayload) -> Vec<Value> {
         let node = ConversationNode {
+            step_ms: None,
             id,
             session_id: self.session.id,
             branch_id,

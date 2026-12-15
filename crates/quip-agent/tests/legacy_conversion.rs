@@ -363,6 +363,7 @@ fn native_path(prepared: &PreparedLegacyImport, mut head: Option<NodeId>) -> Vec
     while let Some(id) = head {
         let entry = entries[&id];
         path.push(ConversationNode {
+            step_ms: None,
             id,
             session_id,
             branch_id,

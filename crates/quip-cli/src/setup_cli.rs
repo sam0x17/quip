@@ -585,6 +585,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             .recover_chat_import()
             .await?
     {
+        crate::companion::refresh(&paths);
         return finish_chat_import(&report);
     }
     let source = args.source.resolve()?;
@@ -641,6 +642,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
     let interrupts = args.reprobe.then(probe_cli::CtrlC::listening);
     signal.abort();
     let end = result?;
+    crate::companion::refresh(&paths);
     if let SetupEnd::Imported(report) = &end {
         finish_chat_import(report)?;
     }

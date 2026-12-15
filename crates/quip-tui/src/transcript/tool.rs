@@ -25,6 +25,8 @@ const FAILED: &str = "Diff unavailable: the daemon could not send it";
 pub(super) struct BoxState {
     /// The expanded level rather than the collapsed one.
     pub(super) expanded: bool,
+    /// Live execution time, absent for pending or settled calls.
+    pub(super) elapsed: Option<std::time::Duration>,
     /// The saved diff of a settled edit or write.
     pub(super) diff: Option<EditDiff>,
     /// The call's outcome is unknown and the chat is ephemeral, which
@@ -44,6 +46,7 @@ pub(super) struct BoxState {
 pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, state: &BoxState) {
     let BoxState {
         expanded,
+        elapsed,
         ref diff,
         ephemeral,
         ref row,
@@ -115,6 +118,17 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                 rows.theme.tool_output
             },
         ));
+    }
+    // Keep the timer clear of the filename link, without causing
+    // a long title to rewrap as the clock ticks.
+    if let Some(time) = view
+        .duration()
+        .or_else(|| elapsed.and_then(super::compact::running))
+    {
+        let suffix = Span::styled(format!(" · {time}"), rows.theme.tool_output);
+        if title.iter().map(Span::width).sum::<usize>() + suffix.width() + 2 <= usize::from(width) {
+            title.push(suffix);
+        }
     }
     rows.styled_linked(&title, &links, width, base, true);
     if agent {

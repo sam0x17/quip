@@ -49,6 +49,7 @@ impl Chat {
     fn push(&mut self, payload: NodePayload) {
         self.at += 1_000;
         self.nodes.push(ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),
@@ -780,6 +781,7 @@ fn an_export_the_chat_made_of_itself_ends_by_saying_it_was_made_there() {
         for chat in [&alone, &previewed, &long] {
             let mut nodes = chat.nodes.clone();
             nodes.push(ConversationNode {
+                step_ms: None,
                 payload: NodePayload::Message(Message {
                     role: Role::Assistant,
                     content: vec![ContentBlock::ToolCall {

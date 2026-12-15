@@ -637,6 +637,7 @@ fn queued(reads: usize) -> App {
         )
     }));
     all.push(ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent: Some(last.id),
         session_id: last.session_id,

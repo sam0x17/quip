@@ -257,27 +257,30 @@ impl Store {
             // Cancellation leaves the answer in charge until it finishes.
             // Retire only that goal's restored run, in the same transaction
             // as settlement, so a restart can also promote a queued goal.
-            if !record.run.state.is_terminal()
+            let retire = !record.run.state.is_terminal()
                 && record
                     .answer
                     .as_ref()
                     .is_some_and(|answer| answer.resumed.is_some())
                 && answers::answer_record(&tx, run_id)?.is_some()
-                && goals::cancelled_run(&tx, &record.run)?
-            {
-                commands::transition_run(
+                && goals::cancelled_run(&tx, &record.run)?;
+            // The answer can itself have stopped between requesting tools
+            // and preparing them. Close that group before allowing another
+            // prompt. If a process is still unverified, return control to
+            // the stopped run so Enter can try again after it exits.
+            if retire
+                && session(&tx, record.run.session_id)?.active_branch == record.run.branch_id
+                && crate::supersede::recover_open_group(
                     &tx,
-                    &mut record.run,
-                    RunState::Cancelled,
-                    Some("goal cancelled".into()),
+                    &record.run,
                     now,
-                )?;
+                    self.process_exited.as_deref(),
+                )?
+            {
+                crate::supersede::finish(&tx, &mut record.run, Some("goal cancelled".into()), now)?;
+            } else {
+                mark_settled(&tx, run_id, now)?;
             }
-            tx.execute(
-                "UPDATE agent_turns SET settled = 1, settled_at = coalesce(settled_at, ?2)
-                 WHERE run_id = ?1",
-                params![run_id.to_string(), sql_integer(now)?],
-            )?;
         }
         crate::txn::commit(tx, "agent.settle_turn", self.path.as_deref())?;
         Ok(())
@@ -352,6 +355,10 @@ const ENDED_QUESTIONS: &str = concat!(
 
 /// A run cancelled by chat deletion needs no controller settlement.
 pub(crate) fn settle_cancelled(c: &Connection, id: RunId, now: TimestampMs) -> Result<()> {
+    mark_settled(c, id, now)
+}
+
+fn mark_settled(c: &Connection, id: RunId, now: TimestampMs) -> Result<()> {
     if schema_available(c)? {
         c.execute(
             "UPDATE agent_turns SET settled = 1, settled_at = coalesce(settled_at, ?2)

@@ -267,9 +267,30 @@ impl Store {
 
     /// Summarize a session without walking each branch or reloading any blobs.
     pub fn session_card(&self, id: SessionId) -> Result<SessionCard> {
-        // Share one read transaction across this summary's queries. Drop it
-        // before reading a goal or mailbox, and never hold it across cards.
         let snapshot = self.connection.unchecked_transaction()?;
+        self.session_summary(&snapshot, id)
+    }
+
+    /// Read a saved chat's summary, goal record and mail in one snapshot.
+    /// The runtime renders the goal from its blob after releasing the snapshot.
+    /// Never hold a transaction across two cards, even in the same page.
+    pub fn picker_card(
+        &self,
+        id: SessionId,
+        view: MailView,
+        now: TimestampMs,
+    ) -> Result<(SessionCard, Option<GoalRecord>)> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let mut card = self.session_summary(&snapshot, id)?;
+        let goal = match self.active_goal(id)? {
+            Some(record) => Some(record),
+            None => self.latest_historical_goal(id)?,
+        };
+        card.mail = self.mail_badges_in_snapshot(&snapshot, id, view, now, true)?;
+        Ok((card, goal))
+    }
+
+    fn session_summary(&self, snapshot: &Connection, id: SessionId) -> Result<SessionCard> {
         let active_run = self.active_run(id)?;
         let key = id.to_string();
         let (message_count, saved_shell): (u64, bool) = snapshot
@@ -280,7 +301,7 @@ impl Store {
                        FROM nodes WHERE session_id = ?1)",
             )?
             .query_row([&key], |row| Ok((read_u64(row, 0)?, row.get(1)?)))?;
-        let shell = if user_shell::running_in_session(&snapshot, id)? {
+        let shell = if user_shell::running_in_session(snapshot, id)? {
             Some(SessionShellActivity::Running)
         } else {
             saved_shell.then_some(SessionShellActivity::Finished)
@@ -925,7 +946,14 @@ fn execute_command(
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
-    let result = commands::apply_request(connection, path, &request.command, now, process_exited)?;
+    let result = commands::apply_request(
+        connection,
+        path,
+        &request.command,
+        now,
+        process_exited,
+        request.step_ms,
+    )?;
     let after = last_sequence(connection)?;
     if after < before
         || (after == before

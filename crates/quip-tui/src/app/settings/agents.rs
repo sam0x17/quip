@@ -20,6 +20,26 @@ pub(super) enum Page {
     Workspace,
 }
 
+fn root_limits(settings: AgentSettings, sequences: Option<u32>) -> String {
+    let children = match (settings.root_fan_out, sequences) {
+        (Some(limit), _) => limit.to_string(),
+        (None, None) if settings.root_children(1) != settings.root_children(u32::MAX) => {
+            "Automatic (based on measured slots)".into()
+        }
+        (None, _) => format!(
+            "Automatic ({})",
+            settings.root_children(sequences.unwrap_or(1))
+        ),
+    };
+    match sequences {
+        Some(slots) => format!(
+            "Children per root chat: {children} ({} total descendants)",
+            AgentSettings::root_descendants(slots),
+        ),
+        None => format!("Children per root chat: {children}"),
+    }
+}
+
 impl Page {
     pub(super) fn title(self) -> &'static str {
         match self {
@@ -37,7 +57,7 @@ impl Page {
         }
     }
 
-    pub(super) fn options(self, settings: AgentSettings, sequences: u32) -> Vec<String> {
+    pub(super) fn options(self, settings: AgentSettings, sequences: Option<u32>) -> Vec<String> {
         let permissions = settings.permissions;
         match self {
             Self::Permissions => vec![
@@ -65,14 +85,7 @@ impl Page {
                     "Paused chats answer agent mail in one turn",
                     settings.mail.paused_root == PausedRootMail::OneTurn,
                 ),
-                format!(
-                    "Children per root chat: {} ({} total descendants)",
-                    settings.root_fan_out.map_or_else(
-                        || format!("Automatic ({})", settings.root_children(sequences)),
-                        |limit| limit.to_string(),
-                    ),
-                    AgentSettings::root_descendants(sequences),
-                ),
+                root_limits(settings, sequences),
                 "Back to settings".into(),
             ],
             Self::Files => FILE_ACCESS

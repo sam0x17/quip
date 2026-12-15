@@ -40,6 +40,7 @@ fn edits(app: &mut App, count: usize) -> Vec<ToolSummary> {
 fn edit_nodes(app: &App, count: usize) -> (Vec<ConversationNode>, Vec<ToolSummary>) {
     let branch = app.branch.clone().unwrap();
     let node = |message| ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         parent: None,
         session_id: branch.session_id,

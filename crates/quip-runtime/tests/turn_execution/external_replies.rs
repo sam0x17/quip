@@ -507,6 +507,7 @@ async fn supersede(client: &mut Client, root: &Session, paused: &Run, text: &str
         expected_revision: branch.context_revision,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, text),
+        from_queue: None,
         supersede: Some(paused.lease()),
     });
     let accepted = bounded(async {

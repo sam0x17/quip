@@ -498,7 +498,10 @@ async fn deadline_bounds_a_stalled_process_observer() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(result.structured_content["timed_out"], true);
+    assert_eq!(result.structured_content["timed_out"], false);
+    assert_eq!(result.structured_content["setup_timed_out"], true);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert!(text(&result).contains("No command was started"));
     assert!(!fixture.root.path().join("forbidden").exists());
     assert_reaped(process.pid);
 }
@@ -871,14 +874,33 @@ fn descendant_can_run(pid: u32, group: u32) -> bool {
 }
 
 #[tokio::test]
+async fn a_shell_accepts_long_timeouts_and_waits_by_default() {
+    let fixture = Fixture::new();
+    for arguments in [
+        json!({"command":"printf finished","timeout":180}),
+        json!({"command":"printf finished"}),
+    ] {
+        let result = fixture.call("bash", arguments).await.unwrap();
+        assert_eq!(text(&result), "finished");
+        assert!(!result.is_error);
+    }
+}
+
+#[tokio::test]
 async fn timeout_validation_and_precancellation_do_not_spawn() {
     let fixture = Fixture::new();
-    for timeout in [-1.0, 0.0, 121.0] {
+    for timeout in [
+        json!(-1.0),
+        json!(0.0),
+        json!(1e-20),
+        json!(1e80),
+        json!("bad"),
+    ] {
         assert!(matches!(
             fixture
                 .call("bash", json!({"command":"true", "timeout":timeout}))
                 .await,
-            Err(ToolError::Invalid(_))
+            Err(ToolError::Refused(reason)) if reason.contains("No command was started")
         ));
     }
     let cancellation = Cancellation::new();
@@ -893,10 +915,32 @@ async fn timeout_validation_and_precancellation_do_not_spawn() {
                 cancellation
             )
             .await,
-        Err(ToolError::Cancelled)
+        Err(ToolError::Refused(reason)) if reason.contains("cancelled") && reason.contains("No command was started")
     ));
     assert!(fixture.observer.processes.lock().unwrap().is_empty());
     assert!(fs::read_dir(fixture.root.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn missing_directory_or_failed_helper_is_a_refusal_before_dispatch() {
+    let mut fixture = Fixture::new();
+    let root = fixture.context.cwd.clone();
+    let input = || json!({"command":"printf bad > forbidden"});
+    fixture.context.cwd = root.join("missing");
+    assert!(matches!(fixture.call("bash", input()).await,
+        Err(ToolError::Refused(reason)) if reason.contains("working directory") && reason.contains("No command was started")));
+    fixture.context.cwd = root.clone();
+    let helper = root.join("not-executable");
+    fs::write(&helper, []).unwrap();
+    fixture.context.exec_helper = helper;
+    for tools in [NativeTools::new(), NativeTools::new().with_shell_guard()] {
+        assert!(
+            matches!(tools.execute("bash", input(), &fixture.context, Cancellation::new()).await,
+            Err(ToolError::Refused(reason)) if reason.contains("No command was started"))
+        );
+    }
+    assert!(fixture.observer.processes.lock().unwrap().is_empty());
+    assert!(!root.join("forbidden").exists());
 }
 
 #[tokio::test]
@@ -1235,7 +1279,8 @@ async fn a_long_call_detaches_and_its_job_reports_the_exit() {
     let job = jobs.take();
     assert_eq!(job.identity().pid, pid);
     assert_eq!(job.command(), command);
-    assert!(job.remaining() <= job.timeout());
+    assert_eq!(job.timeout(), None);
+    assert_eq!(job.remaining(), None);
     let end = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
     tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
         .await

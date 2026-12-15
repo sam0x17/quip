@@ -64,6 +64,7 @@ async fn begin(client: &mut Client, session: &Session, content: Vec<ContentBlock
             usage: None,
         },
         supersede: None,
+        from_queue: None,
     });
     let ServerResult::Command(_) = ask(client, ClientAction::StartTurn(Box::new(turn))).await
     else {

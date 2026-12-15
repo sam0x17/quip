@@ -333,6 +333,7 @@ fn node(run: &Run, sequence: u64, payload: NodePayload) -> JournalEvent {
         session_id: run.session_id,
         event: Event::NodeAppended {
             node: ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id: run.session_id,
                 branch_id: run.branch_id,

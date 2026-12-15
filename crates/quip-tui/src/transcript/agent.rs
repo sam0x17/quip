@@ -912,6 +912,13 @@ impl Styles {
     fn bold(self, text: impl Into<String>) -> Span<'static> {
         Span::styled(text.into(), self.bold)
     }
+
+    fn timing(self, call: &CallView<'_>) -> Vec<Vec<Span<'static>>> {
+        call.duration()
+            .into_iter()
+            .map(|time| vec![self.text(format!(" · {time}"))])
+            .collect()
+    }
 }
 
 /// The rows of settled agent calls that share one piece: one spawn's launch
@@ -946,6 +953,7 @@ fn spawn_block(rows: &mut Rows, width: u16, call: &CallView<'_>) {
         ],
         tail: Some(styles.text(first_line(objective))),
         after: vec![styles.text(")")],
+        optional: styles.timing(call),
         ..Fit::default()
     }
     .push(rows, width);
@@ -1029,9 +1037,14 @@ fn launch_tree(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
                 styles.text(" ".repeat(padding)),
             ],
             tail: Some(styles.text(objective.clone())),
-            optional: badge
-                .iter()
-                .map(|badge| vec![styles.text(format!(" · {badge}"))])
+            optional: styles
+                .timing(&calls[index])
+                .into_iter()
+                .chain(
+                    badge
+                        .iter()
+                        .map(|badge| vec![styles.text(format!(" · {badge}"))]),
+                )
                 .collect(),
             tail_min: Some(MIN_OBJECTIVE),
             ..Fit::default()
@@ -1142,6 +1155,7 @@ fn single(rows: &mut Rows, width: u16, call: &CallView<'_>) {
         lead,
         tail,
         after,
+        optional: styles.timing(call),
         ..Fit::default()
     }
     .push(rows, width);

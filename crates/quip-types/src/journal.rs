@@ -103,6 +103,10 @@ pub struct Branch {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConversationNode {
+    /// Observed thinking, tool execution or compaction time. Absent when
+    /// unmeasured. Never projected into a model message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<u64>,
     pub id: NodeId,
     pub session_id: SessionId,
     pub branch_id: BranchId,
@@ -411,6 +415,13 @@ impl Default for QueueDelivery {
             u64::MAX,
         )
     }
+}
+
+/// The queue entry and blocked goal seen when reopening a saved chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedDraftId {
+    pub goal_id: GoalId,
+    pub input_id: NodeId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

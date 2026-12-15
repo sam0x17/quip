@@ -610,6 +610,7 @@ impl Sending<'_> {
             expected_revision: chat.branch.context_revision,
             user_node_id: NodeId::new(),
             message,
+            from_queue: None,
             supersede,
         };
         let action = ClientAction::StartTurn(Box::new(CommandRequest::new(begin)));

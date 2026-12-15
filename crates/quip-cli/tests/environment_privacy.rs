@@ -1256,6 +1256,7 @@ fn begin(chat: &Session) -> ClientAction {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "CHECK-ENV refused"),
+        from_queue: None,
         supersede: None,
     })))
 }

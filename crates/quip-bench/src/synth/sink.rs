@@ -56,6 +56,7 @@ pub struct NodeSpec {
 impl NodeSpec {
     pub fn to_node(&self) -> ConversationNode {
         ConversationNode {
+            step_ms: None,
             id: self.id,
             session_id: self.session_id,
             branch_id: self.branch_id,

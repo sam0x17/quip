@@ -42,6 +42,7 @@ async fn sigkill_inside_startup_recovery_recovers_once() {
             expected_revision: 0,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "Wait for this reply."),
+            from_queue: None,
             supersede: None,
         });
         let started = receipt(&mut rpc, ClientAction::StartTurn(Box::new(start))).await;

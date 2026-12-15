@@ -360,6 +360,7 @@ fn prompt(session: &Session, revision: Revision) -> CommandRequest {
             Role::User,
             "Write output.txt, read it, and report the result.",
         ),
+        from_queue: None,
         supersede: None,
     })
 }

@@ -27,6 +27,17 @@ impl Store {
         prepared: Option<NodePayload>,
         now: TimestampMs,
     ) -> Result<CompactionStatus> {
+        self.commit_compaction_timed(request, prepared, now, None)
+    }
+
+    /// Publish a manual checkpoint with its measured duration.
+    pub fn commit_compaction_timed(
+        &mut self,
+        request: &CompactionRequest,
+        prepared: Option<NodePayload>,
+        now: TimestampMs,
+        step_ms: Option<u64>,
+    ) -> Result<CompactionStatus> {
         let hash = compaction_hash(request)?;
         let tx = self
             .connection
@@ -57,6 +68,7 @@ impl Store {
                 },
                 now,
                 None,
+                step_ms,
             )?;
             CompactionStatus::Completed(Box::new(session(&tx, request.session_id)?))
         } else {

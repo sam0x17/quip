@@ -140,7 +140,8 @@ impl ShellOutcome {
         let uncertain = flag("outcome_unknown");
         let status = if flag("cancelled") {
             UserShellStatus::Cancelled
-        } else if uncertain || flag("timed_out") || flag("output_limit") {
+        } else if uncertain || flag("setup_timed_out") || flag("timed_out") || flag("output_limit")
+        {
             // A verified timeout or output-limit stop is known but not a
             // normal exit, whatever the stopped shell's status was.
             UserShellStatus::Failed("Shell execution did not finish normally.".into())

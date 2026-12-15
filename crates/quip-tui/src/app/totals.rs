@@ -102,6 +102,7 @@ mod tests {
             .into_iter()
             .map(|payload| {
                 let node = ConversationNode {
+                    step_ms: None,
                     id: NodeId::new(),
                     parent,
                     session_id: branch.session_id,

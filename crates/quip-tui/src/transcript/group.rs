@@ -652,17 +652,20 @@ impl Grouping<'_> {
                         .as_ref()
                         .and_then(|id| self.transcript.diffs.get(id))
                         .cloned();
-                    // An opened box needs no facts but a failed command's
-                    // exit, which ends its box.
+                    // An opened box retains a command's wall time and
+                    // the exit code that ends a failed command's box.
                     let summary = call.summary.filter(|summary| {
                         kind == ToolKind::Shell
                             && !summary.uncertain
-                            && summary.exit_code.is_some_and(|code| code != 0)
+                            && (summary.job.is_some()
+                                || summary.wall_ms.is_some()
+                                || summary.exit_code.is_some_and(|code| code != 0))
                     });
                     self.pieces.push(Piece::Box {
                         call: Call { summary, ..call },
                         state: BoxState {
                             expanded,
+                            elapsed: None,
                             diff,
                             ephemeral: false,
                             // A click inside a grouped diff closes the same
@@ -952,16 +955,16 @@ impl Transcript {
                 spawner: entry.model.as_deref(),
             };
             let shape = view.shape(self.collapse);
-            // A box shows facts only for an unknown outcome and for a command
-            // that exited with a non-zero status, whose box ends with the
-            // `Command exited with code N`; an agent row shows none. So a
-            // fact arriving draws no other box or agent row again. With every
-            // switch off the box is the full transcript's, which has no unknown outcome.
+            // Keep only the summaries that can affect the rendered piece.
+            // Boxes can show a command's duration, exit or unknown outcome.
             let unknown = view.unknown() && self.collapse != Collapse::none();
-            let summary = summary.filter(|_| {
+            let summary = summary.filter(|summary| {
                 matches!(shape, Shape::Activity | Shape::Change)
                     || unknown
                     || view.exit_failure().is_some()
+                    || (view.result.is_some()
+                        && (summary.job.is_some() || summary.wall_ms.is_some())
+                        && !summary.uncertain)
             });
             let call = Call {
                 node: entry.id,
@@ -975,7 +978,9 @@ impl Transcript {
         // the thinking of an open row keeps the row together. Only folded
         // calls absorb: a box or an agent row keeps its `Thinking...` above
         // it, so with every switch off nothing is absorbed.
+        // A timed thinking step keeps its own row when the calls fold.
         let absorb = !display.thinking
+            && entry.step_time.is_none()
             && !calls.is_empty()
             && !entry.has_text()
             && calls
@@ -1040,6 +1045,7 @@ impl Transcript {
                         call,
                         state: BoxState {
                             expanded,
+                            elapsed: None,
                             diff,
                             ephemeral: unknown && self.ephemeral,
                             row: None,
@@ -1353,6 +1359,7 @@ impl Transcript {
         };
         let state = BoxState {
             expanded,
+            elapsed,
             row: row.filter(|_| open),
             ..BoxState::default()
         };

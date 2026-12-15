@@ -25,6 +25,7 @@ impl History {
     fn append(&mut self, payload: NodePayload) -> NodeId {
         let id = NodeId::new();
         self.nodes.push(ConversationNode {
+            step_ms: None,
             id,
             parent: self.branch.head,
             session_id: self.branch.session_id,

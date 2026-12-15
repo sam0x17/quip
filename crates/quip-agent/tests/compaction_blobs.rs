@@ -71,6 +71,7 @@ fn projection(contents: Vec<Vec<ContentBlock>>) -> NativeProjection {
     let nodes = messages
         .map(|message| {
             let node = ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id,
                 branch_id,

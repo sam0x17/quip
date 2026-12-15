@@ -93,6 +93,7 @@ fn read_session_nodes_and_its_page_keep_their_wire_shapes() {
     ));
 
     let node = ConversationNode {
+        step_ms: None,
         id: NODE.parse().unwrap(),
         session_id: SESSION.parse().unwrap(),
         branch_id: BRANCH.parse().unwrap(),

@@ -169,14 +169,10 @@ impl Coordination {
 
     pub(super) fn policy(&self, settings: AgentSettings) -> AgentPolicy {
         let mut policy = AgentPolicy::new(self.model.clone());
-        // A managed copy currently has one slot per instance. Count the
-        // ordinary generation even during a private full-window turn.
         let sequences = self
             .engine_routes
             .as_ref()
-            .map_or(self.inference_slots, |routes| {
-                routes.capacity().capacity.instances
-            });
+            .map_or(self.inference_slots, |routes| routes.agent_sequences());
         policy.max_fan_out = settings.max_fan_out;
         policy.root_fan_out = Some(settings.root_children(sequences));
         policy.root_descendants = AgentSettings::root_descendants(sequences);

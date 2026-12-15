@@ -1,6 +1,9 @@
 //! How many model instances to load.
 
-use super::{GIB, GRANULARITY, MINIMUM_CONTEXT, mib_floor, mib_round, round_down, vram::VramModel};
+use super::{
+    GIB, GRANULARITY, LinuxLayout, MINIMUM_CONTEXT, mib_floor, mib_round, round_down,
+    vram::VramModel,
+};
 use crate::{
     capacity::{
         CapacityProbeReport, CapacityTarget, InstancePolicy, ProbeAlternative, grouped,
@@ -247,7 +250,28 @@ pub fn plan_linux_instances(
     context_tokens: Option<u64>,
     gpus: usize,
 ) -> InstancePlan {
-    let second = match (model, free_bytes) {
+    plan_linux_instances_for(
+        model,
+        free_bytes,
+        context_tokens,
+        gpus,
+        LinuxLayout::default(),
+    )
+}
+
+/// Describe concurrency within one copy. The context is the maximum
+/// single request window, never the sum of fixed slots.
+pub fn plan_linux_instances_for(
+    model: Option<&VramModel>,
+    free_bytes: Option<u64>,
+    context_tokens: Option<u64>,
+    gpus: usize,
+    worker: LinuxLayout,
+) -> InstancePlan {
+    let second = match (
+        model.filter(|_| worker == LinuxLayout::default()),
+        free_bytes,
+    ) {
         (Some(model), Some(free)) => format!(
             "A second resident copy needs {} MiB of GPU memory for its weights and projector \
              alone; {} MiB would remain after one copy at {} tokens.",
@@ -267,14 +291,24 @@ pub fn plan_linux_instances(
         "One llama.cpp router drives one GPU; instances on several GPUs are not supported yet."
             .to_owned()
     };
-    let reasons = vec![
-        shape,
-        second.clone(),
+    let parallel = u32::from(worker.sequences());
+    let slots = if parallel == 1 {
         "Each instance keeps one inference slot (--parallel 1): several slots would share one \
          KV cache, which breaks the one-request context window that compaction and capacity \
          receipts assume."
-            .to_owned(),
-    ];
+            .to_owned()
+    } else {
+        match worker.layout {
+            crate::capacity::elastic::Layout::Shared => format!(
+                "{parallel} inference slots share one KV pool with a {}-token margin.",
+                grouped(worker.margin())
+            ),
+            crate::capacity::elastic::Layout::Fixed => {
+                format!("{parallel} inference slots each have a fixed context window.")
+            }
+        }
+    };
+    let reasons = vec![shape, second.clone(), slots];
     let alternatives = vec![
         ProbeAlternative {
             instances: Some(1),
@@ -300,7 +334,7 @@ pub fn plan_linux_instances(
     InstancePlan {
         recommended: 1,
         instances: 1,
-        parallel: 1,
+        parallel,
         maximum: 1,
         budget_bytes: None,
         alternatives,

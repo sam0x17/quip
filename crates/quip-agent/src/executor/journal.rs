@@ -43,10 +43,18 @@ impl Executor {
         &self,
         command: Command,
     ) -> Result<CommandExecution, ExecutorError> {
+        self.command_timed(command, None).await
+    }
+
+    pub(super) async fn command_timed(
+        &self,
+        command: Command,
+        step_ms: Option<u64>,
+    ) -> Result<CommandExecution, ExecutorError> {
+        let mut request = CommandRequest::new(command);
+        request.step_ms = step_ms;
         // The journal's future is boxed, so the closure holds only its box.
-        let execution = self
-            .journal
-            .execute_with_disposition(CommandRequest::new(command));
+        let execution = self.journal.execute_with_disposition(request);
         Ok(perf::timed(perf::Kind::Commit, || execution).await?)
     }
     pub(super) async fn append(
@@ -65,7 +73,18 @@ impl Executor {
         payload: NodePayload,
         consume_mail: Option<MailConsumption>,
     ) -> Result<Branch, ExecutorError> {
-        self.append_node(lease, branch, NodeId::new(), payload, consume_mail)
+        self.append_node(lease, branch, NodeId::new(), payload, consume_mail, None)
+            .await
+    }
+
+    pub(super) async fn append_timed(
+        &self,
+        lease: RunLease,
+        branch: &Branch,
+        payload: NodePayload,
+        step_ms: Option<u64>,
+    ) -> Result<Branch, ExecutorError> {
+        self.append_node(lease, branch, NodeId::new(), payload, None, step_ms)
             .await
     }
 
@@ -81,6 +100,7 @@ impl Executor {
         id: NodeId,
         mut payload: NodePayload,
         consume_mail: Option<MailConsumption>,
+        step_ms: Option<u64>,
     ) -> Result<Branch, ExecutorError> {
         if let NodePayload::SystemPatch(patch)
         | NodePayload::Compaction {
@@ -91,15 +111,18 @@ impl Executor {
             crate::context::store_large_sections(patch, &self.blobs)?;
         }
         let execution = self
-            .command(Command::AppendNode {
-                session_id: branch.session_id,
-                branch_id: branch.id,
-                expected_revision: branch.context_revision,
-                id,
-                payload,
-                lease: Some(lease),
-                consume_mail,
-            })
+            .command_timed(
+                Command::AppendNode {
+                    session_id: branch.session_id,
+                    branch_id: branch.id,
+                    expected_revision: branch.context_revision,
+                    id,
+                    payload,
+                    lease: Some(lease),
+                    consume_mail,
+                },
+                step_ms,
+            )
             .await?;
         match execution.outcome.result {
             CommandResult::Node { branch, .. } => Ok(branch),

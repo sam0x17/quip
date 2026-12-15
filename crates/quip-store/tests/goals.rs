@@ -142,6 +142,7 @@ fn begin(session: SessionId, branch: BranchId) -> (CommandRequest, RunLease) {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Continue the goal"),
+        from_queue: None,
         supersede: None,
     });
     (
@@ -507,7 +508,11 @@ fn check_reconciliation(name: &str, arguments: serde_json::Value, reason: &str) 
             call_id: "fixture".into(),
             name: name.into(),
             arguments,
-            effect: EffectKind::Mutating,
+            effect: if name == "bash" {
+                EffectKind::Unknown
+            } else {
+                EffectKind::Mutating
+            },
         },
         Command::StartTool {
             lease: attempt.lease,
@@ -696,6 +701,7 @@ fn a_goals_paused_turn_is_not_replaced_by_a_new_turn() {
             .context_revision,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Something else"),
+        from_queue: None,
         supersede: Some(paused.lease()),
     });
     let refused = fixture.store.execute(&replace, 5);
@@ -754,6 +760,104 @@ fn stale_goal_guidance_neither_spills_into_another_turn_nor_makes_a_backup() {
             .is_empty()
     );
     assert_eq!(before(), backups);
+}
+
+#[test]
+fn queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
+    let mut fixture = Fixture::new();
+    let session_id = fixture.session;
+    let branch_id = fixture.branch;
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let attempt = fixture.claim(goal.clone(), 3);
+    let text = "Add a chart.";
+    let queued = QueuedInput {
+        id: NodeId::new(),
+        kind: QueuedInputKind::Steering,
+        text: text.into(),
+        expanded: None,
+        attachments: Vec::new(),
+    };
+    let enqueue = |input| {
+        CommandRequest::new(Command::QueueInput {
+            session_id,
+            branch_id,
+            lease: attempt.lease,
+            input,
+        })
+    };
+    fixture.store.execute(&enqueue(queued.clone()), 4).unwrap();
+    let held = checkpoint(&fixture.blobs, 3, GoalStatusKind::Blocked, None, None);
+    let event = detail(&fixture.blobs, "blocked");
+    fixture
+        .operation(5, |tx| {
+            tx.execute_command(&CommandRequest::new(Command::SetRunState {
+                lease: attempt.lease,
+                state: RunState::Blocked,
+                reason: Some("output limit".into()),
+            }))?;
+            tx.checkpoint_goal(goal.id, 2, held.clone(), event)?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.reopen();
+    let draft = QueuedDraftId {
+        goal_id: goal.id,
+        input_id: queued.id,
+    };
+    let read = |store: &Store| store.queued_draft(session_id, branch_id, draft).unwrap();
+    assert_eq!(read(&fixture.store), Some(queued.clone()));
+    fixture.reopen();
+    assert_eq!(read(&fixture.store), Some(queued.clone()));
+    let prompt = Message::text(Role::User, "Add a progress bar instead.");
+    let supersede = Some(fixture.store.get_run(attempt.lease.run_id).unwrap().lease());
+    let request = |expected_revision| {
+        CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id,
+            branch_id,
+            expected_revision,
+            user_node_id: NodeId::new(),
+            message: prompt.clone(),
+            from_queue: Some(draft),
+            supersede,
+        })
+    };
+    let pending = |store: &Store| store.queued_inputs(session_id, branch_id).unwrap();
+    assert!(matches!(
+        fixture.store.execute(&request(0), 6),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(pending(&fixture.store)[0].id, Some(queued.id));
+    let accepted = request(1);
+    let receipt = fixture.store.execute(&accepted, 7).unwrap();
+    fixture.reopen();
+    assert_eq!(fixture.store.execute(&accepted, 8).unwrap(), receipt);
+    assert!(pending(&fixture.store).is_empty());
+    assert_eq!(read(&fixture.store), None);
+    assert!(fixture.store.execute(&request(1), 8).is_err());
+    assert_eq!(fixture.store.get_goal(goal.id).unwrap().checkpoint, held);
+    let events = fixture
+        .store
+        .read_events(receipt.first_event - 1, 100)
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|item| matches!(item.event, Event::InputQueueChanged { .. })
+                && item.sequence <= receipt.last_event)
+            .count(),
+        1
+    );
+    let CommandResult::Run(run) = receipt.result else {
+        panic!("missing run")
+    };
+    assert!(matches!(
+        fixture.store.advance_input(run.lease(), false, 9).unwrap(),
+        quip_store::InputAdvance::Empty
+    ));
+    let history = fixture.store.read_branch(branch_id, None, 100).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].payload, NodePayload::Message(prompt));
 }
 
 #[test]
@@ -816,6 +920,7 @@ fn retyping_held_goal_steering_after_reopen_delivers_the_prompt_once() {
             expected_revision,
             user_node_id: NodeId::new(),
             message: prompt.clone(),
+            from_queue: None,
             supersede,
         })
     };
@@ -920,6 +1025,7 @@ fn retyping_steering_preserves_other_drafts_and_intentional_repeats() {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, text),
+        from_queue: None,
         supersede: None,
     });
     let receipt = fixture.store.execute(&prompt, 5).unwrap();
@@ -1009,4 +1115,166 @@ fn a_prompt_after_legacy_goal_cancellation_preserves_the_unknown_result() {
         f.store.get_run(lease.run_id).unwrap().state,
         RunState::Cancelled
     );
+}
+
+#[test]
+fn an_older_goal_timeout_stays_with_the_goal_controller() {
+    check_reconciliation(
+        "bash",
+        serde_json::json!({"command":"echo sample","timeout":300}),
+        "invalid tool input: timeout must be positive and at most 120 seconds",
+    );
+}
+
+/// The ordinary chat has a completed edit and a shell refusal in the same
+/// response. The blocked goal remains parked while the user continues.
+#[test]
+fn a_receipted_shell_timeout_recovers_once_for_resume_or_a_fresh_prompt() {
+    for resume in [true, false] {
+        let mut f = Fixture::new();
+        let goal = f.create_goal(GoalSlot::Active, 2);
+        let held = checkpoint(&f.blobs, 2, GoalStatusKind::Blocked, None, None);
+        let event = detail(&f.blobs, "waiting");
+        f.operation(3, |tx| {
+            tx.checkpoint_goal(goal.id, goal.revision, held, event)?;
+            Ok(())
+        })
+        .unwrap();
+        let parked = f.store.active_goal(f.session).unwrap();
+        let (request, lease) = begin(f.session, f.branch);
+        f.store.execute(&request, 4).unwrap();
+        let edit = ToolInvocationId::new();
+        let shell = ToolInvocationId::new();
+        let change = serde_json::json!({"path":"file","oldText":"old","newText":"new"});
+        let args = serde_json::json!({"command":"echo sample","timeout":300.5});
+        let mut group = Message::text(Role::Assistant, "Checking.");
+        group
+            .content
+            .push(ContentBlock::tool_call("one", "edit", change.clone()));
+        group
+            .content
+            .push(ContentBlock::tool_call("two", "bash", args.clone()));
+        for command in [
+            Command::AppendNode {
+                session_id: f.session,
+                branch_id: f.branch,
+                expected_revision: 1,
+                id: NodeId::new(),
+                payload: NodePayload::Message(group),
+                lease: Some(lease),
+                consume_mail: None,
+            },
+            Command::PrepareTool {
+                lease,
+                id: edit,
+                name: "edit".into(),
+                call_id: "one".into(),
+                arguments: change,
+                effect: EffectKind::Mutating,
+            },
+            Command::StartTool { lease, id: edit },
+            Command::SettleToolAndAppend {
+                lease,
+                id: edit,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Updated file.")],
+                    is_error: false,
+                    structured_content: serde_json::json!({"artifact_version":{"content_changed":true}}),
+                },
+                expected_revision: 2,
+                node_id: NodeId::new(),
+            },
+            Command::PrepareTool {
+                lease,
+                id: shell,
+                name: "bash".into(),
+                call_id: "two".into(),
+                arguments: args,
+                effect: EffectKind::Unknown,
+            },
+            Command::StartTool { lease, id: shell },
+            Command::MarkToolUncertain {
+                lease,
+                id: shell,
+                reason: "invalid tool input: timeout must be positive and at most 120 seconds"
+                    .into(),
+            },
+        ] {
+            f.store.execute(&CommandRequest::new(command), 5).unwrap();
+        }
+        let sibling = f.store.get_tool(edit).unwrap();
+        let blocked = f.store.get_run(lease.run_id).unwrap();
+        let before = f.store.last_event_sequence().unwrap();
+        f.reopen();
+        f.store.recover_interrupted(6).unwrap();
+        f.reopen();
+        f.store.recover_interrupted(7).unwrap();
+        assert_eq!(f.store.last_event_sequence().unwrap(), before + 1);
+        assert_eq!(f.store.get_run(lease.run_id).unwrap(), blocked);
+        assert_eq!(f.store.active_goal(f.session).unwrap(), parked);
+        let recovered = f.store.get_tool(shell).unwrap();
+        assert_eq!(recovered.state, ToolState::Settled);
+        assert!(recovered.process.is_none() && recovered.result_node_id.is_none());
+        let outcome = recovered.outcome.unwrap();
+        assert!(outcome.is_error);
+        assert!(
+            matches!(outcome.content.as_slice(), [ContentBlock::Text { text, .. }]
+            if text.contains("did not run") && text.contains("120 seconds"))
+        );
+
+        if resume {
+            let CommandResult::Run(resumed) = f
+                .store
+                .execute(
+                    &CommandRequest::new(Command::ResumeRun {
+                        run_id: blocked.id,
+                        expected_epoch: blocked.epoch,
+                    }),
+                    8,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("missing resumed run");
+            };
+            // The executor appends the recovered result without dispatch.
+            f.store
+                .execute(
+                    &CommandRequest::new(Command::SettleToolAndAppend {
+                        lease: resumed.lease(),
+                        id: shell,
+                        outcome: outcome.clone(),
+                        expected_revision: 3,
+                        node_id: NodeId::new(),
+                    }),
+                    9,
+                )
+                .unwrap();
+        } else {
+            let prompt = CommandRequest::new(Command::BeginTurn {
+                from_queue: None,
+                id: RunId::new(),
+                session_id: f.session,
+                branch_id: f.branch,
+                expected_revision: 3,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "Continue in chat."),
+                supersede: Some(blocked.lease()),
+            });
+            let receipt = f.store.execute(&prompt, 8).unwrap();
+            assert_eq!(f.store.execute(&prompt, 9).unwrap(), receipt);
+        }
+        let result = f.store.get_tool(shell).unwrap();
+        assert!(result.result_node_id.is_some());
+        assert_eq!(result.outcome, Some(outcome));
+        assert_eq!(f.store.get_tool(edit).unwrap(), sibling);
+        assert_eq!(f.store.active_goal(f.session).unwrap(), parked);
+        assert_eq!(
+            f.store
+                .list_run_tools(lease.run_id, None, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }

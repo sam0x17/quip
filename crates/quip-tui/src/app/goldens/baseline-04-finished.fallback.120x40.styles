@@ -1,6 +1,7 @@
 cursor hidden
 2 1..2 bold
 2 3..65 bold
+2 65..72 dim
 4 1..23 dim
 4 24..41 dim
 5 1..14 dim

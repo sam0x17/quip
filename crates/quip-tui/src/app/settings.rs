@@ -158,6 +158,8 @@ struct Live {
     /// The global default thinking level, from the chat's model state: the
     /// saved `[thinking].default`, else the backend's default.
     thinking_default: Option<ThinkingLevel>,
+    /// A checked Mac can serve several requests on one instance.
+    pool: Option<quip_types::PoolStatus>,
     refresh: Option<oneshot::Receiver<Option<DisplayProfile>>>,
 }
 
@@ -482,6 +484,10 @@ impl Modal {
         self.live.thinking_default = chat
             .and_then(|state| state.thinking_default.as_deref())
             .and_then(ThinkingLevel::parse);
+    }
+
+    pub(super) fn follow_pool(&mut self, pool: Option<quip_types::PoolStatus>) {
+        self.live.pool = pool;
     }
 
     /// The daemon's display profile has not arrived yet.
@@ -1812,12 +1818,19 @@ impl Modal {
                 note: None,
             },
             Mode::Agents(agent_page) => {
-                let sequences = self
-                    .draft
-                    .managed_omlx
-                    .map(|plan| plan.instances)
-                    .or(self.draft.external_inference_slots)
-                    .map_or(1, std::num::NonZeroU32::get);
+                let sequences = match self.live.pool {
+                    Some(pool) if pool.waiting_for_idle => Some(1),
+                    // The live status carries the reduced count under
+                    // pressure. A healthy pool omits its nominal count.
+                    Some(pool) => pool.max_requests.and_then(|n| u32::try_from(n).ok()),
+                    None => Some(
+                        self.draft
+                            .managed_omlx
+                            .map(|plan| plan.instances)
+                            .or(self.draft.external_inference_slots)
+                            .map_or(1, std::num::NonZeroU32::get),
+                    ),
+                };
                 page(
                     agent_page.title(),
                     agent_page.options(self.draft.agents, sequences),
@@ -3247,6 +3260,46 @@ mod tests {
         assert_eq!(
             modal.list_page().unwrap().options[8],
             "Children per root chat: Automatic (16) (20 total descendants)"
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_root_limits_show_checked_mac_capacity_and_live_reductions() {
+        use crate::network::Update;
+        let mut app = crate::app::tests::attached();
+        let (host, _) = fixture(false);
+        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+        app.settings_source = Some(Arc::new(host));
+        app.update(Update::Pool(Some(quip_types::PoolStatus::default())));
+        app.open_settings();
+        let modal = app.settings.as_mut().unwrap();
+        select_row(modal, MainRow::Agents);
+        assert_eq!(
+            modal.list_page().unwrap().options[8],
+            "Children per root chat: Automatic (based on measured slots)"
+        );
+        let mut label = |pool| {
+            app.update(Update::Pool(pool));
+            app.settings.as_ref().unwrap().list_page().unwrap().options[8].clone()
+        };
+        let reduced = quip_types::PoolStatus {
+            max_requests: Some(7),
+            waiting_for_idle: false,
+        };
+        assert_eq!(
+            label(Some(reduced)),
+            "Children per root chat: Automatic (14) (20 total descendants)"
+        );
+        assert_eq!(
+            label(Some(quip_types::PoolStatus {
+                waiting_for_idle: true,
+                ..reduced
+            })),
+            "Children per root chat: Automatic (4) (20 total descendants)"
+        );
+        assert_eq!(
+            label(None),
+            "Children per root chat: Automatic (4) (20 total descendants)"
         );
     }
 

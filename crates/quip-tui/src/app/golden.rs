@@ -346,6 +346,7 @@ mod tests {
         let mut app = attached();
         app.fullscreen = true;
         app.transcript.append(&ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),

@@ -1190,14 +1190,30 @@ impl ManagedInference {
         }
     }
 
-    pub(crate) fn pool_status(&self, model: &str) -> Option<quip_types::PoolStatus> {
+    fn checked_pool(&self, model: &str) -> Option<&StoreGate> {
         let [slot] = self.slots.as_ref() else {
             return None;
         };
         if slot.model_id != model {
             return None;
         }
-        Some(slot.stores.as_ref()?.pool_status())
+        slot.stores.as_deref()
+    }
+
+    pub(crate) fn pool_status(&self, model: &str) -> Option<quip_types::PoolStatus> {
+        Some(self.checked_pool(model)?.pool_status())
+    }
+
+    /// The original measurement remains the basis for the chat window
+    /// when live admission temporarily restricts simultaneous requests.
+    pub(crate) fn checked_rows(&self, model: &str) -> Option<Rows> {
+        Some(self.checked_pool(model)?.rows)
+    }
+
+    /// Only a checked single-alias pool can grant more than one
+    /// sequence per instance. Other installed models never add slots.
+    pub(crate) fn checked_sequences(&self, model: &str) -> Option<u32> {
+        Some(self.checked_pool(model)?.agent_sequences())
     }
 
     pub(crate) fn has_orphaned_rows(&self) -> bool {
@@ -1341,6 +1357,7 @@ mod tests {
         .unwrap();
         drop(first);
         let routes = ManagedInference::new(admission, provider, None, None).unwrap();
+        assert_eq!(routes.checked_sequences("qwen4-abliterated"), None);
         let session = "00000000-0000-0000-0000-000000000008".parse().unwrap();
         let one = routes.route_model(session, "qwen4-abliterated").unwrap();
         let two = routes.route_model(session, "qwen4-abliterated").unwrap();
@@ -1384,6 +1401,13 @@ mod tests {
         .unwrap();
         drop(first);
         (admission, provider)
+    }
+
+    impl ManagedInference {
+        pub(crate) fn checked_row_fixture(rows: Rows) -> Self {
+            let (admission, provider) = row_fixture();
+            Self::new(admission, provider, None, Some((rows, Duration::ZERO, 1))).unwrap()
+        }
     }
 
     #[tokio::test]

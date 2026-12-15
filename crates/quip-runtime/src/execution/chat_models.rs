@@ -294,7 +294,7 @@ impl ExecutionConfig {
                 let mut rows = routes.local_models().to_vec();
                 for row in &mut rows {
                     let choices = turn.for_managed_model(routes, &row.id);
-                    choices.apply_limits(row);
+                    choices.apply_limits(row, routes);
                 }
                 rows
             },
@@ -842,7 +842,10 @@ impl ContextChoices {
 
     /// Both model listings use the live limit, including a health cap or
     /// separate trial, and the matching reply budget.
-    fn apply_limits(&self, row: &mut ChatModel) {
+    fn apply_limits(&self, row: &mut ChatModel, routes: &EngineRoutes) {
+        if let Some(local) = &mut row.local {
+            local.pool = routes.pool_status(&row.id);
+        }
         row.context_tokens = self.limit;
         row.output_tokens = u32::try_from(self.policy.output_tokens).unwrap_or(u32::MAX);
         row.context = self.model_context();
@@ -981,10 +984,25 @@ impl GenerationCapacity {
             }
             choices
         };
+        let mut configured = choices(&config.capacity);
+        // Describe what this launch measured. Runtime pressure is a
+        // separate, temporary reduction shown by the live pool status.
+        if let Some(inference) = &config.managed_inference
+            && let Some(model) = config.chat_models.first()
+            && let Some(rows) = inference.checked_rows(&model.id)
+            && rows.window == configured.normal
+        {
+            configured.reason = format!(
+                "{}. This Mac was checked for {} simultaneous requests.",
+                configured.reason.trim_end_matches('.'),
+                rows.count
+            )
+            .into();
+        }
         Self {
             full_window: config.full_window,
             capacity: config.capacity.clone(),
-            choices: choices(&config.capacity),
+            choices: configured,
             display: config.display_profile(),
             models: config.models_at_capacity(),
             others: config
@@ -1434,9 +1452,9 @@ impl ChatInference {
                 if let Some(local) = &mut row.local {
                     local.resident = resident.as_deref() == Some(model.id.as_str());
                 }
-                if self.managed.is_some() {
+                if let Some(routes) = &self.managed {
                     let choices = self.context_of(&model.id);
-                    choices.apply_limits(&mut row);
+                    choices.apply_limits(&mut row, routes);
                 } else if row.context.is_none() {
                     row.context = self.context_of(&model.id).model_context();
                 }
@@ -2282,13 +2300,6 @@ impl Supervisor {
             routes.request_reread();
         }
         let mut state = models.state(session_id, preferences);
-        if let Some(routes) = &self.config.engine_routes {
-            for model in &mut state.models {
-                if let Some(local) = &mut model.local {
-                    local.pool = routes.pool_status(&model.id);
-                }
-            }
-        }
         state.turn_preferences = Some(match &self.live_settings {
             Some(live) => live.turn_preferences(),
             None => quip_types::ChatTurnPreferences {

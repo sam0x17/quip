@@ -24,10 +24,10 @@ pub use probe::{
 };
 
 use crate::capacity::{
-    elastic::KvCache,
+    elastic::{KvCache, Layout},
     host::DetectedGpus,
     plan::{
-        OverheadEstimate, VramModel,
+        LinuxLayout, OverheadEstimate, VramModel,
         split::{LayerLayout, PIPELINE_MODE, PipelineMode, SplitDevice, plan_split},
         vram::DeviceLoad,
     },
@@ -1569,9 +1569,11 @@ pub(crate) fn capacity_preset_digest(
     model_id: &str,
     files: quip_models::catalog::LinuxModelFiles,
     layout: &GpuLayout,
+    worker: LinuxLayout,
 ) -> String {
     // The limits are placeholders; the digest leaves them out.
-    let preset = PresetText::new(
+    let section = staging::Section::for_model(worker, true);
+    let mut preset = PresetText::new(
         model_id,
         files.weights,
         32_768,
@@ -1579,16 +1581,28 @@ pub(crate) fn capacity_preset_digest(
         Compute::FullOffload,
         layout,
     );
-    capacity_digest(
+    preset.runtime.push_str(&section.keys());
+    capacity_digest_for(
         &preset.text(),
         WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
         layout.gpus,
+        section,
     )
+}
+
+#[cfg(test)]
+fn capacity_digest(preset: &str, placement: WeightPlacement, gpus: usize) -> String {
+    capacity_digest_for(preset, placement, gpus, staging::Section::default())
 }
 
 /// [`capacity_preset_digest`] of the preset text `preset` on `gpus` GPUs,
 /// whose loads are judged by the placement rules of one GPU or of a split.
-fn capacity_digest(preset: &str, placement: WeightPlacement, gpus: usize) -> String {
+fn capacity_digest_for(
+    preset: &str,
+    placement: WeightPlacement,
+    gpus: usize,
+    section: staging::Section,
+) -> String {
     let keys: Vec<&str> = preset
         .lines()
         .filter(|line| {
@@ -1606,7 +1620,7 @@ fn capacity_digest(preset: &str, placement: WeightPlacement, gpus: usize) -> Str
     crate::capacity::digest(&[
         "quip-llama-capacity-preset-v1",
         &keys.join("\n"),
-        &ROUTER_ARGUMENTS.join(" "),
+        &section.arguments(&ROUTER_ARGUMENTS).join(" "),
         &images,
         &placement,
         &if gpus > 1 {
@@ -1628,6 +1642,7 @@ struct PresetKey<'a> {
     model: &'a str,
     /// The preset's placement and runtime keys.
     runtime: &'a str,
+    section: staging::Section,
     router_arguments: &'a [&'a str],
     /// Where full offload puts the pinned weights and projector.
     placement: WeightPlacement,
@@ -1654,8 +1669,8 @@ impl PresetKey<'_> {
             self.device.map_or("cpu", |(uuid, _)| uuid),
             self.device.map_or("", |(_, driver)| driver),
             self.model,
-            self.runtime,
-            &self.router_arguments.join(" "),
+            &format!("{}{}", self.runtime, self.section.keys()),
+            &self.section.arguments(self.router_arguments).join(" "),
             &placement,
             &files,
         ])

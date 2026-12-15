@@ -150,6 +150,7 @@ async fn whole_stored_text_is_not_read_past_what_a_record_can_hold() {
     for (role, block) in [(Role::User, stored('a')), (Role::Assistant, stored('b'))] {
         let id = NodeId::new();
         fixture.daemon.nodes.lock().unwrap().push(ConversationNode {
+            step_ms: None,
             id,
             session_id: SessionId::new(),
             branch_id,

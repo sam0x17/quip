@@ -285,6 +285,7 @@ fn the_vram_records_key_covers_the_runtime_keys_router_arguments_and_placement()
         device: Some(("GPU-00000001-2345-6789-abcd-ef0123456789", "580.95.05")),
         model: "version = 1\n[local-qwen4]\nmodel = weights/model.gguf\nmmproj = projector.gguf\n",
         runtime: "sleep-idle-seconds = -1\ndevice = CUDA0\nn-gpu-layers = all\nfit = off\n",
+        section: staging::Section::default(),
         router_arguments: &ROUTER_ARGUMENTS,
         placement: WeightPlacement {
             gpu_bytes: 17_157_345_792,
@@ -395,13 +396,16 @@ fn the_capacity_preset_digest_ignores_only_the_context_and_output_sizes() {
     let entry =
         quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
     let files = quip_models::catalog::linux_model_files(entry);
-    let digest = capacity_preset_digest(entry.id, files, &one);
+    let digest = capacity_preset_digest(entry.id, files, &one, LinuxLayout::default());
     // A change here invalidates every Linux receipt of one GPU.
     assert_eq!(
         digest,
         "sha256:bcce2e7869d2d78d5297b5fd34f7d49bec30acb5cbfc1dc99e4267acc48a3081"
     );
-    assert_eq!(digest, capacity_preset_digest(entry.id, files, &one));
+    assert_eq!(
+        digest,
+        capacity_preset_digest(entry.id, files, &one, LinuxLayout::default())
+    );
     // Every probe measures with the full-offload keys, so the receipt's
     // digest is theirs whatever `allow_partial_offload` says.
     let full = PresetText::new(
@@ -448,6 +452,7 @@ fn one_gpu_keeps_its_preset_and_digests() {
         device: Some(("GPU-00000001-2345-6789-abcd-ef0123456789", "580.95.05")),
         model: "version = 1\n[local-qwen4]\nmodel = weights/model.gguf\nmmproj = projector.gguf\n",
         runtime: "sleep-idle-seconds = -1\ndevice = CUDA0\nn-gpu-layers = all\nfit = off\n",
+        section: staging::Section::default(),
         router_arguments: &ROUTER_ARGUMENTS,
         placement: WeightPlacement {
             gpu_bytes: 17_157_345_792,
@@ -645,13 +650,13 @@ fn several_gpus_split_the_layers_in_the_preset() {
     let entry =
         quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
     let files = quip_models::catalog::linux_model_files(entry);
-    let one = capacity_preset_digest(entry.id, files, &GpuLayout::one());
-    let split = capacity_preset_digest(entry.id, files, &off);
+    let one = capacity_preset_digest(entry.id, files, &GpuLayout::one(), LinuxLayout::default());
+    let split = capacity_preset_digest(entry.id, files, &off, LinuxLayout::default());
     assert_eq!(
         GpuLayout::for_tier(entry, files, &two_4090s()),
         Ok(off.clone())
     );
-    let with = capacity_preset_digest(entry.id, files, &on);
+    let with = capacity_preset_digest(entry.id, files, &on, LinuxLayout::default());
     let other = capacity_preset_digest(
         entry.id,
         files,
@@ -659,6 +664,7 @@ fn several_gpus_split_the_layers_in_the_preset() {
             counts: vec![21, 21],
             ..off.clone()
         },
+        LinuxLayout::default(),
     );
     let digests = [&one, &split, &with, &other];
     for (index, digest) in digests.iter().enumerate() {
@@ -2197,5 +2203,48 @@ pub(crate) mod linux {
         drop(lease);
         engine.stop(false).await.unwrap();
         assert!(engine_lease(generation.parent().unwrap()).is_ok());
+    }
+}
+
+#[test]
+fn linux_layout_binds_both_digests_to_the_production_worker() {
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    let files = quip_models::catalog::linux_model_files(entry);
+    let one = GpuLayout::one();
+    let mut capacity = std::collections::BTreeSet::new();
+    let mut records = std::collections::BTreeSet::new();
+    for worker in [
+        LinuxLayout::default(),
+        LinuxLayout::new(1, Layout::Shared, KvCache::Q8).unwrap(),
+        LinuxLayout::new(2, Layout::Shared, KvCache::F16).unwrap(),
+        LinuxLayout::new(4, Layout::Shared, KvCache::F16).unwrap(),
+        LinuxLayout::new(4, Layout::Fixed, KvCache::F16).unwrap(),
+        LinuxLayout::new(4, Layout::Fixed, KvCache::Q8).unwrap(),
+    ] {
+        let section = staging::Section::for_model(worker, true);
+        let arguments = section.arguments(&ROUTER_ARGUMENTS).join(" ");
+        assert!(!arguments.contains("--models-memory-margin"));
+        if worker.sequences() == 1 {
+            assert_eq!(arguments, ROUTER_ARGUMENTS.join(" "));
+        } else {
+            assert_eq!(
+                arguments,
+                "--host 127.0.0.1 --models-preset models.ini --no-models-autoload --models-max 1 --metrics --offline --no-webui"
+            );
+        }
+        let digest = capacity_preset_digest(entry.id, files, &one, worker);
+        let key = PresetKey {
+            backend: "test",
+            device: Some(("GPU-A", "test")),
+            model: "model",
+            runtime: "fit = off\n",
+            section,
+            router_arguments: &ROUTER_ARGUMENTS,
+            placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+            files: [("model.gguf", 100), ("projector.gguf", 10)],
+        };
+        assert!(capacity.insert(digest));
+        assert!(records.insert(key.digest()));
     }
 }

@@ -92,7 +92,7 @@
  Thinking...
 
 
- $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
+ $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /' · 2.4s
 
  build step 1
  build step 2

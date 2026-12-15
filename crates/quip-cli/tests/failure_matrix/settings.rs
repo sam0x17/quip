@@ -177,6 +177,7 @@ async fn saved_settings_survive_a_daemon_crash_and_apply_by_their_class() {
                 expected_revision: 0,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "Confirm."),
+                from_queue: None,
                 supersede: None,
             }))),
         )

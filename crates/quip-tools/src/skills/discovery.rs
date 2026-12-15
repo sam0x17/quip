@@ -1076,8 +1076,10 @@ impl Walker<'_> {
         {
             return Err(SkillError::Changed);
         }
+        // A companion installed for another tool may appear under any
+        // root or explicit alias. It never owns a name or an index slot.
         let disabled = &self.settings.disabled_skills;
-        if disabled.contains(&metadata.name) {
+        if metadata.external_companion || disabled.contains(&metadata.name) {
             return Ok(());
         }
         // An unnamed skill at a captured root used to take the directory's

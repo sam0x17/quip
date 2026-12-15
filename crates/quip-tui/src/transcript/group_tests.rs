@@ -66,6 +66,7 @@ fn summary(call_id: &str, name: &str) -> ToolSummary {
 impl Chat {
     fn push(&mut self, payload: NodePayload) -> NodeId {
         let node = ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),
@@ -1429,6 +1430,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     chat.nodes.insert(
         index + 1,
         ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),
@@ -1470,7 +1472,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     let rerun = "Ran sleep 3; python3";
     click(&mut transcript, 120, rerun);
     let rows = shown(&mut transcript, 120, "Re-running the suite.");
-    assert_eq!(rows[1], format!(" $ {RERUN}"));
+    assert_eq!(rows[1], format!(" $ {RERUN} · 3.1s"));
     assert!(!rows.iter().any(|row| row.contains(rerun)));
     click(&mut transcript, 120, "$ sleep 3");
     assert!(shown(&mut transcript, 120, "Re-running").contains(&" edge cases passed".into()));
@@ -2026,7 +2028,7 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
 fn a_running_call_is_a_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     let chat = running();
     // The title, then the box's bottom padding.
-    let pending = [" $ cargo test", ""];
+    let pending = [" $ cargo test · 3s", ""];
 
     let mut appearance = Appearance::default();
     appearance.collapse.shell = false;
@@ -2051,7 +2053,7 @@ fn a_running_call_is_a_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     // the history left unanswered.
     let mut transcript = chat.transcript(Appearance::default());
     let rows = shown(&mut transcript, 80, "Thinking...");
-    assert_eq!(rows[rows.len() - 1..], pending[..1], "{rows:#?}");
+    assert_eq!(rows[rows.len() - 1..], [" $ cargo test"], "{rows:#?}");
     assert_eq!(transcript.live_row(), None);
 }
 
@@ -2174,7 +2176,11 @@ fn a_click_opens_a_live_row_into_its_pending_box() {
     };
     click_live(&mut transcript, "Running cargo test");
     let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
-    assert_eq!(rows[rows.len() - 2..], [" $ cargo test", ""], "{rows:#?}");
+    assert_eq!(
+        rows[rows.len() - 2..],
+        [" $ cargo test · 3s", ""],
+        "{rows:#?}"
+    );
     click_live(&mut transcript, "$ cargo test");
     let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
     assert_eq!(rows[rows.len() - 1..], [" ⠋ Running cargo test · 3s"]);
@@ -2401,4 +2407,92 @@ fn a_running_call_links_its_path() {
         (start, start + "/etc/hosts".len())
     );
     assert_eq!(&*links[0].target, "file:///etc/hosts");
+}
+
+#[test]
+fn saved_step_times_survive_reopening_and_clicks_without_extending_file_links() {
+    let mut chat = Chat::default();
+    chat.user("Fix it.").assistant(vec![
+        thinking("Inspect the source."),
+        call(
+            "e",
+            "edit",
+            serde_json::json!({"path":"main.rs", "edits":[]}),
+        ),
+    ]);
+    chat.nodes.last_mut().unwrap().step_ms = Some(152_600);
+    chat.result("e", "Done", false);
+    chat.nodes.last_mut().unwrap().step_ms = Some(4_500);
+
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_links(true, Some("/work"), None);
+    let closed = text(&mut transcript, 100);
+    let at = closed
+        .iter()
+        .position(|line| line.contains("Thinking (2m 32s)..."))
+        .unwrap();
+    assert_eq!(transcript.row_sources()[at], RowSource::SYNTHETIC);
+    let file = link("main.rs", "file:///work/main.rs");
+    assert_eq!(
+        linked_rows(&mut transcript, 100),
+        [(" [+] Edited main.rs (4s)".to_owned(), vec![file.clone()])]
+    );
+    click(&mut transcript, 100, "Edited main.rs");
+    assert_eq!(
+        linked_rows(&mut transcript, 100),
+        [(" [-] edit main.rs · 4s".to_owned(), vec![file])]
+    );
+    click(&mut transcript, 100, "edit main.rs");
+    click(&mut transcript, 100, "Thinking (");
+    let opened = text(&mut transcript, 100);
+    assert!(opened.iter().any(|row| row.contains("Inspect the source.")));
+    assert_eq!(
+        opened.iter().filter(|row| row.contains("2m 32s")).count(),
+        1
+    );
+    click(&mut transcript, 100, "Thinking (");
+    assert_eq!(text(&mut transcript, 100), closed);
+}
+
+#[test]
+fn a_group_exposes_each_time_separately_and_does_not_guess_a_total() {
+    let mut chat = Chat::default();
+    chat.user("Read two files.")
+        .assistant(vec![read("a", "a.rs"), read("b", "b.rs")]);
+    chat.result("a", "one", false);
+    chat.nodes.last_mut().unwrap().step_ms = Some(3_000);
+    chat.result("b", "two", false);
+    chat.nodes.last_mut().unwrap().step_ms = Some(125_000);
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(shown(&mut transcript, 100, "Read 2"), [" [+] Read 2 files"]);
+    click(&mut transcript, 100, "Read 2 files");
+    let rows = shown(&mut transcript, 100, "Read 2");
+    assert_eq!(
+        rows,
+        [" [-] Read 2 files", " read a.rs · 3s", " read b.rs · 2m 5s"]
+    );
+}
+
+#[test]
+fn a_single_recorded_time_is_never_repeated_on_subsequent_blocks() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![thinking("A"), said("B"), thinking("C"), said("D")]);
+    chat.nodes.last_mut().unwrap().step_ms = Some(3_725_000);
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 60, "Thinking"),
+        [" Thinking (1h 02m 05s)...", " B", " Thinking...", " D",]
+    );
+}
+
+#[test]
+fn quick_completed_steps_show_a_duration_too() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![thinking("A"), said("B")]);
+    chat.nodes.last_mut().unwrap().step_ms = Some(35);
+    let mut transcript = chat.transcript(Appearance::default());
+    assert_eq!(
+        shown(&mut transcript, 60, "Thinking"),
+        [" Thinking (<1s)...", " B"]
+    );
 }

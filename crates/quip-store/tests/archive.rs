@@ -271,6 +271,7 @@ fn archived_chats_reject_mutation_and_execution() {
                 expected_revision: branch.context_revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "hello"),
+                from_queue: None,
                 supersede: None,
             },
         )

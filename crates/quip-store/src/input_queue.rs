@@ -31,6 +31,18 @@ pub enum InputBoundary {
 }
 
 impl Store {
+    /// Return a pending message for editing when a saved root chat
+    /// reopens on a blocked goal. Merely looking must never dequeue it.
+    pub fn queued_draft(
+        &self,
+        session_id: SessionId,
+        branch: BranchId,
+        draft: QueuedDraftId,
+    ) -> Result<Option<QueuedInput>> {
+        let tx = self.connection.unchecked_transaction()?;
+        editable(&tx, session_id, branch, draft)
+    }
+
     pub fn queued_inputs(
         &self,
         session: SessionId,
@@ -374,6 +386,57 @@ fn insert(
     Ok(CommandResult::QueuedInput(input.id))
 }
 
+/// The same check runs for a preview and at the start of BeginTurn,
+/// before retiring a stopped run. Recheck the active owner, since a
+/// goal may have resumed or a different terminal may have sent the item.
+pub(super) fn editable(
+    c: &Connection,
+    session_id: SessionId,
+    branch: BranchId,
+    draft: QueuedDraftId,
+) -> Result<Option<QueuedInput>> {
+    let chat = session(c, session_id)?;
+    if chat.parent_id.is_some()
+        || chat.archived
+        || chat.active_branch != branch
+        || !enabled(c)?
+        || !goals::active(c, session_id)?.is_some_and(|g| {
+            g.id == draft.goal_id
+                && g.checkpoint.status == GoalStatusKind::Blocked
+                && g.checkpoint.attempt.is_none()
+        })
+    {
+        return Ok(None);
+    }
+    if let Some(run) = commands::live_run(c, session_id)?
+        && (run.branch_id != branch
+            || matches!(run.state, RunState::Running | RunState::Waiting)
+            || agents::answer_record(c, run.id)?.is_some())
+    {
+        return Ok(None);
+    }
+    let inputs = read(c, branch)?;
+    let [item] = inputs.as_slice() else {
+        return Ok(None);
+    };
+    if item.id != draft.input_id || item.text.is_empty() {
+        return Ok(None);
+    }
+    // Follow-ups explicitly reserved for a goal wait for that goal.
+    // Older schemas implicitly addressed every follow-up to the active goal.
+    if item.kind == QueuedInputKind::FollowUp
+        && (schema::version(c)? < schema::GOAL_INPUTS_SCHEMA_VERSION
+            || c.query_row(
+                "SELECT goal_id IS NOT NULL FROM queued_inputs WHERE branch_id = ?1 AND id = ?2",
+                params![branch.to_string(), item.id.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?)
+    {
+        return Ok(None);
+    }
+    Ok(inputs.into_iter().next())
+}
+
 /// Older clients left steering addressed to a held goal in the queue even
 /// after ordinary chat turns. If the user submits it verbatim as a new
 /// prompt, that prompt delivers it. Retire one matching plain-text entry
@@ -672,6 +735,7 @@ mod tests {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "initial"),
+                    from_queue: None,
                     supersede: None,
                 }),
                 2,
@@ -798,6 +862,7 @@ mod tests {
                         expected_revision: 0,
                         user_node_id: NodeId::new(),
                         message: Message::text(Role::User, "initial"),
+                        from_queue: None,
                         supersede: None,
                     }),
                     2,

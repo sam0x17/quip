@@ -34,6 +34,7 @@ pub(crate) async fn chat_with_history(
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Say hello"),
+        from_queue: None,
         supersede: None,
     });
     let ServerResult::Command(outcome) = ask(client, ClientAction::StartTurn(Box::new(turn))).await

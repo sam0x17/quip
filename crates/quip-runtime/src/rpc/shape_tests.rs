@@ -36,6 +36,7 @@ fn models() -> Vec<ChatModel> {
 
 fn node(payload: NodePayload) -> ConversationNode {
     ConversationNode {
+        step_ms: None,
         id: "11111111-1111-4111-8111-111111111111".parse().unwrap(),
         session_id: SessionId::new(),
         branch_id: BranchId::new(),
@@ -373,6 +374,7 @@ fn message_nodes_are_message_entries_with_ids_parents_and_iso_times() {
         )
     );
     let root = ConversationNode {
+        step_ms: None,
         parent: None,
         ..node(NodePayload::Message(Message::text(Role::User, "Hi")))
     };

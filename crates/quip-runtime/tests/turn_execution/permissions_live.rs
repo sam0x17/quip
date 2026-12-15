@@ -98,6 +98,7 @@ async fn begin_with(client: &mut Client, session: &Session, text: &str) -> Run {
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, text),
+        from_queue: None,
         supersede: None,
     });
     receipt_run(&command(

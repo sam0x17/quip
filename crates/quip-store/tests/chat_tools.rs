@@ -225,6 +225,7 @@ fn a_repeated_command_replays_its_receipt_and_a_reused_id_is_refused() {
     assert_eq!(replay.disposition, CommandDisposition::Replayed);
     assert_eq!(replay.outcome, first.outcome);
     let reused = CommandRequest {
+        step_ms: None,
         id: request.id,
         command: Command::SetChatTools {
             session_id: chat.id,
@@ -324,6 +325,7 @@ fn a_new_chat_saves_its_flags_at_revision_0_in_the_creating_command() {
         unreachable!();
     };
     let reused = CommandRequest {
+        step_ms: None,
         id: request.id,
         command: Command::CreateSession {
             id,

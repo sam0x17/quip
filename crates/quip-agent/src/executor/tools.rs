@@ -73,7 +73,7 @@ impl Executor {
             let outcome = tool
                 .outcome
                 .ok_or_else(|| ExecutorError::Invariant("settled tool has no outcome".into()))?;
-            self.settle(lease, branch, tool.id, outcome).await?;
+            self.settle(lease, branch, tool.id, outcome, None).await?;
             return Ok(None);
         }
         if tool.state != ToolState::Prepared {
@@ -92,7 +92,7 @@ impl Executor {
             && !answer_permits(tools, &name, &arguments)
         {
             let refused = answer_run_refusal(answer_refusal(tools));
-            self.settle(lease, branch, tool.id, bridge::tool_outcome(refused))
+            self.settle(lease, branch, tool.id, bridge::tool_outcome(refused), None)
                 .await?;
             return Ok(None);
         }
@@ -122,7 +122,7 @@ impl Executor {
             match decided {
                 Dispatch::Run => break chain,
                 Dispatch::Refuse(result) => {
-                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
+                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result), None)
                         .await?;
                     return Ok(None);
                 }
@@ -207,6 +207,7 @@ impl Executor {
                         )),
                     }
                 };
+                let started = std::time::Instant::now();
                 let result = if let Some(refused) = refused {
                     Ok(refused)
                 } else if let Some(model_tool) = ModelTool::named(&name) {
@@ -243,7 +244,13 @@ impl Executor {
                 execute_span.end(result.is_ok());
                 let settle_span = perf::span(perf::Kind::ToolSettle);
                 let outcome = owner
-                    .finish_tool(lease, &mut worker_branch, tool, result)
+                    .finish_tool(
+                        lease,
+                        &mut worker_branch,
+                        tool,
+                        result,
+                        started.elapsed().as_millis() as u64,
+                    )
                     .await;
                 settle_span.end(outcome.is_ok());
                 (worker_branch, outcome)
@@ -282,6 +289,7 @@ impl Executor {
         branch: &mut Branch,
         tool: ToolInvocation,
         result: Result<ToolResult, ToolError>,
+        step_ms: u64,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let outcome = match result {
             Ok(result)
@@ -328,7 +336,8 @@ impl Executor {
                 structured_content: serde_json::Value::Null,
             },
         };
-        self.settle(lease, branch, tool.id, outcome).await?;
+        self.settle(lease, branch, tool.id, outcome, Some(step_ms))
+            .await?;
         Ok(None)
     }
 
@@ -338,6 +347,7 @@ impl Executor {
         branch: &mut Branch,
         id: ToolInvocationId,
         mut outcome: ToolOutcome,
+        step_ms: Option<u64>,
     ) -> Result<(), ExecutorError> {
         if let Some(secrets) = &self.secrets {
             secrets.redact_outcome(&mut outcome);
@@ -352,13 +362,16 @@ impl Executor {
             outcome.structured_content = moved_details(&outcome.structured_content, source);
         }
         let result = self
-            .command(Command::SettleToolAndAppend {
-                lease,
-                id,
-                outcome: outcome.clone(),
-                expected_revision: branch.context_revision,
-                node_id: NodeId::new(),
-            })
+            .command_timed(
+                Command::SettleToolAndAppend {
+                    lease,
+                    id,
+                    outcome: outcome.clone(),
+                    expected_revision: branch.context_revision,
+                    node_id: NodeId::new(),
+                },
+                step_ms,
+            )
             .await;
         match result {
             Ok(execution) => match execution.outcome.result {
@@ -495,6 +508,7 @@ fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json:
         "wall_time_seconds",
         "outcome_unknown",
         "timed_out",
+        "setup_timed_out",
         "output_limit",
     ] {
         if let Some(value) = structured

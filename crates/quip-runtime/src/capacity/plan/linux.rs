@@ -1,0 +1,157 @@
+//! The shape of one Linux worker. Static split planning and evaluation
+//! of measured costs share the same limits and alignment rules.
+
+use super::{GRANULARITY, MIB, MINIMUM_CONTEXT, largest_context};
+use crate::capacity::{
+    digest,
+    elastic::{KvCache, Layout},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinuxLayout {
+    sequences: u8,
+    pub layout: Layout,
+    pub kv_cache: KvCache,
+}
+
+impl Default for LinuxLayout {
+    fn default() -> Self {
+        Self {
+            sequences: 1,
+            layout: Layout::Shared,
+            kv_cache: KvCache::F16,
+        }
+    }
+}
+
+impl LinuxLayout {
+    pub fn new(sequences: u8, layout: Layout, kv_cache: KvCache) -> Result<Self, String> {
+        if !(1..=16).contains(&sequences) {
+            return Err("a Linux copy needs 1 to 16 sequences".into());
+        }
+        Ok(Self {
+            sequences,
+            layout,
+            kv_cache,
+        })
+    }
+
+    pub fn sequences(self) -> u8 {
+        self.sequences
+    }
+
+    /// Shape only. The enclosing profile identifies the weights, binary
+    /// and GPU set. Hashing the profile here would make it self-referential
+    /// and prevent comparing a subset of the GPUs.
+    pub fn load_digest(self) -> String {
+        let fields = (self.sequences, self.layout, self.kv_cache);
+        digest(&[
+            "llama-worker-load-v1",
+            &serde_json::to_string(&fields).expect("layout serializes"),
+        ])
+    }
+
+    pub(crate) fn reserve(self) -> u64 {
+        if self.sequences > 1 {
+            1088 * MIB
+        } else {
+            super::GPU_RESERVE_BYTES
+        }
+    }
+
+    pub(crate) fn margin(self) -> u64 {
+        if self.layout == Layout::Shared && self.sequences > 1 {
+            1024 + 256 * u64::from(self.sequences)
+        } else {
+            0
+        }
+    }
+
+    /// The compute buffer sees the entire unified pool or one fixed
+    /// slot. Round intermediate search points up, never down.
+    pub(crate) fn compute_window(self, tokens: u64) -> u64 {
+        match self.layout {
+            Layout::Shared => tokens,
+            Layout::Fixed => tokens.div_ceil(u64::from(self.sequences)),
+        }
+    }
+
+    pub(crate) fn largest_pool(
+        self,
+        model_limit: u64,
+        pin: Option<u64>,
+        fits: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        let n = u64::from(self.sequences);
+        let ceiling = match self.layout {
+            Layout::Shared => model_limit,
+            Layout::Fixed => model_limit.saturating_mul(n),
+        };
+        let mut tokens = largest_context(ceiling.min(pin.unwrap_or(u64::MAX)), fits)?;
+        if self.layout == Layout::Fixed {
+            while !tokens.is_multiple_of(256 * n) {
+                tokens -= GRANULARITY;
+            }
+        }
+        (tokens.saturating_sub(self.margin()) / n >= MINIMUM_CONTEXT).then_some(tokens)
+    }
+}
+
+/// Extra costs above the one-sequence f16 estimate, in bytes per GPU.
+/// No production fit exists for the other layouts. Callers supplying
+/// estimates are forecasting a pool, never validating a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitEstimate {
+    pub(super) shape: LinuxLayout,
+    pub(super) extra_sequence: u64,
+    pub(super) extra_compute_per_token: u64,
+    pub(super) extra_creep: u64,
+    pub(super) q8: Option<Q8Estimate>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q8Estimate {
+    pub kv_per_block_token: u64,
+    pub conversion_per_token: u64,
+}
+
+impl SplitEstimate {
+    /// The existing one-slot fit. No multi-sequence or Q8 coefficients
+    /// are inferred from it.
+    pub fn single() -> Self {
+        Self {
+            shape: LinuxLayout::default(),
+            extra_sequence: 0,
+            extra_compute_per_token: 0,
+            extra_creep: 0,
+            q8: None,
+        }
+    }
+
+    /// `extra_sequence` and `extra_compute_per_token` apply once per
+    /// additional sequence. `extra_creep` is a one-time charge above the
+    /// base allowance and the per-device mixed-workload reserve.
+    pub fn new(
+        shape: LinuxLayout,
+        extra_sequence: u64,
+        extra_compute_per_token: u64,
+        extra_creep: u64,
+        q8: Option<Q8Estimate>,
+    ) -> Result<Self, String> {
+        if shape.sequences > 1 && (extra_sequence == 0 || extra_compute_per_token == 0) {
+            return Err("a split needs per-sequence memory and compute costs".into());
+        }
+        if (shape.kv_cache == KvCache::Q8) != q8.is_some()
+            || q8.is_some_and(|fit| fit.kv_per_block_token == 0 || fit.conversion_per_token == 0)
+        {
+            return Err("the selected KV cache needs matching memory costs".into());
+        }
+        Ok(Self {
+            shape,
+            extra_sequence,
+            extra_compute_per_token,
+            extra_creep,
+            q8,
+        })
+    }
+}

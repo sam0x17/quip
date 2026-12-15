@@ -435,6 +435,7 @@ impl GoalTransaction<'_> {
             return Ok(false);
         };
         let request = CommandRequest {
+            step_ms: None,
             id,
             command: Command::ReconcileTool {
                 id: invocation,

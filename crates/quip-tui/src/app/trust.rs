@@ -556,8 +556,7 @@ impl App {
         self.search = None;
         if self.screen == Screen::Picker {
             if let Some(session) = &self.session {
-                let draft = self.drafts.remove(&session.id).unwrap_or_default();
-                let _ = self.editor.set_text(&draft);
+                self.restore_chat_draft(session.id);
             }
             self.screen = Screen::Chat;
         }

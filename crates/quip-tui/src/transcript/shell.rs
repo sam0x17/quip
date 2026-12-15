@@ -258,6 +258,7 @@ mod tests {
         shell.truncated = true;
         shell.request.exclude_from_context = true;
         let entry = ConversationNode {
+            step_ms: None,
             id: NodeId(shell.request.id.0),
             session_id: shell.request.session_id,
             branch_id: shell.request.branch_id,

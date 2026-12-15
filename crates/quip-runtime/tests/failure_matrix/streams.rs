@@ -139,6 +139,7 @@ async fn start(
         expected_revision: 0,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "Run the fixture."),
+        from_queue: None,
         supersede: None,
     };
     ask(

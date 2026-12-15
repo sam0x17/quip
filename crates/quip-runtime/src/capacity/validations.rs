@@ -503,6 +503,8 @@ impl Current<'_> {
             return false;
         };
         candidate.profile.backend == profile.backend
+            && super::plan_token(&candidate.profile.backend_revision)
+                == super::plan_token(&profile.backend_revision)
             && candidate.profile.model == profile.model
             && candidate.profile.weights == profile.weights
             && candidate.profile.ple_ssd_offload == profile.ple_ssd_offload
@@ -554,8 +556,13 @@ impl Current<'_> {
         if split_gpu_token(&revision).0 != split_gpu_token(&candidate.profile.backend_revision).0 {
             return None;
         }
-        let ceiling = target.llama_set(set)?.static_ceiling?;
-        let tokens = candidate.context_tokens.min(ceiling);
+        // Check both ends of the projection. An unknown layout must
+        // never borrow the ordinary worker's split ceiling.
+        let launch = target.llama_set(set)?;
+        if launch.backend_revision != target.profile.backend_revision {
+            return None;
+        }
+        let tokens = candidate.context_tokens.min(launch.static_ceiling?);
         (tokens > target.fallback).then(|| SubsetFloor {
             tokens,
             measured_at_ms: candidate.measured_at_ms,

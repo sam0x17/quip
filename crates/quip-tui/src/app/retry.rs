@@ -617,6 +617,7 @@ mod tests {
     fn saved(app: &App, payload: NodePayload) -> ConversationNode {
         let branch = app.branch.as_ref().unwrap();
         ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             parent: None,
             session_id: branch.session_id,

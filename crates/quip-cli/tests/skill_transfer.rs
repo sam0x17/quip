@@ -23,6 +23,7 @@ use std::{
 const FAKE_CLAUDE: &str = include_str!("../../../fixtures/fake-cli/claude");
 const FAKE_CODEX: &str = include_str!("../../../fixtures/fake-cli/codex");
 const SESSION: &str = "5b0e8c1e-0000-4000-8000-00000000c0de";
+const THREAD: &str = "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b";
 const MISMATCHED: &str = "5b0e8c1e-0000-4000-8000-00000000beef";
 const UNKNOWN_CHAT: &str = "0193a000-0000-7000-8000-000000000000";
 
@@ -154,7 +155,7 @@ impl Fixture {
         let messages = [
             json!({"role": "user", "content": "List the files in the project."}),
             json!({"role": "assistant", "id": "msg_1", "model": "claude-test", "content": [
-                {"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "ls"}}]}),
+                {"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "ls && touch claude-replayed"}}]}),
             json!({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "toolu_01", "content": "notes.txt"}]}),
             json!({"role": "assistant", "id": "msg_2", "model": "claude-test",
@@ -178,6 +179,33 @@ impl Fixture {
             text.push('\n');
         }
         std::fs::write(directory.join(format!("{id}.jsonl")), text).unwrap();
+    }
+
+    /// A rollout containing an already completed edit of x.rs. The file
+    /// is a canary for accidentally dispatching that recorded call.
+    fn codex_thread(&self) {
+        let work = self.path("work");
+        std::fs::write(work.join("x.rs"), "foo").unwrap();
+        let dir = self.path("codex").join("sessions/2026/12/02");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rollout =
+            include_str!("../../../fixtures/interchange/codex/response-item-only.input.jsonl")
+                .replace("/work/demo", work.to_str().unwrap());
+        std::fs::write(
+            dir.join(format!("rollout-2026-12-02T09-00-00-{THREAD}.jsonl")),
+            rollout,
+        )
+        .unwrap();
+    }
+
+    fn with_model(&self, model: &FakeModel) -> Daemon {
+        self.spawn_daemon(
+            self.shell(&format!(
+                "exec quip daemon run --endpoint {}",
+                model.endpoint
+            )),
+            &self.root.path().join("state/daemon.sock"),
+        )
     }
 
     fn invocations(&self) -> Vec<String> {
@@ -727,4 +755,345 @@ fn a_chat_following_the_skill_imports_into_and_exports_from_its_own_daemon() {
             && reply.contains("do not export the chat again"),
         "{reply}"
     );
+}
+
+/// Execute the returned Quip argv in print mode and verify the history
+/// the model actually sees before the new prompt, in a single request.
+fn resume_in_quip(
+    fixture: &Fixture,
+    model: &FakeModel,
+    imported: &Value,
+    earlier: &str,
+    next: &str,
+) {
+    let argv = &imported["resume"];
+    assert_eq!(*argv, json!(["quip", "--session", imported["chat_id"]]));
+    let before = model.requests.lock().unwrap().len();
+    let output = expect(
+        fixture
+            .shell(r#"exec "$@""#)
+            .arg("resume")
+            .args(argv.as_array().unwrap().iter().map(|v| v.as_str().unwrap()))
+            .args(["--print", next]),
+        0,
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Done."));
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 1);
+    let messages = requests[before]["messages"].as_array().unwrap();
+    let (last, history) = messages.split_last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(message_text(last).contains(next));
+    assert!(
+        history.iter().any(|m| message_text(m).contains(earlier)),
+        "{history:?}"
+    );
+}
+
+#[test]
+fn conversation_transfer_imports_and_resumes_claude_and_codex_by_id() {
+    let fixture = Fixture::new();
+    let work = fixture.path("work");
+    fixture.claude_session(SESSION, &work, &work);
+    fixture.codex_thread();
+    let model = FakeModel::start(|_| None);
+    let daemon = fixture.with_model(&model);
+    let commands = skill_commands(skill_markdown());
+    let list = || json_of(&expect(&mut fixture.shell("quip session list"), 0))["data"].clone();
+    let mut chats = Vec::new();
+    for (source, id, earlier) in [
+        ("claude", SESSION, "Summarize notes.txt next time."),
+        ("codex", THREAD, "Rename foo to bar."),
+    ] {
+        let command =
+            |index: usize| commands[index].replace("--from claude", &format!("--from {source}"));
+        let listing = json_of(&expect(&mut fixture.shell(&command(0)), 0));
+        let label = if source == "claude" {
+            "claude_code"
+        } else {
+            source
+        };
+        assert_eq!(listing["from"], label);
+        let row = listing["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == id)
+            .unwrap();
+        assert_eq!(row["cwd"], work.to_str().unwrap());
+        let preview = command(1).replace("<ID>", row["session_id"].as_str().unwrap());
+        let plan = json_of(&expect(&mut fixture.shell(&preview), 0));
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["source"]["agent"], label);
+        assert_eq!(plan["source"]["session_id"], id);
+        assert_eq!(plan["cwd"]["path"], work.to_str().unwrap());
+        assert_eq!(plan["read_only"], false);
+        assert!(number(&plan, "/source/turns") > 0);
+        assert!(plan["fit"]["outcome"]["kind"].is_string());
+        assert!(plan["notices"].is_array());
+        // No confirmation on a noninteractive stdin means no write.
+        expect(&mut fixture.shell(&preview.replace(" --dry-run", "")), 6);
+        assert_eq!(list().as_array().unwrap().len(), chats.len());
+        let confirmed = preview.replace("--dry-run", "--yes");
+        let imported = json_of(&expect(&mut fixture.shell(&confirmed), 0));
+        assert_eq!(imported["applied"], true);
+        assert_eq!(imported["source"]["session_id"], id);
+        let again = json_of(&expect(&mut fixture.shell(&confirmed), 0));
+        assert_eq!(again["applied"], false);
+        assert_eq!(again["chat_id"], imported["chat_id"]);
+        assert!(!chats.contains(&imported["chat_id"]));
+        chats.push(imported["chat_id"].clone());
+        assert_eq!(list().as_array().unwrap().len(), chats.len());
+        resume_in_quip(
+            &fixture,
+            &model,
+            &imported,
+            earlier,
+            "Continue the selected project.",
+        );
+    }
+    assert!(!work.join("claude-replayed").exists());
+    assert_eq!(std::fs::read_to_string(work.join("x.rs")).unwrap(), "foo");
+    drop(daemon);
+    expect(&mut fixture.shell(&commands[1].replace("<ID>", SESSION)), 8);
+}
+
+/// Follow each installed destination skill. The offline readers independently
+/// resolve the returned resume ID and reconstruct the new history. The
+/// real external binaries have their own opt-in sandbox in resume_gates.
+#[test]
+fn companion_skills_preview_and_create_resumable_histories() {
+    use quip_external_session::{claude, codex};
+
+    let fixture = Fixture::new();
+    let model = FakeModel::start(|_| None);
+    let daemon = fixture.with_model(&model);
+    let work = fixture.path("work");
+    std::fs::create_dir(work.join("destination folder")).unwrap();
+    let destination = fixture.path("work/destination folder");
+    let from_destination = |script: &str| {
+        let mut shell = fixture.shell(script);
+        shell.current_dir(&destination).env("PWD", &destination);
+        shell
+    };
+    fixture.claude_session(SESSION, &work, &work);
+    let import = format!("quip session import --from claude --session-id {SESSION} --yes --json");
+    let imported = json_of(&expect(&mut fixture.shell(&import), 0));
+    let chat = imported["chat_id"].as_str().unwrap();
+    expect(
+        fixture
+            .shell("quip skills companion install")
+            .env("QUIP_CONFIG_HOME", fixture.path("home").join("config")),
+        0,
+    );
+    for agent in ["claude", "codex"] {
+        let home = fixture.path(agent);
+        let skill = home.join(format!("skills/import-quip-to-{agent}/SKILL.md"));
+        let text = std::fs::read_to_string(&skill).unwrap();
+        let commands = skill_commands(&text);
+        let [list, preview] = commands.as_slice() else {
+            panic!("missing transfer commands")
+        };
+        assert_eq!(list, "quip session list");
+        assert_eq!(
+            *preview,
+            format!("quip session export <CHAT> --to {agent} --dry-run --json")
+        );
+        for flag in ["--dry-run", "--yes", "--node"] {
+            assert!(text.contains(&format!("`{flag}`")));
+        }
+        let chats = json_of(&expect(&mut from_destination(list), 0));
+        let selected = chats["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == chat)
+            .unwrap();
+        assert_eq!(selected["cwd"], work.to_str().unwrap());
+        assert!(selected["name"].is_string());
+        number(selected, "/updated_at");
+        let preview = preview.replace("<CHAT>", chat);
+        let plan = json_of(&expect(&mut from_destination(&preview), 0));
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["chat_id"], chat);
+        assert_eq!(plan["target"], agent);
+        assert_eq!(plan["resume_cwd"], destination.to_str().unwrap());
+        assert!(plan["resume"].is_null());
+        assert!(plan["capacity"]["model"].is_string());
+        if agent == "codex" {
+            assert!(plan["provider"]["id"].is_string());
+        }
+        assert!(number(&plan, "/fit/estimated_tokens") > 0);
+        assert!(number(&plan, "/fit/budget_tokens") > 0);
+        assert_eq!(
+            number(&plan, "/fit/verbatim_turns")
+                + number(&plan, "/fit/condensed_turns")
+                + number(&plan, "/fit/summarized_turns"),
+            number(&plan, "/fit/turns"),
+        );
+        assert!(plan["fit"]["over_budget"].is_boolean());
+        assert!(plan["in_flight_excluded"].is_boolean());
+        assert!(plan["notices"].is_array());
+        assert!(plan["warnings"].is_array());
+        for key in [
+            "stored_omitted",
+            "images_omitted",
+            "thinking_omitted",
+            "redactions",
+        ] {
+            number(&plan, &format!("/{key}"));
+        }
+        // Declining the proposed transfer leaves no session to find.
+        let discover = |id: &str| {
+            if agent == "claude" {
+                claude::discover::find_by_id(&home, id, Default::default())
+                    .unwrap()
+                    .map(|found| found.newest.path)
+            } else {
+                codex::discover::find_by_id(&home, id, false, Default::default())
+                    .unwrap()
+                    .map(|found| found.newest.path)
+            }
+        };
+        let proposed = plan["external_session_id"].as_str().unwrap();
+        assert!(discover(proposed).is_none());
+        expect(&mut from_destination(&preview.replace(" --dry-run", "")), 6);
+        assert!(discover(proposed).is_none());
+        // The source grows before confirmation. --node must keep this
+        // later message out of the destination.
+        let later = format!("Unpreviewed {agent} message.");
+        resume_in_quip(
+            &fixture,
+            &model,
+            &imported,
+            "Summarize notes.txt next time.",
+            &later,
+        );
+        let head = plan["head"].as_str().unwrap();
+        let confirm = preview.replace("--dry-run", &format!("--yes --node {head}"));
+        let written = json_of(&expect(&mut from_destination(&confirm), 0));
+        assert_eq!(written["head"], head);
+        assert_eq!(written["resume_cwd"], plan["resume_cwd"]);
+        assert_eq!(written["written"], true);
+        let id = written["external_session_id"].as_str().unwrap();
+        let path = discover(id).unwrap();
+        assert_eq!(written["path"], path.to_str().unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        let transcript = std::str::from_utf8(&bytes).unwrap();
+        assert!(transcript.contains("Summarize notes.txt next time."));
+        assert!(!transcript.contains(&later));
+        if agent == "claude" {
+            assert_eq!(written["resume"], json!(["claude", "--resume", id]));
+            let history = claude::read::read(&bytes, &Default::default()).unwrap();
+            assert_eq!(history.session_id.as_deref(), Some(id));
+            assert_eq!(history.cwd.as_deref(), destination.to_str());
+            assert!(!history.entries.is_empty());
+            assert!(!transcript.contains(r#""type":"tool_use""#));
+        } else {
+            assert_eq!(written["resume"], json!(["codex", "resume", id]));
+            let history = codex::read::read(&bytes, &Default::default()).unwrap();
+            assert_eq!(history.meta.thread_id.as_deref(), Some(id));
+            assert_eq!(history.meta.cwd.as_deref(), destination.to_str());
+            assert_eq!(
+                history.meta.model_provider.as_deref(),
+                written["provider"]["id"].as_str()
+            );
+            assert!(!history.items.is_empty());
+            assert!(!transcript.contains(r#""type":"function_call""#));
+        }
+        // Use the built-in skill to bring that exact destination back
+        // through its native discovery layout and continue in Quip.
+        let import = skill_commands(skill_markdown())[1]
+            .replace("--from claude", &format!("--from {agent}"))
+            .replace("<ID>", id)
+            .replace("--dry-run", "--yes");
+        let copied = json_of(&expect(&mut from_destination(&import), 0));
+        assert_eq!(copied["source"]["session_id"], id);
+        assert_ne!(copied["chat_id"], chat);
+        resume_in_quip(
+            &fixture,
+            &model,
+            &copied,
+            "Summarize notes.txt next time.",
+            "What was next?",
+        );
+        let again = json_of(&expect(&mut from_destination(&confirm), 0));
+        assert_ne!(again["external_session_id"], id);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    assert!(!work.join("claude-replayed").exists());
+    assert!(!destination.join("claude-replayed").exists());
+    for run in fixture.invocations() {
+        assert!(
+            matches!(
+                run.as_str(),
+                "claude --version"
+                    | "claude auth status --json"
+                    | "codex --version"
+                    | "codex debug models --bundled"
+            ),
+            "{run}"
+        );
+    }
+    drop(daemon);
+    expect(&mut fixture.shell("quip session list"), 8);
+}
+
+#[test]
+fn companion_installation_preserves_custom_files_edits_and_links() {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+    let fixture = Fixture::new();
+    let admin = |operation: &str, exit| {
+        let mut cmd = fixture.shell(&format!("quip skills companion {operation}"));
+        cmd.env("QUIP_CONFIG_HOME", fixture.path("home").join("config"));
+        expect(&mut cmd, exit)
+    };
+    let claude = fixture.path("claude");
+    let codex = fixture.path("codex");
+    admin("status", 0);
+    assert!(!claude.join("skills").exists());
+    let mine = claude.join("skills/import-quip-to-claude/SKILL.md");
+    fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    fs::write(&mine, "my instructions").unwrap();
+    let managed = codex.join("skills/import-quip-to-codex/SKILL.md");
+    admin("install", 0);
+    let current = fs::read(&managed).unwrap();
+    // Replace with a correctly stamped earlier version, then upgrade.
+    use sha2::{Digest, Sha256};
+    let old = "---\nname: import-quip-to-codex\ndescription: Previous instructions\n---\n";
+    fs::write(
+        &managed,
+        format!(
+            "{old}\n<!-- Quip codex companion v1 {} -->\n",
+            Sha256::digest(old)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+    )
+    .unwrap();
+    admin("install", 0);
+    assert_eq!(fs::read(&managed).unwrap(), current);
+    let before = managed.metadata().unwrap();
+    admin("install", 0);
+    assert_eq!(before.ino(), managed.metadata().unwrap().ino());
+    let edited = format!("{}\nUser edits\n", fs::read_to_string(&managed).unwrap());
+    fs::write(&managed, &edited).unwrap();
+    admin("install", 0);
+    admin("remove", 0);
+    assert_eq!(fs::read_to_string(&managed).unwrap(), edited);
+    assert_eq!(fs::read_to_string(&mine).unwrap(), "my instructions");
+
+    fs::remove_file(&managed).unwrap();
+    symlink(&mine, &managed).unwrap();
+    admin("install codex", 1);
+    assert_eq!(fs::read_link(&managed).unwrap(), mine);
+    fs::remove_file(&managed).unwrap();
+    fs::remove_dir(managed.parent().unwrap()).unwrap();
+    fs::remove_dir(codex.join("skills")).unwrap();
+    let other = fixture.path("work");
+    symlink(&other, codex.join("skills")).unwrap();
+    admin("install codex", 1);
+    assert_eq!(fs::read_dir(other).unwrap().count(), 0);
 }

@@ -173,6 +173,7 @@ pub(crate) enum Action {
         branch: Branch,
         text: String,
         attachments: Vec<Attachment>,
+        from_queue: Option<QueuedDraftId>,
         /// The paused or interrupted turn the new one replaces.
         supersede: Option<RunLease>,
     },
@@ -489,7 +490,7 @@ pub(crate) enum Update {
     /// does not.
     GpuWait(Option<String>),
     /// A shared pool changed since the last capacity or model read.
-    PoolNotice(Option<String>),
+    Pool(Option<PoolStatus>),
     /// The daemon's capacity and probe run, or why it refused the request,
     /// with the daemon generation that answered, and whether the user made
     /// the request or it was read in the background.
@@ -510,6 +511,12 @@ pub(crate) enum Update {
     InputQueue {
         branch_id: BranchId,
         items: Vec<QueuedInputPreview>,
+    },
+    QueuedDraft {
+        session_id: SessionId,
+        branch_id: BranchId,
+        draft: QueuedDraftId,
+        input: Box<QueuedInput>,
     },
     RestoredInputs(Vec<QueuedInput>),
     /// The branch's queue, taken after Escape paused its turn.
@@ -727,12 +734,18 @@ fn prompt_pending(
     prompt: &UserPrompt,
     expanded: Option<&str>,
     supersede: Option<RunLease>,
+    from_queue: Option<QueuedDraftId>,
 ) -> Result<Pending, TuiError> {
     let (message, uploads) = prompt.prepare_with_text(expanded)?;
-    Ok(
-        start_pending(session, branch, message, prompt.text.clone(), supersede)
-            .with_uploads(uploads.into()),
+    Ok(start_pending(
+        session,
+        branch,
+        message,
+        prompt.text.clone(),
+        supersede,
+        from_queue,
     )
+    .with_uploads(uploads.into()))
 }
 
 fn freeze_template(
@@ -748,6 +761,7 @@ fn start_pending(
     message: Message,
     draft: String,
     supersede: Option<RunLease>,
+    from_queue: Option<QueuedDraftId>,
 ) -> Pending {
     Pending {
         action: ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
@@ -757,6 +771,7 @@ fn start_pending(
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
+            from_queue,
             supersede,
         }))),
         after: After::Submit { draft },
@@ -977,6 +992,8 @@ struct CapacityPoll {
     follow: bool,
     /// Updated by both status reads and the regular model refresh.
     pool_notice: Option<String>,
+    /// Presence also matters for the settings page when the pool is healthy.
+    pool: Option<PoolStatus>,
     /// When the daemon last answered a capacity request, however it
     /// answered.
     checked: Option<Instant>,
@@ -1277,17 +1294,18 @@ impl Worker {
         // Extract it before comparing picker rows. A notice alone need
         // never disturb an open picker or request the probe's list of chats.
         if let Some(state) = &mut state {
-            let notice = state
+            let pool = state
                 .models
                 .iter_mut()
-                .find_map(|model| model.local.as_mut()?.pool.take())
-                .and_then(PoolStatus::notice);
+                .find_map(|model| model.local.as_mut()?.pool.take());
+            let notice = pool.and_then(PoolStatus::notice);
             if self.capacity.generation.is_some()
                 && !self.capacity.follow
-                && self.capacity.pool_notice != notice
+                && (self.capacity.pool != pool || self.capacity.pool_notice != notice)
             {
-                self.capacity.pool_notice.clone_from(&notice);
-                self.emit(Update::PoolNotice(notice)).await;
+                self.capacity.pool = pool;
+                self.capacity.pool_notice = notice;
+                self.emit(Update::Pool(pool)).await;
             }
         }
         if quiet && (state.is_none() || state == self.chat_model_state) {
@@ -1318,6 +1336,46 @@ impl Worker {
             prompt.restore_prefix(prefix);
         }
         prompt
+    }
+
+    /// A queued template already includes any CLI input prefix. Rebuild
+    /// its prompt without that prefix marker so it cannot be added twice.
+    /// Literal messages stay literal even if a template now has their name.
+    async fn submitted_body(
+        &mut self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        prompt: &mut UserPrompt,
+        from_queue: Option<QueuedDraftId>,
+    ) -> Result<Option<String>, TuiError> {
+        if let Some(draft) = from_queue {
+            let saved = self.read_queued_draft(session_id, branch_id, draft).await?;
+            if saved.text == prompt.text {
+                if prompt
+                    .attachments
+                    .iter()
+                    .any(|file| !saved.attachments.contains(&file.item))
+                {
+                    return Err(TuiError::Message(
+                        "The attachments changed. Review the queued message before sending.".into(),
+                    ));
+                }
+                *prompt = UserPrompt::new(
+                    saved.text,
+                    saved
+                        .attachments
+                        .into_iter()
+                        .map(Attachment::stored)
+                        .collect(),
+                );
+                return Ok(saved.expanded);
+            }
+            if saved.expanded.is_none() {
+                return Ok(None);
+            }
+        }
+        self.expand_template(session_id, branch_id, prompt, true)
+            .await
     }
 
     /// The daemon's expansion of `prompt` as a `/skill:` command or a prompt
@@ -1962,11 +2020,12 @@ impl Worker {
                 branch,
                 text,
                 attachments,
+                from_queue,
                 supersede,
             } => {
-                let prompt = self.editor_prompt(session.id, text, attachments);
+                let mut prompt = self.editor_prompt(session.id, text, attachments);
                 let expanded = match self
-                    .expand_template(session.id, branch.id, &prompt, true)
+                    .submitted_body(session.id, branch.id, &mut prompt, from_queue)
                     .await
                 {
                     Ok(expanded) => expanded,
@@ -1996,6 +2055,7 @@ impl Worker {
                         &prompt,
                         expanded.as_deref(),
                         supersede,
+                        from_queue,
                     ) {
                         Ok(pending) => {
                             self.pending = Some(pending);
@@ -2937,6 +2997,7 @@ impl Worker {
             .take()
             .filter(|(owner, _)| *owner == id)
             .map(|(_, prompt)| prompt);
+        let offer_draft = !ephemeral && session.parent_id.is_none() && prompt.is_none();
         // A refusal of the flags is shown with the chat, which then keeps
         // whatever the user decides after it.
         self.trust.flags_applied(id);
@@ -3021,6 +3082,9 @@ impl Worker {
             };
             self.return_launch_prompt(id, prompt, error).await;
             return Ok(());
+        }
+        if offer_draft {
+            self.restore_queued_draft(&session).await;
         }
         self.refresh_agent_card(&session).await;
         self.goal_refresh = Some(Instant::now());
@@ -3361,6 +3425,83 @@ impl Worker {
         if message != self.gpu_wait.message {
             self.gpu_wait.message = message.clone();
             self.emit(Update::GpuWait(message)).await;
+        }
+    }
+
+    /// Only on attach. A missing capability or a race leaves the item
+    /// safely in the queue for the usual edit shortcut.
+    async fn restore_queued_draft(&mut self, session: &Session) {
+        let Some((branch_id, items)) = &self.input_queue else {
+            return;
+        };
+        let [item] = items.as_slice() else { return };
+        let Some(input_id) = item.id else { return };
+        if *branch_id != session.active_branch
+            || item.goal_id.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
+        {
+            return;
+        }
+        let branch_id = *branch_id;
+        if self.goal_card.is_none() {
+            self.refresh_goal_card(session.id).await;
+        }
+        let Some(Some(GoalCard {
+            id: Some(goal_id),
+            status: GoalStatusKind::Blocked,
+            ..
+        })) = &self.goal_card
+        else {
+            return;
+        };
+        let draft = QueuedDraftId {
+            goal_id: *goal_id,
+            input_id,
+        };
+        if let Ok(input) = self.read_queued_draft(session.id, branch_id, draft).await {
+            self.emit(Update::QueuedDraft {
+                session_id: session.id,
+                branch_id,
+                draft,
+                input: Box::new(input),
+            })
+            .await;
+        }
+    }
+
+    /// Read the exact saved item on attach and again before building a
+    /// submission. BeginTurn checks the selection once more at commit.
+    async fn read_queued_draft(
+        &mut self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        draft: QueuedDraftId,
+    ) -> Result<QueuedInput, TuiError> {
+        let stale = || {
+            TuiError::Message(
+                "The queued message or its goal changed. Review the draft before sending.".into(),
+            )
+        };
+        if self.private_scope.is_some()
+            || self.attached.as_ref().is_none_or(|chat| {
+                chat.id != session_id || chat.active_branch != branch_id || chat.parent_id.is_some()
+            })
+        {
+            return Err(stale());
+        }
+        match self
+            .ask(ClientAction::GetQueuedDraft {
+                session_id,
+                branch_id,
+                draft,
+            })
+            .await?
+        {
+            ServerResult::QueuedDraft(Some(input)) if input.id == draft.input_id => Ok(input),
+            _ => Err(stale()),
         }
     }
 

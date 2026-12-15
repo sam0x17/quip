@@ -115,6 +115,7 @@ pub(super) async fn idle(volume: &SmallVolume) {
         expected_revision: 0,
         user_node_id: user,
         message: Message::text(Role::User, "answer once"),
+        from_queue: None,
         supersede: None,
     })));
     let db = dirs.state.join("journal.sqlite3");

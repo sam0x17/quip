@@ -170,7 +170,7 @@
  Re-running the suite.
 
 
- $ sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py
+ $ sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py · 3.1s
 
  [001] add(1, 1)                                PASS  got=2 want=2
  [002] add(2, 2)                                PASS  got=4 want=4

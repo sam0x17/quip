@@ -817,3 +817,22 @@ fn a_restored_method_carries_one_suffix_and_fits_a_receipt() {
     );
     assert!(method.ends_with(suffix));
 }
+
+#[test]
+fn linux_layout_never_carries_or_floors_a_different_worker() {
+    let before = launch(&[FIRST], &[FIRST]);
+    let (_root, state) = temp_state();
+    before.measure(&state, 327_680);
+    let mut added = launch(&[FIRST, SECOND], &[FIRST]);
+    let mut pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    assert!(added.earlier(&state).carried_over());
+    assert!(pair.earlier(&state).floor.is_some());
+    for next in [&mut added, &mut pair] {
+        let revision = &mut next.target.profile.backend_revision;
+        let offset = revision.find(" gpus:").unwrap_or(revision.len());
+        revision.insert_str(offset, " plan:12345678");
+        let earlier = next.earlier(&state);
+        assert_eq!((earlier.restored(), earlier.floor), (None, None));
+        assert!(!earlier.carried_over());
+    }
+}

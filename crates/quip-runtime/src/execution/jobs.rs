@@ -360,7 +360,10 @@ impl JobMonitor {
         }
         let id = JobId::new();
         let now = crate::now_ms();
-        let remaining = job.remaining();
+        let timeout_at = job.remaining().map_or(JobRecord::NO_TIMEOUT, |remaining| {
+            let ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+            now.saturating_add(ms).min(JobRecord::NO_TIMEOUT - 1)
+        });
         let process = job.identity().clone();
         let new = NewJob {
             id,
@@ -369,8 +372,8 @@ impl JobMonitor {
             tool_id: ToolInvocationId::new(),
             command: job.command().to_owned(),
             process: process.clone(),
-            started_at: now.saturating_sub((job.timeout() - remaining).as_millis() as u64),
-            timeout_at: now.saturating_add(remaining.as_millis() as u64),
+            started_at: now.saturating_sub(job.elapsed().as_millis() as u64),
+            timeout_at,
         };
         let limits = self.config.limits;
         let recorded = self
@@ -469,7 +472,7 @@ impl JobMonitor {
                     if ended() && spooled(&spool) {
                         break (false, false);
                     }
-                    let expired = !cancelled && crate::now_ms() >= job.timeout_at;
+                    let expired = !cancelled && job.timeout_at != JobRecord::NO_TIMEOUT && crate::now_ms() >= job.timeout_at;
                     if !cancelled && !expired && !spool
                         .as_ref()
                         .is_some_and(|spool| spool.len().is_ok_and(|length| length >= limit))

@@ -957,6 +957,7 @@ impl SummaryProvider for FixedSummary {
 fn append(nodes: &mut Vec<ConversationNode>, payload: NodePayload) {
     let last = nodes.last().unwrap();
     let node = ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: last.session_id,
         branch_id: last.branch_id,
@@ -1087,6 +1088,7 @@ async fn both_boundary_notices_survive_a_fit_that_keeps_no_node_and_two_compacti
 
 fn native_chat() -> Vec<ConversationNode> {
     let mut nodes = vec![ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: SessionId::new(),
         branch_id: BranchId::new(),
@@ -1269,6 +1271,7 @@ fn an_index_checkpoint_keeps_every_turn_and_lists_the_compacted_prompts() {
     assert_eq!(checkpoint.first_kept, Some(first_prompt));
     let (session, branch) = (nodes[0].session_id, nodes[0].branch_id);
     nodes.push(ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: session,
         branch_id: branch,

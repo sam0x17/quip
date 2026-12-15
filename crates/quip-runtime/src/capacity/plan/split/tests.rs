@@ -1,5 +1,7 @@
 use super::*;
-use crate::capacity::plan::{ProjectorPlacement, QWEN4_B13085_OVERHEAD};
+use crate::capacity::plan::{
+    MINIMUM_CONTEXT, ProjectorPlacement, QWEN4_B13085_OVERHEAD, largest_context,
+};
 use quip_models::catalog::{MODEL_CATALOG, QuantTier, TierFileRole, find_tier, linux_ladder};
 
 /// `memory.total` of an RTX 4090.
@@ -671,4 +673,73 @@ fn a_split_names_each_gpus_layers_projector_and_output() {
         GpuHolding::split(0..40, &both).text(),
         "layers 0–39, the vision projector and the output layer"
     );
+}
+
+#[test]
+fn linux_layout_split_charges_compute_per_window_and_kv_per_pool() {
+    use crate::capacity::{
+        elastic::{KvCache, Layout},
+        plan::{LinuxLayout, Q8Estimate, plan_linux_instances_for},
+    };
+    let devices = gpus(&[RTX_4090, RTX_4090]);
+    let layers = layout("Q3_K_M");
+    let estimate = |layout, cache| {
+        let worker = LinuxLayout::new(4, layout, cache).unwrap();
+        let q8 = (cache == KvCache::Q8).then_some(Q8Estimate {
+            kv_per_block_token: 1_360,
+            conversion_per_token: 2_048,
+        });
+        SplitEstimate::new(worker, 64 * MIB, 1_000, 26 * MIB, q8).unwrap()
+    };
+    let forecast = |cost| {
+        plan_split_for(
+            &devices,
+            layers,
+            PROJECTOR,
+            &QWEN4_B13085_OVERHEAD,
+            PipelineMode::Off,
+            LIMIT,
+            cost,
+        )
+    };
+    assert_eq!(
+        forecast(SplitEstimate::single()),
+        plan("Q3_K_M", &[RTX_4090, RTX_4090], PipelineMode::Off)
+    );
+    let fixed = estimate(Layout::Fixed, KvCache::F16);
+    let shared = estimate(Layout::Shared, KvCache::F16);
+    let q8 = estimate(Layout::Fixed, KvCache::Q8);
+    let pool = forecast(fixed).static_ceiling.unwrap();
+    assert!(pool > forecast(shared).static_ceiling.unwrap());
+    assert!(forecast(q8).static_ceiling.unwrap() > LIMIT);
+    let model = VramModel::for_tier(
+        tier("Q3_K_M"),
+        ProjectorPlacement::Pinned,
+        QWEN4_B13085_OVERHEAD,
+    )
+    .unwrap();
+    for card in &forecast(fixed).devices {
+        assert_eq!(card.usable_bytes, devices[0].usable_bytes() - 90 * MIB);
+        let base = model.predict_device(layers, &card.load, pool / 4);
+        let extra = 3 * (64 * MIB + 1_000 * (pool / 4));
+        let blocks = u64::from(card.load.attention_blocks);
+        let remaining_kv = (pool - pool / 4) * 2_560 * blocks;
+        assert_eq!(card.predicted_bytes, Some(base + extra + remaining_kv));
+        assert!(card.predicted_bytes.unwrap() <= card.usable_bytes);
+        let q8_bytes = model.predict_device_for(layers, &card.load, pool, q8);
+        assert_eq!(
+            q8_bytes + pool * (2_560 - 1_360) * blocks,
+            card.predicted_bytes.unwrap() + pool * 2_048
+        );
+    }
+    for cost in [fixed, shared] {
+        let plan = plan_linux_instances_for(None, None, Some(131_072), 2, cost.shape);
+        assert_eq!((plan.instances, plan.parallel), (1, 4));
+        assert_eq!(plan.alternatives[0].context_tokens, Some(131_072));
+        assert!(!plan.reasons[2].contains("--parallel 1"));
+    }
+    assert!(LinuxLayout::new(0, Layout::Fixed, KvCache::F16).is_err());
+    assert!(LinuxLayout::new(17, Layout::Fixed, KvCache::F16).is_err());
+    assert!(SplitEstimate::new(q8.shape, 1, 1, 0, None).is_err());
+    assert!(SplitEstimate::new(shared.shape, 0, 0, 0, None).is_err());
 }

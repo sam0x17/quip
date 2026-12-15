@@ -174,6 +174,7 @@ async fn an_orphan_releases_window_and_inventory_waiters_without_stopping_health
                 .contains("cancelled work")
         );
         assert!(routes.pool_status(MODEL).unwrap().waiting_for_idle);
+        assert_eq!(routes.agent_sequences(), 1);
         assert_eq!(routes.pool_status(ADDED), None);
         assert_eq!(routes.swap_check(), SwapCheck::Waiting);
         assert!(!full.is_finished() && !ordinary.is_finished() && !added.is_finished());
@@ -226,6 +227,7 @@ async fn an_orphan_releases_window_and_inventory_waiters_without_stopping_health
         until(|| !routes.has_orphaned_rows()).await;
         assert_eq!(controller.capacity_status(&paths).health, None);
         assert!(!routes.pool_status(MODEL).unwrap().waiting_for_idle);
+        assert_eq!(routes.agent_sequences(), 2);
         assert_eq!(routes.health().record().unwrap().pool_events.len(), 1);
         // The orphan has become a writer. A clean stop must still wait
         // although the server already reports zero requests.

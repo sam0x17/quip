@@ -706,6 +706,13 @@ pub enum ClientAction {
     GetRunOrigin {
         run_id: RunId,
     },
+    /// Read a stopped chat's editable message without taking it out of
+    /// the journal. Ordinary queue previews remain bounded.
+    GetQueuedDraft {
+        session_id: SessionId,
+        branch_id: BranchId,
+        draft: QueuedDraftId,
+    },
     GetQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
@@ -947,6 +954,7 @@ pub enum ServerResult {
         ephemeral: bool,
     },
     QueuedInputs(Vec<QueuedInputPreview>),
+    QueuedDraft(Option<QueuedInput>),
     Lifecycle(LifecycleStatus),
     McpStatuses(Vec<McpServerStatus>),
     ExtensionStatuses(Vec<ExtensionStatus>),

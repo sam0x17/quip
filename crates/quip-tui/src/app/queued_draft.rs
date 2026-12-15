@@ -1,0 +1,279 @@
+//! Reopening a chat only borrows its queued message. The daemon removes
+//! it in the same transaction that accepts the edited prompt.
+use super::*;
+
+pub(super) const STALE: &str =
+    "The queue or goal changed. Clear this draft to write a new message.";
+
+impl App {
+    pub(super) fn editing_queued(&self) -> Option<QueuedDraftId> {
+        self.editor.queued
+    }
+
+    pub(super) fn restore_chat_draft(&mut self, session: SessionId) {
+        let text = self.drafts.remove(&session).unwrap_or_default();
+        let queued = self.saved_queue_ids.remove(&session);
+        if self.editor.set_text(&text).is_ok() && !text.is_empty() {
+            self.editor.queued = queued;
+        }
+    }
+
+    pub(super) fn sole_draft(items: &[QueuedInputPreview], draft: QueuedDraftId) -> bool {
+        matches!(items, [item] if item.id == Some(draft.input_id) && item.goal_id.is_none())
+    }
+
+    pub(super) fn can_send_draft(&self, branch: BranchId, draft: QueuedDraftId) -> bool {
+        !self.is_working()
+            && self
+                .live_goal()
+                .is_some_and(|g| g.status == GoalStatusKind::Blocked && g.id == Some(draft.goal_id))
+            && self
+                .input_queue
+                .as_ref()
+                .is_some_and(|(id, items)| *id == branch && Self::sole_draft(items, draft))
+    }
+
+    pub(super) fn offer_queued_draft(
+        &mut self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        draft: QueuedDraftId,
+        input: QueuedInput,
+    ) {
+        if self.pending
+            || self.switching
+            || self.restoring_inputs
+            || self.ephemeral
+            || !self.editor.is_empty()
+            || input.id != draft.input_id
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|s| s.id != session_id || s.parent_id.is_some())
+            || self.branch.as_ref().is_none_or(|b| b.id != branch_id)
+            || !self.can_send_draft(branch_id, draft)
+            || self.editor.set_text(&input.text).is_err()
+        {
+            return;
+        }
+        self.attachments.restore(
+            session_id,
+            input
+                .attachments
+                .into_iter()
+                .map(quip_runtime::prompt::Attachment::stored)
+                .collect(),
+        );
+        self.editor.queued = Some(draft);
+        self.input.menu.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_input_is_editable_and_never_overwrites_a_local_draft() {
+        let mut app = super::super::tests::attached();
+        let session_id = app.session.as_ref().unwrap().id;
+        let branch_id = app.branch.as_ref().unwrap().id;
+        let draft = QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        };
+        app.update(Update::GoalCard {
+            session_id,
+            goal: Some(GoalCard {
+                id: Some(draft.goal_id),
+                status: GoalStatusKind::Blocked,
+                objective: "Finish the widgets".into(),
+                blocked_on: None,
+            }),
+        });
+        app.update(Update::InputQueue {
+            branch_id,
+            items: vec![QueuedInputPreview {
+                id: Some(draft.input_id),
+                goal_id: None,
+                kind: QueuedInputKind::Steering,
+                preview: "Partial".into(),
+            }],
+        });
+        let text = "chart ".repeat(200);
+        let offer = || Update::QueuedDraft {
+            session_id,
+            branch_id,
+            draft,
+            input: Box::new(QueuedInput {
+                id: draft.input_id,
+                kind: QueuedInputKind::Steering,
+                text: text.clone(),
+                expanded: None,
+                attachments: Vec::new(),
+            }),
+        };
+        app.editor.set_text("keep my work").unwrap();
+        app.update(offer());
+        assert_eq!(app.editor.text(), "keep my work");
+        assert!(app.editing_queued().is_none());
+        app.editor.clear();
+        app.update(offer());
+        assert_eq!(app.editor.text(), text);
+        assert!(app.last_queued_id().is_none());
+        assert!(!app.pending);
+        app.editor.select(0, text.len());
+        app.editor.insert("Edited once").unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(
+            matches!(rx.try_recv(),Ok(Action::Submit {text,from_queue:Some(id),..}) if text=="Edited once" && id == draft)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn offered(text: &str) -> (App, QueuedDraftId) {
+        let mut app = super::super::tests::attached();
+        let session_id = app.session.as_ref().unwrap().id;
+        let branch_id = app.branch.as_ref().unwrap().id;
+        let draft = QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        };
+        app.update(Update::GoalCard {
+            session_id,
+            goal: Some(GoalCard {
+                id: Some(draft.goal_id),
+                status: GoalStatusKind::Blocked,
+                objective: "Finish the widgets".into(),
+                blocked_on: None,
+            }),
+        });
+        app.update(Update::InputQueue {
+            branch_id,
+            items: vec![QueuedInputPreview {
+                id: Some(draft.input_id),
+                goal_id: None,
+                kind: QueuedInputKind::Steering,
+                preview: "Partial".into(),
+            }],
+        });
+        let text = text.to_owned();
+        let offer = || Update::QueuedDraft {
+            session_id,
+            branch_id,
+            draft,
+            input: Box::new(QueuedInput {
+                id: draft.input_id,
+                kind: QueuedInputKind::Steering,
+                text: text.clone(),
+                expanded: None,
+                attachments: Vec::new(),
+            }),
+        };
+
+        app.update(offer());
+        assert_eq!(app.editing_queued(), Some(draft));
+        (app, draft)
+    }
+
+    #[test]
+    fn queued_literal_is_never_an_editor_command() {
+        for literal in ["!echo example", "/debug", "/goal resume", "/quit"] {
+            let (mut app, draft) = offered(literal);
+            let (tx, mut rx) = mpsc::channel(2);
+            assert!(!app.submit(&tx, QueuedInputKind::Steering));
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::Submit {text, from_queue: Some(id), ..})
+                    if text == literal && id == draft)
+            );
+            assert_eq!(app.editing_queued(), None);
+        }
+    }
+
+    #[test]
+    fn queued_binding_follows_the_edited_draft_through_history_and_switching() {
+        let (mut app, draft) = offered("original");
+        let session = app.session.as_ref().unwrap().id;
+        app.editor.record_history("unrelated");
+        app.editor.history_previous();
+        assert!(app.editing_queued().is_none());
+        app.editor.history_next();
+        assert_eq!(app.editing_queued(), Some(draft));
+        assert!(app.save_draft());
+        app.editor.set_text("picker").unwrap();
+        app.restore_chat_draft(session);
+        assert_eq!(app.editing_queued(), Some(draft));
+        app.editor.kill_to_start();
+        assert!(app.editor.is_empty());
+        assert!(app.editing_queued().is_none());
+        assert_eq!(app.last_queued_id(), Some(draft.input_id));
+        app.editor.undo();
+        assert_eq!(app.editing_queued(), Some(draft));
+        app.editor.clear();
+        app.editor.insert("new message").unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit {
+                from_queue: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn another_terminal_taking_the_queue_never_makes_the_draft_a_fresh_send() {
+        let (mut app, draft) = offered("only once");
+        let branch_id = app.branch.as_ref().unwrap().id;
+        app.update(Update::InputQueue {
+            branch_id,
+            items: vec![],
+        });
+        let (tx, mut rx) = mpsc::channel(2);
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.editing_queued(), Some(draft));
+        assert_eq!(app.status, STALE);
+        assert_eq!(app.editor.text(), "only once");
+        app.editor.clear();
+        app.editor.insert("new message").unwrap();
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit {
+                from_queue: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejection_restores_the_queue_id_only_to_the_original_draft() {
+        for typed_ahead in [false, true] {
+            let (mut app, draft) = offered("original");
+            let (tx, mut rx) = mpsc::channel(2);
+            app.submit(&tx, QueuedInputKind::Steering);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::Submit {
+                    from_queue: Some(_),
+                    ..
+                })
+            ));
+            if typed_ahead {
+                app.editor.insert("next").unwrap();
+            }
+            app.update(Update::Error {
+                message: "rejected".into(),
+                draft: Some("original".into()),
+            });
+            assert_eq!(app.editing_queued(), (!typed_ahead).then_some(draft));
+            assert_eq!(
+                app.editor.text(),
+                if typed_ahead { "next" } else { "original" }
+            );
+        }
+    }
+}

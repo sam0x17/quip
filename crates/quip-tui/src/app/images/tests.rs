@@ -97,6 +97,7 @@ fn nodes(app: &App, messages: Vec<Message>) -> Vec<ConversationNode> {
     messages
         .into_iter()
         .map(|message| ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: branch.session_id,
             branch_id: branch.id,

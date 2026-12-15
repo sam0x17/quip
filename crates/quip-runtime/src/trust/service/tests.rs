@@ -163,6 +163,7 @@ fn begin_turn(store: &mut Store, session: &Session) -> Run {
                 expected_revision: 0,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "Add a project server."),
+                from_queue: None,
                 supersede: None,
             }),
             1000,

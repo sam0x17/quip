@@ -1512,6 +1512,7 @@ fn a_turn_that_replaces_a_paused_one_takes_no_binding_step() {
                 expected_revision: 0,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "start over"),
+                from_queue: None,
                 supersede: Some(paused.lease()),
             }),
             4,

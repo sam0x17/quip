@@ -183,6 +183,7 @@ mod tests {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "again"),
+                    from_queue: None,
                     supersede: None,
                 }),
                 3,

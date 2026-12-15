@@ -1507,6 +1507,7 @@ async fn chat_while_held(pause: bool) {
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, text),
+            from_queue: None,
             supersede,
         })));
         let accepted = command(ask(&mut client, start.clone()).await);

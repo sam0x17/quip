@@ -730,15 +730,14 @@ fn update_now_builds_installs_and_continues_on_the_new_binary() {
     assert_eq!(fixture.proxied(), ["CONNECT index.crates.io:443 HTTP/1.1"]);
 }
 
-/// Answers the model catalog request on the stand-in daemon's socket with
-/// one model, then closes the connection.
-fn serve_catalog(listener: &UnixListener) {
+/// Reply to one launch request before the terminal starts.
+fn serve_request(listener: &UnixListener, reply: impl FnOnce(ClientAction) -> ServerResult) {
     let deadline = Instant::now() + Duration::from_secs(20);
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "no catalog request");
+                assert!(Instant::now() < deadline, "no launch request");
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => panic!("{error}"),
@@ -749,23 +748,29 @@ fn serve_catalog(listener: &UnixListener) {
     let mut line = String::new();
     stream.read_line(&mut line).unwrap();
     let request: ClientRequest = serde_json::from_str(&line).unwrap();
-    assert!(matches!(request.action, ClientAction::ListChatModels));
-    let catalog = ChatModelCatalog {
-        models: vec![ChatModel {
-            id: "standard".into(),
-            name: "standard".into(),
-            provider: "oMLX".into(),
-            ..ChatModel::default()
-        }],
-        default_model: None,
-    };
     let response = ServerResponse {
         version: PROTOCOL_VERSION,
         request_id: request.request_id,
-        result: Ok(ServerResult::ChatModelCatalog(catalog)),
+        result: Ok(reply(request.action)),
     };
     serde_json::to_writer(stream.get_mut(), &response).unwrap();
     stream.get_mut().write_all(b"\n").unwrap();
+}
+
+fn serve_catalog(listener: &UnixListener) {
+    serve_request(listener, |action| {
+        assert!(matches!(action, ClientAction::ListChatModels));
+        let catalog = ChatModelCatalog {
+            models: vec![ChatModel {
+                id: "standard".into(),
+                name: "standard".into(),
+                provider: "oMLX".into(),
+                ..ChatModel::default()
+            }],
+            default_model: None,
+        };
+        ServerResult::ChatModelCatalog(catalog)
+    });
 }
 
 /// Ctrl-C at the prompt leaves Quip before the chat starts, so a launch
@@ -949,4 +954,211 @@ fn a_manual_update_follows_the_prompt_build_and_its_failure() {
             .unwrap();
         lock.try_lock().unwrap();
     }
+}
+
+#[test]
+fn terminal_launch_maintains_only_enabled_installed_companions() {
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let home = fixture.root.path().canonicalize().unwrap();
+    let config = home.join("config");
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    let command = || {
+        let mut command = fixture.command();
+        command
+            .env("HOME", &home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME");
+        command
+    };
+    let launch = |args: &[&str]| {
+        // Repeated launches share a nonblocking stub daemon. Drain stale
+        // connections before exercising the next launch.
+        while fixture.listener.accept().is_ok() {}
+        let mut command = command();
+        command.arg("--offline").args(args);
+        let mut session = Session::start(command);
+        if args.contains(&"--no-skills") {
+            serve_request(&fixture.listener, |action| {
+                assert!(
+                    matches!(action, ClientAction::SetLaunchResources(launch) if launch.no_skills)
+                );
+                ServerResult::LaunchResourcesSet
+            });
+        }
+        session.wait_for(ALTERNATE_SCREEN);
+    };
+    let manage = |action: &str| {
+        let output = command()
+            .args(["skills", "companion", action, "claude"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let claude = home.join(".claude");
+    let codex = home.join(".codex");
+    let claude_skill = "skills/import-quip-to-claude/SKILL.md";
+    let codex_skill = "skills/import-quip-to-codex/SKILL.md";
+    launch(&[]);
+    assert!(!claude.exists() && !codex.exists());
+    fs::create_dir(&claude).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    launch(&["--no-skills"]);
+    assert!(!claude.join("skills").exists());
+    launch(&[]);
+    let file = claude.join(claude_skill);
+    let first = file.metadata().unwrap();
+    assert!(!codex.exists());
+    fs::create_dir(&codex).unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o500)).unwrap();
+    launch(&[]);
+    let readonly = !codex.join(codex_skill).exists();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    if !rustix::process::geteuid().is_root() {
+        assert!(readonly);
+    }
+    launch(&[]);
+    assert!(codex.join(codex_skill).is_file());
+    assert_eq!(first.ino(), file.metadata().unwrap().ino());
+
+    manage("remove");
+    launch(&[]);
+    assert!(!file.exists());
+    assert!(codex.join(codex_skill).is_file());
+    manage("install");
+    assert!(file.is_file());
+    assert!(fixture.proxied().is_empty());
+}
+
+#[test]
+fn companion_refresh_in_shared_profiles_respects_target_choice_and_opt_out() {
+    use quip_runtime::settings::{Settings, SettingsStore};
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let home = fixture.root.path().canonicalize().unwrap();
+    let config = home.join("config");
+    let shared = home.join("shared profile");
+    for dir in [&config, &shared] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let command = || {
+        let mut command = fixture.command();
+        command
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", &shared)
+            .env("CODEX_HOME", &shared);
+        command
+    };
+    let launch = || {
+        while fixture.listener.accept().is_ok() {}
+        let mut cmd = command();
+        cmd.arg("--offline");
+        let mut session = Session::start(cmd);
+        session.wait_for(ALTERNATE_SCREEN);
+    };
+    let manage = |args: &[&str]| {
+        command()
+            .args(["skills", "companion"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check_settings = |claude: bool, disabled: &[&str]| {
+        let mut settings = Settings::default();
+        settings.skills.claude = claude;
+        settings.skills.disabled_skills = disabled.iter().map(|name| name.to_string()).collect();
+        let file = config.join("settings.toml");
+        if file.exists() {
+            fs::remove_file(file).unwrap();
+        }
+        SettingsStore::open(&config)
+            .unwrap()
+            .initialize(settings)
+            .unwrap();
+    };
+    let skills = shared.join("skills");
+    let claude = skills.join("import-quip-to-claude/SKILL.md");
+    let codex = skills.join("import-quip-to-codex/SKILL.md");
+    check_settings(false, &["import-quip-to-codex"]);
+    launch();
+    assert!(!skills.exists());
+
+    check_settings(true, &["import-quip-to-codex"]);
+    launch();
+    let original = fs::read_to_string(&claude).unwrap();
+    assert!(original.contains("--to claude"));
+    assert!(!codex.exists());
+    check_settings(true, &[]);
+    launch();
+    assert_eq!(fs::read_to_string(&claude).unwrap(), original);
+    assert!(fs::read_to_string(&codex).unwrap().contains("--to codex"));
+    let status = manage(&["status"]);
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("first eligible foreground"));
+
+    // Even a different Quip config must honor removal in a shared profile.
+    assert!(manage(&["remove", "claude"]).status.success());
+    let first = home.join("original config");
+    fs::rename(&config, &first).unwrap();
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    launch();
+    assert!(!claude.exists() && codex.exists());
+    assert!(!config.join("disable-claude-companion").exists());
+    fs::rename(&config, home.join("secondary config")).unwrap();
+    fs::rename(&first, &config).unwrap();
+
+    // Failed reinstallation through a link must retain both preferences.
+    let untouched = home.join("other");
+    fs::create_dir(&untouched).unwrap();
+    let folder = claude.parent().unwrap();
+    symlink(&untouched, folder).unwrap();
+    assert!(!manage(&["install", "claude"]).status.success());
+    assert_eq!(fs::read_link(folder).unwrap(), untouched);
+    assert_eq!(fs::read_dir(&untouched).unwrap().count(), 0);
+    fs::remove_file(folder).unwrap();
+    launch();
+    assert!(!claude.exists());
+    assert!(manage(&["install", "claude"]).status.success());
+    assert_eq!(fs::read_to_string(claude).unwrap(), original);
+    assert!(codex.exists());
+    assert!(fixture.proxied().is_empty());
+}
+
+#[test]
+fn companion_install_accepts_a_private_tmp_profile_and_rejects_hidden_links() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    // On Darwin /tmp is a system alias. A symlink below it is still forbidden.
+    let config = fixture.root.path().join("config");
+    fs::create_dir(&config).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = temp.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+    let install = |root: &Path| {
+        fixture
+            .command()
+            .env("HOME", temp.path())
+            .env("CODEX_HOME", root)
+            .args(["skills", "companion", "install", "codex"])
+            .output()
+            .unwrap()
+    };
+    let alias = temp.path().join("redirect");
+    symlink(&profile, &alias).unwrap();
+    assert!(!install(&alias).status.success());
+    assert!(!profile.join("skills").exists());
+    let result = install(&profile);
+    assert!(result.status.success(), "{result:?}");
+    let file = profile.join("skills/import-quip-to-codex/SKILL.md");
+    assert!(file.is_file());
+    let existing = fs::read(&file).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(!install(&profile).status.success());
+    assert_eq!(fs::read(file).unwrap(), existing);
 }

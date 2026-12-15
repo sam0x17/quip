@@ -742,7 +742,6 @@ impl LlamaSet {
         tier: GgufTier,
         gpus: &GpuFacts,
     ) -> Option<Self> {
-        let candidate = entry.linux_candidate;
         let layout = match gpus.known().filter(|set| set.used.len() > 1) {
             Some(set) => {
                 crate::engine::llama::GpuLayout::for_tier(entry, tier.files, &set.split_devices()?)
@@ -750,24 +749,57 @@ impl LlamaSet {
             }
             None => crate::engine::llama::GpuLayout::one(),
         };
+        Some(Self::for_layout(
+            entry,
+            tier,
+            gpus,
+            &layout,
+            plan::LinuxLayout::default(),
+        ))
+    }
+
+    /// Both the worker and the GPU mapping must belong to this load.
+    /// Ordinary launch still uses the single-sequence mapping above.
+    fn for_layout(
+        entry: &quip_models::catalog::CatalogEntry,
+        tier: GgufTier,
+        gpus: &GpuFacts,
+        layout: &crate::engine::llama::GpuLayout,
+        worker: plan::LinuxLayout,
+    ) -> Self {
+        let candidate = entry.linux_candidate;
         let mut backend_revision = format!(
             "{} bin:{} cuda:{} preset:{}",
             candidate.backend_source_revision,
             short_digest(&crate::engine::linux_provision::binary_identity()),
             short_digest(&crate::engine::linux_provision::runtime_identity()),
             short_digest(&crate::engine::llama::capacity_preset_digest(
-                entry.id, tier.files, &layout,
+                entry.id, tier.files, layout, worker,
             )),
         );
+        if worker != plan::LinuxLayout::default() {
+            backend_revision.push_str(" plan:");
+            backend_revision.push_str(short_digest(&worker.load_digest()));
+        }
         if let Some(token) = gpus.token() {
             backend_revision.push(' ');
             backend_revision.push_str(&token);
         }
-        Some(Self {
+        Self {
             backend_revision,
             static_ceiling: layout.static_ceiling(),
-        })
+        }
     }
+}
+
+/// Read only a single well-formed plan word. Malformed or duplicate
+/// words remain part of the literal backend revision.
+fn plan_token(revision: &str) -> Option<&str> {
+    let mut words = revision.split(' ').filter(|word| word.starts_with("plan:"));
+    let word = words.next()?;
+    let id = word.strip_prefix("plan:")?;
+    (words.next().is_none() && id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(word)
 }
 
 /// A profile field that differs between a receipt and the current target.
@@ -778,6 +810,8 @@ pub enum ProfileField {
     /// The backend revision without the GPU set's word, and without the
     /// preset when the set changed too.
     BackendRevision,
+    /// The sequence count, KV layout and cache type of the worker.
+    Plan,
     /// The GPUs a managed llama.cpp launch uses: the ` gpus:` word of the
     /// backend revision, whose absence means the receipt host's legacy GPU.
     Gpus,
@@ -791,10 +825,11 @@ pub enum ProfileField {
 }
 
 impl ProfileField {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Host,
         Self::Backend,
         Self::BackendRevision,
+        Self::Plan,
         Self::Gpus,
         Self::Model,
         Self::Weights,
@@ -808,6 +843,7 @@ impl ProfileField {
             Self::Host => "host",
             Self::Backend => "backend",
             Self::BackendRevision => "backend revision",
+            Self::Plan => "worker plan",
             Self::Gpus => "GPUs used",
             Self::Model => "model",
             Self::Weights => "weights",
@@ -845,19 +881,20 @@ impl ProfileChanges {
         };
         mark(stored.host != current.host, ProfileField::Host);
         mark(stored.backend != current.backend, ProfileField::Backend);
-        // A change of GPU set reads as `GPUs used`. A different set has a
-        // different preset, so the preset is compared only when the set is
-        // the same.
+        // A change of GPU set or worker layout also changes the
+        // preset. Report that difference once, under its own field.
         let (stored_revision, stored_gpus) =
             host::inventory::split_gpu_token(&stored.backend_revision);
         let (current_revision, current_gpus) =
             host::inventory::split_gpu_token(&current.backend_revision);
         let gpus_changed = stored_gpus != current_gpus;
+        let plan_changed = plan_token(&stored_revision) != plan_token(&current_revision);
         let compared = |revision: String| {
-            if gpus_changed {
+            if gpus_changed || plan_changed {
+                let plan = plan_token(&revision);
                 revision
                     .split(' ')
-                    .filter(|word| !word.starts_with("preset:"))
+                    .filter(|word| !word.starts_with("preset:") && Some(*word) != plan)
                     .collect::<Vec<_>>()
                     .join(" ")
             } else {
@@ -868,6 +905,7 @@ impl ProfileChanges {
             compared(stored_revision) != compared(current_revision),
             ProfileField::BackendRevision,
         );
+        mark(plan_changed, ProfileField::Plan);
         mark(gpus_changed, ProfileField::Gpus);
         mark(stored.model != current.model, ProfileField::Model);
         if stored.weights != current.weights {

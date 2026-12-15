@@ -1,6 +1,6 @@
 
 
- $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
+ $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /' · 2.4s
 
  ... (55 earlier lines, ctrl+o to expand)
  build step 56

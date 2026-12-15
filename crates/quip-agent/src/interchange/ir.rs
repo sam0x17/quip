@@ -479,6 +479,7 @@ mod tests {
 
     fn node(payload: NodePayload) -> ConversationNode {
         ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),

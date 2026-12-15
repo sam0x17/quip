@@ -69,7 +69,7 @@ impl Executor {
         &self,
         lease: RunLease,
         branch: &mut Branch,
-        (partial, model): (&PartialResponse, &str),
+        (partial, model, step_ms): (&PartialResponse, &str, Option<u64>),
         reason: &str,
         failure: Option<AttemptFailure>,
         recovering_output: bool,
@@ -103,7 +103,7 @@ impl Executor {
             partial_response: details,
             failure,
         };
-        *branch = self.append(lease, branch, payload).await?;
+        *branch = self.append_timed(lease, branch, payload, step_ms).await?;
         Ok(())
     }
 }

@@ -1169,7 +1169,7 @@ pub struct JobRecord {
     /// daemon re-attaches by.
     pub process: ProcessIdentity,
     pub started_at: TimestampMs,
-    /// When the call's timeout stops it.
+    /// When the call’s timeout stops it, or [Self::NO_TIMEOUT] for an unlimited job.
     pub timeout_at: TimestampMs,
     pub state: JobState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1179,6 +1179,11 @@ pub struct JobRecord {
     pub output: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<TimestampMs>,
+}
+
+impl JobRecord {
+    /// The largest timestamp the existing SQLite integer column accepts.
+    pub const NO_TIMEOUT: TimestampMs = i64::MAX as u64;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

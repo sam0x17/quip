@@ -162,6 +162,7 @@ impl Executor {
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
+        let started = std::time::Instant::now();
         let span = perf::span(perf::Kind::Compaction);
         let mut costs = costs.clone();
         if !costs.system_counted {
@@ -264,8 +265,13 @@ impl Executor {
         if revoked.is_some_and(Cancellation::is_cancelled) {
             return Err(ExecutorError::EngineDisabled);
         }
-        self.append(lease, &loaded.branch, prepared.into_payload())
-            .await?;
+        self.append_timed(
+            lease,
+            &loaded.branch,
+            prepared.into_payload(),
+            Some(started.elapsed().as_millis() as u64),
+        )
+        .await?;
         quip_types::fault_point!("compaction.after_checkpoint");
         span.finish();
         Ok(Compacted::Committed)

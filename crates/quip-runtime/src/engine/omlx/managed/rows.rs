@@ -18,7 +18,7 @@ use quip_types::TurnWait;
 pub(super) struct StoreGate {
     ledger: Ledger,
     observer: OnceLock<Observer>,
-    window: u64,
+    pub(super) rows: Rows,
     pub(super) writer: Arc<Semaphore>,
     pub(super) hold: Duration,
     control: Control,
@@ -56,7 +56,7 @@ impl StoreGate {
         Ok(Arc::new(Self {
             ledger,
             observer: OnceLock::new(),
-            window: rows.window,
+            rows,
             writer: Arc::new(Semaphore::new(1)),
             hold,
             control,
@@ -78,6 +78,18 @@ impl StoreGate {
 
     pub(super) fn pool_status(&self) -> quip_types::PoolStatus {
         self.ledger.pool_status()
+    }
+
+    /// Use the checked limit even when all slots are occupied. A pressure
+    /// cap bounds new work, and a lost stream suspends the extra fan-out
+    /// until the engine confirms it has stopped.
+    pub(super) fn agent_sequences(&self) -> u32 {
+        let status = self.pool_status();
+        if status.waiting_for_idle {
+            return 1;
+        }
+        let checked = usize::from(self.rows.count);
+        status.max_requests.unwrap_or(checked).min(checked) as u32
     }
 
     pub(super) fn has_orphans(&self) -> bool {
@@ -108,7 +120,7 @@ impl StoreGate {
             root,
             session,
             copy: 0,
-            tokens: self.window,
+            tokens: self.rows.window,
             exclusive: alone,
         };
         let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
@@ -263,7 +275,7 @@ impl PoolAdmission for ResidencyGate {
                 "the previous Mac request is still active",
             ));
         }
-        if output == 0 || prompt.saturating_add(output) > row.gate.window {
+        if output == 0 || prompt.saturating_add(output) > row.gate.rows.window {
             return Err(ModelError::new(
                 ErrorKind::ContextOverflow,
                 "the request exceeds the checked Mac row window",

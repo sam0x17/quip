@@ -417,7 +417,7 @@ impl Git {
             frame,
             &context,
             self.cancellation.clone(),
-            timeout,
+            Some(timeout),
             true,
             None,
         )

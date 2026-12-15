@@ -281,6 +281,7 @@ mod tests {
 
     fn message(role: Role, content: Vec<ContentBlock>) -> ConversationNode {
         ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: SessionId::new(),
             branch_id: BranchId::new(),

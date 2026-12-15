@@ -107,6 +107,18 @@ pub fn staleness_with_facts(
                 before.backend_revision.clone(),
                 after.backend_revision.clone(),
             )),
+            ProfileField::Plan => {
+                let label = |revision: &str| {
+                    super::plan_token(revision)
+                        .and_then(|word| word.strip_prefix("plan:"))
+                        .unwrap_or("default")
+                        .to_owned()
+                };
+                changes.push(profile(
+                    label(&before.backend_revision),
+                    label(&after.backend_revision),
+                ));
+            }
             ProfileField::Gpus => {
                 let measured = report
                     .filter(|report| {

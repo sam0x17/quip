@@ -221,10 +221,20 @@ impl Store {
         now: TimestampMs,
     ) -> Result<Option<MailBadges>> {
         let snapshot = self.connection.unchecked_transaction()?;
-        if !schema_available(&snapshot)? {
+        self.mail_badges_in_snapshot(&snapshot, id, view, now, false)
+    }
+
+    pub(crate) fn mail_badges_in_snapshot(
+        &self,
+        c: &rusqlite::Transaction<'_>,
+        id: SessionId,
+        view: MailView,
+        now: TimestampMs,
+        session_checked: bool,
+    ) -> Result<Option<MailBadges>> {
+        if !schema_available(c)? {
             return Ok(None);
         }
-        let c = &snapshot;
         // Most cards have neither incoming mail nor mail-started turns.
         // Probe both indexes in this card's snapshot. Each job still
         // yields to new mail and turns between cards.
@@ -248,8 +258,9 @@ impl Store {
                 badges.deferred =
                     u32::try_from(state.waking_from_agents().len()).unwrap_or(u32::MAX);
             }
-        } else {
-            // An unknown or malformed session is still an error.
+        } else if !session_checked {
+            // The picker summary already decoded this session in the same
+            // snapshot. Standalone reads must still catch missing or corrupt rows.
             session(c, id)?;
         }
         if has_turns {

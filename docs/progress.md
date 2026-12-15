@@ -4,6 +4,34 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Shell commands wait for completion by default. An explicit 180-second
+timeout works. Cancelling, checking a process group, and bounding output
+and cleanup still apply. Detached jobs keep the deadline, if any, across
+daemon restarts. A rejected argument before execution returns a tool
+error that lets the model correct its request. An older saved refusal for
+exceeding the previous 120-second limit can be recovered when the command
+receipt, invocation, run and events agree and there is no evidence of
+execution. A terminal rehearsal against an older daemon's saved state
+kept an earlier edit, resumed the original turn, ran one corrected command
+and kept its goal on hold. A separate untimed command ran for 124 seconds.
+
+A blocked goal's single eligible queued message opens in the editor.
+Opening or leaving the chat preserves it. Changing it and sending the
+new prompt consumes the queue entry on acceptance. A test using a
+saved chat reopened twice before sending and resumed the goal after
+two ordinary turns. Its model saw the edited message once.
+
+New steps carry optional elapsed times outside model context. Thinking,
+tools and manual and automatic compaction show durations in the transcript.
+The terminal title uses the chat name with a spinner during work.
+The picker reads each chat's badges in one snapshot. Automatic limits on
+a Mac can use checked slots and fall back as memory pressure increases.
+Additional Linux worker layouts are staged for qualification only.
+
+Quip can install [conversation transfer skills](interchange.md) for
+Claude Code and Codex. Those skills stay out of Quip's own catalog.
+Isolated native clients opened both exported histories on macOS.
+
 In a saved chat, Enter starts an ordinary turn even if a goal is on
 hold and a tool result went missing. `/goal resume` continues from the
 latest conversation. Quip matches interrupted calls to the saved

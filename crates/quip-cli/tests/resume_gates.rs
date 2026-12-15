@@ -254,6 +254,24 @@ impl<'a> Quip<'a> {
             .stdin(Stdio::null());
     }
 
+    fn install_companion(&self, target: &str) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
+        Self::environment(self.root, &mut command, &Self::search_path(self.root));
+        let output = command
+            .args(["skills", "companion", "install", target])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let name = format!("import-quip-to-{target}");
+        let path = self
+            .root
+            .join(target)
+            .join("skills")
+            .join(name)
+            .join("SKILL.md");
+        assert!(path.is_file());
+    }
+
     fn json_with_path(&self, arguments: &[&str], path: &str) -> Value {
         let mut command = Command::new(env!("CARGO_BIN_EXE_quip"));
         Self::environment(self.root, &mut command, path);
@@ -991,10 +1009,16 @@ fn claude_job(job: &Value, root: &Path) -> Value {
     let server = FakeServer::start(messages_reply);
     let mut runs = serde_json::Map::new();
     for run in job["runs"].as_array().unwrap() {
-        let child = Command::new(binary)
-            .args(["-p", "--resume"])
-            .arg(run["file"].as_str().unwrap())
-            .arg(QUESTION)
+        let mut command = Command::new(binary);
+        command.arg("-p");
+        if let Some(path) = run["file"].as_str() {
+            command.arg("--resume").arg(path).arg(QUESTION);
+        } else {
+            // Only the private profile can supply this command. Tools remain
+            // disabled. The fake endpoint sees the expanded instructions.
+            command.arg("/import-quip-to-claude");
+        }
+        let child = command
             .args([
                 "--tools",
                 "",
@@ -1042,6 +1066,10 @@ fn codex_job(job: &Value, root: &Path) -> Value {
                               "version": "0.0.0"}, "capabilities": {}}),
     );
     app.send(&json!({"method": "initialized"}));
+    let skills = app.request(
+        "skills/list",
+        json!({"cwds": [root.join("work")], "forceReload": true}),
+    );
     // Listing may lag a fresh home's first scan.
     let deadline = Instant::now() + Duration::from_secs(15);
     let list = loop {
@@ -1079,6 +1107,7 @@ fn codex_job(job: &Value, root: &Path) -> Value {
     let stderr = app.stop();
     json!({
         "initialize": initialize,
+        "skills": skills,
         "list": list,
         "read": read,
         "resume": resume,
@@ -1305,6 +1334,7 @@ fn claude_code_resumes_quips_exports() {
     };
     let root = Root::new();
     let quip = Quip::start(&root);
+    quip.install_companion("claude");
     let mut runs = Vec::new();
 
     // Verbatim, with a thinking block the export leaves out.
@@ -1382,9 +1412,17 @@ fn claude_code_resumes_quips_exports() {
         "root": root.path,
         "binary": binary,
         "runs": runs.iter().map(|(name, (path, _))| json!({"name": name, "file": path}))
+            .chain([json!({"name": "import-skill"})])
             .collect::<Vec<_>>(),
     });
     let capture = run_sandboxed(&root, job, Some(&binary));
+
+    let skill = &capture["import-skill"];
+    assert_eq!(skill["process"]["code"], 0);
+    let request = messages_request(skill);
+    let expanded = request["body"]["messages"].to_string();
+    assert!(expanded.contains("quip session export <CHAT> --to claude --dry-run --json"));
+    assert!(!expanded.contains("import-quip-to-codex"));
 
     for (name, (path, before)) in &runs {
         let run = &capture[name];
@@ -1486,6 +1524,7 @@ fn codex_resumes_quips_exports() {
     )
     .unwrap();
     let quip = Quip::start(&root);
+    quip.install_companion("codex");
     let chat = quip.import("5b0e8c1e-0000-4000-8000-0000000000e1", &long_session('E'));
 
     // Something is elided, so the thread opens with a note turn.
@@ -1544,6 +1583,19 @@ fn codex_resumes_quips_exports() {
         capture["initialize"]["result"].is_object(),
         "{}",
         context("initialize")
+    );
+    let skills = capture["skills"]["result"]["data"].as_array().unwrap();
+    let entry = skills.iter().find(|row| row["cwd"] == json!(work)).unwrap();
+    let skills = entry["skills"].as_array().unwrap();
+    assert!(skills.iter().any(|skill| {
+        skill["name"] == "import-quip-to-codex"
+            && skill["enabled"] == true
+            && skill["path"] == json!(root.join("codex/skills/import-quip-to-codex/SKILL.md"))
+    }));
+    assert!(
+        !skills
+            .iter()
+            .any(|skill| skill["name"] == "import-quip-to-claude")
     );
     let listed = capture["list"]["result"]["data"].as_array().unwrap();
     let entry = listed

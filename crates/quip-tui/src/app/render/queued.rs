@@ -16,6 +16,12 @@ impl App {
         }
         let mut last = None;
         for item in items {
+            if self
+                .editing_queued()
+                .is_some_and(|d| Some(d.input_id) == item.id)
+            {
+                continue;
+            }
             let heading = match item.kind {
                 QueuedInputKind::Steering if self.is_working() => {
                     "Messages to be submitted after the next tool call"
@@ -51,6 +57,9 @@ impl App {
                 last = Some(heading);
             }
             push_preview(lines, item, width);
+        }
+        if last.is_none() {
+            return;
         }
         let last = self.keymap.display(AppEditQueued);
         let all = self.keymap.display(AppMessageDequeue);

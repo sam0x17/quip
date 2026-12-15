@@ -1876,6 +1876,7 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
     user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
     let (mut call, _) = requests.root().await;
     let survives = detached(&mut client, &build).await;
+    assert_eq!(survives.timeout_at, JobRecord::NO_TIMEOUT);
     const LOST: &str = "echo started; exec >/dev/null 2>&1; sleep 30";
     reply(&mut call, &bash("lost", LOST)).await;
     let (_, build) = running_bash(&mut client, root.id).await;

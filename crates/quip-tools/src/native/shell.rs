@@ -283,15 +283,14 @@ pub(super) async fn bash(
     cancellation: Cancellation,
     shell: Shell,
 ) -> Result<ToolResult, ToolError> {
-    check_cancelled(&cancellation)?;
-    let timeout = timeout_duration(args.timeout, context.limits.max_execution_time)?;
+    let timeout = args.timeout.map(timeout_duration).transpose()?;
     if args.command.contains('\0') || args.command.len() > 1024 * 1024 {
-        return Err(ToolError::Invalid(
+        return Err(refusal(
             "shell command contains NUL or exceeds 1 MiB".into(),
         ));
     }
     if !context.shell.is_absolute() || !context.shell.is_file() {
-        return Err(ToolError::Invalid(
+        return Err(refusal(
             "shell must be an existing absolute executable path".into(),
         ));
     }
@@ -299,7 +298,8 @@ pub(super) async fn bash(
         Shell::User => (true, None),
         Shell::Agent { guarded } => (guarded, Some(args.command.as_str())),
     };
-    let frame = super::encode_exec_gate(&context.shell, &args.command, guarded)?;
+    let frame =
+        super::encode_exec_gate(&context.shell, &args.command, guarded).map_err(preflight_error)?;
     execute_gated(frame, context, cancellation, timeout, guarded, detachable).await
 }
 
@@ -309,25 +309,52 @@ pub(super) async fn execute_gated(
     gate_payload: Vec<u8>,
     context: &ToolContext,
     cancellation: Cancellation,
-    timeout: Duration,
+    timeout: Option<Duration>,
     guarded: bool,
     detachable: Option<&str>,
 ) -> Result<ToolResult, ToolError> {
-    check_cancelled(&cancellation)?;
+    // Until the gate receives a frame the helper has no command to execute.
+    // A cancelled model invocation here is a known refusal. User shells
+    // and Git retain their existing cancellation result.
+    let startup_error = |error| match error {
+        ToolError::Cancelled if detachable.is_some() => {
+            refusal("Command cancelled before launch".into())
+        }
+        other => preflight_error(other),
+    };
+    check_cancelled(&cancellation).map_err(startup_error)?;
     let started = Instant::now();
+    let execution_deadline = timeout
+        .map(|limit| {
+            started.checked_add(limit).ok_or_else(|| {
+                refusal("timeout is too large. Omit timeout to wait for completion".into())
+            })
+        })
+        .transpose()?;
+    // Setup has its own bound. After the grant only a caller-supplied
+    // timeout may stop a command for elapsed time.
+    let setup_limit = timeout.map_or(context.limits.max_execution_time, |limit| {
+        limit.min(context.limits.max_execution_time)
+    });
     let deadline = started
-        .checked_add(timeout)
-        .ok_or_else(|| ToolError::Invalid("execution timeout is too large".into()))?;
-    validate_environment(context)?;
-    let cwd = std::fs::canonicalize(&context.cwd)?;
+        .checked_add(setup_limit)
+        .ok_or_else(|| refusal("execution setup timeout is too large".into()))?;
+    validate_environment(context).map_err(preflight_error)?;
+    let cwd = std::fs::canonicalize(&context.cwd)
+        .map_err(ToolError::from)
+        .map_err(preflight_error)?;
     if !context.exec_helper.is_absolute() || !context.exec_helper.is_file() {
-        return Err(ToolError::Invalid(
+        return Err(refusal(
             "execution helper must be an existing absolute executable path".into(),
         ));
     }
-    let capture = OutputCapture::new(context, DisplayMode::Tail)?;
+    let capture = OutputCapture::new(context, DisplayMode::Tail).map_err(preflight_error)?;
     let guard = if guarded {
-        Some(ShellGuard::start(&context.exec_helper, &cancellation, deadline).await?)
+        Some(
+            ShellGuard::start(&context.exec_helper, &cancellation, deadline)
+                .await
+                .map_err(startup_error)?,
+        )
     } else {
         None
     };
@@ -347,10 +374,11 @@ pub(super) async fn execute_gated(
                 None => Some(io::pipe()?),
             };
             Ok((io::pipe()?, io::pipe()?, stderr))
-        })?;
+        })
+        .map_err(startup_io)?;
     let (stderr, stderr_writer) = match stderr {
         Some((reader, writer)) => (Some(reader), writer),
-        None => (None, stdout_writer.try_clone()?),
+        None => (None, stdout_writer.try_clone().map_err(startup_io)?),
     };
     // The command takes the only ends it writes to: those the parent held
     // close with the `Command`, or the pipes would never end.
@@ -366,21 +394,22 @@ pub(super) async fn execute_gated(
             .stderr(Stdio::from(stderr_writer))
             .process_group(group)
             .spawn()
-    })?;
+    })
+    .map_err(startup_io)?;
     // Install ownership before converting stdio to async handles: registration
     // can fail after spawn, and std::process::Child does not kill on drop.
-    let mut process = OwnedProcess::new(child)?;
+    let mut process = OwnedProcess::new(child).map_err(startup_io)?;
     process.guard = guard;
     process.gate = Some(
         ChildStdin::from_std(std::process::ChildStdin::from(OwnedFd::from(gate)))
-            .map_err(|_| ToolError::Uncertain("could not register execution gate stdin".into()))?,
+            .map_err(|_| refusal("could not register execution gate stdin".into()))?,
     );
     let stdout = ChildStdout::from_std(std::process::ChildStdout::from(OwnedFd::from(stdout)))
-        .map_err(|_| ToolError::Uncertain("could not register shell stdout".into()))?;
+        .map_err(|_| refusal("could not register shell stdout".into()))?;
     let stderr = stderr
         .map(|reader| ChildStderr::from_std(std::process::ChildStderr::from(OwnedFd::from(reader))))
         .transpose()
-        .map_err(|_| ToolError::Uncertain("could not register shell stderr".into()))?;
+        .map_err(|_| refusal("could not register shell stderr".into()))?;
 
     let mut recorded = None;
     let mut stop = match process_identity(process.pid, process.group()) {
@@ -440,6 +469,7 @@ pub(super) async fn execute_gated(
         // stays in OwnedProcess until its Drop/cleanup has stopped the helper.
         drop(process.gate.take());
     }
+    let running_setup = stop != Stop::Finished;
     let mut running = Running {
         process,
         stdout,
@@ -461,7 +491,7 @@ pub(super) async fn execute_gated(
             stop = running
                 .pump(
                     &cancellation,
-                    deadline,
+                    execution_deadline,
                     Some(&*context.process_observer),
                     wanted.as_mut(),
                 )
@@ -483,7 +513,8 @@ pub(super) async fn execute_gated(
                 running,
                 identity,
                 command: command.into(),
-                deadline,
+                deadline: execution_deadline,
+                started,
                 timeout,
                 helper: context.exec_helper.clone(),
             };
@@ -516,7 +547,13 @@ pub(super) async fn execute_gated(
     // it does for a command that finished with such a process left behind.
     let verified_stop =
         matches!(stop, Stop::TimedOut | Stop::OutputLimit) && !cleanup_failed && drained;
+    let cancelled_before_launch = running_setup
+        && stop == Stop::Cancelled
+        && !cleanup_failed
+        && drained
+        && !group_inspection_failed;
     let uncertain = !verified_stop
+        && !cancelled_before_launch
         && (stop != Stop::Finished
             || cleanup_failed
             || !output_complete
@@ -525,7 +562,8 @@ pub(super) async fn execute_gated(
     let metadata = json!({
         "exit_code": exit_code,
         "wall_time_seconds": started.elapsed().as_secs_f64(),
-        "timed_out": stop == Stop::TimedOut,
+        "timed_out": !running_setup && stop == Stop::TimedOut,
+        "setup_timed_out": running_setup && stop == Stop::TimedOut,
         "cancelled": stop == Stop::Cancelled,
         "binding_failed": stop == Stop::BindFailed,
         "capture_failed": stop == Stop::CaptureFailed,
@@ -550,9 +588,17 @@ pub(super) async fn execute_gated(
                 "shell finished but its captured output could not be stored".into(),
             )
         })?;
+    let timeout = if running_setup {
+        setup_limit
+    } else {
+        timeout.unwrap_or_default()
+    };
     let note = match stop {
         Stop::Finished => None,
+        Stop::Cancelled if cancelled_before_launch => Some("Cancelled before the command started.".to_owned()),
         Stop::Cancelled => Some("Command cancelled; partial external effects may require reconciliation.".to_owned()),
+        Stop::TimedOut if running_setup && verified_stop => Some(format!("Shell startup timed out after {} seconds. No command was started.", setup_limit.as_secs_f64())),
+        Stop::TimedOut if running_setup => Some("Shell startup timed out. Check the helper process before retrying.".to_owned()),
         Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.", timeout.as_secs_f64())),
         Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
         Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped; captured bytes are available. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
@@ -640,7 +686,7 @@ impl Running {
     async fn pump(
         &mut self,
         stop_token: &Cancellation,
-        deadline: Instant,
+        deadline: Option<Instant>,
         observer: Option<&dyn ProcessObserver>,
         mut detach: Option<&mut JobFuture<'_, ()>>,
     ) -> Stop {
@@ -659,7 +705,7 @@ impl Running {
             };
             tokio::select! {
                 _ = stop_token.cancelled() => return Stop::Cancelled,
-                _ = sleep_until(deadline) => return Stop::TimedOut,
+                _ = wait_deadline(deadline) => return Stop::TimedOut,
                 _ = detach_wait => return Stop::Detach,
                 _ = poll.tick() => {
                     match self.process.exited() {
@@ -752,8 +798,9 @@ pub struct BackgroundJob {
     running: Running,
     identity: ProcessIdentity,
     command: String,
-    deadline: Instant,
-    timeout: Duration,
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+    started: Instant,
     /// Runs the spooler.
     helper: PathBuf,
 }
@@ -797,14 +844,20 @@ impl BackgroundJob {
         &self.command
     }
 
-    /// The call's timeout, which the job keeps.
-    pub fn timeout(&self) -> Duration {
+    /// The call’s timeout, or no execution deadline.
+    pub fn timeout(&self) -> Option<Duration> {
         self.timeout
     }
 
     /// How long the job may still run before its timeout stops it.
-    pub fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|end| end.saturating_duration_since(Instant::now()))
+    }
+
+    /// Time since the call started, including time in the foreground.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// Run until the command exits, its timeout or output limit stops it, or
@@ -936,6 +989,7 @@ impl BackgroundJob {
             deadline,
             timeout,
             helper: _,
+            started: _,
         } = self;
         let Running {
             process,
@@ -965,8 +1019,8 @@ pub struct SpooledJob {
     spooler: Option<tokio::process::Child>,
     identity: ProcessIdentity,
     command: String,
-    deadline: Instant,
-    timeout: Duration,
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
     artifacts: Arc<dyn super::ArtifactSink>,
     limit: u64,
     shell_exited: bool,
@@ -983,8 +1037,8 @@ impl SpooledJob {
         &self.command
     }
 
-    /// The call's timeout, which the job keeps.
-    pub fn timeout(&self) -> Duration {
+    /// The call’s timeout, or no execution deadline.
+    pub fn timeout(&self) -> Option<Duration> {
         self.timeout
     }
 
@@ -1009,7 +1063,7 @@ impl SpooledJob {
                     self.release();
                     return None;
                 }
-                _ = sleep_until(self.deadline) => break Stop::TimedOut,
+                _ = wait_deadline(self.deadline) => break Stop::TimedOut,
                 // Only a restarted daemon has to infer completion from
                 // the file lock. This daemon can await its own helper.
                 status = async {
@@ -1218,22 +1272,38 @@ fn sweep(fd: BorrowedFd<'_>, capture: &mut OutputCapture) -> bool {
     false
 }
 
-fn timeout_duration(requested: Option<f64>, maximum: Duration) -> Result<Duration, ToolError> {
-    match requested {
-        None => Ok(maximum),
-        Some(value) => {
-            let duration = Duration::try_from_secs_f64(value).map_err(|_| {
-                ToolError::Invalid("timeout must be a finite positive number of seconds".into())
-            })?;
-            if duration.is_zero() || duration > maximum {
-                return Err(ToolError::Invalid(format!(
-                    "timeout must be positive and at most {} seconds",
-                    maximum.as_secs_f64(),
-                )));
-            }
-            Ok(duration)
-        }
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(end) => sleep_until(end).await,
+        None => std::future::pending().await,
     }
+}
+
+fn startup_io(error: io::Error) -> ToolError {
+    refusal(format!("Could not start the execution helper: {error}"))
+}
+
+fn refusal(reason: String) -> ToolError {
+    ToolError::Refused(format!("{reason}. No command was started."))
+}
+
+pub(super) fn preflight_error(error: ToolError) -> ToolError {
+    match error {
+        ToolError::Invalid(reason) => refusal(reason),
+        ToolError::Io(error) => refusal(error.to_string()),
+        other => other,
+    }
+}
+
+fn timeout_duration(value: f64) -> Result<Duration, ToolError> {
+    Duration::try_from_secs_f64(value)
+        .ok()
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| {
+            refusal(
+                "Use a positive timeout in seconds or omit timeout to wait for completion".into(),
+            )
+        })
 }
 
 fn validate_environment(context: &ToolContext) -> Result<(), ToolError> {

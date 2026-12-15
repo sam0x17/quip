@@ -82,6 +82,7 @@ impl Chat {
     fn push_at(&mut self, created_at: u64, payload: NodePayload) -> &mut Self {
         let id = self.own(3, self.nodes.len() as u64);
         self.nodes.push(ConversationNode {
+            step_ms: None,
             id,
             session_id: self.session.id,
             branch_id: self.session.active_branch,

@@ -186,6 +186,10 @@ pub(super) fn load(
     if digest(&header.source) != skill.header_digest {
         return Err(SkillError::Changed);
     }
+    // Enforce the destination even on direct loads of a descriptor.
+    if metadata::parse(header.yaml(), Some(&skill.name))?.external_companion {
+        return Err(SkillError::NotFound);
+    }
     let sha256 = digest(&bytes);
     let markdown = match String::from_utf8(bytes) {
         Ok(markdown) => markdown,
@@ -202,4 +206,37 @@ pub(super) fn load(
         markdown,
         sha256,
     })
+}
+
+/// Even a caller with a matching descriptor cannot load companion text.
+#[test]
+fn direct_loading_refuses_a_matching_companion_descriptor() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("SKILL.md");
+    fs::write(
+        &file,
+        "---\nname: from-quip\ndescription: Outside\nmetadata: {quip-companion: claude}\n---\nBody",
+    )
+    .unwrap();
+    let limits = DiscoveryLimits::default();
+    let (metadata, fingerprint, header_digest) =
+        inspect(&file, None, limits.max_frontmatter_bytes).unwrap();
+    let descriptor = SkillDescriptor {
+        name: metadata.name,
+        description: metadata.description,
+        path: fs::canonicalize(&file).unwrap(),
+        source_path: file.clone(),
+        origin: file,
+        source: super::SkillSource::Additional,
+        disable_model_invocation: false,
+        plugin_root: None,
+        fingerprint,
+        header_digest,
+    };
+    for invocation in [Invocation::User, Invocation::Model] {
+        assert!(matches!(
+            load(&descriptor, &limits, invocation),
+            Err(SkillError::NotFound)
+        ));
+    }
 }

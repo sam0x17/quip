@@ -35,8 +35,13 @@ fn card(
 ) -> Result<Option<SessionCard>, StoreError> {
     // The summary already checks the requested session. Only its absence
     // skips a card. Missing data for a goal or mailbox remains an error.
-    let mut card = match store.session_card(session_id) {
-        Ok(card) => card,
+    let read = if ephemeral {
+        store.session_card(session_id).map(|card| (card, None))
+    } else {
+        store.picker_card(session_id, view, now_ms())
+    };
+    let (mut card, goal) = match read {
+        Ok(parts) => parts,
         Err(StoreError::NotFound {
             kind: "session",
             id,
@@ -45,10 +50,7 @@ fn card(
         }
         Err(error) => return Err(error),
     };
-    if !ephemeral {
-        card.goal = goals::session_card_goal(store, blobs, session_id)?;
-        card.mail = store.mail_badges(session_id, view, now_ms())?;
-    }
+    card.goal = goals::render_card_goal(blobs, goal)?;
     Ok(Some(card))
 }
 

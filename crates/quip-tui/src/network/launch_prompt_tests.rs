@@ -473,6 +473,7 @@ async fn a_typed_prompt_refused_for_another_branch_does_not_retry_forever() {
         daemon.lock().unwrap().runs = vec![unfinished(id, BranchId::new(), RunState::Paused, true)];
         client
             .send(Action::Submit {
+                from_queue: None,
                 session,
                 branch,
                 text: "keep this".into(),

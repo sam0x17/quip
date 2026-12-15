@@ -1,0 +1,369 @@
+//! Timings for steps observed by this terminal. Never infer a duration from
+//! neighbouring journal timestamps: a gap can include a retry, a pause, or
+//! the entire time the user took to reply.
+
+use super::App;
+use quip_types::{ConversationNode, Message, NodePayload, Role, TurnPhase, TurnPreview};
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct Steps {
+    thinking: Option<Span>,
+    tool: Option<(String, Duration)>,
+    compacting: Option<Duration>,
+}
+
+struct Span {
+    started: Duration,
+    end: Option<Duration>,
+}
+
+impl Steps {
+    /// A generation's first thinking run ends as soon as the model starts
+    /// its answer or requests a tool. All three fields accumulate in the
+    /// preview, even after a step has finished.
+    pub(super) fn observe(
+        &mut self,
+        previous: Option<&TurnPreview>,
+        next: &TurnPreview,
+        now: Duration,
+    ) {
+        if previous.is_none_or(|prev| prev.lease != next.lease || prev.stream_id != next.stream_id)
+        {
+            self.thinking = None;
+        }
+        if next.phase == TurnPhase::Generating && next.text.is_empty() && next.tools.is_empty() {
+            if !next.thinking.is_empty() {
+                self.thinking.get_or_insert(Span {
+                    started: now,
+                    end: None,
+                });
+            }
+        } else if let Some(span) = &mut self.thinking {
+            span.end.get_or_insert(now);
+        }
+
+        // The executor names only the one call that is executing. Other
+        // calls in its message are still waiting their turn.
+        if let Some(call) = next
+            .tools
+            .first()
+            .filter(|call| next.phase == TurnPhase::ExecutingTool && !call.call_id.is_empty())
+        {
+            if self.tool.as_ref().is_none_or(|(id, _)| *id != call.call_id) {
+                self.tool = Some((call.call_id.clone(), now));
+            }
+        } else {
+            self.tool = None;
+        }
+        if next.phase == TurnPhase::Compacting {
+            self.compacting.get_or_insert(now);
+        } else {
+            self.compacting = None;
+        }
+    }
+
+    pub(super) fn thinking(&self, now: Duration) -> Option<Duration> {
+        let span = self.thinking.as_ref()?;
+        Some(span.end.unwrap_or(now).saturating_sub(span.started))
+    }
+
+    pub(super) fn tool(&self, id: &str, now: Duration) -> Option<Duration> {
+        let (current, started) = self.tool.as_ref()?;
+        (id == current).then(|| now.saturating_sub(*started))
+    }
+
+    pub(super) fn compacting(&self, now: Duration) -> Option<Duration> {
+        Some(now.saturating_sub(self.compacting?))
+    }
+
+    fn finish(&mut self, node: &ConversationNode, now: Duration) -> Option<Duration> {
+        match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Tool => {
+                let elapsed = self.tool(message.tool_call_id.as_deref()?, now)?;
+                self.tool = None;
+                Some(elapsed)
+            }
+            NodePayload::Compaction { .. } => {
+                let elapsed = self.compacting(now)?;
+                self.compacting = None;
+                Some(elapsed)
+            }
+            NodePayload::Message(Message {
+                role: Role::Assistant,
+                ..
+            })
+            | NodePayload::InterruptedAssistant { .. } => {
+                let elapsed = self.thinking(now)?;
+                self.thinking = None;
+                Some(elapsed)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl App {
+    /// The worker reads the live branch before the next preview. Only
+    /// additions to the same branch can complete an observed step.
+    pub(super) fn finish_steps(&mut self, nodes: &[ConversationNode]) {
+        let start = match self.nodes.last() {
+            Some(tip) => match nodes.iter().rposition(|node| node.id == tip.id) {
+                Some(index) => index + 1,
+                None => {
+                    self.steps = Steps::default();
+                    return;
+                }
+            },
+            None => 0,
+        };
+        let now = self.clock.since(self.started);
+        for node in &nodes[start..] {
+            let elapsed = self
+                .compaction
+                .as_ref()
+                .and_then(|state| state.finished(node.id, now))
+                .or_else(|| self.steps.finish(node, now));
+            if let Some(elapsed) = elapsed {
+                self.transcript.observed_time(node.id, elapsed);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        render::Clock,
+        tests::{attached, running},
+    };
+    use crate::network::{Action, SummaryUpdate, Update};
+    use quip_types::{Appearance, ContentBlock, NodeId, PreviewToolCall, RunState};
+    use tokio::sync::mpsc;
+
+    fn at(app: &mut App, seconds: u64) {
+        // The wall clock intentionally stands still.
+        app.clock = Clock::Fixed {
+            since_start: Duration::from_secs(seconds),
+            now_ms: 1000,
+        };
+    }
+
+    fn screen(app: &mut App) -> String {
+        app.inline_document(100, 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn start() -> (App, TurnPreview) {
+        let mut app = attached();
+        app.apply_appearance(Appearance::default());
+        at(&mut app, 0);
+        let run = running(&app);
+        app.update(Update::Run(Some(run.clone())));
+        let preview = TurnPreview {
+            steerable: true,
+            lease: run.lease(),
+            stream_id: "one".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: String::new(),
+            thinking: "First step.".into(),
+            tools: Vec::new(),
+            usage: Default::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            prefill: None,
+            wait: None,
+        };
+        (app, preview)
+    }
+
+    fn append(app: &mut App, id: NodeId, payload: NodePayload, step_ms: Option<u64>) {
+        let mut branch = app.branch.clone().unwrap();
+        let mut nodes = app.nodes.clone();
+        nodes.push(ConversationNode {
+            id,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            parent: branch.head,
+            created_at: 1,
+            payload,
+            step_ms,
+        });
+        branch.head = Some(id);
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+    }
+
+    #[test]
+    fn thinking_excludes_prefill_and_stops_before_the_answer() {
+        let (mut app, mut preview) = start();
+        app.update(Update::Preview(TurnPreview {
+            thinking: String::new(),
+            ..preview.clone()
+        }));
+        at(&mut app, 64);
+        preview.revision += 1;
+        app.update(Update::Preview(preview.clone()));
+        assert!(screen(&mut app).contains("Thinking..."));
+        at(&mut app, 216);
+        preview.thinking.push_str(" More.");
+        preview.revision += 1;
+        app.update(Update::Preview(preview.clone()));
+        assert!(screen(&mut app).contains("Thinking (2m 32s)..."));
+        preview.revision += 1;
+        preview.text = "Answer".into();
+        app.update(Update::Preview(preview.clone()));
+        at(&mut app, 300);
+        assert!(screen(&mut app).contains("Thinking (2m 32s)..."));
+
+        let mut reply = Message::text(Role::Assistant, &preview.text);
+        reply
+            .content
+            .insert(0, ContentBlock::thinking(preview.thinking));
+        append(&mut app, NodeId::new(), NodePayload::Message(reply), None);
+        let mut run = app.run.clone().unwrap();
+        run.state = RunState::Completed;
+        app.update(Update::Run(Some(run)));
+        at(&mut app, 600);
+        let final_screen = screen(&mut app);
+        assert_eq!(
+            final_screen.matches("Thinking (2m 32s)...").count(),
+            1,
+            "{final_screen}"
+        );
+        assert!(!final_screen.contains("First step."));
+    }
+
+    #[test]
+    fn an_expanded_thinking_clock_does_not_rewrite_scrollback() {
+        let (mut app, mut preview) = start();
+        app.fullscreen = false;
+        app.apply_appearance(Appearance::full());
+        preview.thinking = "More detail.
+
+"
+        .repeat(100);
+        app.update(Update::Preview(preview));
+        at(&mut app, 7);
+        assert!(screen(&mut app).contains("Thinking (7s)..."));
+        at(&mut app, 9);
+        assert!(screen(&mut app).contains("Thinking (7s)..."));
+        assert_eq!(
+            app.steps.thinking(Duration::from_secs(9)),
+            Some(Duration::from_secs(9))
+        );
+    }
+
+    #[test]
+    fn a_new_stream_and_new_lease_each_start_fresh() {
+        let (mut app, mut preview) = start();
+        app.update(Update::Preview(preview.clone()));
+        at(&mut app, 180);
+        preview.stream_id = "two".into();
+        preview.revision += 1;
+        app.update(Update::Preview(preview.clone()));
+        at(&mut app, 185);
+        assert!(screen(&mut app).contains("Thinking (5s)..."));
+        let mut resume = app.run.clone().unwrap();
+        resume.epoch += 1;
+        preview.lease = resume.lease();
+        app.update(Update::Run(Some(resume)));
+        app.update(Update::Preview(preview));
+        at(&mut app, 186);
+        assert!(screen(&mut app).contains("Thinking (1s)..."));
+    }
+
+    #[test]
+    fn the_tool_has_its_own_clock_and_the_recorded_duration_wins() {
+        let (mut app, mut preview) = start();
+        app.update(Update::Preview(preview.clone()));
+        at(&mut app, 12);
+        let args = serde_json::json!({"path":"README.md"});
+        preview.tools.push(PreviewToolCall {
+            index: 0,
+            call_id: "read1".into(),
+            name: "read".into(),
+            arguments: args.to_string(),
+            arguments_offset: 0,
+        });
+        preview.revision += 1;
+        app.update(Update::Preview(preview.clone()));
+        at(&mut app, 15);
+        let mut reply = Message::text(Role::Assistant, "");
+        reply.content = vec![
+            ContentBlock::thinking(&preview.thinking),
+            ContentBlock::tool_call("read1", "read", args),
+        ];
+        append(
+            &mut app,
+            NodeId::new(),
+            NodePayload::Message(reply),
+            Some(14_500),
+        );
+        preview.phase = TurnPhase::ExecutingTool;
+        preview.revision += 1;
+        app.update(Update::Preview(preview));
+        at(&mut app, 22);
+        let live = screen(&mut app);
+        assert!(live.contains("Reading README.md · 7s"), "{live}");
+        let mut result = Message::text(Role::Tool, "hello");
+        result.tool_call_id = Some("read1".into());
+        append(&mut app, NodeId::new(), NodePayload::Message(result), None);
+        at(&mut app, 41);
+        let done = screen(&mut app);
+        assert!(done.contains("Thinking (14s)..."), "{done}");
+        assert!(done.contains("Read README.md (7s)"), "{done}");
+    }
+
+    fn checkpoint() -> NodePayload {
+        NodePayload::Compaction {
+            summary: "Retained context".into(),
+            first_kept: None,
+            source_revision: 1,
+            system_checkpoint: Default::default(),
+            controller_notes: None,
+        }
+    }
+
+    #[test]
+    fn compaction_clock_tracks_the_operation_and_its_own_card() {
+        let (mut app, mut preview) = start();
+        at(&mut app, 60);
+        preview.phase = TurnPhase::Compacting;
+        app.update(Update::Preview(preview.clone()));
+        at(&mut app, 80);
+        preview.revision += 1;
+        app.update(Update::Preview(preview));
+        assert!(screen(&mut app).contains("Auto-compacting (20s)... (escape to cancel)"));
+        append(&mut app, NodeId::new(), checkpoint(), Some(23_456));
+        app.update(Update::Run(None));
+        assert!(screen(&mut app).contains("[compaction] (23s)"));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(app.start_compaction("", &tx));
+        let Action::Compact(request) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        at(&mut app, 153);
+        assert!(screen(&mut app).contains("Compacting context (1m 13s)... (escape to cancel)"));
+        append(&mut app, request.summary_node_id, checkpoint(), None);
+        app.update_compaction(request.id, SummaryUpdate::Finished("Context compacted"));
+        at(&mut app, 400);
+        let done = screen(&mut app);
+        assert!(done.contains("[compaction] (1m 13s)"), "{done}");
+        assert!(done.contains("[compaction] (23s)"), "{done}");
+    }
+}

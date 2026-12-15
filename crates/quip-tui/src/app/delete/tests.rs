@@ -893,6 +893,7 @@ fn an_unnamed_chat_is_named_by_its_first_prompt() {
         session: Box::new(session.clone()),
         branch: branch.clone(),
         nodes: vec![ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: session.id,
             branch_id: branch.id,
@@ -923,6 +924,7 @@ fn a_skill_commands_chat_has_the_same_name_with_or_without_its_picker_row() {
         session: Box::new(session.clone()),
         branch: branch.clone(),
         nodes: vec![ConversationNode {
+            step_ms: None,
             id: NodeId::new(),
             session_id: session.id,
             branch_id: branch.id,

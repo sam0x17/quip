@@ -450,6 +450,44 @@ fn one_live_owner_and_fencing_protect_the_branch() {
 }
 
 #[test]
+fn replay_keeps_the_original_step_duration_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("timing.db");
+    let mut store = Store::open(&path).unwrap();
+    let chat = create(&mut store, None, "timers");
+    let branch = chat.active_branch;
+    let old = append(&mut store, &chat, branch, "legacy", None);
+    assert!(serde_json::to_value(&old).unwrap().get("step_ms").is_none());
+    for duration in [0, 56_780] {
+        let mut request = CommandRequest::new(Command::AppendNode {
+            session_id: chat.id,
+            branch_id: branch,
+            expected_revision: store.get_branch(branch).unwrap().context_revision,
+            id: NodeId::new(),
+            payload: NodePayload::Message(Message::text(Role::Assistant, "done")),
+            lease: None,
+            consume_mail: None,
+        });
+        request.step_ms = Some(duration);
+        let first = store.execute(&request, 2000).unwrap();
+        drop(store);
+        store = Store::open(&path).unwrap();
+        request.step_ms = Some(999);
+        let replay = store.execute_with_disposition(&request, 3000).unwrap();
+        assert_eq!(replay.disposition, CommandDisposition::Replayed);
+        assert_eq!(replay.outcome, first);
+    }
+    let times: Vec<_> = store
+        .read_branch(branch, None, 10)
+        .unwrap()
+        .iter()
+        .map(|node| node.step_ms)
+        .collect();
+    // Branch pages run from the head toward the root.
+    assert_eq!(times, [Some(56_780), Some(0), None]);
+}
+
+#[test]
 fn execution_time_tracks_the_current_attempt_across_wait_and_reattach() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attempt.db");
@@ -1165,6 +1203,7 @@ fn schema_rejects_audit_rewrites_and_forward_tree_links() {
     assert!(db.execute("DELETE FROM events", []).is_err());
     assert!(db.execute("UPDATE nodes SET parent_id = id", []).is_err());
     let forward = ConversationNode {
+        step_ms: None,
         id: NodeId::new(),
         session_id: session.id,
         branch_id: session.active_branch,
@@ -1202,7 +1241,7 @@ fn only_a_receipted_pre_write_mismatch_recovers_without_replaying_an_edit() {
         json!({"path":"sample","edits":json!([replacement]).to_string()}),
         json!({"path":"sample","oldText":"stale","newText":"updated"}),
     ] {
-        check_edit_recovery("edit", REASON, true, true, arguments);
+        check_refusal_recovery("edit", REASON, true, true, arguments);
     }
     for (name, reason, exact_receipt, recover) in [
         ("edit", REASON, true, true),
@@ -1222,7 +1261,7 @@ fn only_a_receipted_pre_write_mismatch_recovers_without_replaying_an_edit() {
             false,
         ),
     ] {
-        check_edit_recovery(
+        check_refusal_recovery(
             name,
             reason,
             exact_receipt,
@@ -1232,7 +1271,7 @@ fn only_a_receipted_pre_write_mismatch_recovers_without_replaying_an_edit() {
     }
 }
 
-fn check_edit_recovery(
+fn check_refusal_recovery(
     name: &str,
     reason: &str,
     exact_receipt: bool,
@@ -1252,7 +1291,11 @@ fn check_edit_recovery(
             name: name.into(),
             call_id: "old".into(),
             arguments,
-            effect: EffectKind::Mutating,
+            effect: if name == "bash" {
+                EffectKind::Unknown
+            } else {
+                EffectKind::Mutating
+            },
         },
     );
     execute(&mut store, Command::StartTool { lease, id });
@@ -1284,7 +1327,12 @@ fn check_edit_recovery(
         assert_eq!(tool.state, ToolState::Settled);
         let result = tool.outcome.unwrap();
         assert!(result.is_error);
-        assert!(format!("{result:?}").contains("Use read"));
+        let guidance = if name == "bash" {
+            "did not run"
+        } else {
+            "Use read"
+        };
+        assert!(format!("{result:?}").contains(guidance));
     } else {
         assert_eq!(tool.state, ToolState::OutcomeUnknown);
         assert!(tool.outcome.is_none());
@@ -1297,4 +1345,134 @@ fn check_edit_recovery(
         store.execute(&CommandRequest::new(resume), 3333).is_ok(),
         recover
     );
+}
+
+const TIMEOUT_REFUSAL: &str =
+    "invalid tool input: timeout must be positive and at most 120 seconds";
+
+#[test]
+fn shell_timeout_recovery_requires_the_exact_refusal_and_native_arguments() {
+    let args = json!({"command":"echo sample", "timeout":300});
+    check_refusal_recovery("bash", TIMEOUT_REFUSAL, true, true, args.clone());
+    check_refusal_recovery("bash", TIMEOUT_REFUSAL, false, false, args.clone());
+    check_refusal_recovery("edit", TIMEOUT_REFUSAL, true, false, args.clone());
+    check_refusal_recovery(
+        "bash",
+        "invalid tool input: timeout must be positive and at most 60 seconds",
+        true,
+        false,
+        args,
+    );
+    for args in [
+        json!({"timeout":300}),
+        json!({"command":"echo sample"}),
+        json!({"command":"echo sample","timeout":"300"}),
+        json!({"command":"echo sample","timeout":300,"unexpected":true}),
+        json!({"command":"echo sample","timeout":0}),
+        json!({"command":"echo sample","timeout":120}),
+        json!({"command":"echo sample","timeout":120.0000000001}),
+        json!({"command":"echo sample","timeout":1e100}),
+    ] {
+        check_refusal_recovery("bash", TIMEOUT_REFUSAL, true, false, args);
+    }
+}
+
+#[test]
+fn shell_timeout_refusal_cannot_erase_another_effect_or_saved_output() {
+    enum Evidence {
+        Process,
+        Sibling,
+        Ephemeral,
+        Output,
+    }
+    for evidence in [
+        Evidence::Process,
+        Evidence::Sibling,
+        Evidence::Ephemeral,
+        Evidence::Output,
+    ] {
+        let mut store = Store::in_memory().unwrap();
+        let chat = create(&mut store, None, "timeout");
+        let run = begin(&mut store, &chat);
+        let lease = run.lease();
+        let id = ToolInvocationId::new();
+        execute(
+            &mut store,
+            Command::PrepareTool {
+                lease,
+                id,
+                name: "bash".into(),
+                call_id: "shell".into(),
+                arguments: json!({"command":"echo sample","timeout":300}),
+                effect: EffectKind::Unknown,
+            },
+        );
+        execute(&mut store, Command::StartTool { lease, id });
+        match evidence {
+            Evidence::Process => {
+                execute(
+                    &mut store,
+                    Command::BindToolProcess {
+                        lease,
+                        id,
+                        process: ProcessIdentity {
+                            pid: 123,
+                            start_identity: "start".into(),
+                            boot_identity: "boot".into(),
+                            process_group: None,
+                        },
+                    },
+                );
+            }
+            Evidence::Sibling => {
+                let sibling = prepare(&mut store, &run, "another");
+                execute(
+                    &mut store,
+                    Command::StartTool {
+                        lease,
+                        id: sibling.id,
+                    },
+                );
+            }
+            Evidence::Ephemeral => {
+                assert!(store.start_ephemeral_effect(run.id, id).unwrap());
+            }
+            Evidence::Output => {
+                execute(
+                    &mut store,
+                    Command::AppendNode {
+                        session_id: chat.id,
+                        branch_id: chat.active_branch,
+                        expected_revision: 0,
+                        id: NodeId::new(),
+                        payload: NodePayload::InterruptedAssistant {
+                            run_id: run.id,
+                            content: vec![ContentBlock::text("Observed output.")],
+                            model: None,
+                            usage: None,
+                            reason: "tool result unavailable".into(),
+                            partial_response: json!({"kind":"tool_uncertainty","tool_id":id}),
+                            failure: None,
+                        },
+                        lease: Some(lease),
+                        consume_mail: None,
+                    },
+                );
+            }
+        }
+        execute(
+            &mut store,
+            Command::MarkToolUncertain {
+                lease,
+                id,
+                reason: TIMEOUT_REFUSAL.into(),
+            },
+        );
+        let tools = store.list_run_tools(run.id, None, 10).unwrap();
+        let sequence = store.last_event_sequence().unwrap();
+        store.recover_interrupted(1234).unwrap();
+        assert_eq!(store.list_run_tools(run.id, None, 10).unwrap(), tools);
+        assert_eq!(store.last_event_sequence().unwrap(), sequence);
+        assert!(store.session_has_unknown_tool_effects(chat.id).unwrap());
+    }
 }

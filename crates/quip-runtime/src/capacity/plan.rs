@@ -18,6 +18,7 @@
 
 pub mod fallback;
 pub mod instances;
+mod linux;
 pub mod memory;
 pub mod quantization;
 mod report;
@@ -32,8 +33,9 @@ pub(crate) use fallback::{automatic_window, mac_default};
 pub use instances::{
     INSTANCE_CONTEXT_FLOOR, InstanceCost, InstancePlan, MacInstanceInputs,
     QWEN4_MAC_INSTANCE_ESTIMATE, instance_context, mac_budget, plan_linux_instances,
-    plan_mac_instances,
+    plan_linux_instances_for, plan_mac_instances,
 };
+pub use linux::{LinuxLayout, Q8Estimate, SplitEstimate};
 pub use memory::{
     MemoryModeCost, QWEN4_SSD_PLE_ESTIMATE, SSD_PLE_SLOWDOWN_PERCENT, memory_mode_costs,
     ssd_ple_suggestion,
@@ -47,7 +49,7 @@ pub use report::{
 };
 pub use split::{
     DeviceShare, GpuHolding, LayerLayout, PIPELINE_MODE, PipelineMode,
-    SPLIT_DRIVER_ALLOWANCE_BYTES, SplitDevice, SplitPlan, plan_split,
+    SPLIT_DRIVER_ALLOWANCE_BYTES, SplitDevice, SplitPlan, plan_split, plan_split_for,
 };
 pub use vram::{
     DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,

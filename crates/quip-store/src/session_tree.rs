@@ -391,6 +391,7 @@ fn copy_path(
         }) = labels.remove(&id)
         {
             let node = ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id: target,
                 branch_id,

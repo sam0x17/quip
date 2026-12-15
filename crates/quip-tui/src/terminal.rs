@@ -31,6 +31,7 @@ use unicode_width::UnicodeWidthStr;
 #[cfg(test)]
 pub(crate) mod model;
 mod synchronized;
+mod title;
 
 /// How a copy reached the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +105,7 @@ pub(crate) struct TerminalGuard {
     inline: Inline,
     keyboard: bool,
     active: bool,
+    title: title::Title,
 }
 
 /// How regular mode brings the terminal from the last document it printed to
@@ -480,12 +482,17 @@ impl TerminalGuard {
                 inline: Inline::default(),
                 keyboard,
                 active: true,
+                title: title::Title::default(),
             }),
             Err(error) => {
                 let _ = restore(mode, &mut keyboard);
                 Err(error.into())
             }
         }
+    }
+
+    pub(crate) fn set_title(&mut self, text: String) -> io::Result<()> {
+        self.title.set(&mut io::stdout().lock(), text)
     }
 
     pub fn activate_fullscreen(&mut self) -> Result<(), TuiError> {
@@ -626,6 +633,7 @@ impl TerminalGuard {
         } else {
             (lines, links, images)
         };
+        self.title.restore(&mut io::stdout().lock())?;
         let result = restore(self.mode, &mut self.keyboard);
         self.active = result.is_err();
         result?;
@@ -640,6 +648,7 @@ impl TerminalGuard {
             let size = self.terminal.size()?;
             self.draw_inline(size.width, size.height, Vec::new())?;
         }
+        self.title.restore(&mut io::stdout().lock())?;
         restore(self.mode, &mut self.keyboard)?;
         self.active = false;
         Ok(())
@@ -940,6 +949,7 @@ fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if self.active {
+            let _ = self.title.restore(&mut io::stdout().lock());
             let _ = restore(self.mode, &mut self.keyboard);
         }
     }

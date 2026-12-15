@@ -1734,6 +1734,7 @@ impl Executor {
                     steering_checked = true;
                     continue 'request;
                 };
+                progress.end_generation();
                 if let Some(pool) = pool {
                     match &mut generation {
                         Generation::Complete(_) => pool.end(None),
@@ -1778,7 +1779,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (partial, provider.model()),
+                            (partial, provider.model(), progress.thinking_ms()),
                             &error.to_string(),
                             Some(attempt_failure(error, None)),
                             false,
@@ -1862,8 +1863,13 @@ impl Executor {
                         .await?;
                         return self.block(lease, error.to_string()).await;
                     }
-                    self.append(lease, &loaded.branch, NodePayload::Message(message))
-                        .await?;
+                    self.append_timed(
+                        lease,
+                        &loaded.branch,
+                        NodePayload::Message(message),
+                        progress.thinking_ms(),
+                    )
+                    .await?;
                     if retry.live {
                         self.command(Command::RecordModelRetry {
                             lease,
@@ -1904,7 +1910,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (&partial, provider.model()),
+                            (&partial, provider.model(), progress.thinking_ms()),
                             &reason,
                             None,
                             false,
@@ -1935,7 +1941,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (&partial, provider.model()),
+                            (&partial, provider.model(), progress.thinking_ms()),
                             &reason,
                             Some(attempt_failure(&error, None)),
                             true,
@@ -1991,7 +1997,7 @@ impl Executor {
                         self.persist_partial(
                             lease,
                             &mut loaded.branch,
-                            (partial, provider.model()),
+                            (partial, provider.model(), progress.thinking_ms()),
                             &failure.reason,
                             Some(attempt_failure(&failure.error, None)),
                             false,
@@ -2018,7 +2024,7 @@ impl Executor {
                 self.persist_partial(
                     lease,
                     &mut loaded.branch,
-                    (partial, provider.model()),
+                    (partial, provider.model(), progress.thinking_ms()),
                     &failure.reason,
                     Some(attempt_failure(&failure.error, retry_attempt)),
                     false,

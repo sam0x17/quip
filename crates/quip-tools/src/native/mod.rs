@@ -96,6 +96,7 @@ pub struct ToolLimits {
     pub max_search_bytes: u64,
     pub max_search_path_bytes: usize,
     pub max_line_bytes: usize,
+    /// Budget for bounded tools and shell startup. Shell execution has its own optional timeout.
     pub max_execution_time: Duration,
 }
 
@@ -256,8 +257,15 @@ impl NativeTools {
         context: &ToolContext,
         cancellation: Cancellation,
     ) -> Result<ToolResult, ToolError> {
-        context.validate()?;
-        check_cancelled(&cancellation)?;
+        context.validate().map_err(|error| match name {
+            "bash" => shell::preflight_error(error),
+            _ => error,
+        })?;
+        // bash checks cancellation at admission and records a refusal if
+        // the model's command could not yet have run.
+        if name != "bash" {
+            check_cancelled(&cancellation)?;
+        }
         match name {
             "read" => files::read(parse(arguments)?, context, &cancellation),
             "write" | "edit" => {
@@ -278,7 +286,7 @@ impl NativeTools {
             }
             "bash" => {
                 shell::bash(
-                    parse(arguments)?,
+                    parse(arguments).map_err(shell::preflight_error)?,
                     context,
                     cancellation,
                     shell::Shell::Agent {
@@ -324,7 +332,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Timeout is in seconds.",
+            "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Optional timeout in seconds. Omit it to wait for completion.",
             json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0}}),
             vec!["command"],
         ),

@@ -165,6 +165,7 @@ mod tests {
     fn stdout_guard(mode: crate::TerminalMode) -> super::super::TerminalGuard {
         use ratatui::{TerminalOptions, Viewport, layout::Rect};
         super::super::TerminalGuard {
+            title: Default::default(),
             terminal: Terminal::with_options(
                 CrosstermBackend::new(io::stdout()),
                 TerminalOptions {

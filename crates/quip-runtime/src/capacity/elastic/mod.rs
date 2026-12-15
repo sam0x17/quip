@@ -4,7 +4,7 @@
 
 use super::{
     CapacityProfile, digest,
-    plan::{self, GRANULARITY, MINIMUM_CONTEXT},
+    plan::{self, GRANULARITY, LinuxLayout, MINIMUM_CONTEXT},
 };
 use crate::engine::pool::{self, MacCopy};
 use quip_types::FULL_CONTEXT_TOKENS;
@@ -167,6 +167,14 @@ impl CapacityPlan {
                 &self.digest(profile),
                 &gpu.device_uuid,
             ]),
+            MemoryBudget::Split(devices) => {
+                let ids: Vec<_> = devices.iter().map(|device| &device.device_uuid).collect();
+                digest(&[
+                    "split-validation-v1",
+                    &self.digest(profile),
+                    &serde_json::to_string(&ids).expect("device IDs serialize"),
+                ])
+            }
             MemoryBudget::Mac(_) => self.digest(profile),
         }
     }
@@ -215,6 +223,8 @@ pub struct GpuMemory {
     pub available: u64,
     pub intercept: u64,
     pub per_sequence: u64,
+    /// Full-pool KV bytes per token on this card, including any
+    /// conversion workspace that also scales with the entire pool.
     pub kv_per_token: u64,
     pub compute_per_token: u64,
     pub compute_per_sequence_token: u64,
@@ -233,6 +243,8 @@ pub struct MacMemory {
 pub enum MemoryBudget {
     Mac(MacMemory),
     Gpu(GpuMemory),
+    /// Per-device measurements of one layer split, in CUDA order.
+    Split(Vec<GpuMemory>),
 }
 
 #[derive(Clone, Debug)]
@@ -250,69 +262,67 @@ pub struct Evaluation {
     pub admission: pool::Plan,
 }
 
-fn gpu(copy: &CopySpec, memory: &GpuMemory) -> Result<Evaluation, String> {
+impl GpuMemory {
+    fn free(&self, shape: LinuxLayout, tokens: u64) -> u64 {
+        let n = u64::from(shape.sequences());
+        self.available
+            .saturating_sub(self.intercept)
+            .saturating_sub(self.creep)
+            .saturating_sub(n.saturating_mul(self.per_sequence))
+            .saturating_sub(tokens.saturating_mul(self.kv_per_token))
+            .saturating_sub(
+                shape.compute_window(tokens).saturating_mul(
+                    self.compute_per_token
+                        .saturating_add(n.saturating_mul(self.compute_per_sequence_token)),
+                ),
+            )
+    }
+}
+
+fn gpu(copy: &CopySpec, devices: &[GpuMemory]) -> Result<Evaluation, String> {
     if copy.memory != Memory::SsdPle
-        || copy.kv_cache != memory.kv_cache
         || copy.sequences != copy.staged_sequences
-        || memory.device_uuid.trim().is_empty()
+        || devices.is_empty()
         || copy
             .devices
             .as_ref()
-            .is_some_and(|gpus| gpus.len() != 1 || gpus[0] != memory.device_uuid)
+            .is_some_and(|pin| !pin.iter().eq(devices.iter().map(|gpu| &gpu.device_uuid)))
     {
-        return Err("the selected layout needs matching single-GPU measurements".into());
+        return Err("the selected layout needs measurements in the same GPU order".into());
     }
+    let shape = LinuxLayout::new(copy.sequences, copy.layout, copy.kv_cache)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pools = Vec::with_capacity(devices.len());
+    for gpu in devices {
+        let id = &gpu.device_uuid;
+        if id.trim().is_empty()
+            || id.trim() != id.as_str()
+            || !seen.insert(id.to_ascii_lowercase())
+            || copy.kv_cache != gpu.kv_cache
+            || gpu.kv_per_token == 0
+        {
+            return Err("each selected GPU needs its own matching KV measurements".into());
+        }
+        let pool = shape
+            .largest_pool(FULL_CONTEXT_TOKENS, copy.pool_tokens, |tokens| {
+                gpu.free(shape, tokens) >= shape.reserve()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "GPU {id} cannot keep {MINIMUM_CONTEXT} tokens per sequence and {} MiB free",
+                    shape.reserve() / MIB
+                )
+            })?;
+        pools.push(pool);
+    }
+    let tokens = *pools.iter().min().expect("at least one GPU");
     let n = u64::from(copy.sequences);
-    let minimum = if n == 1 { 1024 } else { 1088 } * MIB;
-    let free = |tokens: u64| {
-        let window = match copy.layout {
-            Layout::Shared => tokens,
-            Layout::Fixed => tokens / n,
-        };
-        memory
-            .available
-            .saturating_sub(memory.intercept)
-            .saturating_sub(memory.creep)
-            .saturating_sub(n.saturating_mul(memory.per_sequence))
-            .saturating_sub(tokens.saturating_mul(memory.kv_per_token))
-            .saturating_sub(
-                window.saturating_mul(
-                    memory
-                        .compute_per_token
-                        .saturating_add(n.saturating_mul(memory.compute_per_sequence_token)),
-                ),
-            )
-    };
-    if memory.kv_per_token == 0 {
-        return Err("the KV memory cost is missing".into());
-    }
-    let ceiling = if copy.layout == Layout::Fixed {
-        n * FULL_CONTEXT_TOKENS
-    } else {
-        FULL_CONTEXT_TOKENS
-    };
-    let limit = copy.pool_tokens.unwrap_or(ceiling).min(ceiling);
-    let mut tokens = plan::largest_context(limit, |tokens| free(tokens) >= minimum)
-        .ok_or_else(|| format!("the GPU cannot retain {} MiB after loading", minimum / MIB))?;
+    let margin = shape.margin();
     let (layout, single) = match copy.layout {
-        Layout::Fixed => {
-            while tokens > 0 && !tokens.is_multiple_of(256 * n) {
-                tokens -= GRANULARITY;
-            }
-            (pool::Layout::Fixed, tokens / n)
-        }
-        Layout::Shared => {
-            let margin = if n == 1 { 0 } else { 1024 + 256 * n };
-            (
-                pool::Layout::Unified { margin },
-                tokens.saturating_sub(margin),
-            )
-        }
+        Layout::Fixed => (pool::Layout::Fixed, tokens / n),
+        Layout::Shared => (pool::Layout::Unified { margin }, tokens - margin),
     };
-    let each = match copy.layout {
-        Layout::Shared => single / n,
-        Layout::Fixed => single,
-    };
+    let each = (tokens - margin) / n;
     Ok(Evaluation {
         pool_tokens: tokens,
         largest_single: single,
@@ -320,9 +330,12 @@ fn gpu(copy: &CopySpec, memory: &GpuMemory) -> Result<Evaluation, String> {
         window_each: each,
         agent_sequences: copy.sequences,
         child_window: (each / 1024) * 1024,
-        free_mib: Some(free(tokens) / MIB),
+        free_mib: devices
+            .iter()
+            .map(|gpu| gpu.free(shape, tokens) / MIB)
+            .min(),
         admission: pool::Plan::Llama {
-            devices: vec![tokens],
+            devices: pools,
             sequences: n as usize,
             layout,
             host_cache: false,
@@ -426,8 +439,15 @@ pub fn evaluate(plan: &CapacityPlan, memory: &MemoryBudget) -> Result<Evaluation
     plan.check()?;
     let mut result = match memory {
         MemoryBudget::Mac(memory) => mac(plan, memory)?,
-        MemoryBudget::Gpu(memory) if plan.copies.len() == 1 => gpu(&plan.copies[0], memory)?,
-        MemoryBudget::Gpu(_) => return Err("a single GPU supports one managed copy".into()),
+        MemoryBudget::Gpu(memory) if plan.copies.len() == 1 => {
+            gpu(&plan.copies[0], std::slice::from_ref(memory))?
+        }
+        MemoryBudget::Split(devices) if devices.len() >= 2 && plan.copies.len() == 1 => {
+            gpu(&plan.copies[0], devices)?
+        }
+        MemoryBudget::Gpu(_) | MemoryBudget::Split(_) => {
+            return Err("a Linux plan needs one copy and a split needs at least two GPUs".into());
+        }
     };
     if result.window_each < MINIMUM_CONTEXT {
         return Err(format!(

@@ -37,6 +37,7 @@ fn turn_request(session: &Session, revision: Revision) -> CommandRequest {
         expected_revision: revision,
         user_node_id: NodeId::new(),
         message: Message::text(Role::User, "run the synthetic task"),
+        from_queue: None,
         supersede: None,
     })
 }

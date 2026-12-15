@@ -1400,6 +1400,7 @@ mod tests {
             expected_revision: 1,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "start over"),
+            from_queue: None,
             supersede: Some(paused.lease()),
         });
         let CommandResult::Run(replacing) = store.execute(&supersede, 1).unwrap().result else {

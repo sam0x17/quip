@@ -1,22 +1,33 @@
 use super::{Action, App};
 use crate::{network::SummaryUpdate, transcript::safe_text};
 use quip_types::{CommandId, CompactionRequest, MAX_COMPACTION_INSTRUCTIONS_BYTES, NodeId};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub(super) struct State {
     id: CommandId,
+    node: NodeId,
+    started: Duration,
     reconnecting: bool,
     cancelling: bool,
 }
 
 impl State {
-    pub(super) fn progress(&self, hints: &crate::keymap::Hints) -> String {
+    pub(super) fn finished(&self, node: NodeId, now: Duration) -> Option<Duration> {
+        (node == self.node).then(|| now.saturating_sub(self.started))
+    }
+
+    pub(super) fn progress(&self, hints: &crate::keymap::Hints, now: Duration) -> String {
+        let label = crate::transcript::timed_label(
+            "Compacting context",
+            Some(now.saturating_sub(self.started)),
+        );
         let cancel = || hints.instruction(crate::keymap::Action::AppInterrupt, "cancel");
         match (self.reconnecting, self.cancelling) {
             (true, true) => "Reconnecting to cancel compaction...".into(),
             (true, false) => format!("Reconnecting to compaction...{}", cancel()),
             (false, true) => "Cancelling compaction...".into(),
-            (false, false) => format!("Compacting context...{}", cancel()),
+            (false, false) => format!("{label}{}", cancel()),
         }
     }
 }
@@ -58,11 +69,14 @@ impl App {
             instructions: (!instructions.is_empty()).then(|| instructions.to_owned()),
         };
         let id = request.id;
+        let node = request.summary_node_id;
         if !self.send(actions, Action::Compact(request)) {
             return false;
         }
         self.compaction = Some(State {
             id,
+            node,
+            started: self.clock.since(self.started),
             reconnecting: false,
             cancelling: false,
         });

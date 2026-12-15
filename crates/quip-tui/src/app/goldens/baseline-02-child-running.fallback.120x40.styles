@@ -8,6 +8,7 @@ cursor hidden
 7 0..120 dim italic
 10 1..2 bold
 10 3..65 bold
+10 65..72 dim
 12 1..23 dim
 12 24..41 dim
 13 1..14 dim

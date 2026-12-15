@@ -254,6 +254,7 @@ mod tests {
         let branch = app.branch.clone().unwrap();
         for index in 0..30 {
             app.transcript.append(&ConversationNode {
+                step_ms: None,
                 id: NodeId::new(),
                 session_id: session.id,
                 branch_id: branch.id,
