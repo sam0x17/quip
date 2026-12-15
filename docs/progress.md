@@ -4,6 +4,12 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+During an update, terminals show a spinner and a time-based build
+estimate. A second `quip update` shares the first build's clock.
+The bar starts with ten minutes and learns from up to eight verified
+builds per installation type. If a build takes longer, the display
+keeps counting elapsed time. Redirected output stays free of animation.
+
 The footer follows Git branch changes made in other terminals. In a
 Linux terminal test, eight switches appeared in 220–385 ms without
 keyboard input. The client wrote no terminal bytes during the following
@@ -28,8 +34,10 @@ The scheduler now prefers the last free slot that served a returning
 chat. It checks prompt counts on the next worker observation before
 assigning a slot. An older reading cannot invalidate a newer turn's
 prefix. The tests cover return visits, eviction, delayed readings
-and failed sends. The hardware measurements above predate this routing
-change. Reuse by a returning chat still needs a hardware check.
+and failed sends. In a later private trial on the same pair, two returning chats
+reused 13,683 and 9,588 tokens on their respective slots. Each
+processed only 43 new tokens. A separate streamed tool call returned
+the requested arguments in 34 fragments without executing a tool.
 
 The performance harness checks history pages close to 2 MiB and the
 8 MiB frame limit. It rejects a duplicate report ID before writing

@@ -21,6 +21,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Draft {
     pub model_alias: Option<String>,
     pub lightpanda: Option<bool>,
+    /// The explicit Gent server’s enabled flag or the automatic discovery setting.
+    pub gent_enabled: bool,
     pub auto_update: bool,
     pub agents: AgentSettings,
     /// Configured slots on the external backend, for the automatic child limits.

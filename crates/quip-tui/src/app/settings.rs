@@ -107,6 +107,7 @@ enum MainRow {
     Interface,
     Agents,
     McpServers,
+    Gent,
     Extensions,
     AutoUpdate,
     /// `[retry] enabled`, a checkbox.
@@ -115,7 +116,7 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 28] = [
+const MAIN_ROWS: [MainRow; 29] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::Memory,
@@ -139,6 +140,7 @@ const MAIN_ROWS: [MainRow; 28] = [
     MainRow::Interface,
     MainRow::Agents,
     MainRow::McpServers,
+    MainRow::Gent,
     MainRow::Extensions,
     MainRow::AutoUpdate,
     MainRow::AutoRetry,
@@ -919,6 +921,7 @@ impl Modal {
             let toggle = match (&self.mode, self.selected) {
                 (Mode::Main, row) => match self.main_rows()[row] {
                     MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
+                    MainRow::Gent => Some(&mut self.draft.gent_enabled),
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
                     MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
                     MainRow::ClaudeSkills => Some(&mut self.draft.claude_skills),
@@ -1002,7 +1005,8 @@ impl Modal {
                 MainRow::Save => self.save(),
                 MainRow::Close => return Effect::Close,
                 // Checkboxes change above.
-                MainRow::SkillDiscovery
+                MainRow::Gent
+                | MainRow::SkillDiscovery
                 | MainRow::CodexSkills
                 | MainRow::ClaudeSkills
                 | MainRow::UserSkills
@@ -1719,6 +1723,7 @@ impl Modal {
             MainRow::Appearance => "Appearance".into(),
             MainRow::Interface => "Terminal interface".into(),
             MainRow::Agents => agents::Page::Permissions.title().into(),
+            MainRow::Gent => checkbox("Gent MCP", self.draft.gent_enabled),
             MainRow::McpServers => info::Page::McpServers.row(&self.overview),
             MainRow::Extensions => info::Page::Extensions.row(&self.overview),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
@@ -2233,6 +2238,7 @@ impl Draft {
         refresh!(
             model_alias,
             lightpanda,
+            gent_enabled,
             auto_update,
             external_inference_slots,
             gpus,
@@ -2870,6 +2876,7 @@ mod tests {
         let host = Host {
             initial: Draft {
                 model_alias: Some("local-qwen4".into()),
+                gent_enabled: true,
                 system_prompt: "one\tline".into(),
                 skills_enabled: true,
                 codex_skills: true,
@@ -3178,6 +3185,16 @@ mod tests {
         assert!(modal.draft.claude_skills && modal.draft.skills_enabled);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+    }
+
+    #[test]
+    fn gent_can_be_toggled_with_enter_and_space() {
+        let (_, mut modal) = fixture(false);
+        select_row(&mut modal, MainRow::Gent);
+        assert_eq!(option(&modal, MainRow::Gent), "[ ]  Gent MCP");
+        assert!(!modal.draft.gent_enabled);
+        modal.key(key(KeyCode::Char(' ')));
+        assert!(modal.draft.gent_enabled);
     }
 
     #[test]
@@ -4579,6 +4596,7 @@ mod tests {
                 "Terminal interface",
                 "Agent permissions and coordination",
                 "MCP servers: 1 of 2 enabled",
+                "[✔]  Gent MCP",
                 "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
                 "[ ]  Automatic model retry",

@@ -103,6 +103,8 @@ cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip se
 
 The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
+Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
+
 ## Quick start
 
 ```sh

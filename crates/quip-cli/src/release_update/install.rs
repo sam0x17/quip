@@ -12,7 +12,11 @@ use super::{
     cache::{InstallLock, Store},
     fetch_detached, index,
 };
-use crate::update_cli::progress::{Progress, Session};
+use crate::update_cli::{
+    activity::Phase,
+    progress::{Progress, Session},
+    timing::{self, BuildKind},
+};
 use crate::{
     cargo_install::{self, CargoInstall, PACKAGE},
     source_update, update_cli,
@@ -441,14 +445,19 @@ impl Update<'_> {
         if interrupts.take_pending() {
             return Err(Failure::Cancelled);
         }
-        match self
-            .cargo(Pass::Build, &root, build.path(), interrupts)
+        let elapsed = match self
+            .progress
+            .build(
+                self.request.paths,
+                BuildKind::Release,
+                self.cargo(Pass::Build, &root, build.path(), interrupts),
+            )
             .await
         {
-            Ok(()) => {}
+            Ok(((), elapsed)) => elapsed,
             Err(Step::Interrupted) => return Err(Failure::Cancelled),
             Err(step) => return Err(self.unchanged(step.describe())),
-        }
+        };
         self.recorded(&root)
             .map_err(|reason| self.unchanged(reason))?;
         let candidate = root.join("bin/quip");
@@ -464,6 +473,7 @@ impl Update<'_> {
         if interrupts.take_pending() {
             return Err(Failure::Cancelled);
         }
+        timing::remember(self.request.paths, BuildKind::Release, elapsed);
         let service = match found {
             Found::Ours => {
                 Service::Switched(Box::new(self.hand_over(&candidate, interrupts).await?))
@@ -491,11 +501,15 @@ impl Update<'_> {
         // over the launcher finishes the update.
         interrupts.take_pending();
         if let Err(step) = self
-            .cargo(
-                Pass::Install,
-                &self.request.install.root,
-                build.path(),
-                interrupts,
+            .progress
+            .during(
+                Phase::Installing,
+                self.cargo(
+                    Pass::Install,
+                    &self.request.install.root,
+                    build.path(),
+                    interrupts,
+                ),
             )
             .await
         {
@@ -515,17 +529,18 @@ impl Update<'_> {
         interrupts: &mut Interrupts,
     ) -> Result<ServiceStatus, Failure> {
         let manager = self.manager(candidate.to_owned())?;
-        let mut announced = false;
+        let mut waiting = None;
         let status = activate(
             || manager.update(),
             interrupts,
             RETRY,
             || {
-                if !std::mem::replace(&mut announced, true) {
+                if waiting.is_none() {
                     self.progress.write(
                         b"Waiting for active turns to finish before restarting the Quip daemon.\n",
                     );
                     eprintln!("Press Ctrl-C to cancel the update.");
+                    waiting = Some(self.progress.start(Phase::Waiting));
                 }
             },
         )
@@ -537,6 +552,7 @@ impl Update<'_> {
                 self.version
             )),
         })?;
+        drop(waiting);
         let digest = source_update::sha256(candidate).ok();
         let active = status.executable.as_deref().and_then(generation);
         if status.pending.is_some() || active.is_none() || active != digest.as_deref() {
@@ -666,7 +682,11 @@ pub(super) async fn interactive(request: &Request<'_>, offered: &Version) -> Opt
         }
         Err(error) => return pause(&format!("Update failed: {error}")).await,
     };
-    let (installing, version) = match request.prepare(Some(offered)).await {
+    let (installing, version) = match owner
+        .progress
+        .during(Phase::Checking, request.prepare(Some(offered)))
+        .await
+    {
         Ok(Prepared::Build(installing, version)) => (installing, version),
         Ok(Prepared::Busy) => {
             owner
@@ -789,7 +809,10 @@ pub(super) async fn command(
     progress: &Progress,
 ) -> Result<Done, Box<dyn std::error::Error>> {
     let current = request.current;
-    let (installing, version) = match request.prepare(None).await? {
+    let (installing, version) = match progress
+        .during(Phase::Checking, request.prepare(None))
+        .await?
+    {
         Prepared::Build(installing, version) => (installing, version),
         Prepared::Busy => return Err("another Quip is installing an update".into()),
         Prepared::Replaced(version) => {

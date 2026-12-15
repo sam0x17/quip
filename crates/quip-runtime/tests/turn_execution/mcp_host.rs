@@ -441,6 +441,33 @@ async fn save_tools(client: &mut Client, session: &Session, flags: ToolFlags) {
     );
 }
 
+#[tokio::test]
+async fn no_mcp_keeps_attach_from_starting_gent() {
+    let fixture = Fixture::new();
+    configure(
+        &fixture,
+        vec![("gent", dumping_server(&fixture, "gent", None))],
+    );
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    save_tools(
+        &mut client,
+        &session,
+        ToolFlags {
+            no_mcp: true,
+            ..ToolFlags::default()
+        },
+    )
+    .await;
+    let shown = view(&mut client, session.id, CONNECT).await;
+    assert!(
+        matches!(&row(&shown, "gent").state, McpConnectionState::Unavailable { reason } if reason.contains("tool selection"))
+    );
+    assert!(!fixture.cwd.join("gent.env").exists());
+    daemon.stop().await;
+}
+
 /// A chat's saved tool selection that leaves out a server's tools leaves
 /// out its instructions too, while a server whose tools it keeps still
 /// explains them; one that leaves out every MCP tool has no section.

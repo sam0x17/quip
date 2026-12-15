@@ -709,6 +709,7 @@ impl Executor {
         // the turn. Only an accepted response renews this allowance.
         let mut output_retries = 0_u32;
         let mut recovering_output = options.retry_output;
+        let mut empty_reply = false;
         // The policy of the last request this execution sent, which bounds
         // the queued input a boundary delivers in one batch. Until it sends
         // one, the chat's ceiling is not known, so a resumed run's boundary
@@ -798,7 +799,9 @@ impl Executor {
                         .await;
                 }
             }
-            let guidance = recovering_output.then_some(if output_retries >= 2 {
+            let guidance = recovering_output.then_some(if empty_reply {
+                "Your last reply was empty. Continue the goal with a short answer or one tool call. Check existing results before repeating any work."
+            } else if output_retries >= 2 {
                 "Take the smallest possible next step now. Use one short tool call or give a concise answer. Avoid long analysis and large file rewrites. Check existing results before repeating work."
             } else {
                 "Your previous response reached its output limit. Work in smaller steps. Check prior results, make one small change at a time and keep each response brief."
@@ -1450,75 +1453,88 @@ impl Executor {
                     }
                 }
                 let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
-                let request =
-                    match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
-                        Ok(request) => request,
-                        Err(error) => {
-                            drop(prepare_span);
-                            if matches!(error, bridge::BridgeError::Limit(_))
-                                && !full_context
-                                && !retry.recovered_capacity
+                let continuation = (goal_attempt && loaded.projection.messages.last()
+                    .is_some_and(|m| m.role == Role::Assistant)).then_some(
+                    "[Quip] This goal is still active. Continue from the latest conversation. Follow the goal instructions and correct any rejected completion report before finishing."
+                );
+                let request = match bridge::prepare_turn_request(
+                    &loaded.projection,
+                    0,
+                    &self.blobs,
+                    &options,
+                    continuation,
+                ) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        drop(prepare_span);
+                        if matches!(error, bridge::BridgeError::Limit(_))
+                            && !full_context
+                            && !retry.recovered_capacity
+                        {
+                            if !policy.automatic() {
+                                drop(permit);
+                                // Compaction is the advice only where it
+                                // would remove the excess; a newest
+                                // message over the limit blocks with the
+                                // limit, as it does after compaction.
+                                let reason = if self.compaction_clears_limit(
+                                    loaded,
+                                    policy,
+                                    &costs,
+                                    (estimator, &options),
+                                ) {
+                                    AUTO_COMPACTION_OFF_REASON.to_owned()
+                                } else {
+                                    error.to_string()
+                                };
+                                return self.block(lease, reason).await;
+                            }
+                            progress.phase(TurnPhase::Compacting);
+                            match self
+                                .compact(
+                                    (lease, provider, estimator, &fixed, pool),
+                                    loaded,
+                                    policy,
+                                    &costs,
+                                    CompactionReason::RequestLimit,
+                                    signals,
+                                )
+                                .await
                             {
-                                if !policy.automatic() {
-                                    drop(permit);
-                                    // Compaction is the advice only where it
-                                    // would remove the excess; a newest
-                                    // message over the limit blocks with the
-                                    // limit, as it does after compaction.
-                                    let reason = if self.compaction_clears_limit(
-                                        loaded,
-                                        policy,
-                                        &costs,
-                                        (estimator, &options),
-                                    ) {
-                                        AUTO_COMPACTION_OFF_REASON.to_owned()
-                                    } else {
-                                        error.to_string()
-                                    };
-                                    return self.block(lease, reason).await;
+                                Ok(Compacted::Committed) => {
+                                    retry.recovered_capacity = true;
+                                    self.reload_context(loaded).await?;
+                                    continue;
                                 }
-                                progress.phase(TurnPhase::Compacting);
-                                match self
-                                    .compact(
-                                        (lease, provider, estimator, &fixed, pool),
-                                        loaded,
-                                        policy,
-                                        &costs,
-                                        CompactionReason::RequestLimit,
-                                        signals,
-                                    )
-                                    .await
-                                {
-                                    Ok(Compacted::Committed) => {
-                                        retry.recovered_capacity = true;
-                                        self.reload_context(loaded).await?;
-                                        continue;
+                                // Nothing to remove: the request blocks below.
+                                Ok(Compacted::Skipped) => {}
+                                Ok(Compacted::Transient(failure)) => {
+                                    break Attempt::Summary(failure);
+                                }
+                                Err(error) => {
+                                    if let Some(ticket) =
+                                        gate.and_then(InferenceGate::reassign_refused)
+                                    {
+                                        priority = Some(ticket);
+                                        continue 'request;
                                     }
-                                    // Nothing to remove: the request blocks below.
-                                    Ok(Compacted::Skipped) => {}
-                                    Ok(Compacted::Transient(failure)) => {
-                                        break Attempt::Summary(failure);
-                                    }
-                                    Err(error) => {
-                                        if let Some(ticket) =
-                                            gate.and_then(InferenceGate::reassign_refused)
-                                        {
-                                            priority = Some(ticket);
-                                            continue 'request;
-                                        }
-                                        drop(permit);
-                                        return self
-                                            .compaction_failure(lease, error, &cancellation)
-                                            .await;
-                                    }
+                                    drop(permit);
+                                    return self
+                                        .compaction_failure(lease, error, &cancellation)
+                                        .await;
                                 }
                             }
-                            drop(permit);
-                            return self.block(lease, error.to_string()).await;
                         }
-                    };
+                        drop(permit);
+                        return self.block(lease, error.to_string()).await;
+                    }
+                };
                 let estimate = estimator.request_tokens(&loaded.projection, &costs);
-                let fallback = estimate.tokens;
+                let fallback = estimate
+                    .tokens
+                    .saturating_add(continuation.map_or(0, |note| {
+                        estimator.message_tokens(&Message::text(Role::User, note))
+                    }));
                 prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
                 prepare_span.finish();
                 let mut input_tokens = fallback;
@@ -1899,6 +1915,27 @@ impl Executor {
                     if revoked.is_some_and(Cancellation::is_cancelled) {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                     }
+                    // An empty stop contains no executable calls. Retry only
+                    // goal work, sharing the bounded length-recovery budget.
+                    if goal_attempt
+                        && answer.is_none()
+                        && output_retries < 2
+                        && response.finish_reason == quip_models::FinishReason::Stop
+                        && response.text.trim().is_empty()
+                        && response.tool_calls.is_empty()
+                        && !response
+                            .parts
+                            .iter()
+                            .any(|part| matches!(part, quip_models::AssistantPart::ToolCall { .. }))
+                    {
+                        progress.clear_stream();
+                        output_retries += 1;
+                        empty_reply = true;
+                        recovering_output = true;
+                        retry_output = true;
+                        steering_checked = false;
+                        continue 'request;
+                    }
                     let has_tools = !response.tool_calls.is_empty();
                     let mut message =
                         match bridge::assistant_message(response, provider.model().to_owned()) {
@@ -1939,6 +1976,7 @@ impl Executor {
                     retry = RequestRetry::default();
                     output_retries = 0;
                     recovering_output = false;
+                    empty_reply = false;
                     steering_checked = false;
                     continuing = false;
                     continuation_staged = false;
@@ -2008,6 +2046,7 @@ impl Executor {
                         .await?;
                         progress.clear_stream();
                         output_retries += 1;
+                        empty_reply = false;
                         recovering_output = true;
                         retry_output = true;
                         steering_checked = false;

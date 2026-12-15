@@ -3136,6 +3136,25 @@ until it restarts, also after the settings stop naming one.
 
 ### Configured MCP servers
 
+Quip automatically offers Gent to chats with full MCP access when the daemon
+finds a trusted installation and a private Gent node. Each chat, including a
+child agent with full permissions, gets its own `gent --home <node> mcp serve
+--host quip` connection. Private chats skip the `gent` server. Discovery
+starts no process and writes no settings. The daemon checks its own
+`GENT_HOME` (default `~/.gent`) and looks for the executable in
+`$CARGO_HOME/bin` (default `~/.cargo/bin`), `~/.local/bin`, `~/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`. Its PATH orders
+these directories. A chat's PATH cannot select the executable. For other
+locations and symlinked installations, configure the server explicitly.
+
+Turn off **Gent MCP** in `/settings`, run `quip mcp disable gent`,
+or set `auto_gent = false` in `[mcp]`. The daemon checks this on next use.
+`/mcp` and `quip mcp status gent` show the discovered server.
+`quip mcp list` only lists saved definitions. An explicit
+`[mcp.servers.gent]` always wins, including one with `enabled` omitted or
+false. In that case `/settings`, `/mcp` and the CLI change the server’s
+`enabled` flag and leave `auto_gent` alone.
+
 Set up a named server in the global settings file. Stdio uses an absolute
 executable path and working directory and passes arguments directly.
 

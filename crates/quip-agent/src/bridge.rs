@@ -123,11 +123,28 @@ pub fn prepare_request_from(
     blobs: &BlobStore,
     options: &RequestOptions,
 ) -> Result<CompletionRequest, BridgeError> {
+    prepare_turn_request(projection, first, blobs, options, None)
+}
+
+/// A goal can start a new attempt with an assistant response at the end
+/// of the saved transcript. Supply the controller's next instruction only
+/// on the wire, so the model need not answer its own final message.
+pub(crate) fn prepare_turn_request(
+    projection: &NativeProjection,
+    first: usize,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+    continuation: Option<&str>,
+) -> Result<CompletionRequest, BridgeError> {
     if !projection.issues.is_empty() {
         return Err(BridgeError::UnresolvedContext(projection.issues.len()));
     }
     let conversation = projection.messages.get(first..).unwrap_or_default();
-    if conversation.len() >= options.max_messages {
+    if conversation
+        .len()
+        .saturating_add(usize::from(continuation.is_some()))
+        >= options.max_messages
+    {
         return Err(BridgeError::Limit("message count"));
     }
     let mut budget = Budget {
@@ -532,6 +549,10 @@ pub fn prepare_request_from(
             Some(RequestMessage::User { content }) => content.push(UserContent::Text(reminder)),
             _ => {}
         }
+    }
+    if let Some(instruction) = continuation {
+        budget.text(instruction.len().saturating_add(128))?;
+        messages.push(RequestMessage::user(instruction));
     }
     let mut request = CompletionRequest {
         messages,
