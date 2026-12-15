@@ -1599,8 +1599,9 @@ impl Executor {
                     .generate_until_steered(generated, &mut steering, stream, lease, policy)
                     .await?
                 else {
-                    // The new input is durable. Rebuild from that history, keeping
-                    // staged mail and retry limits until a response is accepted.
+                    // The new input is durable. Its larger prompt can need its
+                    // own compaction. Keep staged mail and the retry limits.
+                    retry.recovered_capacity = false;
                     progress.clear_stream();
                     progress.phase(TurnPhase::WaitingForModel);
                     steering_checked = true;

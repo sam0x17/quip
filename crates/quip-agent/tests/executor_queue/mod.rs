@@ -3,8 +3,9 @@
 //! policy the last request used, and one at a time before the first.
 use super::*;
 
-fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) {
+fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) -> NodeId {
     let mut store = fixture.journal.store.lock().unwrap();
+    let id = NodeId::new();
     store
         .execute(
             &CommandRequest::new(Command::QueueInput {
@@ -12,7 +13,7 @@ fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) {
                 branch_id: fixture.run.branch_id,
                 lease: fixture.run.lease(),
                 input: QueuedInput {
-                    id: NodeId::new(),
+                    id,
                     kind,
                     text: text.into(),
                     expanded: None,
@@ -22,6 +23,7 @@ fn queue(fixture: &Fixture, kind: QueuedInputKind, text: &str) {
             1_000,
         )
         .unwrap();
+    id
 }
 
 /// The user messages that end `request`, oldest first.
@@ -177,6 +179,95 @@ async fn immediate_steering_replaces_only_the_unaccepted_stream_and_never_dispat
     assert!(!requests[1].to_string().contains("abandoned.txt"));
     assert_eq!(trailing_user_texts(&requests[1]).last().unwrap(), "now");
     assert_eq!(trailing_user_texts(&requests[2]), ["later"]);
+}
+
+#[tokio::test]
+async fn immediate_steering_can_compact_the_changed_request_once() {
+    const LIMIT: u64 = 65_536;
+    for still_over in [false, true] {
+        let mut replies = vec![
+            local_count(55_000, LIMIT),
+            local_count(512, LIMIT), // Fixed prompt before the first summary.
+            answer("Original task."),
+            local_count(1_024, LIMIT),
+            Reply {
+                bytes: delta(json!({"content":"Discard this draft."}), Value::Null),
+                hold_open: true,
+                status: 200,
+            },
+            // The new input pushes the request over the window with output reserved.
+            local_count(58_000, LIMIT),
+            answer("Original task plus a chart."),
+            local_count(if still_over { 58_000 } else { 1_024 }, LIMIT),
+        ];
+        if !still_over {
+            replies.push(answer("Done."));
+        }
+        let server = FakeServer::start(replies).await;
+        let mut fixture = counted_fixture(&server, false, LIMIT);
+        let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+        fixture.executor.observer = Some(observer.clone());
+        let lease = fixture.run.lease();
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        let steer = async {
+            server.http.wait_for_replies(5).await;
+            let previews = observer.previews.lock().unwrap();
+            let preview = &previews.last().unwrap().snapshot;
+            assert_eq!(preview.phase, TurnPhase::Generating);
+            let input_id = queue(&fixture, QueuedInputKind::Steering, "Add a chart.");
+            send.try_send(SteeringRequest {
+                lease,
+                stream_id: preview.stream_id.clone(),
+                input_id,
+            })
+            .unwrap();
+            input_id
+        };
+        let options = quip_agent::executor::RunOptions {
+            steering: Some(receive),
+            ..Default::default()
+        };
+        let (outcome, id) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                fixture
+                    .executor
+                    .execute_with(lease, Cancellation::new(), options),
+                steer
+            )
+        })
+        .await
+        .unwrap();
+        let outcome = outcome.unwrap();
+        if still_over {
+            assert!(matches!(
+                outcome,
+                TurnOutcome::Blocked { reason } if reason.contains("exceeds model capacity")
+            ));
+        } else {
+            assert_eq!(outcome, TurnOutcome::Completed);
+        }
+        let history = fixture.history();
+        assert_eq!(history.iter().filter(|node| node.id == id).count(), 1);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|node| matches!(node.payload, NodePayload::Compaction { .. }))
+                .count(),
+            2
+        );
+        let requests = server.finish().await;
+        let summary = requests[6]["messages"].to_string();
+        assert!(summary.contains("Original task."));
+        assert_eq!(summary.matches("Add a chart.").count(), 1);
+        assert!(!summary.contains("Discard this draft."));
+        if !still_over {
+            assert!(
+                requests[8]["messages"]
+                    .to_string()
+                    .contains("Original task plus a chart.")
+            );
+        }
+    }
 }
 
 /// Steering queued during a turn arrives together after its tool group, each

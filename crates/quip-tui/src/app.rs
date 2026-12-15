@@ -2834,7 +2834,7 @@ impl App {
                 }
                 self.pending = true;
                 self.input.goal_pause = Some(interrupt::GoalPause::Starting { pause: false });
-                self.status = "Resuming goal…".into();
+                self.status = "Resuming…".into();
             }
             "/run-resume" => {
                 if let Some(run) = self.run.clone().filter(|run| {

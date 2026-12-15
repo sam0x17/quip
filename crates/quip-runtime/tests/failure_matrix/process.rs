@@ -126,7 +126,7 @@ async fn restart_reports_a_reused_pid_for_a_bound_workspace_and_never_signals_it
     let mut config = ExecutionConfig::qwen(
         &provider.endpoint(),
         "fixture",
-        "/bin/false".into(),
+        std::env::current_exe().unwrap(),
         65_536,
         4096,
     )
