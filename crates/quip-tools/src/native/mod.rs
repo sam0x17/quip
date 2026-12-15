@@ -205,6 +205,7 @@ impl ToolContext {
 /// Reuse one instance across sessions to serialize native file replacements.
 #[derive(Default)]
 pub struct NativeTools {
+    guard_model_shells: bool,
     file_mutations: Mutex<()>,
     git_mutations: tokio::sync::Mutex<()>,
 }
@@ -212,6 +213,14 @@ pub struct NativeTools {
 impl NativeTools {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Use an exec helper that also implements `__shell-guard`. A
+    /// foreground model command stops with the daemon until a job host
+    /// explicitly accepts it for reattachment.
+    pub fn with_shell_guard(mut self) -> Self {
+        self.guard_model_shells = true;
+        self
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {
@@ -233,7 +242,7 @@ impl NativeTools {
             },
             context,
             cancellation,
-            true,
+            shell::Shell::User,
         )
         .await
     }
@@ -260,13 +269,24 @@ impl NativeTools {
                     files::write(parse(arguments)?, context, &cancellation)
                 } else {
                     files::edit(
-                        parse(normalize_edit_arguments(arguments))?,
+                        parse(quip_types::normalize_edit_arguments(arguments))
+                            .map_err(files::preflight_error)?,
                         context,
                         &cancellation,
                     )
                 }
             }
-            "bash" => shell::bash(parse(arguments)?, context, cancellation, false).await,
+            "bash" => {
+                shell::bash(
+                    parse(arguments)?,
+                    context,
+                    cancellation,
+                    shell::Shell::Agent {
+                        guarded: self.guard_model_shells,
+                    },
+                )
+                .await
+            }
             "grep" => search::grep(parse(arguments)?, context, &cancellation),
             "find" => search::find(parse(arguments)?, context, &cancellation),
             "ls" => search::ls(parse(arguments)?, context, &cancellation),
@@ -278,35 +298,6 @@ impl NativeTools {
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T, ToolError> {
     serde_json::from_value(value)
         .map_err(|_| ToolError::Invalid("arguments do not match the tool schema".into()))
-}
-
-fn normalize_edit_arguments(mut arguments: Value) -> Value {
-    let Some(object) = arguments.as_object_mut() else {
-        return arguments;
-    };
-    if let Some(Value::String(encoded)) = object.get("edits")
-        && let Ok(parsed) = serde_json::from_str::<Value>(encoded)
-        && (parsed.is_array() || parsed.is_object())
-    {
-        object.insert("edits".into(), parsed);
-    }
-    if object.get("edits").is_some_and(Value::is_object) {
-        let edit = object.remove("edits").expect("existing edit");
-        object.insert("edits".into(), Value::Array(vec![edit]));
-    }
-    if object.get("oldText").is_some_and(Value::is_string)
-        && object.get("newText").is_some_and(Value::is_string)
-    {
-        let old = object.remove("oldText").expect("existing old text");
-        let new = object.remove("newText").expect("existing new text");
-        let edits = object
-            .entry("edits")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(edits) = edits.as_array_mut() {
-            edits.push(serde_json::json!({"oldText":old,"newText":new}));
-        }
-    }
-    arguments
 }
 
 fn definitions() -> Vec<ToolDefinition> {

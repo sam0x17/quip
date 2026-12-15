@@ -25,13 +25,13 @@ use tokio::{
 
 const QUESTION: &str = "Which orchard should I visit?";
 
-async fn next(endpoint: &TcpListener) -> (TcpStream, Value) {
+pub(super) async fn next(endpoint: &TcpListener) -> (TcpStream, Value) {
     let (mut call, _) = bounded(endpoint.accept()).await.unwrap();
     let body = receive(&mut call).await.json();
     (call, body)
 }
 
-async fn send(mut call: TcpStream, reply: Reply) {
+pub(super) async fn send(mut call: TcpStream, reply: Reply) {
     let bytes = reply.body_bytes();
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -45,11 +45,11 @@ async fn send(mut call: TcpStream, reply: Reply) {
     .await;
 }
 
-async fn request(rpc: &mut Client, action: ClientAction) -> ServerResult {
+pub(super) async fn request(rpc: &mut Client, action: ClientAction) -> ServerResult {
     bounded(rpc.request(action)).await.unwrap()
 }
 
-async fn active(rpc: &mut Client, session_id: SessionId) -> Run {
+pub(super) async fn active(rpc: &mut Client, session_id: SessionId) -> Run {
     let ServerResult::ActiveRun(Some(run)) =
         request(rpc, ClientAction::GetActiveRun { session_id }).await
     else {

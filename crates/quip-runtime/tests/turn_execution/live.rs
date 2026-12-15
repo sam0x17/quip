@@ -89,6 +89,109 @@ async fn closed(stream: &mut TcpStream) {
 }
 
 #[tokio::test]
+async fn steering_a_live_generation_closes_its_stream_and_reuses_its_lease() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let (mut first, _) = request(&listener).await;
+    chunked(
+        &mut first,
+        &delta(json!({"content":"provisional reply"}), Value::Null),
+    )
+    .await;
+    let preview =
+        preview_matching(&mut client, run.id, None, |p| p.text == "provisional reply").await;
+
+    let input_id = NodeId::new();
+    command(
+        ask(
+            &mut client,
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
+                session_id: session.id,
+                branch_id: run.branch_id,
+                lease: run.lease(),
+                input: QueuedInput {
+                    id: input_id,
+                    kind: QueuedInputKind::Steering,
+                    text: "new direction".into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            }))),
+        )
+        .await,
+    );
+    let ServerResult::QueuedInputs(inputs) = ask(
+        &mut client,
+        ClientAction::GetQueuedInputs {
+            session_id: session.id,
+            branch_id: run.branch_id,
+        },
+    )
+    .await
+    else {
+        panic!("expected queued inputs");
+    };
+    assert_eq!(inputs[0].id, Some(input_id));
+    let steer = ClientAction::SteerTurn(SteeringRequest {
+        lease: preview.lease,
+        stream_id: preview.stream_id.clone(),
+        input_id,
+    });
+    assert!(matches!(
+        ask(&mut client, steer.clone()).await,
+        ServerResult::SteeringRequested(true)
+    ));
+    closed(&mut first).await;
+    let (mut second, body) = request(&listener).await;
+    let messages = body["messages"].to_string();
+    assert_eq!(messages.matches("new direction").count(), 1);
+    assert!(!messages.contains("provisional reply"));
+    chunked(
+        &mut second,
+        &delta(json!({"content":"changed"}), Value::Null),
+    )
+    .await;
+    let replacement = preview_matching(&mut client, run.id, Some(position(&preview)), |p| {
+        p.text == "changed"
+    })
+    .await;
+    assert_eq!(replacement.lease, run.lease());
+    assert_ne!(replacement.stream_id, preview.stream_id);
+    assert!(matches!(
+        ask(&mut client, steer).await,
+        ServerResult::SteeringRequested(false)
+    ));
+    chunk(
+        &mut second,
+        &(delta(json!({"content":" direction"}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    bounded(second.write_all(b"0\r\n\r\n")).await.unwrap();
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let saved = history(&mut client, run.branch_id).await;
+    assert_eq!(saved.iter().filter(|node| node.id == input_id).count(), 1);
+    assert!(
+        !saved
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::InterruptedAssistant { .. }))
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn live_preview_is_ephemeral_and_old_cursor_receives_a_resumed_epoch() {
     let (listener, endpoint) = listener().await;
     let (release, finish_resumed) = oneshot::channel();

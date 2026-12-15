@@ -14,7 +14,7 @@
 
  I'll look around the project first.
 
- Ran 1 command, read 2 files
+ [+] Ran 1 command, read 2 files
 
  Thinking...
 
@@ -25,11 +25,11 @@
 
  Two bugs: mean uses floor division and round_money truncates. Fixing both.
 
- Edited src/calc.py (+6 -4)
+ [+] Edited src/calc.py (+6 -4)
 
  Adding edge-case tests.
 
- Created tests/test_edge.py (32 lines)
+ [+] Created tests/test_edge.py (32 lines)
 
  Re-running the suite.
 

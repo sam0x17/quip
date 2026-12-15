@@ -450,6 +450,36 @@ fn one_live_owner_and_fencing_protect_the_branch() {
 }
 
 #[test]
+fn execution_time_tracks_the_current_attempt_across_wait_and_reattach() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attempt.db");
+    let mut store = Store::open(&path).unwrap();
+    let session = create(&mut store, None, "timer");
+    let run = begin(&mut store, &session);
+    assert_eq!(run.attempt_started_at, Some(1000));
+    let wait = state(&mut store, &run, RunState::Waiting);
+    assert_eq!(wait.attempt_started_at, run.attempt_started_at);
+    let paused = state(&mut store, &wait, RunState::Paused);
+    let request = CommandRequest::new(Command::ResumeRun {
+        run_id: paused.id,
+        expected_epoch: paused.epoch,
+    });
+    store.execute(&request, 90_000).unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let attached = store.get_run(run.id).unwrap();
+    assert_eq!(attached.attempt_started_at, Some(90_000));
+    let mut legacy = serde_json::to_value(attached).unwrap();
+    legacy.as_object_mut().unwrap().remove("attempt_started_at");
+    assert_eq!(
+        serde_json::from_value::<Run>(legacy)
+            .unwrap()
+            .attempt_started_at,
+        None
+    );
+}
+
+#[test]
 fn restart_marks_started_unknown_and_leaves_prepared_unexecuted() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.sqlite3");
@@ -1158,5 +1188,113 @@ fn schema_rejects_audit_rewrites_and_forward_tree_links() {
     assert_eq!(
         store.read_branch(session.active_branch, None, 100).unwrap(),
         [first]
+    );
+}
+
+#[test]
+fn only_a_receipted_pre_write_mismatch_recovers_without_replaying_an_edit() {
+    const REASON: &str =
+        "invalid tool input: edits[0].oldText does not exactly match the original file";
+    let replacement = json!({"oldText":"stale","newText":"updated"});
+    for arguments in [
+        json!({"path":"sample","edits":replacement}),
+        json!({"path":"sample","edits":replacement.to_string()}),
+        json!({"path":"sample","edits":json!([replacement]).to_string()}),
+        json!({"path":"sample","oldText":"stale","newText":"updated"}),
+    ] {
+        check_edit_recovery("edit", REASON, true, true, arguments);
+    }
+    for (name, reason, exact_receipt, recover) in [
+        ("edit", REASON, true, true),
+        ("edit", REASON, false, false),
+        ("bash", REASON, true, false),
+        ("edit", "tool_outcome_unknown", true, false),
+        (
+            "edit",
+            "invalid tool input: edits[1].oldText does not exactly match the original file",
+            true,
+            false,
+        ),
+        (
+            "edit",
+            "invalid tool input: edits[0].oldText does not exactly match the original file (other failure)",
+            true,
+            false,
+        ),
+    ] {
+        check_edit_recovery(
+            name,
+            reason,
+            exact_receipt,
+            recover,
+            json!({"path":"sample","edits":[replacement]}),
+        );
+    }
+}
+
+fn check_edit_recovery(
+    name: &str,
+    reason: &str,
+    exact_receipt: bool,
+    recover: bool,
+    arguments: serde_json::Value,
+) {
+    let mut store = Store::in_memory().unwrap();
+    let session = create(&mut store, None, "earlier build");
+    let run = begin(&mut store, &session);
+    let id = ToolInvocationId::new();
+    let lease = run.lease();
+    execute(
+        &mut store,
+        Command::PrepareTool {
+            lease,
+            id,
+            name: name.into(),
+            call_id: "old".into(),
+            arguments,
+            effect: EffectKind::Mutating,
+        },
+    );
+    execute(&mut store, Command::StartTool { lease, id });
+    let command = if exact_receipt {
+        Command::MarkToolUncertain {
+            lease,
+            id,
+            reason: reason.into(),
+        }
+    } else {
+        Command::SetRunState {
+            lease,
+            state: RunState::Blocked,
+            reason: Some(reason.into()),
+        }
+    };
+    let CommandResult::Run(blocked) = execute(&mut store, command) else {
+        panic!()
+    };
+    assert_eq!(store.get_tool(id).unwrap().state, ToolState::OutcomeUnknown);
+    store.recover_interrupted(1111).unwrap();
+    let events = store.read_events(0, 100).unwrap();
+    store.recover_interrupted(2222).unwrap();
+    assert_eq!(store.read_events(0, 100).unwrap(), events);
+    assert_eq!(store.get_run(run.id).unwrap(), blocked);
+    let tool = store.get_tool(id).unwrap();
+    assert!(tool.result_node_id.is_none());
+    if recover {
+        assert_eq!(tool.state, ToolState::Settled);
+        let result = tool.outcome.unwrap();
+        assert!(result.is_error);
+        assert!(format!("{result:?}").contains("Use read"));
+    } else {
+        assert_eq!(tool.state, ToolState::OutcomeUnknown);
+        assert!(tool.outcome.is_none());
+    }
+    let resume = Command::ResumeRun {
+        run_id: run.id,
+        expected_epoch: blocked.epoch,
+    };
+    assert_eq!(
+        store.execute(&CommandRequest::new(resume), 3333).is_ok(),
+        recover
     );
 }

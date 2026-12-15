@@ -78,6 +78,7 @@ impl Chat {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let binding = Binding {
@@ -207,6 +208,7 @@ impl Chat {
 
     fn preview(&mut self, preview: Preview) -> Vec<Value> {
         let preview = TurnPreview {
+            steerable: true,
             lease: RunLease {
                 run_id: self.run.id,
                 epoch: self.run.epoch,
@@ -1158,10 +1160,14 @@ fn chat_changes_write_their_records() {
     let mut chat = Chat::new();
     let queue = vec![
         QueuedInputPreview {
+            id: None,
+            goal_id: None,
             kind: QueuedInputKind::Steering,
             preview: "stop".into(),
         },
         QueuedInputPreview {
+            id: None,
+            goal_id: None,
             kind: QueuedInputKind::FollowUp,
             preview: "then this".into(),
         },

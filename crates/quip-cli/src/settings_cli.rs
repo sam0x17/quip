@@ -120,57 +120,67 @@ fn check_set(settings: &Settings, path: &str, value: Option<&str>) -> Result<()>
     Ok(())
 }
 
-/// On managed oMLX a new default model applies at the next turn, so a save
-/// refuses one that is not installed, as `/settings` does: the daemon would
-/// keep chats on the model it serves, and the engine would not start with
-/// it. `host` is asked only when the default changes, and the check reads
-/// only receipts and file metadata.
-fn check_default_model(
+/// Check a live default against the proposed storage location. Keep the
+/// download lock until the write finishes so removal cannot race the save.
+fn check_default_model<F: FnOnce() -> crate::model_cli::Host>(
     config: &std::path::Path,
     before: &Settings,
     after: &Settings,
-    host: impl FnOnce() -> crate::model_cli::Host,
-) -> Result<()> {
-    use crate::model_cli::{ModelState, Platform};
-    use quip_runtime::ExecutionSettings::ManagedOmlx;
-    let (ManagedOmlx(old), ManagedOmlx(new)) = (&before.execution, &after.execution) else {
-        return Ok(());
+    host: F,
+) -> Result<Option<impl Drop + use<F>>> {
+    use crate::model_cli::Platform;
+    let Some(id) = after.execution.managed_model() else {
+        return Ok(None);
     };
-    if old.model == new.model {
-        return Ok(());
+    if before.execution.mode() != after.execution.mode()
+        || before.execution.managed_model() == Some(id)
+    {
+        return Ok(None);
     }
     let host = host();
-    if host.platform != Some(Platform::MacMlx) {
-        return Ok(());
-    }
-    let inventory = crate::model_cli::inventory(config, &host);
-    let Some(model) = inventory
-        .models
-        .iter()
-        .find(|model| model.entry.id == new.model)
+    let Some(platform) = host
+        .platform
+        .filter(|platform| Some(*platform) == Platform::managed(&after.execution))
     else {
-        return Ok(());
+        return Ok(None);
     };
-    match model.state {
-        // Files that could not be checked may be installed.
-        ModelState::Installed | ModelState::Unknown(_) => Ok(()),
-        _ => Err(format!(
-            "{} is not installed, so the engine cannot serve it; install it with `{}`, then \
+    let store = SettingsStore::open(config)?;
+    let guard = store.lock_model_download(id).map_err(|error| match error {
+        SettingsError::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            "Wait for the running setup or model download, then retry.".to_owned()
+        }
+        other => other.to_string(),
+    })?;
+    let location = after.model_storage.destination(config, id)?;
+    crate::model_cli::check_model_destination(after, config, id, &location)?;
+    if platform.verified(config, id, &location).is_none() {
+        let entry = quip_models::catalog::catalog_entry(id).ok_or("unknown default model")?;
+        let inventory = crate::model_cli::inventory(config, &host);
+        let remedy = if before.model_storage.destination(config, id)? != location {
+            "Save the storage change first, then install it"
+        } else {
+            "Install it"
+        };
+        return Err(format!(
+            "{id} is not installed, so the engine cannot serve it. {remedy} with `{}`, then \
              save the change again. The settings were not changed.",
-            new.model,
-            inventory.download_command(model.entry)
+            inventory.download_command(entry)
         )
-        .into()),
+        .into());
     }
+    Ok(Some(guard))
 }
 
-/// [`check_default_model`] for a whole document. One that does not parse is
-/// left to the store, which says what is wrong with it.
-fn check_document_model(config: &std::path::Path, before: &Settings, document: &str) -> Result<()> {
-    match Settings::from_toml(document) {
-        Ok(after) => check_default_model(config, before, &after, model_host),
-        Err(_) => Ok(()),
-    }
+fn update_document(
+    paths: &RuntimePaths,
+    store: &SettingsStore,
+    before: &Settings,
+    expected: &SettingsStamp,
+    document: &str,
+) -> Result<SettingsSnapshot> {
+    let after = Settings::from_toml(document)?;
+    let _guard = check_default_model(&paths.config, before, &after, model_host)?;
+    Ok(store.update_document(expected, document)?)
 }
 
 /// The host a new default model is checked on: this build's platform. The
@@ -311,8 +321,7 @@ async fn run_with(
                 store.update(&expected, settings)?
             } else {
                 let document = read_document(options.file).await?;
-                check_document_model(&paths.config, &current.settings, &document)?;
-                store.update_document(&expected, &document)?
+                update_document(&paths, &store, &current.settings, &expected, &document)?
             };
             receipt(&paths, &current.settings, &updated).await?;
         }
@@ -334,17 +343,17 @@ async fn run_with(
                     ..gpus::Prepared::default()
                 }
             };
-            if options.path == "execution.model" {
-                let mut after = current.settings.clone();
-                if let quip_runtime::ExecutionSettings::ManagedOmlx(managed) = &mut after.execution
-                {
-                    managed.model = value
-                        .unwrap_or(quip_models::catalog::DEFAULT_MODEL_ID)
-                        .to_owned();
-                }
-                check_default_model(&paths.config, &current.settings, &after, model_host)?;
-            }
-            let updated = store.set(&expected, &options.path, prepared.value.as_deref())?;
+            let value = prepared.value.as_deref();
+            let updated = {
+                let _guard =
+                    if quip_runtime::settings::apply::same_path(&options.path, "execution.model") {
+                        let after = current.preview_set(&options.path, value)?;
+                        check_default_model(&paths.config, &current.settings, &after, model_host)?
+                    } else {
+                        None
+                    };
+                store.set(&expected, &options.path, value)?
+            };
             let mut receipt = receipt_json(&paths, &current.settings, &updated).await?;
             let mut notes: Vec<String> = prepared
                 .engine
@@ -392,13 +401,8 @@ async fn run_with(
             } else {
                 edit_document(&current.toml, options.editor).await?
             };
-            check_document_model(&paths.config, &current.settings, &document)?;
-            receipt(
-                &paths,
-                &current.settings,
-                &store.update_document(&expected, &document)?,
-            )
-            .await?;
+            let updated = update_document(&paths, &store, &current.settings, &expected, &document)?;
+            receipt(&paths, &current.settings, &updated).await?;
         }
     }
     Ok(())
@@ -851,6 +855,80 @@ mod tests {
         assert!(check_set(&mac, "capacity.allow_partial_offload", None).is_ok());
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn a_linux_default_requires_verified_weights_at_the_selected_location() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(Settings {
+                execution: quip_runtime::ExecutionSettings::ManagedLlamaCpp(Default::default()),
+                ..Settings::default()
+            })
+            .unwrap();
+        let id = "qwen4-standard";
+        let set = |path: &str, value: &str| {
+            SettingsAction::Set(SetSetting {
+                path: path.into(),
+                value: Some(value.into()),
+                unset: false,
+                expected: Expected::default(),
+            })
+        };
+        let quoted = || set(r#"execution."model""#, r#""qwen4-standard""#);
+        let dir = initial
+            .settings
+            .model_storage
+            .destination(&paths.config, id)
+            .unwrap();
+        for action in [set("execution.model", id), quoted()] {
+            let error = run(paths.clone(), action).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("quip model download qwen4-standard"),
+                "{error}"
+            );
+            assert_eq!(store.load().unwrap().stamp, initial.stamp);
+            // A directory without a verification receipt is still unavailable.
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+
+        crate::model_cli::platform_weights::sparse_verified_fixture(&paths.config, id, &dir);
+        let lock = store.lock_model_download(id).unwrap();
+        let error = run(paths.clone(), set("execution.model", id))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("model download"), "{error}");
+        drop(lock);
+
+        // A document can change the model and its storage at the same time.
+        let mut after = initial.preview_set("execution.model", Some(id)).unwrap();
+        after
+            .model_storage
+            .locations
+            .insert(id.into(), paths.config.join("moved"));
+        let error = update_document(
+            &paths,
+            &store,
+            &initial.settings,
+            &initial.stamp,
+            &after.to_toml().unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Save the storage change first"),
+            "{error}"
+        );
+        assert_eq!(store.load().unwrap().stamp, initial.stamp);
+
+        run(paths.clone(), quoted()).await.unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.execution.managed_model(), Some(id));
+        assert_eq!(saved.settings.revision, initial.settings.revision + 1);
+        let _released = store.lock_model_download(id).unwrap();
+    }
+
     /// On managed oMLX a new default model must be installed: the check
     /// refuses another one with the command that installs it, and leaves an
     /// unchanged model, another engine and another platform alone.
@@ -882,17 +960,19 @@ mod tests {
         let refused = check_default_model(&config, &before, &after, || {
             host(Platform::MacMlx, Some(&config))
         })
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert_eq!(
             refused.to_string(),
-            "qwen4-standard is not installed, so the engine cannot serve it; install it with \
+            "qwen4-standard is not installed, so the engine cannot serve it. Install it with \
              `quip model download qwen4-standard`, then save the change again. The settings \
              were not changed."
         );
         // A config directory other than a bare `quip`'s is named.
         let refused =
             check_default_model(&config, &before, &after, || host(Platform::MacMlx, None))
-                .unwrap_err();
+                .err()
+                .unwrap();
         let named = format!(
             "`quip model download qwen4-standard --config-dir {}`",
             config.display()

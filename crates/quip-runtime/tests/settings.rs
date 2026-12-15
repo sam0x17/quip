@@ -621,16 +621,19 @@ fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
             auto_probe: AutoProbe::Idle,
             allow_partial_offload: false,
             gpus: GpuChoice::All,
+            plan: None,
         },
         CapacitySettings {
             auto_probe: AutoProbe::Off,
             allow_partial_offload: true,
             gpus: GpuChoice::All,
+            plan: None,
         },
         CapacitySettings {
             auto_probe: AutoProbe::Prompt,
             allow_partial_offload: true,
             gpus: GpuChoice::All,
+            plan: None,
         },
     ] {
         let encoded = Settings {

@@ -372,9 +372,9 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts |
-| `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when the saved settings stay on managed oMLX | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in the oMLX engine](#installed-models-in-the-omlx-engine) |
-| `next_daemon_start` | `[execution]` (with `execution.model` on every other engine, or when the engine changes), `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `capacity.plan`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts. The next Mac engine launch checks `capacity.plan` |
+| `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when both settings use the same managed engine | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in managed engines](#installed-models-in-managed-engines) |
+| `next_daemon_start` | `[execution]` (including `execution.model` for external endpoints or when changing engines), `[capacity]` except `gpus` and `plan`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
@@ -390,9 +390,9 @@ turn it on without one. The classes are
 this build's. A running daemon from before live settings reads `next_turn`
 settings only when it starts, so with such a daemon `activation` is
 `next_daemon_start` instead of `next_turn`. The class of `execution.model`
-depends on the engine: a change is `next_turn` when the settings before and
-after both choose managed oMLX, whose daemon reads the default model at each
-turn, and `next_daemon_start` otherwise. `settings show --json` prints the saved
+depends on the engine. It is `next_turn` when both settings use managed
+oMLX or both use managed llama.cpp. All other changes to the execution model
+take effect at `next_daemon_start`. `settings show --json` prints the saved
 settings, `applied_record` (the daemon's startup record), `apply_classes` (the
 table above, whose engine-dependent rows also carry the `mode` they apply to,
 such as `{"path": "execution.model", "class": "next_turn", "mode":
@@ -447,9 +447,9 @@ keys, Page Up, Page Down, Home and End scroll it by wrapped row, so a prompt
 written as one long paragraph can be read to its end, and Esc goes back.
 A draft that changes only the prompt, skills, context policy, default thinking
 level, goal recovery, agents, Lightpanda, appearance, update checks or
-automatic model retry, or on managed oMLX the model, is saved without
+automatic model retry, or the default model on a managed engine, is saved without
 restarting the daemon; new turns use a saved prompt, skills, context policy,
-default level and default model. On managed oMLX the Model row lists the
+default level and default model. On either managed engine the Model row lists the
 installed models and marks the others `Install it from /model`, which it does
 not choose: `/model` installs them. A daemon from before the default model
 applied at the next turn lists the model as waiting for a restart after such a
@@ -594,7 +594,7 @@ a separate file.
 
 | Setting | Key | `/settings` row | Class |
 |---|---|---|---|
-| Model | `execution.model` | **Model**, or **External model** | `next_turn` while the settings stay on managed oMLX, else `next_daemon_start` |
+| Model | `execution.model` | **Model**, or **External model** | `next_turn` while both versions use the same managed engine, else `next_daemon_start` |
 | Instances | `execution.instances` | **Separate model instances** | `next_daemon_start` |
 | Idle unload | `execution.idle_timeout_seconds` | **Unload after idle** | `next_daemon_start` |
 | Backend and profile | `[execution]` | **Inference backend** (read-only) | `next_daemon_start` |
@@ -1269,13 +1269,53 @@ run until it ends and prints the context and instances before and after:
   entirely on the GPUs`. On a Mac the flag is refused before the daemon is
   asked, and a daemon from before it measures without it.
 
+#### Simultaneous requests on a Mac
+
+For most chats, leave the plan unset. To try several requests at once
+on one resident copy of a model with managed oMLX, open
+`quip settings edit`. Remove any pins for `execution.instances`,
+`execution.context_tokens` and `execution.qwen4_ple_ssd_offload`.
+For four requests with a 128K window each, add this at the end of the file.
+
+```toml
+[capacity.plan]
+window_tokens = 131072
+
+[[capacity.plan.copies]]
+sequences = 4
+```
+
+Choose 2 to 16 requests and one window of 16K, 32K, 64K, 128K or 256K.
+Use the exact token count in the file. Every ordinary chat, including
+the parent chat, shares that limit. Quip leaves dedicated 1M chat
+validation and queueing separate.
+
+Run `quip probe` explicitly after saving. Quip checks that the single
+copy has enough room, then tests overlapping replies, recall and
+memory use. Allow up to 45 additional minutes. A dry run, automatic
+measurement, offload comparison or context-only probe cannot enable
+this plan. The next engine launch requires a matching result. Another
+installed model on the same server prevents activation because oMLX
+shares its scheduler across models. `quip doctor` reports the reason
+when Quip keeps the ordinary limits.
+
+After a reply, a slot may remain busy while oMLX saves its prefix
+cache. Quip estimates the wait from the probe because the backend
+does not expose queue completion. To return to automatic sizing,
+remove the plan and its copies and restart the engine. Remove these
+tables before rolling back to an older build.
+
+#### Capacity settings
+
 Capacity settings live in a `[capacity]` table, written only when a value
 differs from its default; builds before it refuse a file that has the table,
 so remove it before rolling back. Builds from before `gpus` refuse that key
 too, so remove it, or set it to `all`, before rolling back to one of them.
 `quip daemon rollback` says so after it restores the registration, naming
 the `quip settings set` commands that return each key to its default, which
-removes the table. `quip settings set` changes every key:
+removes the table. Use `quip settings edit` for a [Mac concurrency
+plan](#simultaneous-requests-on-a-mac). The following options also
+support `quip settings set`.
 
 - `auto_probe = "prompt" | "idle" | "off"`, default `"off"`. Under
   `prompt` a missing or stale receipt is said in doctor, `quip status`, the
@@ -2099,6 +2139,12 @@ immediately, run `quip update --wait`. To disable checks on launch, clear
 **Automatic Quip updates** in `/settings` or set `auto_update = false` in
 `~/.quip/settings.toml`. Cargo installs pinned to a tag, commit, or another
 branch keep their selected source.
+
+If another updater is running in the same private state directory,
+`quip update` follows it through completion. It replays up to 1 MiB of
+recent output, streams new output and reports the installer's result.
+Ctrl-C in the second terminal stops watching. The installer continues.
+A command that specifies a binary or install path checks its own target.
 
 A Cargo install of `quip-cli` from crates.io checks the crates.io sparse index
 instead, at most once a day, on a background thread started by a terminal
@@ -3991,11 +4037,10 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation: to switch
-every chat to a downloaded model, choose it in `/settings` on the Model row. On
-Apple Silicon with managed oMLX, `/settings` offers only installed models,
-marks the others `Install it from /model`, and the choice applies at the next
-turn without a restart; on Linux it refuses files that are not verified.
+saved directory. To change the default on a managed Mac or Linux engine,
+choose a verified model on the Model row in `/settings`. Other entries say
+`Install it from /model`. Chats following the default switch at the next
+turn. A chat with an explicit choice keeps it.
 Without a managed engine, `quip setup --model ID` (on Linux
 `quip setup --linux-candidate --model ID`) sets one up with the model and
 downloads it if needed. `quip model download` picks its files by operating
@@ -4134,11 +4179,10 @@ in the background; start it with quip start, or run quip model download ID
 to download in this terminal.` An answer this quip cannot read, as from a
 later service, is an error that names `quip restart`, never a missing
 service. An installed model is used like a downloaded one: choose it in
-`/settings` on the Model row; the job's last line says so. On a Mac the
-managed oMLX engine adds it while it runs, so a chat can pick it in `/model`
-at once, and the default changes at the next turn without a restart
-([Installed models in the oMLX engine](#installed-models-in-the-omlx-engine));
-on Linux the save restarts the service to load it.
+`/settings` on the Model row; the job's last line says so. Both managed engines
+can add a verified model without restarting the service. A chat can select
+it in `/model` and wait for the current requests to finish. See
+[Installed models in managed engines](#installed-models-in-managed-engines).
 
 To unregister an installed model, run `quip model remove ID` with the
 service running. Use `--keep-files` to retain the weights or `--json` for
@@ -4316,7 +4360,7 @@ service is older;
 cancelled; and 130 for Ctrl-C. `quip model download` exits 3 with the
 state above when a job or another process holds the model's lock.
 
-### Installed models in the oMLX engine
+### Installed models in managed engines
 
 Each start of the managed oMLX engine stages every installed curated model,
 not only the configured one. A model is installed when its files match their
@@ -4333,8 +4377,16 @@ without a restart, as described below. A model whose reviewed code changed is
 left out with a line in the daemon's log that names its repair (`quip model
 download ID`), and the engine starts with the others. `quip model list`, `quip
 doctor` and other clients without a daemon list the installed models the
-same way. On Linux the llama.cpp router still serves only the configured
-model.
+same way.
+
+On Linux the managed llama.cpp router stages a private preset section for
+each verified GGUF pair. Each model has one slot and its own context,
+output limit, placement check and VRAM estimates. All workers use the same
+GPU selection. The router starts with every model unloaded. Before switching,
+Quip checks for work, unloads the current worker and waits for confirmation
+that it has exited. Active work or an unverified response holds up the switch.
+A probe and a dedicated 1M launch still stage one model, using only that
+model’s measurement on the chosen devices.
 
 Each other model has its own capacity profile: one instance, the settings'
 context pin if any, and its own receipt, `STATE/capacity/omlx-ID.json`, which
@@ -4420,9 +4472,9 @@ Each local row of `ListChatModels` and `GetChatModels` carries `local`:
 ceiling and `fallback` otherwise, and `resident` says whether the engine has
 the model loaded or is loading it, as far as Quip knows: the model it last
 admitted a request for and has not unloaded since, until the engine's idle
-timeout has passed since that model's last request: managed oMLX's
-`idle_timeout_seconds`, or on Linux managed llama.cpp's, whose idle release
-unloads the one model it serves. The field is additive
+timeout has passed since that model's last request. Both managed engines
+use `idle_timeout_seconds`. On Linux the idle worker exits, returning its
+GPU memory. The field is additive
 and left out for other models and by older daemons, which a client reads as
 before; a later receipt source reads as `unknown`. It needs no
 `PROTOCOL_VERSION` bump of its own.
@@ -4436,11 +4488,12 @@ asks for a saved default model it does not list. A requested read runs at
 most once every 10 seconds, later if one ran less than 10 seconds before. A
 model found then is listed at once: `ListChatModels` and `GetChatModels`
 show it with the ceilings the next generation resolves for it, and a chat
-can pick it in `/model`. The running generation is immutable, since oMLX's
-reload unloads every model anyway, so the controller swaps to a new
-generation that serves every installed model, at a drain point: when no
-local request runs or waits on the engine and either no model is loaded or a
-request waits for an added model. A request for an added model waits for the
+can pick it in `/model`. The controller starts a new generation for both
+engines. Reloading oMLX would unload every model. On Linux, the new router
+must inherit a lock for each model directory so that an unexpected daemon
+exit cannot leave the weights unprotected. The swap waits until no local
+request runs or waits on the current engine and either no model is loaded
+or a request needs an added model. A request for an added model waits for the
 swap in the route request; its turn shows `TurnWait::Model`, the progress
 row's `Loading the model…` and the path line's `• loading MODEL`, from the
 start of the wait. Only requests still waiting count: a turn cancelled while
@@ -4477,12 +4530,15 @@ tried again after that pause, which doubles after each failure in a row up
 to 30 minutes and starts over once a swap succeeds. Only when the earlier
 models do not start either is the engine left stopped, which the daemon's
 log names with `quip engine start`. An automatic probe waits while a swap is
-pending; a probe a user starts runs, and its relaunch serves every installed
-model, so it takes the swap's place. A stopped engine lists the models its
+pending. A user can start a probe right away. Whether it succeeds or fails,
+the restarted engine serves the previous set of models. New installations
+wait for the next swap. If a model in use disappears during a turn, Quip
+blocks the next request until the model is restored or the user picks another
+one. A stopped engine lists the models its
 next start serves. There is no **Activate now** yet; the swap waits for its
 drain point.
 
-The managed oMLX daemon reads `execution.model` from the saved settings at
+The daemon for either managed engine reads `execution.model` from the saved settings at
 each turn (`HotSettings.default_model`). When the engine lists the saved
 default, new chats and chats without a model of their own use it from their
 next turn, `ListChatModels` names it as the default, and the display profile
@@ -4491,17 +4547,16 @@ level; a running turn keeps its model. A saved default the engine does not
 list yet has the installed models read again; until it is listed, such
 chats use the configured model the daemon started with. `quip settings
 set`, `update` and `edit` refuse a new default that is not installed while
-the settings stay on managed oMLX, as `/settings` offers only installed
+the settings stay on the same managed engine, as `/settings` offers only installed
 models, and name the `quip model download` command; the settings are left
-as they were. The configured model stays the generation's default alias,
-the one capacity health follows and the one a probe measures until the
-daemon restarts. `engine/transitions.rs` assembles what waits for the
+as they were. The configured model remains the primary probe target until
+the daemon restarts or that model is removed. To remove the primary model,
+first choose another verified default that the engine already serves. `engine/transitions.rs` assembles what waits for the
 engine (`InventoryWatch::waiting`) and picks the next transition: a held
 `quip engine stop`, then production starting again after a probe or a
 stopped swap, then the swap, then the automatic probe. Every other request
 that arrives during a transition is answered busy and asked again, as
-before. On Linux the llama.cpp router serves only the configured model, and
-`execution.model` stays `next_daemon_start` there.
+before.
 
 ### Download retries and transport failures
 
@@ -7299,15 +7354,15 @@ Use `/goal resume` if a goal stops after both retries or an earlier
 build left it blocked at the output limit. The same command works after
 the daemon restarts. A tool with an unknown outcome still needs review.
 While the goal is running or waiting, Enter sends guidance for its
-next model request, including between attempts. Alt+Enter queues a
-follow-up for the end of a response. Both stay with the goal across
-restarts. Cancelling or replacing it leaves undelivered messages
-available to edit with Alt+Up.
+next model request, including between attempts. Steering follows the
+chat branch. The next eligible turn takes it even if the original
+goal stopped or changed. This also applies to previously saved messages.
 
 While the goal is paused or blocked, Enter starts ordinary conversation
-in the same chat. Alt+Enter can still leave a follow-up for the goal.
-During an ordinary turn, both keys address that turn. Earlier guidance
-for the goal waits until you resume it. Let the current turn finish or
+in the same chat. Resuming the goal uses the latest chat history, including
+any intervening messages and tool results. Alt+Enter can still leave a
+follow-up specifically for the held goal. During an ordinary turn,
+both keys address that turn. Let the current turn finish or
 pause it before resuming the goal. If the ordinary turn is stopped,
 `/run-resume` continues that turn and `/goal resume` ends it and returns
 to the goal. With no separate turn, `/run-resume` also resumes the goal.
@@ -7316,9 +7371,9 @@ A failed tool with an uncertain outcome still requires `/reconcile`.
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Queuing input for a goal or
 starting a separate chat turn while a goal is held takes schema 20,
-also with a verified backup. The same step protects older queued input
-when the active goal changes. It assigns the existing goal's messages
-to that goal before any other turn can take them. Once the journal
+also with a verified backup. The migration records the goal that
+owned older queued input. Only follow-ups use that assignment to
+restrict delivery. Once the journal
 takes this step, use a build supporting schema 20 or later for recovery.
 
 ### Coordinated agents and agent mail
@@ -7597,7 +7652,7 @@ settings), and a `git_integrate` or `git_worktree` call whose Git command may
 have run.
 
 In the terminal, the pending area shows agent mail below the queued
-messages and their Alt+Up hint, which do not change. The terminal reads the
+messages and their editing hint. The terminal reads the
 chat's mailbox every 250 ms. A question shows as `Agent question (Builder ·
 5d1e9a7c): ...` with the message's short ID, followed by `↳ /agents reply
 <answer>` when it is the chat's only open question, or by `↳ /agents reply
@@ -7711,7 +7766,13 @@ draft. A root with an active goal, a chat with a tool call of unknown
 outcome, and an agent with a chat above it that is paused, finished or
 archived hold their mail until the directory is free.
 
-The pending area shows each of the chat's running jobs as `Background: cargo
+The Working line shows the elapsed time of the current attempt, including
+waits. Reconnecting preserves the timer. It also counts all running
+background terminals in this chat. The count stays visible after the turn.
+`/ps` lists this chat's jobs. `/stop` stops them all and `/stop JOB`
+stops one.
+
+The pending area previews up to two running jobs as `Background: cargo
 build (job 3c4d5e6f, 3 min)`, and a job's end as `Quip: Background job
 3c4d5e6f failed with exit code 101: cargo build` until the chat reads it. A
 chat you paused with Escape holds that notice with its other mail, under
@@ -8218,8 +8279,9 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice. In fullscreen with `[ui] copy_on_select = false`, a transcript or editor selection is copied instead and stays selected; ` Copying… ` shows while that copy runs, and then ` Copied! ` as well, also after an OSC 52 copy |
 | Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
-| Alt-Up | Restore queued messages to the editor |
-| Tab | Complete a slash command |
+| Shift-Left | Edit the last queued message when the editor is empty |
+| Alt-Up | Restore all queued messages to the editor |
+| Tab | Complete the current selection or queue a plain follow-up during active work |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. It also expands or collapses the startup header and the listing of loaded resources below it. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the fullscreen transcript with four rows of overlap. In regular mode, page through the draft. An open completion menu takes these keys first |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
@@ -8385,6 +8447,10 @@ An edit's diff is the same at both levels, so its row and its diff box simply
 toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
 a single call's expanded box returns its row.
 
+In compact mode, `[+]` marks a change or group you can open and
+`[-]` marks one you can close again. Press Alt-O and use Up or Down
+to select an item. Enter or Space activates it.
+
 Alt-O does what a click does from the keyboard, and in regular mode, which has
 no mouse, it is the only way to open one item. It focuses the newest item on
 screen, which while the view follows output is the newest item in the chat: an
@@ -8530,6 +8596,12 @@ ten lines, without empty lines at the end, then `... (N more lines, M total,
 ctrl+o to expand)`. Quip draws a write's lines in the tool output color,
 without syntax highlighting. Every shortened box ends with a hint: the count muted, then `ctrl+o` dim and
 ` to expand)` muted.
+
+After a write, the terminal can show a unified diff against the saved
+pre-write snapshot. Binary, oversized or unreadable files may have no
+diff. For older creates the saved content supplies the additions.
+Older overwrites without a saved original retain the recorded preview.
+Opening the diff never reads the current working file.
 
 Patches are fetched by a task of their own, on separate connections, so the
 250 ms refresh never waits for them. At most two are fetched at a time: edits
@@ -8755,22 +8827,26 @@ Available commands also include `/settings`, `/permissions`, `/model`, `/effort`
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
 turn after its blockers are resolved.
-During an active turn, Enter submits a steering message after the current
-response and tool group. Alt+Enter queues a follow-up for when the turn would
-otherwise finish. Alt+Up moves pending input back to the editor, with steering
-messages first, follow-ups next, and the original draft last. A persistent
-chat keeps pending input across terminal closure and daemon restart.
-An ephemeral chat keeps it in memory for the lifetime of the chat.
-Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
-Use `/run-resume` to continue a paused or interrupted turn.
+During an active turn, Enter steers after the current response and
+tool group. While the model is generating, Esc with steering pending
+can interrupt generation and deliver it immediately. This targets the
+displayed stream and first steering message. A stale request cannot
+interrupt a later stream. A running tool still gets to finish.
+Tab queues plain text as a follow-up while the turn runs. Completion
+menus, slash commands and shell input keep their normal Tab behavior.
+Alt+Enter also queues a follow-up.
 
-By default a turn takes one queued message at a time: one steering message
-after each response and tool group, and one follow-up where the turn would
-otherwise finish, and the model answers each before the next is taken. The
-top-level settings `steering_mode = "all"` and `follow_up_mode = "all"` take
-every queued message of that kind at once instead, oldest first, each as its
-own user message. When both kinds are queued, the steering goes first, and the
-follow-ups wait for a later point where the turn would finish. One delivery
+With the editor empty, Shift+Left retrieves the last message shown in
+the queue. If another client or the turn took it first, the rest stay
+in place. Alt+Up retrieves all queued messages above the draft, steering
+first, then follow-ups. Persistent chats keep pending input across
+terminal closure and daemon restart. Ephemeral chats keep it in memory.
+
+By default, steering messages arrive together and follow-ups arrive
+one at a time when the turn would otherwise finish. The top-level
+`steering_mode` and `follow_up_mode` each take `all` or `one-at-a-time`.
+Each delivery uses the oldest messages first and keeps each as a
+separate user message. Steering takes priority over follow-ups. One delivery
 takes at most as much text, counting attached text files, as compaction keeps
 as the recent tail (`[context] keep_recent_tokens`, or its automatic value, at
 a token per byte plus one per eight bytes), and always at least one message,
@@ -8780,21 +8856,19 @@ costs depends on the model. A turn that resumes, after a pause or a daemon
 restart, takes one message at a point it reaches before its first model
 request, because the chat's context ceiling, and so its recent tail, is known
 only once the request is routed. A turn reads both settings at each of these
-points, so `quip settings set steering_mode all` applies at the next one, also
-in a running turn, with no restart. Neither is written while it is
-`one-at-a-time`, the default. The session RPC does not read or change them
-yet: its `get_state` reports `one-at-a-time` for both whatever is saved, and
-its `set_steering_mode` and `set_follow_up_mode` accept only that value and
-change nothing.
+points. Changing either setting applies to running turns at their next
+delivery. Default values are omitted from the settings file. The session
+RPC reports both settings in `get_state` and supports `set_steering_mode`
+and `set_follow_up_mode`.
 
-Escape during a turn, or `/pause`, pauses it first, so it takes no more
-queued input. Once the daemon accepts the pause, the client takes the
+Use `/pause` to pause unconditionally. Esc also pauses when immediate
+steering is unavailable. Once the daemon accepts the pause, the client takes the
 branch's queue, all of it or none, and puts it in the editor above the draft:
 steering messages, then follow-ups, then the draft, joined by blank lines. A
 draft of only whitespace gives way to the queue. Each message comes back as it
 was typed, so a prompt template call stays the call, where the reference agent
 puts back the text the template expanded to. No status is shown, and the
-pending lines and their Alt+Up hint go. Once the turn has stopped, Enter
+pending lines and their editing hint go. Once the turn has stopped, Enter
 sends the text as a new turn in place of it, as described below, unless the
 turn left a tool call unsettled. This happens only for a root chat's turn on
 the branch shown that no goal holds: a goal's turn, a sub-agent's and one on
@@ -9046,8 +9120,8 @@ jobs at the idle pace while only paused ones are left. When the job ends the
 screen shows its result. **Switch this chat** appears once the service
 lists the model as selectable. **Set as default** opens the Model row of
 `/settings` with the model selected. Save there to make it the default.
-On managed oMLX the change applies to chats following the default on their
-next turn. Linux restarts the service to load the new model. Without a
+On either managed engine the change applies to chats following the default
+on their next turn. Without a
 managed engine, use **Copy setup command**.
 
 **Measure capacity** requires both the saved default and the engine's
@@ -10321,8 +10395,8 @@ processing. Specify streamingBehavior ('steer' or 'followUp') to queue the
 message.` unless `streamingBehavior` says `steer` or `followUp`; it is then
 queued as `steer` and `follow_up` queue theirs, answering `{disposition:
 "queued", queuedId}` after the `queue_update` it caused. The turn takes
-steering before its next model request and follow-ups once it would end, one
-message at a time. A queued message's images are named at the end of its
+steering before its next model request and follow-ups once it would end,
+according to the configured queue delivery modes. A queued message's images are named at the end of its
 stored text, `[image 1]` and on, and the turn takes the message without them,
 except a message of images alone: a queued message needs text, so its text is
 the names, which the turn takes with the images and `clear_queue` gives back,
@@ -10458,6 +10532,12 @@ invocation IDs of tools with an unknown outcome in ephemeral chats, or `quip run
 uncertain-effects --session SESSION_ID` for a persistent chat. Check the
 external effect, then run `quip run reconcile-effect RUN_ID TOOL_ID succeeded`
 or use `failed`. Quip records the outcome without running the tool again.
+For a saved chat, each entry includes the observed `process_state`.
+Quip reports `running`, `exited`, `reused`, `rebooted` or `unknown`,
+and `null` when no process was recorded. A refused resume may also
+report process state or the presence of a Git branch lock. Inspect the
+worktree and any external effects before choosing an outcome. A lock
+file alone cannot tell you whether a Git command completed.
 `quip agents SESSION_ID reconcile AGENT_ID [TOOL_ID] succeeded|failed` does the
 same for a child, and `/reconcile [TOOL_ID] succeeded|failed` does it for the
 chat attached in the terminal. The tool ID may be left out when only one call
@@ -10472,6 +10552,27 @@ receipt settles as `Not applied: Quip stopped before this call committed.
 Repeat it if it is still needed.`, except an `agent_wait` whose dependency had
 already settled, which reports that it is not waiting. None of these blocks the
 chat.
+
+If the daemon dies during a foreground shell command or managed Git
+mutation, a separate helper stops the command's process group. Changes
+already made remain in place. A descendant that left the group can
+survive. A command that Quip has recorded and released as a background
+job can keep running across a daemon restart.
+
+When a native edit fails validation before writing, Quip sends the
+failure back to the model in the same turn. The result asks it to read
+the file again and retry with exact, unique text. The rejected call
+changes nothing, even when a later replacement in the batch fails.
+Quip never guesses at a near match.
+
+An earlier daemon could mark an exact-match failure as unknown. On
+startup, Quip checks the saved command receipt against the blocked
+run, prior lease, edit ID, argument index and exact failure reason.
+When they match and this was the only unknown call in the run,
+Quip records the failure without running the tool. Use `/run-resume`
+to continue that ordinary turn. A held goal stays on hold. A crash
+without that receipt or a failure after replacing the file still
+requires checking what happened.
 
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified

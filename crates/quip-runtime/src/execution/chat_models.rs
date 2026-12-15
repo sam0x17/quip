@@ -280,7 +280,7 @@ impl ExecutionConfig {
 
     /// The catalog `ListChatModels` returns. Its default, the model a chat
     /// without a saved model uses, is `default` when the daemon lists it,
-    /// as a managed oMLX engine's saved default model, else the first. A
+    /// as a managed engine's saved default model, else the first. A
     /// managed engine's models carry the limits of its current generation.
     pub(super) fn chat_model_catalog(
         &self,
@@ -993,12 +993,14 @@ impl GenerationCapacity {
                     id: model.clone(),
                     capacity: capacity.clone(),
                     choices: choices(capacity),
-                    health: Arc::new(HealthMonitor::for_other(
-                        primary,
-                        config.launched.as_ref(),
-                        model,
-                        capacity,
-                    )),
+                    health: config.worker_health.get(model).cloned().unwrap_or_else(|| {
+                        Arc::new(HealthMonitor::for_other(
+                            primary,
+                            config.launched.as_ref(),
+                            model,
+                            capacity,
+                        ))
+                    }),
                 })
                 .collect(),
         }
@@ -1093,6 +1095,32 @@ fn default_level(
         .or_else(|| levels.first().copied())
 }
 
+/// A newly discovered local model can replace a missing saved choice only
+/// on the next turn. An explicit model switch still applies immediately.
+/// Routing and removal consult the same snapshot between tool calls.
+pub(super) struct TurnModels {
+    initial: Arc<[ChatModel]>,
+    fallback: Option<String>,
+    switched: std::sync::OnceLock<quip_types::Revision>,
+}
+
+impl TurnModels {
+    fn saved_available(&self, model: &str, revision: quip_types::Revision) -> bool {
+        self.switched.get().is_some_and(|first| revision >= *first)
+            || self.initial.iter().any(|row| row.id == model)
+            || model.starts_with(CLAUDE_PREFIX)
+            || model.starts_with(CODEX_PREFIX)
+    }
+
+    fn protected<'a>(&'a self, preferences: &'a ChatModelPreferences) -> Option<&'a str> {
+        preferences
+            .model
+            .as_deref()
+            .filter(|id| self.saved_available(id, preferences.revision))
+            .or(self.fallback.as_deref())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ChatInference {
     journal: JournalHandle,
@@ -1115,6 +1143,7 @@ pub(super) struct ChatInference {
     /// reads it at each turn; a chat without a model of its own uses it
     /// once the engine serves it.
     default_model: Option<String>,
+    turn_models: Option<Arc<TurnModels>>,
 }
 
 /// Where a chat reads `[providers]`: the daemon's live settings, read again
@@ -1348,6 +1377,30 @@ impl ChatInference {
         }
     }
 
+    /// Bind the fallback once for a running turn. A download can finish
+    /// between tool calls. Discovery may wake the router but must not
+    /// change the running turn's default or its protection from removal.
+    pub(super) fn bind_turn_models(&mut self) -> Option<Arc<TurnModels>> {
+        if let Some(routes) = &self.managed {
+            let local = routes.local_models();
+            if !local
+                .iter()
+                .any(|row| Some(&row.id) == self.default_model.as_ref())
+            {
+                if let Some(wanted) = &self.default_model {
+                    routes.note_default(wanted);
+                }
+                self.default_model = local.first().map(|row| row.id.clone());
+            }
+            self.turn_models = Some(Arc::new(TurnModels {
+                initial: local,
+                fallback: self.default_model.clone(),
+                switched: Default::default(),
+            }));
+        }
+        self.turn_models.clone()
+    }
+
     fn view(&self) -> ChatView {
         let claude = self.external.as_ref().map(ExternalChat::claude);
         let codex = self.external.as_ref().map(ExternalChat::codex);
@@ -1436,6 +1489,11 @@ impl ChatInference {
         let model = preferences
             .model
             .as_ref()
+            .filter(|id| {
+                self.turn_models
+                    .as_ref()
+                    .is_none_or(|turn| turn.saved_available(id, preferences.revision))
+            })
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
             .or_else(|| self.default_model.as_deref().and_then(local))
             .or_else(|| view.models.iter().find(|model| view.is_local(&model.id)))
@@ -1606,7 +1664,9 @@ impl ChatInference {
     /// instead.
     pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
         let preferences = self.preferences(id).await?;
-        let context = self.context_of(preferences.model.as_deref().unwrap_or_default());
+        let view = self.view();
+        let (model, _) = self.selection(&view, &preferences);
+        let context = self.context_of(&model.id);
         Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
@@ -1837,6 +1897,19 @@ impl InferenceRouter for ChatInference {
                 return Ok(Routing::Blocked(reason));
             }
             let (model, reasoning) = self.selection(&view, &preferences);
+            // A restart can drop a worker whose weights no longer verify.
+            // Keep routing and the removal claim on the same model for the
+            // whole turn, even across tool calls and private summaries.
+            if let Some(bound) = self
+                .turn_models
+                .as_ref()
+                .and_then(|turn| turn.protected(&preferences))
+                && bound != model.id
+            {
+                return Ok(Routing::Blocked(format!(
+                    "{bound} is unavailable for this turn. Restore it or choose another model in /model."
+                )));
+            }
             let effort = || self.with_saved_effort(model, preferences.clone());
             if let (Some(external), Some(claude), Some(resolution)) = (
                 &self.external,
@@ -1958,12 +2031,11 @@ impl Supervisor {
                 .call(move |store| store.chat_model_preferences(session))
                 .await
                 .map_err(store_error)?;
-            if preferences
-                .model
-                .as_ref()
-                .or(run.default_model.as_ref())
-                .is_some_and(|model| model == id)
-            {
+            let protected = run.turn_models.as_ref().map_or_else(
+                || preferences.model.as_deref(),
+                |models| models.protected(&preferences),
+            );
+            if protected == Some(id) {
                 return Err(busy());
             }
         }
@@ -1995,6 +2067,7 @@ impl Supervisor {
             managed: self.config.engine_routes.clone(),
             external: None,
             default_model: turn.default_model.clone(),
+            turn_models: None,
         }
     }
 
@@ -2173,10 +2246,31 @@ impl Supervisor {
             if update.expected_revision != preferences.revision {
                 return Err(protocol(ErrorCode::Conflict, "chat model settings changed"));
             }
+            let switches_model = match &update.change {
+                ChatModelChange::Model(_) => true,
+                ChatModelChange::Batch(items) => items
+                    .iter()
+                    .any(|item| matches!(item, ChatModelChange::Model(_))),
+                _ => false,
+            };
             models.apply(&mut preferences, update.change)?;
+            let turn = self
+                .active
+                .values()
+                .find(|run| switches_model && run.session_id == session_id)
+                .and_then(|run| run.turn_models.clone());
             preferences = journal
                 .call(move |store| {
-                    store.set_chat_model_preferences(session_id, preferences, crate::now_ms())
+                    let saved = store.set_chat_model_preferences(
+                        session_id,
+                        preferences,
+                        crate::now_ms(),
+                    )?;
+                    // Publish the switch before another journal read can observe it.
+                    if let Some(turn) = turn {
+                        let _ = turn.switched.set(saved.revision);
+                    }
+                    Ok(saved)
                 })
                 .await
                 .map_err(store_error)?;
@@ -2422,6 +2516,7 @@ mod tests {
             managed: None,
             external: None,
             default_model: None,
+            turn_models: None,
         }
     }
 
@@ -3526,6 +3621,22 @@ mod tests {
         }
 
         #[test]
+        fn static_rows_cap_every_ordinary_choice_and_keep_the_dedicated_profile_separate() {
+            let mut config = config();
+            for window in [65_536, 131_072, 262_144] {
+                config.capacity = ContextCapacity::configured(window);
+                config.full_window = true;
+                let generation = GenerationCapacity::new(&config);
+                assert_eq!(generation.choices.limit, window);
+                assert_eq!(generation.choices.normal, window);
+                assert_eq!(generation.choices.choices.last(), Some(&window));
+                assert_eq!(generation.choices.effective(Some(524_288)), window);
+                assert_eq!(generation.choices.effective(None), window);
+                assert!(generation.full_window);
+            }
+        }
+
+        #[test]
         fn an_ordinary_measurement_above_the_half_window_survives_a_manual_pin() {
             let mut capacity = generation(Some(786_432)).1.capacity.clone();
             capacity.automatic = false;
@@ -3699,6 +3810,7 @@ mod tests {
                 managed: Some(routes.clone()),
                 external: None,
                 default_model: None,
+                turn_models: None,
             };
 
             // A full-window choice at the current maximum must not be
@@ -4009,6 +4121,7 @@ mod tests {
                 managed: Some(routes.clone()),
                 external: None,
                 default_model: None,
+                turn_models: None,
             };
 
             let mut preferences = chats.preferences(standard).await.unwrap();
@@ -4095,6 +4208,214 @@ mod tests {
             assert_eq!(resident, [false, true]);
             drop((lease, route));
             worker.abort();
+        }
+
+        #[tokio::test]
+        async fn a_newly_discovered_default_is_used_only_by_the_next_turn() {
+            check_new_model_during_turn(false).await;
+        }
+
+        #[tokio::test]
+        async fn reinstalling_a_saved_model_does_not_redirect_a_running_turn() {
+            check_new_model_during_turn(true).await;
+        }
+
+        async fn check_new_model_during_turn(saved: bool) {
+            let (journal, session) = journal_with_chat().await;
+            let (backend, capacity) = generation(None);
+            let routes = Arc::new(EngineRoutes::launched(backend, capacity));
+            let mut config = config();
+            let first = "qwen4-abliterated";
+            let next = "qwen4-standard";
+            if saved {
+                journal
+                    .call(move |store| {
+                        store.set_chat_model_preferences(
+                            session,
+                            ChatModelPreferences {
+                                model: Some(next.into()),
+                                ..Default::default()
+                            },
+                            1,
+                        )
+                    })
+                    .await
+                    .unwrap();
+            }
+            let new_turn = || ChatInference {
+                journal: journal.clone(),
+                managed: Some(routes.clone()),
+                default_model: Some(next.into()),
+                ..inference(config.chat_models.to_vec())
+            };
+            let mut current = new_turn();
+            let mut later = new_turn();
+            let bound = current.bind_turn_models().unwrap();
+            let preferences = current.preferences(session).await.unwrap();
+            assert_eq!(bound.protected(&preferences), Some(first));
+            assert!(routes.take_reread());
+            let run = RunId::new();
+            let request = async |turn: &ChatInference, id| {
+                let Routing::Ready(route) = turn.route(session, Some(id), false).await.unwrap()
+                else {
+                    panic!("expected a local route")
+                };
+                route.model.clone().unwrap()
+            };
+            assert_eq!(request(&current, run).await, first);
+            // The engine restarts between two requests on the same run.
+            config.configure_chat_models("oMLX", [first, next]);
+            config.other_capacity = vec![(next.into(), config.capacity.clone())];
+            let backend = ManagedInference::serving(vec![
+                (first, config.provider.clone(), Arc::new(OpenGate)),
+                (
+                    next,
+                    config.provider.clone().for_model(next),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            routes.relaunch(backend, Arc::new(GenerationCapacity::new(&config)));
+            assert_eq!(request(&current, run).await, first);
+            assert_eq!(bound.protected(&preferences), Some(first));
+            let new_bound = later.bind_turn_models().unwrap();
+            assert_eq!(new_bound.protected(&preferences), Some(next));
+            assert_eq!(request(&later, RunId::new()).await, next);
+
+            // An intentional switch, even back to the same saved model, wins.
+            let selected = ChatModelPreferences {
+                model: Some(next.into()),
+                ..preferences.clone()
+            };
+            let switched = journal
+                .call(move |store| store.set_chat_model_preferences(session, selected, 2))
+                .await
+                .unwrap();
+            bound.switched.set(switched.revision).unwrap();
+            if saved {
+                // Re-selecting the saved id does not advance the journal.
+                assert_eq!(switched, preferences);
+            } else {
+                assert!(switched.revision > preferences.revision);
+                assert_eq!(bound.protected(&preferences), Some(first));
+            }
+            assert_eq!(bound.protected(&switched), Some(next));
+            assert_eq!(request(&current, run).await, next);
+
+            // An inventory refresh loses the model selected for the turn.
+            // The other model still serves chats, but cannot take this run.
+            let (backend, capacity) = generation(None);
+            routes.relaunch(backend, capacity);
+            for turn in [&current, &later] {
+                assert!(matches!(
+                    turn.route(session, Some(run), false).await.unwrap(),
+                    Routing::Blocked(reason) if reason.contains(next)
+                ));
+            }
+            assert_eq!(bound.protected(&switched), Some(next));
+            assert_eq!(new_bound.protected(&switched), Some(next));
+        }
+
+        #[tokio::test]
+        async fn a_linux_default_switch_keeps_full_window_evidence_on_its_own_model() {
+            use crate::settings::{
+                ExecutionSettings, LiveSettings, Settings, SettingsBaseline, SettingsStore,
+            };
+
+            let primary = "qwen4-abliterated";
+            let other = "qwen4-standard";
+            let root = tempfile::tempdir().unwrap();
+            let store = SettingsStore::open(root.path().join("config")).unwrap();
+            let first = store
+                .initialize(Settings {
+                    execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+                        context_tokens: Some(FULL_CONTEXT_TOKENS as u32),
+                        ..ManagedLlamaSettings::default()
+                    }),
+                    ..Settings::default()
+                })
+                .unwrap();
+            let live = Arc::new(LiveSettings::new(SettingsBaseline::new(
+                store.clone(),
+                Some(first.clone()),
+                first.settings.clone(),
+            )));
+            let mut config = ExecutionConfig::llama_with_endpoint(
+                quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap(),
+                primary,
+                std::env::current_exe().unwrap(),
+                FULL_CONTEXT_TOKENS,
+                32_768,
+            )
+            .unwrap();
+            config.configure_chat_models("llama.cpp", [primary, other]);
+            // Both launches have a common pin. Only the configured model
+            // has passed the separate full-window trial.
+            config.capacity = ContextCapacity::configured(FULL_CONTEXT_TOKENS);
+            config.other_capacity = vec![(other.into(), config.capacity.clone())];
+            config.full_window = true;
+            let engine = ManagedInference::serving(vec![
+                (primary, config.provider.clone(), Arc::new(OpenGate)),
+                (
+                    other,
+                    config.provider.clone().for_model(other),
+                    Arc::new(OpenGate),
+                ),
+            ]);
+            config.engine_routes = Some(Arc::new(EngineRoutes::launched(
+                engine,
+                Arc::new(GenerationCapacity::new(&config)),
+            )));
+            let display = config.daemon_display(Some(live.clone()));
+            let (journal, existing) = journal_with_chat().await;
+            let next_turn = || ChatInference {
+                journal: journal.clone(),
+                managed: config.engine_routes.clone(),
+                context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
+                default_model: live.current().default_model.clone(),
+                ..inference(config.chat_models.to_vec())
+            };
+            let current = next_turn();
+            let full = session(&journal).await;
+            let mut preferences = current.preferences(full).await.unwrap();
+            current
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Context(Some(FULL_CONTEXT_TOKENS)),
+                )
+                .unwrap();
+            journal
+                .call(move |store| store.set_chat_model_preferences(full, preferences, 1))
+                .await
+                .unwrap();
+
+            store
+                .set(&first.stamp, "execution.model", Some(other))
+                .unwrap();
+            let next = next_turn();
+            assert_eq!(display.now().model, other);
+            assert_eq!(display.now().context_tokens, 524_288);
+            for id in [existing, session(&journal).await] {
+                let state = next.state(id, next.preferences(id).await.unwrap());
+                assert_eq!(state.display.model, other);
+                assert!(!state.context_choices.contains(&FULL_CONTEXT_TOKENS));
+                assert_eq!(routed(&next, id).await, Some((524_288, 524_288)));
+                assert_eq!(next.context_ceilings(id).await.unwrap(), (524_288, 524_288));
+            }
+            let before = current.state(existing, current.preferences(existing).await.unwrap());
+            assert_eq!(before.display.model, primary);
+            assert!(before.context_choices.contains(&FULL_CONTEXT_TOKENS));
+            let chosen = next.state(
+                existing,
+                ChatModelPreferences {
+                    model: Some(primary.into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(chosen.display.model, primary);
+            assert!(chosen.context_choices.contains(&FULL_CONTEXT_TOKENS));
+            // A saved 1M choice cannot silently route to the other model.
+            assert!(matches!(next.route(full, None, false).await.unwrap(),
+                Routing::Blocked(reason) if reason.contains("1M")));
         }
 
         #[tokio::test]
@@ -4228,6 +4549,7 @@ mod tests {
                 managed: Some(routes.clone()),
                 external: None,
                 default_model: None,
+                turn_models: None,
             };
             let mut preferences = chats.preferences(standard).await.unwrap();
             chats

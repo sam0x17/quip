@@ -13,9 +13,19 @@ pub struct DaemonFixture {
 impl DaemonFixture {
     /// Start with no engine or real provider and check the client socket.
     pub async fn start(paths: &RuntimePaths) -> (Self, Client) {
+        Self::start_with_execution(paths, None).await
+    }
+
+    /// Start with the supplied fixture execution policy, keeping the same
+    /// readiness and shutdown checks as [`Self::start`].
+    pub async fn start_with_execution(
+        paths: &RuntimePaths,
+        execution: Option<quip_runtime::ExecutionConfig>,
+    ) -> (Self, Client) {
         let (shutdown, stopped) = oneshot::channel();
         let (ready, started) = oneshot::channel();
         let options = ServeOptions {
+            execution,
             on_ready: Some(Box::new(move |_| {
                 let _ = ready.send(());
                 Ok(())

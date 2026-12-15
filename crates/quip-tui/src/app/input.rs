@@ -293,6 +293,9 @@ impl App {
                 _ if self.restoring_inputs => action == AppClear,
                 AppExit => self.editor.is_empty(),
                 _ if self.switching => matches!(action, AppInterrupt | AppClear),
+                AppEditQueued => {
+                    !menu_active && self.editor.is_empty() && self.last_queued_id().is_some()
+                }
                 TuiSelectCancel => menu_active,
                 _ => match action.info().context {
                     Context::AltScreen => self.fullscreen && !menu_open,
@@ -326,7 +329,7 @@ impl App {
                 self.input.menu.close();
                 return false;
             }
-            AppInterrupt if self.is_working() => self.interrupt(actions),
+            AppInterrupt if self.is_working() => self.interrupt_or_steer(actions),
             AppInterrupt if self.running_shell().is_some() => self.cancel_shell(actions),
             AppInterrupt if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions)
@@ -396,7 +399,12 @@ impl App {
                 return false;
             }
             AppToolsExpand => self.toggle_tool_output(),
-            AppMessageDequeue => self.restore_queued_inputs(actions),
+            AppMessageDequeue => self.restore_queued_inputs(actions, None),
+            AppEditQueued => {
+                if let Some(id) = self.last_queued_id() {
+                    self.restore_queued_inputs(actions, Some(id));
+                }
+            }
             AppSessionNew | AppSessionTree | AppSessionFork | AppSessionResume => {
                 // Share command handlers, without recording a synthetic command or taking
                 // the draft. A chat switch saves it through the normal send path.
@@ -434,6 +442,13 @@ impl App {
             TuiInputTab => {
                 if menu_open {
                     self.complete_selection();
+                } else if !menu_active
+                    && self.is_working()
+                    && self.agent.is_none()
+                    && !self.editor.text().trim().is_empty()
+                    && !self.editor.text().trim_start().starts_with(['/', '!'])
+                {
+                    return self.submit(actions, QueuedInputKind::FollowUp);
                 } else {
                     self.refresh_completion_mode(true, false);
                 }

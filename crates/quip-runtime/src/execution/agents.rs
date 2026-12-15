@@ -65,7 +65,12 @@ impl Coordination {
         live_settings: Option<Arc<crate::settings::LiveSettings>>,
     ) -> Self {
         Self {
-            workspaces: workspace::Workspaces::new(&paths.state, journal.clone(), tools),
+            workspaces: workspace::Workspaces::new(
+                &paths.state,
+                journal.clone(),
+                tools,
+                config.process_inspector.clone(),
+            ),
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
@@ -262,6 +267,15 @@ impl Coordination {
                 Err(error) => Err(error),
             })
             .await
+    }
+
+    pub(super) async fn interrupted_workspace(&self, run: RunId, cwd: &Path) -> Option<String> {
+        let (id, process) = self
+            .journal
+            .call(move |store| store.unresolved_workspace_process(run))
+            .await
+            .ok()??;
+        self.workspaces.interrupted(id, &process, cwd)
     }
 
     async fn change_workspace(

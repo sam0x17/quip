@@ -162,7 +162,8 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     let failures = Arc::new(Mutex::new(0_u32));
     let launch: RouterLaunch = {
         let (failures, launches) = (failures.clone(), Arc::new(AtomicU32::new(0)));
-        Arc::new(move |config| {
+        Arc::new(move |config, others, _| {
+            assert!(others.is_empty());
             // A fresh runtime each time, so no launch rewrites a script
             // another one runs.
             let launch = launches.fetch_add(1, Ordering::SeqCst);
@@ -413,7 +414,8 @@ mod gpu_edits {
         let launches = Arc::new(Mutex::new(Vec::new()));
         let launch: RouterLaunch = {
             let launches = launches.clone();
-            Arc::new(move |config| {
+            Arc::new(move |config, others, _| {
+                assert!(others.is_empty());
                 let selected = config.gpu_reading.as_ref().unwrap().facts().used;
                 let mut launches = launches.lock().unwrap();
                 let index = launches.len();
@@ -584,7 +586,8 @@ mod gpu_edits {
 
         let launches = Arc::new(Mutex::new(Vec::new()));
         let attempted = launches.clone();
-        let launch: RouterLaunch = Arc::new(move |config| {
+        let launch: RouterLaunch = Arc::new(move |config, others, _| {
+            assert!(others.is_empty());
             let mut attempted = attempted.lock().unwrap();
             let runtime = private(runtimes.join(format!("launch {}", attempted.len())));
             attempted.push(config.gpu_reading.as_ref().unwrap().facts().used);
@@ -799,7 +802,8 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
     let profile = plan.probe_target().await.unwrap().0.profile;
     let launch: RouterLaunch = {
         let launches = Arc::new(AtomicU32::new(0));
-        Arc::new(move |config| {
+        Arc::new(move |config, others, _| {
+            assert!(others.is_empty());
             let launch = launches.fetch_add(1, Ordering::SeqCst);
             let runtime = private(runtimes.join(format!("launch {launch}")));
             Box::pin(async move {

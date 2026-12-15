@@ -12,6 +12,8 @@ use quip_types::*;
 mod binding;
 #[path = "failure_matrix/concurrency.rs"]
 mod concurrency;
+#[path = "failure_matrix/process.rs"]
+mod process;
 #[path = "failure_matrix/streams.rs"]
 mod streams;
 

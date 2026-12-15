@@ -155,6 +155,46 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn the_first_steering_receipt_releases_the_editor_with_the_queue_id_before_refresh() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let mut client = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        client.updates = updates;
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        client.input_queue = Some((branch.id, Vec::new()));
+        let server = async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let query = read_request(&mut stream).await;
+            let ClientAction::Execute(command) = &query.action else {
+                panic!("expected a queue command")
+            };
+            let Command::QueueInput { input, .. } = &command.command else {
+                panic!("expected a queued input")
+            };
+            let receipt = command_receipt(command, CommandResult::QueuedInput(input.id));
+            reply(&mut stream, &query, receipt).await;
+            // The refresh request has arrived but has no answer yet.
+            let _refresh = read_request(&mut stream).await;
+            assert!(matches!(received.recv().await,
+                Some(Update::SteeringAccepted { branch_id, input_id, preview })
+                if branch_id == branch.id && input_id == input.id && preview == "new direction"
+            ));
+        };
+        tokio::select! {
+            () = server => {}
+            result = client.handle(queue("new direction")(chat, branch.clone())) => {
+                panic!("unexpected completion before the refresh: {result:?}")
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// The first input queued for a goal with no live turn must show up
 /// even if the last poll cached an empty queue. Losing the receipt still
 /// retries the original command through a subsequent busy response.
@@ -221,6 +261,8 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
                         assert_eq!(requested, branch_id);
                         read_queue = true;
                         ServerResult::QueuedInputs(vec![QueuedInputPreview {
+                            id: None,
+                            goal_id: None,
                             kind: input.kind,
                             preview: text.into(),
                         }])
@@ -528,6 +570,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
                             pause_requested: false,
                             pause_reason: None,
                             final_response: None,
+                            attempt_started_at: None,
                             model_retry: None,
                         }),
                     }))),
@@ -609,6 +652,7 @@ async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command(
                 pause_requested: false,
                 pause_reason: None,
                 final_response: None,
+                attempt_started_at: None,
                 model_retry: None,
             };
             let receipt = ServerResult::Command(Box::new(CommandOutcome {
@@ -1701,6 +1745,7 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let lease = run.lease();
@@ -1731,6 +1776,7 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
                         assert_eq!((*run_id, after), (lease.run_id, &None));
                         previews += 1;
                         ServerResult::TurnPreview(Some(TurnPreview {
+                            steerable: true,
                             lease,
                             stream_id: "stream".into(),
                             revision: 3,
@@ -1801,6 +1847,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let mut new_session = old_session.clone();
@@ -1822,6 +1869,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
             pause_requested: true,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let expected = new_run.clone();
@@ -2086,6 +2134,7 @@ async fn deleting_the_attached_chat_forgets_it_and_opens_the_picker() {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         });
         worker.input_queue = Some((branch.id, Vec::new()));
@@ -3097,6 +3146,7 @@ fn running_run(session: &Session) -> Run {
         pause_requested: false,
         pause_reason: None,
         final_response: Default::default(),
+        attempt_started_at: None,
         model_retry: Default::default(),
     }
 }
@@ -5732,6 +5782,7 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let tool = |id, state| ToolInvocation {
@@ -5817,6 +5868,28 @@ async fn reconcile_command_settles_the_attached_chats_unknown_tool() {
     .expect("the reconciliation must settle");
 }
 
+fn background_job(session_id: SessionId) -> JobRecord {
+    JobRecord {
+        id: "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap(),
+        session_id,
+        run_id: RunId::new(),
+        tool_id: ToolInvocationId::new(),
+        command: "cargo build\n  --release".into(),
+        process: ProcessIdentity {
+            pid: 4123,
+            start_identity: "start".into(),
+            boot_identity: "boot".into(),
+            process_group: Some(4123),
+        },
+        started_at: quip_runtime::now_ms() - 180_000,
+        timeout_at: quip_runtime::now_ms() + 60_000,
+        state: JobState::Running,
+        exit_code: None,
+        output: None,
+        ended_at: None,
+    }
+}
+
 /// `/jobs` lists the running jobs with their chats, and `/jobs kill` names
 /// one by the end of its ID that the list shows.
 #[tokio::test]
@@ -5825,26 +5898,7 @@ async fn jobs_command_lists_and_kills_a_background_job() {
         let (_directory, paths, listener) = fixture();
         let (chat, _) = session();
         let builder = SessionId::new();
-        let job = JobRecord {
-            id: "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap(),
-            session_id: builder,
-            run_id: RunId::new(),
-            tool_id: ToolInvocationId::new(),
-            command: "cargo build\n  --release".into(),
-            process: ProcessIdentity {
-                pid: 4123,
-                start_identity: "start".into(),
-                boot_identity: "boot".into(),
-                process_group: Some(4123),
-            },
-            started_at: quip_runtime::now_ms() - 180_000,
-            timeout_at: quip_runtime::now_ms() + 60_000,
-            state: JobState::Running,
-            exit_code: None,
-            output: None,
-            ended_at: None,
-        };
-        let listed = job.clone();
+        let listed = background_job(builder);
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -5900,6 +5954,120 @@ async fn jobs_command_lists_and_kills_a_background_job() {
     })
     .await
     .expect("the job commands must finish");
+}
+
+#[tokio::test]
+async fn chat_jobs_list_and_stop_only_running_commands_in_the_attached_session() {
+    use crate::agents::{parse_ps, parse_stop};
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let id = chat.id;
+        let first = background_job(id);
+        let mut second = background_job(id);
+        second.id = "0193f2a4-7c1e-7d3a-9b2f-1a2bca11ab1e".parse().unwrap();
+        let mut other = background_job(SessionId::new());
+        other.id = "0193f2a4-7c1e-7d3a-9b2f-1a2bdeadbeef".parse().unwrap();
+        let mut ended = background_job(id);
+        ended.id = JobId::new();
+        ended.state = JobState::Exited;
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            // Even a stale or unfiltered response cannot expand the scope.
+            for step in 0..7 {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(
+                    request.action,
+                    ClientAction::ListJobs { session_id: Some(s) } if s == id
+                ));
+                let mut listing = vec![other.clone(), ended.clone()];
+                if step != 6 {
+                    listing.extend([first.clone(), second.clone()]);
+                }
+                reply(&mut stream, &request, ServerResult::Jobs(listing)).await;
+                let targets: &[&JobRecord] = match step {
+                    3 => &[&second],
+                    4 | 5 => &[&first, &second],
+                    _ => &[],
+                };
+                for &job in targets {
+                    let request = read_request(&mut stream).await;
+                    assert!(matches!(
+                        request.action, ClientAction::KillJob { job_id } if job_id == job.id
+                    ));
+                    if step == 5 && job.id == first.id {
+                        reply_result(
+                            &mut stream,
+                            &request,
+                            Err(ProtocolError {
+                                code: ErrorCode::InvalidRequest,
+                                message: "Job still running.".into(),
+                                detail: None,
+                            }),
+                        ).await;
+                        continue;
+                    }
+                    let mut result = job.clone();
+                    result.state = if job.id == first.id {
+                        JobState::Exited
+                    } else {
+                        JobState::Killed
+                    };
+                    reply(&mut stream, &request, ServerResult::Jobs(vec![result])).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        for (draft, action, expected) in [
+            (
+                "/ps",
+                parse_ps(""),
+                "Job 3c4d5e6f in this chat, running 3 min: cargo build --release\n\
+                 Job ca11ab1e in this chat, running 3 min: cargo build --release\n\
+                 /stop <job-id> stops one. /stop stops all in this chat.",
+            ),
+            (
+                "/stop deadbeef",
+                parse_stop("deadbeef"),
+                "No running background job is deadbeef. /ps lists them.",
+            ),
+            (
+                "/stop 0193f2a4",
+                parse_stop("0193f2a4"),
+                "0193f2a4 names several jobs. Use more of its ID.",
+            ),
+            ("/stop CA11AB1E", parse_stop("CA11AB1E"), "Stopped job ca11ab1e."),
+            ("/stop", parse_stop(""), "Job 3c4d5e6f already ended.\nStopped job ca11ab1e."),
+            (
+                "/stop",
+                parse_stop(""),
+                "Could not confirm that job 3c4d5e6f stopped. Job still running.\nStopped job ca11ab1e.",
+            ),
+            ("/stop", parse_stop(""), "No background commands are running in this chat."),
+        ] {
+            worker.handle(Action::AgentActivity {
+                session: chat.clone(),
+                action: action.unwrap(),
+                draft: draft.into(),
+                ceiling: None,
+            }).await.unwrap();
+            let message = match rx.recv().await.unwrap() {
+                Update::AgentNotice(message) => message,
+                Update::Error { message, draft: restored } => {
+                    assert_eq!(restored.as_deref(), Some(draft));
+                    message
+                }
+                _ => panic!("expected a job command response"),
+            };
+            assert_eq!(message, expected, "{draft}");
+        }
+        server.await.unwrap();
+    })
+    .await
+    .expect("chat job commands must finish");
 }
 
 /// A direct agent of `parent` in `state`.
@@ -6439,6 +6607,7 @@ async fn agents_list_shows_pause_cause_answering_mail_unread_and_open_questions(
                 pause_requested: false,
                 pause_reason: None,
                 final_response: None,
+                attempt_started_at: None,
                 model_retry: None,
             };
             let run_id = run.id;
@@ -8885,6 +9054,7 @@ impl DirectoryDaemon {
                     pause_requested: false,
                     pause_reason: None,
                     final_response: None,
+                    attempt_started_at: None,
                     model_retry: None,
                 };
                 Ok(command_receipt(command, CommandResult::Run(run)))
@@ -9897,6 +10067,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            attempt_started_at: None,
             model_retry: None,
             final_response: None,
         };
@@ -10874,6 +11045,7 @@ async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
                 pause_requested: false,
                 pause_reason: None,
                 final_response: None,
+                attempt_started_at: None,
                 model_retry: None,
             };
             reply(

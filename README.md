@@ -73,7 +73,7 @@ Setup installs a private llama.cpp CUDA environment and a systemd user service. 
 
 Open `/model` to see which models are installed and which you can download. Choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
 
-After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. Managed oMLX on Mac can switch on the next turn. Linux restarts the service to load a new default. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
+After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. On managed Mac and Linux engines, chats following the default switch on their next turn. A running turn keeps its model. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
 
 To review the files that would be removed, use `/model remove ID`. The initial selection is **Cancel**. To unregister a model and keep its files, run `quip model remove ID --keep-files`.
 
@@ -131,7 +131,11 @@ Use `/rename` to edit the current chat's name or type `/rename NAME`. Use `/move
 
 Use `/tree`, `/fork`, and `/clone` to manage history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Escape stops the turn; outside a goal it also brings the queued text back, and Enter then sends it as a new turn in place of the stopped one. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Use `/quit` to detach while a goal runs. Otherwise, pressing Ctrl-C twice detaches the terminal.
+While Quip works, press **Enter** to steer it after the current response and any tools finish. During generation, **Esc** sends pending steering immediately. **Tab** queues an ordinary message for the end of the turn. **Alt+Enter** also queues a follow-up. In an empty editor, **Shift+Left** brings back the last queued message for editing. **Alt+Up** brings back all of them. Use `/pause` to pause even with steering pending.
+
+The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs and `/stop` to stop them. Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
+
+Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Use `/quit` to detach while a goal runs. Otherwise, pressing Ctrl-C twice detaches the terminal.
 
 ### Goals and agents
 
@@ -144,6 +148,8 @@ Start a goal in a chat with `/goal` followed by an objective. Quip continues acr
 ```
 
 Press **Ctrl+C** in the chat to pause a running goal and keep your draft and queued messages. A text selection still takes priority for copying. When a response hits its output limit, Quip automatically tries smaller steps and includes queued steering. If the model still runs out of room after two retries, or an older version already stopped here, use `/goal resume`.
+
+You can keep chatting while a goal is paused or blocked. Pending steering goes to the next turn that can take it in this chat. When you resume the goal, it sees the conversation since it stopped.
 
 Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal cancel` to control the goal, and `/goal queue <objective>` to line up another one. See `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
 

@@ -483,6 +483,19 @@ fn finishing_releases_the_slot_and_promotes_the_oldest_queued_goal_atomically() 
 
 #[test]
 fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt() {
+    check_reconciliation("fixture_write", serde_json::Value::Null, "lost receipt");
+}
+
+#[test]
+fn an_older_goal_edit_keeps_manual_reconciliation_before_and_after_settlement() {
+    check_reconciliation(
+        "edit",
+        serde_json::json!({"path":"sample","edits":[{"oldText":"stale","newText":"new"}]}),
+        "invalid tool input: edits[0].oldText does not exactly match the original file",
+    );
+}
+
+fn check_reconciliation(name: &str, arguments: serde_json::Value, reason: &str) {
     let mut fixture = Fixture::new();
     let goal = fixture.create_goal(GoalSlot::Active, 2);
     let attempt = fixture.claim(goal.clone(), 3);
@@ -492,8 +505,8 @@ fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt(
             lease: attempt.lease,
             id: tool,
             call_id: "fixture".into(),
-            name: "fixture_write".into(),
-            arguments: serde_json::Value::Null,
+            name: name.into(),
+            arguments,
             effect: EffectKind::Mutating,
         },
         Command::StartTool {
@@ -503,7 +516,7 @@ fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt(
         Command::MarkToolUncertain {
             lease: attempt.lease,
             id: tool,
-            reason: "lost receipt".into(),
+            reason: reason.into(),
         },
     ] {
         fixture
@@ -511,6 +524,11 @@ fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt(
             .execute(&CommandRequest::new(command), 4)
             .unwrap();
     }
+    fixture.store.recover_interrupted(4).unwrap();
+    assert_eq!(
+        fixture.store.get_tool(tool).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
     let complete = checkpoint(&fixture.blobs, 3, GoalStatusKind::Complete, None, None);
     let rejected = detail(&fixture.blobs, "premature completion");
     assert!(matches!(
@@ -536,6 +554,11 @@ fn uncertain_effects_block_completion_and_need_the_exact_reconciliation_receipt(
         })
         .unwrap();
 
+    fixture.store.recover_interrupted(6).unwrap();
+    assert_eq!(
+        fixture.store.get_tool(tool).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
     let reconciliation = CommandRequest::new(Command::ReconcileTool {
         id: tool,
         outcome: ToolOutcome {

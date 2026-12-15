@@ -404,7 +404,9 @@ async fn an_update_another_process_holds_or_finished_is_not_repeated() {
         request.prepare(Some(&next())).await,
         Ok(install::Prepared::Busy)
     ));
-    let error = install::command(&request).await.unwrap_err();
+    let error = install::command(&request, &Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(error.to_string(), "another Quip is installing an update");
     drop(held);
     fixture.track(CRATES_IO, &next());
@@ -412,7 +414,9 @@ async fn an_update_another_process_holds_or_finished_is_not_repeated() {
         panic!("another terminal installed the release");
     };
     assert_eq!(version, next().to_string());
-    let error = install::command(&request).await.unwrap_err();
+    let error = install::command(&request, &Default::default())
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()
@@ -437,7 +441,9 @@ async fn quip_update_needs_an_answer_and_ignores_a_skip() {
         ok(&newer),
     ]);
     let request = fixture.request(&launch, &url);
-    let error = install::command(&request).await.unwrap_err();
+    let error = install::command(&request, &Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "could not check crates.io for a newer Quip: the index answered HTTP 500"
@@ -445,7 +451,7 @@ async fn quip_update_needs_an_answer_and_ignores_a_skip() {
     assert!(launch.store.load().last_error.is_some());
     for _ in 0..2 {
         assert!(matches!(
-            install::command(&request).await,
+            install::command(&request, &Default::default()).await,
             Ok(install::Done::UpToDate)
         ));
         assert!(launch.store.load().last_error.is_none());

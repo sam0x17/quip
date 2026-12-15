@@ -105,9 +105,11 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         probe_claim,
         expected,
         split,
+        others,
     } = config
         .prepare_blocking(Some(&device(unreadable_gpu())))
         .unwrap();
+    assert!(others.is_empty());
     assert_eq!(expected, placement::Expectation::one(config.placement));
     assert_eq!(split, None);
     assert!(probe_claim.is_none());
@@ -1016,6 +1018,34 @@ fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
 }
 
 #[test]
+fn router_inventory_is_exact_and_exclusively_resident() {
+    let parse = |rows: &[(&str, &str)]| {
+        let data: Vec<_> = rows
+            .iter()
+            .map(|(id, value)| serde_json::json!({"id":id,"status":{"value":value}}))
+            .collect();
+        model_states(
+            &serde_json::to_vec(&serde_json::json!({"data":data})).unwrap(),
+            &["a", "b"],
+        )
+    };
+    let states = parse(&[("b", "loaded"), ("a", "unloaded")]).unwrap();
+    assert_eq!(states["b"], ModelState::Loaded);
+    assert_eq!(states["a"], ModelState::Unloaded);
+    for rows in [
+        &[("b", "loaded")][..],
+        &[("b", "unloaded"), ("b", "loaded")],
+        &[("b", "loaded"), ("c", "unloaded")],
+        &[("b", "loaded"), ("a", "unloaded"), ("c", "unloaded")],
+        &[("b", "loading"), ("a", "sleeping")],
+        &[("b", "loaded"), ("a", "loaded")],
+        &[("b", "unloaded"), ("a", "unknown")],
+    ] {
+        assert!(matches!(parse(rows), Err(LlamaError::InvalidStatus)));
+    }
+}
+
+#[test]
 fn metrics_read_the_token_counters_in_the_pinned_server_format() {
     // The pinned server prints every metric as a double after its HELP and
     // TYPE lines, so totals from a million up use exponent notation.
@@ -1136,10 +1166,26 @@ pub(crate) mod linux {
         let Ok(port) = std::env::var("QUIP_TEST_LLAMA_FIXTURE_PORT") else {
             return;
         };
-        // The model the router serves, `local-qwen4` unless the launch names
-        // the catalog model as a managed plan does.
-        let model_id =
-            std::env::var("QUIP_TEST_LLAMA_FIXTURE_MODEL").unwrap_or_else(|_| "local-qwen4".into());
+        // Discover every model through the staged preset, just as the router
+        // does. One worker can hold the resident slot at a time.
+        let preset = fs::read_to_string("models.ini").unwrap();
+        let models: Vec<_> = preset
+            .lines()
+            .filter_map(|line| line.strip_prefix('[')?.strip_suffix(']'))
+            .collect();
+        let mut resident = models[0];
+        let mut confirming = false;
+        let trace = |event: &str, id: &str| {
+            if models.len() > 1 {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open("transitions")
+                    .unwrap();
+                writeln!(file, "{event} {id}").unwrap();
+            }
+        };
         let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
         let key = fs::read_to_string("api-key").unwrap();
         let expected = format!("Bearer {}", key.trim_end());
@@ -1148,7 +1194,7 @@ pub(crate) mod linux {
         let mut model: Option<std::process::Child> = None;
         // Open `/models/sse` streams.
         let mut streams: Vec<TcpStream> = Vec::new();
-        let publish = |streams: &mut Vec<TcpStream>, data: serde_json::Value| {
+        let publish = |streams: &mut Vec<TcpStream>, model_id: &str, data: serde_json::Value| {
             let event = serde_json::json!({
                 "model": model_id,
                 "event": "status_change",
@@ -1198,19 +1244,30 @@ pub(crate) mod linux {
             } else if method == "POST" && path == "/models/load" {
                 // Quip loads the model explicitly before dispatch.
                 let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                if body != serde_json::json!({"model": model_id}) || state != "unloaded" {
-                    ("400 Bad Request", "{}".into())
-                } else {
+                if let Some(&id) = models
+                    .iter()
+                    .find(|id| body == serde_json::json!({"model": id}))
+                    && state == "unloaded"
+                    && !confirming
+                {
+                    resident = id;
+                    trace("load", id);
                     publish(
                         &mut streams,
+                        id,
                         serde_json::json!({"status": "loading", "progress": {
                             "stages": ["text_model"], "current": "text_model", "value": 0.0,
                         }}),
                     );
-                    let child = std::process::Command::new("/bin/sleep")
-                        .arg("600")
-                        .spawn()
-                        .unwrap();
+                    let child = if models.len() == 1 {
+                        std::process::Command::new("/bin/sleep").arg("600").spawn()
+                    } else {
+                        // Exit on pipe closure even if a switch assertion fails.
+                        std::process::Command::new("/bin/cat")
+                            .stdin(Stdio::piped())
+                            .spawn()
+                    }
+                    .unwrap();
                     fs::write("model-pid", child.id().to_string()).unwrap();
                     fs::write("model-state", "loaded").unwrap();
                     model = Some(child);
@@ -1219,12 +1276,18 @@ pub(crate) mod linux {
                     if let Ok(memory) = fs::read("memory") {
                         loaded["memory"] = serde_json::from_slice(&memory).unwrap();
                     }
-                    publish(&mut streams, loaded);
+                    publish(&mut streams, id, loaded);
                     ("200 OK", r#"{"success":true}"#.into())
+                } else {
+                    ("400 Bad Request", "{}".into())
                 }
             } else if method == "POST" && path == "/v1/chat/completions" {
                 // Without autoload the router refuses an unloaded model.
-                if state == "unloaded" {
+                if state == "unloaded"
+                    || (models.len() > 1
+                        && serde_json::from_slice::<serde_json::Value>(&payload).unwrap()["model"]
+                            != resident)
+                {
                     (
                         "400 Bad Request",
                         r#"{"error":{"code":400,"message":"model is not loaded"}}"#.into(),
@@ -1234,7 +1297,7 @@ pub(crate) mod linux {
                 }
             } else if method == "POST" && path == "/models/unload" {
                 let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                if body != serde_json::json!({"model": model_id}) {
+                if body != serde_json::json!({"model": resident}) {
                     ("400 Bad Request", "{}".into())
                 } else if state == "loaded" || state == "sleeping" {
                     if let Some(mut child) = model.take() {
@@ -1248,17 +1311,31 @@ pub(crate) mod linux {
                         .unwrap();
                     writeln!(unloads, "unload").unwrap();
                     fs::write("model-state", "unloaded").unwrap();
+                    trace("unload", resident);
+                    confirming = models.len() > 1;
                     ("200 OK", r#"{"success":true}"#.into())
                 } else {
                     ("400 Bad Request", "{}".into())
                 }
             } else if path == "/v1/models" {
-                (
-                    "200 OK",
-                    serde_json::json!({"data": [{"id": model_id, "status": {"value": state}}]})
-                        .to_string(),
-                )
-            } else if path == format!("/metrics?model={model_id}&autoload=false") {
+                if confirming {
+                    trace("confirmed", resident);
+                    confirming = false;
+                }
+                let rows: Vec<_> = models
+                    .iter()
+                    .rev()
+                    .map(|&id| {
+                        let value = if id == resident {
+                            state.as_str()
+                        } else {
+                            "unloaded"
+                        };
+                        serde_json::json!({"id": id, "status": {"value": value}})
+                    })
+                    .collect();
+                ("200 OK", serde_json::json!({"data": rows}).to_string())
+            } else if path == format!("/metrics?model={resident}&autoload=false") {
                 ("200 OK", fs::read_to_string("metrics").unwrap())
             } else {
                 ("404 Not Found", "{}".into())
@@ -1282,18 +1359,17 @@ pub(crate) mod linux {
     }
 
     /// Replace `config`'s executable with a script that runs
-    /// [`router_fixture_child`] for `config`'s model on the port the engine
+    /// [`router_fixture_child`] for the staged models on the port the engine
     /// passes.
     fn write_fixture_router(config: &LlamaConfig) {
         let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
-            "#!/bin/sh\nexport QUIP_TEST_LLAMA_FIXTURE_MODEL={}\n\
+            "#!/bin/sh\numask 077\n\
              printf '%s\\n' \"$@\" > router-args\n\
              while [ \"$#\" -gt 0 ]; do\n\
              if [ \"$1\" = --port ]; then export QUIP_TEST_LLAMA_FIXTURE_PORT=\"$2\"; fi\n\
              shift\ndone\nexec {} --exact engine::llama::tests::linux::router_fixture_child\n",
-            quote(&config.model_id),
             quote(runner.to_str().unwrap()),
         );
         crate::test_support::write_executable(&config.executable, &wrapper);
@@ -1341,6 +1417,41 @@ pub(crate) mod linux {
         write_fixture_router(&config);
         let devices = (config.kv_cache == KvCache::Q8).then(|| device(idle_gpu()));
         LlamaEngine::launch(config, devices).await
+    }
+
+    /// Substitute the fixture executable and driver for a managed launch,
+    /// keeping the plan's selected GPU, verified weights and original locks.
+    pub(in crate::engine) async fn launch_fixture_inventory(
+        mut first: LlamaConfig,
+        mut others: Vec<LlamaConfig>,
+        stores: BTreeMap<String, crate::engine::weight_removal::Serving>,
+        runtime: PathBuf,
+    ) -> Result<LlamaEngine, LlamaError> {
+        let generation = first.working_directory.clone();
+        let mut paths = Vec::new();
+        for worker in std::iter::once(&mut first).chain(&mut others) {
+            paths.push(worker.weights.parent().unwrap().canonicalize()?);
+            worker.executable = runtime.join("llama-server");
+            worker.library_directory = runtime.clone();
+        }
+        write_fixture_router(&first);
+        let gpu = GpuSet::of(
+            first.gpu_reading.as_deref().unwrap(),
+            "595.91.07".into(),
+            idle_gpu(),
+            listing(&FIXTURE_GPUS[..1]),
+        )?;
+        let engine = LlamaEngine::launch_inventory(first, Some(gpu), others, stores).await?;
+        inherited_stores(engine.pid(), &paths);
+        fs::write(
+            generation.join("metrics"),
+            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+        )?;
+        fs::write(
+            generation.join("memory"),
+            memory(17_157_376_512, 12_060_602_368).to_string(),
+        )?;
+        Ok(engine)
     }
 
     /// Start `config` on a router that exits at once, as a launch whose
@@ -1482,7 +1593,7 @@ pub(crate) mod linux {
         }
     }
 
-    async fn request(engine: &LlamaEngine) {
+    async fn request(engine: &LlamaEngine, model: &str) {
         let response = engine
             .control
             .client
@@ -1491,7 +1602,7 @@ pub(crate) mod linux {
                 engine.control.address
             ))
             .bearer_auth(&engine.control.api_key)
-            .body(r#"{"model":"local-qwen4"}"#)
+            .body(serde_json::json!({"model": model}).to_string())
             .send()
             .await
             .unwrap();
@@ -1505,6 +1616,164 @@ pub(crate) mod linux {
 
     fn unloads(generation: &Path) -> usize {
         fs::read_to_string(generation.join("unloads")).map_or(0, |unloads| unloads.lines().count())
+    }
+
+    /// A held lock in the parent alone would let another daemon remove the
+    /// weights if the parent died before its router. Check the descriptors
+    /// after exec, including the model that has not loaded yet.
+    fn inherited_stores(pid: u32, stores: &[PathBuf]) {
+        let descriptors: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .collect();
+        for store in stores {
+            assert!(
+                descriptors.contains(store),
+                "missing inherited store {store:?}"
+            );
+            let directory = File::open(store).unwrap();
+            assert_eq!(
+                FileExt::try_lock_exclusive(&directory).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    fn inventory_pair(root: &Path) -> (LlamaConfig, LlamaConfig) {
+        let mut first = fixture(root);
+        let mut second = fixture(&directory(&root.join("other")));
+        first.model_id = "qwen4-abliterated".into();
+        second.model_id = "qwen4-standard".into();
+        first.idle_timeout_seconds = 0;
+        second.idle_timeout_seconds = 0;
+        second.executable = first.executable.clone();
+        second.library_directory = first.library_directory.clone();
+        second.working_directory = first.working_directory.clone();
+        write_fixture_router(&first);
+        (first, second)
+    }
+
+    #[tokio::test]
+    async fn inventory_requires_a_lease_for_every_store_before_staging() {
+        use crate::engine::weight_removal::Serving;
+
+        let root = private_temp();
+        let (first, second) = inventory_pair(root.path());
+        let generation = first.working_directory.clone();
+        let store = Serving::acquire(first.weights.parent().unwrap()).unwrap();
+        let stores = BTreeMap::from([(first.model_id.clone(), store)]);
+        assert!(matches!(
+            LlamaEngine::launch_inventory(first, None, vec![second], stores).await,
+            Err(LlamaError::Invalid(_))
+        ));
+        assert!(fs::read_dir(generation).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn inventory_switch_confirms_unload_and_respects_external_work_on_either_model() {
+        use crate::engine::weight_removal::Serving;
+
+        const A: &str = "qwen4-abliterated";
+        const B: &str = "qwen4-standard";
+        const IDLE: &str = "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n";
+        let root = private_temp();
+        let (first, second) = inventory_pair(root.path());
+        let generation = first.working_directory.clone();
+        let stores = [&first, &second]
+            .map(|config| config.weights.parent().unwrap().canonicalize().unwrap());
+        let leases = [A, B]
+            .into_iter()
+            .zip(&stores)
+            .map(|(id, path)| (id.to_owned(), Serving::acquire(path).unwrap()))
+            .collect();
+        let mut engine =
+            LlamaEngine::launch_inventory(first, Some(device(idle_gpu())), vec![second], leases)
+                .await
+                .unwrap();
+        inherited_stores(engine.pid(), &stores);
+        assert!(engine.gate_for("not-installed").is_err());
+        let unloaded = model_activity(ModelState::Unloaded, (0, 0));
+        assert_eq!(engine.status().await.unwrap(), Some(unloaded));
+        let residency = engine.residency(None);
+        assert_eq!(residency.resident(), None);
+        assert!(!generation.join("transitions").exists());
+        let trace = || fs::read_to_string(generation.join("transitions")).unwrap();
+        fs::write(generation.join("metrics"), IDLE).unwrap();
+        fs::write(
+            generation.join("memory"),
+            memory(17_157_376_512, 12_060_602_368).to_string(),
+        )
+        .unwrap();
+
+        // The same chat changes models, so it need not wait out another
+        // chat's linger period. Take the lease before residency as routes do.
+        let session = quip_types::SessionId::new();
+        for (id, other) in [(A, B), (B, A)] {
+            let gate = engine.gate_for(id).unwrap();
+            let lease = gate.acquire().unwrap();
+            let admission = timeout(
+                Duration::from_secs(15),
+                residency.admit_window(id, session, false),
+            )
+            .await
+            .expect("inventory admission did not settle")
+            .unwrap();
+            assert_eq!(residency.resident().as_deref(), Some(id));
+            if id == B {
+                // No status call by the test or the second loader can
+                // substitute for the unloader's own confirmation.
+                assert_eq!(trace(), format!("load {A}\nunload {A}\nconfirmed {A}\n"));
+                assert!(rustix::process::test_kill_process(model_pid(&generation)).is_err());
+            }
+            timeout(Duration::from_secs(15), gate.check_dispatch())
+                .await
+                .expect("worker dispatch did not settle")
+                .unwrap();
+            let pid = u32::try_from(model_pid(&generation).as_raw_nonzero().get()).unwrap();
+            inherited_stores(pid, &stores);
+            assert_eq!(
+                engine.control.model_state(other).await.unwrap(),
+                ModelState::Unloaded
+            );
+            request(&engine, id).await;
+            assert_eq!(
+                engine.status().await.unwrap(),
+                Some(model_activity(ModelState::Loaded, (0, 0)))
+            );
+            assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
+            drop((admission, lease));
+
+            // The worker is busy outside Quip's leases. Neither stopping
+            // the router nor removing this model may terminate that work.
+            fs::write(
+                generation.join("metrics"),
+                "llamacpp:requests_processing 1\nllamacpp:requests_deferred 2\n",
+            )
+            .unwrap();
+            assert_eq!(
+                engine.status().await.unwrap(),
+                Some(model_activity(ModelState::Loaded, (1, 2)))
+            );
+            assert!(matches!(engine.prepare_stop().await, Err(LlamaError::Busy)));
+            assert!(matches!(
+                engine.release_for_removal(id).await,
+                Err(LlamaError::Busy)
+            ));
+            assert!(rustix::process::test_kill_process(model_pid(&generation)).is_ok());
+            fs::write(generation.join("metrics"), IDLE).unwrap();
+        }
+        engine.release_for_removal(B).await.unwrap();
+        assert_eq!(
+            trace(),
+            format!("load {A}\nunload {A}\nconfirmed {A}\nload {B}\nunload {B}\nconfirmed {B}\n")
+        );
+        assert_eq!(engine.status().await.unwrap(), Some(unloaded));
+        // With both workers gone and our own copies closed, the router
+        // alone still protects both stores until its process exits.
+        engine.stores.clear();
+        inherited_stores(engine.pid(), &stores);
+        engine.stop(false).await.unwrap();
+        assert_eq!(engine.status().await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1531,7 +1800,7 @@ pub(crate) mod linux {
 
         let lease = gate.acquire().unwrap();
         gate.check_dispatch().await.unwrap();
-        request(&engine).await;
+        request(&engine, "local-qwen4").await;
         let first = model_pid(&generation);
         assert_eq!(engine.status().await.unwrap(), Some(loaded));
         // A held lease covers admitted, queued, loading and running work.
@@ -1546,7 +1815,7 @@ pub(crate) mod linux {
 
         let lease = gate.acquire().unwrap();
         gate.check_dispatch().await.unwrap();
-        request(&engine).await;
+        request(&engine, "local-qwen4").await;
         let second = model_pid(&generation);
         assert_ne!(first, second);
         assert_eq!(engine.status().await.unwrap(), Some(loaded));

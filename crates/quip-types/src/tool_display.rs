@@ -22,25 +22,25 @@ pub struct ToolDisplay {
     /// rows for searches: `grep` and `find` matches, `ls` entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<u64>,
-    /// Lines an `edit` added.
+    /// Lines a file change added.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<u32>,
-    /// Lines an `edit` removed.
+    /// Lines a file change removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removed: Option<u32>,
-    /// Hunks in an `edit`'s patch.
+    /// Hunks in the saved patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hunks: Option<u32>,
     /// Whether a `write` created its file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
-    /// Lines in an `edit`'s file after the edit, counted as [`str::lines`]
+    /// Lines in the file after the change, counted as [`str::lines`]
     /// counts them. With [`ToolDisplay::final_newline`] and the added and
     /// removed lines, a client numbers the patch as a diff of the file and
     /// knows whether lines follow the last hunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_lines: Option<u64>,
-    /// Whether an `edit`'s file ends with a line break after the edit.
+    /// Whether the file ends with a line break after the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_newline: Option<bool>,
 }
@@ -161,7 +161,7 @@ pub struct ToolSummary {
     pub diff: Option<DiffStat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
-    /// The journal keeps this edit's patch, inline or in a blob.
+    /// The journal can supply a diff for this edit or write.
     #[serde(default)]
     pub has_patch: bool,
     /// The background job a `bash` call's command moved into while it was

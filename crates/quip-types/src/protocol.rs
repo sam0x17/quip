@@ -508,6 +508,15 @@ impl std::fmt::Debug for InlineEnvironment {
     }
 }
 
+/// A best-effort request to deliver the head of the saved steering queue
+/// during this exact generation. The queue remains authoritative.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteeringRequest {
+    pub lease: RunLease,
+    pub stream_id: String,
+    pub input_id: NodeId,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientRequest {
     pub version: u32,
@@ -601,6 +610,7 @@ pub enum ClientAction {
     ResumeTurn(Box<CommandRequest>),
     /// Runtime accepts exactly RequestRunPause, then signals cancellation.
     CancelTurn(Box<CommandRequest>),
+    SteerTurn(SteeringRequest),
     /// Pause only a backoff that is still scheduled when the journal
     /// applies the request. Replies with the paused run, or ActiveRun(None).
     CancelScheduledRetry {
@@ -724,10 +734,10 @@ pub enum ClientAction {
         session_id: SessionId,
         call_ids: Vec<String>,
     },
-    /// The patch an `edit` call displayed, cut to at most `max_bytes` (1 to
-    /// [`MAX_TOOL_PATCH_BYTES`]) at a line boundary. Its arguments and other
-    /// output are never sent. A daemon too old for this request answers
-    /// `InvalidRequest`.
+    /// A saved edit or write patch, cut to at most `max_bytes` (1 to
+    /// [`MAX_TOOL_PATCH_BYTES`]) at a line boundary. Earlier creations
+    /// supply additions from the saved content. The reply omits other
+    /// arguments and output. Older daemons may answer `InvalidRequest`.
     GetToolPatch {
         tool_id: ToolInvocationId,
         max_bytes: u32,
@@ -920,6 +930,8 @@ pub struct ServerResponse {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
     LaunchResourcesSet,
+    /// Whether the current generation was notified. The journal records delivery.
+    SteeringRequested(bool),
     SessionTransfer(Box<SessionTransferResult>),
     SessionResources(ResourceInventory),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
@@ -991,13 +1003,10 @@ pub enum ServerResult {
         summaries: Vec<ToolSummary>,
         more: Vec<String>,
     },
-    /// `patch` is `None` for a call that recorded none: another tool, a failed
-    /// edit, or one still running. `truncated` is set when the edit displayed
-    /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
-    /// is the artifact holding the edit's whole patch, when it saved one.
-    /// `display` holds the edit's display facts, sent with a patch so a
-    /// client can number an edit's diff lines; an older daemon or edit has
-    /// none.
+    /// `patch` is `None` when there is no saved file diff. `truncated` marks
+    /// a shortened preview or a reply cut at `max_bytes`. `blob` is the
+    /// full patch artifact when available. The optional `display` facts let
+    /// a client number the diff lines.
     ToolPatch {
         patch: Option<String>,
         truncated: bool,

@@ -2,7 +2,7 @@
 //!
 //! A daemon fixes the settings it reads only at startup. It reads the custom
 //! prompt, the skill settings, `[context]`, `[thinking]` and, on a managed
-//! oMLX engine, `execution.model` again whenever a run is prepared, through
+//! engine, `execution.model` again whenever a run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
 //! a newer save than its parent, and `[providers]` at every model request
 //! and model listing of a chat. A Claude Code or Codex import reads the
@@ -79,10 +79,8 @@ pub struct HotSettings {
     pub context: ContextPreferences,
     /// The default thinking level and the levels saved for each model.
     pub thinking: ThinkingPreferences,
-    /// The model a chat without a model of its own uses, while the daemon
-    /// runs a managed oMLX engine, which serves every installed model: the
-    /// saved `execution.model`. `None` for every other engine, whose model
-    /// changes only at a daemon start.
+    /// The saved default for chats without a model of their own. Managed
+    /// engines can serve a new default at the next turn.
     pub default_model: Option<String>,
     /// Whether images reach the model. Runs read it before each model
     /// request, not only when they start.
@@ -105,9 +103,8 @@ pub struct LiveSettings {
     baseline: Settings,
     /// The `[goals]` settings the daemon started with.
     goals: GoalPreferences,
-    /// The daemon runs a managed oMLX engine, so it follows the saved
-    /// default model.
-    follows_model: bool,
+    /// A default can change live only within the running execution mode.
+    execution_mode: &'static str,
     state: Mutex<LiveState>,
 }
 
@@ -132,13 +129,8 @@ impl LiveSettings {
         } = baseline;
         let retry = effective.retry;
         let queue = effective.queue_modes();
-        let follows_model = matches!(
-            effective.execution,
-            super::ExecutionSettings::ManagedOmlx(_)
-        );
-        let default_model = follows_model
-            .then(|| effective.execution.managed_model().map(str::to_owned))
-            .flatten();
+        let execution_mode = effective.execution.mode();
+        let default_model = effective.execution.managed_model().map(str::to_owned);
         let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
         let goals = effective.goals;
         let current = HotSettings {
@@ -156,7 +148,7 @@ impl LiveSettings {
         };
         Self {
             store,
-            follows_model,
+            execution_mode,
             state: Mutex::new(LiveState {
                 current: Arc::new(current),
                 retry,
@@ -216,7 +208,7 @@ impl LiveSettings {
     fn refresh(&self) -> MutexGuard<'_, LiveState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match self.store.load_cached() {
-            Ok(snapshot) => state.observe(&self.baseline, &snapshot, self.follows_model),
+            Ok(snapshot) => state.observe(&self.baseline, &snapshot, self.execution_mode),
             // Before any file exists the daemon runs on its startup values.
             Err(SettingsError::Missing) if !state.loaded => state.error = None,
             Err(SettingsError::Missing) => {
@@ -232,7 +224,7 @@ impl LiveSettings {
 }
 
 impl LiveState {
-    fn observe(&mut self, baseline: &Settings, snapshot: &SettingsSnapshot, follows_model: bool) {
+    fn observe(&mut self, baseline: &Settings, snapshot: &SettingsSnapshot, execution_mode: &str) {
         self.loaded = true;
         if self.seen.as_ref() != Some(&snapshot.stamp) {
             match restart_pending(baseline, &snapshot.settings) {
@@ -250,11 +242,10 @@ impl LiveState {
             };
             // A save that moves to another engine applies at the next start,
             // so the daemon keeps its default until then.
-            let default_model = match &snapshot.settings.execution {
-                super::ExecutionSettings::ManagedOmlx(managed) if follows_model => {
-                    Some(managed.model.clone())
-                }
-                _ => self.current.default_model.clone(),
+            let default_model = if settings.execution.mode() == execution_mode {
+                settings.execution.managed_model().map(str::to_owned)
+            } else {
+                self.current.default_model.clone()
             };
             let changed = !Arc::ptr_eq(&prompt, &self.current.custom_system_prompt)
                 || settings.skills != self.current.skills
@@ -425,11 +416,10 @@ mod tests {
         assert!(live.status().restart_pending.is_empty());
     }
 
-    /// A daemon on a managed oMLX engine reads the saved default model at
-    /// each turn without a restart; one on another engine, or a save that
-    /// moves to another engine, keeps the model it started with.
+    /// A managed engine follows the saved default at each turn until a
+    /// change of backend, when it keeps its last default until restart.
     #[test]
-    fn a_managed_omlx_daemon_follows_the_saved_default_model() {
+    fn managed_engines_follow_the_saved_default_only_in_their_own_mode() {
         use crate::settings::{ExecutionSettings, ManagedLlamaSettings, ManagedOmlxSettings};
         let omlx = |model: &str| {
             let mut managed = ManagedOmlxSettings::new("/venv/bin/python".into());
@@ -458,24 +448,36 @@ mod tests {
             execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
             ..Settings::default()
         };
-        store.update(&second.stamp, llama.clone()).unwrap();
+        store.update(&second.stamp, llama).unwrap();
         let hot = live.current();
         assert_eq!(hot.default_model.as_deref(), Some("qwen4-standard"));
         assert_eq!(hot.generation, 1);
         assert!(!live.status().restart_pending.is_empty());
 
-        // A daemon on managed llama.cpp has no default to follow.
-        let (_other, llama_store) = self::store();
-        let first = llama_store.initialize(llama).unwrap();
-        let live = started(&llama_store);
-        assert_eq!(live.current().default_model, None);
-        let mut moved = first.settings.clone();
+        // After restart, the running Linux backend follows its own
+        // default and ignores a later change back to the Mac backend.
+        let live = started(&store);
+        assert_eq!(
+            live.current().default_model.as_deref(),
+            Some("qwen4-abliterated")
+        );
+        let first = store.load().unwrap();
+        let mut moved = first.settings;
         if let ExecutionSettings::ManagedLlamaCpp(managed) = &mut moved.execution {
             managed.model = "qwen4-standard".into();
         }
-        llama_store.update(&first.stamp, moved).unwrap();
-        assert_eq!(live.current().default_model, None);
-        assert_eq!(live.status().restart_pending, ["execution.model"]);
+        let saved = store.update(&first.stamp, moved).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.default_model.as_deref(), Some("qwen4-standard"));
+        assert_eq!(hot.generation, 1);
+        assert!(live.status().restart_pending.is_empty());
+        store
+            .update(&saved.stamp, omlx("qwen4-abliterated"))
+            .unwrap();
+        let hot = live.current();
+        assert_eq!(hot.default_model.as_deref(), Some("qwen4-standard"));
+        assert_eq!(hot.generation, 1);
+        assert!(!live.status().restart_pending.is_empty());
     }
 
     #[test]
@@ -536,10 +538,10 @@ mod tests {
         assert_eq!(live.current().queue, QueueModes::default());
 
         let mut settings = first.settings.clone();
-        settings.steering_mode = quip_types::QueueMode::All;
+        settings.steering_mode = quip_types::QueueMode::OneAtATime;
         let second = store.update(&first.stamp, settings.clone()).unwrap();
         let hot = live.current();
-        assert_eq!(hot.queue.steering, quip_types::QueueMode::All);
+        assert_eq!(hot.queue.steering, quip_types::QueueMode::OneAtATime);
         assert_eq!(hot.queue.follow_up, quip_types::QueueMode::OneAtATime);
         assert_eq!(hot.generation, 0, "nothing a turn caches depends on it");
         assert_eq!(hot.stamp, Some(second.stamp.clone()));
@@ -550,7 +552,7 @@ mod tests {
         assert_eq!(
             live.current().queue,
             QueueModes {
-                steering: quip_types::QueueMode::All,
+                steering: quip_types::QueueMode::OneAtATime,
                 follow_up: quip_types::QueueMode::All,
             }
         );

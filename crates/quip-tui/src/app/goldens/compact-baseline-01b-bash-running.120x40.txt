@@ -10,8 +10,8 @@
  Run the transcript fixture scenario.
 
 
- Edited src/app.py (+4 -1)
- Created NOTES.md (25 lines)
+ [+] Edited src/app.py (+4 -1)
+ [+] Created NOTES.md (25 lines)
 
  Thinking...
 
@@ -31,7 +31,7 @@
 
 
 
- ⠋ Working (escape to interrupt)
+ ⠋ Working (0s • esc to interrupt)
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 

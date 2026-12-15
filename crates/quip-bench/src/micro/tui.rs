@@ -294,6 +294,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
         pause_requested: false,
         pause_reason: None,
         final_response: None,
+        attempt_started_at: None,
         model_retry: None,
     };
     let lease = RunLease {
@@ -321,6 +322,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                 let text = texts[revision as usize % texts.len()].clone();
                 revision += 1;
                 chat.preview(TurnPreview {
+                    steerable: true,
                     lease,
                     stream_id: "quip-bench".into(),
                     revision,

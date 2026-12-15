@@ -32,7 +32,7 @@ pub struct OmlxConfig {
     pub model_id: String,
     pub weights: PathBuf,
     pub port: NonZeroU16,
-    /// Model instances, each an alias that serves one request at a time.
+    /// Model instances. Each alias serves one request unless rows were validated.
     pub instances: NonZeroU32,
     /// The context ceiling of every instance, from 16,384 tokens to the
     /// model's limit. The daemon stages its resolved capacity here.
@@ -378,6 +378,7 @@ impl OmlxConfig {
 
     /// [`Self::stage`] for `staging`, checking the model's remote code
     /// against `reviewed`, which must be the code reviewed for this model.
+    #[cfg(test)]
     pub(super) fn stage_as(
         &self,
         base: &Path,
@@ -410,6 +411,26 @@ impl OmlxConfig {
         reviewed: &ReviewedCode,
         others_reviewed: &[ReviewedCode],
     ) -> Result<PreparedOmlx, OmlxError> {
+        self.stage_generation(
+            base,
+            host_memory_bytes,
+            staging,
+            qwen4_ple_ssd_offload,
+            (reviewed, others_reviewed),
+            None,
+        )
+    }
+
+    pub(super) fn stage_generation(
+        &self,
+        base: &Path,
+        host_memory_bytes: u64,
+        staging: Staging<'_>,
+        qwen4_ple_ssd_offload: bool,
+        reviews: (&ReviewedCode, &[ReviewedCode]),
+        rows: Option<crate::capacity::elastic::rows_check::Rows>,
+    ) -> Result<PreparedOmlx, OmlxError> {
+        let (reviewed, others_reviewed) = reviews;
         let model = self.catalog_entry()?;
         if reviewed.model != model.id {
             return Err(OmlxError::Invalid(
@@ -428,7 +449,21 @@ impl OmlxConfig {
         }
         validate_preferences(self.instances, self.idle_timeout_seconds)?;
         check_capacity(self.instances, host_memory_bytes)?;
-        let profile = model.mac_profile;
+        let mut profile = model.mac_profile;
+        if let Some(rows) = rows {
+            // The scheduler setting is server-wide. Never raise it for an
+            // alias that the rows check did not exercise.
+            if self.instances.get() != 1
+                || !self.others.is_empty()
+                || qwen4_ple_ssd_offload
+                || u64::from(self.context_tokens) != rows.window
+            {
+                return Err(OmlxError::Invalid(
+                    "Mac rows require one resident alias at the checked window",
+                ));
+            }
+            profile.inference_slots = rows.count.into();
+        }
         if !(MINIMUM_CONTEXT_TOKENS..=profile.context_tokens).contains(&self.context_tokens) {
             return Err(OmlxError::Invalid(
                 "the oMLX context must be between 16,384 tokens and the model's limit",
@@ -1062,6 +1097,65 @@ mod tests {
         for changed in [slots, mtp] {
             assert_ne!(capacity_preset_digest(&changed), digest);
         }
+    }
+
+    #[test]
+    fn rows_stage_the_same_scheduler_for_probe_and_production() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.context_tokens = 131_072;
+        let rows = crate::capacity::elastic::rows_check::Rows::new(4, 131_072).unwrap();
+        let mut entry = *catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        entry.mac_profile.inference_slots = rows.count.into();
+        for (name, kind) in [
+            ("production", Staging::Production { cache: None }),
+            ("probe", Staging::Probe),
+        ] {
+            let prepared = config
+                .stage_generation(
+                    &state.join(name),
+                    128 * GIB,
+                    kind,
+                    false,
+                    (&reviewed(&config), &[]),
+                    Some(rows),
+                )
+                .unwrap();
+            let settings = read_json(prepared.base.join("settings.json"));
+            assert_eq!(settings["scheduler"]["max_concurrent_requests"], 4);
+            assert_eq!(
+                settings["scheduler"],
+                capacity_settings(&entry.mac_profile)["scheduler"]
+            );
+            let models = read_json(prepared.base.join("model_settings.json"));
+            assert_eq!(
+                models["models"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .unwrap()["max_context_window"],
+                131_072
+            );
+        }
+        assert_eq!(
+            capacity_preset_digest(&entry),
+            "sha256:8a2b39e4a894e75cc89a38c2860ea994f235f1c326eb9a0292cfa1219d3a84b4"
+        );
+        config.instances = NonZeroU32::new(2).unwrap();
+        assert!(
+            config
+                .stage_generation(
+                    &state.join("multi"),
+                    256 * GIB,
+                    Staging::Probe,
+                    false,
+                    (&reviewed(&config), &[]),
+                    Some(rows)
+                )
+                .is_err()
+        );
     }
 
     #[test]

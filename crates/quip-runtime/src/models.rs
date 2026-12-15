@@ -80,18 +80,11 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// Finished jobs kept for `quip model jobs`; older ones are removed.
 const KEPT_FINISHED_JOBS: usize = 32;
 
-/// The next step of an installed model. A Mac's managed engine adds every
-/// installed model while it runs, which a chat then picks in `/model`, and
-/// takes a new default model at the next turn.
+/// A managed engine picks up verified installations between requests.
 fn installed_next_step() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "To use it for all agents, choose it in /settings on the Model row. With the engine Quip \
-         manages, chats can pick it in /model now, and the default changes at the next turn \
-         without a restart; otherwise the Quip service restarts to load it."
-    } else {
-        "To use it for all agents, choose it in /settings on the Model row; the Quip service \
-         restarts to load it."
-    }
+    "With a managed engine, choose the model in /model for this chat or in /settings on the \
+     Model row for all agents. The new default applies on the next turn. The first request \
+     may wait for other chats to finish using the engine."
 }
 
 /// What the service downloads from, and how. Production uses the catalog,

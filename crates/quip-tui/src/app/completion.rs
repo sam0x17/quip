@@ -85,9 +85,14 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
+    ("ps", "List background commands in this chat"),
+    (
+        "stop",
+        "[job-id] — Stop all background commands in this chat or just one",
+    ),
     (
         "jobs",
-        "[kill <job-id>] — List background commands, or stop one",
+        "[kill <job-id>] — List background commands across chats or stop one",
     ),
     (
         "reconcile",
@@ -619,10 +624,13 @@ impl Menu {
             self.close();
             return Ok(false);
         }
-        let value = format!("/{} ", self.command(index).0);
+        let name = self.command(index).0;
+        // A fuzzy match alone must never stop all of a chat's jobs.
+        let submit = name != "stop" || self.typed == "/stop";
+        let value = format!("/{name} ");
         self.close();
         editor.complete(self.start, &value, false, false)?;
-        Ok(true)
+        Ok(submit)
     }
 
     pub(super) fn render(&self, width: u16, accent: Style, muted: Style) -> Vec<Line<'static>> {
@@ -685,6 +693,50 @@ mod tests {
         editor.set_text(draft).unwrap();
         assert!(menu.apply(&mut editor).unwrap());
         editor.take()
+    }
+
+    #[test]
+    fn chat_job_commands_run_during_a_turn_without_interrupting_it() {
+        use super::super::tests::{attached, running};
+        use crate::{agents::Action as JobAction, network::Action};
+        for (text, expected) in [
+            ("/ps", JobAction::ChatJobs),
+            ("/stop", JobAction::StopChatJobs(None)),
+            (
+                "/stop 1234ABCD",
+                JobAction::StopChatJobs(Some("1234abcd".into())),
+            ),
+        ] {
+            let mut app = attached();
+            let turn = running(&app);
+            app.run = Some(turn.clone());
+            let (tx, mut rx) = mpsc::channel(4);
+            for ch in text.chars() {
+                app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+            }
+            assert!(!app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            let Ok(Action::AgentActivity {
+                session, action, ..
+            }) = rx.try_recv()
+            else {
+                panic!("{text} must run as a command");
+            };
+            assert_eq!(session.id, turn.session_id);
+            assert_eq!(action, expected);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.run.as_ref(), Some(&turn));
+            assert!(app.editor.text().is_empty());
+        }
+    }
+
+    #[test]
+    fn completing_a_partial_stop_command_does_not_execute_it() {
+        let mut menu = Menu::default();
+        menu.refresh("/sto");
+        let mut editor = Editor::new();
+        editor.set_text("/sto").unwrap();
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "/stop ");
     }
 
     #[test]
@@ -1003,7 +1055,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/36)",
+                "  (1/38)",
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.
@@ -1619,9 +1671,11 @@ mod tests {
                 "scoped-models",
                 "share",
                 "session",
+                "stop",
                 "skill:security-review",
                 "skill:simplify",
                 "skill:fix-slop",
+                "ps",
                 "resume",
                 "trust",
                 "jobs",
@@ -1710,12 +1764,13 @@ mod tests {
         );
         let rows = offered("/s");
         assert_eq!(
-            rows[..7],
+            rows[..8],
             [
                 "settings",
                 "scoped-models",
                 "share",
                 "session",
+                "stop",
                 "skill:security-review",
                 "skill:simplify",
                 "skillful",

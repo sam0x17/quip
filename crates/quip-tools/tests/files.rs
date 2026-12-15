@@ -596,7 +596,19 @@ async fn write_display_records_whether_it_created_the_file_and_its_lines() {
         )
         .await
         .unwrap();
-    assert_eq!(display(&created), json!({"lines": 3, "created": true}));
+    assert_eq!(
+        display(&created),
+        json!({
+            "lines": 3, "created": true, "added": 3, "removed": 0, "hunks": 1,
+            "file_lines": 3, "final_newline": true,
+        })
+    );
+    let patch = created.structured_content["patch"].as_str().unwrap();
+    assert!(
+        patch.starts_with("--- /dev/null\n+++ b/nested/new.txt\n"),
+        "{patch}"
+    );
+    assert!(patch.contains("+one\n+two\n+three\n"), "{patch}");
     let replaced = fixture
         .call(
             "write",
@@ -604,13 +616,79 @@ async fn write_display_records_whether_it_created_the_file_and_its_lines() {
         )
         .await
         .unwrap();
-    assert_eq!(display(&replaced), json!({"lines": 2, "created": false}));
+    assert_eq!(
+        display(&replaced),
+        json!({
+            "lines": 2, "created": false, "added": 1, "removed": 2, "hunks": 1,
+            "file_lines": 2, "final_newline": false,
+        })
+    );
     symlink("nested/new.txt", fixture.root.path().join("link.txt")).unwrap();
     let linked = fixture
         .call("write", json!({"path":"link.txt","content":""}))
         .await
         .unwrap();
-    assert_eq!(display(&linked), json!({"lines": 0, "created": false}));
+    assert_eq!(
+        display(&linked),
+        json!({
+            "lines": 0, "created": false, "added": 0, "removed": 2, "hunks": 1,
+            "file_lines": 0, "final_newline": false,
+        })
+    );
+    let patch = replaced.structured_content["patch"].as_str().unwrap();
+    assert!(patch.contains("-two\n-three\n+two\n"), "{patch}");
+    assert!(!text(&replaced).contains("three"));
+    assert_eq!(
+        replaced.structured_content["artifact_version"]["content_changed"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn a_write_preview_is_bounded_and_never_expands_the_model_receipt() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    fixture.context.limits.max_artifact_bytes = 128;
+    let path = fixture.root.path().join("long.txt");
+    fs::write(&path, "original\n").unwrap();
+    let content = "🦀\n".repeat(200);
+    let result = fixture
+        .call("write", json!({"path":"long.txt","content":content}))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    assert_eq!(result.structured_content["display_truncated"], true);
+    assert_eq!(result.structured_content["display"]["added"], 200);
+    assert_eq!(result.structured_content["display"]["removed"], 1);
+    let patch = result.structured_content["patch"].as_str().unwrap();
+    assert!(
+        patch.len() <= 128 && patch.contains("-original\n"),
+        "{patch}"
+    );
+    assert_eq!(result.content.len(), 1);
+    assert_eq!(text(&result), "Wrote 1000 bytes to long.txt.");
+    assert!(result.full_output.is_none());
+}
+
+#[tokio::test]
+async fn unchanged_or_binary_writes_preserve_the_receipt_without_a_misleading_patch() {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join("data");
+    for (previous, changed) in [
+        (b"abc".as_slice(), false),
+        (b"\0bc".as_slice(), true),
+        (b"\xff".as_slice(), true),
+    ] {
+        fs::write(&path, previous).unwrap();
+        let result = fixture
+            .call("write", json!({"path":"data","content":"abc"}))
+            .await
+            .unwrap();
+        let details = result.structured_content;
+        assert_eq!(details["display"], json!({"lines": 1, "created": false}));
+        assert!(details["patch"].is_null());
+        assert_eq!(details["artifact_version"]["content_changed"], changed);
+    }
 }
 
 #[tokio::test]

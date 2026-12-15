@@ -17,7 +17,7 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
         record ->> '$.outcome.structured_content.display_complete_lines',
         json_type(record, '$.outcome.structured_content.patch'),
         json_type(record, '$.outcome.structured_content.details_blob'),
-        CASE WHEN record ->> '$.name' = 'edit'
+        CASE WHEN record ->> '$.name' IN ('edit', 'write')
                   AND json_type(record, '$.outcome.structured_content.display') IS NULL
                   AND json_type(record, '$.outcome.structured_content.patch') = 'text'
              THEN record ->> '$.outcome.structured_content.patch' END,
@@ -29,7 +29,8 @@ const SUMMARY: &str = "SELECT id, state, record ->> '$.name',
         record ->> '$.outcome.structured_content.timed_out',
         record ->> '$.outcome.structured_content.output_limit',
         record ->> '$.outcome.structured_content.status',
-        record ->> '$.outcome.structured_content.job'
+        record ->> '$.outcome.structured_content.job',
+        json_type(record, '$.arguments.content')
    FROM tools INDEXED BY tools_session_call
   WHERE session_id = ?1 AND call_id = ?2
   ORDER BY rowid DESC LIMIT 1";
@@ -142,6 +143,7 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
     };
     let name = name.unwrap_or_default();
     let is_error = integer(row, 3)?.map(|value| value != 0);
+    let uncertain = state == ToolState::OutcomeUnknown || integer(row, 7)? == Some(1);
     let older_lines = match display {
         Some(_) => None,
         None => older_lines(&name, row)?,
@@ -154,13 +156,20 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
     let wall_ms = real(row, 6)?
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .map(|seconds| (seconds * 1000.0).round() as u64);
+    // Before writes saved patches, a creation still saved every added line
+    // in the call. An overwrite has no previous text to compare against.
+    let created_preview = name == "write"
+        && display.created == Some(true)
+        && patch_type.is_none()
+        && blob_type.is_none()
+        && text(row, 21)? == Some("text");
     Ok(Ok(ToolSummary {
         call_id: call_id.to_owned(),
         tool_id,
         run_id: Some(run_id),
         state,
         is_error,
-        uncertain: state == ToolState::OutcomeUnknown || integer(row, 7)? == Some(1),
+        uncertain,
         // A command Quip stopped at its timeout or output limit exits by
         // Quip's signal, not on its own, so it has no exit to report.
         exit_code: if integer(row, 17)? == Some(1) || integer(row, 18)? == Some(1) {
@@ -174,9 +183,14 @@ fn summary(row: &Row<'_>, call_id: &str) -> rusqlite::Result<Result<ToolSummary>
             .diff()
             .or_else(|| patch.as_deref().map(DiffStat::of_patch)),
         created: display.created,
-        has_patch: name == "edit"
-            && is_error != Some(true)
-            && (patch_type.as_deref() == Some("text") || blob_type.as_deref() == Some("object")),
+        has_patch: matches!(name.as_str(), "edit" | "write")
+            && state == ToolState::Settled
+            && is_error == Some(false)
+            && !uncertain
+            && (created_preview
+                || patch_type.as_deref() == Some("text")
+                || (blob_type.as_deref() == Some("object")
+                    && (name == "edit" || display.diff().is_some()))),
         // A command that detached into a background job is still running:
         // its result is provisional, and its exit arrives later as mail.
         job: (name == "bash" && text(row, 19)? == Some("detached"))

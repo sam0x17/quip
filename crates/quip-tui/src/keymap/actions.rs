@@ -254,6 +254,7 @@ actions! {
     // Quip's own actions. Upstream 1.8 binds none of these keys in its app and editor tables.
     AppAgentsFocus "app.agents.focus" App all(&["down"]), "Focus the agents panel";
     AppItemsInspect "app.items.inspect" App all(&["alt+o"]), "Inspect transcript items";
+    AppEditQueued "app.message.editLast" App all(&["shift+left"]), "Edit last queued message";
     AppAgentsApproval "app.agents.approval" App all(&["alt+a"]), "Review a waiting approval";
 }
 
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_found_by_id() {
         assert_eq!(Action::ALL.len(), INFO.len());
-        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 3);
+        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 4);
         let mut seen = HashSet::new();
         for (index, action) in Action::ALL.iter().enumerate() {
             assert_eq!(action.index(), index);

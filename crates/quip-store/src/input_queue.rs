@@ -11,7 +11,7 @@ pub enum InputAdvance {
     /// Unread agent mail continues the run at its final boundary. The
     /// executor stages it in the next model request.
     Mail,
-    Finished(Run),
+    Finished(Box<Run>),
 }
 
 /// Where an executor takes queued input.
@@ -19,6 +19,9 @@ pub enum InputAdvance {
 pub enum InputBoundary {
     /// Before a model request that follows a tool group: queued steering.
     Request,
+    /// Interrupt a generating request only if this steering input still
+    /// heads the batch. An editor can have taken it since the preview.
+    Steering(NodeId),
     /// Where the run would end, after a response without tool calls or a
     /// tool group that registered a wait: queued steering or a follow-up,
     /// then unread agent mail, and otherwise completion. The step that ends
@@ -37,21 +40,39 @@ impl Store {
         if !enabled(&self.connection)? {
             return Ok(Vec::new());
         }
-        let mut statement = self.connection.prepare(
-            "SELECT priority, substr(json_extract(record, '$.text'), 1, 256)
-             FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal",
-        )?;
-        let rows = statement.query_map([branch.to_string()], |row| {
-            Ok(QueuedInputPreview {
+        let goal = if schema::version(&self.connection)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
+            "CASE WHEN priority = 1 THEN goal_id END"
+        } else {
+            "NULL"
+        };
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT priority, substr(json_extract(record, '$.text'), 1, 256), id, {goal}
+             FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
+        ))?;
+        let mut rows = statement.query([branch.to_string()])?;
+        let mut previews = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row
+                .get::<_, String>(2)?
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid queued message ID".into()))?;
+            let goal_id = row
+                .get::<_, Option<String>>(3)?
+                .map(|raw| raw.parse())
+                .transpose()
+                .map_err(|_| StoreError::Corrupt("invalid queued goal ID".into()))?;
+            previews.push(QueuedInputPreview {
+                id: Some(id),
+                goal_id,
                 kind: if row.get::<_, u32>(0)? == 0 {
                     QueuedInputKind::Steering
                 } else {
                     QueuedInputKind::FollowUp
                 },
                 preview: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            });
+        }
+        Ok(previews)
     }
 
     /// Append at most one queued input and remove it atomically. At a final
@@ -120,6 +141,13 @@ impl Store {
         } else {
             batch(&tx, &run, final_response, delivery)?
         };
+        if let InputBoundary::Steering(id) = boundary
+            && queued
+                .first()
+                .is_none_or(|input| input.id != id || input.kind != QueuedInputKind::Steering)
+        {
+            return Ok(InputAdvance::Empty);
+        }
         let outcome = if !queued.is_empty() {
             for input in queued {
                 let branch = branch(&tx, run.branch_id)?;
@@ -153,7 +181,7 @@ impl Store {
         {
             InputAdvance::Mail
         } else if final_response && answering && !run.pause_requested {
-            InputAdvance::Finished(agents::end_answer(&tx, run, now)?)
+            InputAdvance::Finished(Box::new(agents::end_answer(&tx, run, now)?))
         } else if final_response {
             // SetRunState also preserves a pause that arrived before this commit.
             // A paused run leaves its mail unread for the turn that resumes it.
@@ -171,7 +199,7 @@ impl Store {
                     "completion did not return a run".into(),
                 ));
             };
-            InputAdvance::Finished(run)
+            InputAdvance::Finished(Box::new(run))
         } else {
             InputAdvance::Empty
         };
@@ -256,9 +284,8 @@ pub(super) fn enqueue_goal(
     insert(c, steps, session_id, branch_id, Some(goal_id), input, now)
 }
 
-// Store the recipient with the input so a conversation while a goal
-// is on hold cannot consume its instructions, or vice versa. A goal
-// that ends leaves its pending messages available to take and edit.
+// Keep goal provenance for older readers. Steering belongs to the branch
+// and follows it across attempts. Only follow-ups wait for their recipient.
 fn insert(
     c: &Connection,
     steps: schema::Steps<'_>,
@@ -347,6 +374,43 @@ fn insert(
     Ok(CommandResult::QueuedInput(input.id))
 }
 
+pub(super) fn take_one(
+    c: &Connection,
+    session: SessionId,
+    branch: BranchId,
+    id: NodeId,
+    max_bytes: usize,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    commands::own_branch(c, session, branch)?;
+    let changed_queue = || StoreError::Conflict("This message has already left the queue.".into());
+    if !enabled(c)? {
+        return Err(changed_queue());
+    }
+    let raw = c
+        .query_row(
+            "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND id = ?2",
+            params![branch.to_string(), id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or_else(changed_queue)?;
+    check_record(&raw)?;
+    let input: QueuedInput = serde_json::from_str(&raw)?;
+    if input.id != id {
+        return Err(StoreError::Corrupt("queued message ID mismatch".into()));
+    }
+    if input.text.len() > max_bytes {
+        return Err(StoreError::Invalid(QUEUED_INPUTS_TOO_LARGE.into()));
+    }
+    c.execute(
+        "DELETE FROM queued_inputs WHERE branch_id = ?1 AND id = ?2",
+        params![branch.to_string(), id.to_string()],
+    )?;
+    changed(c, session, branch, now)?;
+    Ok(CommandResult::TakenInputs(vec![input]))
+}
+
 pub(super) fn take(
     c: &Connection,
     session: SessionId,
@@ -424,8 +488,9 @@ fn batch(
     if !has_queued_inputs(c, branch)? {
         return Ok(Vec::new());
     }
-    // Before the first mixed queue or owner change there is exactly
-    // one recipient. Older tables have no goal_id column.
+    // Steering is shared, including rows written before this policy.
+    // Follow-ups still honor an explicit recipient. Both queries must
+    // use the same rule, even for a one-at-a-time delivery.
     let (column, recipient) = if schema::version(c)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
         ("goal_id", delivery_target(c, run)?.map(|id| id.to_string()))
     } else {
@@ -435,7 +500,7 @@ fn batch(
     let head: Option<u32> = c.query_row(
         &format!(
             "SELECT MIN(priority) FROM queued_inputs WHERE branch_id = ?1 AND priority <= ?2
-         AND {column} IS ?3"
+         AND (priority = 0 OR {column} IS ?3)"
         ),
         params![branch.to_string(), max_priority, recipient],
         |row| row.get(0),
@@ -456,7 +521,7 @@ fn batch(
         c,
         &format!(
             "SELECT record FROM queued_inputs WHERE branch_id = ?1 AND priority = ?2
-         AND {column} IS ?4 ORDER BY ordinal LIMIT ?3"
+         AND (priority = 0 OR {column} IS ?4) ORDER BY ordinal LIMIT ?3"
         ),
         params![branch.to_string(), head, limit, recipient],
     )?;
@@ -790,6 +855,74 @@ mod tests {
             },
             max_batch_bytes,
         )
+    }
+
+    #[test]
+    fn editing_one_preview_never_takes_another_message_even_on_replay() {
+        let mut chat = Running::new();
+        let first = chat.queue(QueuedInputKind::Steering, "steer");
+        let last = chat.queue(QueuedInputKind::FollowUp, "later");
+        let take = |max_bytes| {
+            CommandRequest::new(Command::TakeQueuedInput {
+                session_id: chat.session_id,
+                branch_id: chat.branch_id,
+                id: last,
+                max_bytes,
+            })
+        };
+        let rows = chat
+            .store
+            .queued_inputs(chat.session_id, chat.branch_id)
+            .unwrap();
+        assert_eq!((rows[0].id, rows[1].id), (Some(first), Some(last)));
+        assert!(matches!(
+            chat.store.execute(&take(4), 5),
+            Err(StoreError::Invalid(_))
+        ));
+        let req = take(5);
+        let receipt = chat.store.execute(&req, 6).unwrap();
+        assert!(
+            matches!(&receipt.result, CommandResult::TakenInputs(items) if items.len() == 1 && items[0].id == last)
+        );
+        assert_eq!(receipt, chat.store.execute(&req, 7).unwrap());
+        assert!(matches!(
+            chat.store.execute(&take(5), 8),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(chat.queued(), ["steer"]);
+    }
+
+    #[test]
+    fn early_steering_only_takes_the_batch_still_headed_by_the_requested_message() {
+        let mut chat = Running::new();
+        let first = chat.queue(QueuedInputKind::Steering, "first");
+        let second = chat.queue(QueuedInputKind::Steering, "second");
+        let later = chat.queue(QueuedInputKind::FollowUp, "later");
+        let before = chat.queue_changes();
+        for id in [second, later, NodeId::new()] {
+            assert!(matches!(
+                chat.advance(InputBoundary::Steering(id), all(u64::MAX)),
+                InputAdvance::Empty
+            ));
+        }
+        assert_eq!(chat.queue_changes(), before);
+        assert_eq!(chat.queued(), ["first", "second", "later"]);
+        assert!(matches!(
+            chat.advance(InputBoundary::Steering(first), all(u64::MAX)),
+            InputAdvance::Appended
+        ));
+        assert_eq!(
+            chat.delivered(),
+            [(first, "first".into()), (second, "second".into())]
+        );
+        for id in [first, later] {
+            assert!(matches!(
+                chat.advance(InputBoundary::Steering(id), all(u64::MAX)),
+                InputAdvance::Empty
+            ));
+        }
+        assert_eq!(chat.queue_changes(), before + 1);
+        assert_eq!(chat.queued(), ["later"]);
     }
 
     #[test]

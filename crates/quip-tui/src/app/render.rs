@@ -1,7 +1,9 @@
 //! Fullscreen chat layout. The transcript scrolls independently of the editor.
 
 mod document;
+mod queued;
 mod rotating_logo;
+mod working;
 
 pub(super) use document::DocumentView;
 
@@ -626,10 +628,7 @@ impl App {
         let columns = self.editor_columns(width);
         let mut view = columns.view(&self.editor, max_visible_lines);
         let lines_count = view.lines.len() as u16;
-        let working = self
-            .run
-            .as_ref()
-            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+        let working = self.is_working();
         let mut dock = vec![Line::raw("")];
         // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
@@ -667,17 +666,11 @@ impl App {
                     ),
                     _ => match self.wait_progress(width) {
                         Some(message) => ("accent", message),
-                        None => ("accent", format!("Working{}", hints.instruction(AppInterrupt, "interrupt"))),
+                        None => ("accent", self.working_label(width)),
                     },
                 })
             });
-        if let Some((spinner, message)) = progress {
-            dock.push(clip_line(
-                super::tree::summary::progress_row(self.spinner(), spinner, message),
-                usize::from(width),
-            ));
-            dock.push(Line::raw(""));
-        }
+        self.push_progress(&mut dock, progress, width);
         // The reference agent's `/mcp` manager and selector replace the editor
         // and keep the loader above.
         if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
@@ -883,34 +876,7 @@ impl App {
                 message,
             ));
         }
-        if let Some((branch_id, items)) = &self.input_queue
-            && !items.is_empty()
-            && self
-                .branch
-                .as_ref()
-                .is_some_and(|branch| branch.id == *branch_id)
-        {
-            let dim = role("dim");
-            lines.push(Line::raw(""));
-            lines.extend(items.iter().map(|item| {
-                let label = match item.kind {
-                    QueuedInputKind::Steering => "Steering",
-                    QueuedInputKind::FollowUp => "Follow-up",
-                };
-                let text = item.preview.trim_start().lines().next().unwrap_or_default();
-                clip_line(
-                    Line::styled(format!("{label}: {}", safe_text(text)), dim),
-                    usize::from(width),
-                )
-            }));
-            lines.push(Line::styled(
-                format!(
-                    "↳ {} to edit all queued messages",
-                    self.keymap.display(AppMessageDequeue)
-                ),
-                dim,
-            ));
-        }
+        self.push_queued(lines, width);
         if let Some(summary) = &self.mailbox {
             let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms());
             if !agent_lines.is_empty() {
@@ -1892,7 +1858,7 @@ pub(super) fn visible_status(status: &str) -> bool {
     !matches!(
         status,
         "" | "Connecting to daemon..."
-            | "Attached. /quit detaches; Esc pauses active work."
+            | "Attached. /quit detaches. /pause pauses active work."
             | "Command accepted."
             | "Submitting prompt..."
             | "Search chats. Enter attaches without starting a turn; Esc returns."

@@ -1,8 +1,8 @@
 use quip_types::{AgentId, AgentState, JobId, MailId, MailKind, MailSequence, ToolInvocationId};
 
-pub(super) const HELP: &str = "Use /agents to list this chat's agents with their state, pause cause, unread mail in and out and open questions. Name an agent by its name, its ID, or a unique start of either; a name may have several words, and quotes end it where it is ambiguous. Commands reach any agent below this chat, a direct agent first; for one further down you act as its parent, which gets a quiet note of it. /agents inbox shows unread mail and the questions this chat has not answered, newest first, including Quip's reminders of them; /agents inbox all [before] shows everything. /agents activity [agent] shows the mail on this chat's edges in both directions, with what you sent, or on one agent's edge with its parent. /agents sent <agent> [after] shows what its parent sent an agent. /agents ask <agent> <question> asks; /agents tell <agent> <message> (or guide) sends an update; /agents follow-up <agent> <objective> gives an agent, even a finished one, a new task. /agents reply [agent] [mail-id] <answer> answers a question; with one open question it needs neither. A mail ID is the eight characters Quip shows, or the whole ID. /agents pause <agent> [--stop] pauses at the agent's next boundary (--stop also stops its turn now); a paused agent still answers mail in one turn. An agent whose working directory or environment snapshot cannot be used pauses until its chat can run, reads its mail after that, and resumes on its own once it can. /agents resume <agent> and /agents cancel <agent>. /agents reconcile <agent> [tool-id] succeeded|failed records what a tool call with an unknown outcome did. /agents wake <agent> lets updates start turns again after an exchange of updates stopped them, and retries mail after a failed mail turn. /agents open <agent> opens its transcript; /agents parent returns to the parent chat. Typing in an agent's chat sends it an update. /jobs lists the commands running in the background; /jobs kill <job-id> stops one.";
+pub(super) const HELP: &str = "Use /agents to list this chat's agents with their state, pause cause, unread mail in and out and open questions. Name an agent by its name, its ID, or a unique start of either; a name may have several words, and quotes end it where it is ambiguous. Commands reach any agent below this chat, a direct agent first; for one further down you act as its parent, which gets a quiet note of it. /agents inbox shows unread mail and the questions this chat has not answered, newest first, including Quip's reminders of them; /agents inbox all [before] shows everything. /agents activity [agent] shows the mail on this chat's edges in both directions, with what you sent, or on one agent's edge with its parent. /agents sent <agent> [after] shows what its parent sent an agent. /agents ask <agent> <question> asks; /agents tell <agent> <message> (or guide) sends an update; /agents follow-up <agent> <objective> gives an agent, even a finished one, a new task. /agents reply [agent] [mail-id] <answer> answers a question; with one open question it needs neither. A mail ID is the eight characters Quip shows, or the whole ID. /agents pause <agent> [--stop] pauses at the agent's next boundary (--stop also stops its turn now); a paused agent still answers mail in one turn. An agent whose working directory or environment snapshot cannot be used pauses until its chat can run, reads its mail after that, and resumes on its own once it can. /agents resume <agent> and /agents cancel <agent>. /agents reconcile <agent> [tool-id] succeeded|failed records what a tool call with an unknown outcome did. /agents wake <agent> lets updates start turns again after an exchange of updates stopped them, and retries mail after a failed mail turn. /agents open <agent> opens its transcript; /agents parent returns to the parent chat. Typing in an agent's chat sends it an update. /ps lists this chat's background commands. /stop stops them all and /stop <job-id> stops one. /jobs lists background commands across chats.";
 
-pub(super) const JOBS_HELP: &str = "Use /jobs to list the commands running in the background in any chat: long bash calls that moved there so their chat could read mail that needs a reply. Each one's chat hears when it ends. /jobs kill <job-id> stops one, and its chat hears that you killed it. A job ID is the eight characters Quip shows, or the whole ID.";
+pub(super) const JOBS_HELP: &str = "Use /jobs to list the commands running in the background in any chat: long bash calls that moved there so their chat could read mail that needs a reply. Each one's chat hears when it ends. /jobs kill <job-id> stops one, and its chat hears that you killed it. A job ID is the eight characters Quip shows, or the whole ID. Use /ps and /stop for this chat only.";
 
 pub(super) const RECONCILE_HELP: &str = "Use /reconcile [tool-id] succeeded|failed to record what a tool call whose outcome is unknown did in this chat. The tool ID may be omitted when only one call is unknown. Nothing resumes.";
 
@@ -54,6 +54,10 @@ pub(super) enum Action {
     },
     /// Background jobs still running, in every chat.
     Jobs,
+    /// List the attached chat's running background commands.
+    ChatJobs,
+    /// Stop one or all of the attached chat's running background commands.
+    StopChatJobs(Option<String>),
     /// Kill the running job a word names: its ID, or the end that Quip
     /// shows.
     KillJob(String),
@@ -192,6 +196,27 @@ pub(super) fn parse_jobs(input: &str) -> Result<Action, &'static str> {
         ["kill", job] if mail_id_like(job) => Ok(Action::KillJob(job.to_lowercase())),
         ["kill", ..] => Err("Name the job to kill by the eight characters /jobs shows."),
         _ => Err(JOBS_HELP),
+    }
+}
+
+pub(super) fn parse_ps(input: &str) -> Result<Action, &'static str> {
+    if input.trim().is_empty() {
+        Ok(Action::ChatJobs)
+    } else {
+        Err("Use /ps to list this chat's background commands.")
+    }
+}
+
+pub(super) fn parse_stop(input: &str) -> Result<Action, &'static str> {
+    let id = input.trim();
+    if id.is_empty() {
+        Ok(Action::StopChatJobs(None))
+    } else if mail_id_like(id) {
+        Ok(Action::StopChatJobs(Some(id.to_ascii_lowercase())))
+    } else {
+        Err(
+            "Use /stop to stop all background commands in this chat, or /stop <job-id> for one from /ps.",
+        )
     }
 }
 
@@ -679,6 +704,20 @@ mod tests {
         );
         for input in ["", "maybe", "7f3a failed", "a b c"] {
             assert!(parse_reconcile(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn chat_jobs_reject_extra_arguments_instead_of_stopping_everything() {
+        assert_eq!(parse_ps(""), Ok(Action::ChatJobs));
+        assert!(parse_ps("other").is_err());
+        assert_eq!(parse_stop("  "), Ok(Action::StopChatJobs(None)));
+        assert_eq!(
+            parse_stop(" 3C4D5E6F "),
+            Ok(Action::StopChatJobs(Some("3c4d5e6f".into())))
+        );
+        for input in ["--all", "123", "3c4d5e6f ff998877", "kill 3c4d5e6f"] {
+            assert!(parse_stop(input).is_err(), "{input}");
         }
     }
 

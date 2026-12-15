@@ -289,7 +289,7 @@ pub trait InferenceRouter: Send + Sync {
 }
 
 /// How one execution runs, beyond its lease and cancellation.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct RunOptions<'a> {
     /// The active goal or agent wake instructions to add to the request.
     pub goal_prompt: Option<&'a str>,
@@ -301,6 +301,8 @@ pub struct RunOptions<'a> {
     /// stops, started tools finish, and the run pauses before anything else.
     /// Make it a child of the run's cancellation.
     pub generation_stop: Option<Cancellation>,
+    /// A request to deliver saved steering during the current generation.
+    pub steering: Option<tokio::sync::mpsc::Receiver<SteeringRequest>>,
     /// Set for a one-turn answer run.
     pub answer: Option<AnswerMode>,
 }
@@ -595,6 +597,10 @@ impl Executor {
         };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        let mut steering = options.steering.filter(|_| answer.is_none());
+        if steering.is_some() {
+            progress.enable_steering();
+        }
         let mut retry_output = options.retry_output;
         // Output recovery stays within the same run and never republishes
         // the turn. Only an accepted response renews this allowance.
@@ -1583,9 +1589,23 @@ impl Executor {
                 notice.sent();
                 requests = requests.saturating_add(1);
                 boundary_policy = Some(policy);
-                let generation = self
-                    .generate(provider, request, &stop, revoked, progress)
-                    .await;
+                progress.generation();
+                let stream = progress.stream_id();
+                // Keep the provider's stream future out of the enclosing
+                // request state machine. It can be large on debug builds.
+                let generated =
+                    Box::pin(self.generate(provider, request, &stop, revoked, progress));
+                let Some(generation) = self
+                    .generate_until_steered(generated, &mut steering, stream, lease, policy)
+                    .await?
+                else {
+                    // The new input is durable. Rebuild from that history, keeping
+                    // staged mail and retry limits until a response is accepted.
+                    progress.clear_stream();
+                    progress.phase(TurnPhase::WaitingForModel);
+                    steering_checked = true;
+                    continue 'request;
+                };
                 // A near-limit request used the exact count to spend the
                 // automatic reserve. Do not commit an answer or execute
                 // tools if the backend cannot confirm that whole prompt.
@@ -1893,7 +1913,7 @@ impl Executor {
         match perf::timed(perf::Kind::Commit, advance).await? {
             InputAdvance::Appended => Ok(FinalBoundary::Steered),
             InputAdvance::Mail => Ok(FinalBoundary::Mail),
-            InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),
+            InputAdvance::Finished(run) => Self::completed(*run).map(FinalBoundary::Finished),
             InputAdvance::Empty => Err(ExecutorError::Invariant(
                 "final input boundary returned no run".into(),
             )),

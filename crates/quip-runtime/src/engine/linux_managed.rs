@@ -100,6 +100,7 @@ impl GpuChoiceReader {
 /// its facts and the GPU inventory sorted for the saved choice, from one
 /// reading, so the capacity receipt it keys and the GPU a router loads on
 /// cannot disagree.
+#[derive(Debug)]
 pub(crate) struct LaunchGpus {
     pub(crate) host: HostFacts,
     /// `None` when `nvidia-smi` could not list the GPUs.
@@ -157,6 +158,9 @@ pub(super) struct LaunchedGpus {
     pub probe_receipt: Option<String>,
     /// Set only on an actual launch. A candidate has no measured limits yet.
     pub limit: Option<u64>,
+    /// The host and inventory used by this generation. A pending GPU
+    /// edit can replace the settings cache before any router switches.
+    snapshot: Option<Arc<LaunchGpus>>,
 }
 
 impl LaunchedGpus {
@@ -175,6 +179,7 @@ impl LaunchedGpus {
             profile: None,
             probe_receipt: None,
             limit: None,
+            snapshot: None,
         }
     }
 
@@ -190,6 +195,10 @@ impl LaunchedGpus {
     }
 }
 
+mod inventory;
+use inventory::{OtherModel, Stores};
+
+#[derive(Clone)]
 pub struct ManagedLlamaPlan {
     settings: Settings,
     managed: ManagedLlamaSettings,
@@ -224,6 +233,8 @@ pub struct ManagedLlamaPlan {
 pub(crate) type RouterLaunch = std::sync::Arc<
     dyn Fn(
             LlamaConfig,
+            Vec<LlamaConfig>,
+            Stores,
         )
             -> std::pin::Pin<Box<dyn Future<Output = Result<LlamaEngine, LlamaError>> + Send>>
         + Send
@@ -452,6 +463,7 @@ impl ManagedLlamaPlan {
     /// The capacity the next launch with the weights verified at preflight
     /// resolves from the receipts and earlier measurements saved under
     /// `state`, for the GPUs it uses, read now. Nothing is written.
+    #[cfg(test)]
     pub(crate) async fn next_capacity(&self, state: &Path) -> ContextCapacity {
         let gpus = self.read_gpus().await;
         self.resolve_launch(state, self.tier, &gpus).0
@@ -463,7 +475,8 @@ impl ManagedLlamaPlan {
         &self,
         state: &Path,
         expected: &LaunchedGpus,
-    ) -> RuntimeResult<ContextCapacity> {
+        endpoint: EndpointConfig,
+    ) -> RuntimeResult<ExecutionConfig> {
         let gpus = self.read_gpus().await;
         if expected.used.is_empty()
             || gpus.reading.as_deref().is_none_or(|reading| {
@@ -477,7 +490,10 @@ impl ManagedLlamaPlan {
         let weights = self.verified_weights().map_err(super::state_error)?;
         let (capacity, applied, _) = self.resolve_launch(state, weights.tier, &gpus);
         expected.check_measurement(applied.as_ref())?;
-        Ok(capacity)
+        let others = self.others(state, &gpus, None);
+        let mut config = self.execution_serving(endpoint, &others)?;
+        config.capacity = capacity;
+        Ok(config)
     }
 
     /// [`Self::next_capacity`] on this thread.
@@ -586,13 +602,12 @@ impl ManagedLlamaPlan {
         }
     }
 
-    /// Stage and start a generation with the capacity resolved now. Its
-    /// configuration's `capacity` is that resolution.
-    pub(crate) async fn start(
+    pub(super) async fn start_serving(
         &self,
         paths: &RuntimePaths,
+        only: Option<&[String]>,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
-        self.start_profile(paths, false).await
+        self.start_selected(paths, false, None, only).await
     }
 
     pub(super) async fn full_window_available(
@@ -628,14 +643,6 @@ impl ManagedLlamaPlan {
         Some((target.full_window(state)?, target.full_context_cache()))
     }
 
-    pub(crate) async fn start_profile(
-        &self,
-        paths: &RuntimePaths,
-        full: bool,
-    ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
-        self.start_on(paths, full, None).await
-    }
-
     /// A switch pins the selected devices. A rollback also requires the
     /// exact profile and resolved ceiling of the last ordinary launch.
     pub(super) async fn start_on(
@@ -644,17 +651,33 @@ impl ManagedLlamaPlan {
         full: bool,
         expected: Option<&LaunchedGpus>,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
+        self.start_selected(paths, full, expected, None).await
+    }
+
+    pub(super) async fn start_selected(
+        &self,
+        paths: &RuntimePaths,
+        full: bool,
+        expected: Option<&LaunchedGpus>,
+        only: Option<&[String]>,
+    ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
         #[cfg(test)]
         if let Some(launch) = self.launch.clone() {
             return self
-                .start_with(paths, full, expected, move |config| launch(config))
+                .start_with(
+                    paths,
+                    full,
+                    expected,
+                    only,
+                    move |config, others, stores| launch(config, others, stores),
+                )
                 .await;
         }
-        self.start_with(paths, full, expected, LlamaEngine::start)
+        self.start_with(paths, full, expected, only, LlamaEngine::start_inventory)
             .await
     }
 
-    /// [`Self::start`], with `launch` starting the router from its staged
+    /// [`Self::start_serving`], with `launch` starting the router from its staged
     /// configuration. One resolution sets both the router's `ctx-size` and
     /// the limit the generation's chats are routed with.
     async fn start_with<Started>(
@@ -662,7 +685,8 @@ impl ManagedLlamaPlan {
         paths: &RuntimePaths,
         full: bool,
         expected: Option<&LaunchedGpus>,
-        launch: impl FnOnce(LlamaConfig) -> Started,
+        only: Option<&[String]>,
+        launch: impl FnOnce(LlamaConfig, Vec<LlamaConfig>, Stores) -> Started,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)>
     where
         Started: Future<Output = Result<LlamaEngine, LlamaError>>,
@@ -728,7 +752,7 @@ impl ManagedLlamaPlan {
             &weights,
             &capacity,
             work.clone(),
-            gpus.reading,
+            gpus.reading.clone(),
         );
         if full {
             // Stage the allocation tested by the trial. Chat requests
@@ -738,14 +762,56 @@ impl ManagedLlamaPlan {
             router.kv_cache = cache;
             router.health = None;
         }
-        let mut engine = launch(router).await.map_err(super::state_error)?;
-        engine.store_lease = Some(lease);
-        engine.launched_on = devices;
+        let others = if full {
+            Vec::new()
+        } else {
+            self.others(&paths.state, &gpus, only)
+        };
+        let launched = launched
+            .map(|primary| primary.serving(others.iter().map(OtherModel::applied).collect()));
+        let mut workers = Vec::new();
+        let mut stores = Stores::from([(router.model_id.clone(), lease)]);
+        let mut health = std::collections::BTreeMap::new();
+        for other in &others {
+            let mut worker = other.plan.launch_config(
+                (environment.executable(), environment.library_directory()),
+                &other.weights,
+                &other.capacity,
+                work.clone(),
+                gpus.reading.clone(),
+            );
+            let monitor = Arc::new(HealthMonitor::pending_other(
+                self.health.as_deref(),
+                launched.as_ref(),
+                other.id(),
+            ));
+            worker.health = Some(monitor.clone());
+            health.insert(other.id().to_owned(), monitor);
+            stores.insert(other.id().to_owned(), other.lease.clone());
+            workers.push(worker);
+        }
+        let mut engine = launch(router, workers, stores)
+            .await
+            .map_err(super::state_error)?;
+        if let Some(snapshot) = &devices {
+            engine.profiles.insert(
+                self.catalog.id.into(),
+                (snapshot.profile.clone(), capacity.limit),
+            );
+        }
+        for other in &others {
+            engine.profiles.insert(
+                other.id().into(),
+                (Some(other.target.profile.digest()), other.capacity.limit),
+            );
+        }
         // The healthy router holds the lease, so no earlier router can still
         // use an earlier generation, and no probe can be running.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
         generations::remove_leftover_probes(&lease_dir, "llama.cpp");
-        let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
+        let endpoint = engine.endpoint_config().map_err(super::state_error)?;
+        let mut config = self.execution_serving(endpoint.clone(), &others)?;
+        config.worker_health = health;
         if let Some((target, earlier)) = resolution {
             validations::apply(
                 &paths.state,
@@ -761,11 +827,30 @@ impl ManagedLlamaPlan {
         // run for the idle timeout, and the route's residency follows it.
         let idle = (self.managed.idle_timeout_seconds > 0)
             .then(|| std::time::Duration::from_secs(u64::from(self.managed.idle_timeout_seconds)));
-        config.managed_inference = Some(ManagedInference::single(
-            config.provider.clone(),
-            engine.gate(),
-            idle,
-        ));
+        config.managed_inference = Some(if others.is_empty() {
+            ManagedInference::single(config.provider.clone(), engine.gate(), idle)
+        } else {
+            let mut slots = vec![(self.catalog.id, config.provider.clone(), engine.gate())];
+            for other in &others {
+                let provider = other.plan.execution(endpoint.clone())?.provider;
+                slots.push((
+                    other.id(),
+                    provider,
+                    engine.gate_for(other.id()).map_err(super::state_error)?,
+                ));
+                validations::apply(
+                    &paths.state,
+                    &other.target,
+                    &gpus.host.fingerprint_facts(),
+                    &other.earlier,
+                );
+            }
+            ManagedInference::serving(slots).with_residency(engine.residency(idle))
+        });
+        if let Some(actual) = &mut devices {
+            actual.snapshot = Some(Arc::new(gpus));
+        }
+        engine.launched_on = devices;
         Ok((config, engine))
     }
 
@@ -869,11 +954,21 @@ impl ManagedLlamaPlan {
     /// backend's maximum; each route carries the ceiling of the generation
     /// it reaches.
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
-        let mut config = ExecutionConfig::for_backend(
-            endpoint,
-            BackendModels::llama(&self.managed, self.catalog),
-            self.exec_helper.clone(),
-        )?;
+        self.execution_serving(endpoint, &[])
+    }
+
+    fn execution_serving(
+        &self,
+        endpoint: EndpointConfig,
+        others: &[OtherModel],
+    ) -> RuntimeResult<ExecutionConfig> {
+        let backend = BackendModels::llama(&self.managed, self.catalog)
+            .serving(others.iter().map(|model| (model.id().into(), None)));
+        let mut config = ExecutionConfig::for_backend(endpoint, backend, self.exec_helper.clone())?;
+        config.other_capacity = others
+            .iter()
+            .map(|model| (model.id().into(), model.capacity.clone()))
+            .collect();
         config.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut config, self.managed.replay_thinking);
@@ -1712,7 +1807,7 @@ mod tests {
     async fn staged_start(plan: &ManagedLlamaPlan, paths: &RuntimePaths) -> u32 {
         let mut staged = None;
         let started = plan
-            .start_with(paths, false, None, |config| {
+            .start_with(paths, false, None, None, |config, _, _| {
                 staged = Some(config.context_tokens);
                 async { Err(LlamaError::Invalid("the test starts no router")) }
             })
@@ -1809,7 +1904,7 @@ mod tests {
             starts += 1;
             let runtime = private(root.path().join(format!("router-{starts}")));
             let (mut config, mut engine) = plan
-                .start_with(&paths, false, None, |config| {
+                .start_with(&paths, false, None, None, |config, _, _| {
                     super::super::llama::tests::linux::launch_fixture_router(config, runtime)
                 })
                 .await
@@ -2071,9 +2166,9 @@ mod tests {
         assert_eq!(std::fs::read_dir(probe.directory()).unwrap().count(), 1);
         let production = private(root.path().join("production router"));
         assert!(
-            plan.start_with(&paths, false, None, |config| launch_fixture_router(
-                config, production
-            ))
+            plan.start_with(&paths, false, None, None, |config, _, _| {
+                launch_fixture_router(config, production)
+            })
             .await
             .is_err()
         );
@@ -2246,6 +2341,137 @@ mod tests {
                     receipt.map_or(4_096, |tokens| tokens / 8) as u32
                 )
             );
+        }
+    }
+
+    /// Follow two verified installations from their distinct capacity
+    /// receipts through staging, publication and dispatch. A later launch
+    /// restricted to the primary must omit the second installation.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_managed_inventory_launch_routes_each_verified_model_at_its_own_limit() {
+        use crate::{
+            capacity::host::gpu::tests::FIRST,
+            engine::{controller::EngineRoutes, llama::tests::linux::launch_fixture_inventory},
+            execution::GenerationCapacity,
+        };
+        use std::{fs, time::Duration};
+
+        const PRIMARY: &str = "qwen4-abliterated";
+        const SECONDARY: &str = "qwen4-standard";
+        let root = tempfile::tempdir().unwrap();
+        let (plan, settings) = fixture_plan(
+            root.path(),
+            ManagedLlamaSettings {
+                idle_timeout_seconds: 0,
+                ..Default::default()
+            },
+        );
+        let plan = on_gpus(plan, &[FIRST]);
+        let paths = RuntimePaths::new(&plan.state_dir, &plan.config_dir).unwrap();
+        linux_provision::sparse_installed_fixture(&paths.state.join(ENVIRONMENTS));
+        let directory = settings
+            .model_storage
+            .destination(&paths.config, SECONDARY)
+            .unwrap();
+        llama_weights::sparse_verified_fixture(&paths.config, SECONDARY, &directory);
+        let other = plan.replacing(PRIMARY, Some(SECONDARY)).unwrap().unwrap();
+        let receipts = [measure_on(&plan, 65_536), measure_on(&other, 131_072)];
+        let primary_only = [PRIMARY.to_owned()];
+        for only in [None, Some(primary_only.as_slice())] {
+            let expected = if only.is_some() {
+                &receipts[..1]
+            } else {
+                &receipts[..]
+            };
+            let runtime = private(root.path().join(format!("runtime-{}", expected.len())));
+            let mut work = PathBuf::new();
+            let (mut config, mut engine) = plan
+                .start_with(&paths, false, None, only, |first, others, stores| {
+                    work = first.working_directory.clone();
+                    launch_fixture_inventory(first, others, stores, runtime)
+                })
+                .await
+                .unwrap();
+            let preset = fs::read_to_string(work.join("models.ini")).unwrap();
+            let launched = config.launched.as_ref().unwrap();
+            assert_eq!(launched.model, PRIMARY);
+            assert_eq!(launched.context_tokens, receipts[0].context_tokens);
+            assert_eq!(launched.receipt_digest, Some(receipts[0].digest()));
+            assert_eq!(launched.models.len(), expected.len() - 1);
+            assert_eq!(engine.stores.len(), expected.len());
+            assert_eq!(engine.profiles.len(), expected.len());
+            let capacity = Arc::new(GenerationCapacity::new(&config));
+            let routes =
+                EngineRoutes::launched(config.managed_inference.take().unwrap(), capacity.clone());
+            assert!(routes.is_available());
+            assert_eq!(routes.resident(), None);
+            let rows = routes.local_models();
+            assert_eq!(rows.len(), expected.len());
+            let session = quip_types::SessionId::new();
+            for (row, receipt) in rows.iter().zip(expected) {
+                let id = receipt.profile.model.as_str();
+                let tokens = receipt.context_tokens;
+                assert_eq!(row.id, id);
+                assert_eq!(
+                    row.local.unwrap().receipt,
+                    quip_types::LocalReceipt::Measured
+                );
+                assert_eq!(row.context_tokens, tokens);
+                assert!(engine.stores.contains_key(id));
+                assert_eq!(
+                    engine.profiles[id],
+                    (Some(receipt.profile.digest()), tokens)
+                );
+                assert_eq!(capacity.of(id).0.limit, tokens);
+                let section = preset
+                    .split_once(&format!("[{id}]\n"))
+                    .unwrap()
+                    .1
+                    .split('[')
+                    .next()
+                    .unwrap();
+                assert!(section.contains(&format!(
+                    "ctx-size = {tokens}\npredict = {}\n",
+                    row.output_tokens
+                )));
+                let route = routes
+                    .route_model(session, None, false, id, None)
+                    .await
+                    .unwrap();
+                assert_eq!(route.provider.model(), id);
+                assert_eq!(route.context_limit, Some(tokens));
+                assert_eq!(route.context_tokens, Some(tokens));
+                if only.is_none() {
+                    let gate = route.gate.as_ref().unwrap();
+                    let _lease = gate.acquire().unwrap();
+                    tokio::time::timeout(Duration::from_secs(15), gate.check_dispatch())
+                        .await
+                        .expect("fixture dispatch did not settle")
+                        .unwrap();
+                    assert_eq!(routes.resident().as_deref(), Some(id));
+                    let trace = fs::read_to_string(work.join("transitions")).unwrap();
+                    assert_eq!(trace.lines().last().unwrap(), format!("load {id}"));
+                    assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
+                }
+            }
+            if only.is_some() {
+                assert!(!preset.contains(SECONDARY));
+                assert!(engine.gate_for(SECONDARY).is_err());
+                assert!(
+                    routes
+                        .route_model(session, None, false, SECONDARY, None)
+                        .await
+                        .is_none()
+                );
+            } else {
+                let secondary = &launched.models[0];
+                assert_eq!(secondary.model, SECONDARY);
+                assert_eq!(secondary.receipt_digest, Some(receipts[1].digest()));
+                assert_eq!(secondary.context_tokens, receipts[1].context_tokens);
+                engine.release_for_removal(SECONDARY).await.unwrap();
+            }
+            engine.stop(false).await.unwrap();
         }
     }
 }

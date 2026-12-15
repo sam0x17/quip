@@ -798,10 +798,12 @@ mod tests {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         chat.set_run(Some(run.clone()));
         chat.preview(TurnPreview {
+            steerable: true,
             lease: RunLease {
                 run_id: run.id,
                 epoch: run.epoch,

@@ -14,6 +14,7 @@ mod commands;
 mod compact;
 mod consistency;
 mod context_pages;
+mod edit_recovery;
 mod environment_binding;
 mod ephemeral;
 mod error;
@@ -321,6 +322,23 @@ impl Store {
     }
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(&self.connection, id)
+    }
+
+    /// A workspace operation interrupted after process binding. Only read the
+    /// identity needed for the diagnostic, even on a run with large tool results.
+    pub fn unresolved_workspace_process(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<(ToolInvocationId, ProcessIdentity)>> {
+        Ok(records(
+            &self.connection,
+            "SELECT json_array(id, json_extract(record, '$.process'))
+               FROM tools WHERE run_id = ?1 AND state = 'outcome_unknown'
+                AND json_extract(record, '$.name') IN ('agent_spawn', 'git_worktree', 'git_integrate')
+                AND json_type(record, '$.process') = 'object'
+              ORDER BY id LIMIT 1",
+            [run_id.to_string()],
+        )?.pop())
     }
 
     pub fn list_sessions(&self, limit: u32) -> Result<Vec<Session>> {
@@ -766,6 +784,7 @@ impl Store {
         )?;
         let mut changed = Vec::new();
         for mut run in runs {
+            edit_recovery::recover(&tx, &run, now)?;
             let active = matches!(run.state, RunState::Running | RunState::Waiting);
             let unknown = commands::mark_started_unknown(&tx, &run, now)?;
             if active || unknown {

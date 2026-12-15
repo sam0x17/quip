@@ -351,7 +351,7 @@ fn ctrl_o_screens_match_their_goldens() {
         serve_patches(&mut app, &actions, &mut asked);
         goldens.check("compact-ctrl-o-02-expanded", &mut app, width, height);
         let rows = transcript_text(&mut app, width);
-        assert!(rows.contains(&" Ran 1 command, read 2 files".into()));
+        assert!(rows.contains(&" [-] Ran 1 command, read 2 files".into()));
         assert!(rows.contains(&" read src/calc.py".into()));
         assert!(!rows.iter().any(|row| row.contains("def add(a, b)")));
         assert!(rows.iter().any(|row| row.starts_with(" -23     # BUG")));
@@ -487,7 +487,7 @@ fn live_screens_match_their_goldens() {
                 .collect::<Vec<_>>(),
             [
                 " Check the notes against the sample data.",
-                " Read 1 file, ran 1 command"
+                " [+] Read 1 file, ran 1 command"
             ]
         );
     }
@@ -531,10 +531,12 @@ pub(super) fn run_count(app: &mut App) {
         pause_requested: false,
         pause_reason: None,
         final_response: None,
+        attempt_started_at: None,
         model_retry: None,
     };
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
+        steerable: true,
         lease: run.lease(),
         stream_id: "fixture".into(),
         revision: 4,
@@ -667,10 +669,12 @@ fn queued(reads: usize) -> App {
         pause_requested: false,
         pause_reason: None,
         final_response: None,
+        attempt_started_at: None,
         model_retry: None,
     };
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
+        steerable: true,
         lease: run.lease(),
         stream_id: "fixture".into(),
         revision: 2,

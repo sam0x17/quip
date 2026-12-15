@@ -76,6 +76,7 @@ struct Tracked {
     place: Option<JobPlace>,
     kill: Cancellation,
     by_user: Arc<AtomicBool>,
+    stop_failed: bool,
     release: Cancellation,
     task: Option<JoinHandle<()>>,
 }
@@ -206,7 +207,9 @@ impl JobMonitor {
         for (job, place) in jobs {
             let spooled = self.spool_path(job.id).exists();
             let reason = match process::liveness(&job.process) {
-                Liveness::Running => {
+                // A transient inspection error is not evidence that a command
+                // has left its workspace. Keep watching until we know.
+                Liveness::Running | Liveness::Unknown(_) => {
                     self.reattach(job, place);
                     continue;
                 }
@@ -219,7 +222,6 @@ impl JobMonitor {
                     "its process ended while Quip was stopped".to_owned()
                 }
                 Liveness::Rebooted => "the computer restarted".to_owned(),
-                Liveness::Unknown(error) => format!("its process could not be inspected ({error})"),
             };
             // Tracked until its end is recorded, as a running job is.
             self.track(
@@ -282,7 +284,13 @@ impl JobMonitor {
             if job.state != JobState::Running {
                 return Ok(job);
             }
-            if !killing || tokio::time::Instant::now() >= deadline {
+            let failed = self
+                .jobs
+                .lock()
+                .expect("job table")
+                .get(&id)
+                .is_some_and(|job| job.stop_failed);
+            if !killing || failed || tokio::time::Instant::now() >= deadline {
                 return Err(RuntimeError::State(format!(
                     "background job {id} is still running"
                 )));
@@ -345,7 +353,7 @@ impl JobMonitor {
         session: SessionId,
         run: RunId,
         place: JobPlace,
-        job: BackgroundJob,
+        mut job: BackgroundJob,
     ) -> std::result::Result<String, BackgroundJob> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(job);
@@ -379,6 +387,7 @@ impl JobMonitor {
         if !matches!(recorded, Ok(true)) {
             return Err(job);
         }
+        job.keep_on_restart();
         // Spool its output, so that it outlives this daemon; failing that,
         // read its pipe here, as a call does.
         let path = self.spool_path(id);
@@ -440,56 +449,57 @@ impl JobMonitor {
             Some(place),
             move |kill, release, by_user, monitor| async move {
                 let spool = Spool::open(&path).ok();
-                let stop = || {
-                    let process = job.process.clone();
-                    async move {
-                        let killed_now = process::kill_group(&process).is_ok_and(|sent| sent);
-                        for _ in 0..100 {
-                            if process::liveness(&process) != Liveness::Running {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        if killed_now || process::liveness(&process) != Liveness::Running {
-                            Vec::new()
-                        } else {
-                            vec!["Its process group could not be signaled.".to_owned()]
-                        }
-                    }
-                };
                 let spooled = |spool: &Option<Spool>| {
                     spool
                         .as_ref()
                         .is_none_or(|spool| spool.complete().unwrap_or(true))
                 };
-                let (timed_out, killed, mut notes) = loop {
-                    tokio::select! {
+                let ended = || matches!(
+                    process::liveness(&job.process),
+                    Liveness::Exited | Liveness::Reused | Liveness::Rebooted
+                );
+                let mut notes = Vec::new();
+                let (timed_out, killed) = loop {
+                    let cancelled = tokio::select! {
+                        biased;
                         () = release.cancelled() => return,
-                        () = kill.cancelled() => break (false, true, stop().await),
-                        () = tokio::time::sleep(poll) => {}
+                        () = kill.cancelled() => true,
+                        () = tokio::time::sleep(poll) => false,
+                    };
+                    if ended() && spooled(&spool) {
+                        break (false, false);
                     }
-                    // It ended, perhaps while no daemon watched it, once
-                    // every process that shared its output closed it.
-                    let ended = !matches!(
-                        process::liveness(&job.process),
-                        Liveness::Running | Liveness::Unknown(_)
-                    );
-                    if ended && spooled(&spool) {
-                        break (false, false, Vec::new());
-                    }
-                    if crate::now_ms() >= job.timeout_at {
-                        break (true, false, stop().await);
-                    }
-                    if spool
+                    let expired = !cancelled && crate::now_ms() >= job.timeout_at;
+                    if !cancelled && !expired && !spool
                         .as_ref()
                         .is_some_and(|spool| spool.len().is_ok_and(|length| length >= limit))
                     {
-                        let mut notes = stop().await;
-                        notes.push(
-                            "The command reached its output capture limit and its process group was stopped.".to_owned(),
-                        );
-                        break (false, false, notes);
+                        continue;
                     }
+                    // The command may have left the group since the previous
+                    // daemon recorded it. A refused signal or an unconfirmed
+                    // exit must never release the workspace to another writer.
+                    let sent = process::kill_group(&job.process).is_ok_and(|sent| sent);
+                    if !sent {
+                        if let Some(tracked) = monitor.jobs.lock().expect("job table").get_mut(&id) {
+                            tracked.stop_failed = true;
+                        }
+                        notes.push("Quip could not signal the recorded process group.".to_owned());
+                    }
+                    while !ended() || (!sent && !spooled(&spool)) {
+                        tokio::select! {
+                            () = release.cancelled() => return,
+                            () = tokio::time::sleep(poll) => {}
+                        }
+                    }
+                    if !cancelled && !expired {
+                        notes.push(if sent {
+                            "The command reached its output capture limit and its process group was stopped.".to_owned()
+                        } else {
+                            "The command reached its output capture limit.".to_owned()
+                        });
+                    }
+                    break (sent && expired, sent && cancelled);
                 };
                 for _ in 0..25 {
                     if spooled(&spool) {
@@ -546,6 +556,7 @@ impl JobMonitor {
                 place,
                 kill,
                 by_user,
+                stop_failed: false,
                 release,
                 task: Some(task),
             },

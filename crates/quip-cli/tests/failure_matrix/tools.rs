@@ -126,6 +126,111 @@ fn append(ledger: &EffectLedger) -> Reply {
     sse::tool("call_once", "bash", json!({"command":command}))
 }
 
+pub(super) fn refused_resume(dirs: &RuntimeDirs, run_id: RunId) -> String {
+    let result = run(cli(dirs).args(["run", "resume", &run_id.to_string()]), &[]);
+    assert!(!result.status.success(), "{result:?}");
+    let hint = String::from_utf8(result.stderr).unwrap();
+    assert!(hint.contains("reconcil"), "{hint}");
+    hint
+}
+
+pub(super) fn reconcile(dirs: &RuntimeDirs, call: &ToolInvocation, outcome: &str) {
+    let receipt: serde_json::Value = serde_json::from_slice(&success(
+        cli(dirs).args([
+            "run",
+            "reconcile-effect",
+            &call.run_id.to_string(),
+            &call.id.to_string(),
+            outcome,
+        ]),
+        &[],
+    ))
+    .unwrap();
+    let settled = &receipt["result"]["data"];
+    assert_eq!(settled["id"], json!(call.id));
+    assert_eq!(settled["state"], "settled");
+    assert_eq!(settled["outcome"]["is_error"], outcome == "failed");
+}
+
+fn assert_listed(dirs: &RuntimeDirs, call: &ToolInvocation, process_state: Option<&str>) {
+    let listed: serde_json::Value = serde_json::from_slice(&success(
+        cli(dirs).args([
+            "run",
+            "uncertain-effects",
+            "--session",
+            &call.session_id.to_string(),
+        ]),
+        &[],
+    ))
+    .unwrap();
+    let mut expected = json!(call);
+    expected["process_state"] = json!(process_state);
+    assert_eq!(listed, json!([expected]));
+}
+
+#[tokio::test]
+async fn sigkill_during_a_running_shell_marks_outcome_unknown_and_never_reruns() {
+    use quip_test_support::{bounded::eventually, process::assert_gone};
+    use std::fs;
+
+    let dirs = RuntimeDirs::new("running-shell");
+    let ledger = dirs.cwd.join("effects");
+    let armed = dirs.cwd.join("armed");
+    let provider = FakeProvider::start(vec![
+        sse::tool(
+            "write",
+            "bash",
+            json!({
+                "command": "printf x >> effects; echo $$ > armed; sleep 3; printf y >> effects"
+            }),
+        ),
+        sse::answer("Verified."),
+    ])
+    .await;
+    let mut service = launch(&dirs, &provider, None).await;
+    let original = start(&dirs, &mut client(&dirs).await).await;
+    eventually("shell wrote its PID", DEFAULT, || {
+        fs::read_to_string(&armed).is_ok_and(|pid| pid.ends_with('\n'))
+    })
+    .await;
+    assert_eq!(fs::read(&ledger).unwrap(), b"x");
+    service.sigkill();
+    // Even a command that writes nothing to its closed output pipe must
+    // stop. Observe beyond its scheduled second write.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(fs::read(&ledger).unwrap(), b"x");
+    assert_gone(&armed, DEFAULT);
+
+    let mut restarted = launch(&dirs, &provider, None).await;
+    let mut rpc = client(&dirs).await;
+    let call = blocked(&mut rpc, &original).await;
+    assert_eq!(call.name, "bash");
+    assert_eq!(
+        call.process.as_ref().unwrap().pid.to_string(),
+        fs::read_to_string(armed).unwrap().trim()
+    );
+    assert_listed(&dirs, &call, Some("exited"));
+    refused_resume(&dirs, original.id);
+    assert_eq!(provider.request_bodies().len(), 1);
+    reconcile(&dirs, &call, "failed");
+    success(
+        cli(&dirs).args(["run", "resume", &original.id.to_string()]),
+        &[],
+    );
+    completed(&mut rpc, original.id).await;
+    let settled = tools(&mut rpc, original.id).await;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].id, call.id);
+    assert_eq!(settled[0].state, ToolState::Settled);
+    restarted.sigkill();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    let text = "The user checked this call and recorded that it failed.";
+    assert_eq!(requests[1]["messages"].to_string().matches(text).count(), 1);
+    assert_eq!(fs::read(ledger).unwrap(), b"x");
+    consistent(&dirs.state.join("journal.sqlite3"));
+}
+
 #[tokio::test]
 async fn sigkill_after_the_start_commit_never_spawns() {
     let dirs = RuntimeDirs::new("before-dispatch");
@@ -145,6 +250,7 @@ async fn sigkill_after_the_start_commit_never_spawns() {
     let mut restarted = launch(&dirs, &provider, None).await;
     let call = blocked(&mut client(&dirs).await, &run).await;
     assert_eq!(call.process, None);
+    assert_listed(&dirs, &call, None);
     assert_eq!(call.name, "bash");
     restarted.sigkill();
     assert!(ledger.entries().is_empty());

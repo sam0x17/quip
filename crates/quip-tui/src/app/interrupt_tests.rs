@@ -32,10 +32,14 @@ fn previews(app: &mut App) {
         branch,
         vec![
             QueuedInputPreview {
+                id: None,
+                goal_id: None,
                 kind: QueuedInputKind::Steering,
                 preview: "steer one".into(),
             },
             QueuedInputPreview {
+                id: None,
+                goal_id: None,
                 kind: QueuedInputKind::FollowUp,
                 preview: "follow two".into(),
             },
@@ -61,6 +65,139 @@ fn working() -> (App, Run) {
 
 fn escape(app: &mut App, actions: &mpsc::Sender<Action>) {
     assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), actions));
+}
+
+fn streaming() -> (App, Run, NodeId) {
+    let (mut app, run) = working();
+    let id = NodeId::new();
+    let first = &mut app.input_queue.as_mut().unwrap().1[0];
+    first.id = Some(id);
+    first.goal_id = Some(quip_types::GoalId::new());
+    app.update(Update::Preview(TurnPreview {
+        steerable: true,
+        lease: run.lease(),
+        stream_id: "live".into(),
+        revision: 1,
+        phase: TurnPhase::Generating,
+        text: "draft answer".into(),
+        thinking: String::new(),
+        tools: Vec::new(),
+        usage: Default::default(),
+        truncated: false,
+        notices: Vec::new(),
+        text_offset: 0,
+        thinking_offset: 0,
+        settings_keys: None,
+        prefill: None,
+        wait: None,
+    }));
+    (app, run, id)
+}
+
+#[test]
+fn escape_immediately_after_the_first_steering_receipt_never_pauses_the_run() {
+    for goal in [false, true] {
+        let (mut app, run, _) = streaming();
+        let (tx, mut rx) = mpsc::channel(4);
+        app.input_queue = Some((run.branch_id, Vec::new()));
+        if goal {
+            app.goal = Some(GoalCard {
+                id: Some(quip_types::GoalId::new()),
+                status: GoalStatusKind::Running,
+                objective: "keep going".into(),
+                blocked_on: None,
+            });
+        }
+        app.insert("new direction");
+        assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::QueueInput {
+                kind: QueuedInputKind::Steering,
+                ..
+            })
+        ));
+        assert!(app.pending);
+        let input_id = NodeId::new();
+        app.update(Update::SteeringAccepted {
+            branch_id: run.branch_id,
+            input_id,
+            preview: "new direction".into(),
+        });
+        // The full InputQueue read is still in flight.
+        assert!(!app.pending);
+        escape(&mut app, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(request))
+            if request.input_id == input_id && request.lease == run.lease()));
+        assert!(!app.pending);
+        assert!(app.pause_restore.is_none());
+        assert!(rx.try_recv().is_err());
+        app.update(Update::InputQueue {
+            branch_id: run.branch_id,
+            items: Vec::new(),
+        });
+        assert!(!app.can_steer_now());
+    }
+}
+
+#[test]
+fn escape_during_generation_requests_saved_steering_and_preserves_the_draft() {
+    let (mut app, run, input_id) = streaming();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.insert("draft λ");
+    assert!(app.can_steer_now());
+    escape(&mut app, &tx);
+    let Ok(Action::SteerTurn(request)) = rx.try_recv() else {
+        panic!("expected immediate steering");
+    };
+    assert_eq!(
+        request,
+        SteeringRequest {
+            lease: run.lease(),
+            stream_id: "live".into(),
+            input_id
+        }
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.text(), "draft λ");
+    assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 2);
+    assert!(app.pause_restore.is_none());
+    assert!(!app.pending);
+
+    // Explicit pause stays available even while Escape would steer.
+    app.interrupt(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+}
+
+#[test]
+fn a_one_turn_mail_answer_keeps_escape_as_pause_even_with_saved_steering() {
+    let (mut app, run, _) = streaming();
+    let (tx, mut rx) = mpsc::channel(2);
+    app.preview.as_mut().unwrap().steerable = false;
+    assert!(!app.can_steer_now());
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+}
+
+#[test]
+fn only_a_live_stream_with_identified_steering_can_be_interrupted_for_delivery() {
+    let changes: &[fn(&mut App)] = &[
+        |app| app.preview.as_mut().unwrap().lease.epoch += 1,
+        |app| app.preview.as_mut().unwrap().phase = TurnPhase::WaitingForModel,
+        |app| app.input_queue.as_mut().unwrap().0 = BranchId::new(),
+        |app| app.input_queue.as_mut().unwrap().1[0].id = None,
+        |app| app.input_queue.as_mut().unwrap().1[0].kind = QueuedInputKind::FollowUp,
+        |app| app.run.as_mut().unwrap().pause_requested = true,
+        |app| app.run.as_mut().unwrap().branch_id = BranchId::new(),
+        |app| app.session.as_mut().unwrap().parent_id = Some(SessionId::new()),
+        |app| app.pending = true,
+        |app| app.restoring_inputs = true,
+    ];
+    for change in changes {
+        let (mut app, _, _) = streaming();
+        change(&mut app);
+        assert!(!app.can_steer_now());
+    }
 }
 
 /// The worker's answer to the pause: the run it paused, then `Accepted`,

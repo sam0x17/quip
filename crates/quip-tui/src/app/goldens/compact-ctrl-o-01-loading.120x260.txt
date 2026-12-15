@@ -27,7 +27,7 @@
 
  I'll look around the project first.
 
- Ran 1 command, read 2 files
+ [-] Ran 1 command, read 2 files
 
 
  $ ls -la
@@ -123,7 +123,7 @@
  Two bugs: mean uses floor division and round_money truncates. Fixing both.
 
 
- edit src/calc.py
+ [-] edit src/calc.py
 
  Loading diff…
 
@@ -131,7 +131,7 @@
  Adding edge-case tests.
 
 
- write tests/test_edge.py
+ [-] write tests/test_edge.py
 
  #!/usr/bin/env python3
  """Edge cases for calc.mean and calc.round_money."""

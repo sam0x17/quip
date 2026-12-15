@@ -579,6 +579,7 @@ where
         let started = self
             .engines
             .start(EngineSpec {
+                mac_rows: None,
                 context_tokens: context,
                 instances: 1,
                 ple_ssd_offload: false,

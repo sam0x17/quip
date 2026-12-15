@@ -1,8 +1,9 @@
 //! What daemon start does with a probe run that did not finish (design
 //! sections 5.8 and 8.4).
 //!
-//! [`recovery_plan`] decides from `probe-run.json` and `applied.json`
-//! alone; the daemon stops the orphan engine by its recorded identity and
+//! [`recovery_plan`] compares the applied generation with the probe
+//! candidate. Mac rows can derive another receipt from that candidate.
+//! The daemon stops the orphan engine by its recorded identity and
 //! removes its generation directory, and [`recover`] restores the receipt
 //! and marks the run.
 
@@ -35,6 +36,23 @@ pub struct RecoveryPlan {
 /// a launch at or after the run's last record; otherwise the previous
 /// receipt is restored.
 pub fn recovery_plan(run: &ProbeRun, applied: Option<&AppliedCapacity>) -> Option<RecoveryPlan> {
+    plan(run, applied, None)
+}
+
+/// Include a verified derived Mac rows receipt when recovering on disk.
+pub(crate) fn stored_plan(
+    state: &Path,
+    run: &ProbeRun,
+    applied: Option<&AppliedCapacity>,
+) -> Option<RecoveryPlan> {
+    plan(run, applied, Some(state))
+}
+
+fn plan(
+    run: &ProbeRun,
+    applied: Option<&AppliedCapacity>,
+    state: Option<&Path>,
+) -> Option<RecoveryPlan> {
     if run.phase.is_finished() {
         return None;
     }
@@ -47,8 +65,13 @@ pub fn recovery_plan(run: &ProbeRun, applied: Option<&AppliedCapacity>) -> Optio
         ProbePhase::Applying => {
             let launched = run.candidate.as_ref().is_some_and(|candidate| {
                 applied.is_some_and(|applied| {
-                    applied.receipt_digest.as_deref() == Some(candidate.digest().as_str())
-                        && applied.applied_at_ms >= run.updated_at_ms
+                    applied.applied_at_ms >= run.updated_at_ms
+                        && (applied.receipt_digest.as_deref() == Some(candidate.digest().as_str())
+                            || state.is_some_and(|state| {
+                                crate::capacity::elastic::rows_check::applied_to(
+                                    state, candidate, applied,
+                                )
+                            }))
                 })
             });
             RecoveryPlan {

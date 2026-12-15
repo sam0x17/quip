@@ -518,18 +518,14 @@ fn the_retry_table_writes_only_changed_keys_and_bounds_its_values() {
     assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
 }
 
-/// `steering_mode` and `follow_up_mode` join schema 1 as top-level keys:
-/// `one-at-a-time` is the default, never written and no change when written
-/// by hand; `all` is written among the top-level keys, set and unset by
-/// key with the user's comments kept; and any other value is refused with
-/// the file unchanged.
+/// Each queue mode omits its own default and round-trips the alternative.
 #[test]
-fn the_queue_modes_are_top_level_keys_written_only_when_all() {
+fn queue_modes_round_trip_only_nondefault_top_level_keys() {
     let plain = Settings::from_toml(COMMENTED).unwrap();
     assert_eq!(plain.queue_modes(), QueueModes::default());
     let explicit = Settings::from_toml(&COMMENTED.replace(
         "revision = 0\n",
-        "revision = 0\nsteering_mode = \"one-at-a-time\"\nfollow_up_mode = \"one-at-a-time\"\n",
+        "revision = 0\nsteering_mode = \"all\"\nfollow_up_mode = \"one-at-a-time\"\n",
     ))
     .unwrap();
     assert_eq!(explicit, plain);
@@ -539,13 +535,13 @@ fn the_queue_modes_are_top_level_keys_written_only_when_all() {
     let root = tempfile::tempdir().unwrap();
     let (store, saved) = store_with(root.path(), COMMENTED);
     let steering = store
-        .set(&saved.stamp, "steering_mode", Some("all"))
+        .set(&saved.stamp, "steering_mode", Some("one-at-a-time"))
         .unwrap();
-    assert_eq!(steering.settings.steering_mode, QueueMode::All);
+    assert_eq!(steering.settings.steering_mode, QueueMode::OneAtATime);
     assert_eq!(steering.settings.follow_up_mode, QueueMode::OneAtATime);
     let (top, _) = steering.toml.split_once("[execution]").unwrap();
     assert!(
-        top.contains("steering_mode = \"all\"\n"),
+        top.contains("steering_mode = \"one-at-a-time\"\n"),
         "{}",
         steering.toml
     );
@@ -565,7 +561,7 @@ fn the_queue_modes_are_top_level_keys_written_only_when_all() {
     assert_eq!(
         both.settings.queue_modes(),
         QueueModes {
-            steering: QueueMode::All,
+            steering: QueueMode::OneAtATime,
             follow_up: QueueMode::All,
         }
     );
@@ -578,7 +574,7 @@ fn the_queue_modes_are_top_level_keys_written_only_when_all() {
 
     // Setting the default removes the key; so does unsetting it.
     let reset = store
-        .set(&both.stamp, "steering_mode", Some("one-at-a-time"))
+        .set(&both.stamp, "steering_mode", Some("all"))
         .unwrap();
     assert!(!reset.toml.contains("steering_mode"), "{}", reset.toml);
     let unset = store.set(&reset.stamp, "follow_up_mode", None).unwrap();

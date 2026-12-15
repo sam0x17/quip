@@ -263,12 +263,14 @@ pub fn select<'a>(
     let identity = profile.digest();
     for candidate in candidates {
         if candidate.profile != identity
-            || !pins.matches(&candidate.plan)
             || health_cap.is_some_and(|cap| cap < candidate.evaluation.largest_routable)
         {
             continue;
         }
-        if candidate.validation
+        let matches = pins.matches(&candidate.plan);
+        let separate_window = profile.backend == "omlx" && pins.window_tokens.is_some();
+        if (matches || separate_window)
+            && candidate.validation
             && !candidate.static_rows
             && candidate.evaluation.largest_single == FULL_CONTEXT_TOKENS
             && selection
@@ -277,7 +279,8 @@ pub fn select<'a>(
         {
             selection.full_context = Some(candidate);
         }
-        if candidate.score == 0.
+        if !matches
+            || candidate.score == 0.
             || candidate.static_rows
             || candidate
                 .plan

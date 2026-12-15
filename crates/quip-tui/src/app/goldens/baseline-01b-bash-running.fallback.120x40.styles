@@ -29,7 +29,7 @@ cursor hidden
 30 1..2 bold
 30 3..65 bold
 33 1..2 fg=i5
-33 3..32 dim
+33 3..34 dim
 35 0..120 fg=i5
 36 0..1 reversed
 37 0..120 fg=i5

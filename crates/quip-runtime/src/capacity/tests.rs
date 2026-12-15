@@ -1030,10 +1030,8 @@ fn receipt_names_cannot_escape_the_receipt_directory() {
     assert_eq!(grouped(999), "999");
 }
 
-/// Without a matching receipt, an automatic Mac context launches at the
-/// conservative fallback of its memory class instead of the model's
-/// 1,048,576 tokens, which fail on a 128 GiB Mac. Linux keeps its shipped
-/// 32,768 tokens, and a pin or an external endpoint keeps its own value.
+/// Without a matching receipt the hardware class supplies a conservative
+/// default. Explicit pins and external endpoints keep their own values.
 #[test]
 fn an_unmeasured_automatic_context_launches_at_its_host_class_fallback() {
     use super::host::{MacFacts, PlatformFacts};

@@ -314,7 +314,7 @@ fn ownership(problem: &str) -> ServiceError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -341,6 +341,24 @@ if __name__ == "__main__":
         script: PathBuf,
         plist: Value,
         uid: u32,
+    }
+
+    pub(in crate::service) fn setup_fixture(
+        home: &Path,
+    ) -> (tempfile::TempDir, PathBuf, &'static str) {
+        let mut fixture = Fixture::new(true);
+        let agents = home.join("Library/LaunchAgents");
+        fs::create_dir_all(&agents).unwrap();
+        fixture.launch_agent = agents.join(fixture.launch_agent.file_name().unwrap());
+        fixture.write();
+        fs::write(fixture.runtime.join(".setup.lock"), b"").unwrap();
+        let settings = json!({"server": {"host": "127.0.0.1", "port": super::super::PORT}});
+        fs::write(
+            fixture.runtime.join("omlx/settings.json"),
+            settings.to_string(),
+        )
+        .unwrap();
+        (fixture._root, fixture.runtime, super::super::LABELS[1])
     }
 
     impl Fixture {

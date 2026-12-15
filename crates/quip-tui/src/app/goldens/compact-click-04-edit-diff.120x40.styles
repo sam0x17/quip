@@ -30,9 +30,9 @@ cursor hidden
 9 1..8 fg=#9d9d9d bg=#1b3119
 9 8..120 bg=#1b3119
 10 0..120 bg=#1b3119
-14 1..29 fg=#9d9d9d
-14 29..31 fg=#9d9d9d bold
-14 31..38 fg=#9d9d9d
+14 1..33 fg=#9d9d9d
+14 33..35 fg=#9d9d9d bold
+14 35..42 fg=#9d9d9d
 18 1..72 fg=#9d9d9d
 18 72..74 fg=#9d9d9d bold
 18 74..87 fg=#9d9d9d

@@ -38,15 +38,28 @@ const MODEL_LIMIT: u64 = 1_048_576;
 /// Probe oMLX engines that are the fake server: a stop unloads its model.
 struct Engines {
     server: FakeOmlx,
+    rows: Option<(u8, u64)>,
 }
 
 impl ProbeEngines for Engines {
     type Session = RecallSession<OmlxOracle>;
 
+    fn planned_rows(&self) -> Option<(u8, u64)> {
+        self.rows
+    }
+
+    fn row_client(&self) -> Option<(OmlxOracle, quip_runtime::capacity::probe::RecallSpec)> {
+        Some((oracle(&self.server), spec(false)))
+    }
+
     async fn start(
         &mut self,
-        _: EngineSpec,
+        start: EngineSpec,
     ) -> Result<StartedEngine<RecallSession<OmlxOracle>>, OracleError> {
+        if let Some(rows) = start.mac_rows {
+            assert_eq!(self.rows, Some((rows, start.context_tokens)));
+            self.server.with(|s| s.rows = rows);
+        }
         Ok(StartedEngine {
             session: RecallSession::new(oracle(&self.server), spec(false)),
             identity: None,
@@ -184,6 +197,25 @@ async fn probe(
     runaway_above: Option<u64>,
     per_token_above_calibration: u64,
 ) -> Probed {
+    probe_with_rows(
+        state,
+        guard_bytes_per_token,
+        ceiling_bytes,
+        runaway_above,
+        per_token_above_calibration,
+        None,
+    )
+    .await
+}
+
+async fn probe_with_rows(
+    state: &Path,
+    guard_bytes_per_token: u64,
+    ceiling_bytes: u64,
+    runaway_above: Option<u64>,
+    per_token_above_calibration: u64,
+    rows: Option<(u8, u64)>,
+) -> Probed {
     let server = FakeOmlx::start(Script {
         resident_bytes: 58 * GIB,
         guard_bytes_per_token,
@@ -195,6 +227,7 @@ async fn probe(
     let clock = Arc::new(ManualClock::at(Duration::from_secs(1)));
     let mut measurement = MacMeasurement::new(
         Engines {
+            rows,
             server: server.clone(),
         },
         Footprints {
@@ -230,6 +263,12 @@ async fn probe(
         )
         .await
         .unwrap();
+    if let Some((n, _)) = rows
+        && outcome.phase == ProbePhase::Applied
+    {
+        assert_eq!(server.with(|s| s.peak_active), n);
+        assert!(server.with(|s| s.arrived_during_burst_store));
+    }
     assert_eq!(controller.host().launches, 1);
     assert!(!controller.host().closed);
     let receipt = match read_receipt(state, &target().profile) {
@@ -377,4 +416,55 @@ async fn a_pass_well_inside_the_budget_steps_up_once() {
     );
     assert_eq!(probed.receipt.unwrap().context_tokens, up);
     assert_eq!(validated(&probed.admitted), [predicted(), up]);
+}
+
+#[tokio::test]
+async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate() {
+    use quip_runtime::{
+        ExecutionSettings, ManagedOmlxSettings, Settings, capacity::elastic::CapacityPlanSettings,
+    };
+    let (_root, state) = state();
+    let probed = probe_with_rows(
+        &state,
+        1,
+        1_000 * GIB,
+        None,
+        BYTES_PER_TOKEN,
+        Some((2, 32_768)),
+    )
+    .await;
+    assert_eq!(
+        probed.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        probed.outcome
+    );
+    let receipt = probed.receipt.unwrap();
+    assert!(receipt.context_tokens > 32_768);
+    assert_eq!(receipt.profile, target().profile);
+    let lookup = ReceiptLookup::Matched(receipt);
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new("/bin/python".into())),
+        ..Settings::default()
+    };
+    assert!(
+        target()
+            .mac_rows(&settings, &state, &state, &lookup)
+            .is_none()
+    );
+    settings.capacity.plan = Some(CapacityPlanSettings::rows(2, 32_768));
+    let (count, checked) = target()
+        .mac_rows(&settings, &state, &state, &lookup)
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(checked.context_tokens, 32_768);
+    assert!(checked.profile.backend_revision.contains(" plan:"));
+    settings.capacity.plan = Some(CapacityPlanSettings::rows(4, 32_768));
+    assert!(
+        target()
+            .mac_rows(&settings, &state, &state, &lookup)
+            .unwrap()
+            .is_err()
+    );
 }

@@ -5212,6 +5212,43 @@ fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
     assert_eq!(plan.mark, ProbePhase::Applied);
     assert_eq!(plan.restore_receipt, None);
 
+    // The plan launches with a shorter window and a distinct receipt.
+    // A crash after that launch must keep the successful measurement.
+    {
+        use crate::capacity::{
+            ReceiptLookup,
+            elastic::rows_check::{Rows, save_fixture},
+            probe::recovery::stored_plan,
+        };
+        let mut ordinary = candidate.clone();
+        ordinary.context_tokens = 729_088;
+        write_receipt(&state, &ordinary).unwrap();
+        save_fixture(&state, &ordinary);
+        let rows = Rows::new(4, 131_072)
+            .unwrap()
+            .resolve(&state, &ReceiptLookup::Matched(ordinary.clone()), false)
+            .unwrap();
+        let mut serving = launched(Some(rows.receipt.digest()), applying.updated_at_ms + 1);
+        serving.context_tokens = rows.receipt.context_tokens;
+        let original = applying.candidate.replace(ordinary);
+        let plan = stored_plan(&state, &applying, Some(&serving)).unwrap();
+        assert_eq!(plan.mark, ProbePhase::Applied);
+        assert_eq!(plan.restore_receipt, None);
+        serving.applied_at_ms = applying.updated_at_ms - 1;
+        assert_eq!(
+            stored_plan(&state, &applying, Some(&serving)).unwrap().mark,
+            ProbePhase::Interrupted
+        );
+        serving.applied_at_ms = applying.updated_at_ms + 1;
+        // A different base can lead to a similar derived window.
+        applying.candidate = original;
+        assert_eq!(
+            stored_plan(&state, &applying, Some(&serving)).unwrap().mark,
+            ProbePhase::Interrupted
+        );
+        write_receipt(&state, &candidate).unwrap();
+    }
+
     // A launch before the run, or with another receipt, is not the
     // candidate's: the previous receipt comes back.
     for applied in [
@@ -5843,6 +5880,7 @@ async fn mac_full_window_uses_one_ssd_engine_without_the_regular_search_or_an_in
         assert_eq!(
             lock(&probe.world).starts,
             [EngineSpec {
+                mac_rows: None,
                 instances: 1,
                 context_tokens: MODEL_LIMIT,
                 ple_ssd_offload: true,

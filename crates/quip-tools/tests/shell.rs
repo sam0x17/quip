@@ -1062,6 +1062,8 @@ impl quip_tools::JobHost for TestJobs {
             if self.refuse {
                 return Err(job);
             }
+            let mut job = job;
+            job.keep_on_restart();
             self.adopted.lock().unwrap().push(job);
             Ok("job-1".into())
         })
@@ -1075,6 +1077,7 @@ impl quip_tools::JobHost for TestJobs {
 async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
     use quip_tools::process::{Liveness, kill_group, liveness};
     let mut fixture = Fixture::new();
+    fixture.tools = NativeTools::new().with_shell_guard();
     let jobs = TestJobs::once_printed(&mut fixture, Duration::from_millis(100), "started\n");
     let gate = fifo(&fixture);
     let command = format!(
@@ -1137,6 +1140,7 @@ async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
         .map_err(|(_, error)| error)
         .unwrap();
     let identity = job.identity().clone();
+    assert_ne!(identity.process_group, Some(identity.pid));
     let release = Cancellation::new();
     let watched = tokio::spawn(job.finish(Cancellation::new(), release.clone()));
     release.cancel();

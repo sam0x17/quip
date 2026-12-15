@@ -119,7 +119,7 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
         state.insert("autoRetryEnabled".into(), preferences.auto_retry.into());
     } else {
         // Compatibility with daemons that predate the live values.
-        state.insert("steeringMode".into(), "one-at-a-time".into());
+        state.insert("steeringMode".into(), "all".into());
         state.insert("followUpMode".into(), "one-at-a-time".into());
     }
     state.insert("sessionFile".into(), Value::Null);

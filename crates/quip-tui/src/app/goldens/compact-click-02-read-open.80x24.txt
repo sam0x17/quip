@@ -1,4 +1,4 @@
- Ran 1 command, read 2 files                                                   │
+ [-] Ran 1 command, read 2 files                                               │
                                                                                │
                                                                                █
  $ ls -la                                                                      █

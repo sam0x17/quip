@@ -184,6 +184,12 @@ pub(crate) enum Action {
         text: String,
         attachments: Vec<Attachment>,
     },
+    TakeQueuedInput {
+        session_id: SessionId,
+        branch_id: BranchId,
+        id: NodeId,
+        max_bytes: usize,
+    },
     TakeQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
@@ -216,6 +222,7 @@ pub(crate) enum Action {
         ceiling: Option<AgentPermissions>,
     },
     Pause(RunLease),
+    SteerTurn(SteeringRequest),
     Resume(Run),
     Older(NodeId),
     Latest,
@@ -471,6 +478,13 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    /// Release the editor and show the saved input together. Escape can
+    /// arrive before the next full queue read.
+    SteeringAccepted {
+        branch_id: BranchId,
+        input_id: NodeId,
+        preview: String,
+    },
     /// Why the run's model dispatch waits for the GPU, or `None` once it
     /// does not.
     GpuWait(Option<String>),
@@ -622,6 +636,7 @@ enum After {
     },
     QueueInput {
         draft: String,
+        steering: Option<BranchId>,
         uncertain: bool,
     },
     TakeQueuedInputs,
@@ -2006,11 +2021,31 @@ impl Worker {
                         action: ClientAction::Execute(Box::new(CommandRequest::new(command))),
                         after: After::QueueInput {
                             draft: prompt.text,
+                            steering: (kind == QueuedInputKind::Steering).then_some(branch_id),
                             uncertain: false,
                         },
                     }
                     .with_uploads(uploads.into()),
                 );
+                self.finish_pending().await?;
+            }
+            Action::TakeQueuedInput {
+                session_id,
+                branch_id,
+                id,
+                max_bytes,
+            } => {
+                self.pending = Some(Pending {
+                    action: ClientAction::Execute(Box::new(CommandRequest::new(
+                        Command::TakeQueuedInput {
+                            session_id,
+                            branch_id,
+                            id,
+                            max_bytes,
+                        },
+                    ))),
+                    after: After::TakeQueuedInputs,
+                });
                 self.finish_pending().await?;
             }
             Action::TakeQueuedInputs {
@@ -2097,6 +2132,20 @@ impl Worker {
                     self.agent_activity(session, action, &draft, ceiling).await
                 {
                     self.error(error, Some(draft)).await;
+                }
+            }
+            Action::SteerTurn(request) => {
+                // The input already has a durable receipt. Never re-submit it
+                // or clear the draft on account of this best-effort signal.
+                match self.ask(ClientAction::SteerTurn(request)).await? {
+                    ServerResult::SteeringRequested(true) => {}
+                    ServerResult::SteeringRequested(false) => {
+                        self.emit(Update::Status(
+                            "The stream changed. Steering will follow normal queue order.".into(),
+                        ))
+                        .await;
+                    }
+                    _ => return Err(TuiError::Message("Unexpected steering reply.".into())),
                 }
             }
             Action::Pause(lease) => {
@@ -2587,11 +2636,24 @@ impl Worker {
                 self.emit(Update::Accepted).await;
                 self.refresh().await?;
             }
-            (After::QueueInput { .. }, CommandResult::QueuedInput(_)) => {
-                // A goal can take input between attempts, when an empty
-                // cache and no active run would otherwise skip the read.
+            (
+                After::QueueInput {
+                    draft, steering, ..
+                },
+                CommandResult::QueuedInput(input_id),
+            ) => {
+                // Force a fresh authoritative queue even between goal attempts.
+                // It can already have consumed this receipt's input.
                 self.input_queue = None;
-                self.emit(Update::Accepted).await;
+                self.emit(match steering {
+                    Some(branch_id) => Update::SteeringAccepted {
+                        branch_id,
+                        input_id,
+                        preview: draft.chars().take(256).collect(),
+                    },
+                    None => Update::Accepted,
+                })
+                .await;
                 self.refresh().await?;
             }
             (After::TakeQueuedInputs, CommandResult::TakenInputs(items)) => {

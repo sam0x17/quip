@@ -50,6 +50,28 @@ fn job(fixture: &Fixture, lease: RunLease, tool: ToolInvocationId) -> NewJob {
 }
 
 #[test]
+fn running_count_includes_jobs_beyond_the_summary_preview() {
+    let mut fixture = Fixture::new();
+    let lease = fixture.run(fixture.root, fixture.branch);
+    for call in ["one", "two", "three"] {
+        let tool = started_bash(&mut fixture, lease, call);
+        let detached = job(&fixture, lease, tool);
+        assert!(
+            fixture
+                .store
+                .record_job(&detached, JobLimits::default(), 4)
+                .unwrap()
+        );
+    }
+    let summary = fixture
+        .store
+        .mailbox_summary(fixture.root, VIEW, 5)
+        .unwrap();
+    assert_eq!(summary.jobs.len(), MailboxSummary::LINES);
+    assert_eq!(summary.running_jobs, 3);
+}
+
+#[test]
 fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     let mut fixture = Fixture::new();
     let lease = fixture.run(fixture.root, fixture.branch);

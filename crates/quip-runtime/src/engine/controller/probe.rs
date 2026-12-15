@@ -18,16 +18,14 @@ mod llama_tests;
 #[cfg(test)]
 mod orphan_tests;
 #[cfg(test)]
-mod script;
+pub(super) mod script;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 pub(crate) use script::ProbeScript;
 
-use super::{
-    EngineController, EnginePlan, EngineRoutes, IDLE_POLL, Managed, ManagedEngine, Relaunch,
-};
+use super::{EngineController, EnginePlan, EngineRoutes, IDLE_POLL, Managed, Relaunch};
 use crate::{
     RuntimeError, RuntimePaths,
     capacity::{
@@ -42,7 +40,8 @@ use crate::{
             ProbeProgress, ProbeRequest, ProbeTrigger, ProductionError,
             controller::append,
             decision::{MAX_DETAIL_BYTES, record_text},
-            recover as recover_run, recovery_plan,
+            recover as recover_run,
+            recovery::stored_plan,
         },
         read_applied, read_candidate, read_probe_run,
     },
@@ -694,6 +693,7 @@ impl EngineController {
         let plan = managed.plan.clone();
         let launch_gpus = gpus.as_deref().map(LaunchedGpus::selected);
         let previous_gpus = routes.gpus.ordinary();
+        let previous_models = managed.process.as_ref().map(|_| routes.served_ids());
         let (measurement, mode, start, wait_seconds) = match kind {
             RunKind::Measure(request) => {
                 #[cfg(test)]
@@ -781,6 +781,7 @@ impl EngineController {
             paths: paths.clone(),
             launch_gpus,
             previous_gpus,
+            previous_models,
             policy: start,
             wait,
             cancel: cancel.clone(),
@@ -882,6 +883,7 @@ struct DaemonHost {
     launch_gpus: Option<LaunchedGpus>,
     /// Revoking the routes when production stops clears this snapshot.
     previous_gpus: Option<LaunchedGpus>,
+    previous_models: Option<Vec<String>>,
     policy: CapacityStart,
     wait: Duration,
     cancel: ProbeCancel,
@@ -1011,9 +1013,10 @@ impl Managed {
             self.show_next_capacity(paths).await;
             return Ok(());
         };
-        let mut config = self.plan.unbound_execution().map_err(|e| e.to_string())?;
-        config.capacity = plan
-            .probe_preview(&paths.state, snapshot)
+        let endpoint = quip_models::EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
+            .map_err(|error| error.to_string())?;
+        let config = plan
+            .probe_preview(&paths.state, snapshot, endpoint)
             .await
             .map_err(|e| e.to_string())?;
         self.routes
@@ -1128,6 +1131,7 @@ impl ProbeHost for DaemonHost {
         let paths = self.paths.clone();
         let flags = self.flags.clone();
         let expected = self.launch_gpus.clone();
+        let models = self.previous_models.clone();
         let managed = self.managed();
         if managed.process.is_some() {
             // Production never stopped.
@@ -1151,7 +1155,10 @@ impl ProbeHost for DaemonHost {
             managed
                 .show_probe_capacity(&paths, expected.as_ref())
                 .await?;
-            managed.relaunch_pending = Some(expected.map_or(Relaunch::Saved, Relaunch::Probe));
+            managed.relaunch_pending = Some(Relaunch::Probe {
+                devices: expected,
+                models,
+            });
             self.left_stopped = true;
             return Ok(());
         }
@@ -1159,22 +1166,10 @@ impl ProbeHost for DaemonHost {
         if let Some(script) = self.controller.probe_script.clone() {
             script.before_launch().await;
         }
-        let managed = self.managed();
-        if let (EnginePlan::Llama(plan), Some(expected)) = (managed.plan.as_ref(), expected) {
-            let (config, engine) = plan
-                .start_on(&paths, false, Some(&expected))
-                .await
-                .map_err(|error| error.to_string())?;
-            managed.process = Some(ManagedEngine::Llama(Box::new(engine)));
-            managed.publish(&paths, config);
-            managed.relaunch_pending = None;
-            Ok(())
-        } else {
-            managed
-                .relaunch(&paths)
-                .await
-                .map_err(|error| error.to_string())
-        }
+        self.managed()
+            .relaunch_serving(&paths, models.as_deref(), expected.as_ref())
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn restore_production(&mut self) -> Result<(), String> {
@@ -1214,7 +1209,7 @@ pub(super) async fn recover(paths: &RuntimePaths) -> Option<CapacityRun> {
         }
     };
     let applied = read_applied(&paths.state).ok().flatten();
-    let Some(plan) = recovery_plan(&run, applied.as_ref()) else {
+    let Some(plan) = stored_plan(&paths.state, &run, applied.as_ref()) else {
         return Some(recorded_run(&run));
     };
     if let Some(engine) = &plan.stop_engine {

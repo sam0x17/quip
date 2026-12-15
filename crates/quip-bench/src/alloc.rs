@@ -546,6 +546,7 @@ async fn after_attach(
                 pause_requested: false,
                 pause_reason: None,
                 final_response: None,
+                attempt_started_at: None,
                 model_retry: None,
             };
             chat.set_run(Some(run.clone()));
@@ -557,6 +558,7 @@ async fn after_attach(
                 // update the client is drawing is alive.
                 let streamed = stream.update(update);
                 chat.preview(TurnPreview {
+                    steerable: true,
                     lease: RunLease {
                         run_id: run.id,
                         epoch: run.epoch,

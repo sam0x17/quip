@@ -1,6 +1,6 @@
 //! A shell's process group must remain identifiable if its daemon is killed.
-//! The guard owns an unreaped group leader outside the daemon. Only the guard
-//! signals that numeric PGID, including during routine cancellation.
+//! The guard owns an unreaped group leader outside the daemon. Until a
+//! recorded job detaches, the guard alone signals the group.
 use super::{Cancellation, shell::OwnedProcess};
 use crate::ToolError;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -17,6 +17,7 @@ use tokio::{
 };
 
 const KILL_GROUP: u8 = b'K';
+const KEEP_JOB: u8 = b'J';
 
 pub(super) struct ShellGuard {
     owner: GuardChild,
@@ -30,8 +31,8 @@ struct GuardChild {
 
 impl Drop for GuardChild {
     fn drop(&mut self) {
-        // EOF asks the guard to stop and reap its entire group. Waiting here
-        // ensures a normally exiting daemon leaves neither helper behind.
+        // EOF stops the group unless a recorded job may survive. Waiting
+        // here ensures a normally exiting daemon leaves no guard behind.
         drop(self.process.stdin.take());
         if !self.ready {
             // No user command can have joined an unacknowledged group. Its
@@ -78,12 +79,20 @@ impl ShellGuard {
     }
 
     pub(super) fn kill_group(&mut self) -> io::Result<()> {
+        self.control(KILL_GROUP)
+    }
+
+    pub(super) fn keep_job(&mut self) -> io::Result<()> {
+        self.control(KEEP_JOB)
+    }
+
+    fn control(&mut self, command: u8) -> io::Result<()> {
         self.owner
             .process
             .stdin
             .as_mut()
             .expect("open guard lifeline")
-            .write_all(&[KILL_GROUP])
+            .write_all(&[command])
     }
 }
 
@@ -109,13 +118,19 @@ pub fn run_shell_guard() -> io::Result<()> {
     drop(stdout);
     let mut stdin = io::stdin().lock();
     let mut control = [0u8];
+    let mut keep_job = false;
     loop {
         match stdin.read(&mut control) {
+            Ok(0) if keep_job => return leader.retire_placeholder(),
             Ok(0) => return Ok(()), // the owned leader's Drop completes cleanup
-            Ok(_) if control[0] == KILL_GROUP => match kill_process_group(group, Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                Err(error) => return Err(error.into()),
-            },
+            Ok(_) if control[0] == KEEP_JOB => keep_job = true,
+            Ok(_) if control[0] == KILL_GROUP => {
+                keep_job = false;
+                match kill_process_group(group, Signal::KILL) {
+                    Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             Ok(_) => return Err(io::Error::other("invalid shell guard command")),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),

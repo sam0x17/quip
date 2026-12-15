@@ -215,7 +215,16 @@ impl OwnedProcess {
         }
     }
 
-    fn reap(&mut self) -> io::Result<ExitStatus> {
+    /// A durable job now owns the group. Only the empty placeholder is
+    /// ours to stop, even if signaling or waiting for it fails. A stopped
+    /// placeholder cannot observe EOF on its input pipe.
+    pub(super) fn retire_placeholder(mut self) -> io::Result<()> {
+        self.reaped = true;
+        self.child.kill()?;
+        self.child.wait().map(drop)
+    }
+
+    pub(super) fn reap(&mut self) -> io::Result<ExitStatus> {
         if self.reaped {
             return Err(rustix::io::Errno::CHILD.into());
         }
@@ -263,11 +272,16 @@ enum Stop {
 /// far, and the most a job's exit report quotes, in bytes.
 pub const JOB_TAIL_BYTES: usize = 2 * 1024;
 
-pub(crate) async fn bash(
+pub(super) enum Shell {
+    User,
+    Agent { guarded: bool },
+}
+
+pub(super) async fn bash(
     args: BashArgs,
     context: &ToolContext,
     cancellation: Cancellation,
-    guarded: bool,
+    shell: Shell,
 ) -> Result<ToolResult, ToolError> {
     check_cancelled(&cancellation)?;
     let timeout = timeout_duration(args.timeout, context.limits.max_execution_time)?;
@@ -281,9 +295,11 @@ pub(crate) async fn bash(
             "shell must be an existing absolute executable path".into(),
         ));
     }
+    let (guarded, detachable) = match shell {
+        Shell::User => (true, None),
+        Shell::Agent { guarded } => (guarded, Some(args.command.as_str())),
+    };
     let frame = super::encode_exec_gate(&context.shell, &args.command, guarded)?;
-    // The user's own shell commands never detach.
-    let detachable = (!guarded).then_some(args.command.as_str());
     execute_gated(frame, context, cancellation, timeout, guarded, detachable).await
 }
 
@@ -761,6 +777,16 @@ pub struct JobEnd {
 }
 
 impl BackgroundJob {
+    /// Call only after the journal has committed the job. Losing the daemon
+    /// may now leave the command running for a replacement to reattach.
+    pub fn keep_on_restart(&mut self) {
+        if let Some(guard) = &mut self.running.process.guard {
+            // If the guard already exited, its cleanup is underway and
+            // the monitor must still report the recorded job's outcome.
+            let _ = guard.keep_job();
+        }
+    }
+
     /// The process identity recorded when the command started.
     pub fn identity(&self) -> &ProcessIdentity {
         &self.identity

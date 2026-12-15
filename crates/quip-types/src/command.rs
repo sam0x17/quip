@@ -203,6 +203,14 @@ pub enum Command {
         branch_id: BranchId,
         max_bytes: usize,
     },
+    /// Restore exactly the displayed input. If another client or the
+    /// executor got there first, no other message may take its place.
+    TakeQueuedInput {
+        session_id: SessionId,
+        branch_id: BranchId,
+        id: NodeId,
+        max_bytes: usize,
+    },
     SetRunState {
         lease: RunLease,
         state: RunState,
@@ -310,6 +318,7 @@ impl Command {
             Self::BeginTurn { .. } => "begin_turn",
             Self::QueueInput { .. } => "queue_input",
             Self::QueueGoalInput { .. } => "queue_goal_input",
+            Self::TakeQueuedInput { .. } => "take_queued_input",
             Self::TakeQueuedInputs { .. } => "take_queued_inputs",
             Self::SetRunState { .. } => "set_run_state",
             Self::RequestRunPause { .. } => "request_run_pause",

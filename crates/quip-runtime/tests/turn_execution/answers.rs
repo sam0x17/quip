@@ -218,6 +218,29 @@ async fn paused_root_one_turn_option_answers_once() {
         "{}",
         text(&body)
     );
+    let ServerResult::ActiveRun(Some(answer)) = ask(
+        &mut client,
+        ClientAction::GetActiveRun {
+            session_id: root.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the one-turn answer");
+    };
+    let ServerResult::TurnPreview(Some(preview)) = ask(
+        &mut client,
+        ClientAction::GetTurnPreview {
+            run_id: answer.id,
+            after: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected its preview");
+    };
+    assert_eq!(preview.phase, TurnPhase::Generating);
+    assert!(!preview.steerable);
     say(&mut call, "The value is 42; I continue when resumed.").await;
     let returned = stopped_run(&mut client, root.id).await;
     assert_eq!((returned.id, returned.state), (run.id, RunState::Paused));

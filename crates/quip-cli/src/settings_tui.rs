@@ -1909,7 +1909,7 @@ mod tests {
             ("ui.terminal.show_images", "true", "false"),
             ("ui.terminal.image_width_cells", "60", "120"),
             ("ui.skill_commands", "true", "false"),
-            ("steering_mode", "one-at-a-time", "all"),
+            ("steering_mode", "all", "one-at-a-time"),
             ("follow_up_mode", "one-at-a-time", "all"),
             ("ui.copy_on_select", "true", "false"),
         ];
@@ -1926,7 +1926,7 @@ mod tests {
         let saved = SettingsSource.open(&paths).unwrap();
         assert_eq!(saved.draft.system_prompt, "Keep the prompt");
         let preferences = saved.preferences;
-        assert_eq!(preferences.queue.steering, QueueMode::All);
+        assert_eq!(preferences.queue.steering, QueueMode::OneAtATime);
         assert_eq!(preferences.queue.follow_up, QueueMode::All);
         assert!(!preferences.ui.copy_on_select);
         assert!(!preferences.ui.skill_commands);

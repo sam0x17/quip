@@ -32,6 +32,15 @@ pub(super) fn require_no_setup(layout: &Layout) -> ServiceResult<()> {
     Ok(())
 }
 
+async fn setup_step(layout: &Layout, point: &str, step: &str) -> ServiceResult<()> {
+    if let Some(error) =
+        quip_types::fault::io_async(point, Some(step), Some(&layout.identity.state)).await
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl ServiceManager {
     /// Recover an interrupted setup before selecting a new settings snapshot.
     pub async fn recover_setup(&self) -> ServiceResult<()> {
@@ -167,24 +176,32 @@ impl ServiceManager {
         }
         ownership::save_setup(&layout, &pending)?;
         let result = async {
+            setup_step(&layout, "setup.activate", "saved").await?;
             if let Some(mut manifest) = ownership::read(&layout)? {
                 self.stop_with_transition_wait(&layout, &mut manifest)
                     .await?;
             }
+            setup_step(&layout, "setup.activate", "stopped").await?;
             if let Some(legacy) = &pending.legacy {
                 self.park_legacy(&layout, legacy).await?;
+                setup_step(&layout, "setup.activate", "legacy_parked").await?;
             }
             settings.apply(&pending.settings).map_err(settings_error)?;
+            setup_step(&layout, "setup.activate", "settings_applied").await?;
             self.install_inner(&layout).await?;
+            setup_step(&layout, "setup.activate", "installed").await?;
             let mut manifest = required(&layout)?;
             let started = self.start_inner(&layout, &mut manifest).await?;
+            setup_step(&layout, "setup.activate", "started").await?;
             if !target_is_ready(&layout, &started, &store, &settings, &pending)? {
                 return Err(ServiceError::Lifecycle(
                     "daemon did not apply the prepared settings snapshot".into(),
                 ));
             }
+            setup_step(&layout, "setup.activate", "ready").await?;
             if let Some(legacy) = &pending.legacy {
                 self.commit_cutover(&layout, legacy).await?;
+                setup_step(&layout, "setup.activate", "cutover_committed").await?;
             }
             Ok(started)
         }
@@ -221,6 +238,38 @@ impl ServiceManager {
             .as_ref()
             .map(|legacy| legacy.lock(layout))
             .transpose()?;
+        // A crash after restarting the predecessor leaves the setup record
+        // behind. Its new instance ID differs from daemon_before. Require the
+        // restored registration, document and live daemon to agree before
+        // finishing without another drain and restart.
+        if pending.restoring
+            && pending.daemon_before.is_some()
+            && let Some(prior) = &manifest
+            && pending.before.as_ref() == Some(prior)
+            && prior.pending.is_none()
+            && !prior.current.inhibited
+            && let Some(stamp) = settings
+                .restored_stamp(&pending.settings)
+                .map_err(settings_error)?
+            && let Some(live) = self.live(layout, Some(prior)).await?
+            && live.admission_open
+            && daemon_applied(layout, store, &live.identity, &stamp)?
+        {
+            ownership::check_registration(layout, prior)?;
+            let manager = self.inspect_manager(layout, Some(prior)).await?;
+            require_manager_pid(&manager, &live.identity)?;
+            let legacy_restored = match &pending.legacy {
+                None => true,
+                Some(legacy) => {
+                    (ownership::read_cutover(layout)?.is_none()
+                        || cutover::was_rolled_back(layout)?)
+                        && self.verify_legacy_restore(layout, legacy).await.is_ok()
+                }
+            };
+            if manager.enabled.unwrap_or(prior.current.enabled) && legacy_restored {
+                return ownership::remove_setup(layout);
+            }
+        }
         if !pending.restoring
             && let Some(manifest) = &manifest
             && manifest.pending.is_none()
@@ -248,6 +297,7 @@ impl ServiceManager {
             .map_err(settings_error)?;
         pending.restoring = true;
         ownership::save_setup(layout, pending)?;
+        setup_step(layout, "setup.restore", "marked").await?;
 
         // A refused ordinary stop leaves admission and the original process
         // intact. Do not stop that process a second time as part of rollback.
@@ -272,19 +322,24 @@ impl ServiceManager {
         {
             self.stop_with_transition_wait(layout, current).await?;
         }
+        setup_step(layout, "setup.restore", "stopped").await?;
         settings
             .restore(&pending.settings)
             .map_err(settings_error)?;
+        setup_step(layout, "setup.restore", "settings_restored").await?;
         if let Some(legacy) = &pending.legacy {
             self.restore_setup_legacy(layout, legacy).await?;
+            setup_step(layout, "setup.restore", "legacy_restored").await?;
         }
         if let Some(current) = &manifest {
             self.restore_install(layout, current, pending.before.as_ref())
                 .await?;
         }
+        setup_step(layout, "setup.restore", "install_restored").await?;
         if pending.daemon_before.is_some() {
             let mut before = required(layout)?;
             self.start_inner(layout, &mut before).await?;
+            setup_step(layout, "setup.restore", "started").await?;
         }
         ownership::remove_setup(layout)
     }
@@ -377,12 +432,21 @@ fn target_is_ready(
     let stamp = settings
         .desired_stamp(&pending.settings)
         .map_err(settings_error)?;
+    daemon_applied(layout, store, daemon, &stamp)
+}
+
+fn daemon_applied(
+    layout: &Layout,
+    store: &SettingsStore,
+    daemon: &DaemonIdentity,
+    stamp: &SettingsStamp,
+) -> ServiceResult<bool> {
     Ok(store
         .load_applied(&layout.identity.state)
         .map_err(settings_error)?
         .is_some_and(|record| {
             record.daemon == *daemon
-                && record.captured.as_ref() == Some(&stamp)
+                && record.captured.as_ref() == Some(stamp)
                 && !record.has_overrides
         }))
 }

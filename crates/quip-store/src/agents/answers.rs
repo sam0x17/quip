@@ -190,6 +190,7 @@ pub(in crate::agents) fn resume_stopped(
     }
     run.epoch = increment(run.epoch)?;
     run.state = RunState::Running;
+    run.attempt_started_at = Some(now);
     run.reason = None;
     run.pause_requested = false;
     run.pause_reason = None;

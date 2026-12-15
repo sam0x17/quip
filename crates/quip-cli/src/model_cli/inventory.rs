@@ -59,6 +59,14 @@ impl Platform {
         }
     }
 
+    pub(crate) fn managed(execution: &ExecutionSettings) -> Option<Self> {
+        match execution {
+            ExecutionSettings::ManagedOmlx(_) => Some(Self::MacMlx),
+            ExecutionSettings::ManagedLlamaCpp(_) => Some(Self::LinuxGguf),
+            _ => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::MacMlx => "macos-mlx",
@@ -77,7 +85,7 @@ impl Platform {
 
     /// The canonical directory of `model`'s files at `location` when they
     /// match the receipt under `config`, without rereading the weights.
-    fn verified(self, config: &Path, model: &str, location: &Path) -> Option<PathBuf> {
+    pub(crate) fn verified(self, config: &Path, model: &str, location: &Path) -> Option<PathBuf> {
         match self {
             Self::MacMlx => omlx::verified_model_path(config, model, location).ok(),
             Self::LinuxGguf => llama_weights::verified_model_path(config, model, location).ok(),
@@ -461,16 +469,15 @@ impl Inventory {
         format!("quip doctor{}", self.config_flag)
     }
 
-    /// How a curated model becomes the model every chat uses.
-    fn switch(&self, platform: Platform) -> ModelSwitch {
-        match (&self.backend, platform) {
-            (Backend::Unreadable(reason), _) => ModelSwitch::UnreadableSettings {
+    /// How to choose a curated model as the default.
+    fn switch(&self) -> ModelSwitch {
+        match &self.backend {
+            Backend::Unreadable(reason) => ModelSwitch::UnreadableSettings {
                 reason: reason.clone(),
                 doctor: self.doctor_command(),
             },
-            (Backend::Managed(_), Platform::MacMlx) => ModelSwitch::SettingsNextTurn,
-            (Backend::Managed(_), Platform::LinuxGguf) => ModelSwitch::Settings,
-            (Backend::NotSetUp | Backend::ExternalEndpoint, _) => ModelSwitch::Setup,
+            Backend::Managed(_) => ModelSwitch::SettingsNextTurn,
+            Backend::NotSetUp | Backend::ExternalEndpoint => ModelSwitch::Setup,
         }
     }
 
@@ -502,7 +509,7 @@ impl Inventory {
             .collect();
         Some(ModelCatalog::Managed(CuratedModels {
             models,
-            switch: self.switch(platform),
+            switch: self.switch(),
         }))
     }
 
@@ -758,7 +765,7 @@ impl Inventory {
         if !jobs.is_empty() {
             writeln!(output, "\n{}", jobs.join("\n"))?;
         }
-        let switch = self.switch(platform);
+        let switch = self.switch();
         if matches!(switch, ModelSwitch::UnreadableSettings { .. }) {
             return Ok(());
         }
@@ -779,9 +786,9 @@ impl Inventory {
                 ModelSwitch::Settings => "To switch every chat to a downloaded model, choose it \
                                           in /settings on the Model row."
                     .to_owned(),
-                ModelSwitch::SettingsNextTurn => "To switch every chat to a downloaded model, \
-                                                  choose it in /settings on the Model row; new \
-                                                  turns use it with no restart."
+                ModelSwitch::SettingsNextTurn => "Choose a downloaded model in /settings on the \
+                    Model row. Chats without their own model use the new default on the next \
+                    turn without a restart."
                     .to_owned(),
                 _ => format!(
                     "To run a model on Quip's managed engine, `{setup}` sets the engine up with \

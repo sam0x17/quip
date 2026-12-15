@@ -1,3 +1,5 @@
+mod failure_matrix;
+
 use super::*;
 use crate::{
     service::update::tests::Fixture,

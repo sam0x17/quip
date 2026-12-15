@@ -1014,3 +1014,50 @@ fn goal_menu_lists_controls_and_does_not_intercept_complete_commands() {
     }
     assert!(app.argument_items("goal", "finish the work").is_none());
 }
+
+#[test]
+fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
+    use crate::network::QueueTarget;
+    for (code, kind) in [
+        (KeyCode::Enter, QueuedInputKind::Steering),
+        (KeyCode::Tab, QueuedInputKind::FollowUp),
+    ] {
+        let mut app = attached();
+        let run = running(&app);
+        let lease = run.lease();
+        app.run = Some(run);
+        let (tx, mut rx) = mpsc::channel(4);
+        app.editor.set_text("test that change").unwrap();
+        app.key(plain(code), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::QueueInput {
+            target: QueueTarget::Run(target), kind: received, text, ..
+        }) if target == lease && received == kind && text == "test that change"));
+        assert!(app.editor.is_empty());
+    }
+}
+
+#[test]
+fn shift_left_edits_only_the_displayed_last_message_when_the_editor_is_empty() {
+    use quip_types::{NodeId, QueuedInputPreview};
+    let mut app = attached();
+    let branch = app.branch.as_ref().unwrap().id;
+    let last = NodeId::new();
+    let preview = |id| QueuedInputPreview {
+        id: Some(id),
+        goal_id: None,
+        kind: QueuedInputKind::FollowUp,
+        preview: "draft".into(),
+    };
+    app.input_queue = Some((branch, vec![preview(NodeId::new()), preview(last)]));
+    let (tx, mut rx) = mpsc::channel(4);
+    let edit = key(KeyCode::Left, KeyModifiers::SHIFT);
+    app.editor.set_text("unsent").unwrap();
+    app.key(edit, &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.text(), "unsent");
+    app.editor.clear();
+    app.key(edit, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInput {
+        branch_id, id, ..
+    }) if id == last && branch_id == branch));
+}

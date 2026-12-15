@@ -57,6 +57,13 @@ pub struct Script {
     pub chats: usize,
     /// The prompt tokens of each request the guard admitted.
     pub admitted: Vec<u64>,
+    /// Nonzero only for the explicit row check. Each finished stream
+    /// occupies a cache store until the single writer drains it.
+    pub rows: u8,
+    pub active: u8,
+    pub peak_active: u8,
+    pub storing: u8,
+    pub arrived_during_burst_store: bool,
 }
 
 impl Default for Script {
@@ -79,6 +86,11 @@ impl Default for Script {
             token_counts: 0,
             chats: 0,
             admitted: Vec::new(),
+            rows: 0,
+            active: 0,
+            peak_active: 0,
+            storing: 0,
+            arrived_during_burst_store: false,
         }
     }
 }
@@ -160,7 +172,7 @@ impl FakeOmlx {
                     json!({
                         "status": "ok", "version": "0.8.5", "models_discovered": 1,
                         "models_loaded": u8::from(script.loaded), "models_loading": 0,
-                        "active_requests": 0, "waiting_requests": 0,
+                        "active_requests": script.active, "waiting_requests": 0,
                         "model_memory_used": if script.loaded { script.resident_bytes } else { 0 },
                     })
                 });
@@ -211,7 +223,8 @@ impl FakeOmlx {
                 return Reply::Refuse("507 Insufficient Storage", error.to_string());
             }
             let prompt = prompt_tokens(script, request) + images(request) * IMAGE_TOKENS;
-            let estimated = script.resident_bytes + script.guard_bytes_per_token * prompt;
+            let occupied=1+u64::from(script.active)+u64::from(script.storing);
+            let estimated = script.resident_bytes + script.guard_bytes_per_token * prompt*occupied;
             let limit = script.ceiling_bytes - script.margin_bytes;
             if estimated > limit {
                 return Reply::Refuse("400 Bad Request", guard_refusal(script, prompt, estimated, limit));
@@ -248,7 +261,30 @@ impl FakeOmlx {
                 } else {
                     answer
                 };
-                let _ = stream.write_all(answer.as_bytes()).await;
+                if self.with(|s| s.rows > 0) {
+                    self.with(|s| {
+                        s.active += 1;
+                        s.peak_active = s.peak_active.max(s.active);
+                        s.arrived_during_burst_store |=
+                            s.peak_active == s.rows && s.storing >= s.rows;
+                    });
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let first = answer.split_inclusive("\n\n").next().unwrap();
+                    let _ = stream.write_all(first.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    self.with(|s| {
+                        s.active -= 1;
+                        s.storing += 1;
+                    });
+                    let backend = self.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        backend.with(|s| s.storing -= 1);
+                    });
+                    let _ = stream.write_all(&answer.as_bytes()[first.len()..]).await;
+                } else {
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
             }
         }
         let _ = stream.shutdown().await;

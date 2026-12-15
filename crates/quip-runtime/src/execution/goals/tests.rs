@@ -521,7 +521,7 @@ fn supervisor(
             crate::settings::SettingsBaseline::new(store, None, settings),
         ))
     });
-    Supervisor::new(config, paths, journal.clone(), live).unwrap()
+    Supervisor::new(config, paths, journal.clone(), live, false).unwrap()
 }
 
 /// Startup recovery pauses a goal that waited for the engine and then still

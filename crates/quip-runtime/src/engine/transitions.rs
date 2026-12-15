@@ -23,8 +23,8 @@
 //!    waits for the requests in flight, it changes nothing and stays
 //!    pending; ended once it stopped the engine, it launches nothing.
 //! 4. A capacity probe. An automatic one waits while a swap is pending. An
-//!    explicit one runs, and the production engine it starts again serves
-//!    every installed model, so it takes the pending swap's place.
+//!    explicit one runs and restores the previous set of models. Pending
+//!    installations still wait for the next inventory swap.
 
 use super::{EngineController, EngineRoutes, ProbeHandle, ProbeStop, SwapCheck};
 use crate::RuntimePaths;

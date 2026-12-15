@@ -214,6 +214,7 @@ impl Daemon {
                         pause_requested: false,
                         pause_reason: None,
                         final_response: None,
+                        attempt_started_at: None,
                         model_retry: None,
                     }),
                 }))

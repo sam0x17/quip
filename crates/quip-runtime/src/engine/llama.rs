@@ -1,4 +1,4 @@
-//! Managed llama.cpp router with one model, loaded explicitly before dispatch
+//! Managed llama.cpp router with one model resident at a time, loaded explicitly before dispatch
 //! with every layer on the GPU and checked for placement after each load.
 //!
 //! On several GPUs the router splits one copy of the model by layers: each
@@ -9,6 +9,7 @@
 mod fake_router;
 mod gpu;
 mod idle;
+mod inventory;
 mod load;
 mod placement;
 mod probe;
@@ -41,6 +42,7 @@ use rustix::{
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     future::Future,
     io::{self, Read, Write},
@@ -574,6 +576,15 @@ pub(crate) fn probe_split(
     }))
 }
 
+mod staging;
+
+/// Worker-specific VRAM record and placement checks for one router section.
+struct PreparedModel {
+    preset_digest: String,
+    expected: placement::Expectation,
+    split: Option<load::SplitLoad>,
+}
+
 /// A staged generation, ready to start.
 struct Prepared {
     command: Command,
@@ -592,6 +603,8 @@ struct Prepared {
     /// What each GPU of a split holds, which sizes what a production load
     /// needs on it; `None` on one GPU or none.
     split: Option<load::SplitLoad>,
+    /// Additional workers in the order supplied to `prepare_inventory`.
+    others: Vec<PreparedModel>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -643,16 +656,19 @@ pub enum LlamaError {
 
 pub struct LlamaEngine {
     pub(super) launched_on: Option<super::linux_managed::LaunchedGpus>,
-    pub(crate) store_lease: Option<crate::engine::weight_removal::Serving>,
+    pub(crate) stores: BTreeMap<String, super::weight_removal::Serving>,
+    gates: BTreeMap<String, Arc<LlamaGate>>,
+    /// Snapshot for GPU rollback if removal changes the primary model.
+    pub(in crate::engine) profiles: BTreeMap<String, (Option<String>, u64)>,
     child: Child,
     gate: Arc<LlamaGate>,
     control: Arc<Control>,
     model_id: String,
     endpoint: EndpointConfig,
     stopping: bool,
-    idle: Option<IdleTask>,
+    idle: Vec<IdleTask>,
     /// Reads the router's memory reports for the placement check.
-    reports: Option<placement::SseTask>,
+    reports: Vec<placement::SseTask>,
 }
 
 /// Aborting the controller also releases requests waiting on its unload.
@@ -671,7 +687,7 @@ pub struct LlamaShutdownPermit {
 
 struct LlamaGate {
     transition: Arc<RwLock<()>>,
-    accepting: AtomicBool,
+    accepting: Arc<AtomicBool>,
     pid: u32,
     /// Confirms the listener still belongs to the owned router.
     owned: ListenerCheck,
@@ -714,6 +730,7 @@ impl InferenceGate for LlamaGate {
 
 /// Authenticated control requests for one model, sent only after the
 /// listener is confirmed to belong to the owned router.
+#[derive(Clone)]
 struct Router {
     control: Arc<Control>,
     model_id: String,
@@ -767,29 +784,45 @@ impl LlamaEngine {
     }
 
     async fn launch(config: LlamaConfig, device: Option<GpuSet>) -> Result<Self, LlamaError> {
-        let host_floor = if device.is_some()
-            && config.allow_partial_offload
-            && u64::from(config.context_tokens) == quip_types::FULL_CONTEXT_TOKENS
+        let store = super::weight_removal::Serving::acquire(
+            config
+                .weights
+                .parent()
+                .ok_or(LlamaError::Invalid("missing model directory"))?,
+        )?;
+        let stores = BTreeMap::from([(config.model_id.clone(), store)]);
+        Self::launch_inventory(config, device, Vec::new(), stores).await
+    }
+
+    pub(super) async fn start_inventory(
+        config: LlamaConfig,
+        others: Vec<LlamaConfig>,
+        stores: BTreeMap<String, super::weight_removal::Serving>,
+    ) -> Result<Self, LlamaError> {
+        let device = GpuSet::launched_on(config.gpu_reading.as_deref())?;
+        Self::launch_inventory(config, Some(device), others, stores).await
+    }
+
+    async fn launch_inventory(
+        config: LlamaConfig,
+        device: Option<GpuSet>,
+        others: Vec<LlamaConfig>,
+        stores: BTreeMap<String, super::weight_removal::Serving>,
+    ) -> Result<Self, LlamaError> {
+        if stores.len() != 1 + others.len()
+            || std::iter::once(&config)
+                .chain(&others)
+                .any(|worker| !stores.contains_key(&worker.model_id))
         {
-            let overhead = config
-                .overhead
-                .ok_or(LlamaError::Invalid("missing 1M memory estimate"))?;
-            let files = fs::metadata(&config.weights)?
-                .len()
-                .checked_add(fs::metadata(&config.projector)?.len())
-                .ok_or(LlamaError::Invalid("invalid 1M model file sizes"))?;
-            Some(
-                crate::capacity::probe::measure::full_window_host_bytes(
-                    files,
-                    overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
-                    device.as_ref().is_some_and(|set| set.gpus.len() > 1),
-                    cpu_projector_trial(&config.model_id, config.kv_cache),
-                )
-                .map_err(LlamaError::Invalid)?,
-            )
-        } else {
-            None
-        };
+            return Err(LlamaError::Invalid("missing llama.cpp model lease"));
+        }
+        // Read each worker's file sizes before spawning anything. A 1M
+        // model must pass its own host admission check, irrespective of
+        // its position in the inventory or the other models' limits.
+        let host_floors = std::iter::once(&config)
+            .chain(&others)
+            .map(|worker| worker.host_floor(device.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
         let Prepared {
             command,
             api_key,
@@ -797,76 +830,102 @@ impl LlamaEngine {
             preset_digest,
             expected,
             split,
+            others: prepared,
             ..
-        } = config.prepare(device.as_ref()).await?;
+        } = config.prepare_inventory(device.as_ref(), &others).await?;
         let Spawned {
             child,
             pid,
             control,
             endpoint,
             owned,
-        } = Spawned::start(command, api_key, &config.weights)?;
-        let router = || Router {
-            control: control.clone(),
-            model_id: config.model_id.clone(),
-            owned: owned.clone(),
+        } = Spawned::with_stores(
+            command,
+            api_key,
+            stores.values(),
+            stores.keys().cloned().collect(),
+        )?;
+        // A shared shutdown lock fences every worker. Placement, movement
+        // of the idle clock and memory measurements belong to one worker.
+        let transition = Arc::new(RwLock::new(()));
+        let accepting = Arc::new(AtomicBool::new(false));
+        let mut gates = BTreeMap::new();
+        let mut workers = Vec::new();
+        let first = PreparedModel {
+            preset_digest,
+            expected,
+            split,
         };
-        // Only GPU offload is checked for placement; the CPU profile holds
-        // everything in host memory by design. The report stream reads a
-        // row for each GPU the expectation names.
-        let gpus = expected.gpus();
-        let reports = device
-            .as_ref()
-            .map(|_| placement::MemoryReports::for_gpus(gpus));
-        let offload = device
-            .zip(reports.clone())
-            .map(|(device, reports)| load::Offload {
-                placement: placement::PlacementCheck::expecting(expected, reports)
-                    .with_cache(config.kv_cache),
-                gpu: device.read,
-                expected: vram::ExpectedVram::open(
-                    &lease_directory,
-                    preset_digest,
-                    config.context_tokens,
-                    gpus,
-                ),
-                // The placement's GPU bytes are the weights the backend
-                // allocates, without the prediction block, and the
-                // projector, as the planner counts them.
-                estimate: config.overhead.map(|overhead| VramModel {
-                    weights_bytes: config.placement.gpu_bytes,
-                    projector_bytes: config.placement.projector_bytes,
-                    overhead,
-                }),
-                split,
-            });
-        let loader = load::Loader::new(
-            router(),
-            pid,
-            config.context_tokens,
-            offload,
-            load::LOAD_TIMING,
-        )
-        .with_health(config.health.clone(), config.allow_partial_offload)
-        .with_host_floor(host_floor);
-        let mut engine = Self {
-            child,
-            gate: Arc::new(LlamaGate {
-                transition: Arc::new(RwLock::new(())),
-                accepting: AtomicBool::new(false),
+        for ((worker, staged), host_floor) in std::iter::once((&config, first))
+            .chain(others.iter().zip(prepared))
+            .zip(host_floors)
+        {
+            let router = Router {
+                control: control.clone(),
+                model_id: worker.model_id.clone(),
+                owned: owned.clone(),
+            };
+            let (offload, reports) = match device.as_ref() {
+                Some(device) => {
+                    let gpus = staged.expected.gpus();
+                    let reports = placement::MemoryReports::for_gpus(gpus);
+                    let offload = load::Offload {
+                        placement: placement::PlacementCheck::expecting(
+                            staged.expected,
+                            reports.clone(),
+                        )
+                        .with_cache(worker.kv_cache),
+                        gpu: device.read.clone(),
+                        expected: vram::ExpectedVram::open(
+                            &lease_directory,
+                            staged.preset_digest,
+                            worker.context_tokens,
+                            gpus,
+                        ),
+                        estimate: worker.overhead.map(|overhead| VramModel {
+                            weights_bytes: worker.placement.gpu_bytes,
+                            projector_bytes: worker.placement.projector_bytes,
+                            overhead,
+                        }),
+                        split: staged.split,
+                    };
+                    (Some(offload), Some(reports))
+                }
+                None => (None, None),
+            };
+            let loader = load::Loader::new(
+                router.clone(),
+                pid,
+                worker.context_tokens,
+                offload,
+                load::LOAD_TIMING,
+            )
+            .with_health(worker.health.clone(), worker.allow_partial_offload)
+            .with_host_floor(host_floor);
+            let gate = Arc::new(LlamaGate {
+                transition: transition.clone(),
+                accepting: accepting.clone(),
                 pid,
                 owned: owned.clone(),
                 activity: idle::Activity::new(),
                 loader,
-            }),
-            control: control.clone(),
+            });
+            gates.insert(worker.model_id.clone(), gate.clone());
+            workers.push((router, gate, reports));
+        }
+        let mut engine = Self {
+            child,
+            gate: gates[&config.model_id].clone(),
+            gates,
+            control,
             model_id: config.model_id.clone(),
             endpoint,
             stopping: false,
-            idle: None,
+            idle: Vec::new(),
             launched_on: None,
-            store_lease: None,
-            reports: None,
+            stores,
+            profiles: BTreeMap::new(),
+            reports: Vec::new(),
         };
         let ready = timeout(STARTUP_TIMEOUT, engine.wait_for_ready())
             .await
@@ -875,16 +934,22 @@ impl LlamaEngine {
             engine.terminate(true).await?;
             return Err(error);
         }
-        engine.reports = reports.map(|reports| placement::watch_memory_reports(router(), reports));
-        engine.gate.accepting.store(true, Ordering::Release);
-        if config.idle_timeout_seconds > 0 {
-            engine.idle = Some(IdleTask(tokio::spawn(idle::run(
-                engine.gate.activity.clone(),
-                engine.gate.transition.clone(),
-                router(),
-                Duration::from_secs(u64::from(config.idle_timeout_seconds)),
-            ))));
+        for (router, gate, reports) in workers {
+            if let Some(reports) = reports {
+                engine
+                    .reports
+                    .push(placement::watch_memory_reports(router.clone(), reports));
+            }
+            if config.idle_timeout_seconds > 0 {
+                engine.idle.push(IdleTask(tokio::spawn(idle::run(
+                    gate.activity.clone(),
+                    transition.clone(),
+                    router,
+                    Duration::from_secs(u64::from(config.idle_timeout_seconds)),
+                ))));
+            }
         }
+        accepting.store(true, Ordering::Release);
         Ok(engine)
     }
 
@@ -913,14 +978,16 @@ impl LlamaEngine {
 
     /// Why a dispatch is waiting for the GPU, while one is.
     pub fn gpu_wait(&self) -> Option<String> {
-        self.gate.loader.wait_status()
+        self.gates
+            .values()
+            .find_map(|gate| gate.loader.wait_status())
     }
 
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
         let result = self.child.wait().await;
         self.gate.accepting.store(false, Ordering::Release);
-        self.idle = None;
-        self.reports = None;
+        self.idle.clear();
+        self.reports.clear();
         result?;
         Ok(())
     }
@@ -934,13 +1001,28 @@ impl LlamaEngine {
         if !self.control.owns_listener(self.gate.pid)? {
             return Err(LlamaError::ListenerUnverified);
         }
-        let state = self.control.model_state(&self.model_id).await?;
-        let requests = if state == ModelState::Loaded {
-            self.control.requests(&self.model_id).await?
-        } else {
-            (0, 0)
-        };
-        Ok(Some(model_activity(state, requests)))
+        let mut total = model_activity(ModelState::Unloaded, (0, 0));
+        for (id, state) in self.control.states(&self.model_id).await? {
+            let requests = if state == ModelState::Loaded {
+                if !(self.gate.owned)() {
+                    return Err(LlamaError::ListenerUnverified);
+                }
+                self.control.requests(&id).await?
+            } else {
+                (0, 0)
+            };
+            let activity = model_activity(state, requests);
+            total.loaded_models += activity.loaded_models;
+            total.loading_models += activity.loading_models;
+            total.sleeping_models += activity.sleeping_models;
+            total.active_requests = total
+                .active_requests
+                .saturating_add(activity.active_requests);
+            total.queued_requests = total
+                .queued_requests
+                .saturating_add(activity.queued_requests);
+        }
+        Ok(Some(total))
     }
 
     pub(crate) async fn stop_owned(&mut self) -> Result<(), LlamaError> {
@@ -951,7 +1033,9 @@ impl LlamaEngine {
     pub async fn prepare_stop(&mut self) -> Result<LlamaShutdownPermit, LlamaError> {
         let gate = self.gate.clone();
         // Let an idle unload finish instead of reporting it as busy work.
-        gate.activity.settled().await;
+        for worker in self.gates.values() {
+            worker.activity.settled().await;
+        }
         let guard = gate
             .transition
             .clone()
@@ -961,10 +1045,12 @@ impl LlamaEngine {
             if !self.control.owns_listener(gate.pid)? {
                 return Err(LlamaError::ListenerUnverified);
             }
-            match self.control.model_state(&self.model_id).await? {
-                ModelState::Unloaded | ModelState::Failed { .. } | ModelState::Sleeping => {}
-                ModelState::Loaded if self.control.requests(&self.model_id).await? == (0, 0) => {}
-                _ => return Err(LlamaError::Busy),
+            for (id, state) in self.control.states(&self.model_id).await? {
+                match state {
+                    ModelState::Unloaded | ModelState::Failed { .. } | ModelState::Sleeping => {}
+                    ModelState::Loaded if self.control.requests(&id).await? == (0, 0) => {}
+                    _ => return Err(LlamaError::Busy),
+                }
             }
         }
         Ok(LlamaShutdownPermit {
@@ -989,8 +1075,8 @@ impl LlamaEngine {
 
     async fn terminate(&mut self, force: bool) -> Result<(), LlamaError> {
         // Stopping the router stops its model child, so idle release ends here.
-        self.idle = None;
-        self.reports = None;
+        self.idle.clear();
+        self.reports.clear();
         if !self.running()? {
             return Ok(());
         }
@@ -1055,7 +1141,21 @@ struct Spawned {
 impl Spawned {
     /// Start the staged `command` on a free loopback port. The router and
     /// its workers authenticate with `api_key`.
-    fn start(mut command: Command, api_key: String, weights: &Path) -> Result<Self, LlamaError> {
+    fn start(command: Command, api_key: String, weights: &Path) -> Result<Self, LlamaError> {
+        let store = super::weight_removal::Serving::acquire(
+            weights
+                .parent()
+                .ok_or(LlamaError::Invalid("missing model directory"))?,
+        )?;
+        Self::with_stores(command, api_key, [&store], Vec::new())
+    }
+
+    fn with_stores<'a>(
+        mut command: Command,
+        api_key: String,
+        stores: impl IntoIterator<Item = &'a super::weight_removal::Serving>,
+        inventory: Vec<String>,
+    ) -> Result<Self, LlamaError> {
         let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let address = match reservation.local_addr()? {
             std::net::SocketAddr::V4(address) => address,
@@ -1068,18 +1168,16 @@ impl Spawned {
             ))
             .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
             .with_api_key(&api_key);
-        let control = Arc::new(Control::new(address, api_key)?);
+        let mut control = Control::new(address, api_key)?;
+        control.inventory = inventory;
+        let control = Arc::new(control);
         command.arg("--port").arg(address.port().to_string());
 
-        // The managed launch already protects verification. Give the
-        // router and its workers their own lease through exec as well.
-        let store = super::weight_removal::Serving::acquire(
-            weights
-                .parent()
-                .ok_or(LlamaError::Invalid("missing model directory"))?,
-        )?;
+        // Inherit exactly the locks used to verify the generation. A
+        // second open of the same directory would block our own upgrade
+        // to an exclusive lock when removing an idle model.
         drop(reservation);
-        let child = super::weight_removal::Serving::spawn(&mut command, [&store])?;
+        let child = super::weight_removal::Serving::spawn(&mut command, stores)?;
         let pid = child.id().ok_or(LlamaError::StartupExit)?;
         let owned: ListenerCheck = Arc::new(move || owns_listener(pid, address).unwrap_or(false));
         Ok(Self {
@@ -1105,8 +1203,10 @@ async fn wait_for_router(
             return Err(LlamaError::StartupExit);
         }
         if control.owns_listener(pid)? {
-            match control.model_state(model_id).await {
-                Ok(ModelState::Unloaded) => return Ok(()),
+            match control.states(model_id).await {
+                Ok(states) if states.values().all(|state| *state == ModelState::Unloaded) => {
+                    return Ok(());
+                }
                 Err(LlamaError::Starting | LlamaError::Unreachable) => {}
                 Ok(_) => return Err(LlamaError::InvalidStatus),
                 Err(error) => return Err(error),
@@ -1121,15 +1221,27 @@ impl LlamaConfig {
     /// its parent directory. Production may have stopped for a probe that
     /// just ended, so taking the lease waits for that holder to let it go.
     async fn prepare(&self, device: Option<&GpuSet>) -> Result<Prepared, LlamaError> {
+        self.prepare_as(device, self.production_launch().await?)
+    }
+
+    async fn prepare_inventory(
+        &self,
+        device: Option<&GpuSet>,
+        others: &[LlamaConfig],
+    ) -> Result<Prepared, LlamaError> {
+        if others.is_empty() {
+            return self.prepare(device).await;
+        }
+        self.prepare_models(device, self.production_launch().await?, others)
+    }
+
+    async fn production_launch(&self) -> Result<Launch, LlamaError> {
         let lease_directory = self.production_lease_directory()?;
         let lease = settled_engine_lease(&lease_directory).await?;
-        self.prepare_as(
-            device,
-            Launch::Production {
-                lease,
-                lease_directory,
-            },
-        )
+        Ok(Launch::Production {
+            lease,
+            lease_directory,
+        })
     }
 
     /// [`Self::prepare`] for a synchronous test, blocking while it waits
@@ -1165,6 +1277,34 @@ impl LlamaConfig {
             ))
     }
 
+    fn host_floor(&self, device: Option<&GpuSet>) -> Result<Option<u64>, LlamaError> {
+        Ok(
+            if device.is_some()
+                && self.allow_partial_offload
+                && u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS
+            {
+                let overhead = self
+                    .overhead
+                    .ok_or(LlamaError::Invalid("missing 1M memory estimate"))?;
+                let files = fs::metadata(&self.weights)?
+                    .len()
+                    .checked_add(fs::metadata(&self.projector)?.len())
+                    .ok_or(LlamaError::Invalid("invalid 1M model file sizes"))?;
+                Some(
+                    crate::capacity::probe::measure::full_window_host_bytes(
+                        files,
+                        overhead.bytes(quip_types::FULL_CONTEXT_TOKENS),
+                        device.is_some_and(|set| set.gpus.len() > 1),
+                        cpu_projector_trial(&self.model_id, self.kv_cache),
+                    )
+                    .map_err(LlamaError::Invalid)?,
+                )
+            } else {
+                None
+            },
+        )
+    }
+
     /// Where the router's worker puts the model, with or without a GPU.
     fn compute(&self, gpu: bool) -> Compute {
         Compute::of(gpu, self.allow_partial_offload)
@@ -1190,6 +1330,10 @@ impl LlamaConfig {
     }
 
     fn prepare_as(&self, device: Option<&GpuSet>, launch: Launch) -> Result<Prepared, LlamaError> {
+        self.prepare_models(device, launch, &[])
+    }
+
+    fn validated_layout(&self, device: Option<&GpuSet>) -> Result<GpuLayout, LlamaError> {
         if self.model_id.is_empty()
             || self.model_id.len() > 96
             || !self
@@ -1227,6 +1371,17 @@ impl LlamaConfig {
         {
             return Err(LlamaError::Invalid("unsupported q8_0 full-context profile"));
         }
+        Ok(layout)
+    }
+
+    fn prepare_models(
+        &self,
+        device: Option<&GpuSet>,
+        launch: Launch,
+        others: &[LlamaConfig],
+    ) -> Result<Prepared, LlamaError> {
+        let mut inventory = staging::Inventory::new(self, others, &launch)?;
+        let layout = self.validated_layout(device)?;
         let root = self.working_directory.canonicalize()?;
         private_directory(&root)?;
         if fs::read_dir(&root)?.next().is_some() {
@@ -1242,26 +1397,15 @@ impl LlamaConfig {
                 "llama.cpp executable is outside its environment",
             ));
         }
-        let weights = self.weights.canonicalize()?;
-        let projector = self.projector.canonicalize()?;
-        if !weights.is_file() || !projector.is_file() || weights == projector {
-            return Err(LlamaError::Invalid(
-                "llama.cpp requires local weights and projector",
-            ));
-        }
-        let weight_name = weights
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| {
-                name.ends_with(".gguf")
-                    && *name == name.trim_end()
-                    && !name.contains(['#', ';'])
-                    && !name.chars().any(char::is_control)
-            })
-            .ok_or(LlamaError::Invalid("invalid llama.cpp weights filename"))?;
-        let parent = weights.parent().ok_or(LlamaError::Invalid(
-            "llama.cpp weights need a parent directory",
-        ))?;
+        let PreparedModel {
+            preset_digest,
+            expected,
+            split,
+        } = inventory.add(self, device, &layout)?;
+        let others = others
+            .iter()
+            .map(|model| inventory.add(model, device, &model.validated_layout(device)?))
+            .collect::<Result<_, LlamaError>>()?;
         let generation_parent = root.parent().ok_or(LlamaError::Invalid(
             "llama.cpp needs a stable generation parent",
         ))?;
@@ -1293,51 +1437,11 @@ impl LlamaConfig {
             }
         };
 
-        symlink(parent, root.join("weights"))?;
-        symlink(&projector, root.join("projector.gguf"))?;
-        let mut preset = PresetText::new(
-            &self.model_id,
-            weight_name,
-            self.context_tokens,
-            self.output_tokens,
-            self.compute(device.is_some()),
-            &layout,
-        );
-        if self.kv_cache == KvCache::Q8 {
-            preset.runtime.push_str(Q8_FULL_KEYS);
-            if cpu_projector_trial(&self.model_id, self.kv_cache) {
-                preset.runtime.push_str(CPU_PROJECTOR_KEYS);
-            }
-        }
-        private_file(&root.join("models.ini"))?.write_all(preset.text().as_bytes())?;
-        let projector_name = projector
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or(LlamaError::Invalid("invalid llama.cpp projector filename"))?;
         let visible = device.map(GpuSet::visible_devices);
-        let preset_digest = PresetKey {
-            backend: &self.backend,
-            device: device
-                .zip(visible.as_deref())
-                .map(|(device, uuids)| (uuids, device.driver.as_str())),
-            model: &preset.model,
-            runtime: &preset.runtime,
-            // A probe router's extra arguments never reach its worker: the
-            // router removes `--models-memory-margin` from a worker's
-            // arguments. Its worker allocates what production's does and
-            // shares production's records.
-            router_arguments: &ROUTER_ARGUMENTS,
-            placement: self.placement,
-            files: [
-                (weight_name, weights.metadata()?.len()),
-                (projector_name, projector.metadata()?.len()),
-            ],
-        }
-        .digest();
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
-        private_file(&root.join("api-key"))?.write_all(format!("{key}\n").as_bytes())?;
+        inventory.write(&root, &key)?;
         let mut command = Command::new(executable);
         // The router strips API-key options from child presets. The private key
         // file environment variable survives spawning and authenticates both.
@@ -1360,15 +1464,6 @@ impl LlamaConfig {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
-        let expected = match device {
-            Some(device) => layout.expectation(
-                device,
-                self.placement,
-                self.compute(true),
-                self.context_tokens,
-            ),
-            None => placement::Expectation::one(self.placement),
-        };
         Ok(Prepared {
             command,
             api_key: key,
@@ -1376,7 +1471,8 @@ impl LlamaConfig {
             preset_digest,
             probe_claim,
             expected,
-            split: device.and_then(|_| layout.split_load(self.compute(true), self.context_tokens)),
+            split,
+            others,
         })
     }
 }
@@ -1428,6 +1524,10 @@ struct PresetText {
 }
 
 impl PresetText {
+    fn model_section(model_id: &str, weights: &str, weight_name: &str, projector: &str) -> String {
+        format!("[{model_id}]\nmodel = {weights}/{weight_name}\nmmproj = {projector}\n")
+    }
+
     fn new(
         model_id: &str,
         weight_name: &str,
@@ -1439,10 +1539,9 @@ impl PresetText {
         let compute = compute.keys(layout, context);
         // Sleep keeps the child process and its CUDA context resident. Quip's
         // idle controller unloads the model through the router instead.
+        let section = Self::model_section(model_id, "weights", weight_name, "projector.gguf");
         Self {
-            model: format!(
-                "version = 1\n[{model_id}]\nmodel = weights/{weight_name}\nmmproj = projector.gguf\n"
-            ),
+            model: format!("version = 1\n{section}"),
             limits: format!("ctx-size = {context}\npredict = {output}\n"),
             runtime: format!(
                 "sleep-idle-seconds = -1\nlazy-mode = auto\nspec-type = none\n{compute}"
@@ -1634,6 +1733,9 @@ pub(super) fn engine_lease(parent: &Path) -> Result<File, LlamaError> {
 }
 
 struct Control {
+    // Empty only for standalone and probe routers, where the requested
+    // model must be the sole result.
+    inventory: Vec<String>,
     client: Client,
     address: SocketAddrV4,
     api_key: String,
@@ -1651,6 +1753,7 @@ impl Control {
             client,
             address,
             api_key,
+            inventory: Vec::new(),
         })
     }
 
@@ -1735,8 +1838,19 @@ impl Control {
     }
 
     async fn model_state(&self, model_id: &str) -> Result<ModelState, LlamaError> {
+        self.states(model_id)
+            .await?
+            .remove(model_id)
+            .ok_or(LlamaError::InvalidStatus)
+    }
+
+    async fn states(&self, primary: &str) -> Result<BTreeMap<String, ModelState>, LlamaError> {
         let bytes = self.get("/v1/models").await?;
-        model_state(&bytes, model_id)
+        if self.inventory.is_empty() {
+            model_states(&bytes, &[primary])
+        } else {
+            model_states(&bytes, &self.inventory)
+        }
     }
 
     async fn requests(&self, model_id: &str) -> Result<(u64, u64), LlamaError> {
@@ -1780,7 +1894,19 @@ fn model_activity(state: ModelState, requests: (u64, u64)) -> quip_types::Engine
     }
 }
 
+#[cfg(test)]
 fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
+    model_states(bytes, &[model_id])?
+        .remove(model_id)
+        .ok_or(LlamaError::InvalidStatus)
+}
+
+/// A router may reorder its rows. Every staged section must appear once,
+/// and at most one worker may be resident, even during a switch.
+fn model_states(
+    bytes: &[u8],
+    expected: &[impl AsRef<str>],
+) -> Result<BTreeMap<String, ModelState>, LlamaError> {
     #[derive(Deserialize)]
     struct Models {
         data: Vec<Model>,
@@ -1809,24 +1935,35 @@ fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
     }
 
     let models: Models = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
-    let [model] = models.data.as_slice() else {
-        return Err(LlamaError::InvalidStatus);
-    };
-    if model.id != model_id {
+    if models.data.len() != expected.len() || expected.is_empty() {
         return Err(LlamaError::InvalidStatus);
     }
-    let status = &model.status;
-    match (status.value, status.failed, status.exit_code) {
-        (Value::Unloaded, true, Some(exit_code)) if exit_code != 0 => {
-            Ok(ModelState::Failed { exit_code })
+    let mut states = BTreeMap::new();
+    let mut resident = false;
+    for Model { id, status } in models.data {
+        let state = match (status.value, status.failed, status.exit_code) {
+            (Value::Unloaded, true, Some(exit_code)) if exit_code != 0 => {
+                ModelState::Failed { exit_code }
+            }
+            (_, true, _) => return Err(LlamaError::InvalidStatus),
+            (Value::Unloaded, false, _) => ModelState::Unloaded,
+            (Value::Loading, false, _) => ModelState::Loading,
+            (Value::Loaded, false, _) => ModelState::Loaded,
+            (Value::Sleeping, false, _) => ModelState::Sleeping,
+        };
+        if !matches!(state, ModelState::Unloaded | ModelState::Failed { .. })
+            && std::mem::replace(&mut resident, true)
+        {
+            return Err(LlamaError::InvalidStatus);
         }
-        // A failure is only reported for an unloaded model with its exit code.
-        (_, true, _) => Err(LlamaError::InvalidStatus),
-        (Value::Unloaded, false, _) => Ok(ModelState::Unloaded),
-        (Value::Loading, false, _) => Ok(ModelState::Loading),
-        (Value::Loaded, false, _) => Ok(ModelState::Loaded),
-        (Value::Sleeping, false, _) => Ok(ModelState::Sleeping),
+        if states.insert(id, state).is_some() {
+            return Err(LlamaError::InvalidStatus);
+        }
     }
+    if expected.iter().any(|id| !states.contains_key(id.as_ref())) {
+        return Err(LlamaError::InvalidStatus);
+    }
+    Ok(states)
 }
 
 /// The worker metrics Quip reads from the router.

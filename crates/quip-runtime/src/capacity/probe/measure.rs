@@ -206,6 +206,8 @@ where
 /// The probe engine a measurement asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineSpec {
+    /// The separately requested Mac row check. Absent for ordinary and 1M probes.
+    pub mac_rows: Option<u8>,
     pub kv_cache: crate::capacity::elastic::KvCache,
     /// The context the engine stages: the model limit on a Mac, and the
     /// context of the load on Linux.
@@ -241,6 +243,17 @@ pub trait ProbeEngines: Send {
         &mut self,
         spec: EngineSpec,
     ) -> impl Future<Output = Result<StartedEngine<Self::Session>, OracleError>> + Send;
+
+    /// The owner's explicit row check, after single-request validation.
+    /// Ordinary, automatic, dry and full-window probes leave this unset.
+    fn planned_rows(&self) -> Option<(u8, u64)> {
+        None
+    }
+
+    /// The engine staged at the selected row count and window.
+    fn row_client(&self) -> Option<(crate::engine::omlx::OmlxOracle, RecallSpec)> {
+        None
+    }
 
     /// Stop the running probe engine, if any: SIGTERM, then SIGKILL of its
     /// process group after 10 seconds.
@@ -487,6 +500,15 @@ pub trait Measurement: Send {
     /// count on a Mac with automatic sizing or a context-only request.
     fn calibration_instances(&self, configured: u32) -> u32 {
         configured
+    }
+
+    /// Bind an optional rows check to the exact receipt about to be applied.
+    fn save_rows(
+        &self,
+        _state: &std::path::Path,
+        _receipt: &crate::capacity::CapacityReceipt,
+    ) -> std::io::Result<()> {
+        Ok(())
     }
 
     fn measure(

@@ -520,6 +520,13 @@ fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json:
     {
         details["display"] = display.clone();
     }
+    // A long file diff must not move goal progress evidence out of reach.
+    if let Some(version) = structured
+        .get("artifact_version")
+        .filter(|version| version.is_object() && serialized_size(version, 8 * 1024).is_some())
+    {
+        details["artifact_version"] = version.clone();
+    }
     details
 }
 
@@ -672,6 +679,7 @@ mod tests {
         };
         let structured = json!({
             "patch": "x".repeat(40_000),
+            "artifact_version": {"path": "file.txt", "content_changed": true},
             "exit_code": 1,
             "wall_time_seconds": 3.25,
             "outcome_unknown": false,
@@ -685,6 +693,7 @@ mod tests {
             json!({
                 "details_blob": source,
                 "agent_wait_registered": true,
+                "artifact_version": {"path": "file.txt", "content_changed": true},
                 "exit_code": 1,
                 "wall_time_seconds": 3.25,
                 "outcome_unknown": false,
@@ -719,6 +728,7 @@ mod tests {
             "output_limit": [true],
             "status": "x".repeat(65),
             "job": 7,
+            "artifact_version": {"path": "x".repeat(8192)},
             "display": {"note": "x".repeat(MAX_TOOL_DISPLAY_BYTES)},
         });
         assert_eq!(

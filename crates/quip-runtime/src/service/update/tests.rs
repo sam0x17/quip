@@ -6,8 +6,8 @@ use std::{
     sync::{Mutex, mpsc},
 };
 
-const BEFORE: &[u8] = b"fixture executable one";
-const CANDIDATE: &[u8] = b"fixture executable two";
+pub(in crate::service) const BEFORE: &[u8] = b"fixture executable one";
+pub(in crate::service) const CANDIDATE: &[u8] = b"fixture executable two";
 
 pub(in crate::service) struct Fixture {
     _root: tempfile::TempDir,
@@ -160,6 +160,10 @@ pub(in crate::service) struct FakeState {
     fail_unpinned_preflight: bool,
     failed_process_polls: usize,
     pid_counter: u32,
+    pub(in crate::service) record_applied: bool,
+    pub(in crate::service) withhold_next_applied: bool,
+    // An unloaded launch agent whose enablement is independent of Quip.
+    pub(in crate::service) legacy: Option<(&'static str, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,6 +176,16 @@ enum PollFault {
 }
 
 impl FakeState {
+    pub(in crate::service) fn starts(&self) -> Vec<&[u8]> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Start(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+
     // Use what the manager actually loaded. Its executable can differ
     // from the current owner across the installation boundary.
     fn load_unit(&mut self, contents: Option<String>) {
@@ -241,6 +255,22 @@ impl CommandRunner for FakeDaemon {
             let mut state = self.state.lock().unwrap();
             let identity = &self.layout.identity;
             let name = command.arguments[usize::from(systemd)].to_str().unwrap();
+            if let Some((label, enabled)) = &mut state.legacy
+                && matches!(name, "print" | "enable" | "disable")
+                && let Some(target) = command.arguments[1]
+                    .to_str()
+                    .and_then(|arg| arg.rsplit('/').next())
+                && target != identity.service_id
+            {
+                if name == "print" {
+                    output.code = Some(113);
+                    output.stderr = format!("Could not find service \"{target}\"\n").into_bytes();
+                } else {
+                    assert_eq!(target, *label);
+                    *enabled = name == "enable";
+                }
+                return Ok(output);
+            }
             match name {
                 "show" => {
                     let loaded = state.loaded.is_some();
@@ -349,8 +379,12 @@ impl CommandRunner for FakeDaemon {
                 }
                 "print-disabled" => {
                     let enabled = if state.enabled { "enabled" } else { "disabled" };
+                    let legacy = match state.legacy {
+                        Some((label, false)) => format!("\t\"{label}\" => disabled\n"),
+                        _ => String::new(),
+                    };
                     output.stdout = format!(
-                        "disabled services = {{\n\t\"{}\" => {enabled}\n}}\n",
+                        "disabled services = {{\n\t\"{}\" => {enabled}\n{legacy}}}\n",
                         identity.service_id
                     )
                     .into_bytes();
@@ -422,7 +456,9 @@ impl CommandRunner for FakeDaemon {
                             settings: None,
                             goals_paused_at_startup: 0,
                         });
-                        if systemd {
+                        if (systemd || state.record_applied)
+                            && !std::mem::take(&mut state.withhold_next_applied)
+                        {
                             let store =
                                 crate::settings::SettingsStore::open(&identity.config).unwrap();
                             let snapshot = store.load().unwrap();

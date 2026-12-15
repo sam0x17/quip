@@ -224,15 +224,15 @@ fn inside_tmux_links_ask_it_once_the_chat_shows_something() {
     );
 }
 
-/// A fullscreen chat whose only call reads `src/lib.rs`, drawn where the terminal shows links.
-fn read_call() -> (App, Terminal<TestBackend>) {
+/// A fullscreen chat with one call on `src/lib.rs`, drawn where the terminal shows links.
+fn file_call(name: &str) -> (App, Terminal<TestBackend>) {
     let mut app = attached();
     app.fullscreen = true;
     app.capabilities.hyperlinks = true;
     let mut call = Message::text(Role::Assistant, "");
     call.content = vec![ContentBlock::tool_call(
         "r1",
-        "read",
+        name,
         serde_json::json!({"path": "src/lib.rs"}),
     )];
     let mut result = Message::text(Role::Tool, "pub fn lib() {}");
@@ -256,7 +256,7 @@ const LIB: &str = "file:///project%20with%20spaces/src/lib.rs";
 
 #[test]
 fn a_file_tool_links_its_path_from_the_chat_directory() {
-    let (_app, terminal) = read_call();
+    let (_app, terminal) = file_call("read");
     let rows = screen(&terminal);
     let row = rows
         .iter()
@@ -359,7 +359,7 @@ fn a_click_on_a_link_opens_its_target() {
 
 #[test]
 fn a_link_opens_before_the_row_it_is_on_toggles() {
-    let (mut app, mut terminal) = read_call();
+    let (mut app, mut terminal) = file_call("read");
     let (tx, mut rx) = mpsc::channel(16);
     let (column, row) = link_cell(&terminal, "Read ", LIB);
     let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
@@ -374,6 +374,30 @@ fn a_link_opens_before_the_row_it_is_on_toggles() {
     click(&mut app, &tx, 2, row);
     assert_eq!(opened(&mut rx), Vec::<String>::new());
     assert!(expanded(&mut app, &mut terminal));
+}
+
+#[test]
+fn clicking_a_file_change_toggles_its_marker_but_opens_its_filename() {
+    for (name, folded, open) in [
+        ("edit", "[+] Edited ", "[-] edit "),
+        ("write", "[+] Wrote ", "[-] write "),
+    ] {
+        let (mut app, mut terminal) = file_call(name);
+        let (tx, mut rx) = mpsc::channel(16);
+        for label in [folded, open] {
+            let (column, row) = link_cell(&terminal, label, LIB);
+            app.selection.reset();
+            click(&mut app, &tx, column, row);
+            assert_eq!(opened(&mut rx), [LIB]);
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert_eq!(link_cell(&terminal, label, LIB), (column, row));
+            app.selection.reset();
+            click(&mut app, &tx, 2, row);
+            assert!(opened(&mut rx).is_empty());
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+        }
+        assert!(screen(&terminal).iter().any(|row| row.contains(folded)));
+    }
 }
 
 #[test]

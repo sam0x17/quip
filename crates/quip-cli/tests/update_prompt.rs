@@ -620,6 +620,39 @@ fn ctrl_c_during_the_build_or_the_check_cancels_the_update() {
     assert_eq!(builds, 0, "the builds are removed");
 }
 
+/// Ctrl-C can make Cargo emit a final diagnostic larger than the pipe.
+#[test]
+fn a_cancelled_update_still_drains_the_build_output() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let fixture = Fixture::new();
+    let stall = fixture.root.path().join("stall");
+    write_executable(
+        &stall,
+        r#"#!/bin/sh
+trap 'printf "%131072s" ""; echo final-diagnostic; exit 130' INT
+echo build-started
+i=0
+while [ "$i" -lt 500 ]; do sleep 0.05; i=$((i+1)); done
+"#,
+    );
+    fixture.fake_cargo(Cargo::Stalls(&stall));
+    let mut session = Session::start(fixture.command());
+    session.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    session.type_keys("1");
+    session.wait_for("build-started");
+    // Signal only Quip. It forwards the interruption to the build.
+    let updater = Pid::from_raw(session.child.as_ref().unwrap().id() as i32).unwrap();
+    kill_process(updater, Signal::INT).unwrap();
+    session.wait_for("final-diagnostic");
+    session.wait_for("Update cancelled.");
+    assert_eq!(
+        session.child.take().unwrap().wait().unwrap().code(),
+        Some(130)
+    );
+    assert_eq!(fixture.cargo_calls().len(), 1);
+}
+
 #[test]
 fn update_now_builds_installs_and_continues_on_the_new_binary() {
     let fixture = Fixture::new();
@@ -821,4 +854,99 @@ fn ctrl_c_ends_a_wait_for_the_daemon_after_the_prompt() {
         session.text()
     );
     assert!(fixture.cargo_calls().is_empty());
+}
+
+/// A manual caller sees the already confirmed update, including output
+/// from before it joined. Neither watching nor closing a watcher authorizes
+/// a second installation.
+#[test]
+fn a_manual_update_follows_the_prompt_build_and_its_failure() {
+    let fixture = Fixture::new();
+    let config = fixture.root.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    // A non-private config disables the release check, even without settings.
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        fixture.state.path().join("binding.json"),
+        serde_json::json!({
+            "version": 1, "application":"quip",
+            "state": fixture.state.path().canonicalize().unwrap(),
+            "config": config.canonicalize().unwrap(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let release = fixture.root.path().join("release");
+    let stall = fixture.root.path().join("stall");
+    write_executable(
+        &stall,
+        &format!(
+            "#!/bin/sh\necho compiling-fixture >&2\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 500 ]; do sleep 0.05; i=$((i+1)); done\necho last-build-line\nexit 101\n",
+            release.display()
+        ),
+    );
+    fixture.fake_cargo(Cargo::Stalls(&stall));
+    let mut install = Session::start(fixture.command());
+    install.wait_for("Skip this version");
+    std::thread::sleep(SETTLE);
+    install.type_keys("1");
+    install.wait_for("compiling-fixture");
+    let watch = || {
+        let mut command = fixture.command();
+        command.arg("update");
+        let mut terminal = Session::start(command);
+        terminal.wait_for(&format!("Updating Quip {VERSION} -> {}", next()));
+        terminal.wait_for("compiling-fixture");
+        assert!(
+            terminal
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none()
+        );
+        terminal
+    };
+    drop(watch());
+    let mut observer = watch();
+    assert!(
+        install
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+    fs::write(&release, b"").unwrap();
+    let failure = "Update failed: cargo install exited with status 101";
+    for terminal in [&mut observer, &mut install] {
+        terminal.wait_for("last-build-line");
+        terminal.wait_for(failure);
+        assert_eq!(terminal.text().matches("compiling-fixture").count(), 1);
+    }
+    assert!(!observer.child.take().unwrap().wait().unwrap().success());
+    assert_eq!(fixture.cargo_calls().len(), 1);
+    assert_eq!(fixture.proxied().len(), 1);
+
+    // The prompt is still waiting for Enter. It must no longer hold
+    // either lock while the user reads the first failure.
+    assert!(
+        install
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+    for path in ["release-update/install.lock", "update-watch.lock"] {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.state.path().join(path))
+            .unwrap();
+        lock.try_lock().unwrap();
+    }
 }

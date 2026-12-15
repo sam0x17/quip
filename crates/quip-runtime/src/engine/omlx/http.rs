@@ -23,6 +23,7 @@ pub(super) enum UnloadAnswer {
     Pending(&'static str),
 }
 
+#[derive(Clone)]
 pub(crate) struct Control {
     client: Client,
     address: SocketAddrV4,

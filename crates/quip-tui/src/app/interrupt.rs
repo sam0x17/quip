@@ -1,4 +1,5 @@
-//! Escape during a turn, and `/pause`: the turn pauses and, in a chat where
+//! Escape during generation can send saved steering right away. Otherwise,
+//! like `/pause`, it pauses the turn and, in a chat where
 //! the user can start the turn over, the input queued for it comes back to
 //! the editor above the draft, steering messages first, then follow-ups,
 //! joined by blank lines, with no status. Enter then sends a new turn in
@@ -18,7 +19,10 @@
 use super::App;
 use crate::{editor::MAX_INPUT_BYTES, network::Action};
 use quip_runtime::prompt::Attachment;
-use quip_types::{BranchId, QueuedInput, RunId, SessionId};
+use quip_types::{
+    BranchId, NodeId, QueuedInput, QueuedInputKind, RunId, RunState, SessionId, SteeringRequest,
+    TurnPhase, TurnPreview,
+};
 use tokio::sync::mpsc;
 
 /// The pause Escape sent for a turn the user can start over, followed until
@@ -115,7 +119,91 @@ impl App {
         true
     }
 
-    /// Escape during a turn, and `/pause`: pause the turn and, when the user
+    /// Reflect this receipt before unlocking the editor. A second client
+    /// or the run may have taken the input already, so the next queue
+    /// snapshot replaces this view and the daemon rechecks the head on Esc.
+    pub(super) fn accept_steering(
+        &mut self,
+        branch_id: BranchId,
+        input_id: NodeId,
+        preview: String,
+    ) {
+        if self
+            .branch
+            .as_ref()
+            .is_none_or(|branch| branch.id != branch_id)
+        {
+            return;
+        }
+        let (branch, items) = self
+            .input_queue
+            .get_or_insert_with(|| (branch_id, Vec::new()));
+        if *branch != branch_id {
+            *branch = branch_id;
+            items.clear();
+        }
+        if !items.iter().any(|item| item.id == Some(input_id)) {
+            let index = items.partition_point(|item| item.kind == QueuedInputKind::Steering);
+            items.insert(
+                index,
+                quip_types::QueuedInputPreview {
+                    id: Some(input_id),
+                    kind: QueuedInputKind::Steering,
+                    goal_id: None,
+                    preview,
+                },
+            );
+        }
+    }
+
+    fn immediate_steering(&self) -> Option<(&TurnPreview, NodeId)> {
+        if self.pending || self.switching || self.restoring_inputs {
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        let branch = self.branch.as_ref()?;
+        let run = self.run.as_ref()?;
+        let preview = self.preview.as_ref()?;
+        let (queued_branch, items) = self.input_queue.as_ref()?;
+        if self.agent.is_some()
+            || session.parent_id.is_some()
+            || session.id != run.session_id
+            || session.active_branch != branch.id
+            || branch.id != run.branch_id
+            || *queued_branch != branch.id
+            || run.state != RunState::Running
+            || run.pause_requested
+            || !preview.steerable
+            || preview.lease != run.lease()
+            || preview.phase != TurnPhase::Generating
+        {
+            return None;
+        }
+        // Steering belongs to this branch even across goal attempts.
+        let first = items
+            .iter()
+            .find(|item| item.kind == QueuedInputKind::Steering)?;
+        Some((preview, first.id?))
+    }
+
+    pub(super) fn can_steer_now(&self) -> bool {
+        self.immediate_steering().is_some()
+    }
+
+    pub(super) fn interrupt_or_steer(&mut self, actions: &mpsc::Sender<Action>) {
+        if let Some((preview, input_id)) = self.immediate_steering() {
+            let request = SteeringRequest {
+                lease: preview.lease,
+                stream_id: preview.stream_id.clone(),
+                input_id,
+            };
+            self.send(actions, Action::SteerTurn(request));
+        } else {
+            self.interrupt(actions);
+        }
+    }
+
+    /// Escape without immediate steering, and `/pause`: pause the turn and, when the user
     /// can start it over, take its queue once the pause is accepted.
     pub(super) fn interrupt(&mut self, actions: &mpsc::Sender<Action>) {
         let restore = match (&self.session, &self.branch, &self.run) {

@@ -512,6 +512,25 @@ impl SettingsActivation {
         Ok(())
     }
 
+    /// The stamp a daemon started after the rollback must have captured.
+    /// A candidate's stamp is insufficient even if it uses the same binary.
+    pub(crate) fn restored_stamp(
+        &self,
+        setup: &SetupSettings,
+    ) -> SettingsResult<Option<SettingsStamp>> {
+        let Some(restored) = self.current()? else {
+            return Ok(None);
+        };
+        // Activation may have stopped before it published the edit.
+        if setup.before.as_ref() != Some(&restored) && setup.restored()?.as_ref() != Some(&restored)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            snapshot_from_document(self.directory.path(), restored)?.stamp,
+        ))
+    }
+
     pub(crate) fn restore(&self, setup: &SetupSettings) -> SettingsResult<()> {
         let current = self.current()?;
         if current == setup.before {
@@ -901,6 +920,12 @@ fn commented(item: &Item) -> bool {
 }
 
 impl SettingsSnapshot {
+    /// Preview the exact TOML edit `SettingsStore::set` would make, so the
+    /// caller can verify any model it selects before committing the edit.
+    pub fn preview_set(&self, path: &str, value: Option<&str>) -> SettingsResult<Settings> {
+        Settings::from_toml(&set_leaf(&self.toml, path, value)?)
+    }
+
     /// Whether the saved setting at `path` already holds `value`, read as
     /// [`SettingsStore::set`] reads it: setting `value` would change no
     /// setting. `None` asks whether removing the key would change none, so a
@@ -908,8 +933,7 @@ impl SettingsSnapshot {
     /// checks this before it saves over the key, to find a change made
     /// elsewhere since.
     pub fn holds(&self, path: &str, value: Option<&str>) -> SettingsResult<bool> {
-        let probe = set_leaf(&self.toml, path, value)?;
-        Ok(Settings::from_toml(&probe)? == self.settings)
+        Ok(self.preview_set(path, value)? == self.settings)
     }
 }
 

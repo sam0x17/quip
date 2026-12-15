@@ -144,11 +144,12 @@ pub struct Settings {
     /// transiently. A run reads it again at each failed request.
     #[serde(default, skip_serializing_if = "RetrySettings::is_default")]
     pub retry: RetrySettings,
-    /// How queued steering messages reach a running turn: `one-at-a-time`
-    /// (the default, never written) or `all`. A run reads it at each point
-    /// where it takes queued input: after each tool group and where the turn
-    /// would end.
-    #[serde(default, skip_serializing_if = "QueueMode::is_default")]
+    /// Deliver pending steering together at the next safe boundary by
+    /// default. Explicit one-at-a-time delivery remains available.
+    #[serde(
+        default = "default_steering",
+        skip_serializing_if = "is_default_steering"
+    )]
     pub steering_mode: QueueMode,
     /// How queued follow-ups reach a turn where it would end, as
     /// `steering_mode` says for steering.
@@ -185,6 +186,14 @@ pub struct Settings {
     pub capacity: CapacitySettings,
 }
 
+fn default_steering() -> QueueMode {
+    QueueModes::default().steering
+}
+
+fn is_default_steering(mode: &QueueMode) -> bool {
+    *mode == default_steering()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -209,7 +218,7 @@ impl Default for Settings {
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
             retry: RetrySettings::default(),
-            steering_mode: QueueMode::default(),
+            steering_mode: default_steering(),
             follow_up_mode: QueueMode::default(),
             providers: ProvidersSettings::default(),
             security: SecurityPreferences::default(),
@@ -248,6 +257,10 @@ pub struct CapacitySettings {
     /// Each engine launch reads it.
     #[serde(skip_serializing_if = "crate::capacity::host::GpuChoice::is_all")]
     pub gpus: crate::capacity::host::GpuChoice,
+    /// Explicit Mac rows. Remove the table before rolling back to a
+    /// binary that predates it. Older readers reject unknown keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<crate::capacity::elastic::CapacityPlanSettings>,
 }
 
 // An omitted setting is opt-in only. An omitted field on the daemon
@@ -258,6 +271,7 @@ impl Default for CapacitySettings {
             auto_probe: quip_types::AutoProbe::Off,
             allow_partial_offload: false,
             gpus: Default::default(),
+            plan: None,
         }
     }
 }
@@ -1054,6 +1068,10 @@ impl Settings {
         self.appearance.validate().map_err(SettingsError::Invalid)?;
         self.model_storage.validate()?;
         self.capacity.validate()?;
+        if let Some(plan) = &self.capacity.plan {
+            plan.validate_rows(&self.execution)
+                .map_err(SettingsError::Invalid)?;
+        }
         self.mcp.validate()?;
         self.extensions.validate()?;
         self.tools.validate().map_err(SettingsError::Invalid)?;
@@ -1216,8 +1234,8 @@ impl Settings {
     /// that finds no daemon. Nothing starts and no credential is resolved. A
     /// capacity receipt in the state directory lowers the ceilings as it
     /// does when the daemon starts or, for a managed engine, when it next
-    /// launches. Managed oMLX lists every model installed under the config
-    /// directory, as its next launch serves them. A daemon started with
+    /// launches. Managed engines include verified installations beside
+    /// the configured model. A daemon started with
     /// endpoint options instead of saved settings lists its own models.
     pub fn chat_model_catalog(
         &self,
@@ -1234,9 +1252,9 @@ impl Settings {
     ) -> SettingsResult<quip_types::ChatModelCatalog> {
         self.validate()?;
         let state_dir = paths.state.as_path();
+        let gpus = crate::capacity::host::GpuFacts::cached_for(self, state_dir, host);
         let target = || {
-            let gpus = crate::capacity::host::GpuFacts::cached_for(self, state_dir, host);
-            crate::capacity::CapacityTarget::for_settings_on(self, host, &gpus)
+            crate::capacity::CapacityTarget::for_installation_on(self, &paths.config, host, &gpus)
         };
         let backend = match &self.execution {
             ExecutionSettings::JournalOnly => return Ok(Default::default()),
@@ -1245,20 +1263,63 @@ impl Settings {
                 let entry = catalog_entry(&managed.model)
                     .ok_or(SettingsError::Invalid("unknown managed oMLX model"))?;
                 let others = crate::engine::omlx::installed_models(self, &paths.config, entry.id);
+                let mut launch = target();
+                if let Some(target) = &mut launch
+                    && let Some(plan) = &self.capacity.plan
+                    && let Ok(rows) = plan.validate_rows(&self.execution)
+                    && rows
+                        .resolve(state_dir, &target.lookup(state_dir), !others.is_empty())
+                        .is_ok()
+                {
+                    // Limit the listing to the checked window while the
+                    // ordinary receipt remains the source of its measurement.
+                    target.configured = rows.window;
+                    target.automatic = false;
+                    target.fallback = rows.window;
+                    target.instances = crate::capacity::InstancePolicy::Pinned(1);
+                }
                 BackendModels::omlx(entry)
-                    .launching(target())
+                    .launching(launch)
                     .serving(others.into_iter().map(|model| {
                         let target =
                             crate::capacity::CapacityTarget::omlx_other(managed, model, host);
                         (model.to_owned(), target)
                     }))
             }
-            ExecutionSettings::ManagedLlamaCpp(managed) => BackendModels::llama(
-                managed,
-                catalog_entry(&managed.model)
-                    .ok_or(SettingsError::Invalid("unknown Linux model"))?,
-            )
-            .launching(target()),
+            ExecutionSettings::ManagedLlamaCpp(managed) => {
+                let entry = catalog_entry(&managed.model)
+                    .ok_or(SettingsError::Invalid("unknown Linux model"))?;
+                let others = quip_models::catalog::MODEL_CATALOG
+                    .iter()
+                    .filter(|other| other.id != entry.id)
+                    .filter_map(|other| {
+                        let location = self
+                            .model_storage
+                            .destination(&paths.config, other.id)
+                            .ok()?;
+                        let weights = crate::engine::llama_weights::verified_weights(
+                            &paths.config,
+                            other.id,
+                            &location,
+                        )
+                        .ok()?;
+                        let settings = ManagedLlamaSettings {
+                            model: other.id.to_owned(),
+                            ..managed.clone()
+                        };
+                        let target = crate::capacity::CapacityTarget::llama(
+                            &settings,
+                            weights.tier,
+                            host,
+                            self.capacity.allow_partial_offload,
+                            &gpus,
+                        )?;
+                        Some((settings.model, Some(target)))
+                    });
+                BackendModels::llama(managed, entry)
+                    .launching(target())
+                    .serving(others)
+            }
         };
         backend
             .catalog(state_dir)
@@ -1449,4 +1510,101 @@ fn valid_digest(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::{
+        CapacityReceipt, CapacityTarget,
+        host::{GpuFacts, HostFacts, PlatformFacts},
+        write_receipt,
+    };
+
+    #[test]
+    fn offline_linux_catalog_uses_verified_files_and_each_models_own_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let paths = crate::RuntimePaths::new(root.join("state"), root.join("config")).unwrap();
+        SettingsStore::open(&paths.config).unwrap();
+        let host = HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(Default::default()),
+        };
+        let mut settings = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        };
+        let primary = "qwen4-abliterated";
+        let other = "qwen4-standard";
+        let dir = root.join("second model");
+        settings
+            .model_storage
+            .locations
+            .insert(other.into(), dir.clone());
+        let catalog = |settings: &Settings| settings.chat_model_catalog_on(&paths, &host).unwrap();
+        let install = |model: &str, tokens| {
+            let mut chosen = settings.clone();
+            let ExecutionSettings::ManagedLlamaCpp(managed) = &mut chosen.execution else {
+                unreachable!()
+            };
+            managed.model = model.into();
+            let location = chosen
+                .model_storage
+                .destination(&paths.config, model)
+                .unwrap();
+            crate::engine::llama_weights::sparse_verified_fixture(&paths.config, model, &location);
+            let target = CapacityTarget::for_installation_on(
+                &chosen,
+                &paths.config,
+                &host,
+                &GpuFacts::unread(&host),
+            )
+            .unwrap();
+            write_receipt(
+                &paths.state,
+                &CapacityReceipt::new(target.profile, tokens, 1, "fixture"),
+            )
+            .unwrap();
+            chosen
+        };
+
+        install(primary, 65_536);
+        assert_eq!(catalog(&settings).models.len(), 1);
+        let switched = install(other, 131_072);
+        for (config, expected) in [
+            (&settings, [(primary, 65_536), (other, 131_072)]),
+            (&switched, [(other, 131_072), (primary, 65_536)]),
+        ] {
+            let rows = catalog(config);
+            assert_eq!(rows.default_model.as_deref(), Some(expected[0].0));
+            assert_eq!(rows.models.len(), 2);
+            for (model, (id, tokens)) in rows.models.iter().zip(expected) {
+                assert_eq!(model.id, id);
+                assert_eq!(model.context_tokens, tokens);
+                assert_eq!(u64::from(model.output_tokens), tokens / 8);
+                let local = model.local.as_ref().unwrap();
+                assert_eq!(local.receipt, quip_types::LocalReceipt::Measured);
+                assert!(!local.resident);
+            }
+        }
+        // A shared 1M launch pin does not qualify the other model for
+        // 1M, even with partial offload, which can exceed a measurement.
+        let mut pinned = switched;
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &mut pinned.execution else {
+            unreachable!()
+        };
+        managed.context_tokens = Some(1_048_576);
+        pinned.capacity.allow_partial_offload = true;
+        let rows = catalog(&pinned);
+        assert_eq!(rows.default_model.as_deref(), Some(other));
+        for row in rows.models {
+            assert_eq!(row.context_tokens, 524_288);
+        }
+
+        // A capacity receipt alone cannot restore a missing installation.
+        std::fs::rename(&dir, root.join("removed")).unwrap();
+        assert_eq!(catalog(&settings).models.len(), 1);
+    }
 }

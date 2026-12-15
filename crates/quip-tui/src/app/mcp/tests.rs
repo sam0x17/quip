@@ -807,7 +807,7 @@ fn mcp_entered_during_a_turn_takes_the_editors_place_and_leaves_the_turn_alone()
         ]
     );
     assert!(
-        dock[1].ends_with("Working (escape to interrupt)"),
+        dock[1].ends_with("Working (0s • esc to interrupt)"),
         "{dock:#?}"
     );
     // Typing and pasting reach neither the editor nor the turn, and Escape

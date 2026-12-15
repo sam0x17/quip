@@ -64,6 +64,121 @@ const ALL_STEERING: QueueModes = QueueModes {
     follow_up: QueueMode::OneAtATime,
 };
 
+#[tokio::test]
+async fn immediate_steering_replaces_only_the_unaccepted_stream_and_never_dispatches_its_tool() {
+    let server = FakeServer::start(vec![
+        Reply {
+            bytes: delta(
+                json!({
+                    "content": "unfinished answer",
+                    "tool_calls": [{
+                        "index": 0, "id": "draft", "type": "function",
+                        "function": {"name": "write", "arguments": "{\"path\":\"abandoned.txt\""}
+                    }]
+                }),
+                Value::Null,
+            ),
+            hold_open: true,
+            status: 200,
+        },
+        answer("Steered."),
+        answer("Follow-up done."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
+    let sampled = Arc::new(Notify::new());
+    let signal = sampled.clone();
+    fixture.executor.queue_modes = Some(Arc::new(move || {
+        signal.notify_one();
+        QueueModes::default()
+    }));
+    let lease = fixture.run.lease();
+    let (send, receive) = tokio::sync::mpsc::channel(4);
+    let steer = async {
+        let stream_id = loop {
+            let latest = observer
+                .previews
+                .lock()
+                .unwrap()
+                .last()
+                .filter(|event| !event.snapshot.tools.is_empty())
+                .map(|event| event.snapshot.stream_id.clone());
+            if let Some(id) = latest {
+                break id;
+            }
+            observer.changed.notified().await;
+        };
+        queue(&fixture, QueuedInputKind::FollowUp, "later");
+        queue(&fixture, QueuedInputKind::Steering, "now");
+        let queued = || {
+            fixture
+                .journal
+                .store
+                .lock()
+                .unwrap()
+                .queued_inputs(fixture.run.session_id, fixture.run.branch_id)
+                .unwrap()
+        };
+        let input_id = queued()[0].id.unwrap();
+
+        // A saved edit raced the first keypress. The original request must
+        // remain live and the next input must remain in its own queue.
+        send.try_send(SteeringRequest {
+            lease,
+            stream_id: stream_id.clone(),
+            input_id: NodeId::new(),
+        })
+        .unwrap();
+        sampled.notified().await;
+        assert_eq!(queued()[0].id, Some(input_id));
+        assert!(fixture.tools().is_empty());
+        // Another client's stale request arrives before the executor
+        // polls either signal. It cannot overwrite this valid one.
+        for id in [input_id, NodeId::new()] {
+            send.try_send(SteeringRequest {
+                lease,
+                stream_id: stream_id.clone(),
+                input_id: id,
+            })
+            .unwrap();
+        }
+        input_id
+    };
+    let options = quip_agent::executor::RunOptions {
+        steering: Some(receive),
+        ..Default::default()
+    };
+    let (outcome, input_id) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute_with(lease, Cancellation::new(), options),
+            steer
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert_eq!(
+        fixture
+            .history()
+            .iter()
+            .filter(|node| node.id == input_id)
+            .count(),
+        1
+    );
+    assert!(fixture.tools().is_empty());
+    assert!(!fixture.root.path().join("abandoned.txt").exists());
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[1].to_string().contains("unfinished answer"));
+    assert!(!requests[1].to_string().contains("abandoned.txt"));
+    assert_eq!(trailing_user_texts(&requests[1]).last().unwrap(), "now");
+    assert_eq!(trailing_user_texts(&requests[2]), ["later"]);
+}
+
 /// Steering queued during a turn arrives together after its tool group, each
 /// input its own user message; the follow-ups wait for the final response,
 /// one at a time until a changed mode delivers the rest together.
@@ -261,19 +376,21 @@ async fn a_resumed_run_takes_one_input_before_its_first_request() {
     );
 }
 
-/// Without sampled modes, every boundary delivers one input, as before the
-/// modes existed.
+/// With no sampler, the executor uses the settings defaults.
 #[tokio::test]
-async fn without_modes_each_boundary_delivers_one_input() {
+async fn without_sampled_modes_steering_arrives_together_and_follow_ups_one_at_a_time() {
     let server = FakeServer::start(vec![
         tool_reply("read-note", "read", json!({"path": "note.txt"})),
-        answer("One."),
-        answer("Two."),
+        answer("Steered."),
+        answer("First follow-up."),
+        answer("Second follow-up."),
     ])
     .await;
     let fixture = Fixture::new(server.endpoint.clone());
     std::fs::write(fixture.root.path().join("note.txt"), "note\n").unwrap();
     assert!(fixture.executor.queue_modes.is_none());
+    queue(&fixture, QueuedInputKind::FollowUp, "follow one");
+    queue(&fixture, QueuedInputKind::FollowUp, "follow two");
     queue(&fixture, QueuedInputKind::Steering, "steer one");
     queue(&fixture, QueuedInputKind::Steering, "steer two");
 
@@ -289,8 +406,9 @@ async fn without_modes_each_boundary_delivers_one_input() {
         delivered,
         [
             vec!["Write a file, read it, and report.".to_owned()],
-            vec!["steer one".into()],
-            vec!["steer two".into()],
+            vec!["steer one".into(), "steer two".into()],
+            vec!["follow one".into()],
+            vec!["follow two".into()],
         ]
     );
 }

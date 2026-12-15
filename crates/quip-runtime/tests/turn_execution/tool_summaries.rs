@@ -107,6 +107,12 @@ async fn a_turns_file_tools_are_summarised_without_their_arguments_or_output() {
             ToolSummary {
                 lines: Some(2),
                 created: Some(true),
+                has_patch: true,
+                diff: Some(DiffStat {
+                    added: 2,
+                    removed: 0,
+                    hunks: 1,
+                }),
                 ..settled(write, "write")
             },
             ToolSummary {

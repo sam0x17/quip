@@ -70,7 +70,7 @@ pub(super) fn encode_argv_gate(
     arguments: &[OsString],
 ) -> Result<Vec<u8>, ToolError> {
     let request = ArgvRequest {
-        version: 2,
+        version: 4,
         program: program.as_os_str().as_bytes().to_owned(),
         arguments: arguments
             .iter()
@@ -86,7 +86,7 @@ pub(super) fn encode_argv_gate(
 }
 
 fn valid_argv(request: &ArgvRequest) -> bool {
-    request.version == 2
+    request.version == 4
         && !request.program.is_empty()
         && request.program.len() <= MAX_SHELL_PATH_BYTES
         && !request.program.contains(&0)
@@ -128,10 +128,12 @@ pub fn exec_shell_gate() -> io::Result<()> {
     let request: GateRequest =
         serde_json::from_slice(&payload).map_err(|_| invalid("exec gate request is malformed"))?;
     let mut extra = [0u8; 1];
-    if matches!(&request, GateRequest::Shell(req) if req.version == 3) {
+    if matches!(&request, GateRequest::Shell(req) if req.version == 3)
+        || matches!(&request, GateRequest::Argv(req) if req.version == 4)
+    {
         stdin.read_exact(&mut extra)?;
         if extra != [SHELL_GRANT] {
-            return Err(invalid("guarded shell requires an explicit grant"));
+            return Err(invalid("guarded command requires an explicit grant"));
         }
     }
     if stdin.read(&mut extra)? != 0 {

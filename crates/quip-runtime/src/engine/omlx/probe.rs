@@ -33,6 +33,7 @@ pub struct OmlxLoad {
 }
 
 /// Loads a probe engine's model and sends it recall prompts.
+#[derive(Clone)]
 pub struct OmlxOracle {
     control: Control,
     pid: u32,

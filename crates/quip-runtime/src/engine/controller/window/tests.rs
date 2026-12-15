@@ -11,7 +11,9 @@ use crate::{
     engine::{
         linux_managed::RouterLaunch,
         linux_provision,
-        llama::tests::linux::{launch_failing_router, launch_fixture_router},
+        llama::tests::linux::{
+            launch_failing_router, launch_fixture_inventory, launch_fixture_router,
+        },
     },
     settings::ManagedLlamaSettings,
 };
@@ -166,7 +168,7 @@ impl Fixture {
             let gate = pause.clone();
             let full_dir = full_dir.clone();
             let (count, failure) = (launches.clone(), fail.clone());
-            Arc::new(move |config| {
+            Arc::new(move |config, others, stores| {
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let runtime = private(runtimes.join(format!("router {index}")));
                 let fail = failure.load(Ordering::SeqCst);
@@ -197,6 +199,8 @@ impl Fixture {
                     let _permit = gate.acquire().await.unwrap();
                     if fails {
                         launch_failing_router(config, runtime).await
+                    } else if !others.is_empty() {
+                        launch_fixture_inventory(config, others, stores, runtime).await
                     } else {
                         launch_fixture_router(config, runtime).await
                     }
@@ -601,6 +605,21 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
 
 #[cfg(target_arch = "x86_64")]
 impl Fixture {
+    async fn install_other(&self) {
+        let model = "qwen4-standard";
+        let config = &self.paths.config;
+        let store = crate::settings::SettingsStore::open(config).unwrap();
+        let dir = store
+            .load()
+            .unwrap()
+            .settings
+            .model_storage
+            .destination(config, model)
+            .unwrap();
+        crate::engine::llama_weights::sparse_verified_fixture(config, model, &dir);
+        self.controller.refresh_inventory(&self.paths).await;
+    }
+
     fn save_choice(&self, uuid: Option<&str>) {
         let store = crate::settings::SettingsStore::open(&self.paths.config).unwrap();
         let stamp = store.load().unwrap().stamp;
@@ -990,6 +1009,225 @@ async fn a_saved_change_waits_for_idle_and_revalidates_the_next_full_request() {
     fixture.swap().await.unwrap();
     assert!(fixture.routes.offers_full_window(&fixture.model));
     assert_eq!(fixture.status().await.gpus, before.gpus);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_gpu_edit_during_inventory_launch_waits_for_the_next_transition() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    fixture.install_other().await;
+    let before = fixture.status().await;
+    let store = crate::settings::SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    let launches = fixture.launches.clone();
+    let pause = fixture.pause.clone();
+    let hold = pause.acquire().await.unwrap();
+    let save = async {
+        while launches.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let stamp = store.load().unwrap().stamp;
+        store.set(&stamp, "capacity.gpus", None).unwrap();
+        watch.changed().await;
+        watch.changed().await;
+        drop(hold);
+    };
+    let (result, ()) = tokio::join!(fixture.swap(), bounded(save));
+    assert!(matches!(result.unwrap(), SwapEnd::Swapped));
+    let after = fixture.status().await;
+    assert_eq!(after.gpus, before.gpus);
+    assert_eq!(after.next_gpus.unwrap().gpus.len(), 2);
+    assert_eq!(fixture.routes.gpu_check(), Some(SwapCheck::Due));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn gpu_rollback_does_not_pick_up_a_new_installation() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let before = fixture.status().await;
+    fixture.install_other().await;
+    fixture.choose(None).await;
+    fixture.fail.store(1, Ordering::SeqCst);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
+    assert_eq!(fixture.status().await.gpus, before.gpus);
+    assert!(!fixture.routes.capacity().serves("qwen4-standard"));
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
+    assert!(fixture.routes.capacity().serves("qwen4-standard"));
+    assert!(fixture.status().await.next_gpus.unwrap().blocked.is_some());
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_blocked_gpu_switch_keeps_inventory_previews_on_the_running_cards() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    // The saved two-card choice permits 256K, but the failed switch
+    // restored the one-card generation with a 128K limit.
+    fixture.choose(None).await;
+    fixture.fail.store(1, Ordering::SeqCst);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
+    assert!(fixture.status().await.next_gpus.unwrap().blocked.is_some());
+
+    let request = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let full = ready(request, FULL_CONTEXT_TOKENS).await;
+    fixture.install_other().await;
+    let routes = fixture.routes.clone();
+    let preview = || {
+        routes
+            .local_models()
+            .iter()
+            .find(|model| model.id == "qwen4-standard")
+            .unwrap()
+            .context_tokens
+    };
+    assert_eq!(preview(), SINGLE_CONTEXT);
+    drop(full);
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::WindowChanged
+    ));
+    fixture.controller.refresh_inventory(&fixture.paths).await;
+    assert!(!routes.capacity().serves("qwen4-standard"));
+    assert_eq!(preview(), SINGLE_CONTEXT);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
+    assert!(routes.capacity().serves("qwen4-standard"));
+    assert_eq!(
+        routes.capacity().of("qwen4-standard").0.limit,
+        SINGLE_CONTEXT
+    );
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_blocked_gpu_edit_survives_inventory_swaps_and_rollbacks() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let before = fixture.status().await;
+    fixture.install_other().await;
+    fixture
+        .choose(Some("GPU-0b3c56a1-0000-4000-8000-000000000000"))
+        .await;
+    let blocked = fixture.status().await.next_gpus.unwrap();
+    assert!(blocked.blocked.is_some());
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
+    fixture.fail.store(1, Ordering::SeqCst);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
+    let restored = fixture.status().await;
+    assert_eq!(restored.gpus, before.gpus);
+    assert_eq!(restored.next_gpus.as_ref(), Some(&blocked));
+    assert!(!fixture.routes.capacity().serves("qwen4-standard"));
+    fixture.routes.inventory().retry_at = None;
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
+    assert!(fixture.routes.capacity().serves("qwen4-standard"));
+    let updated = fixture.status().await;
+    assert_eq!(updated.gpus, before.gpus);
+    assert_eq!(updated.next_gpus.as_ref(), Some(&blocked));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_failed_probe_restores_only_the_previously_served_models() {
+    check_probe_with_pending_install(false).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_successful_probe_keeps_a_pending_install_for_the_inventory_swap() {
+    check_probe_with_pending_install(true).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn check_probe_with_pending_install(success: bool) {
+    let mut fixture = Fixture::start_on(None, true).await;
+    fixture.install_other().await;
+    let result = success.then_some(super::super::probe::script::ScriptedResult {
+        context_tokens: SINGLE_CONTEXT,
+        instances: 1,
+    });
+    let script = ProbeScript::new(result);
+    script.release();
+    fixture.controller.script_probes(script);
+    let Ok((_handle, transition)) = fixture
+        .controller
+        .begin_probe(
+            &fixture.paths,
+            CapacityProbeRequest {
+                start: CapacityStart::RequestBoundary,
+                ..Default::default()
+            },
+        )
+        .await
+    else {
+        panic!("the controller refused the probe");
+    };
+    let (controller, end) = bounded(transition).await;
+    fixture.controller = controller;
+    fixture.controller.ended_probe(&end);
+    let expected = if success {
+        CapacityPhase::Applied
+    } else {
+        CapacityPhase::Failed
+    };
+    assert_eq!(end.run.phase, expected, "{:?}", end.run);
+    assert!(fixture.routes.is_available());
+    assert!(!fixture.routes.capacity().serves("qwen4-standard"));
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
+    assert!(fixture.routes.capacity().serves("qwen4-standard"));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn inventory_refresh_after_a_temporary_worker_exits_keeps_the_ordinary_models() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let request = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let full = ready(request, FULL_CONTEXT_TOKENS).await;
+    fixture
+        .controller
+        .process()
+        .unwrap()
+        .force_stop()
+        .await
+        .unwrap();
+    fixture.controller.exited();
+    drop(full);
+    fixture.install_other().await;
+    assert!(!fixture.routes.capacity().serves("qwen4-standard"));
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::WindowChanged
+    ));
+    assert!(!fixture.routes.capacity().serves("qwen4-standard"));
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
+    assert!(fixture.routes.capacity().serves("qwen4-standard"));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn restoring_a_full_window_leaves_new_models_for_the_next_inventory_swap() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let request = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let full = ready(request, FULL_CONTEXT_TOKENS).await;
+    fixture.install_other().await;
+    drop(full);
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::WindowChanged
+    ));
+    assert!(!fixture.routes.capacity().serves("qwen4-standard"));
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
+    assert!(fixture.routes.capacity().serves("qwen4-standard"));
     fixture.stop().await;
 }
 

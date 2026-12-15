@@ -350,6 +350,7 @@ mod tests {
     #[test]
     fn countdown_follows_upstream_timer_arithmetic() {
         let mut app = attached();
+        app.clock = at(SCHEDULED_AT);
         let run = running(&app);
         app.update(Update::Run(Some(backoff(&run, 1, 2000))));
         for (elapsed, seconds) in [(0, 2), (999, 2), (1000, 1), (1999, 1)] {
@@ -368,8 +369,11 @@ mod tests {
         for elapsed in [2000, 9000] {
             app.clock = at(SCHEDULED_AT + elapsed);
             assert_eq!(
-                progress_text(&mut app).as_deref(),
-                Some(" ⠋ Working (escape to interrupt)"),
+                progress_text(&mut app),
+                Some(format!(
+                    " ⠋ Working ({}s • esc to interrupt)",
+                    elapsed / 1000
+                )),
                 "at +{elapsed} ms"
             );
         }
@@ -388,7 +392,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with(" Working (escape to interrupt)")
+                .ends_with(" Working (2s • esc to interrupt)")
         );
         // A clock behind the daemon's shows the whole delay.
         app.clock = at(SCHEDULED_AT - 5_000);
@@ -429,7 +433,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Working (escape to interrupt)")
+                .ends_with("Working (0s • esc to interrupt)")
         );
         let requesting = Run {
             model_retry: retry(
@@ -444,7 +448,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Working (escape to interrupt)")
+                .ends_with("Working (0s • esc to interrupt)")
         );
         // A waiting run without a scheduled retry is still working.
         app.update(Update::Run(Some(Run {
@@ -454,11 +458,12 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Working (escape to interrupt)")
+                .ends_with("Working (0s • esc to interrupt)")
         );
 
         app.update(Update::Run(Some(run.clone())));
         app.update(Update::Preview(TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "stream".into(),
             revision: 1,
@@ -732,6 +737,7 @@ mod tests {
     /// The attempt's streamed reply as the client last read it.
     fn streamed(run: &Run, text: &str) -> TurnPreview {
         TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "attempt".into(),
             revision: 3,
@@ -885,7 +891,7 @@ mod tests {
                 ),
                 // A call whose effect is uncertain saves a note to reconcile.
                 _ => (
-                    "Working (escape to interrupt)",
+                    "Working (0s • esc to interrupt)",
                     TurnPreview {
                         text: String::new(),
                         tools: vec![tool.clone()],

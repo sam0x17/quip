@@ -585,10 +585,9 @@ struct Grouping<'a> {
 
 impl Grouping<'_> {
     /// Draw the waiting group: its row, which a click or Ctrl+O opens into
-    /// full boxes. A group of one call opens into its box alone; a larger
-    /// one keeps its row as a header over the boxes, with the thinking it
-    /// absorbed between them as upstream draws it. Opened by a click, boxes start
-    /// at the collapsed level; opened by Ctrl+O, at Ctrl+O's level (D9).
+    /// full boxes. Single calls become a box and groups keep their header
+    /// over the boxes and any absorbed thinking. A change opens directly
+    /// to the full change, so the next activation returns to the row.
     fn flush(&mut self) {
         let Some(group) = self.group.take() else {
             return;
@@ -603,6 +602,7 @@ impl Grouping<'_> {
         let open = self.display.expanded(&row);
         let clicked = self.display.overrides.contains_key(&row);
         let single = group.calls().count() == 1;
+        let change = group.shape == Shape::Change;
         if !(open && single) {
             let calls: Vec<Call> = group.calls().cloned().collect();
             let (spaced, open) = (group.spaced, open);
@@ -640,11 +640,14 @@ impl Grouping<'_> {
                     }
                 }
                 Member::Call { call, id, kind, .. } => {
-                    let expanded = id
-                        .as_ref()
-                        .and_then(|id| self.display.overrides.get(&Item::Tool(id.clone())))
-                        .copied()
-                        .unwrap_or(!clicked && self.display.tools && kind.expands_under_ctrl_o());
+                    let expanded = change
+                        || id
+                            .as_ref()
+                            .and_then(|id| self.display.overrides.get(&Item::Tool(id.clone())))
+                            .copied()
+                            .unwrap_or(
+                                !clicked && self.display.tools && kind.expands_under_ctrl_o(),
+                            );
                     let diff = id
                         .as_ref()
                         .and_then(|id| self.transcript.diffs.get(id))
@@ -662,7 +665,9 @@ impl Grouping<'_> {
                             expanded,
                             diff,
                             ephemeral: false,
-                            row: single.then(|| row.clone()),
+                            // A click inside a grouped diff closes the same
+                            // row as a click on the group's heading.
+                            row: (single || change).then(|| row.clone()),
                         },
                     });
                 }
@@ -1238,9 +1243,9 @@ impl Transcript {
                 }
                 let start = rows.pushed;
                 match piece {
-                    Piece::Change { .. } => compact::change(&mut rows, width, &views),
+                    Piece::Change { .. } => compact::change(&mut rows, width, &views, *open),
                     Piece::Agent { .. } => agent::rows(&mut rows, width, &views),
-                    _ => compact::activity(&mut rows, width, &views),
+                    _ => compact::activity(&mut rows, width, &views, *open),
                 }
                 let end = rows.pushed;
                 // A folded call's images show below its row, as below its box.

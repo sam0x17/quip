@@ -7,7 +7,8 @@ use crate::engine::weight_removal::Serving;
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
     capacity::{
-        AppliedCapacity, AppliedModel, CapacityTarget, ContextCapacity,
+        AppliedCapacity, AppliedModel, CapacityTarget, ContextCapacity, ReceiptLookup,
+        elastic::rows_check::{CheckedRows, Rows},
         host::{HostFacts, ReadHostFacts},
     },
     engine::{
@@ -15,7 +16,7 @@ use crate::{
         residency::{Admission, NoUnload, Residency, Unload, UnloadFuture},
     },
     execution::BackendModels,
-    settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
+    settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult, SettingsStore},
 };
 use fs2::FileExt;
 use quip_agent::executor::InferenceGate;
@@ -50,6 +51,7 @@ const PREVIOUS_GENERATIONS_KEPT: usize = 3;
 #[derive(Clone)]
 pub struct ManagedOmlxPlan {
     settings: Settings,
+    live_settings: Option<SettingsStore>,
     managed: ManagedOmlxSettings,
     catalog: &'static CatalogEntry,
     /// The model's reviewed repository code, which every staging checks.
@@ -236,6 +238,7 @@ impl ManagedOmlxPlan {
         ready_model_path_for(&config_dir, catalog.id, &weights, &reviewed)?;
         Ok(Self {
             settings: settings.clone(),
+            live_settings: SettingsStore::open(&config_dir).ok(),
             managed: managed.clone(),
             catalog,
             reviewed,
@@ -290,23 +293,52 @@ impl ManagedOmlxPlan {
         u64::from(self.catalog.mac_profile.context_tokens)
     }
 
-    /// The capacity a launch stages, from the receipts saved under `state`:
-    /// the context ceiling and the instance count.
-    pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
-        self.resolve_launch(state).0
+    /// Only a currently saved pin can authorize more than one row.
+    /// A pending change to another execution profile cannot raise the
+    /// concurrency of the engine still running with its startup settings.
+    pub(crate) fn rows_pin(&self) -> Option<Rows> {
+        let saved = self.live_settings.as_ref()?.load_cached().ok()?;
+        let settings = &saved.settings;
+        if !matches!(&settings.execution, crate::settings::ExecutionSettings::ManagedOmlx(mac) if mac == &self.managed)
+        {
+            return None;
+        }
+        settings
+            .capacity
+            .plan
+            .as_ref()?
+            .validate_rows(&settings.execution)
+            .ok()
     }
 
-    /// [`Self::resolve`], with the record of applying it from one reading of
-    /// the receipt.
-    fn resolve_launch(&self, state: &Path) -> (ContextCapacity, Option<AppliedCapacity>) {
+    /// Resolve the launch capacity and its applied record from one receipt
+    /// and the same model inventory used to stage this generation.
+    fn resolve_launch(
+        &self,
+        state: &Path,
+        has_other_models: bool,
+    ) -> (
+        ContextCapacity,
+        Option<AppliedCapacity>,
+        Option<CheckedRows>,
+    ) {
         let Some(target) = self.capacity_target() else {
             return (
                 ContextCapacity::configured(u64::from(self.catalog.mac_profile.context_tokens)),
                 None,
+                None,
             );
         };
-        let lookup = target.lookup(state);
-        let capacity = target.resolve_lookup(lookup.clone());
+        let mut lookup = target.lookup(state);
+        let rows = self
+            .rows_pin()
+            .and_then(|rows| rows.resolve(state, &lookup, has_other_models).ok());
+        let capacity = if let Some(checked) = &rows {
+            lookup = ReceiptLookup::Matched(checked.receipt.clone());
+            ContextCapacity::resolve(checked.rows.window, target.model_limit, lookup.clone())
+        } else {
+            target.resolve_lookup(lookup.clone())
+        };
         let applied = AppliedCapacity::new(
             &target.profile,
             &lookup,
@@ -314,7 +346,7 @@ impl ManagedOmlxPlan {
             capacity.instances,
             crate::now_ms(),
         );
-        (capacity, Some(applied))
+        (capacity, Some(applied), rows)
     }
 
     /// Every other installed model the next launch serves, each with the
@@ -411,16 +443,6 @@ impl ManagedOmlxPlan {
         let validated = self
             .capacity_target()
             .and_then(|target| target.full_window(&paths.state));
-        let (capacity, launched) = if full {
-            (
-                validated.clone().ok_or_else(|| {
-                    engine_error("Run quip probe --full-context on this Mac before requesting 1M.")
-                })?,
-                None,
-            )
-        } else {
-            self.resolve_launch(&paths.state)
-        };
         let mut others = if full {
             Vec::new()
         } else {
@@ -429,6 +451,17 @@ impl ManagedOmlxPlan {
         if let Some(only) = only {
             others.retain(|other| only.iter().any(|id| id == other.id()));
         }
+        let (capacity, launched, rows) = if full {
+            (
+                validated.clone().ok_or_else(|| {
+                    engine_error("Run quip probe --full-context on this Mac before requesting 1M.")
+                })?,
+                None,
+                None,
+            )
+        } else {
+            self.resolve_launch(&paths.state, !others.is_empty())
+        };
         let mut stores = std::collections::BTreeMap::from([(self.catalog.id, serving)]);
         for other in &others {
             let installed = &other.installed;
@@ -470,15 +503,15 @@ impl ManagedOmlxPlan {
                 .map(|other| other.installed.reviewed.clone())
                 .collect();
             let generation = root.join(format!("generation-{}", CommandId::new()));
-            let staged = config.stage_with_others(
+            let staged = config.stage_generation(
                 &generation,
                 self.host_memory_bytes,
                 Staging::Production {
                     cache: Some(&cache),
                 },
                 full || self.managed.qwen4_ple_ssd_offload,
-                &self.reviewed,
-                &reviewed,
+                (&self.reviewed, &reviewed),
+                rows.as_ref().map(|checked| checked.rows),
             );
             let prepared = match staged {
                 Ok(prepared) => prepared,
@@ -538,6 +571,8 @@ impl ManagedOmlxPlan {
             admission.clone(),
             execution.provider.clone(),
             idle,
+            rows.as_ref()
+                .map(|checked| (checked.rows.count, checked.hold)),
         )?);
         Ok((execution, engine))
     }
@@ -596,6 +631,18 @@ impl ManagedOmlxPlan {
         context_tokens: u32,
         ple_ssd_offload: bool,
     ) -> RuntimeResult<OmlxEngine> {
+        self.start_probe_generation(probe, instances, context_tokens, ple_ssd_offload, None)
+            .await
+    }
+
+    pub(crate) async fn start_probe_generation(
+        &self,
+        probe: &ProbeGenerations,
+        instances: NonZeroU32,
+        context_tokens: u32,
+        ple_ssd_offload: bool,
+        rows: Option<Rows>,
+    ) -> RuntimeResult<OmlxEngine> {
         check_capacity(instances, self.host_memory_bytes).map_err(engine_error)?;
         // One engine at a time: the lease keeps production out, not an
         // earlier probe engine that has not stopped.
@@ -616,12 +663,13 @@ impl ManagedOmlxPlan {
             };
             let generation = probe.next_generation();
             let prepared = config
-                .stage_as(
+                .stage_generation(
                     &generation,
                     self.host_memory_bytes,
                     Staging::Probe,
                     ple_ssd_offload,
-                    &self.reviewed,
+                    (&self.reviewed, &[]),
+                    rows,
                 )
                 .map_err(engine_error)?;
             match prepared
@@ -671,7 +719,7 @@ impl ManagedOmlxPlan {
     ) -> RuntimeResult<ExecutionConfig> {
         let others = self.others(state);
         let mut execution = self.execution_serving(endpoint, &others)?;
-        execution.capacity = self.resolve(state);
+        execution.capacity = self.resolve_launch(state, !others.is_empty()).0;
         Ok(execution)
     }
 
@@ -721,6 +769,7 @@ impl ManagedOmlxPlan {
         let reviewed = ReviewedCode::fixture(catalog, &weights);
         Self {
             settings,
+            live_settings: SettingsStore::open(&config_dir).ok(),
             managed,
             catalog,
             reviewed,
@@ -891,23 +940,81 @@ struct ResidencyGate {
     residency: Arc<Residency>,
     model: String,
     session: SessionId,
-    admission: Arc<Mutex<Option<Admission>>>,
+    admission: Arc<Mutex<Option<Dispatch>>>,
+    stores: Option<Arc<StoreGate>>,
 }
 
-/// Ends a route's admission with the lease it was taken under.
-struct AdmissionLease(Arc<Mutex<Option<Admission>>>);
+/// A completed stream can still have a cache in oMLX's store queue.
+/// The dispatch permit returns at stream end. A second permit accounts
+/// for each occupied or storing row until its store bound expires.
+struct StoreGate {
+    permits: Arc<Semaphore>,
+    count: usize,
+    storing: AtomicUsize,
+    writer: Arc<Semaphore>,
+    hold: Duration,
+}
+
+impl StoreGate {
+    fn new((count, hold): (u8, Duration)) -> Arc<Self> {
+        Arc::new(Self {
+            count: count.into(),
+            permits: Arc::new(Semaphore::new(count.into())),
+            storing: AtomicUsize::new(0),
+            writer: Arc::new(Semaphore::new(1)),
+            hold,
+        })
+    }
+}
+
+struct Dispatch {
+    _admission: Admission,
+    store: Option<(Arc<StoreGate>, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+struct AdmissionLease {
+    dispatch: Arc<Mutex<Option<Dispatch>>>,
+    engine: Option<Box<dyn Send>>,
+}
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
-        let admission = self.0.lock().expect("residency admission mutex").take();
-        drop(admission);
+        let Some(dispatch) = self
+            .dispatch
+            .lock()
+            .expect("residency admission mutex")
+            .take()
+        else {
+            return;
+        };
+        let Some((gate, _)) = &dispatch.store else {
+            return;
+        };
+        let gate = gate.clone();
+        let engine = self.engine.take();
+        gate.storing.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            // oMLX stores through one writer. A burst cannot release
+            // every permit after the time needed to store just one row.
+            let _writer = gate
+                .writer
+                .acquire()
+                .await
+                .expect("store writer stays open");
+            tokio::time::sleep(gate.hold).await;
+            drop((dispatch, engine));
+            gate.storing.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 }
 
 impl InferenceGate for ResidencyGate {
     fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
         let lease = self.gate.acquire()?;
-        Ok(Box::new((AdmissionLease(self.admission.clone()), lease)))
+        Ok(Box::new(AdmissionLease {
+            dispatch: self.admission.clone(),
+            engine: Some(lease),
+        }))
     }
 
     fn check_dispatch(
@@ -918,13 +1025,29 @@ impl InferenceGate for ResidencyGate {
                 .residency
                 .admit_window(&self.model, self.session, self.exclusive)
                 .await?;
+            let store = if let Some(gate) = &self.stores {
+                let permit = gate
+                    .permits
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "the Mac row gate closed")?;
+                Some((gate.clone(), permit))
+            } else {
+                None
+            };
+            self.gate.check_dispatch().await?;
+            let dispatch = Dispatch {
+                _admission: admission,
+                store,
+            };
             let replaced = self
                 .admission
                 .lock()
                 .expect("residency admission mutex")
-                .replace(admission);
+                .replace(dispatch);
             drop(replaced);
-            self.gate.check_dispatch().await
+            Ok(())
         })
     }
 
@@ -937,6 +1060,7 @@ struct Slot {
     model_id: String,
     provider: OpenAiProvider,
     permit: Arc<Semaphore>,
+    stores: Option<Arc<StoreGate>>,
     gate: Arc<dyn InferenceGate>,
     assigned: Arc<AtomicUsize>,
 }
@@ -973,6 +1097,7 @@ impl ManagedInference {
         admission: OmlxAdmission,
         first: OpenAiProvider,
         idle: Option<Duration>,
+        rows: Option<(u8, Duration)>,
     ) -> RuntimeResult<Self> {
         let mut slots = Vec::with_capacity(admission.aliases().len());
         for (slot, (alias, model)) in admission
@@ -997,7 +1122,8 @@ impl ManagedInference {
             slots.push(Slot {
                 model_id: model.clone(),
                 provider: provider.with_omlx_thinking_budget(),
-                permit: Arc::new(Semaphore::new(1)),
+                permit: Arc::new(Semaphore::new(rows.map_or(1, |(n, _)| n.into()))),
+                stores: rows.map(StoreGate::new),
                 gate: Arc::new(SlotGate {
                     admission: admission.clone(),
                     slot,
@@ -1025,6 +1151,7 @@ impl ManagedInference {
                 model_id: provider.profile().model.clone(),
                 provider,
                 permit: Arc::new(Semaphore::new(1)),
+                stores: None,
                 gate,
                 assigned: Arc::new(AtomicUsize::new(0)),
             }]),
@@ -1045,8 +1172,8 @@ impl ManagedInference {
     }
 
     /// The routes of an engine with one slot for each of `slots`' models,
-    /// whose provider and gate each slot uses, and which never unloads.
-    #[cfg(test)]
+    /// whose provider and gate each slot uses. A multi-model launch
+    /// supplies the router's unloader through `with_residency`.
     pub(crate) fn serving(slots: Vec<(&str, OpenAiProvider, Arc<dyn InferenceGate>)>) -> Self {
         Self {
             slots: slots
@@ -1055,6 +1182,7 @@ impl ManagedInference {
                     model_id: model.to_owned(),
                     provider,
                     permit: Arc::new(Semaphore::new(1)),
+                    stores: None,
                     gate,
                     assigned: Arc::new(AtomicUsize::new(0)),
                 })
@@ -1063,20 +1191,24 @@ impl ManagedInference {
         }
     }
 
-    /// These routes with `residency` in place of their own, for tests that
-    /// cannot wait for the production bounds.
-    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    /// These routes with a shared residency controller.
     pub(crate) fn with_residency(self, residency: Arc<Residency>) -> Self {
         Self { residency, ..self }
     }
 
     pub(crate) fn activity(&self) -> (u64, u64) {
         self.slots.iter().fold((0, 0), |(active, queued), slot| {
-            let active_here = 1 - slot.permit.available_permits() as u64;
             let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
+            let (active_here, storing) = match &slot.stores {
+                Some(gate) => (
+                    (gate.count - gate.permits.available_permits()) as u64,
+                    gate.storing.load(Ordering::Relaxed) as u64,
+                ),
+                None => (1 - slot.permit.available_permits() as u64, 0),
+            };
             (
                 active + active_here,
-                queued + assigned.saturating_sub(active_here),
+                queued + assigned.saturating_sub(active_here.saturating_sub(storing)),
             )
         })
     }
@@ -1101,8 +1233,12 @@ impl ManagedInference {
             .filter(|slot| slot.model_id == model_id)
             .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))?;
         slot.assigned.fetch_add(1, Ordering::Relaxed);
+        let mut provider = slot.provider.clone().with_prompt_progress();
+        if let Some(stores) = &slot.stores {
+            provider = provider.with_omlx_row_stores(stores.writer.clone(), stores.hold);
+        }
         Some(ManagedRoute {
-            provider: slot.provider.clone().with_prompt_progress(),
+            provider,
             permit: slot.permit.clone(),
             gate: Arc::new(ResidencyGate {
                 exclusive,
@@ -1111,6 +1247,7 @@ impl ManagedInference {
                 model: model_id.to_owned(),
                 session,
                 admission: Arc::default(),
+                stores: slot.stores.clone(),
             }),
             assignment: SlotAssignment(slot.assigned.clone()),
         })
@@ -1178,7 +1315,7 @@ mod tests {
         )
         .unwrap();
         drop(first);
-        let routes = ManagedInference::new(admission, provider, None).unwrap();
+        let routes = ManagedInference::new(admission, provider, None, None).unwrap();
         let session = "00000000-0000-0000-0000-000000000008".parse().unwrap();
         let one = routes.route_model(session, "qwen4-abliterated").unwrap();
         let two = routes.route_model(session, "qwen4-abliterated").unwrap();
@@ -1201,6 +1338,77 @@ mod tests {
                 .model,
             "local-qwen4"
         );
+    }
+
+    #[tokio::test]
+    async fn a_burst_keeps_storage_and_residency_while_single_requests_release_at_once() {
+        let admission = OmlxAdmission(Arc::new(AdmissionState {
+            open: AtomicBool::new(true),
+            transition: Arc::new(tokio::sync::RwLock::new(())),
+            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8901),
+            api_key: "synthetic-managed-key".into(),
+            aliases: vec!["local-qwen4".into()],
+            models: vec!["qwen4-abliterated".into()],
+            directories: vec!["qwen4-abliterated-instance-1".into()],
+        }));
+        let first = admission.try_acquire(0).unwrap();
+        let provider = OpenAiProvider::new(
+            first.endpoint_config().unwrap(),
+            ProviderProfile::qwen_omlx(first.alias()),
+            StreamLimits::default(),
+        )
+        .unwrap();
+        drop(first);
+        for rows in [None, Some((4, Duration::from_millis(100)))] {
+            let routes =
+                ManagedInference::new(admission.clone(), provider.clone(), None, rows).unwrap();
+            let route = || {
+                routes
+                    .route_model(SessionId::new(), "qwen4-abliterated")
+                    .unwrap()
+            };
+            let n = rows.map_or(1, |(n, _)| n);
+            let mut live = Vec::new();
+            for _ in 0..n {
+                let next = route();
+                let engine = next.gate.acquire().unwrap();
+                let slot = next.permit.clone().try_acquire_owned().unwrap();
+                next.gate.check_dispatch().await.unwrap();
+                live.push((next, slot, engine));
+            }
+            let waiting = route();
+            assert!(waiting.permit.clone().try_acquire_owned().is_err());
+            assert_eq!(routes.activity(), (n.into(), 1));
+            drop(live);
+            let slot = waiting.permit.clone().try_acquire_owned().unwrap();
+            let lease = waiting.gate.acquire().unwrap();
+            let mut dispatch = waiting.gate.check_dispatch();
+            if rows.is_some() {
+                assert_eq!(routes.activity(), (n.into(), 1));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(5), &mut dispatch)
+                        .await
+                        .is_err()
+                );
+            }
+            tokio::time::timeout(Duration::from_secs(2), dispatch)
+                .await
+                .unwrap()
+                .unwrap();
+            drop((slot, lease, waiting));
+            if rows.is_some() {
+                assert!(admission.0.transition.try_write().is_err());
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while routes.activity() != (0, 0) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert_eq!(routes.activity(), (0, 0));
+            assert!(admission.0.transition.try_write().is_ok());
+        }
     }
 
     #[test]
@@ -1713,6 +1921,7 @@ mod tests {
         let catalog = quip_models::catalog::catalog_entry(&managed.model).unwrap();
         let plan = ManagedOmlxPlan {
             settings: settings.clone(),
+            live_settings: SettingsStore::open(state.path()).ok(),
             managed: managed.clone(),
             catalog,
             reviewed: ReviewedCode::of(catalog).unwrap(),
@@ -1735,8 +1944,7 @@ mod tests {
                 );
                 crate::capacity::write_receipt(state.path(), &receipt).unwrap();
             }
-            let mut execution = plan.execution(endpoint.clone()).unwrap();
-            execution.capacity = plan.resolve(state.path());
+            let execution = plan.next_execution(endpoint.clone(), state.path()).unwrap();
             let generation = GenerationCapacity::new(&execution);
             let paths = RuntimePaths::new(state.path(), state.path()).unwrap();
             let listed = settings.chat_model_catalog(&paths).unwrap();
@@ -1756,6 +1964,69 @@ mod tests {
                 None => assert!(model.context_tokens < 1_048_576),
             }
         }
+    }
+
+    #[test]
+    fn a_saved_pin_needs_a_check_and_removing_the_pin_restores_the_ordinary_window() {
+        use crate::capacity::{CapacityReceipt, elastic::CapacityPlanSettings, write_receipt};
+        let state = tempfile::tempdir().unwrap();
+        let config = state.path().join("config");
+        let store = SettingsStore::open(&config).unwrap();
+        let managed = ManagedOmlxSettings::new("/bin/python".into());
+        let catalog = catalog_entry(&managed.model).unwrap();
+        let settings = Settings {
+            execution: crate::settings::ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Settings::default()
+        };
+        let initial = store.initialize(settings.clone()).unwrap();
+        let plan = ManagedOmlxPlan {
+            settings: settings.clone(),
+            live_settings: Some(store.clone()),
+            managed,
+            catalog,
+            reviewed: ReviewedCode::of(catalog).unwrap(),
+            config_dir: config.clone(),
+            exec_helper: std::env::current_exe().unwrap(),
+            weights: state.path().into(),
+            host_memory_bytes: 128 << 30,
+            host: Arc::new(HostFacts::detect),
+            review: catalog_review,
+        };
+        let base = CapacityReceipt::new(
+            plan.capacity_target().unwrap().profile,
+            729_088,
+            10,
+            "validation",
+        );
+        write_receipt(state.path(), &base).unwrap();
+        let mut edited = settings.clone();
+        edited.capacity.plan = Some(CapacityPlanSettings::rows(4, 131_072));
+        let pinned = store.update(&initial.stamp, edited.clone()).unwrap();
+        assert_eq!(
+            plan.resolve_launch(state.path(), false).0.limit,
+            base.context_tokens
+        );
+        crate::capacity::elastic::rows_check::save_fixture(state.path(), &base);
+        let (capacity, applied, rows) = plan.resolve_launch(state.path(), false);
+        assert_eq!(capacity.limit, 131_072);
+        assert_eq!(
+            applied.unwrap().receipt_digest,
+            Some(rows.unwrap().receipt.digest())
+        );
+        let paths = RuntimePaths::new(state.path(), &config).unwrap();
+        assert_eq!(
+            edited.chat_model_catalog(&paths).unwrap().models[0].context_tokens,
+            131_072
+        );
+        assert_eq!(
+            plan.resolve_launch(state.path(), true).0.limit,
+            base.context_tokens
+        );
+        store.update(&pinned.stamp, settings).unwrap();
+        assert_eq!(
+            plan.resolve_launch(state.path(), false).0.limit,
+            base.context_tokens
+        );
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -30,6 +30,7 @@ fn run(branch_id: BranchId, state: RunState, pause_requested: bool) -> Run {
         pause_requested,
         pause_reason: None,
         final_response: None,
+        attempt_started_at: None,
         model_retry: None,
     }
 }

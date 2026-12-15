@@ -1079,7 +1079,11 @@ pub struct MailboxSummary {
     /// the same few minutes after that, as not delivered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<MailLine>,
-    /// Tool processes running in the background for this chat.
+    /// Total running background jobs in this chat, including those beyond
+    /// the preview limit. Older daemons only report the previews.
+    #[serde(default)]
+    pub running_jobs: u32,
+    /// Up to [`MailboxSummary::LINES`] of this chat's running jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<BackgroundJob>,
 }

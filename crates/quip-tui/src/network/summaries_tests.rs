@@ -280,6 +280,7 @@ async fn history_carries_its_calls_facts_and_a_refresh_asks_again_about_unsettle
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let settled_a = summary("a", ToolState::Settled);
@@ -523,6 +524,7 @@ async fn a_call_asked_about_before_it_started_is_asked_again_once_answered() {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         let started_a = summary("a", ToolState::Started);

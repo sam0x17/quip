@@ -16,6 +16,48 @@ async fn prompt_advance(
 }
 
 impl Executor {
+    /// Keep polling the same generation if a stale request arrives or a
+    /// competing editor took the input. Only a successful journal append
+    /// discards the provisional stream, including any unfinished tool calls.
+    pub(super) async fn generate_until_steered(
+        &self,
+        mut generated: impl Future<Output = Generation> + Unpin,
+        steering: &mut Option<tokio::sync::mpsc::Receiver<SteeringRequest>>,
+        stream: Option<String>,
+        lease: RunLease,
+        policy: CompactionPolicy,
+    ) -> Result<Option<Generation>, ExecutorError> {
+        let (Some(signals), Some(stream)) = (steering.as_mut(), stream) else {
+            return Ok(Some(generated.await));
+        };
+        loop {
+            let request = tokio::select! {
+                biased;
+                response = &mut generated => return Ok(Some(response)),
+                request = signals.recv() => match request {
+                    Some(request) => request,
+                    None => return Ok(Some(generated.await)),
+                },
+            };
+            if request.lease == lease
+                && request.stream_id == stream
+                && matches!(
+                    perf::timed(perf::Kind::Commit, || {
+                        self.journal.advance_input_with(
+                            lease,
+                            InputBoundary::Steering(request.input_id),
+                            self.queue_delivery(Some(policy)),
+                        )
+                    })
+                    .await?,
+                    InputAdvance::Appended
+                )
+            {
+                return Ok(None);
+            }
+        }
+    }
+
     pub(super) async fn generate(
         &self,
         provider: &ModelProvider,
@@ -25,7 +67,6 @@ impl Executor {
         progress: &mut Progress,
     ) -> Generation {
         let mut span = perf::span(perf::Kind::Generate);
-        progress.generation();
         let mut counters = None;
         let result = tokio::select! {
             biased;

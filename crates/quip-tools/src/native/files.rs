@@ -3,7 +3,7 @@ use super::{
     resolve_read_path,
 };
 use crate::{EditArgs, ReadArgs, ToolError, ToolResult, WriteArgs};
-use quip_types::{ContentBlock, DiffCounter, ToolDisplay};
+use quip_types::{ContentBlock, DiffCounter, DiffStat, ToolDisplay};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -230,6 +230,11 @@ impl Read for CheckedReader<'_> {
 
 pub(super) use quip_types::image_media_type as image_type;
 
+// A write can replace a file much larger than what was supplied. Do not
+// build an unbounded line index merely to draw its optional preview.
+const WRITE_DIFF_BYTES: u64 = 2 * 1024 * 1024;
+const WRITE_DIFF_LINES: usize = 65_536;
+
 pub(crate) fn write(
     args: WriteArgs,
     ctx: &ToolContext,
@@ -243,38 +248,133 @@ pub(crate) fn write(
         ));
     }
     let path = mutation_path(resolve_path(ctx, &args.path)?)?;
-    let existing = fs::symlink_metadata(&path);
-    let created = match &existing {
-        Ok(_) => Some(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
-        Err(_) => None,
-    };
-    let changed = match existing {
-        Ok(metadata) if metadata.is_file() && metadata.len() == args.content.len() as u64 => {
-            read_bounded_file(&path, metadata.len(), &budget)
+    let bytes = args.content.as_bytes();
+    let preview_limit = WRITE_DIFF_BYTES.min(ctx.limits.max_file_bytes);
+    // Equal-length content is still compared for the goal's change evidence,
+    // even when the file is too large to diff.
+    let snapshot = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|meta| {
+            meta.is_file()
+                && (meta.len() == bytes.len() as u64
+                    || (meta.len() <= preview_limit && bytes.len() as u64 <= preview_limit))
+        })
+        .and_then(|meta| {
+            read_bounded_file(&path, meta.len(), &budget)
                 .ok()
-                .map(|before| before != args.content.as_bytes())
-        }
-        Ok(metadata) if metadata.is_file() => Some(true),
-        _ => created,
-    };
+                .map(|before| (meta, before))
+        });
     check_cancelled(cancel)?;
-    atomic_replace(&path, args.content.as_bytes(), None, &budget)?;
+    let replaced = atomic_replace(&path, bytes, None, &budget)?;
+    let before = match (&replaced, &snapshot) {
+        (None, _) => Some(&[][..]),
+        (Some(prior), Some((meta, data))) if same_revision(prior, meta) => Some(data.as_slice()),
+        _ => None,
+    };
+    let changed = match &replaced {
+        Some(meta) if meta.len() == bytes.len() as u64 => before.map(|data| data != bytes),
+        _ => Some(true),
+    };
     let mut result = ToolResult::text(format!(
         "Wrote {} bytes to {}.",
         args.content.len(),
         args.path
     ));
+    let mut facts = ToolDisplay {
+        lines: Some(args.content.lines().count() as u64),
+        created: Some(replaced.is_none()),
+        ..ToolDisplay::default()
+    };
     result.structured_content = json!({
-        "bytes_written": args.content.len(),
-        "artifact_version": artifact_version(&path, args.content.as_bytes(), changed),
-        "display": display(ToolDisplay {
-            lines: Some(args.content.lines().count() as u64),
-            created,
-            ..ToolDisplay::default()
-        }),
+        "bytes_written": bytes.len(),
+        "artifact_version": artifact_version(&path, bytes, changed),
+        "patch": null,
     });
+    // Only the saved display metadata receives the patch. The result sent to
+    // the model remains the write receipt, even for a cut preview.
+    if let Some(original) = before
+        && changed == Some(true)
+        && original.len() as u64 <= preview_limit
+        && bytes.len() as u64 <= preview_limit
+        && let Ok(original) = std::str::from_utf8(original)
+        && let Some((patch, truncated)) = write_patch(original, &args, ctx, &mut facts)
+    {
+        result.structured_content["patch"] = patch.into();
+        result.structured_content["display_truncated"] = truncated.into();
+    }
+    result.structured_content["display"] = display(facts);
     Ok(result)
+}
+
+fn write_patch(
+    original: &str,
+    args: &WriteArgs,
+    ctx: &ToolContext,
+    facts: &mut ToolDisplay,
+) -> Option<(String, bool)> {
+    let revised = &args.content;
+    if original.contains('\0') || revised.contains('\0') {
+        return None;
+    }
+    let old = normalize_lines(original);
+    let new = normalize_lines(revised);
+    if old == new
+        || old
+            .lines()
+            .chain(new.lines())
+            .nth(WRITE_DIFF_LINES)
+            .is_some()
+    {
+        return None;
+    }
+    let diff = similar::TextDiff::configure()
+        .timeout(Duration::from_millis(250))
+        .diff_lines(&old, &new);
+    let path = args.path.replace('\n', "\\n").replace('\r', "\\r");
+    let from = if facts.created == Some(true) {
+        "/dev/null".into()
+    } else {
+        format!("a/{path}")
+    };
+    let mut patch = diff
+        .unified_diff()
+        .context_radius(4)
+        .header(&from, &format!("b/{path}"))
+        .to_string();
+    let stat = DiffStat::of_patch(&patch);
+    facts.added = Some(stat.added);
+    facts.removed = Some(stat.removed);
+    facts.hunks = Some(stat.hunks);
+    facts.file_lines = Some(new.lines().count() as u64);
+    facts.final_newline = Some(new.ends_with('\n'));
+    let full_len = patch.len();
+    let mut end = ctx.limits.max_inline_bytes.min(full_len);
+    while !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    patch.truncate(end);
+    if let Some((end, _)) = patch
+        .match_indices('\n')
+        .nth(ctx.limits.max_inline_lines - 1)
+    {
+        patch.truncate(end + 1);
+    }
+    let truncated = patch.len() < full_len;
+    Some((patch, truncated))
+}
+
+// Only use this before the replacement. A failed durability check after
+// rename, for example, still needs reconciliation.
+fn edit_refusal(reason: String) -> ToolError {
+    ToolError::Refused(format!("{reason}. {}", quip_types::EDIT_RETRY_GUIDANCE))
+}
+
+pub(super) fn preflight_error(error: ToolError) -> ToolError {
+    match error {
+        ToolError::Invalid(reason) => edit_refusal(reason),
+        ToolError::Io(error) => edit_refusal(error.to_string()),
+        other => other,
+    }
 }
 
 pub(crate) fn edit(
@@ -285,20 +385,25 @@ pub(crate) fn edit(
     let budget = FileBudget::new(cancel, ctx.limits.max_execution_time);
     budget.check()?;
     if args.edits.is_empty() || args.edits.len() > 1024 {
-        return Err(ToolError::Invalid(
+        return Err(edit_refusal(
             "edits must contain between 1 and 1024 replacements".into(),
         ));
     }
-    let path = mutation_path(resolve_path(ctx, &args.path)?)?;
-    let metadata = fs::metadata(&path)?;
+    let path = resolve_path(ctx, &args.path)
+        .and_then(mutation_path)
+        .map_err(preflight_error)?;
+    let metadata = fs::metadata(&path)
+        .map_err(ToolError::from)
+        .map_err(preflight_error)?;
     if !metadata.is_file() || metadata.len() > ctx.limits.max_file_bytes {
-        return Err(ToolError::Invalid(
+        return Err(edit_refusal(
             "edit requires a regular file within the configured size limit".into(),
         ));
     }
-    let raw = read_bounded_file(&path, ctx.limits.max_file_bytes, &budget)?;
+    let raw =
+        read_bounded_file(&path, ctx.limits.max_file_bytes, &budget).map_err(preflight_error)?;
     let original = std::str::from_utf8(&raw)
-        .map_err(|_| ToolError::Invalid("edit requires valid UTF-8 text".into()))?;
+        .map_err(|_| edit_refusal("edit requires valid UTF-8 text".into()))?;
     let (bom, original) = original
         .strip_prefix('\u{feff}')
         .map_or(("", original), |text| ("\u{feff}", text));
@@ -308,12 +413,10 @@ pub(crate) fn edit(
         budget.check()?;
         let old = normalize_lines(&replacement.old_text);
         if old.is_empty() {
-            return Err(ToolError::Invalid(format!(
-                "edits[{index}].oldText is empty"
-            )));
+            return Err(edit_refusal(format!("edits[{index}].oldText is empty")));
         }
         let Some(start) = normalized.find(&old) else {
-            return Err(ToolError::Invalid(format!(
+            return Err(edit_refusal(format!(
                 "edits[{index}].oldText does not exactly match the original file"
             )));
         };
@@ -324,7 +427,7 @@ pub(crate) fn edit(
                 .expect("nonempty match")
                 .len_utf8();
         if normalized[after_first_char..].contains(&old) {
-            return Err(ToolError::Invalid(format!(
+            return Err(edit_refusal(format!(
                 "edits[{index}].oldText is not unique in the original file"
             )));
         }
@@ -336,9 +439,7 @@ pub(crate) fn edit(
     }
     matches.sort_by_key(|entry| entry.0);
     if matches.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-        return Err(ToolError::Invalid(
-            "edits overlap in the original file".into(),
-        ));
+        return Err(edit_refusal("edits overlap in the original file".into()));
     }
     let offsets: Vec<_> = matches
         .iter()
@@ -358,17 +459,17 @@ pub(crate) fn edit(
         changes.push(json!({"original_start_byte":original_start + bom.len(),"original_end_byte":original_end + bom.len(),"line":normalized[..*start].bytes().filter(|&byte|byte==b'\n').count()+1,"replacement_bytes":replacement.len()}));
         position = original_end;
         if revised.len() as u64 > ctx.limits.max_file_bytes {
-            return Err(ToolError::Invalid(
+            return Err(edit_refusal(
                 "edited file exceeds the configured file limit".into(),
             ));
         }
     }
     append_preserving_breaks(&mut revised, &original[position..]);
     if revised.as_bytes() == raw {
-        return Err(ToolError::Invalid("replacements produce no change".into()));
+        return Err(edit_refusal("replacements produce no change".into()));
     }
     if revised.len() as u64 > ctx.limits.max_file_bytes {
-        return Err(ToolError::Invalid(
+        return Err(edit_refusal(
             "edited file exceeds the configured file limit".into(),
         ));
     }
@@ -611,7 +712,7 @@ fn atomic_replace(
     bytes: &[u8],
     expected: Option<(&[u8], &Metadata)>,
     budget: &FileBudget<'_>,
-) -> Result<(), ToolError> {
+) -> Result<Option<Metadata>, ToolError> {
     let parent = path
         .parent()
         .ok_or_else(|| ToolError::Invalid("file has no parent directory".into()))?;
@@ -650,22 +751,20 @@ fn atomic_replace(
         if !same_revision(metadata, &latest)
             || read_bounded_file(path, original.len() as u64, budget)? != original
         {
-            return Err(ToolError::Invalid(
-                "file changed while preparing the edit; reread before retrying".into(),
-            ));
+            return Err(edit_refusal("File changed while preparing the edit".into()));
         }
     }
     budget.check()?;
-    match fs::symlink_metadata(path) {
+    let replaced = match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
             return Err(ToolError::Invalid(
                 "file target changed to a non-regular resource".into(),
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
-    }
+    };
     temporary
         .persist(path)
         .map_err(|error| ToolError::Io(error.error))?;
@@ -676,7 +775,7 @@ fn atomic_replace(
                 "replacement is visible but directory synchronization failed: {error}"
             ))
         })?;
-    Ok(())
+    Ok(replaced)
 }
 
 fn create_directories_durable(

@@ -413,7 +413,15 @@ fn a_second_model_keeps_only_its_own_receipt_history() {
     let preview = HealthMonitor::for_other(Some(&primary), None, model, &limits);
     preview.capacity_error(50_000, CapacityErrorKind::ContextOverflow, None);
     assert_eq!(open(&launch).record().unwrap(), saved);
-    launch.models[0].receipt_digest = Some(digest('c'));
+    let mut candidate = launch.clone();
+    candidate.models[0].receipt_digest = Some(digest('c'));
+    // A failed new router drops its pending monitor. Rolling back to
+    // the previous GPU selection still finds all four recorded errors.
+    let failed = HealthMonitor::pending_other(Some(&primary), Some(&candidate), model);
+    assert_eq!(failed.record(), None);
+    drop(failed);
+    assert_eq!(open(&launch).record().unwrap(), saved);
+    launch = candidate;
     assert!(open(&launch).record().unwrap().errors.is_empty());
     assert_eq!(primary.record().unwrap().receipt_digest, Some(digest('a')));
 }

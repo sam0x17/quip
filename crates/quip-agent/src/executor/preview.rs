@@ -43,6 +43,7 @@ impl Progress {
             state: observer.map(|observer| Live {
                 observer,
                 preview: TurnPreview {
+                    steerable: false,
                     lease,
                     stream_id: NodeId::new().to_string(),
                     revision: 0,
@@ -65,6 +66,18 @@ impl Progress {
                 unread: None,
             }),
         }
+    }
+
+    pub(super) fn enable_steering(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.preview.steerable = true;
+        }
+    }
+
+    pub(super) fn stream_id(&self) -> Option<String> {
+        self.state
+            .as_ref()
+            .map(|state| state.preview.stream_id.clone())
     }
 
     pub(super) fn generation(&mut self) {

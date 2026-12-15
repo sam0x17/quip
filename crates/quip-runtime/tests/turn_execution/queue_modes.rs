@@ -1,6 +1,3 @@
-//! `steering_mode` and `follow_up_mode`: queued input reaches the model one
-//! message at a time by default, or every queued message of a kind at once,
-//! as the saved settings say at each boundary where a run takes it.
 use super::*;
 use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsSnapshot, SettingsStore};
 
@@ -104,27 +101,15 @@ fn read_note() -> String {
     tool("read-note", "read", json!({"path": "note.txt"}))
 }
 
-/// With `steering_mode = "all"`, two steering messages queued while the
-/// model answers reach the request after the tool group together, as two
-/// adjacent user messages the endpoint accepts. A save that sets
-/// `follow_up_mode = "all"` while the next request runs applies at the
-/// final response that follows, so both follow-ups arrive together. Once
-/// both keys are back at their default, which the file then leaves out, the
-/// next turn's steering arrives one message per boundary.
+/// Steering batches by default. Live settings can also batch follow-ups
+/// or deliver each steering input separately.
 #[tokio::test]
 async fn queued_input_follows_the_modes_saved_at_each_boundary() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
-    let saved = Settings {
-        steering_mode: QueueMode::All,
-        ..Settings::default()
-    };
-    let (daemon, mut client, store, startup) = start_saved(&fixture, &endpoint, saved).await;
-    assert!(
-        startup.toml.contains("steering_mode = \"all\""),
-        "{}",
-        startup.toml
-    );
+    let (daemon, mut client, store, startup) =
+        start_saved(&fixture, &endpoint, Settings::default()).await;
+    assert!(!startup.toml.contains("steering_mode"));
     let session = fixture.session(&mut client).await;
 
     let run = receipt_run(&command(
@@ -195,7 +180,11 @@ async fn queued_input_follows_the_modes_saved_at_each_boundary() {
     settings.steering_mode = QueueMode::OneAtATime;
     settings.follow_up_mode = QueueMode::OneAtATime;
     let restored = store.update(&changed.stamp, settings).unwrap();
-    assert!(!restored.toml.contains("_mode"), "{}", restored.toml);
+    assert!(
+        restored.toml.contains("steering_mode = \"one-at-a-time\""),
+        "{}",
+        restored.toml
+    );
     let run = settings::turn(&mut client, &session, "again").await;
     let (mut call, _) = request(&listener).await;
     queue(

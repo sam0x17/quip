@@ -695,8 +695,8 @@ fn agent_list_and_result_fold_into_activity_rows() {
     let mut transcript = chat.transcript(Appearance::default(), &family.names);
     let rows = text(&mut transcript, 120);
     for expected in [
-        " Checked agents, read Tester's result",
-        " Read 2 agent results, checked agents",
+        " [+] Checked agents, read Tester's result",
+        " [+] Read 2 agent results, checked agents",
     ] {
         assert!(
             rows.contains(&expected.to_owned()),
@@ -752,7 +752,10 @@ fn mail_reads_fold_with_reads_and_name_or_count_their_messages() {
     };
     let mut transcript = chat.transcript(only_reads, &family.names);
     let rows = text(&mut transcript, 120);
-    for expected in [" Read mail 7f3a91c2", " Read 2 messages, checked agents"] {
+    for expected in [
+        " Read mail 7f3a91c2",
+        " [+] Read 2 messages, checked agents",
+    ] {
         assert!(
             rows.contains(&expected.to_owned()),
             "{expected:?} in {rows:#?}"

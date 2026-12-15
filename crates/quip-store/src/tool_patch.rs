@@ -1,6 +1,6 @@
-//! The patch an `edit` call displayed, for clients that draw its diff. The
-//! lookup reads a few fields of one record; the call's arguments and the rest
-//! of its output never leave the journal.
+//! The patch an `edit` or `write` call saved, for clients that draw its diff. The
+//! lookup reads a few fields of one record. Older creations can supply the
+//! added lines from the saved content. Never inspect the current file.
 
 use crate::*;
 use rusqlite::types::ValueRef;
@@ -9,7 +9,8 @@ use serde_json::Value;
 use std::io::{BufReader, Read};
 
 const PATCH: &str = "SELECT record ->> '$.name',
-        record ->> '$.outcome.is_error',
+        state = 'settled' AND json_type(record, '$.outcome.is_error') = 'false'
+            AND COALESCE(record ->> '$.outcome.structured_content.outcome_unknown', 0) = 0,
         json_type(record, '$.outcome.structured_content.patch'),
         record ->> '$.outcome.structured_content.patch',
         record -> '$.outcome.structured_content.details_blob',
@@ -18,17 +19,27 @@ const PATCH: &str = "SELECT record ->> '$.name',
            FROM json_each(record, '$.outcome.content')
           WHERE value ->> '$.type' = 'resource'
           LIMIT 1),
-        record -> '$.outcome.structured_content.display'
+        record -> '$.outcome.structured_content.display',
+        CASE WHEN record ->> '$.name' = 'write'
+                  AND record ->> '$.outcome.structured_content.display.created' = 1
+                  AND json_type(record, '$.outcome.structured_content.patch') IS NULL
+                  AND json_type(record, '$.outcome.structured_content.details_blob') IS NULL
+                  AND json_type(record, '$.arguments.content') = 'text'
+             THEN substr(CAST(record ->> '$.arguments.content' AS BLOB), 1, ?2 + 1) END
    FROM tools WHERE id = ?1";
 
 /// Structured content moved to a blob larger than this is not read for its
 /// patch. An edit's is its patch, at most 50 KiB, and a few small facts.
 const MAX_MOVED_DETAILS_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Where an `edit` call's displayed patch is kept.
+// The default native tool preview limits. Read one extra byte to detect a cut.
+const CREATION_BYTES: usize = 50 * 1024;
+const CREATION_LINES: usize = 2_000;
+
+/// Where a file change's displayed patch is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PatchSource {
-    /// Not an edit, a failed one, one not settled, or one without a patch.
+    /// No patch was recorded for this call.
     None,
     /// In the journal record.
     Inline(String),
@@ -37,7 +48,7 @@ pub enum PatchSource {
     Moved(BlobRef),
 }
 
-/// What the journal records about an `edit` call's patch.
+/// What the journal records about a file change's patch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolPatchRecord {
     pub source: PatchSource,
@@ -62,24 +73,32 @@ pub struct ToolPatchText {
 }
 
 impl Store {
-    /// Where the patch of the invocation `id` is kept. Only a settled `edit`
-    /// that did not fail has one.
+    /// Where the patch of the invocation `id` is kept. Only a successful
+    /// file change can have one.
     pub fn tool_patch(&self, id: ToolInvocationId) -> Result<ToolPatchRecord> {
         let found = self
             .connection
-            .query_row(PATCH, [id.to_string()], |row| {
-                let name: Option<String> = row.get(0)?;
-                let failed = matches!(row.get_ref(1)?, ValueRef::Integer(value) if value != 0);
-                let kind: Option<String> = row.get(2)?;
-                let inline: Option<String> = row.get(3)?;
-                let moved: Option<String> = row.get(4)?;
-                let truncated = matches!(row.get_ref(5)?, ValueRef::Integer(1));
-                let full: Option<String> = row.get(6)?;
-                let display: Option<String> = row.get(7)?;
-                Ok((name, failed, kind, inline, moved, truncated, full, display))
-            })
+            .query_row(
+                PATCH,
+                rusqlite::params![id.to_string(), CREATION_BYTES as i64],
+                |row| {
+                    let name: Option<String> = row.get(0)?;
+                    let failed = !matches!(row.get_ref(1)?, ValueRef::Integer(1));
+                    let kind: Option<String> = row.get(2)?;
+                    let inline: Option<String> = row.get(3)?;
+                    let moved: Option<String> = row.get(4)?;
+                    let truncated = matches!(row.get_ref(5)?, ValueRef::Integer(1));
+                    let full: Option<String> = row.get(6)?;
+                    let display: Option<String> = row.get(7)?;
+                    let created: Option<Vec<u8>> = row.get(8)?;
+                    Ok((
+                        name, failed, kind, inline, moved, truncated, full, display, created,
+                    ))
+                },
+            )
             .optional()?;
-        let Some((name, failed, kind, inline, moved, truncated, full, display)) = found else {
+        let Some((name, failed, kind, inline, moved, truncated, full, display, created)) = found
+        else {
             return Err(StoreError::NotFound {
                 kind: "tool invocation",
                 id: id.to_string(),
@@ -91,21 +110,32 @@ impl Store {
             full: None,
             display: None,
         };
-        if name.as_deref() != Some("edit") || failed {
+        if !matches!(name.as_deref(), Some("edit" | "write")) || failed {
             return Ok(none);
         }
         let reference = |text: Option<String>| {
             text.and_then(|text| serde_json::from_str::<BlobRef>(&text).ok())
         };
+        let display = display
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(Value::is_object)
+            .map(|value| ToolDisplay::from_value(&value));
+        if let Some(created) = created
+            && display.is_some_and(|facts| facts.created == Some(true))
+        {
+            let (patch, truncated) = creation_patch(&created);
+            return Ok(ToolPatchRecord {
+                source: PatchSource::Inline(patch),
+                truncated,
+                full: None,
+                display,
+            });
+        }
         let source = match (kind.as_deref(), inline, reference(moved)) {
             (Some("text"), Some(patch), _) => PatchSource::Inline(patch),
             (_, _, Some(blob)) => PatchSource::Moved(blob),
             _ => return Ok(none),
         };
-        let display = display
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .filter(Value::is_object)
-            .map(|value| ToolDisplay::from_value(&value));
         Ok(ToolPatchRecord {
             source,
             truncated,
@@ -113,6 +143,23 @@ impl Store {
             display,
         })
     }
+}
+
+/// A single addition hunk from a historical creation. The transcript already
+/// has the title, so the projection needs neither a filename nor a path lookup.
+fn creation_patch(bytes: &[u8]) -> (String, bool) {
+    let prefix = &bytes[..bytes.len().min(CREATION_BYTES)];
+    let text = std::str::from_utf8(prefix)
+        .unwrap_or_else(|error| std::str::from_utf8(&prefix[..error.valid_up_to()]).unwrap());
+    let lines = text.lines().take(CREATION_LINES).count();
+    let cut = bytes.len() > text.len() || text.lines().nth(CREATION_LINES).is_some();
+    let mut patch = format!("@@ -0,0 +1,{lines} @@\n");
+    for line in text.lines().take(lines) {
+        patch.push('+');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    (patch, cut)
 }
 
 impl ToolPatchRecord {
@@ -197,13 +244,27 @@ mod tests {
     }
 
     #[test]
+    fn a_historical_creation_is_bounded_by_lines_and_whole_characters() {
+        let mut bytes = vec![b'x'; CREATION_BYTES - 1];
+        bytes.extend("ß".as_bytes());
+        let (patch, cut) = creation_patch(&bytes);
+        assert!(cut);
+        assert!(patch.ends_with("xx\n") && !patch.contains('�'));
+        let (patch, cut) = creation_patch("a\n".repeat(CREATION_LINES + 1).as_bytes());
+        assert!(cut);
+        assert_eq!(patch.lines().count(), CREATION_LINES + 1);
+    }
+
+    #[test]
     fn each_lookup_reads_one_record_by_its_key() {
         let store = Store::in_memory().unwrap();
         let plan = store
             .connection
             .prepare(&format!("EXPLAIN QUERY PLAN {PATCH}"))
             .unwrap()
-            .query_map([""], |row| row.get::<_, String>(3))
+            .query_map(rusqlite::params!["", CREATION_BYTES as i64], |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();

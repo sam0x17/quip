@@ -15,6 +15,8 @@ pub mod journal;
 pub mod ledger;
 pub mod mcp;
 pub mod oracle;
+#[cfg(feature = "tools")]
+pub mod pid;
 pub mod process;
 #[cfg(feature = "process-daemon")]
 pub mod process_daemon;

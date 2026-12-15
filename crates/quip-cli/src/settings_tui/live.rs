@@ -6,6 +6,7 @@
 //! a busy daemon refuses.
 
 use super::{EditSession, current_profile, deferred, draft, settings_applied};
+use crate::model_cli::Platform;
 use quip_runtime::{
     ApplyClass, Settings, SettingsSnapshot, SettingsStamp,
     settings::{
@@ -54,7 +55,7 @@ impl From<&str> for Unapplied {
 }
 
 /// Added to the message of a save that changes the default model on
-/// managed oMLX: the daemon reads the installed models again when it does
+/// a managed engine. The daemon reads the installed models again when it does
 /// not list the new one yet, and may start an engine generation that serves
 /// it, while the turns that wait for it say so.
 const DEFAULT_MODEL_SAVED: &str = " A chat without a model of its own moves to the new default \
@@ -103,14 +104,12 @@ impl EditSession {
                 matches!(change.path.split('.').next(), Some("context" | "thinking"))
                     || change.path == "execution.model"
             });
-        // Only `next_daemon_start` leaves wait for the rest, and the prompt
-        // and skills unless the daemon reads them at each turn. Managed oMLX
-        // runs only on Apple silicon, so elsewhere its default model goes to
-        // the rest too, which refuses the engine.
+        // A default for a backend unsupported by this host still goes
+        // through activation, which refuses the engine.
         let foreign_model = |change: &SettingsChange| {
-            !cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                && change.path == "execution.model"
+            change.path == "execution.model"
                 && change.class == ApplyClass::NextTurn
+                && Platform::managed(&candidate.execution) != Platform::current()
         };
         let live =
             |change: &SettingsChange| applies_live(change, reads_turn) && !foreign_model(change);

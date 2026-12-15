@@ -349,7 +349,7 @@ impl ServiceManager {
         }
     }
 
-    async fn verify_legacy_restore(
+    pub(super) async fn verify_legacy_restore(
         &self,
         layout: &Layout,
         snapshot: &LegacySnapshot,
@@ -528,8 +528,23 @@ fn address() -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT.get())
 }
 
+#[cfg(test)]
+pub(super) use registration::tests::setup_fixture;
+
+// Let an isolated cutover fixture check an ephemeral port without competing
+// with another test (or an actual instance) for the legacy listener.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_PORT: u16;
+}
+
 fn port_is_free() -> ServiceResult<bool> {
-    match TcpListener::bind(address()) {
+    let endpoint = address();
+    #[cfg(test)]
+    let endpoint = TEST_PORT
+        .try_with(|port| SocketAddrV4::new(*endpoint.ip(), *port))
+        .unwrap_or(endpoint);
+    match TcpListener::bind(endpoint) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(false),
         Err(error) => Err(error.into()),

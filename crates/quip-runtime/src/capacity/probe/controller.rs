@@ -651,6 +651,11 @@ impl<H: ProbeHost> ProbeController<H> {
                 .await;
         }
 
+        if let Err(error) = measurement.save_rows(&self.state_dir, &receipt) {
+            return self
+                .finish(run, ProbePhase::Failed, outcome.record(error))
+                .await;
+        }
         let applied = self
             .apply(run, request, receipt, replaced_facts, outcome)
             .await;

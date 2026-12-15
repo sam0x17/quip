@@ -341,7 +341,7 @@ pub(super) fn lower_bound_mib(weights: WeightPlacement, split: Option<&SplitLoad
 }
 
 pub(super) struct Loader {
-    router: Router,
+    pub(super) router: Router,
     /// The router's process ID; its only child is the model's worker.
     router_pid: u32,
     context_tokens: u32,

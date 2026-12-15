@@ -27,6 +27,7 @@ pub(crate) struct CapacityView {
     pub(crate) target: CapacityTarget,
     pub(crate) lookup: ReceiptLookup,
     pub(crate) capacity: ContextCapacity,
+    pub(crate) rows: Option<Result<u8, &'static str>>,
     /// What changed since a stale receipt was measured, with GPU UUIDs cut
     /// to their last four characters.
     pub(crate) changes: Vec<Change>,
@@ -148,10 +149,23 @@ impl CapacityView {
             state: state.to_owned(),
             config: config.to_owned(),
         };
-        let target = CapacityTarget::for_installation(settings, &paths)?;
+        let mut target = CapacityTarget::for_installation(settings, &paths)?;
         let current = host_facts();
         let earlier = validations::resolve(state, &target, &current, target.lookup(state));
-        let lookup = earlier.lookup.clone();
+        let mut lookup = earlier.lookup.clone();
+        let rows = target
+            .mac_rows(settings, state, config, &lookup)
+            .map(|result| {
+                result.map(|(count, receipt)| {
+                    target.profile = receipt.profile.clone();
+                    target.configured = receipt.context_tokens;
+                    target.fallback = receipt.context_tokens;
+                    target.automatic = false;
+                    target.instances = InstancePolicy::Pinned(1);
+                    lookup = ReceiptLookup::Matched(receipt);
+                    count
+                })
+            });
         let mut unreadable = Vec::new();
         let mut note = |what: &str, error: std::io::Error| {
             unreadable.push(format!("{what}: {error}"));
@@ -180,7 +194,7 @@ impl CapacityView {
             }
             _ => Vec::new(),
         };
-        Some(Self::from_parts(
+        let mut view = Self::from_parts(
             target,
             lookup,
             Parts {
@@ -194,7 +208,9 @@ impl CapacityView {
                 unreadable,
                 floor: earlier.floor,
             },
-        ))
+        );
+        view.rows = rows;
+        Some(view)
     }
 
     pub(crate) fn from_parts(target: CapacityTarget, lookup: ReceiptLookup, parts: Parts) -> Self {
@@ -229,6 +245,7 @@ impl CapacityView {
             target,
             lookup,
             capacity,
+            rows: None,
             changes: parts.changes,
             pins: parts.pins,
             recommended_instances,

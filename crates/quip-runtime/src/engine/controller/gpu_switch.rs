@@ -173,9 +173,29 @@ impl GpuSwitch {
         let mut state = self.state();
         state.ordinary = engine.launched_on.clone();
         state.revision += 1;
-        state.clear();
+        // Restoring the current GPUs does not consume a different saved
+        // edit, including an edit that arrived during the inventory drain.
+        if !matches!((&state.ordinary, &state.pending),
+            (Some(launched), Some(pending)) if launched.choice != pending.choice)
+        {
+            state.clear();
+        }
         drop(state);
         self.wake();
+    }
+
+    /// Removing the original primary changes the model a rollback
+    /// must restore. Keep the user's current and pending GPU choices.
+    pub(super) fn replace_primary(&self, profile: &Option<String>, limit: u64) {
+        let mut state = self.state();
+        if let Some(ordinary) = &mut state.ordinary {
+            ordinary.profile.clone_from(profile);
+            ordinary.limit = Some(limit);
+            ordinary.probe_receipt = None;
+            state.revision += 1;
+            drop(state);
+            self.wake();
+        }
     }
 
     pub(super) fn stopped(&self) {
@@ -522,7 +542,8 @@ impl Managed {
         let previous = routes.gpus.state().ordinary.clone();
         let plan = self.plan.clone();
         let (EnginePlan::Llama(plan), Some(previous)) = (plan.as_ref(), previous) else {
-            self.relaunch(paths).await?;
+            let served = routes.served_ids();
+            self.relaunch_serving(paths, Some(&served), None).await?;
             return Ok(SwapEnd::WindowChanged);
         };
         if self.preempt_gpu_launch().await? {
@@ -537,24 +558,18 @@ impl Managed {
                 state.switching = Some(requested.labels.clone());
             }
         }
-        let result = plan.start_on(paths, false, Some(requested)).await;
+        let served = routes.served_ids();
+        let result = plan
+            .start_selected(paths, false, Some(requested), Some(&served))
+            .await;
         let error = match result {
             Ok((config, engine)) => {
                 self.process = Some(ManagedEngine::Llama(Box::new(engine)));
                 if self.preempt_gpu_launch().await? {
                     return Ok(SwapEnd::Stopped);
                 }
-                let hold = if target.is_none() {
-                    let mut state = routes.gpus.state();
-                    Some((state.pending.take(), state.error.take()))
-                } else {
-                    None
-                };
-                self.publish(paths, config);
-                if let Some((pending, error)) = hold {
-                    let mut state = routes.gpus.state();
-                    state.pending = pending;
-                    state.error = error;
+                self.publish_generation(paths, config, true);
+                if target.is_none() {
                     return Ok(SwapEnd::WindowChanged);
                 }
                 eprintln!(
@@ -586,13 +601,16 @@ impl Managed {
             return Err(state_error(message));
         };
         routes.gpus.state().switching = Some(previous.labels.clone());
-        match plan.start_on(paths, false, Some(&previous)).await {
+        match plan
+            .start_selected(paths, false, Some(&previous), Some(&served))
+            .await
+        {
             Ok((config, engine)) => {
                 self.process = Some(ManagedEngine::Llama(Box::new(engine)));
                 if self.preempt_gpu_launch().await? {
                     return Ok(SwapEnd::Stopped);
                 }
-                self.publish(paths, config);
+                self.publish_generation(paths, config, true);
                 let message = format!(
                     "Could not switch GPUs. {error}. The engine runs on {} again.",
                     previous.labels.join(" and ")
@@ -762,6 +780,28 @@ mod tests {
         );
         assert!(!state.needs_read(&same));
         assert!(state.next(true).is_none());
+    }
+
+    #[test]
+    fn a_new_primary_keeps_the_pending_gpu_edit_and_updates_rollback() {
+        let switch = GpuSwitch::default();
+        let mut original = LaunchedGpus::selected(&inventory(&GpuChoice::All));
+        original.probe_receipt = Some("previous receipt".into());
+        original.limit = Some(32_768);
+        original.profile = Some("previous profile".into());
+        let used = original.used.clone();
+        switch.state().ordinary = Some(original);
+        let target = GpuChoice::listed([FIRST]);
+        switch
+            .state()
+            .observed(target.clone(), Some(&inventory(&target)));
+        switch.replace_primary(&Some("current profile".into()), 131_072);
+        let restored = switch.ordinary().unwrap();
+        assert_eq!(restored.used, used);
+        assert_eq!(restored.limit, Some(131_072));
+        assert_eq!(restored.profile.as_deref(), Some("current profile"));
+        assert!(restored.probe_receipt.is_none());
+        assert_eq!(switch.state().ready().unwrap().choice, target);
     }
 
     #[tokio::test]

@@ -862,6 +862,7 @@ mod tests {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            attempt_started_at: None,
             model_retry: None,
             final_response: None,
         };

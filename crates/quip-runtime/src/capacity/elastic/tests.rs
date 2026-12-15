@@ -202,6 +202,14 @@ async fn a_separately_validated_full_window_keeps_the_normal_plan_and_admits_one
     let pins = CapacityPlanSettings::default();
     let choice = select(&profile, &plans, &pins, None);
     assert_eq!(choice.recommended.unwrap().plan(), &resident);
+    let rows = select(
+        &profile,
+        &plans,
+        &CapacityPlanSettings::rows(8, 65_536),
+        None,
+    );
+    assert!(rows.recommended.is_none());
+    assert_eq!(rows.full_context.unwrap().plan(), &ssd);
     let full = choice.full_context.unwrap();
     assert_eq!(full.plan(), &ssd);
     let domain = Ledger::new(full.evaluation().admission.clone()).unwrap();

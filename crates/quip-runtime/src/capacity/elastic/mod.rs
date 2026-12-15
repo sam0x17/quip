@@ -11,6 +11,8 @@ use quip_types::FULL_CONTEXT_TOKENS;
 use serde::{Deserialize, Serialize};
 
 mod choice;
+pub(crate) mod rows_check;
+mod settings;
 pub use choice::{Basis, Candidate, FullContextCheck, Measurements, Selection, select};
 
 const MIB: u64 = 1 << 20;
@@ -81,6 +83,9 @@ pub struct CapacityPlan {
 #[serde(default, deny_unknown_fields)]
 pub struct CapacityPlanSettings {
     pub copies: Vec<CopySettings>,
+    /// A fixed window for every chat on the selected Mac copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
     pub sub_agents: Option<u8>,
 }
 
@@ -99,7 +104,10 @@ pub struct CopySettings {
 
 impl CapacityPlanSettings {
     fn matches(&self, plan: &CapacityPlan) -> bool {
-        if self.sub_agents.is_some() && self.sub_agents != plan.sub_agents {
+        // A fixed window needs an exact rows check, outside Automatic.
+        if self.window_tokens.is_some()
+            || (self.sub_agents.is_some() && self.sub_agents != plan.sub_agents)
+        {
             return false;
         }
         self.copies.is_empty()

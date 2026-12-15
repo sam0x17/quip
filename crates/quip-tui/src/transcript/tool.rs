@@ -25,13 +25,13 @@ const FAILED: &str = "Diff unavailable: the daemon could not send it";
 pub(super) struct BoxState {
     /// The expanded level rather than the collapsed one.
     pub(super) expanded: bool,
-    /// What a settled edit's box shows below its title.
+    /// The saved diff of a settled edit or write.
     pub(super) diff: Option<EditDiff>,
     /// The call's outcome is unknown and the chat is ephemeral, which
     /// changes how the box says to settle it.
     pub(super) ephemeral: bool,
-    /// The single call's row the box was opened from. A click on the box at
-    /// its last level returns to that row (design 3.1).
+    /// The single call or grouped edits this box can fold back into. A
+    /// click at the last level returns to that row (design 3.1).
     pub(super) row: Option<Item>,
 }
 
@@ -58,6 +58,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     } = *view;
     let failed = view.failed();
     let unknown = view.unknown();
+    let write_diff = name == "write" && diff.is_some() && result.is_some() && !failed && !unknown;
     let base = match (result, failed || unknown) {
         (_, true) => rows.theme.tool_error,
         (None, false) => rows.theme.tool_pending,
@@ -74,7 +75,22 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     } else {
         (call.detail.clone(), call.range.clone())
     };
-    let mut title = vec![Span::styled(title_name, rows.theme.tool_title)];
+    // Only a settled change opened from a compact row can fold back
+    // to it. Keep the marker outside the linked filename.
+    let heading = if row.is_some()
+        && call.id.is_some()
+        && result.is_some()
+        && !failed
+        && matches!(name, "edit" | "write")
+    {
+        Span::styled(
+            format!("{}{name}", super::compact::disclosure(true, width)),
+            rows.theme.tool_title,
+        )
+    } else {
+        Span::styled(title_name, rows.theme.tool_title)
+    };
+    let mut title = vec![heading];
     // The path a file tool names links to the file.
     let mut links = Vec::new();
     if !detail.is_empty() {
@@ -125,17 +141,17 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                 rows.theme.tool_output,
             );
         }
-    } else if name == "write" && !args.is_empty() {
+    } else if name == "write" && !write_diff && !args.is_empty() {
         rows.blank(base);
         render_write_body(rows, width, args, expanded, base);
-    } else if expanded && call.detail.is_empty() && !args.is_empty() {
+    } else if expanded && !write_diff && call.detail.is_empty() && !args.is_empty() {
         rows.blank(base);
         rows.padded(args, width, rows.theme.tool_output, base, false);
     }
     let edited = name == "edit" && result.is_some() && !failed;
     if agent && !failed {
         // Its result is in the body above.
-    } else if edited {
+    } else if edited || write_diff {
         if let Some(diff) = diff {
             rows.blank(base);
             let dim = crate::palette::role("dim");
@@ -206,7 +222,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         // no output to expand, so their boxes return to their rows at once.
         let closes = row
             .clone()
-            .filter(|_| expanded || name == "edit" || result.is_none());
+            .filter(|_| expanded || name == "edit" || write_diff || result.is_none());
         rows.closing_region(
             start + 2..rows.pushed - 1,
             true,

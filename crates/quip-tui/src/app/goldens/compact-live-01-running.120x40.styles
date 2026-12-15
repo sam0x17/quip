@@ -1,7 +1,7 @@
 cursor hidden
-2 1..29 fg=#9d9d9d
-2 29..31 fg=#9d9d9d bold
-2 31..38 fg=#9d9d9d
+2 1..33 fg=#9d9d9d
+2 33..35 fg=#9d9d9d bold
+2 35..42 fg=#9d9d9d
 6 1..72 fg=#9d9d9d
 6 72..74 fg=#9d9d9d bold
 6 74..87 fg=#9d9d9d
@@ -37,7 +37,7 @@ cursor hidden
 31 1..2 fg=#e45be2
 31 2..38 fg=#9d9d9d
 33 1..2 fg=#e45be2
-33 3..32 fg=#9d9d9d
+33 3..34 fg=#9d9d9d
 35 0..120 fg=#d51dd4
 36 0..1 reversed
 37 0..120 fg=#d51dd4

@@ -126,6 +126,7 @@ impl Keymap {
         )
         .unwrap();
         for action in [
+            AppEditQueued,
             AppSessionNew,
             AppSessionTree,
             AppSessionFork,

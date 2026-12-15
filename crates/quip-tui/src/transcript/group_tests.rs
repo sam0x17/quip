@@ -252,7 +252,7 @@ fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
             "",
             " I'll look around the project first.",
             "",
-            " Ran 1 command, read 2 files",
+            " [+] Ran 1 command, read 2 files",
             "",
             " Thinking...",
             "",
@@ -263,11 +263,11 @@ fn a_compact_turn_draws_each_call_as_one_row_with_its_facts() {
             "",
             " Two bugs: mean uses floor division and round_money truncates. Fixing both.",
             "",
-            " Edited src/calc.py (+6 -4)",
+            " [+] Edited src/calc.py (+6 -4)",
             "",
             " Adding edge-case tests.",
             "",
-            " Created tests/test_edge.py (32 lines)",
+            " [+] Created tests/test_edge.py (32 lines)",
             "",
             " Re-running the suite.",
             "",
@@ -364,7 +364,7 @@ fn hidden_thinking_inside_a_folded_run_draws_no_row() {
         shown(&mut transcript, 80, "Look around."),
         [
             " Look around.",
-            " Read 1 file, ran 1 command",
+            " [+] Read 1 file, ran 1 command",
             " Thinking...",
             " Done."
         ]
@@ -403,7 +403,7 @@ fn with_changes_off_edits_and_writes_are_full_boxes_and_other_calls_stay_rows() 
         rows.contains(&" write tests/test_edge.py".into()),
         "{rows:#?}"
     );
-    assert!(rows.contains(&" Ran 1 command, read 2 files".into()));
+    assert!(rows.contains(&" [+] Ran 1 command, read 2 files".into()));
     assert!(
         !rows
             .iter()
@@ -478,7 +478,7 @@ fn failed_commands_fold_with_their_exit_and_last_line_unless_shell_is_off() {
         shown(&mut transcript, 100, "Searching."),
         [
             " Searching.",
-            " Ran 2 commands, read 1 file · 2 failed",
+            " [+] Ran 2 commands, read 1 file · 2 failed",
             "   ⎿  rg TODO src · exit 1",
             "   ⎿  cargo build · exit 101 · 2 lines · error[E0425]: cannot find value",
         ]
@@ -621,7 +621,7 @@ fn the_failure_line_is_the_last_output_line_or_left_out() {
             " Ran cargo test (4001 lines) · exit 1",
             "   ⎿  exit 1",
             " Next.",
-            " Ran 4 commands · 4 failed",
+            " [+] Ran 4 commands · 4 failed",
             "   ⎿  make check · exit 1 · 2 lines · 2 problems",
             "   ⎿  make lint · exit 1",
             "   ⎿  make docs · exit 1 · 500 lines · docs: 3 warnings",
@@ -650,9 +650,9 @@ fn rows_without_facts_leave_out_counts_and_unknown_exits_stay_boxes() {
     let mut transcript = chat.transcript(Appearance::default());
     let rows = text(&mut transcript, 120);
     for row in [
-        " Ran 1 command, read 2 files",
-        " Edited src/calc.py",
-        " Wrote tests/test_edge.py",
+        " [+] Ran 1 command, read 2 files",
+        " [+] Edited src/calc.py",
+        " [+] Wrote tests/test_edge.py",
         " Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py",
         " $ python3 tests/run_tests.py",
     ] {
@@ -711,7 +711,7 @@ fn a_command_moved_to_the_background_has_a_row_naming_its_job() {
         [
             " Read src/lib.rs",
             " Moved cargo build to the background (job 3c4d5e6f)",
-            " Ran 1 command, read 1 file",
+            " [+] Ran 1 command, read 1 file",
             " Moved a command to the background (job 3c4d5e6f)",
         ]
     );
@@ -1129,16 +1129,16 @@ fn edits_of_one_path_merge_reads_count_paths_and_notices_end_runs() {
         shown(&mut transcript, 80, "Edit."),
         [
             " Edit.",
-            " Edited src/calc.py (+9 -5, 2 edits)",
-            " Edited src/util.py (+1 -0)",
-            " Read 2 files",
+            " [+] Edited src/calc.py (+9 -5, 2 edits)",
+            " [+] Edited src/util.py (+1 -0)",
+            " [+] Read 2 files",
         ]
     );
     // Rows have no blank rows between them.
     let rows = text(&mut transcript, 80);
     let first = rows.iter().position(|row| row.contains("Edited")).unwrap();
-    assert_eq!(rows[first + 1], " Edited src/util.py (+1 -0)");
-    assert_eq!(rows[first + 2], " Read 2 files");
+    assert_eq!(rows[first + 1], " [+] Edited src/util.py (+1 -0)");
+    assert_eq!(rows[first + 2], " [+] Read 2 files");
 
     // A notice anchored after the second read splits the run.
     let mut chat = Chat::default();
@@ -1230,19 +1230,22 @@ fn change_rows_without_a_target_name_the_path_or_count_the_file() {
     assert!(bare > 1 && bare < 20, "{bare} calls without a path");
     let rows = shown(&mut transcript, 200, "Many.");
     assert!(
-        rows[1..].iter().all(|row| row.starts_with(" Edited ")
-            || row.starts_with(" Wrote ")
+        rows[1..].iter().all(|row| row.starts_with(" [+] Edited ")
+            || row.starts_with(" [+] Wrote ")
             || row.contains("[Preview truncated")),
         "{rows:#?}"
     );
     let counted = rows
         .iter()
-        .filter(|row| *row == " Edited 1 file (+1 -1)")
+        .filter(|row| *row == " [+] Edited 1 file (+1 -1)")
         .count();
     assert_eq!(counted, bare, "{rows:#?}");
-    assert!(rows.contains(&" Edited 1 file (+2 -0)".into()), "{rows:#?}");
     assert!(
-        rows.contains(&" Wrote 1 file (2 lines)".into()),
+        rows.contains(&" [+] Edited 1 file (+2 -0)".into()),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&" [+] Wrote 1 file (2 lines)".into()),
         "{rows:#?}"
     );
 
@@ -1255,7 +1258,7 @@ fn change_rows_without_a_target_name_the_path_or_count_the_file() {
     let named = 20 - bare;
     assert!(
         shown(&mut transcript, 200, "Many.").contains(&format!(
-            " Edited {path} (+{named} -{named}, {named} edits)"
+            " [+] Edited {path} (+{named} -{named}, {named} edits)"
         )),
         "{:#?}",
         shown(&mut transcript, 200, "Many.")
@@ -1288,7 +1291,7 @@ fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     let rows = shown(&mut transcript, 120, "I'll look around");
     let at = |row: &str| rows.iter().position(|shown| shown == row);
     // The group keeps its row as a header over its calls' boxes.
-    let header = at(" Ran 1 command, read 2 files").expect("the group's header");
+    let header = at(" [-] Ran 1 command, read 2 files").expect("the group's header");
     assert_eq!(rows[header + 1], " $ ls -la");
     assert_eq!(rows[header + 2..header + 5], [" total 8", " src", " tests"]);
     // Reads show their header and not the file.
@@ -1299,12 +1302,12 @@ fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     assert!(at(" $ python3 tests/run_tests.py").is_some());
     assert!(at(" [001] check 1").is_some() && at(" 56 checks, 4 failed").is_some());
     // The edit and write are full boxes; the write shows every line.
-    assert!(at(" edit src/calc.py").is_some() && at(" write tests/test_edge.py").is_some());
-    assert!(at(" Ran 1 command, read 2 files").is_some());
+    assert!(at(" [-] edit src/calc.py").is_some() && at(" [-] write tests/test_edge.py").is_some());
+    assert!(at(" [-] Ran 1 command, read 2 files").is_some());
     assert!(
         !rows
             .iter()
-            .any(|row| row.starts_with(" Edited") || row.starts_with(" Created"))
+            .any(|row| row.starts_with(" [+] Edited") || row.starts_with(" [+] Created"))
     );
     assert_eq!(transcript.edits(), ["c5"]);
     transcript.set_visibility(false, false);
@@ -1444,7 +1447,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     assert_eq!(
         rows[..6],
         [
-            " Ran 1 command, read 2 files",
+            " [-] Ran 1 command, read 2 files",
             " $ ls -la",
             " total 8",
             " src",
@@ -1487,7 +1490,7 @@ fn a_click_shows_one_more_level_of_a_row() {
 
     // An edit's row and its diff box toggle.
     click(&mut transcript, 120, "Edited src/calc.py");
-    assert!(text(&mut transcript, 120).contains(&" edit src/calc.py".into()));
+    assert!(text(&mut transcript, 120).contains(&" [-] edit src/calc.py".into()));
     assert_eq!(transcript.edits(), ["c5"]);
     click(&mut transcript, 120, "edit src/calc.py");
     assert_eq!(text(&mut transcript, 120), compact);
@@ -1520,6 +1523,81 @@ fn a_click_shows_one_more_level_of_a_row() {
     );
 }
 
+#[test]
+fn file_writes_open_fully_and_return_to_their_compact_row() {
+    let content = (1..=20)
+        .map(|n| format!("source {n}\n"))
+        .collect::<String>();
+    for (created, has_patch, verb) in [(true, true, "Created"), (false, false, "Wrote")] {
+        let mut chat = Chat::default();
+        chat.user("Save.")
+            .assistant(vec![call(
+                "w",
+                "write",
+                serde_json::json!({
+                    "path": "file.txt", "content": content
+                }),
+            )])
+            .result("w", "ok", false)
+            .fact(ToolSummary {
+                created: Some(created),
+                has_patch,
+                ..summary("w", "write")
+            });
+        let mut transcript = chat.transcript(Appearance::default());
+        let folded = text(&mut transcript, 80);
+        let label = format!("[+] {verb} file.txt");
+        click(&mut transcript, 80, &label);
+        if has_patch {
+            assert_eq!(transcript.edits(), ["w"]);
+            let diff = DiffView::new("@@ -1 +1 @@\n-old\n+saved\n", false, None, None);
+            transcript.set_diffs(HashMap::from([(
+                "w".into(),
+                EditDiff::Ready(Arc::new(diff)),
+            )]));
+        }
+        let body = text(&mut transcript, 80);
+        let expected = if has_patch { "saved" } else { "source 20" };
+        assert!(body.iter().any(|row| row.contains(expected)), "{body:#?}");
+        click(&mut transcript, 80, "[-] write file.txt");
+        assert_eq!(text(&mut transcript, 80), folded);
+        assert!(transcript.edits().is_empty());
+        let mut full = chat.transcript(Appearance::full());
+        assert!(
+            !text(&mut full, 80)
+                .iter()
+                .any(|row| row.contains("[+]") || row.contains("[-]"))
+        );
+    }
+}
+
+#[test]
+fn consecutive_edits_toggle_together_and_release_both_diffs() {
+    let mut chat = Chat::default();
+    chat.user("Fix.");
+    for id in ["first", "second"] {
+        chat.assistant(vec![call(id, "edit", serde_json::json!({"path": "a.rs"}))])
+            .result(id, "ok", false);
+    }
+    let mut transcript = chat.transcript(Appearance::default());
+    let folded = text(&mut transcript, 80);
+    click(&mut transcript, 80, "[+] Edited a.rs (2 edits)");
+    assert_eq!(transcript.edits(), ["second", "first"]);
+    click(&mut transcript, 80, "[-] Edited a.rs (2 edits)");
+    assert_eq!(text(&mut transcript, 80), folded);
+    assert!(transcript.edits().is_empty());
+    // A click inside the group or activating its focused box also
+    // collapses the whole group.
+    click(&mut transcript, 80, "[+] Edited a.rs (2 edits)");
+    click(&mut transcript, 80, "[-] edit a.rs");
+    assert_eq!(text(&mut transcript, 80), folded);
+    click(&mut transcript, 80, "[+] Edited a.rs (2 edits)");
+    text(&mut transcript, 80);
+    assert!(transcript.toggle(&Item::Tool("second".into())));
+    assert_eq!(text(&mut transcript, 80), folded);
+    assert!(transcript.edits().is_empty());
+}
+
 /// Opening a group shows the hidden thinking it absorbed, between the boxes,
 /// as each message is drawn; closing it absorbs the thinking again.
 #[test]
@@ -1535,14 +1613,14 @@ fn an_open_group_shows_the_thinking_it_absorbed() {
     let closed = shown(&mut transcript, 80, "Look around.");
     assert_eq!(
         closed,
-        [" Look around.", " Read 1 file, ran 1 command", " Done."]
+        [" Look around.", " [+] Read 1 file, ran 1 command", " Done."]
     );
     click(&mut transcript, 80, "Read 1 file, ran 1 command");
     assert_eq!(
         shown(&mut transcript, 80, "Look around."),
         [
             " Look around.",
-            " Read 1 file, ran 1 command",
+            " [-] Read 1 file, ran 1 command",
             " Thinking...",
             " read notes.txt",
             " Thinking...",
@@ -1613,10 +1691,10 @@ fn narrow_rows_drop_parts_in_order_and_never_wrap() {
         assert_eq!(row(&mut transcript, width, "Ran"), ran, "at {width}");
     }
     for (width, edited) in [
-        (60, " Edited src/calculator/rounding.py (+6 -4)"),
-        (30, " Edited src/calculat… (+6 -4)"),
-        (20, " Edited sr… (+6 -4)"),
-        (14, " Edited src/…"),
+        (60, " [+] Edited src/calculator/rounding.py (+6 -4)"),
+        (30, " [+] Edited src/calc… (+6 -4)"),
+        (20, " [+] Edited src/ca…"),
+        (14, " [+] Edited…"),
     ] {
         assert_eq!(row(&mut transcript, width, "Edited"), edited, "at {width}");
     }
@@ -1937,7 +2015,7 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
     transcript.replace(&chat.nodes);
     transcript.set_summaries(&chat.summaries);
     let rows = shown_live(&mut transcript, 80, "Read", Duration::from_secs(13));
-    assert_eq!(rows, [" Read 1 file, ran 1 command"]);
+    assert_eq!(rows, [" [+] Read 1 file, ran 1 command"]);
     assert_eq!(transcript.live_row(), None);
     assert!(transcript.live_calls().is_empty());
 }
@@ -2222,7 +2300,7 @@ fn file_tool_paths_link_to_their_files_where_the_terminal_shows_links() {
         [
             (" Read src/main.rs:3-12".to_owned(), vec![read.clone()]),
             (" Listed .".to_owned(), vec![listed.clone()]),
-            (" Edited ~/notes.md".to_owned(), vec![edited.clone()]),
+            (" [+] Edited ~/notes.md".to_owned(), vec![edited.clone()]),
         ]
     );
     // So does the title of its box.
@@ -2231,7 +2309,7 @@ fn file_tool_paths_link_to_their_files_where_the_terminal_shows_links() {
         [
             (" read src/main.rs:3-12".to_owned(), vec![read]),
             (" ls .".to_owned(), vec![listed.clone()]),
-            (" edit ~/notes.md".to_owned(), vec![edited]),
+            (" [-] edit ~/notes.md".to_owned(), vec![edited]),
         ]
     );
     // A cut path links what is left of it, without the `…`, also when it is cut together with
@@ -2245,8 +2323,8 @@ fn file_tool_paths_link_to_their_files_where_the_terminal_shows_links() {
             ),
             (" Listed .".to_owned(), vec![listed]),
             (
-                " Edited ~/note…".to_owned(),
-                vec![link("~/note", "file:///home/me/notes.md")]
+                " [+] Edited ~/…".to_owned(),
+                vec![link("~/", "file:///home/me/notes.md")]
             ),
         ]
     );

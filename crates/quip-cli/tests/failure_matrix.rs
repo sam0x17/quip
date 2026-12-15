@@ -8,6 +8,8 @@ use std::{
     thread,
 };
 
+#[path = "failure_matrix/agents.rs"]
+mod agents;
 #[path = "failure_matrix/binding.rs"]
 mod binding;
 #[path = "failure_matrix/compaction.rs"]

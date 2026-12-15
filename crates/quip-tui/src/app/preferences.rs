@@ -322,7 +322,7 @@ mod tests {
         attach(&mut app);
         assert_eq!(
             app.status,
-            "Attached. /quit detaches; Esc pauses active work."
+            "Attached. /quit detaches. /pause pauses active work."
         );
     }
 

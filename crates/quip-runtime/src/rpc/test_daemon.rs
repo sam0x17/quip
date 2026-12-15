@@ -195,6 +195,7 @@ impl FakeDaemon {
             pause_requested,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         *self.run.lock().unwrap() = Some(run.clone());
@@ -254,6 +255,7 @@ impl FakeDaemon {
                     pause_requested: false,
                     pause_reason: None,
                     final_response: None,
+                    attempt_started_at: None,
                     model_retry: None,
                 };
                 *current = Some(run.clone());

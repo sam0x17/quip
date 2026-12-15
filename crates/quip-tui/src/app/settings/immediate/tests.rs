@@ -264,7 +264,7 @@ async fn the_terminal_interface_page_lists_its_rows() {
             "Skill commands: true",
             "Editor padding: 0",
             "Autocomplete rows: 5",
-            "Steering mode: one-at-a-time",
+            "Steering mode: all",
             "Follow-up mode: one-at-a-time",
             "Quiet startup: off",
             "Default project trust: Ask",
@@ -289,7 +289,7 @@ async fn the_terminal_interface_page_lists_its_rows() {
             "",
             "   Autocomplete rows           5",
             "",
-            "   Steering mode               one-at-a-time",
+            "   Steering mode               all",
             "",
             "   Follow-up mode              one-at-a-time",
             "",
@@ -440,7 +440,7 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
         modal(&app).preference_note().unwrap(),
         "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once."
     );
-    assert_eq!(value(&app, Setting::SteeringMode), "all");
+    assert_eq!(value(&app, Setting::SteeringMode), "one-at-a-time");
     assert_eq!(value(&app, Setting::FollowUpMode), "one-at-a-time");
     change(&mut app, Setting::FollowUpMode, &actions);
     assert_eq!(
@@ -459,7 +459,7 @@ async fn skills_delivery_and_copy_follow_the_active_shortcuts_and_save_independe
         host.writes(),
         [
             recorded("ui.skill_commands", "true", "false"),
-            recorded("steering_mode", "one-at-a-time", "all"),
+            recorded("steering_mode", "all", "one-at-a-time"),
             recorded("follow_up_mode", "one-at-a-time", "all"),
             recorded("ui.copy_on_select", "true", "false"),
         ]
@@ -550,7 +550,7 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
             "Skill commands: false",
             "Editor padding: 2",
             "Autocomplete rows: 15",
-            "Steering mode: one-at-a-time",
+            "Steering mode: all",
             "Follow-up mode: all",
             "Quiet startup: header only",
             "Default project trust: Never trust",

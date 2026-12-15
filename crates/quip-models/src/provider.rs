@@ -14,7 +14,8 @@ use crate::{
 };
 use bytes::Bytes;
 use reqwest::{Client, Response, Url};
-use std::{collections::VecDeque, fmt, time::Duration};
+use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
 
 /// Local inference bypasses ambient proxies unless the caller opts in.
 #[derive(Clone, Default)]
@@ -130,10 +131,36 @@ impl EndpointConfig {
     }
 }
 
+/// One managed Mac row can serve several requests under a single
+/// admission, including summary chunks, retries and the final answer.
+struct RowStores {
+    writer: Arc<Semaphore>,
+    hold: Duration,
+    pending: Arc<Mutex<bool>>,
+}
+
+impl RowStores {
+    async fn begin(&self) -> Result<OwnedMutexGuard<bool>> {
+        let mut pending = self.pending.clone().lock_owned().await;
+        if *pending {
+            // The preceding stream may still occupy this row. Use the
+            // same writer queue as the final hold at admission release.
+            let _writer = self.writer.acquire().await.map_err(|_| {
+                ModelError::new(ErrorKind::Cancelled, "the Mac cache store queue closed")
+            })?;
+            tokio::time::sleep(self.hold).await;
+        }
+        // Cancellation or a lost response can still leave a store pending.
+        *pending = true;
+        Ok(pending)
+    }
+}
+
 #[derive(Clone)]
 pub struct OpenAiProvider {
     client: Client,
     skip_cache_store: bool,
+    row_stores: Option<Arc<RowStores>>,
     prompt_progress: bool,
     config: EndpointConfig,
     profile: ProviderProfile,
@@ -206,6 +233,7 @@ impl OpenAiProvider {
         Ok(Self {
             client,
             skip_cache_store: false,
+            row_stores: None,
             prompt_progress: false,
             config,
             profile,
@@ -228,6 +256,17 @@ impl OpenAiProvider {
     /// Other OpenAI-compatible Qwen servers may reject this field.
     pub fn with_omlx_thinking_budget(mut self) -> Self {
         self.profile.omlx_thinking_budget = true;
+        self
+    }
+
+    /// Share a single row's store accounting across every clone of this
+    /// route. The caller holds the row until its final store has drained.
+    pub fn with_omlx_row_stores(mut self, writer: Arc<Semaphore>, hold: Duration) -> Self {
+        self.row_stores = Some(Arc::new(RowStores {
+            writer,
+            hold,
+            pending: Arc::default(),
+        }));
         self
     }
 
@@ -438,6 +477,10 @@ impl OpenAiProvider {
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
         }
+        let row = match &self.row_stores {
+            Some(stores) if !self.skip_cache_store => Some(stores.begin().await?),
+            _ => None,
+        };
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
             .map_err(|_| {
@@ -495,6 +538,7 @@ impl OpenAiProvider {
             ));
         }
         Ok(ChatStream {
+            row,
             progress,
             response: Some(response),
             decoder: SseDecoder::new(self.limits.sse_line_bytes, self.limits.sse_event_bytes),
@@ -796,6 +840,7 @@ impl ProgressObserver {
 
 /// A Chat Completions stream.
 pub(crate) struct ChatStream {
+    row: Option<OwnedMutexGuard<bool>>,
     progress: Option<ProgressObserver>,
     response: Option<Response>,
     decoder: SseDecoder,
@@ -860,6 +905,7 @@ impl ChatStream {
 
     fn fail(&mut self, error: ModelError) {
         self.response = None;
+        self.row = None;
         self.chunk = Bytes::new();
         self.pending.clear();
         self.events.clear();
@@ -872,6 +918,7 @@ impl ChatStream {
             Ok(response) => {
                 self.result = Some(response);
                 self.response = None;
+                self.row = None;
                 self.chunk = Bytes::new();
                 self.pending.clear();
                 self.deferred_failure = None;

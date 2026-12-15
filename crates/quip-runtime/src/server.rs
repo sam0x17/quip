@@ -226,6 +226,9 @@ impl Drop for SocketFile {
 /// Configuration captured before the daemon opens admission.
 #[derive(Default)]
 pub struct ServeOptions {
+    /// The foreground daemon's helper implements `__shell-guard` as
+    /// well as `__exec-gate`, including for model commands.
+    pub guard_model_shells: bool,
     pub execution: Option<ExecutionConfig>,
     pub managed_omlx: Option<ManagedOmlxPlan>,
     pub managed_llama: Option<ManagedLlamaPlan>,
@@ -520,7 +523,7 @@ async fn serve_inner(
             execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
             crate::EnvironmentStore::open(&paths.state).ok(),
         );
-        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
+        let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings, options.guard_model_shells)).transpose()?;
         // Inventories list what the supervisor's turns offer.
         let turns = supervisor.as_ref().map(Supervisor::turn_resources);
         if let Some(supervisor) = &mut supervisor {
@@ -1149,6 +1152,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::Execute(_)
                 | ClientAction::StartTurn(_)
                 | ClientAction::ResumeTurn(_)
+                | ClientAction::SteerTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
                 | ClientAction::KillJob { .. }
@@ -1407,6 +1411,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     "lifecycle queue is full or closing",
                 )),
             }
+        } else if let ClientAction::SteerTurn(steering) = &request.action {
+            Ok(ServerResult::SteeringRequested(
+                previews.is_some_and(|previews| previews.steer(steering)),
+            ))
         } else if let ClientAction::GetTurnPreview { run_id, after } = &request.action {
             let fetched = previews.and_then(|previews| previews.fetch(*run_id, after.as_ref()));
             Ok(ServerResult::TurnPreview(fetched.map(|fetched| {
@@ -1861,6 +1869,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::SetTreeLabel { session_id, .. }
             | Command::QueueInput { session_id, .. }
             | Command::QueueGoalInput { session_id, .. }
+            | Command::TakeQueuedInput { session_id, .. }
             | Command::TakeQueuedInputs { session_id, .. }
             | Command::NavigateTree { session_id, .. }
             | Command::SetChatTools { session_id, .. } => Some(*session_id),
@@ -2209,7 +2218,8 @@ fn dispatch(
         ClientAction::ListArchivedSessions { before, limit } => {
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
-        ClientAction::GetTurnPreview { .. }
+        ClientAction::SteerTurn(_)
+        | ClientAction::GetTurnPreview { .. }
         | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }

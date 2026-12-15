@@ -7,7 +7,6 @@ use super::{
 use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths,
     capacity::{
-        ContextCapacity,
         auto_probe::{AutoProbeRecord, read_auto_probe},
         health::{CapacityErrorKind, HealthMonitor},
         probe::ProbeProgress,
@@ -164,15 +163,6 @@ impl EnginePlan {
         }
     }
 
-    /// The capacity a launch would resolve now, from the saved receipts.
-    /// Managed llama.cpp reads the GPUs that launch would use.
-    async fn next_capacity(&self, state: &Path) -> ContextCapacity {
-        match self {
-            Self::Omlx(plan) => plan.resolve(state),
-            Self::Llama(plan) => plan.next_capacity(state).await,
-        }
-    }
-
     /// The display and tool profile without a backend bound to it. The
     /// managed router is the only path to inference for this profile.
     pub(super) fn unbound_execution(&self) -> Result<ExecutionConfig> {
@@ -184,16 +174,25 @@ impl EnginePlan {
         }
     }
 
-    async fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
-        if let Self::Omlx(plan) = self {
-            let endpoint = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
-                .map_err(state_error)?;
-            return plan.next_execution(endpoint, &paths.state);
+    /// Preview the verified models for an inventory swap on the ordinary
+    /// generation's GPUs, or for a fresh launch when stopped.
+    async fn next_execution(
+        &self,
+        paths: &RuntimePaths,
+        ordinary: Option<super::linux_managed::LaunchedGpus>,
+    ) -> Result<ExecutionConfig> {
+        let endpoint =
+            EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").map_err(state_error)?;
+        match self {
+            Self::Omlx(plan) => {
+                let plan = plan.clone();
+                let state = paths.state.clone();
+                tokio::task::spawn_blocking(move || plan.next_execution(endpoint, &state))
+                    .await
+                    .map_err(state_error)?
+            }
+            Self::Llama(plan) => plan.next_execution(endpoint, &paths.state, ordinary).await,
         }
-        let mut config = self.unbound_execution()?;
-        // Chats see the capacity the next launch would use.
-        config.capacity = self.next_capacity(&paths.state).await;
-        Ok(config)
     }
 
     /// Why the saved GPU choice, rather than the host, keeps managed
@@ -215,7 +214,7 @@ impl EnginePlan {
     }
 
     /// [`Self::launch`], serving of the other installed models only those
-    /// `only` names when it names any. Managed llama.cpp serves one model.
+    /// `only` names when it names any.
     async fn launch_serving(
         &self,
         paths: &RuntimePaths,
@@ -227,7 +226,7 @@ impl EnginePlan {
                 Ok((config, ManagedEngine::Omlx(Box::new(engine))))
             }
             Self::Llama(plan) => {
-                let (config, engine) = plan.start(paths).await?;
+                let (config, engine) = plan.start_serving(paths, only).await?;
                 Ok((config, ManagedEngine::Llama(Box::new(engine))))
             }
         }
@@ -613,6 +612,15 @@ impl EngineRoutes {
     }
 
     fn publish(&self, inference: ManagedInference, capacity: Arc<GenerationCapacity>) {
+        self.publish_generation(inference, capacity, false);
+    }
+
+    fn publish_generation(
+        &self,
+        inference: ManagedInference,
+        capacity: Arc<GenerationCapacity>,
+        keep_pending: bool,
+    ) {
         self.show_capacity(capacity.clone());
         let replaced = self
             .current
@@ -626,14 +634,29 @@ impl EngineRoutes {
             });
         assert!(replaced.is_none(), "engine generation still published");
         self.windows.stale.store(false, Ordering::Release);
-        // A launch serves every model installed by then.
-        self.inventory().clear();
+        // A GPU or window transition restores exactly the prior workers.
+        // Pending installations still need their own drain and rollback.
+        if !keep_pending {
+            self.inventory().clear();
+        }
         self.generations.send_modify(|count| *count += 1);
+    }
+
+    fn served_ids(&self) -> Vec<String> {
+        self.removals
+            .listed(&self.capacity())
+            .iter()
+            .map(|model| model.id.clone())
+            .collect()
     }
 
     fn revoke(&self) -> Vec<RunId> {
         self.gpus.stopped();
         self.windows.cancel_pending();
+        self.withdraw_generation()
+    }
+
+    fn withdraw_generation(&self) -> Vec<RunId> {
         let affected = {
             let mut routes = self.current.lock().expect("engine routes mutex");
             routes.take().map_or_else(Vec::new, |generation| {
@@ -766,11 +789,21 @@ impl EngineRoutes {
             .cloned()
             .collect();
         let mut inventory = self.inventory();
+        // A pending installation can lose verification before the swap.
+        // Its waiter must recheck even if no generation will now launch.
+        let lost = inventory
+            .added
+            .iter()
+            .any(|old| !added.iter().any(|row| row.id == old.id));
         if added.is_empty() {
             inventory.clear();
         } else {
             inventory.added = added;
             inventory.next = Some(next);
+        }
+        drop(inventory);
+        if lost {
+            self.generations.send_modify(|count| *count += 1);
         }
     }
 
@@ -899,12 +932,16 @@ impl EngineRoutes {
     /// Whether a request for `model` waits for the next generation, which
     /// adds it. The first such request to wait starts the swap's bound.
     fn waits_for_next(&self, model: &str) -> bool {
-        let served = self
+        let Some(served) = self
             .current
             .lock()
             .expect("engine routes mutex")
             .as_ref()
-            .is_none_or(|generation| generation.capacity.serves(model));
+            .map(|generation| generation.capacity.serves(model))
+        else {
+            // A stopped engine cannot swap, even for a reinstalled alias.
+            return false;
+        };
         (!served || self.removals.withdrawn(model))
             && self.inventory().added.iter().any(|row| row.id == model)
     }
@@ -1204,7 +1241,10 @@ pub(crate) struct EngineController {
 /// already selected the generation it must bring back.
 enum Relaunch {
     Saved,
-    Probe(super::linux_managed::LaunchedGpus),
+    Probe {
+        devices: Option<super::linux_managed::LaunchedGpus>,
+        models: Option<Vec<String>>,
+    },
 }
 
 struct Managed {
@@ -1224,6 +1264,13 @@ struct Managed {
 /// health with it. The record is for doctor and crash recovery, so failing
 /// to write it never fails the launch.
 fn record_applied(paths: &RuntimePaths, routes: &EngineRoutes, config: &mut ExecutionConfig) {
+    // A router may have started but lost the race with a stop request.
+    // Publish each worker's health only once the generation is accepted.
+    for (id, capacity) in &config.other_capacity {
+        if let Some(monitor) = config.worker_health.get(id) {
+            monitor.launched_other(config.launched.as_ref(), id, capacity);
+        }
+    }
     let Some(applied) = config.launched.take() else {
         return;
     };
@@ -1286,7 +1333,7 @@ impl EngineController {
         let mut plan = plan;
         plan.observe_health(&health);
         let (mut config, process) = if inhibited {
-            (plan.disabled_execution(paths).await?, None)
+            (plan.next_execution(paths, None).await?, None)
         } else {
             match plan.launch(paths).await {
                 Ok((config, process)) => (config, Some(process)),
@@ -1302,7 +1349,7 @@ impl EngineController {
                              capacity.gpus all`, or choose GPUs this host can use, then `quip \
                              engine start`."
                         );
-                        (plan.disabled_execution(paths).await?, None)
+                        (plan.next_execution(paths, None).await?, None)
                     }
                     None => return Err(error),
                 },
@@ -1419,39 +1466,25 @@ impl EngineController {
         }
     }
 
-    /// Read which models are installed now, so that chats can choose those
-    /// installed since the engine launched (design section 7.3). A running
-    /// managed oMLX engine serves them from its next generation, which
-    /// [`Self::swap_inventory`] launches; a stopped one, from its next
-    /// start. A managed llama.cpp engine adds none while it runs.
+    /// A running engine stages newly installed models for a swap at a
+    /// drain point. A stopped engine only shows its next launch.
     pub(crate) async fn refresh_inventory(&self, paths: &RuntimePaths) {
         let Some(managed) = &self.managed else {
             return;
         };
-        if !matches!(managed.plan.as_ref(), EnginePlan::Omlx(_)) {
-            return;
-        }
-        if managed.process.is_none() {
+        // The temporary worker can exit before the restoration swap.
+        // Its ordinary generation still owns the recovery inventory.
+        if managed.process.is_none() && !managed.routes.temporary_window() {
             managed.show_next_capacity(paths).await;
             return;
         }
-        let plan = managed.plan.clone();
-        let state = paths.state.clone();
-        let next = tokio::task::spawn_blocking(move || {
-            let EnginePlan::Omlx(plan) = plan.as_ref() else {
-                unreachable!("checked above");
-            };
-            let endpoint = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions")
-                .map_err(state_error)?;
-            plan.next_execution(endpoint, &state)
-                .map(|config| Arc::new(GenerationCapacity::new(&config)))
-        })
-        .await;
-        match next {
-            Ok(Ok(next)) => managed.routes.set_next(next),
-            Ok(Err(error)) => {
-                eprintln!("quip: could not read the models installed for the engine: {error}");
-            }
+        // The swap preserves the ordinary GPUs even across a dedicated
+        // window. A saved change may be blocked or still under review.
+        let ordinary = managed.routes.gpus.ordinary();
+        match managed.plan.next_execution(paths, ordinary).await {
+            Ok(config) => managed
+                .routes
+                .set_next(Arc::new(GenerationCapacity::new(&config))),
             Err(error) => {
                 eprintln!("quip: could not read the models installed for the engine: {error}");
             }
@@ -1524,12 +1557,8 @@ impl EngineController {
         }
         // What the engine serves now, which it serves again if the next
         // generation does not start.
-        let previous: Vec<String> = routes
-            .removals
-            .listed(&routes.capacity())
-            .iter()
-            .map(|model| model.id.clone())
-            .collect();
+        let previous = routes.served_ids();
+        let devices = routes.gpus.ordinary();
         let (added, next, failures) = {
             let inventory = routes.inventory();
             (
@@ -1546,13 +1575,19 @@ impl EngineController {
             }
             Err(error) => return Err(error),
         };
-        routes.revoke();
+        // An inventory refresh must not apply an untested or blocked GPU
+        // edit. Keep the live snapshot and any edit observed during drain.
+        routes.withdraw_generation();
         if let Err(error) = process.stop_prepared(permit).await {
             eprintln!("quip: the engine did not stop cleanly for its next generation: {error}");
-            let _ = process.force_stop().await;
+            if let Err(error) = process.force_stop().await {
+                routes.revoke();
+                return Err(error);
+            }
         }
         managed.process = None;
         let stopped = async |managed: &mut Managed| {
+            managed.routes.revoke();
             managed.relaunch_pending = Some(Relaunch::Saved);
             managed.show_next_capacity(paths).await;
             Ok(SwapEnd::Stopped)
@@ -1560,7 +1595,10 @@ impl EngineController {
         if routes.swap_stop_requested() {
             return stopped(managed).await;
         }
-        let error = match managed.relaunch(paths).await {
+        let error = match managed
+            .relaunch_serving(paths, None, devices.as_ref())
+            .await
+        {
             Ok(()) => return Ok(SwapEnd::Swapped),
             Err(error) => error,
         };
@@ -1571,7 +1609,11 @@ impl EngineController {
             "quip: the engine could not start with the models installed since it launched: {error}"
         );
         // Chats keep the models they had, and the added models wait.
-        if let Err(again) = managed.relaunch_serving(paths, Some(&previous)).await {
+        if let Err(again) = managed
+            .relaunch_serving(paths, Some(&previous), devices.as_ref())
+            .await
+        {
+            routes.revoke();
             managed.show_next_capacity(paths).await;
             return Err(again);
         }
@@ -1677,13 +1719,13 @@ impl Managed {
         }
         // Consume the deferred launch even when it fails. An explicit
         // retry can then use corrected settings.
-        let (config, process) = match (self.plan.as_ref(), self.relaunch_pending.take()) {
-            (EnginePlan::Llama(plan), Some(Relaunch::Probe(expected))) => {
-                let (config, engine) = plan.start_on(paths, false, Some(&expected)).await?;
-                (config, ManagedEngine::Llama(Box::new(engine)))
-            }
-            _ => self.plan.launch(paths).await?,
+        let (models, devices) = match self.relaunch_pending.take() {
+            Some(Relaunch::Probe { models, devices }) => (models, devices),
+            _ => (None, None),
         };
+        let (config, process) = self
+            .launch_selected_inventory(paths, models.as_deref(), devices.as_ref())
+            .await?;
         self.process = Some(process);
         if let Err(error) = self.record_intent(false) {
             self.process
@@ -1694,54 +1736,79 @@ impl Managed {
             self.process = None;
             return Err(error);
         }
-        self.publish(paths, config);
+        self.publish_generation(paths, config, models.is_some());
+        if models.is_some() {
+            // The pending preview could have changed while shutdown was deferred.
+            self.routes.request_reread();
+        }
         Ok(())
     }
 
-    /// Launch production without changing the recorded intent, as a probe
-    /// does to bring it back.
-    async fn relaunch(&mut self, paths: &RuntimePaths) -> Result<()> {
-        self.relaunch_serving(paths, None).await
+    /// A probe or window transition is independent of installing a
+    /// model. Restore the known workers first and leave new ones queued.
+    async fn launch_selected_inventory(
+        &self,
+        paths: &RuntimePaths,
+        only: Option<&[String]>,
+        devices: Option<&super::linux_managed::LaunchedGpus>,
+    ) -> Result<(ExecutionConfig, ManagedEngine)> {
+        match (self.plan.as_ref(), devices) {
+            (EnginePlan::Llama(plan), Some(devices)) => {
+                let (config, engine) = plan
+                    .start_selected(paths, false, Some(devices), only)
+                    .await?;
+                Ok((config, ManagedEngine::Llama(Box::new(engine))))
+            }
+            _ => self.plan.launch_serving(paths, only).await,
+        }
     }
 
-    /// [`Self::relaunch`], serving of the other installed models only those
-    /// `only` names when it names any.
     async fn relaunch_serving(
         &mut self,
         paths: &RuntimePaths,
         only: Option<&[String]>,
+        devices: Option<&super::linux_managed::LaunchedGpus>,
     ) -> Result<()> {
-        let (config, process) = self.plan.launch_serving(paths, only).await?;
+        let (config, process) = self.launch_selected_inventory(paths, only, devices).await?;
         self.process = Some(process);
-        self.publish(paths, config);
+        self.publish_generation(paths, config, only.is_some());
         self.relaunch_pending = None;
         Ok(())
     }
 
     /// Route chats to a launched generation and record what it applied.
-    fn publish(&self, paths: &RuntimePaths, mut config: ExecutionConfig) {
+    fn publish_generation(
+        &self,
+        paths: &RuntimePaths,
+        mut config: ExecutionConfig,
+        keep_pending: bool,
+    ) {
         self.routes.gpus.published(self.process.as_ref());
         let capacity = Arc::new(GenerationCapacity::with_health(
             &config,
             Some(&self.routes.health),
         ));
         record_applied(paths, &self.routes, &mut config);
-        self.routes.publish(
+        self.routes.publish_generation(
             config
                 .managed_inference
                 .take()
                 .expect("managed inference routes"),
             capacity,
+            keep_pending,
         );
     }
 
     /// Show chats the capacity the next launch resolves, while production
     /// stays stopped.
     async fn show_next_capacity(&self, paths: &RuntimePaths) {
-        match self.plan.disabled_execution(paths).await {
-            Ok(config) => self
-                .routes
-                .show_capacity(Arc::new(GenerationCapacity::new(&config))),
+        match self.plan.next_execution(paths, None).await {
+            Ok(config) => {
+                self.routes
+                    .show_capacity(Arc::new(GenerationCapacity::new(&config)));
+                // A pending swap belongs to the generation that stopped.
+                self.routes.inventory().clear();
+            }
             Err(error) => eprintln!("quip: could not resolve the engine capacity: {error}"),
         }
     }

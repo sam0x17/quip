@@ -12,6 +12,7 @@ use super::{
     cache::{InstallLock, Store},
     fetch_detached, index,
 };
+use crate::update_cli::progress::{Progress, Session};
 use crate::{
     cargo_install::{self, CargoInstall, PACKAGE},
     source_update, update_cli,
@@ -27,7 +28,7 @@ use std::{
     ffi::OsString,
     io,
     os::{
-        fd::AsFd,
+        fd::OwnedFd,
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -268,8 +269,7 @@ struct Update<'a> {
     request: &'a Request<'a>,
     version: &'a Version,
     installing: &'a InstallLock,
-    /// `quip update` keeps stdout for its JSON result.
-    cargo_stdout_to_stderr: bool,
+    progress: &'a Progress,
 }
 
 impl Update<'_> {
@@ -293,9 +293,6 @@ impl Update<'_> {
                 &build.join("target"),
             ))
             .stdin(Stdio::null());
-        if self.cargo_stdout_to_stderr {
-            command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
-        }
         // Cargo warns when the temporary root's bin directory is not on PATH.
         let path = env::var_os("PATH").unwrap_or_default();
         let path =
@@ -317,32 +314,60 @@ impl Update<'_> {
         build: &Path,
         interrupts: &mut Interrupts,
     ) -> Result<(), Step> {
-        let mut child = self
+        // Send both Cargo channels to the same pipe to preserve order.
+        // The command reserves stdout for the final JSON document.
+        let (mut child, mut output) = self
             .command(pass, root, build)
-            .and_then(|mut command| command.spawn())
+            .and_then(|mut command| {
+                let (reader, writer) = io::pipe()?;
+                let reader = tokio::process::ChildStdout::from_std(
+                    std::process::ChildStdout::from(OwnedFd::from(reader)),
+                )?;
+                let child = command.stdout(writer.try_clone()?).stderr(writer).spawn()?;
+                Ok((child, reader))
+            })
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => Step::Missing,
                 _ => Step::Failed(error.to_string()),
             })?;
-        let finished = tokio::select! {
-            status = child.wait() => Some(status),
-            () = interrupts.recv() => None,
-        };
-        match finished {
-            Some(Ok(status)) if status.success() => Ok(()),
-            Some(Ok(status)) => Err(Step::failed(status, interrupts.take_pending())),
-            Some(Err(error)) => Err(Step::Failed(error.to_string())),
-            None => {
-                // A signal sent to Quip alone must stop Cargo too.
-                if let Some(pid) = child
-                    .id()
-                    .and_then(|id| rustix::process::Pid::from_raw(id as i32))
-                {
-                    let _ = rustix::process::kill_process(pid, Signal::INT);
-                }
-                let _ = child.wait().await;
-                Err(Step::Interrupted)
+        let relay = async {
+            use tokio::io::AsyncReadExt;
+            let mut bytes = [0u8; 8192];
+            while let Ok(n @ 1..) = output.read(&mut bytes).await {
+                self.progress.write(&bytes[..n]);
             }
+        };
+        tokio::pin!(relay);
+        let mut eof = false;
+        let mut interrupted = false;
+        let finished = loop {
+            tokio::select! {
+                status = child.wait() => break status,
+                () = interrupts.recv(), if !interrupted => {
+                    // A signal sent to Quip alone must stop Cargo too. Keep
+                    // draining its pipe while it handles the interruption.
+                    interrupted = true;
+                    if let Some(pid) = child
+                        .id()
+                        .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+                    {
+                        let _ = rustix::process::kill_process(pid, Signal::INT);
+                    }
+                }
+                () = &mut relay, if !eof => eof = true,
+            }
+        };
+        if !eof {
+            // A build helper may retain the pipe after Cargo exits.
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut relay).await;
+        }
+        if interrupted {
+            return Err(Step::Interrupted);
+        }
+        match finished {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(Step::failed(status, interrupts.take_pending())),
+            Err(error) => Err(Step::Failed(error.to_string())),
         }
     }
 
@@ -497,9 +522,10 @@ impl Update<'_> {
             RETRY,
             || {
                 if !std::mem::replace(&mut announced, true) {
-                    eprintln!(
-                        "Waiting for active turns to finish before restarting the Quip daemon.\nPress Ctrl-C to cancel the update."
+                    self.progress.write(
+                        b"Waiting for active turns to finish before restarting the Quip daemon.\n",
                     );
+                    eprintln!("Press Ctrl-C to cancel the update.");
                 }
             },
         )
@@ -632,38 +658,73 @@ pub(super) async fn interactive(request: &Request<'_>, offered: &Version) -> Opt
             .await;
         }
     };
+    let owner = match Session::start(request.paths, false).await {
+        Ok(Session::Owner(owner)) => owner,
+        Ok(_) => {
+            eprintln!("Another Quip is installing an update. Opening the chat on Quip {current}.");
+            return None;
+        }
+        Err(error) => return pause(&format!("Update failed: {error}")).await,
+    };
     let (installing, version) = match request.prepare(Some(offered)).await {
         Ok(Prepared::Build(installing, version)) => (installing, version),
         Ok(Prepared::Busy) => {
+            owner
+                .finish(Err("Another Quip is installing an update.".into()))
+                .await;
             eprintln!("Another Quip is installing an update. Opening the chat on Quip {current}.");
             return None;
         }
         Ok(Prepared::Replaced(version)) => {
+            owner.finish(Ok(r#"{"state":"up_to_date"}"#)).await;
             // That release decides for itself whether to offer another.
             eprintln!("Quip {version} was installed from another terminal.");
             return Some(exec(&request.install.launcher, None));
         }
         Ok(Prepared::Unavailable) => {
+            owner
+                .finish(Err(format!(
+                    "Quip {offered} is no longer available on crates.io."
+                )))
+                .await;
             return pause(&format!(
                 "Quip {offered} is no longer available on crates.io. Quip {current} is unchanged."
             ))
             .await;
         }
         Err(error) => {
+            owner.finish(Err(error.clone())).await;
             return pause(&format!(
                 "Update failed: {error}. Quip {current} is unchanged."
             ))
             .await;
         }
     };
+    owner
+        .progress
+        .record(format!("Updating Quip {current} -> {version}\n").as_bytes());
     let update = Update {
         request,
         version: &version,
         installing: &installing,
-        cargo_stdout_to_stderr: false,
+        progress: &owner.progress,
     };
-    match update.run(&mut interrupts).await {
-        Ok(service) => {
+    let outcome = update
+        .run(&mut interrupts)
+        .await
+        .map(|service| Done::Installed(version.clone(), service));
+    // Release the install lock before followers see the result. A failed
+    // prompt can wait indefinitely for its user to press Enter.
+    drop(installing);
+    let report = match &outcome {
+        Ok(done) => done.json().map_err(|error| error.to_string()),
+        Err(Failure::Unchanged(message) | Failure::Stopped(message)) => Err(message.clone()),
+        Err(Failure::Cancelled) => Err(format!("Update cancelled. Quip {current} is unchanged.")),
+    };
+    owner.finish(report.as_deref().map_err(Clone::clone)).await;
+    match outcome {
+        Ok(Done::UpToDate) => None,
+        Ok(Done::Installed(_, service)) => {
             match service {
                 Service::Switched(_) => eprintln!("Quip {version} is ready."),
                 Service::Absent => {
@@ -723,7 +784,10 @@ impl Done {
 
 /// `quip update`: check now, ignore a skipped version, and install the
 /// newest release. Progress goes to stderr.
-pub(super) async fn command(request: &Request<'_>) -> Result<Done, Box<dyn std::error::Error>> {
+pub(super) async fn command(
+    request: &Request<'_>,
+    progress: &Progress,
+) -> Result<Done, Box<dyn std::error::Error>> {
     let current = request.current;
     let (installing, version) = match request.prepare(None).await? {
         Prepared::Build(installing, version) => (installing, version),
@@ -736,12 +800,12 @@ pub(super) async fn command(request: &Request<'_>) -> Result<Done, Box<dyn std::
         }
         Prepared::Unavailable => return Ok(Done::UpToDate),
     };
-    eprintln!("Updating Quip {current} -> {version}");
+    progress.write(format!("Updating Quip {current} -> {version}\n").as_bytes());
     let update = Update {
         request,
         version: &version,
         installing: &installing,
-        cargo_stdout_to_stderr: true,
+        progress,
     };
     match update.run(&mut Interrupts::watch()?).await {
         Ok(service) => Ok(Done::Installed(version, service)),

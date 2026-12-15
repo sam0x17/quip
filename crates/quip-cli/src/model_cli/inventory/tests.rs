@@ -387,8 +387,7 @@ fn an_installed_model_is_listed_at_its_verified_directory() {
 }
 
 /// The engine the settings choose decides "in use", whether `/model`
-/// offers downloads at all, and how a model becomes every chat's: on a Mac
-/// `/settings` downloads it too, on Linux it switches to a downloaded one.
+/// offers downloads and how a downloaded model becomes the default.
 #[test]
 fn the_saved_engine_marks_the_model_in_use_and_says_how_to_switch() {
     for platform in PLATFORMS {
@@ -407,20 +406,17 @@ fn the_saved_engine_marks_the_model_in_use_and_says_how_to_switch() {
             true
         );
         let shown = text(|output| inventory.write_available(false, output));
-        let (switch, footer) = match platform {
-            Platform::MacMlx => (
-                ModelSwitch::SettingsNextTurn,
-                "To switch every chat to a downloaded model, choose it in /settings on the Model \
-                 row; new turns use it with no restart.\n",
+        assert!(
+            shown.ends_with(
+                "Choose a downloaded model in /settings on the Model row. Chats without their own \
+                 model use the new default on the next turn without a restart.\n"
             ),
-            Platform::LinuxGguf => (
-                ModelSwitch::Settings,
-                "To switch every chat to a downloaded model, choose it in /settings on the \
-                 Model row.\n",
-            ),
-        };
-        assert!(shown.ends_with(footer), "{shown}");
-        assert_eq!(managed_catalog(&inventory).switch, switch);
+            "{shown}"
+        );
+        assert_eq!(
+            managed_catalog(&inventory).switch,
+            ModelSwitch::SettingsNextTurn
+        );
     }
 }
 

@@ -405,7 +405,10 @@ impl App {
 /// Whether the call's facts say its patch can be fetched: a settled,
 /// successful edit that recorded one.
 fn fetchable(summary: &quip_types::ToolSummary) -> bool {
-    summary.has_patch && summary.state == ToolState::Settled && summary.is_error != Some(true)
+    summary.has_patch
+        && summary.state == ToolState::Settled
+        && !summary.uncertain
+        && summary.is_error != Some(true)
 }
 
 #[cfg(test)]

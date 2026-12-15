@@ -37,6 +37,7 @@ pub(crate) const CHAT: &[Action] = &[
     AppEditorExternal,
     AppMessageCopy,
     AppMessageDequeue,
+    AppEditQueued,
     AppSessionNew,
     AppSessionTree,
     AppSessionFork,

@@ -2,14 +2,14 @@
 //! generation may still know the old alias. Do not route to it, even on
 //! reinstall, until a new generation has actually staged the model.
 
-use super::{Directory, EngineController, EnginePlan, EngineRoutes};
+use super::{Directory, EngineController, EnginePlan, EngineRoutes, Managed, ManagedEngine};
 use crate::models::remove::{ActiveStore, Removal, notice_file as file};
 use crate::{
     RuntimePaths,
     execution::{GenerationCapacity, Supervisor, protocol},
     models::ModelService,
 };
-use quip_types::{ChatModel, ErrorCode, ProtocolError, ServerResult, SessionId};
+use quip_types::{ChatModel, ErrorCode, ModelReply, ProtocolError, ServerResult, SessionId};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -228,6 +228,65 @@ impl EngineRoutes {
     }
 }
 
+impl Managed {
+    /// If the original primary is being removed, use the new default for
+    /// future launches. A pending inventory addition is not a safe fallback
+    /// yet, since its generation can still fail to start.
+    fn replacement(
+        &self,
+        model: &str,
+        default: Option<&str>,
+        action: &Removal,
+    ) -> Result<Option<EnginePlan>, ProtocolError> {
+        let next = match self.plan.as_ref() {
+            EnginePlan::Omlx(plan) => plan
+                .replacing(model, default)
+                .map_err(|error| protocol(ErrorCode::Busy, error.to_string()))?
+                .map(EnginePlan::Omlx),
+            EnginePlan::Llama(plan) => plan
+                .replacing(model, default)
+                .map_err(|error| protocol(ErrorCode::Busy, error.to_string()))?
+                .map(EnginePlan::Llama),
+        };
+        if next.is_some()
+            && !self
+                .routes
+                .removals
+                .listed(&self.routes.capacity())
+                .iter()
+                .any(|row| Some(row.id.as_str()) == default)
+        {
+            if *action != Removal::Preview {
+                self.routes.request_reread();
+            }
+            return Err(protocol(
+                ErrorCode::Busy,
+                "The new default has not started yet. Use it in a chat first, then retry.",
+            ));
+        }
+        Ok(next)
+    }
+
+    /// Compare both locations against the startup plan even between
+    /// generations. Only this generation's own lease may be upgraded.
+    fn active_store(&self, model: &str, replacement: Option<&str>) -> ActiveStore {
+        let storage = match self.plan.as_ref() {
+            EnginePlan::Omlx(plan) => plan.model_storage(),
+            EnginePlan::Llama(plan) => plan.model_storage(),
+        };
+        let lease = match self.process.as_ref() {
+            Some(ManagedEngine::Omlx(engine)) => engine.stores.get(model),
+            Some(ManagedEngine::Llama(engine)) => engine.stores.get(model),
+            None => None,
+        };
+        ActiveStore {
+            storage: storage.clone(),
+            replacement: replacement.map(str::to_owned),
+            lease: lease.cloned(),
+        }
+    }
+}
+
 impl EngineController {
     pub(crate) async fn remove_model(
         &mut self,
@@ -248,40 +307,7 @@ impl EngineController {
         };
         let mut replacement = None;
         if let Some(managed) = &mut self.managed {
-            match managed.plan.as_ref() {
-                EnginePlan::Omlx(plan) => {
-                    replacement = plan
-                        .replacing(model, default.as_deref())
-                        .map_err(|error| protocol(ErrorCode::Busy, error.to_string()))?;
-                    // A model only listed for a future generation can
-                    // still fail to launch. Keep one working local route.
-                    if replacement.is_some()
-                        && !managed
-                            .routes
-                            .removals
-                            .listed(&managed.routes.capacity())
-                            .iter()
-                            .any(|row| Some(&row.id) == default.as_ref())
-                    {
-                        if action != Removal::Preview {
-                            managed.routes.request_reread();
-                        }
-                        return Err(protocol(
-                            ErrorCode::Busy,
-                            "The new default has not started yet. Use it in a chat first, then retry.",
-                        ));
-                    }
-                }
-                EnginePlan::Llama(_) if managed.routes.capacity().serves(model) => {
-                    return Err(protocol(
-                        ErrorCode::Busy,
-                        format!(
-                            "{model} is the active default. Choose another default first and restart Quip."
-                        ),
-                    ));
-                }
-                _ => {}
-            }
+            replacement = managed.replacement(model, default.as_deref(), &action)?;
             if managed.routes.resident().as_deref() == Some(model)
                 && let Some(process) = managed.process.as_mut()
                 && let Some((_, state)) = process.status().await.map_err(|_| {
@@ -302,36 +328,66 @@ impl EngineController {
                 ));
             }
         }
-        // An idle alias remains in the old generation until its next
-        // launch. Upgrade only our own lease while the transition excludes
-        // routing. All other daemons still hold independent shared locks.
-        let local = self.managed.as_ref().and_then(|managed| {
-            let EnginePlan::Omlx(plan) = managed.plan.as_ref() else {
-                return None;
-            };
-            let lease = match managed.process.as_ref() {
-                Some(super::ManagedEngine::Omlx(engine)) => engine.stores.get(model).cloned(),
-                _ => None,
-            };
-            Some(ActiveStore {
-                storage: plan.model_storage().clone(),
-                replacement: replacement.as_ref().and(default),
-                lease,
+        let local = || {
+            self.managed.as_ref().map(|managed| {
+                managed.active_store(model, replacement.as_ref().and(default.as_deref()))
             })
-        });
-        let reply = service.remove(paths, model, action, local).await?;
-        if !matches!(reply, quip_types::ModelReply::Removed { .. }) {
+        };
+        // Refuse stale confirmations, changed locations and active jobs
+        // before unloading an idle Linux model. The actual removal checks
+        // again under the storage locks before it retires the receipt.
+        if action != Removal::Preview
+            && let Some(ManagedEngine::Llama(engine)) = self
+                .managed
+                .as_ref()
+                .and_then(|managed| managed.process.as_ref())
+            && engine.stores.contains_key(model)
+        {
+            let preview = service
+                .remove(paths, model, Removal::Preview, local())
+                .await?;
+            if let Removal::Confirm(revision) = &action
+                && !matches!(preview, ModelReply::RemovalPreview(plan) if plan.revision == *revision)
+            {
+                return Err(protocol(
+                    ErrorCode::Conflict,
+                    format!(
+                        "The installation of {model} changed. Review /model remove {model} again."
+                    ),
+                ));
+            }
+            engine
+                .release_for_removal(model)
+                .await
+                .map_err(|error| protocol(ErrorCode::Busy, error.to_string()))?;
+        }
+        let reply = service.remove(paths, model, action, local()).await?;
+        if !matches!(reply, ModelReply::Removed { .. }) {
             return Ok(ServerResult::Models(Box::new(reply)));
         }
         if let Some(managed) = &mut self.managed {
             if let Some(plan) = replacement {
-                managed.plan = Arc::new(EnginePlan::Omlx(plan));
+                if let EnginePlan::Llama(next) = &plan
+                    && let Some(ManagedEngine::Llama(engine)) = managed.process.as_mut()
+                    && let Some((profile, limit)) = engine.profiles.get(next.installed().0.id)
+                {
+                    if let Some(launched) = engine.launched_on.as_mut() {
+                        launched.profile.clone_from(profile);
+                        launched.limit = Some(*limit);
+                        launched.probe_receipt = None;
+                    }
+                    managed.routes.gpus.replace_primary(profile, *limit);
+                }
+                managed.plan = Arc::new(plan);
             }
             managed.routes.withdraw(model);
         }
         Ok(ServerResult::Models(Box::new(reply)))
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod linux;
 
 #[cfg(test)]
 mod tests {
@@ -556,6 +612,35 @@ mod tests {
         assert_eq!(routes.local_models().len(), 2);
         drop(assigned);
         assert!(routes.removal_guard(SECOND).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_lost_install_or_stopped_generation_releases_a_waiting_chat() {
+        for stopped in [false, true] {
+            let (backend, capacity) = generation(stopped);
+            let routes = EngineRoutes::launched(backend, capacity);
+            if stopped {
+                routes.withdraw(SECOND);
+            }
+            routes.set_next(generation(true).1);
+            let mut request =
+                std::pin::pin!(routes.route_model(SessionId::new(), None, false, SECOND, None));
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("the pending model was routed"),
+                _ = tokio::task::yield_now() => {}
+            }
+            if stopped {
+                routes.stopped();
+            } else {
+                routes.set_next(generation(false).1);
+            }
+            let route = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+                .await
+                .expect("a cancelled swap must release its waiters");
+            assert!(route.is_none());
+            assert!(routes.removal_guard(SECOND).is_ok());
+        }
     }
 
     #[test]

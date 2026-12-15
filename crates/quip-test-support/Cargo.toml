@@ -29,6 +29,7 @@ journal = ["dep:rusqlite"]
 store = ["journal", "dep:quip-store"]
 runtime = ["store", "dep:quip-runtime"]
 process-daemon = []
+tools = ["dep:quip-tools"]
 # The screen model and harness for terminal programs under a
 # pseudo-terminal (src/pty.rs).
 pty = ["dep:vt100"]
@@ -37,6 +38,7 @@ pty = ["dep:vt100"]
 # Without fault-injection: a consumer that injects faults enables it in its own
 # development dependencies, so ordinary builds never contain fault points.
 quip-types.workspace = true
+quip-tools = { workspace = true, features = ["native"], optional = true }
 quip-store = { workspace = true, optional = true }
 quip-runtime = { workspace = true, features = ["server"], optional = true }
 base64 = "0.22.1"

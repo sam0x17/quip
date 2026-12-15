@@ -97,6 +97,15 @@ impl Activity {
         let _ = state.wait_for(|state| !state.unloading).await;
     }
 
+    /// Serialize a switch with idle unloads and GPU readings. Residency
+    /// already excludes active dispatches. A waiting dispatch may hold a
+    /// lease, so waiting for all leases here would deadlock the switch.
+    pub(super) async fn release(&self, router: &Router) -> Result<Release, LlamaError> {
+        let _reading = self.reading.lock().await;
+        self.settled().await;
+        router.release().await
+    }
+
     /// Mark the dispatch holding the loader as waiting for the GPU. The idle
     /// period starts now and runs while the wait sleeps.
     pub fn wait_for_gpu(&self) -> GpuWait<'_> {

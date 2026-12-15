@@ -342,6 +342,7 @@ pub(crate) fn prepare_execution(
         settings.execution_config(executable, mode)?
     };
     Ok(ServeOptions {
+        guard_model_shells: true,
         execution,
         managed_omlx,
         managed_llama,

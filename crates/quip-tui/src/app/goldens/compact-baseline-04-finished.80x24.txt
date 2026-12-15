@@ -1,4 +1,4 @@
- Created NOTES.md (25 lines)
+ [+] Created NOTES.md (25 lines)
  Ran cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build s… (60 lines, 2.4s)
 
  Thinking...

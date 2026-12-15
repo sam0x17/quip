@@ -104,6 +104,7 @@ fn prompt_uses_branch_revision_and_returns_after_durable_acceptance() {
                     pause_requested: false,
                     pause_reason: None,
                     final_response: None,
+                    attempt_started_at: None,
                     model_retry: None,
                 }),
             })),
@@ -177,6 +178,7 @@ fn run_control_uses_the_observed_or_explicit_epoch_without_appending_a_prompt() 
                 pause_requested: false,
                 pause_reason: None,
                 final_response: None,
+                attempt_started_at: None,
                 model_retry: None,
             };
             if !explicit_epoch {

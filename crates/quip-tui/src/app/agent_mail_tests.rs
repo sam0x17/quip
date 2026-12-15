@@ -51,10 +51,14 @@ fn queue(app: &mut App) {
         branch_id,
         items: vec![
             QueuedInputPreview {
+                id: None,
+                goal_id: None,
                 kind: QueuedInputKind::Steering,
                 preview: "Check the tests too.".into(),
             },
             QueuedInputPreview {
+                id: None,
+                goal_id: None,
                 kind: QueuedInputKind::FollowUp,
                 preview: "Then summarize.".into(),
             },
@@ -70,10 +74,10 @@ fn mailbox(app: &mut App, summary: MailboxSummary) {
     });
 }
 
-/// The queued-input block: its lines and the `Alt+Up` hint, in order.
+/// The two queue sections and the editing shortcut.
 fn queue_block(screen: &[String]) -> Vec<String> {
-    let hint = row(screen, "↳ Alt+Up to edit all queued messages");
-    screen[hint - 2..=hint].to_vec()
+    let hint = row(screen, "Alt+Up edit all queued messages");
+    screen[row(screen, "• Messages for the next turn")..=hint].to_vec()
 }
 
 #[test]
@@ -96,7 +100,7 @@ fn pending_area_shows_an_agent_question_below_the_input_queue() {
         },
     );
     let screen = screen(&mut app);
-    let hint = row(&screen, "↳ Alt+Up to edit all queued messages");
+    let hint = row(&screen, "Alt+Up edit all queued messages");
     let question = row(&screen, "Agent question (Builder · ");
     assert!(screen[question].ends_with("): Should I keep the old API?"));
     assert!(question > hint, "{}", screen.join("\n"));
@@ -105,16 +109,20 @@ fn pending_area_shows_an_agent_question_below_the_input_queue() {
 }
 
 #[test]
-fn queue_lines_and_alt_up_hint_are_unchanged() {
+fn mail_keeps_both_queue_sections_and_the_older_service_edit_hint_together() {
     let mut app = super::tests::attached();
     queue(&mut app);
     let before = screen(&mut app);
     let expected = [
-        "Steering: Check the tests too.",
-        "Follow-up: Then summarize.",
-        "↳ Alt+Up to edit all queued messages",
+        "• Messages for the next turn",
+        "↳ Check the tests too.",
+        "",
+        "• Queued follow-ups",
+        "↳ Then summarize.",
+        "Alt+Up edit all queued messages",
     ];
     let block = queue_block(&before);
+    assert_eq!(block.len(), expected.len());
     for (row, text) in block.iter().zip(expected) {
         assert_eq!(row.trim(), text);
     }
@@ -129,7 +137,7 @@ fn queue_lines_and_alt_up_hint_are_unchanged() {
     let after = screen(&mut app);
     assert_eq!(queue_block(&after), block);
     // Agent lines never sit between the queue and its hint.
-    assert!(row(&after, "Agent question (Builder · ") > row(&after, "↳ Alt+Up"));
+    assert!(row(&after, "Agent question (Builder · ") > row(&after, "Alt+Up"));
 }
 
 #[test]
@@ -291,4 +299,34 @@ fn resume_rows_show_mail_badges() {
         "{}",
         screen.join("\n")
     );
+}
+
+#[test]
+fn steering_in_a_chat_with_a_blocked_goal_is_pending_for_the_active_turn() {
+    let mut app = super::tests::attached();
+    let goal = GoalId::new();
+    app.goal = Some(GoalCard {
+        id: Some(goal),
+        objective: "Finish the project".into(),
+        status: GoalStatusKind::Blocked,
+        blocked_on: None,
+    });
+    app.update(Update::Run(Some(super::tests::running(&app))));
+    queue(&mut app);
+    let (_, items) = app.input_queue.as_mut().unwrap();
+    items[0].id = Some(NodeId::new());
+    items[0].preview = "Add charts\nthen test\nthen report\nnot visible".into();
+    items[1].id = Some(NodeId::new());
+    items[1].goal_id = Some(goal);
+    let shown = screen(&mut app);
+    let heading = row(
+        &shown,
+        "• Messages to be submitted after the next tool call",
+    );
+    assert_eq!(shown[heading + 1].trim(), "↳ Add charts");
+    assert_eq!(shown[heading + 2].trim(), "then test");
+    assert_eq!(shown[heading + 3].trim(), "then report");
+    assert_eq!(shown[heading + 4].trim(), "…");
+    assert!(row(&shown, "Queued goal follow-ups") > heading);
+    row(&shown, "Shift+Left edit last queued message");
 }

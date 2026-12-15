@@ -117,6 +117,9 @@ Base modules:
   overflow pages and log frames, so `assert_absent` refuses SQLite databases,
   write-ahead logs and rollback journals. Exclude them and check their rows.
 
+The `tools` feature adds `pid::ScriptedInspector`, which supplies a process
+identity to the daemon and records which PIDs it inspected after a restart.
+
 The `quip-pty-exec PROGRAM [ARGS...]` binary starts a new session, makes its
 standard input (a pseudo-terminal) the controlling terminal and replaces
 itself with `PROGRAM`. Without it, a terminal program under test would query

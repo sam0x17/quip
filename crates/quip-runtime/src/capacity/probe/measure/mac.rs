@@ -138,6 +138,8 @@ pub struct MacMeasurement<E: ProbeEngines, S> {
 /// What one run has measured so far. Every run starts from a new one, so a
 /// measurement used again keeps nothing of an earlier run.
 struct MacState<Session> {
+    checking: Option<crate::capacity::elastic::rows_check::Rows>,
+    rows: Option<crate::capacity::elastic::rows_check::Check>,
     session: Option<Session>,
     loaded: bool,
     instances: u32,
@@ -158,6 +160,8 @@ struct MacState<Session> {
 impl<Session> MacState<Session> {
     fn new() -> Self {
         Self {
+            checking: None,
+            rows: None,
             session: None,
             loaded: false,
             instances: 1,
@@ -241,7 +245,13 @@ where
         eta: Option<Duration>,
         estimate: Option<ProbeEstimate>,
     ) {
-        let steps = if cx.full_context { 3 } else { Self::STEPS };
+        let steps = if cx.full_context {
+            3
+        } else if self.engines.planned_rows().is_some() {
+            Self::STEPS + crate::capacity::elastic::rows_check::STEPS
+        } else {
+            Self::STEPS
+        };
         cx.recorder.progress(StepProgress {
             step: self.state.progress,
             steps,
@@ -288,7 +298,11 @@ where
         let started = self
             .engines
             .start(EngineSpec {
-                context_tokens: self.inputs.model_limit,
+                mac_rows: self.state.checking.map(|r| r.count),
+                context_tokens: self
+                    .state
+                    .checking
+                    .map_or(self.inputs.model_limit, |r| r.window),
                 instances,
                 ple_ssd_offload: offload,
                 partial_offload: false,
@@ -980,6 +994,39 @@ where
         if !result.validated && stepper.budget.exhausted() {
             return Err(End::OutOfTime);
         }
+        if cx.trigger == crate::capacity::probe::ProbeTrigger::Explicit
+            && !inputs.include_offload
+            && !offload
+            && instances == 1
+            && let Some((count, window)) = self.engines.planned_rows()
+        {
+            let rows = crate::capacity::elastic::rows_check::Rows::new(count, window)
+                .map_err(|msg| End::Failed(msg.into()))?;
+            if !result.validated || !rows.fits(result.context_tokens) {
+                return Err(End::Failed("These rows need more room than the measured Mac context provides. Choose fewer rows or a smaller window.".into()));
+            }
+            // Only the opted-in second engine gets its own time budget.
+            // The first engine and all regular probes keep their deadlines.
+            let stepper = Stepper::new(
+                Arc::clone(&self.sampler),
+                cx.cancel.clone(),
+                TimeBudget::mac(Arc::clone(&self.clock)),
+            );
+            self.state.progress = Self::STEPS;
+            self.state.notice = None;
+            self.state.checking = Some(rows);
+            self.launch(&stepper, cx, 1, false).await?;
+            self.ensure_loaded(&stepper, cx, None).await?;
+            let client = self
+                .engines
+                .row_client()
+                .ok_or_else(|| End::Failed("The Mac rows probe did not start.".into()))?;
+            self.state.rows = Some(
+                rows.check(client, &stepper, cx, self.state.budget_bytes, Self::STEPS)
+                    .await?,
+            );
+            self.state.progress += crate::capacity::elastic::rows_check::STEPS;
+        }
         let plan = inputs.planned(measured(resident_bytes / u64::from(instances)));
         Ok(self.result(
             result,
@@ -1210,6 +1257,17 @@ where
 {
     fn calibration_instances(&self, _configured: u32) -> u32 {
         self.inputs.initial_count()
+    }
+
+    fn save_rows(
+        &self,
+        state: &std::path::Path,
+        receipt: &crate::capacity::CapacityReceipt,
+    ) -> std::io::Result<()> {
+        if let Some(check) = &self.state.rows {
+            check.save(state, receipt)?;
+        }
+        Ok(())
     }
 
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {

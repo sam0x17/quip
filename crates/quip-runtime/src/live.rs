@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 mod wait;
 
@@ -27,6 +27,7 @@ struct State {
 struct Slot {
     lease: RunLease,
     preview: Option<TurnPreview>,
+    steering: Option<mpsc::Sender<SteeringRequest>>,
     completed_at: Option<u64>,
     receipt: Option<NoticeReceipt>,
 }
@@ -80,6 +81,7 @@ impl LivePreviews {
                 Slot {
                     lease,
                     preview: None,
+                    steering: None,
                     completed_at: None,
                     receipt,
                 },
@@ -89,6 +91,41 @@ impl LivePreviews {
             previews: self.clone(),
             lease,
         })
+    }
+
+    pub fn steering(&self, lease: RunLease) -> Option<mpsc::Receiver<SteeringRequest>> {
+        let mut state = self.0.lock().ok()?;
+        let slot = state.slots.get_mut(&lease.run_id)?;
+        if slot.lease != lease || slot.completed_at.is_some() || slot.steering.is_some() {
+            return None;
+        }
+        // Keep a short FIFO so a late keypress for an edited input can
+        // never overwrite a valid request from another client.
+        let (send, receive) = mpsc::channel(16);
+        slot.steering = Some(send);
+        Some(receive)
+    }
+
+    /// A client can have seen an earlier generation or epoch. Never wake
+    /// its replacement. On overflow the saved queue still delivers normally.
+    pub fn steer(&self, request: &SteeringRequest) -> bool {
+        let Ok(state) = self.0.lock() else {
+            return false;
+        };
+        let Some(slot) = state.slots.get(&request.lease.run_id) else {
+            return false;
+        };
+        slot.lease == request.lease
+            && slot.completed_at.is_none()
+            && slot.preview.as_ref().is_some_and(|preview| {
+                preview.steerable
+                    && preview.phase == TurnPhase::Generating
+                    && preview.stream_id == request.stream_id
+            })
+            && slot
+                .steering
+                .as_ref()
+                .is_some_and(|send| send.try_send(request.clone()).is_ok())
     }
 
     pub fn finish(&self, lease: RunLease) {
@@ -240,6 +277,7 @@ mod tests {
 
     fn preview(lease: RunLease, revision: u64) -> TurnPreview {
         TurnPreview {
+            steerable: true,
             lease,
             stream_id: "one".into(),
             revision,
@@ -352,6 +390,57 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn steering_only_wakes_the_live_generation_the_client_saw() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let observer = previews.begin(lease);
+        let mut signal = previews.steering(lease).unwrap();
+        let request = SteeringRequest {
+            lease,
+            stream_id: "one".into(),
+            input_id: NodeId::new(),
+        };
+        assert!(!previews.steer(&request));
+        observer.observe(&preview(lease, 1));
+        assert!(!previews.steer(&SteeringRequest {
+            stream_id: "other".into(),
+            ..request.clone()
+        }));
+        assert!(signal.try_recv().is_err());
+        assert!(previews.steer(&request));
+        let stale = SteeringRequest {
+            input_id: NodeId::new(),
+            ..request.clone()
+        };
+        assert!(previews.steer(&stale));
+        assert_eq!(signal.try_recv().unwrap(), request);
+        assert_eq!(signal.try_recv().unwrap(), stale);
+        observer.observe(&TurnPreview {
+            phase: TurnPhase::WaitingForModel,
+            ..preview(lease, 2)
+        });
+        assert!(!previews.steer(&request));
+        observer.observe(&TurnPreview {
+            steerable: false,
+            ..preview(lease, 3)
+        });
+        assert!(!previews.steer(&request));
+        observer.observe(&preview(lease, 4));
+        previews.finish(lease);
+        assert!(!previews.steer(&request));
+        assert!(signal.try_recv().is_err());
+        let resumed = RunLease { epoch: 2, ..lease };
+        let observer = previews.begin(resumed);
+        let mut signal = previews.steering(resumed).unwrap();
+        observer.observe(&preview(resumed, 1));
+        assert!(!previews.steer(&request));
+        assert!(signal.try_recv().is_err());
     }
 
     #[test]

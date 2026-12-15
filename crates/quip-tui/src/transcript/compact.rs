@@ -20,10 +20,21 @@ use unicode_width::UnicodeWidthStr;
 /// is dropped.
 const MIN_CUT: usize = 8;
 
+/// Leave room for the verb and the padding even on a narrow screen.
+pub(super) fn disclosure(open: bool, width: u16) -> &'static str {
+    if usize::from(width) < MIN_CUT + 2 + 4 {
+        ""
+    } else if open {
+        "[-] "
+    } else {
+        "[+] "
+    }
+}
+
 /// A run of folded calls on one row: one call names its target, more are
 /// counted by verb. Failed commands each add a `⎿` line, which outlasts the
 /// row's failure mark at narrow widths.
-pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
+pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>], open: bool) {
     let failures: Vec<_> = calls
         .iter()
         .filter_map(|call| Some((call, call.exit_failure()?)))
@@ -38,7 +49,7 @@ pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
             row
         }
     };
-    row.push(rows, width);
+    row.push(rows, width, (calls.len() > 1).then_some(open));
     for (call, code) in failures {
         let last = last_line(call);
         if calls.len() == 1 {
@@ -61,7 +72,7 @@ pub(super) fn activity(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
 }
 
 /// An edit or write, or consecutive edits of one path.
-pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
+pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>], open: bool) {
     let Some(first) = calls.first() else {
         return;
     };
@@ -86,13 +97,13 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
             Phrase::text(" file"),
         ];
     }
-    if first.kind() == ToolKind::Write {
+    if first.kind() == ToolKind::Write && first.summary.and_then(|summary| summary.diff).is_none() {
         row.lines = first
             .summary
             .and_then(|summary| summary.lines)
             .map(|lines| plural(lines, "line", "lines"));
     }
-    if first.kind() == ToolKind::Edit {
+    if matches!(first.kind(), ToolKind::Edit | ToolKind::Write) {
         let stats: Option<Vec<_>> = calls
             .iter()
             .map(|call| call.summary.and_then(|summary| summary.diff))
@@ -110,7 +121,7 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
             row.diff = Some(Diff { totals, edits });
         }
     }
-    row.push(rows, width);
+    row.push(rows, width, Some(open));
 }
 
 /// A call that has not settled (design 3.6): the spinner, the call's verb
@@ -144,7 +155,7 @@ pub(super) fn live(
         row.spinner = Some(spinner);
         row.ellipsis = kind == ToolKind::Spawn;
         row.elapsed = elapsed.and_then(running);
-        row.push(rows, width);
+        row.push(rows, width, None);
         return;
     }
     let calling = format!("Calling {}", call.name);
@@ -173,7 +184,7 @@ pub(super) fn live(
     row.spinner = Some(spinner);
     row.ellipsis = changes;
     row.elapsed = elapsed.and_then(running);
-    row.push(rows, width);
+    row.push(rows, width, None);
 }
 
 /// The row of a run of one call.
@@ -487,9 +498,10 @@ impl Row {
     }
 
     /// Draw the row in `width` columns, dropping parts until it fits.
-    fn push(mut self, rows: &mut Rows, width: u16) {
+    fn push(mut self, rows: &mut Rows, width: u16, open: Option<bool>) {
+        let marker = open.map_or("", |open| disclosure(open, width));
         let pad = width >= 4;
-        let columns = usize::from(width.max(1)) - if pad { 2 } else { 0 };
+        let columns = usize::from(width.max(1)) - marker.len() - if pad { 2 } else { 0 };
         let theme = rows.theme;
         let (phrase, target, after) =
             (self.phrase.clone(), self.target.clone(), self.after.clone());
@@ -524,10 +536,13 @@ impl Row {
         if self.width(theme) > columns {
             spans = clip(spans, columns);
         }
+        if !marker.is_empty() {
+            spans.insert(0, Span::styled(marker, theme.tool_output));
+        }
         if pad {
             spans.insert(0, Span::raw(" "));
         }
-        let lead = usize::from(pad);
+        let lead = usize::from(pad) + marker.len();
         let source = RowSource {
             links: link.and_then(|(target, text)| {
                 links::row_links([(lead + text.start, None), (text.len(), Some(&target))])

@@ -46,7 +46,11 @@ fn prepare(store: &mut Store, run: &Run, call_id: &str, name: &str) -> ToolInvoc
             id: ToolInvocationId::new(),
             call_id: call_id.into(),
             name: name.into(),
-            arguments: json!({"path": "src/lib.rs", "edits": [{"oldText": "secret", "newText": "x"}]}),
+            arguments: if name == "write" {
+                json!({"path":"src/lib.rs", "content":"recorded\n+literally plus\n"})
+            } else {
+                json!({"path": "src/lib.rs", "edits": [{"oldText": "secret", "newText": "x"}]})
+            },
             effect: EffectKind::Mutating,
         },
     ) {
@@ -228,6 +232,46 @@ fn a_patch_over_max_bytes_ends_at_its_last_whole_line() {
 }
 
 #[test]
+fn a_write_uses_only_saved_evidence_and_reconstructs_only_a_known_creation() {
+    let mut store = Store::in_memory().unwrap();
+    let blobs = BlobStore::in_memory();
+    let run = chat(&mut store);
+    for (details, expected) in [
+        (
+            json!({"patch": PATCH, "display": {"created": false}}),
+            Some(PATCH),
+        ),
+        (
+            json!({"display": {"lines": 2, "created": true}}),
+            Some("@@ -0,0 +1,2 @@\n+recorded\n++literally plus\n"),
+        ),
+        (json!({"display": {"created": false}}), None),
+        (
+            json!({"outcome_unknown": true, "display": {"created": true}}),
+            None,
+        ),
+        (json!({"display": {"created": true}, "patch": null}), None),
+        (json!({}), None),
+    ] {
+        let write = settled(
+            &mut store,
+            &run,
+            "write",
+            false,
+            vec![ContentBlock::text("Wrote.")],
+            details,
+        );
+        let (summaries, _) = store
+            .tool_summaries(run.session_id, std::slice::from_ref(&write.call_id))
+            .unwrap();
+        assert_eq!(summaries[0].has_patch, expected.is_some());
+        let saved = read(&store, &blobs, &write, 1024);
+        assert_eq!(saved.patch.as_deref(), expected);
+        assert!(!saved.truncated);
+    }
+}
+
+#[test]
 fn other_tools_failed_edits_and_unsettled_edits_have_no_patch() {
     let mut store = Store::in_memory().unwrap();
     let blobs = BlobStore::in_memory();
@@ -238,13 +282,21 @@ fn other_tools_failed_edits_and_unsettled_edits_have_no_patch() {
         blob: None,
         display: None,
     };
+    let other = settled(
+        &mut store,
+        &run,
+        "read",
+        false,
+        vec![ContentBlock::text("Read.")],
+        json!({"patch": PATCH}),
+    );
     let write = settled(
         &mut store,
         &run,
         "write",
-        false,
-        vec![ContentBlock::text("Wrote.")],
-        json!({"patch": PATCH}),
+        true,
+        vec![ContentBlock::text("Denied.")],
+        json!({"display": {"created": true}}),
     );
     let failed = settled(
         &mut store,
@@ -255,7 +307,7 @@ fn other_tools_failed_edits_and_unsettled_edits_have_no_patch() {
         json!({"patch": PATCH, "display": {"file_lines": 1}}),
     );
     let pending = prepare(&mut store, &run, "call-pending", "edit");
-    for tool in [&write, &failed, &pending] {
+    for tool in [&other, &write, &failed, &pending] {
         assert_eq!(read(&store, &blobs, tool, 1024), none);
     }
     assert!(matches!(

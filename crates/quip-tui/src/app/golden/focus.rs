@@ -103,13 +103,13 @@ fn item_focus_screens_match_their_goldens() {
         press(&mut app, &actions, KeyCode::Up);
         assert_eq!(
             highlighted(&mut app, width, height),
-            [" Created tests/test_edge.py (32 lines)"]
+            [" [+] Created tests/test_edge.py (32 lines)"]
         );
         press(&mut app, &actions, KeyCode::Up);
         goldens.check("focus-02-edit", &mut app, width, height);
         assert_eq!(
             highlighted(&mut app, width, height),
-            [" Edited src/calc.py (+6 -4)"]
+            [" [+] Edited src/calc.py (+6 -4)"]
         );
 
         // Enter opens the edit's row into the full box with its diff, which
@@ -118,7 +118,10 @@ fn item_focus_screens_match_their_goldens() {
         serve_patches(&mut app, &actions, &mut asked);
         goldens.check("focus-03-edit-open", &mut app, width, height);
         let shown = highlighted(&mut app, width, height);
-        assert!(shown.contains(&" edit src/calc.py".into()), "{shown:#?}");
+        assert!(
+            shown.contains(&" [-] edit src/calc.py".into()),
+            "{shown:#?}"
+        );
         assert!(
             shown.iter().any(|row| row.starts_with(" -23     # BUG")),
             "{shown:#?}"
@@ -126,7 +129,7 @@ fn item_focus_screens_match_their_goldens() {
         press(&mut app, &actions, KeyCode::Enter);
         assert_eq!(
             highlighted(&mut app, width, height),
-            [" Edited src/calc.py (+6 -4)"]
+            [" [+] Edited src/calc.py (+6 -4)"]
         );
 
         // Space shows one more level as Enter does: the failed command's
@@ -166,6 +169,35 @@ fn item_focus_screens_match_their_goldens() {
     goldens.finish("focus-");
 }
 
+#[test]
+fn a_focused_write_toggles_between_its_row_and_all_its_lines() {
+    let _palette = TestPalette::Dark.install();
+    let (actions, _asked) = mpsc::channel(16);
+    let mut app = attached(TURN);
+    screen_text(&mut app, 80, 24);
+    alt_o(&mut app, &actions);
+    press(&mut app, &actions, KeyCode::Up);
+    press(&mut app, &actions, KeyCode::Up);
+    let folded = highlighted(&mut app, 80, 24);
+    assert_eq!(folded, [" [+] Created tests/test_edge.py (32 lines)"]);
+
+    press(&mut app, &actions, KeyCode::Enter);
+    let body = highlighted(&mut app, 80, 24);
+    assert!(
+        body.contains(&" [-] write tests/test_edge.py".into()),
+        "{body:?}"
+    );
+    // The write predates saved patches. Even lines beyond the preview
+    // and the edge of the screen are present on the first activation.
+    assert!(
+        transcript_text(&mut app, 80)
+            .iter()
+            .any(|row| row.contains("if name.startswith("))
+    );
+    press(&mut app, &actions, KeyCode::Char(' '));
+    assert_eq!(highlighted(&mut app, 80, 24), folded);
+}
+
 /// Up and Down stop at the oldest and newest items, and the view scrolls
 /// to keep the focused item on screen.
 #[test]
@@ -187,7 +219,7 @@ fn item_focus_moves_between_items_and_keeps_the_focused_one_on_screen() {
     }
     assert_eq!(seen.len(), 8, "{seen:#?}");
     assert_eq!(seen[7], [" Thinking..."]);
-    assert_eq!(seen[6], [" Ran 1 command, read 2 files"]);
+    assert_eq!(seen[6], [" [+] Ran 1 command, read 2 files"]);
     assert!(
         !app.scroll.following(),
         "the view scrolled up to the first item"
@@ -258,12 +290,12 @@ fn item_focus_opens_a_group_and_moves_into_its_boxes() {
     }
     assert_eq!(
         highlighted(&mut app, width, height),
-        [" Ran 1 command, read 2 files"]
+        [" [+] Ran 1 command, read 2 files"]
     );
     press(&mut app, &actions, KeyCode::Enter);
     assert_eq!(
         highlighted(&mut app, width, height),
-        [" Ran 1 command, read 2 files"]
+        [" [-] Ran 1 command, read 2 files"]
     );
     let rows = transcript_text(&mut app, width);
     assert!(rows.contains(&" read src/calc.py".into()), "{rows:#?}");
@@ -288,7 +320,7 @@ fn item_focus_opens_a_group_and_moves_into_its_boxes() {
         transcript_text(&mut app, width).contains(&" def add(a, b):".into()),
         "{file:#?}"
     );
-    while highlighted(&mut app, width, height) != [" Ran 1 command, read 2 files"] {
+    while highlighted(&mut app, width, height) != [" [-] Ran 1 command, read 2 files"] {
         press(&mut app, &actions, KeyCode::Up);
     }
     press(&mut app, &actions, KeyCode::Enter);
@@ -558,7 +590,7 @@ fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
     press(&mut app, &actions, KeyCode::Up);
     let (plan, selected, _) = draw(&mut app);
     assert_ne!(plan, InlinePlan::Full);
-    assert_eq!(selected, [" Edited src/calc.py (+6 -4)"]);
+    assert_eq!(selected, [" [+] Edited src/calc.py (+6 -4)"]);
     app.transcript.show_hotkeys(app.keymap.hotkeys(false));
     let (plan, _, _) = draw(&mut app);
     assert_ne!(plan, InlinePlan::Full);
@@ -601,7 +633,7 @@ fn regular_mode_focus_stays_inside_the_window_and_reprints_once_above_it() {
         "{selected:#?}"
     );
     assert!(
-        selected.contains(&" edit src/calc.py".into()),
+        selected.contains(&" [-] edit src/calc.py".into()),
         "{selected:#?}"
     );
     assert_eq!(fulls.get(), 2);

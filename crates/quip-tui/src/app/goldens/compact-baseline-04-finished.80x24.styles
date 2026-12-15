@@ -1,7 +1,7 @@
 cursor hidden
-0 1..19 fg=#9d9d9d
-0 19..21 fg=#9d9d9d bold
-0 21..28 fg=#9d9d9d
+0 1..23 fg=#9d9d9d
+0 23..25 fg=#9d9d9d bold
+0 25..32 fg=#9d9d9d
 1 1..64 fg=#9d9d9d
 1 64..66 fg=#9d9d9d bold
 1 66..79 fg=#9d9d9d

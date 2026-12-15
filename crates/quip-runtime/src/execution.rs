@@ -97,6 +97,8 @@ pub struct ExecutionConfig {
     /// When a long `bash` call detaches into a background job, and how many
     /// jobs may run. Constants as well.
     pub jobs: JobConfig,
+    /// Read-only process evidence for interrupted workspace operations.
+    pub process_inspector: Arc<dyn process::ProcessInspector>,
     pub(crate) agents_from_settings: bool,
     /// The effective context ceiling. For an endpoint Quip does not manage,
     /// `policy.context_window` matches its limit. A managed engine resolves
@@ -116,6 +118,9 @@ pub struct ExecutionConfig {
     /// the configured one, whose capacity is `capacity`. Empty while the
     /// engine serves one model.
     pub(crate) other_capacity: Vec<(String, crate::capacity::ContextCapacity)>,
+    /// Linux placement and inference must update the same health record.
+    pub(crate) worker_health:
+        std::collections::BTreeMap<String, Arc<crate::capacity::health::HealthMonitor>>,
     /// Large system prompts counted by the backend's tokenizer. One daemon
     /// shares them between its runs, its display profiles and its imports,
     /// since clones share the counts.
@@ -307,12 +312,14 @@ impl ExecutionConfig {
             tools: ToolSettings::default(),
             mail_limits: MailLimits::default(),
             jobs: JobConfig::default(),
+            process_inspector: Arc::new(process::SystemInspector::default()),
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
             launched: None,
             full_window: false,
             other_capacity: Vec::new(),
+            worker_health: Default::default(),
             system_tokens: SystemTokenCache::default(),
         };
         config.refresh_chat_model_limits();
@@ -363,7 +370,7 @@ pub(crate) struct Control {
 struct ActiveRun {
     /// A managed model chosen when this turn began. The saved default
     /// may change while it runs.
-    default_model: Option<String>,
+    turn_models: Option<Arc<chat_models::TurnModels>>,
     ephemeral: Option<Arc<EphemeralChat>>,
     lease: RunLease,
     session_id: SessionId,
@@ -412,9 +419,8 @@ struct TurnSettings {
     policy: CompactionPolicy,
     /// The saved default and per-model thinking levels.
     thinking: ThinkingPreferences,
-    /// The model a chat without one of its own uses, when the saved
-    /// settings choose it at each turn: a managed oMLX engine's
-    /// `execution.model`.
+    /// The saved model for a chat without a choice of its own. A managed
+    /// run resolves it against the available models once at startup.
     default_model: Option<String>,
 }
 
@@ -501,13 +507,18 @@ impl Supervisor {
         paths: &RuntimePaths,
         journal: JournalHandle,
         live_settings: Option<Arc<crate::settings::LiveSettings>>,
+        guard_model_shells: bool,
     ) -> Result<Self> {
         config.validate()?;
         let blobs = Arc::new(
             BlobStore::open(paths.state.join("blobs"))
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
-        let tools = Arc::new(NativeTools::new());
+        let tools = Arc::new(if guard_model_shells {
+            NativeTools::new().with_shell_guard()
+        } else {
+            NativeTools::new()
+        });
         let tool_signal = Arc::new(tokio::sync::Notify::new());
         // One set of settings readers, so every check knows what the others
         // last found, starting from the settings the daemon started with.
@@ -1208,14 +1219,17 @@ impl Supervisor {
         if let Some(refusal) = supersede::refusal(&request.command, &self.active) {
             return Err(refusal);
         }
-        let session_id = match request.command {
-            Command::BeginTurn { session_id, .. } => session_id,
-            Command::ResumeRun { run_id, .. } => {
-                journal
-                    .get_run(run_id)
-                    .await
-                    .map_err(store_error)?
-                    .session_id
+        let (session_id, blocked) = match request.command {
+            Command::BeginTurn { session_id, .. } => (session_id, None),
+            Command::ResumeRun {
+                run_id,
+                expected_epoch,
+            } => {
+                let run = journal.get_run(run_id).await.map_err(store_error)?;
+                let blocked = ephemeral.is_none()
+                    && run.state == RunState::Blocked
+                    && run.epoch == expected_epoch;
+                (run.session_id, blocked.then_some(run_id))
             }
             _ => unreachable!("validated execution command"),
         };
@@ -1234,7 +1248,7 @@ impl Supervisor {
                 "a shared child is still working in this directory",
             ));
         }
-        let execution = journal
+        let mut execution = journal
             .call(move |store| {
                 match store.get_agent(session_id) {
                     Ok(_) => {
@@ -1275,7 +1289,21 @@ impl Supervisor {
                 store.execute_with_disposition(&request, crate::now_ms())
             })
             .await
-            .map_err(store_error)?;
+            .map_err(store_error);
+        // A fenced model call cannot be replayed to read its workspace
+        // receipt. Explain the interruption on the refused resume instead.
+        if let Err(error) = &mut execution
+            && error.code == ErrorCode::Conflict
+            && let Some(run) = blocked
+            && let Some(note) = self
+                .coordination
+                .interrupted_workspace(run, &prepared.tool_context.cwd)
+                .await
+        {
+            error.message.push('\n');
+            error.message.push_str(&note);
+        }
+        let execution = execution?;
         if execution.disposition == CommandDisposition::Applied {
             let CommandResult::Run(run) = &execution.outcome.result else {
                 return Err(protocol(
@@ -1529,7 +1557,6 @@ impl Supervisor {
             external,
             secrets,
         } = prepared;
-        let default_model = turn.default_model.clone();
         let directory = tool_context.cwd.clone();
         // An answer run reads and sends mail only, so it writes nothing to a
         // shared checkout.
@@ -1637,6 +1664,10 @@ impl Supervisor {
             crate::resources::ResourceRoots::new(&tool_context.environment, &tool_context.cwd);
         let resource_cwd = tool_context.cwd.clone();
         let resource_config = self.resource_config_dir.clone();
+        let mut inference = self
+            .chat_inference_for(journal, &turn)
+            .with_external(external);
+        let turn_models = inference.bind_turn_models();
         let mut executor = Executor {
             journal: journal.shared(),
             provider,
@@ -1644,10 +1675,7 @@ impl Supervisor {
             blobs: blobs.clone(),
             admission: self.admission.clone(),
             inference_gate: None,
-            inference_router: Some(Arc::new(
-                self.chat_inference_for(journal, &turn)
-                    .with_external(external),
-            )),
+            inference_router: Some(Arc::new(inference)),
             private: ephemeral.is_some(),
             tool_context,
             policy: turn.policy,
@@ -1703,6 +1731,11 @@ impl Supervisor {
         let token = cancellation.clone();
         let generation_stop = cancellation.child_token();
         let stop = generation_stop.clone();
+        let steering = if answering {
+            None
+        } else {
+            previews.steering(lease)
+        };
         let task = self.tasks.spawn(async move {
             let result = async {
                 let selected = launch.clone();
@@ -1782,6 +1815,7 @@ impl Supervisor {
                             goal_attempt: goal_id.is_some(),
                             retry_output,
                             generation_stop: Some(stop),
+                            steering,
                             answer,
                         },
                     )
@@ -1795,7 +1829,7 @@ impl Supervisor {
         self.active.insert(
             run.id,
             ActiveRun {
-                default_model,
+                turn_models,
                 ephemeral,
                 lease,
                 session_id: run.session_id,

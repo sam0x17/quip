@@ -10,16 +10,42 @@ journal format or the library APIs.
 
 ### Added
 
-- Press Enter to steer a running goal, even between steps. Chat normally
-  while the goal is paused or blocked. Its queued instructions wait for
-  it to resume. Alt+Enter queues a follow-up. Separating goal and chat
-  messages upgrades the journal to schema 20 after a verified backup.
+- An edit that cannot find the exact text now tells the model to read
+  the file again and correct the edit. An earlier blocked chat turn
+  with a verified receipt for that mismatch can continue with
+  `/run-resume`. Older goal attempts still require reconciliation.
+- On a Mac with one resident oMLX model, try [simultaneous
+  requests](docs/development.md#simultaneous-requests-on-a-mac)
+  with a fixed context per chat. This requires an explicit plan and a
+  successful measurement.
+- Quip stops foreground shell and managed Git process groups if the
+  daemon dies. Recorded background jobs can continue. Inspect an
+  interrupted command with `quip run uncertain-effects --session ID`
+  before reconciling its effects.
+
+- Press Enter to steer active work. Pending steering follows the chat
+  through pauses, restarts and goal changes. A resumed goal sees the
+  conversation since it stopped. During generation, Esc sends pending
+  steering immediately. Tab queues a follow-up. Shift+Left edits the
+  last queued message from an empty editor. Steering now arrives
+  together by default. Explicit delivery settings still apply.
+- The Working line shows elapsed time and background terminals. Use
+  `/ps` and `/stop` in the current chat. Expand and collapse changes with
+  `[+]` and `[-]`. File writes now include diffs when available.
+- A second `quip update` follows the current update and reports its result.
+
+- Queuing input for a goal or starting a separate turn during a held
+  goal upgrades the journal to schema 20 after a verified backup.
   Older builds cannot open the upgraded journal.
 
 - Use `/move` to change a saved chat's working directory. `quip resume` now
   shows all projects immediately. Tab still switches the search scope.
 - Setup uses hardware estimates or saved measurements by default. Hardware
   probes are optional. The logo keeps turning during a probe.
+
+- On Linux, switch between installed local models in `/model`. The managed
+  engine waits for requests to finish before adding a new installation.
+  Changing the default in `/settings` takes effect on the next turn.
 
 - On Linux, you can review a service migration, install the replacement
   while inference stays stopped, and activate it separately. If an

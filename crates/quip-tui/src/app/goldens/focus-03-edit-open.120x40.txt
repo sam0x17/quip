@@ -1,5 +1,5 @@
                                                                                                                        │
- edit src/calc.py                                                                                                      │
+ [-] edit src/calc.py                                                                                                  │
                                                                                                                        │
      ...                                                                                                               │
   19     return a / b                                                                                                  │
@@ -28,7 +28,7 @@
                                                                                                                        │
  Adding edge-case tests.                                                                                               │
                                                                                                                        │
- Created tests/test_edge.py (32 lines)                                                                                 │
+ [+] Created tests/test_edge.py (32 lines)                                                                             │
                                                                                                                        │
  Re-running the suite.                                                                                                 │
                                           ↓ Jump to latest message · Ctrl+End                                          │

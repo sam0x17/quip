@@ -58,6 +58,17 @@ impl Measurement for DaemonMeasurement {
         }
     }
 
+    fn save_rows(
+        &self,
+        state: &Path,
+        receipt: &crate::capacity::CapacityReceipt,
+    ) -> std::io::Result<()> {
+        if let Self::Mac(mac) = self {
+            mac.save_rows(state, receipt)?;
+        }
+        Ok(())
+    }
+
     async fn measure(&mut self, context: &mut MeasureContext<'_>) -> Measured {
         match self {
             Self::Mac(measurement) => measurement.measure(context).await,
@@ -109,7 +120,18 @@ impl DaemonMeasurement {
                     seed,
                     Some(ProbeImage::largest(ImageTokenProfile::Qwen4Omlx)),
                 );
+                let rows = if request.trigger == quip_types::CapacityTrigger::Explicit
+                    && request.scope == CapacityScope::Full
+                    && !request.full_context
+                    && !request.dry_run
+                    && !request.include_offload
+                {
+                    omlx.rows_pin()
+                } else {
+                    None
+                };
                 let instances = match request.scope {
+                    CapacityScope::Full if rows.is_some() => InstancePolicy::Pinned(1),
                     CapacityScope::Full => target.instances,
                     CapacityScope::ContextOnly => {
                         InstancePolicy::Pinned(target.resolve(&paths.state).instances)
@@ -133,6 +155,7 @@ impl DaemonMeasurement {
                     include_offload: request.include_offload,
                 };
                 let engines = OmlxProbeEngines {
+                    rows,
                     plan: plan.clone(),
                     paths: paths.clone(),
                     run_id: run_id.to_owned(),
@@ -363,6 +386,7 @@ fn backend(error: impl std::fmt::Display) -> OracleError {
 
 /// oMLX probe engines of the production plan, one at a time.
 pub(in crate::engine) struct OmlxProbeEngines {
+    rows: Option<crate::capacity::elastic::rows_check::Rows>,
     plan: Arc<EnginePlan>,
     paths: RuntimePaths,
     run_id: String,
@@ -373,6 +397,18 @@ pub(in crate::engine) struct OmlxProbeEngines {
 
 impl ProbeEngines for OmlxProbeEngines {
     type Session = RecallSession<OmlxOracle>;
+
+    fn planned_rows(&self) -> Option<(u8, u64)> {
+        let rows = self.rows?;
+        Some((rows.count, rows.window))
+    }
+
+    fn row_client(&self) -> Option<(OmlxOracle, RecallSpec)> {
+        Some((
+            OmlxOracle::new(self.engine.as_ref()?).ok()?,
+            self.spec.clone(),
+        ))
+    }
 
     async fn start(
         &mut self,
@@ -389,12 +425,21 @@ impl ProbeEngines for OmlxProbeEngines {
             );
         }
         let probe = self.probe.as_ref().expect("probe directory");
+        let rows = match spec.mac_rows {
+            Some(count) => Some(
+                self.rows
+                    .filter(|rows| rows.count == count && rows.window == spec.context_tokens)
+                    .ok_or_else(|| backend("unrecognized Mac rows check"))?,
+            ),
+            None => None,
+        };
         let engine = plan
-            .start_probe_with_offload(
+            .start_probe_generation(
                 probe,
                 NonZeroU32::new(spec.instances).unwrap_or(NonZeroU32::MIN),
                 u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
                 spec.ple_ssd_offload,
+                rows,
             )
             .await
             .map_err(backend)?;

@@ -231,6 +231,7 @@ impl Fixture {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         (stream, run, request)
@@ -540,6 +541,7 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
             &mut stream,
             &request,
             ServerResult::TurnPreview(Some(TurnPreview {
+                steerable: true,
                 lease: run.lease(),
                 stream_id: "stream".into(),
                 revision: 3,
@@ -617,6 +619,7 @@ fn serve_notice(fixture: Fixture, notice: &'static str) {
             &mut stream,
             &request,
             ServerResult::TurnPreview(Some(TurnPreview {
+                steerable: true,
                 lease: run.lease(),
                 stream_id: "stream".into(),
                 revision,
@@ -1331,6 +1334,7 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
             &mut stream,
             &request,
             ServerResult::TurnPreview(Some(TurnPreview {
+                steerable: true,
                 lease: resumed.lease(),
                 stream_id: "newer-attempt".into(),
                 revision: 1,
@@ -3005,6 +3009,7 @@ fn a_new_chat_asked_for_during_an_update_is_created_by_the_same_command_on_the_n
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         };
         reply(&mut stream, &request, receipt(turn.id, &run));

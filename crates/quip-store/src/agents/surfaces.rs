@@ -189,6 +189,7 @@ impl Store {
         )? {
             sent.extend(line(c, mail)?);
         }
+        let jobs = jobs::running_jobs(c, Some(id))?;
         Ok(MailboxSummary {
             cursor,
             questions,
@@ -198,7 +199,8 @@ impl Store {
             held: state.hold(c, id)?,
             deferred: state.deferral(c, id)?,
             sent,
-            jobs: jobs::running_jobs(c, Some(id))?
+            running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
+            jobs: jobs
                 .into_iter()
                 .take(MailboxSummary::LINES)
                 .map(|job| BackgroundJob {

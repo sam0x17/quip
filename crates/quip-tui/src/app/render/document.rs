@@ -185,6 +185,8 @@ mod tests {
         app.input_queue = Some((
             branch.id,
             vec![QueuedInputPreview {
+                id: None,
+                goal_id: None,
                 kind: QueuedInputKind::Steering,
                 preview: "queued".into(),
             }],
@@ -213,6 +215,7 @@ mod tests {
         changed(&mut app);
         let run = running(&app);
         app.preview = Some(TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "fixture".into(),
             revision: 1,

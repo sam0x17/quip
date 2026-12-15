@@ -12,6 +12,7 @@ use quip_tools::{
         Cancellation, GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult,
         NativeTools, ObserverFuture, ProcessObserver, ToolContext,
     },
+    process::{Liveness, ProcessInspector},
 };
 use quip_types::{
     AgentId, AgentSpawnArgs, AgentWorkspace, AgentWorkspaceChange, AgentWorkspaceChangeKind,
@@ -43,6 +44,7 @@ pub(super) struct Workspaces {
     state: PathBuf,
     journal: JournalHandle,
     tools: Arc<NativeTools>,
+    inspector: Arc<dyn ProcessInspector>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,11 +89,46 @@ struct Receipt {
 }
 
 impl Workspaces {
-    pub(super) fn new(state: &Path, journal: JournalHandle, tools: Arc<NativeTools>) -> Self {
+    pub(super) fn new(
+        state: &Path,
+        journal: JournalHandle,
+        tools: Arc<NativeTools>,
+        inspector: Arc<dyn ProcessInspector>,
+    ) -> Self {
         Self {
             state: state.join(DIRECTORY),
             journal,
             tools,
+            inspector,
+        }
+    }
+
+    /// A diagnostic only. Require the receipt and journal binding to agree.
+    /// On missing, incomplete or contradictory evidence keep the original
+    /// refusal unchanged. Never reopen the operation for execution.
+    pub(super) fn interrupted(
+        &self,
+        id: ToolInvocationId,
+        process: &ProcessIdentity,
+        cwd: &Path,
+    ) -> Option<String> {
+        let directory = Directory::open(&self.state.join("receipts")).ok()??;
+        let filename = format!("{id}.json");
+        let bytes = directory.read(&filename, RECORD_LIMIT).ok()??;
+        let record = serde_json::from_slice::<Record>(&bytes).ok()?;
+        match record.phase {
+            Phase::Bound(bound) if &bound == process => {
+                let mut message = interruption(&filename, process, self.inspector.as_ref());
+                if let Plan::Change(change) = record.plan
+                    && let Some(lock) = branch_lock(cwd, &change.target_branch)
+                {
+                    message.push_str(&format!(
+                        " Git lock {lock} is present. Check whether another Git operation is running before changing the lock."
+                    ));
+                }
+                Some(message)
+            }
+            _ => None,
         }
     }
 
@@ -160,7 +197,7 @@ impl Workspaces {
             return Err(uncertain("workspace receipt has an unexpected plan"));
         };
         let worktree = worktree.clone();
-        let result = match receipt.completed(&record)? {
+        let result = match receipt.completed(&record, self.inspector.as_ref())? {
             Some(result) => {
                 self.tools
                     .verify_git_worktree(&worktree, operation.context, cancellation)
@@ -245,7 +282,7 @@ impl Workspaces {
                 }))?
             }
         };
-        if let Some(result) = receipt.completed(&record)? {
+        if let Some(result) = receipt.completed(&record, self.inspector.as_ref())? {
             return Ok(result);
         }
         let Plan::Change(args) = &record.plan else {
@@ -279,6 +316,9 @@ impl Workspaces {
                     .await
             }
         };
+        if change.kind == AgentWorkspaceChangeKind::Integrate {
+            quip_types::fault_point!("workspace.integrate.before_confirm");
+        }
         receipt.confirm(record, result)
     }
 
@@ -341,6 +381,7 @@ impl Workspaces {
             .map_err(store_error)?;
         let mut context = operation.context.clone();
         context.process_observer = Arc::new(WorkspaceProcess {
+            integrating: name == "git_integrate",
             journal: self.journal.clone(),
             tool: operation.tool,
             parent,
@@ -395,14 +436,17 @@ impl Receipt {
         Ok(record)
     }
 
-    fn completed(&self, record: &Record) -> Result<Option<ToolResult>, ToolError> {
+    fn completed(
+        &self,
+        record: &Record,
+        inspector: &dyn ProcessInspector,
+    ) -> Result<Option<ToolResult>, ToolError> {
         match &record.phase {
             Phase::Planned => Ok(None),
             Phase::Complete(result) => Ok(Some((**result).clone())),
-            Phase::Bound(process) => Err(uncertain(format!(
-                "workspace operation {} recorded process {} before interruption; inspect the checkout and journal",
-                self.filename, process.pid
-            ))),
+            Phase::Bound(process) => {
+                Err(uncertain(interruption(&self.filename, process, inspector)))
+            }
         }
     }
 
@@ -428,7 +472,55 @@ impl Receipt {
     }
 }
 
+fn interruption(
+    filename: &str,
+    process: &ProcessIdentity,
+    inspector: &dyn ProcessInspector,
+) -> String {
+    let state = match inspector.liveness(process) {
+        Liveness::Running => "running",
+        Liveness::Exited => "exited",
+        Liveness::Reused => "PID reused by another process",
+        Liveness::Rebooted => "boot changed",
+        Liveness::Unknown(_) => "unknown",
+    };
+    format!(
+        "Workspace operation {filename} was interrupted. Recorded process {} ({state}). Inspect the checkout and journal.",
+        process.pid
+    )
+}
+
+// Check for a loose ref lock in a normal checkout without running Git,
+// opening the lock, or following a gitfile to another directory.
+fn branch_lock(cwd: &Path, branch: &str) -> Option<String> {
+    if branch.chars().any(char::is_control)
+        || branch
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    let path = format!("refs/heads/{branch}.lock");
+    for parent in cwd.ancestors() {
+        let git = parent.join(".git");
+        match git.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {
+                return git
+                    .join(&path)
+                    .symlink_metadata()
+                    .ok()?
+                    .is_file()
+                    .then_some(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
 struct WorkspaceProcess {
+    integrating: bool,
     journal: JournalHandle,
     tool: Option<(RunLease, ToolInvocationId)>,
     parent: SessionId,
@@ -473,7 +565,13 @@ impl ProcessObserver for WorkspaceProcess {
                     Ok(())
                 })
                 .await
-                .map_err(|error| uncertain(error.to_string()))
+                .map_err(|error| uncertain(error.to_string()))?;
+            // Both records must name the same process before the gate
+            // opens. A crash here leaves no ambiguity about its identity.
+            if self.integrating {
+                quip_types::fault_point!("workspace.integrate.after_bind");
+            }
+            Ok(())
         })
     }
 }
@@ -599,12 +697,13 @@ mod tests {
                 base_commit: "a".repeat(40),
             }))
             .unwrap();
-        assert!(receipt.completed(&record).unwrap().is_none());
+        let inspector = quip_tools::process::SystemInspector::default();
+        assert!(receipt.completed(&record, &inspector).unwrap().is_none());
         record.phase = Phase::Bound(ProcessIdentity {
-            pid: 99,
+            pid: std::process::id(),
             start_identity: "fixture".into(),
             boot_identity: "fixture".into(),
-            process_group: Some(99),
+            process_group: None,
         });
         write_record(&receipt.directory, &receipt.filename, &record).unwrap();
         drop(receipt);
@@ -620,8 +719,8 @@ mod tests {
         assert!(Receipt::open(root.path(), operation, &"create one checkout").is_err());
         let reopened = receipt.read().unwrap().unwrap();
         assert!(matches!(
-            receipt.completed(&reopened),
-            Err(ToolError::Uncertain(_))
+            receipt.completed(&reopened, &inspector),
+            Err(ToolError::Uncertain(reason)) if reason.contains("(boot changed)")
         ));
         assert!(!root.path().join("child").exists());
     }

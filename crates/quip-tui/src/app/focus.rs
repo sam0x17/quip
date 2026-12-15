@@ -45,7 +45,7 @@ pub(super) const NOTHING_TO_INSPECT: &str = "No items to inspect on screen.";
 #[derive(Clone, Debug)]
 pub(super) struct Focus {
     pub(super) item: Item,
-    /// The single call's row the focused box was opened from.
+    /// The row the focused box can fold back into.
     from: Option<Item>,
     /// The item's first row, counted from the transcript's first, near
     /// which focus stays when the item is gone.

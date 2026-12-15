@@ -180,7 +180,7 @@ fn summaries_carry_display_facts_in_the_order_asked_without_unknown_or_repeated_
                 lines: Some(12),
                 diff: None,
                 created: Some(true),
-                has_patch: false,
+                has_patch: true,
                 job: None,
             },
             ToolSummary {

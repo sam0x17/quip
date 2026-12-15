@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 fn preview(text_offset: u64, thinking_offset: u64, arguments_offset: u64) -> TurnPreview {
     TurnPreview {
+        steerable: true,
         lease: RunLease {
             run_id: "018f0000-0000-7000-8000-000000000001".parse().unwrap(),
             epoch: 2,
@@ -75,7 +76,9 @@ fn a_preview_from_an_older_daemon_reads_with_zero_offsets() {
     };
     assert!(fields.keys().all(|key| !key.ends_with("_offset")));
     fields.insert("truncated".into(), json!(true));
+    fields.remove("steerable");
     let read: TurnPreview = serde_json::from_value(older).unwrap();
+    assert!(!read.steerable);
     assert_eq!(
         (
             read.text_offset,

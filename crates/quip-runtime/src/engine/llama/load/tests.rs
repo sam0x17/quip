@@ -322,7 +322,7 @@ impl Harness {
         let clock = ManualClock::new();
         let gate = LlamaGate {
             transition: Arc::new(RwLock::new(())),
-            accepting: AtomicBool::new(true),
+            accepting: Arc::new(AtomicBool::new(true)),
             pid: ROUTER_PID,
             owned: Arc::new(|| true),
             activity: idle::Activity::new(),

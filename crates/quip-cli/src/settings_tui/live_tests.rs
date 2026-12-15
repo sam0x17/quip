@@ -33,12 +33,33 @@ fn managed(permissions: AgentPermissions) -> Settings {
     settings
 }
 
-/// [`managed`] on Linux's managed llama.cpp, whose model still changes
-/// only at a daemon start.
+/// [`managed`] on Linux's managed llama.cpp.
 fn managed_llama(permissions: AgentPermissions) -> Settings {
     Settings {
         execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
         ..managed(permissions)
+    }
+}
+
+/// A backend this build cannot run. Its default still goes through
+/// activation, so a scripted refusal can exercise the retry path.
+fn foreign_managed(permissions: AgentPermissions) -> Settings {
+    if cfg!(target_os = "linux") {
+        managed(permissions)
+    } else {
+        managed_llama(permissions)
+    }
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn native_managed(permissions: AgentPermissions) -> Settings {
+    if cfg!(target_os = "linux") {
+        managed_llama(permissions)
+    } else {
+        managed(permissions)
     }
 }
 
@@ -146,7 +167,7 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
     let paths = paths(root.path());
     let store = SettingsStore::open(&paths.config).unwrap();
     let initial = store
-        .initialize(managed_llama(AgentPermissions::RESEARCH))
+        .initialize(foreign_managed(AgentPermissions::RESEARCH))
         .unwrap();
     let (session, mut edited) = session(&paths);
     edited.agents.permissions = AgentPermissions::FULL;
@@ -210,13 +231,14 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
     );
 }
 
-/// A default model saved on managed oMLX applies at the next turn (design
-/// section 7.5): it is saved live, with the permissions, and nothing calls
-/// the rest, so no service restarts. Managed oMLX runs on Apple silicon
-/// only.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// The verified default can change alongside permissions while the
+/// service is busy. Neither change needs a restart.
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[tokio::test]
-async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
+async fn a_managed_default_model_saves_live_without_a_restart() {
     for (permissions, message) in [
         (
             AgentPermissions::RESEARCH,
@@ -234,8 +256,10 @@ async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
         let paths = paths(&root.path().canonicalize().unwrap());
         let store = SettingsStore::open(&paths.config).unwrap();
         let initial = store
-            .initialize(managed(AgentPermissions::RESEARCH))
+            .initialize(native_managed(AgentPermissions::RESEARCH))
             .unwrap();
+        let daemon = Daemon::start(&paths, &store, Daemon::SERVICE).await;
+        let (_, before) = connect(&paths).await.unwrap();
         let (mut session, mut edited) = session(&paths);
         let model = "qwen4-standard";
         let dir = initial
@@ -264,6 +288,10 @@ async fn a_managed_omlx_default_model_saves_live_without_a_restart() {
         );
         assert_eq!(saved.settings.agents.permissions, permissions);
         assert_eq!(saved.settings.revision, initial.settings.revision + 1);
+        let (_, after) = connect(&paths).await.unwrap();
+        assert_eq!(after.identity, before.identity);
+        assert!(after.settings.unwrap().restart_pending.is_empty());
+        daemon.stop().await;
     }
 }
 
@@ -334,8 +362,7 @@ impl super::machine::Machine for BusyService {
     }
 }
 
-/// Exercise the live writer independently of the host's apply class.
-/// A managed Linux engine still changes defaults only at daemon startup.
+/// Exercise the live writer with a concurrent change of model storage.
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", target_arch = "x86_64")
@@ -347,7 +374,7 @@ async fn a_live_default_rechecks_the_merged_destination_and_keeps_permissions_on
         let paths = paths(&root.path().canonicalize().unwrap());
         let store = SettingsStore::open(&paths.config).unwrap();
         let initial = store
-            .initialize(managed(AgentPermissions::RESEARCH))
+            .initialize(native_managed(AgentPermissions::RESEARCH))
             .unwrap();
         let id = "qwen4-standard";
         let dir = initial
@@ -393,21 +420,6 @@ async fn a_live_default_rechecks_the_merged_destination_and_keeps_permissions_on
     }
 }
 
-/// A change that waits for a restart on this platform's managed engine:
-/// the model on managed llama.cpp, the idle timeout on managed oMLX, whose
-/// model applies at the next turn.
-#[cfg(any(
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
-))]
-fn restart_edit(draft: &mut Draft) {
-    if cfg!(target_os = "linux") {
-        draft.model_alias = Some("qwen4-standard".into());
-    } else {
-        draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 60;
-    }
-}
-
 /// T17 through the managed save: the live write comes first, the managed
 /// save then checks and activates exactly the revision it left, and a
 /// service that refuses to stop leaves it in place for the retry.
@@ -416,7 +428,7 @@ fn restart_edit(draft: &mut Draft) {
     all(target_os = "linux", target_arch = "x86_64")
 ))]
 #[tokio::test]
-async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_their_revision() {
+async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_timeout_on_their_revision() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = paths(root.path());
     let store = SettingsStore::open(&paths.config).unwrap();
@@ -442,7 +454,7 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
         ..opened
     });
     edited.agents.permissions = NO_SHELL;
-    restart_edit(&mut edited);
+    edited.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 60;
 
     let applied = Arc::clone(&session)
         .save(Some(edited.clone()))
@@ -450,14 +462,7 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
         .unwrap();
     assert_eq!(
         applied.message,
-        format!(
-            "Agent permissions applied. {} not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
-            if cfg!(target_os = "linux") {
-                "The model change was"
-            } else {
-                "The other changes were"
-            }
-        )
+        "Agent permissions applied. The other changes were not applied because the daemon is busy. Retry Save and apply after the current work finishes."
     );
     let saved = store.load().unwrap();
     assert_eq!(saved.settings.agents.permissions, NO_SHELL);
@@ -474,7 +479,7 @@ async fn a_busy_managed_service_keeps_the_permissions_and_retries_the_model_on_t
         assert!(draft(desired) == edited, "the edited draft");
     }
 
-    // The retry activates only the model, over the same revision, and
+    // The retry activates only the timeout, over the same revision, and
     // writes nothing while the daemon stays busy.
     let error = Arc::clone(&session).save(Some(edited)).await.err().unwrap();
     assert_eq!(
@@ -526,20 +531,19 @@ async fn permissions_apply_while_a_model_download_holds_the_model_change() {
 
     let mut panel = SettingsSource.open(&paths).unwrap();
     panel.draft.agents.permissions = NO_SHELL;
-    restart_edit(&mut panel.draft);
+    panel
+        .draft
+        .managed_omlx
+        .as_mut()
+        .unwrap()
+        .idle_timeout_seconds = 60;
     let model = initial
         .settings
         .execution
         .managed_model()
         .unwrap()
         .to_owned();
-    let _download = store
-        .lock_model_download(if cfg!(target_os = "linux") {
-            "qwen4-standard"
-        } else {
-            &model
-        })
-        .unwrap();
+    let _download = store.lock_model_download(&model).unwrap();
     let applied = panel.session.save(Some(panel.draft)).await.unwrap();
     assert_eq!(
         applied.message,
@@ -653,7 +657,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
         let paths = paths(root.path());
         let store = SettingsStore::open(&paths.config).unwrap();
         let initial = store
-            .initialize(managed_llama(AgentPermissions::RESEARCH))
+            .initialize(foreign_managed(AgentPermissions::RESEARCH))
             .unwrap();
         let (session, mut edited) = session(&paths);
         edited.agents.permissions = AgentPermissions::FULL;

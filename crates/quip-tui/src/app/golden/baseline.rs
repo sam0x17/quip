@@ -226,6 +226,7 @@ fn run(session: &Session, state: RunState) -> Run {
         pause_requested: false,
         pause_reason: None,
         final_response: None,
+        attempt_started_at: None,
         model_retry: None,
     }
 }
@@ -417,6 +418,7 @@ fn walk(
     walk.history(&root, &fixture.root[..7]);
     walk.serve_patches(boxed);
     walk.update(Update::Preview(TurnPreview {
+        steerable: true,
         lease: running.lease(),
         stream_id: "fixture".into(),
         revision: 3,

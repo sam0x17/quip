@@ -98,7 +98,7 @@ impl Fixture {
         .unwrap();
         configure(&paths, &mut config);
         let slots = config.inference_slots as u32;
-        let supervisor = Supervisor::new(config, &paths, journal.clone(), None).unwrap();
+        let supervisor = Supervisor::new(config, &paths, journal.clone(), None, false).unwrap();
         let model_admission = supervisor
             .admission
             .clone()
@@ -192,7 +192,7 @@ impl Fixture {
         self.supervisor.active.insert(
             lease.run_id,
             ActiveRun {
-                default_model: None,
+                turn_models: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -247,7 +247,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         fixture.supervisor.active.insert(
             run.id,
             ActiveRun {
-                default_model: None,
+                turn_models: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -372,7 +372,7 @@ async fn failed_fallback_write_retains_ownership_until_a_fence_is_persisted() {
         fixture.supervisor.active.insert(
             run.id,
             ActiveRun {
-                default_model: None,
+                turn_models: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -455,7 +455,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
         fixture.supervisor.active.insert(
             lease.run_id,
             ActiveRun {
-                default_model: None,
+                turn_models: None,
                 ephemeral: None,
                 goal: None,
                 session_id: run.session_id,
@@ -1541,4 +1541,106 @@ async fn coordination_calls_stopped_before_they_run_are_not_run() {
     })
     .await
     .expect("stopped coordination calls must not hang");
+}
+
+#[tokio::test]
+async fn a_reattached_job_that_left_its_group_holds_the_workspace_until_exit() {
+    use quip_store::{JobLimits, NewJob};
+    use quip_tools::process::{Liveness, identity, liveness};
+    use std::{io::Write, os::unix::process::CommandExt, process::Stdio};
+
+    let fixture = Fixture::with(|_, config| config.jobs.poll = Duration::from_millis(20)).await;
+    let run = fixture.begin().await;
+    let lease = run.lease();
+    let tool_id = ToolInvocationId::new();
+    fixture
+        .command(Command::PrepareTool {
+            lease,
+            id: tool_id,
+            call_id: tool_id.to_string(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "fixture"}),
+            effect: EffectKind::Unknown,
+        })
+        .await;
+    fixture
+        .command(Command::StartTool { lease, id: tool_id })
+        .await;
+    // Both children exit on stdin EOF, including on a failed assertion.
+    let mut leader = std::process::Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let root = fixture.directory.path();
+    let mut worker = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            "import os; os.read(0,1); os.setsid(); open('moved','w').close(); os.read(0,1)",
+        ])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .process_group(leader.id() as i32)
+        .spawn()
+        .unwrap();
+    let mut process = identity(worker.id()).unwrap().unwrap();
+    process.process_group = Some(leader.id());
+    let now = crate::now_ms();
+    let id = JobId::new();
+    let job = NewJob {
+        id,
+        session_id: run.session_id,
+        run_id: run.id,
+        tool_id,
+        command: "fixture".into(),
+        process: process.clone(),
+        started_at: now,
+        timeout_at: now + 60_000,
+    };
+    assert!(
+        fixture
+            .journal
+            .call(move |store| store.record_job(&job, JobLimits::default(), now))
+            .await
+            .unwrap()
+    );
+    worker.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !root.join("moved").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let jobs = &fixture.supervisor.jobs;
+    jobs.recover().await.unwrap();
+    let other = SessionId::new();
+    assert!(jobs.occupies(other, root, true));
+    let result = timeout(Duration::from_secs(5), jobs.kill_by_user(id))
+        .await
+        .unwrap();
+    assert!(result.unwrap_err().to_string().contains("still running"));
+    assert_eq!(liveness(&process), Liveness::Running);
+    assert!(leader.try_wait().unwrap().is_none());
+    assert!(jobs.occupies(other, root, true));
+    drop(worker.stdin.take());
+    assert!(worker.wait().unwrap().success());
+    timeout(Duration::from_secs(5), async {
+        while jobs.occupies(other, root, true) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ended = fixture
+        .journal
+        .call(move |store| store.get_job(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.state, JobState::Exited);
+    assert!(leader.wait().unwrap().success());
+    jobs.shutdown().await;
 }

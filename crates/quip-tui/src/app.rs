@@ -586,6 +586,8 @@ struct App {
     session: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
+    // Fallback start time when attached to an older service.
+    run_seen_at: Option<TimestampMs>,
     goal: Option<GoalCard>,
     /// Whether the worker reported the goal card since the chat was shown.
     goal_loaded: bool,
@@ -783,6 +785,7 @@ impl Default for App {
             session: None,
             branch: None,
             run: None,
+            run_seen_at: None,
             goal: None,
             goal_loaded: false,
             started_goal: None,
@@ -1438,6 +1441,13 @@ impl App {
             .click(row - self.view.transcript.start, column, self.view.width)
     }
 
+    fn observe_run(&mut self, run: Option<Run>) {
+        if self.run.as_ref().map(Run::lease) != run.as_ref().map(Run::lease) {
+            self.run_seen_at = run.as_ref().map(|_| self.clock.now_ms());
+        }
+        self.run = run;
+    }
+
     fn is_working(&self) -> bool {
         self.run
             .as_ref()
@@ -1514,7 +1524,7 @@ impl App {
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
-                self.run = run;
+                self.observe_run(run);
                 self.input_queue = None;
                 self.goal = None;
                 self.goal_loaded = false;
@@ -1536,7 +1546,7 @@ impl App {
                 self.older = false;
                 self.pending = false;
                 self.permissions_attached();
-                self.status = "Attached. /quit detaches; Esc pauses active work.".into();
+                self.status = "Attached. /quit detaches. /pause pauses active work.".into();
                 self.show_startup_error();
                 self.switching = false;
                 self.directory_attached();
@@ -1692,7 +1702,7 @@ impl App {
                     self.preview = None;
                     self.gpu_wait = None;
                 }
-                self.run = run;
+                self.observe_run(run);
             }
             Update::GpuWait(message) => self.gpu_wait = message,
             Update::Capacity {
@@ -1887,7 +1897,15 @@ impl App {
             Update::SubmittingAttachments(id, files) => {
                 self.attachments.submitted = Some((id, files));
             }
-            Update::Accepted => {
+            Update::Accepted | Update::SteeringAccepted { .. } => {
+                if let Update::SteeringAccepted {
+                    branch_id,
+                    input_id,
+                    preview,
+                } = update
+                {
+                    self.accept_steering(branch_id, input_id, preview);
+                }
                 self.attachments.submitted = None;
                 if let Some(session) = &self.session {
                     let keep = self.attachments.selected(session.id, self.editor.text());
@@ -1918,6 +1936,11 @@ impl App {
                 if items.is_empty() {
                     self.status = "No queued messages to restore".into();
                 } else {
+                    if let Some((_, queued)) = &mut self.input_queue {
+                        queued.retain(|preview| {
+                            !items.iter().any(|input| Some(input.id) == preview.id)
+                        });
+                    }
                     let count = items.len();
                     let mut parts: Vec<_> = items.iter().map(|input| input.text.as_str()).collect();
                     if !self.editor.is_empty() {
@@ -2477,7 +2500,17 @@ impl App {
         false
     }
 
-    fn restore_queued_inputs(&mut self, actions: &mpsc::Sender<Action>) {
+    fn last_queued_id(&self) -> Option<NodeId> {
+        let (branch, items) = self.input_queue.as_ref()?;
+        if *branch != self.branch.as_ref()?.id {
+            return None;
+        }
+        // Follow-ups are shown last, below steering. Never take a different
+        // message if a turn or another client wins the race.
+        items.last()?.id
+    }
+
+    fn restore_queued_inputs(&mut self, actions: &mpsc::Sender<Action>, id: Option<NodeId>) {
         if self.pending {
             return;
         }
@@ -2487,11 +2520,20 @@ impl App {
         };
         let draft = self.editor.text();
         let occupied = if draft.is_empty() { 0 } else { draft.len() + 2 };
-        let action = Action::TakeQueuedInputs {
-            session_id: session.id,
-            branch_id: branch.id,
-            max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
-            after_pause: false,
+        let max_bytes = MAX_INPUT_BYTES.saturating_sub(occupied);
+        let action = match id {
+            Some(id) => Action::TakeQueuedInput {
+                session_id: session.id,
+                branch_id: branch.id,
+                id,
+                max_bytes,
+            },
+            None => Action::TakeQueuedInputs {
+                session_id: session.id,
+                branch_id: branch.id,
+                max_bytes,
+                after_pause: false,
+            },
         };
         if self.send(actions, action) {
             self.pending = true;
@@ -2527,10 +2569,12 @@ impl App {
                     return false;
                 }
             }
-            "/agents" | "/reconcile" | "/jobs" => {
+            "/agents" | "/reconcile" | "/jobs" | "/ps" | "/stop" => {
                 let parsed = match command {
                     "/reconcile" => agents::parse_reconcile(argument),
                     "/jobs" => agents::parse_jobs(argument),
+                    "/ps" => agents::parse_ps(argument),
+                    "/stop" => agents::parse_stop(argument),
                     _ => agents::Action::parse(argument),
                 };
                 let action = match parsed {
@@ -2560,7 +2604,12 @@ impl App {
                     return false;
                 }
                 self.pending = true;
-                self.status = "Loading agent activity...".into();
+                self.status = match command {
+                    "/ps" => "Listing background commands in this chat...",
+                    "/stop" => "Stopping background commands in this chat...",
+                    _ => "Loading agent activity...",
+                }
+                .into();
             }
             "/goal" => {
                 let mut action = match goal::Action::parse(argument) {
@@ -3017,6 +3066,7 @@ mod tests {
             pause_requested: false,
             pause_reason: None,
             final_response: None,
+            attempt_started_at: None,
             model_retry: None,
         }
     }
@@ -6464,6 +6514,7 @@ mod tests {
         let run = running(&app);
         app.run = Some(run.clone());
         app.preview = Some(TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "held".into(),
             revision: 1,
@@ -6510,6 +6561,7 @@ mod tests {
         let run = running(&app);
         app.run = Some(run.clone());
         let mut preview = TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "live".into(),
             revision: 1,
@@ -6695,6 +6747,7 @@ mod tests {
         app.run = Some(run.clone());
         for revision in [1, 2] {
             app.update(Update::Preview(TurnPreview {
+                steerable: true,
                 lease: run.lease(),
                 stream_id: "stream".into(),
                 revision,
@@ -6728,6 +6781,7 @@ mod tests {
         run.state = RunState::Completed;
         app.run = Some(run.clone());
         let preview = |lease| TurnPreview {
+            steerable: true,
             lease,
             stream_id: "stream".into(),
             revision: 1,
@@ -6791,6 +6845,7 @@ mod tests {
         run.state = RunState::Completed;
         app.run = Some(run.clone());
         app.update(Update::Preview(TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "old".into(),
             revision: 2,
@@ -6918,6 +6973,7 @@ mod tests {
             arguments_offset: 0,
         };
         let mut preview = TurnPreview {
+            steerable: true,
             lease: run.lease(),
             stream_id: "live".into(),
             revision: 1,

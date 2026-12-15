@@ -4,12 +4,15 @@ use quip_runtime::RuntimeError;
 use quip_runtime::prompt::{PromptUpload, UserPrompt};
 use quip_types::*;
 use std::collections::{HashMap, hash_map::Entry};
+use std::time::Duration;
 
 const ACTIVITY_PAGE: u32 = 8;
 /// The most messages the activity view shows, and reads from each mailbox.
 const ACTIVITY_ITEMS: u32 = 24;
 /// The most direct agents of one chat a name is resolved among.
 const CHILDREN: u32 = 64;
+/// Allow the daemon its ten seconds to verify the job ended, plus transport.
+const STOP_WAIT: Duration = Duration::from_secs(12);
 /// How many levels below a chat a name is looked for.
 const LEVELS: usize = 8;
 /// The most pages of one mailbox scanned for a message ID or agent counts.
@@ -19,6 +22,23 @@ pub(super) const MAIL_PAGES: usize = 20;
 struct MailCounts {
     unread: usize,
     questions: usize,
+}
+
+fn named_job<'a>(
+    running: &'a [JobRecord],
+    word: &str,
+    list_command: &str,
+) -> Result<&'a JobRecord, TuiError> {
+    let mut named = running.iter().filter(|job| agents::names_job(job.id, word));
+    match (named.next(), named.next()) {
+        (Some(job), None) => Ok(job),
+        (None, _) => Err(TuiError::Message(format!(
+            "No running background job is {word}. {list_command} lists them."
+        ))),
+        _ => Err(TuiError::Message(format!(
+            "{word} names several jobs. Use more of its ID."
+        ))),
+    }
 }
 
 impl Worker {
@@ -371,39 +391,37 @@ impl Worker {
                 )))
                 .await;
             }
-            agents::Action::Jobs => {
+            agents::Action::Jobs | agents::Action::ChatJobs => {
+                let local = matches!(action, agents::Action::ChatJobs);
                 let now = quip_runtime::now_ms();
                 let mut rows = Vec::new();
-                for job in self.running_jobs().await? {
-                    let chat = self.chat_name(job.session_id).await;
+                for job in self.running_jobs(local.then_some(session.id)).await? {
+                    let chat = if local {
+                        "this chat".into()
+                    } else {
+                        self.chat_name(job.session_id).await
+                    };
                     rows.push(agent_lines::job_line(&job, &chat, now));
                 }
                 if rows.is_empty() {
-                    rows.push("No background commands are running.".into());
+                    rows.push(if local {
+                        "No background commands are running in this chat.".into()
+                    } else {
+                        "No background commands are running.".into()
+                    });
+                } else if local {
+                    rows.push("/stop <job-id> stops one. /stop stops all in this chat.".into());
                 } else {
                     rows.push("/jobs kill <job-id> stops one.".into());
                 }
                 self.emit(Update::AgentNotice(rows.join("\n"))).await;
             }
+            agents::Action::StopChatJobs(word) => {
+                self.stop_chat_jobs(session.id, word.as_deref()).await?;
+            }
             agents::Action::KillJob(word) => {
-                let running = self.running_jobs().await?;
-                let named = running
-                    .iter()
-                    .filter(|job| agents::names_job(job.id, &word))
-                    .collect::<Vec<_>>();
-                let job = match named.as_slice() {
-                    [job] => *job,
-                    [] => {
-                        return Err(TuiError::Message(format!(
-                            "No running background job is {word}. /jobs lists them."
-                        )));
-                    }
-                    _ => {
-                        return Err(TuiError::Message(format!(
-                            "{word} names several jobs. Use more of its ID."
-                        )));
-                    }
-                };
+                let running = self.running_jobs(None).await?;
+                let job = named_job(&running, &word, "/jobs")?;
                 let ServerResult::Jobs(ended) =
                     self.ask(ClientAction::KillJob { job_id: job.id }).await?
                 else {
@@ -427,15 +445,71 @@ impl Worker {
         Ok(())
     }
 
-    /// Background jobs still running, in every chat.
-    async fn running_jobs(&mut self) -> Result<Vec<JobRecord>, TuiError> {
-        match self
-            .ask(ClientAction::ListJobs { session_id: None })
-            .await?
-        {
-            ServerResult::Jobs(jobs) => Ok(jobs),
+    async fn running_jobs(
+        &mut self,
+        session_id: Option<SessionId>,
+    ) -> Result<Vec<JobRecord>, TuiError> {
+        match self.ask(ClientAction::ListJobs { session_id }).await? {
+            ServerResult::Jobs(mut jobs) => {
+                // KillJob takes only an ID. Check the scope locally too.
+                jobs.retain(|job| {
+                    job.state == JobState::Running
+                        && session_id.is_none_or(|id| job.session_id == id)
+                });
+                Ok(jobs)
+            }
             _ => Err(TuiError::Message("Unexpected job list response.".into())),
         }
+    }
+
+    /// Stop the jobs in one snapshot. A second command may start while
+    /// the daemon waits for a process to exit.
+    async fn stop_chat_jobs(
+        &mut self,
+        session: SessionId,
+        word: Option<&str>,
+    ) -> Result<(), TuiError> {
+        let running = self.running_jobs(Some(session)).await?;
+        let jobs = match word {
+            Some(word) => std::slice::from_ref(named_job(&running, word, "/ps")?),
+            None => &running,
+        };
+        let mut rows = Vec::new();
+        if jobs.is_empty() {
+            rows.push("No background commands are running in this chat.".into());
+        }
+        for job in jobs {
+            let id = agents::short(job.id);
+            let state = match self
+                .ask_within(ClientAction::KillJob { job_id: job.id }, STOP_WAIT)
+                .await
+            {
+                Ok(ServerResult::Jobs(ended)) => ended
+                    .iter()
+                    .find(|end| end.id == job.id && end.session_id == session)
+                    .map(|end| end.state),
+                Ok(_) => None,
+                Err(error) => {
+                    let reason = match error {
+                        TuiError::Runtime(RuntimeError::Remote(remote))
+                            if remote.code == ErrorCode::InvalidRequest =>
+                        {
+                            remote.message
+                        }
+                        _ => self.said(&error).await,
+                    };
+                    rows.push(format!("Could not confirm that job {id} stopped. {reason}"));
+                    continue;
+                }
+            };
+            rows.push(match state {
+                Some(JobState::Killed) => format!("Stopped job {id}."),
+                Some(JobState::Exited | JobState::TimedOut) => format!("Job {id} already ended."),
+                _ => format!("Could not confirm that job {id} stopped. Check /ps."),
+            });
+        }
+        self.emit(Update::AgentNotice(rows.join("\n"))).await;
+        Ok(())
     }
 
     async fn agent_command(

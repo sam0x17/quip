@@ -82,6 +82,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("capacity", ApplyClass::DaemonStart),
     // Each engine launch reads it.
     ("capacity.gpus", ApplyClass::NextUse),
+    ("capacity.plan", ApplyClass::NextUse),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
@@ -108,10 +109,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
 /// change use one mode, named as `[execution] mode` names it. Each replaces
 /// the class `APPLY_CLASSES` gives its path and the keys below it.
 pub const MODE_CLASSES: &[(&str, &str, ApplyClass)] = &[
-    // A managed oMLX engine serves every installed model, so chats without a
-    // model of their own take a new default at their next turn. Managed
-    // llama.cpp serves one model and an external endpoint lists its models
-    // when the daemon starts, so both keep `execution`'s class.
+    // Managed engines serve installed models. A new default takes effect
+    // for chats without their own model at the next turn.
+    ("managed_llama_cpp", "execution.model", ApplyClass::NextTurn),
     ("managed_omlx", "execution.model", ApplyClass::NextTurn),
 ];
 
@@ -181,6 +181,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
                 auto_probe: _,
                 allow_partial_offload: _,
                 gpus: _,
+                plan: _,
             },
         system_prompt: _,
         prompt_paths: _,
@@ -499,7 +500,7 @@ lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
 pirate_face_fallback = false
 default_project_trust = "never"
-steering_mode = "all"
+steering_mode = "one-at-a-time"
 follow_up_mode = "all"
 "#,
         ) + r#"
@@ -547,7 +548,12 @@ enabled = "off"
 untrusted_content = "prompt"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
-        settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
+        settings.execution = crate::settings::ExecutionSettings::ManagedOmlx(
+            crate::settings::ManagedOmlxSettings::new("/bin/python".into()),
+        );
+        settings.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
+            4, 131_072,
+        ));
         settings
     }
 
@@ -621,6 +627,7 @@ untrusted_content = "prompt"
         ("agents.mail", ApplyClass::NextUse),
         ("agents.permissions", ApplyClass::Immediate),
         ("capacity.gpus", ApplyClass::NextUse),
+        ("capacity.plan", ApplyClass::NextUse),
         ("images.auto_resize", ApplyClass::Unused),
     ];
 
@@ -739,6 +746,30 @@ untrusted_content = "prompt"
         assert!(ApplyClass::NextUse > ApplyClass::Immediate);
         assert!(ApplyClass::Immediate > ApplyClass::Client);
         assert!(ApplyClass::Client > ApplyClass::Unused);
+    }
+
+    #[test]
+    fn a_rows_pin_applies_on_the_next_launch() {
+        let before = Settings {
+            execution: crate::settings::ExecutionSettings::ManagedOmlx(
+                crate::settings::ManagedOmlxSettings::new("/bin/python".into()),
+            ),
+            ..Settings::default()
+        };
+        let mut after = before.clone();
+        after.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
+            4, 131_072,
+        ));
+        let found = changes(&before, &after).unwrap();
+        assert!(!found.is_empty());
+        assert!(
+            found
+                .iter()
+                .all(|change| change.path.starts_with("capacity.plan.")
+                    && change.class == ApplyClass::NextUse
+                    && applies_live(change, false))
+        );
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
     /// Choosing GPUs takes effect at the next engine launch, so it is saved
@@ -877,12 +908,9 @@ untrusted_content = "prompt"
         assert_eq!(activation(&[]), "none");
     }
 
-    /// A managed oMLX engine serves every installed model, so its default
-    /// model applies at the next turn. Managed llama.cpp and an external
-    /// endpoint still read it at startup, as does a change of mode, and the
-    /// rest of a managed oMLX `[execution]` keeps its class.
+    /// The default changes live only within a single managed backend.
     #[test]
-    fn the_default_model_applies_at_the_next_turn_only_on_managed_omlx() {
+    fn the_default_model_applies_at_the_next_turn_only_on_managed_engines() {
         use crate::settings::{
             ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
         };
@@ -891,7 +919,7 @@ untrusted_content = "prompt"
             class_in(&path("execution.model"), Some("managed_omlx")),
             ApplyClass::NextTurn
         );
-        for mode in [None, Some("managed_llama_cpp"), Some("external_qwen")] {
+        for mode in [None, Some("external_qwen")] {
             assert_eq!(
                 class_in(&path("execution.model"), mode),
                 ApplyClass::DaemonStart,
@@ -939,9 +967,16 @@ untrusted_content = "prompt"
             }),
             ..Settings::default()
         };
-        assert_eq!(
-            restart_pending(&llama("qwen4-abliterated"), &llama("qwen4-standard")).unwrap(),
-            ["execution.model"]
+        let linux = llama("qwen4-abliterated");
+        let new_default = llama("qwen4-standard");
+        let found = changes(&linux, &new_default).unwrap();
+        assert_eq!(paths(&found), [("execution.model", ApplyClass::NextTurn)]);
+        assert!(restart_pending(&linux, &new_default).unwrap().is_empty());
+        assert!(
+            restart_pending(&before, &new_default)
+                .unwrap()
+                .iter()
+                .any(|path| path == "execution.model")
         );
         let external = |model: &str| Settings {
             execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {

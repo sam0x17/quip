@@ -1186,9 +1186,8 @@ async fn repeated_output_cutoffs_stop_until_explicit_resume_even_after_restart()
     daemon.stop().await;
 }
 
-/// A user can do something else in this chat before asking its goal to
-/// continue. The old steering is for the goal. It must survive both
-/// ordinary prompts and a daemon restart.
+/// Steering follows the chat across a stopped goal and a restart. A
+/// resumed goal sees the later exchange and each delivered input once.
 #[tokio::test]
 async fn a_user_turn_can_run_before_resuming_an_output_blocked_goal() {
     chat_while_held(false).await;
@@ -1221,7 +1220,7 @@ async fn chat_while_held(pause: bool) {
             (call, _) = request(&listener).await;
         }
     }
-    let steer = "After resuming, add a chart.";
+    let steer = "Also add a chart.";
     command(
         ask(
             &mut client,
@@ -1331,7 +1330,10 @@ async fn chat_while_held(pause: bool) {
         assert_eq!(accepted, command(ask(&mut client, start).await));
         let (mut response, body) = request(&listener).await;
         assert!(body.to_string().contains(text));
-        assert!(!body.to_string().contains(steer));
+        assert_eq!(
+            body.to_string().matches(steer).count(),
+            usize::from(supersede.is_none())
+        );
         assert!(!body.to_string().contains("smaller steps"));
         assert_eq!(view(&mut client, session.id, goal).await, held);
         let refused = client
@@ -1357,7 +1359,21 @@ async fn chat_while_held(pause: bool) {
             say(&mut response, "One suggestion.").await;
             let (again, body) = request(&listener).await;
             assert!(body.to_string().contains(chat_steer));
-            assert!(!body.to_string().contains(steer));
+            assert_eq!(body.to_string().matches(steer).count(), 1);
+            let rendered = body.to_string();
+            assert!(rendered.find(steer) < rendered.find(chat_steer));
+            let ServerResult::QueuedInputs(pending) = ask(
+                &mut client,
+                ClientAction::GetQueuedInputs {
+                    session_id: session.id,
+                    branch_id: branch.id,
+                },
+            )
+            .await
+            else {
+                panic!("queued inputs")
+            };
+            assert!(pending.is_empty(), "{pending:?}");
             response = again;
         }
         say(&mut response, "Here is a better name.").await;
@@ -1380,6 +1396,8 @@ async fn chat_while_held(pause: bool) {
     submit(&mut client, &resume).await;
     let (mut next, body) = request(&listener).await;
     assert!(body.to_string().contains("Here is a better name."));
+    assert!(body.to_string().contains("Explain the new name."));
+    assert_eq!(body.to_string().matches(chat_steer).count(), 1);
     assert_eq!(body.to_string().matches(steer).count(), 1);
     if !pause {
         assert!(body.to_string().contains("smaller steps"));

@@ -155,6 +155,11 @@ pub struct Run {
     /// itself again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_response: Option<NodeId>,
+    /// Wall time at the start of this execution attempt. Explicit resume
+    /// starts a new attempt. Waiting and model retries keep the same one.
+    /// Absent on records from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at: Option<TimestampMs>,
     /// Automatic retry state of the pending model request. Older journals and
     /// clients omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +239,40 @@ impl ToolOutcome {
         self.is_error && self.structured_content.get(NOT_STARTED) == Some(&Value::Bool(true))
     }
 }
+
+/// Expand the native edit shorthand before dispatch or when checking the
+/// index in a refusal recorded by an older build. Validation follows this step.
+pub fn normalize_edit_arguments(mut arguments: Value) -> Value {
+    let Some(object) = arguments.as_object_mut() else {
+        return arguments;
+    };
+    if let Some(Value::String(encoded)) = object.get("edits")
+        && let Ok(parsed) = serde_json::from_str::<Value>(encoded)
+        && (parsed.is_array() || parsed.is_object())
+    {
+        object.insert("edits".into(), parsed);
+    }
+    if object.get("edits").is_some_and(Value::is_object) {
+        let edit = object.remove("edits").expect("existing edit");
+        object.insert("edits".into(), Value::Array(vec![edit]));
+    }
+    if object.get("oldText").is_some_and(Value::is_string)
+        && object.get("newText").is_some_and(Value::is_string)
+    {
+        let old = object.remove("oldText").expect("existing old text");
+        let new = object.remove("newText").expect("existing new text");
+        let edits = object
+            .entry("edits")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(edits) = edits.as_array_mut() {
+            edits.push(serde_json::json!({"oldText":old,"newText":new}));
+        }
+    }
+    arguments
+}
+
+/// Guidance shared by live edit refusals and recovered pre-write mismatches.
+pub const EDIT_RETRY_GUIDANCE: &str = "No edits in this call were applied. Use read to check the current file, then retry any changes still needed with exact, unique oldText including whitespace. Match all edits against the same current version.";
 
 /// The structured-content key that marks a refusal decided before the call
 /// started.
@@ -364,7 +403,13 @@ impl QueueDelivery {
 impl Default for QueueDelivery {
     /// One input at a time, as Quip delivered queued input before the modes.
     fn default() -> Self {
-        Self::new(QueueModes::default(), u64::MAX)
+        Self::new(
+            QueueModes {
+                steering: QueueMode::OneAtATime,
+                follow_up: QueueMode::OneAtATime,
+            },
+            u64::MAX,
+        )
     }
 }
 
@@ -427,6 +472,13 @@ impl InputAttachment {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInputPreview {
+    /// Stable identity for operations on the displayed message. Older
+    /// daemons only supply the preview and kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<NodeId>,
+    /// Only explicitly addressed follow-ups wait for a particular goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<GoalId>,
     pub kind: QueuedInputKind,
     pub preview: String,
 }

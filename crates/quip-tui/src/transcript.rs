@@ -220,12 +220,10 @@ pub(crate) struct Region {
     /// Whether the item is drawn open: a box expanded, a row opened into
     /// its boxes, thinking shown or a card's body shown.
     pub(crate) open: bool,
-    /// The row a box stands for when a click on it returns to that row
-    /// instead of toggling the box: a single call's row opened into its
-    /// box, which is at its most detailed level (design 3.1).
+    /// The row a click on this box folds back into at the last level
+    /// of a single call or of grouped edits (design 3.1).
     pub(crate) closes: Option<Item>,
-    /// The single call's row a box was opened from, at either of its
-    /// levels, which Alt+O's focus follows from the row to its box.
+    /// The row Alt+O follows between a call and the box it opened.
     pub(crate) from: Option<Item>,
 }
 
@@ -1028,8 +1026,8 @@ impl Transcript {
             .map(|drawn| drawn.region.clone())
     }
 
-    /// Set what a click on `region` changes: a single call's box at its
-    /// last level returns to its row, and any other item toggles.
+    /// A box with no levels left folds back into its row when it can.
+    /// Any other item toggles.
     fn open_one_more(&mut self, region: &Region) {
         match &region.closes {
             Some(row) => {
@@ -1152,8 +1150,8 @@ impl Transcript {
         }
     }
 
-    /// Call IDs of the window's edits that succeeded and are drawn in the full
-    /// box, which shows the diff, newest first. An edit on a change row
+    /// Call IDs of the window's successful edits and patch-backed writes
+    /// drawn in the full box, newest first. An edit on a change row
     /// needs only its counts. The pieces of the last `rows` call are used
     /// while nothing has changed since.
     pub(crate) fn edits(&self) -> Vec<String> {
@@ -1191,7 +1189,11 @@ impl Transcript {
                 && let Some(entry) = index.get(&call.node).map(|&entry| &self.entries[entry])
                 && let Some(section) = entry.sections.get(call.section)
                 && let Kind::Tool(ToolPreview { id: Some(id), .. }) = &section.kind
-                && section.title == "edit"
+                && (section.title == "edit"
+                    || (section.title == "write"
+                        && self.summaries.get(id).is_some_and(|summary| {
+                            summary.name == "write" && summary.has_patch && !summary.uncertain
+                        })))
                 && call
                     .result
                     .and_then(|result| index.get(&result))

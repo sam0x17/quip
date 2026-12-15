@@ -431,18 +431,38 @@ impl HealthMonitor {
         model: &str,
         capacity: &super::ContextCapacity,
     ) -> Self {
-        let applied = launch.and_then(|record| record.models.iter().find(|m| m.model == model));
-        let monitor = if let Some(parent) = primary {
-            Self {
-                state_dir: applied.and(parent.state_dir.clone()),
-                clock: parent.clock.clone(),
-                runs: parent.runs.clone(),
-                state: Mutex::default(),
-            }
-        } else {
-            Self::in_memory()
+        let monitor = Self::pending_other(primary, launch, model);
+        monitor.launched_other(launch, model, capacity);
+        monitor
+    }
+
+    /// Share the daemon's error accounting without opening or writing a
+    /// health record until the new router has actually started.
+    pub(crate) fn pending_other(
+        primary: Option<&Self>,
+        launch: Option<&AppliedCapacity>,
+        model: &str,
+    ) -> Self {
+        let Some(parent) = primary else {
+            return Self::in_memory();
         };
-        monitor.begin(
+        let applied = launch.and_then(|record| record.models.iter().find(|m| m.model == model));
+        Self {
+            state_dir: applied.and(parent.state_dir.clone()),
+            clock: parent.clock.clone(),
+            runs: parent.runs.clone(),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn launched_other(
+        &self,
+        launch: Option<&AppliedCapacity>,
+        model: &str,
+        capacity: &super::ContextCapacity,
+    ) {
+        let applied = launch.and_then(|record| record.models.iter().find(|m| m.model == model));
+        self.begin(
             launch.map_or("managed", |record| record.backend.as_str()),
             model,
             applied.and_then(|m| m.receipt_digest.as_deref()),
@@ -450,7 +470,6 @@ impl HealthMonitor {
             capacity.gpus > 1,
             capacity.measured.map(|m| m.tokens),
         );
-        monitor
     }
 
     fn begin(

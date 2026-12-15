@@ -65,7 +65,7 @@ impl Attachments {
     pub(super) fn discard_submits(&mut self, keymap: &Keymap) {
         let before = self.queued.len();
         self.queued
-            .retain(|e| !matches!(e, Event::Key(k) if keymap.first_match(&[TuiInputSubmit, TuiSelectConfirm, AppMessageFollowUp], k).is_some()));
+            .retain(|e| !matches!(e, Event::Key(k) if keymap.first_match(&[TuiInputSubmit, TuiSelectConfirm, AppMessageFollowUp, TuiInputTab], k).is_some()));
         self.queued_bytes -= before - self.queued.len();
     }
 

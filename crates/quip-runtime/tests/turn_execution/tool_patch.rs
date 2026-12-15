@@ -65,6 +65,11 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
                 "edit",
                 json!({"path":"large.txt","edits":[{"oldText":original,"newText":revised}]}),
             ),
+            tool(
+                "write-2",
+                "write",
+                json!({"path":"notes.txt","content":"replacement line\n".repeat(4_000)}),
+            ),
             stop(),
         ] {
             let (mut stream, request) = request(&listener).await;
@@ -187,12 +192,45 @@ async fn edit_patches_are_read_inline_or_from_their_moved_details_without_argume
     assert_eq!(cut.as_deref(), Some("--- a/notes.txt\n+++ b/notes.txt\n"));
     assert!(truncated && blob.is_none());
 
-    // Other tools have no patch, and unknown IDs and bad sizes are refused.
+    // The creation predates the next edit and survives even removal of the
+    // current file. Nothing in the projection reopens the workspace.
+    fs::remove_file(fixture.cwd.join("notes.txt")).unwrap();
     assert_eq!(
         patch(ask_patch(&mut client, write, 1024).await),
-        (None, false, None)
+        (
+            Some("--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n".into()),
+            false,
+            None
+        )
     );
-    assert_eq!(facts(ask_patch(&mut client, write, 1024).await), None);
+    let display = facts(ask_patch(&mut client, write, 1024).await).unwrap();
+    assert_eq!(
+        (display.created, display.added, display.removed),
+        (Some(true), Some(2), Some(0))
+    );
+    // A long overwrite keeps the goal's file version and its line counts
+    // beside the moved preview. Only the receipt goes into model context.
+    let overwrite = &tools[3];
+    let outcome = overwrite.outcome.as_ref().unwrap();
+    assert_eq!(outcome.content.len(), 1);
+    assert!(outcome.structured_content["details_blob"].is_object());
+    assert_eq!(
+        outcome.structured_content["artifact_version"]["content_changed"],
+        true
+    );
+    let (saved, cut, blob) =
+        patch(ask_patch(&mut client, overwrite.id, MAX_TOOL_PATCH_BYTES).await);
+    assert!(cut && blob.is_none());
+    assert!(
+        saved
+            .unwrap()
+            .contains("-alpha\n-gamma\n+replacement line\n")
+    );
+    let display = facts(ask_patch(&mut client, overwrite.id, 1024).await).unwrap();
+    assert_eq!(
+        (display.created, display.added, display.removed),
+        (Some(false), Some(4000), Some(2))
+    );
     refused(
         ask_patch(&mut client, ToolInvocationId::new(), 1024).await,
         ErrorCode::NotFound,
@@ -270,5 +308,86 @@ async fn an_ephemeral_chats_patches_are_read_through_its_bound_connection() {
         RunState::Completed
     );
     provider.finish().await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_mismatched_edit_returns_to_the_model_for_a_fresh_read_and_corrected_edit() {
+    let fixture = Fixture::new();
+    let target = fixture.cwd.join("current.txt");
+    fs::write(&target, "keep\ncurrent value\n").unwrap();
+    let (listener, endpoint) = listener().await;
+    let path = target.clone();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for (step, body) in [
+            tool(
+                "stale",
+                "edit",
+                json!({"path":"current.txt","edits":[
+                {"oldText":"keep","newText":"wrong"},
+                {"oldText":"old value","newText":"new value"}]}),
+            ),
+            tool("fresh", "read", json!({"path":"current.txt"})),
+            tool(
+                "correct",
+                "edit",
+                json!({"path":"current.txt","edits":[
+                {"oldText":"current value","newText":"new value"}]}),
+            ),
+            stop(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut stream, request) = request(&listener).await;
+            if step == 1 {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "keep\ncurrent value\n");
+            }
+            requests.push(request);
+            reply(&mut stream, &body).await;
+        }
+        requests
+    })));
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let finished = finished_run(&mut client, run.id).await;
+    assert_eq!(finished.state, RunState::Completed, "{finished:?}");
+    let requests = provider.finish().await;
+    let last = |index: usize| {
+        requests[index]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(last(1)["role"], "tool");
+    assert!(
+        last(1)
+            .to_string()
+            .contains("edits[1].oldText does not exactly match")
+    );
+    assert!(last(1).to_string().contains("Use read"));
+    assert!(!last(1).to_string().contains("current value"));
+    assert!(last(2).to_string().contains("current value"));
+    let tools = invocations(&mut client, run.id).await;
+    assert_eq!(tools.len(), 3);
+    assert!(
+        tools
+            .iter()
+            .all(|t| t.state == ToolState::Settled && t.result_node_id.is_some())
+    );
+    assert!(tools[0].outcome.as_ref().unwrap().is_error);
+    assert!(!tools[2].outcome.as_ref().unwrap().is_error);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep\nnew value\n");
+    drop(client);
     daemon.stop().await;
 }

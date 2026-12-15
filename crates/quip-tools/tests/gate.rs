@@ -171,3 +171,63 @@ fn losing_the_owner_pipe_stops_the_reserved_group_and_its_descendants() {
     assert!(guard.wait().unwrap().success());
     assert!(!root.path().join("survivor").exists());
 }
+
+#[test]
+fn a_complete_git_frame_cannot_start_on_owner_eof_without_its_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let mut frame = frame(json!({
+        "version":4,
+        "program":b"/bin/sh",
+        "arguments":[&b"-c"[..], &b"printf changed > marker"[..]]
+    }));
+    assert!(!run(root.path(), &frame).status.success());
+    assert!(!root.path().join("marker").exists());
+    frame.push(b'G');
+    assert!(run(root.path(), &frame).status.success());
+    assert_eq!(fs::read(root.path().join("marker")).unwrap(), b"changed");
+}
+
+#[test]
+fn releasing_a_stopped_job_reaps_only_its_placeholder() {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use std::{io::Read, os::unix::process::CommandExt, time::Instant};
+
+    let mut guard = Command::new(env!("CARGO_BIN_EXE_quip-tools-exec-helper"))
+        .arg("__shell-guard")
+        .env_clear()
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut bytes = [0; 4];
+    guard.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
+    let group = i32::from_be_bytes(bytes);
+    assert!(group > 1 && group != guard.id() as i32);
+    let mut job = Command::new("/bin/cat")
+        .process_group(group)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let group = Pid::from_raw(group).unwrap();
+    kill_process_group(group, Signal::STOP).unwrap();
+    guard.stdin.take().unwrap().write_all(b"J").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let released = loop {
+        if let Some(status) = guard.try_wait().unwrap() {
+            break status.success();
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The unreaped job still reserves the group, including on failure.
+    let _ = kill_process_group(group, Signal::CONT);
+    job.stdin.take().unwrap().write_all(b"resumed").unwrap();
+    let output = job.wait_with_output().unwrap();
+    assert!(guard.wait().unwrap().success());
+    assert_eq!(output.stdout, b"resumed");
+    assert!(released, "shutdown waited for a stopped process group");
+}

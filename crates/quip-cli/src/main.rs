@@ -1591,7 +1591,39 @@ async fn run_action(
             session: Some(session),
             ..
         } => {
-            let unknown = client.unknown_tools(session).await?;
+            use quip_tools::process::{Liveness, ProcessInspector, SystemInspector};
+
+            // A process observation is local to this query. It never settles
+            // the effect or changes the journal's recorded identity.
+            #[derive(serde::Serialize)]
+            struct UncertainEffect {
+                #[serde(flatten)]
+                tool: ToolInvocation,
+                process_state: Option<&'static str>,
+            }
+
+            let inspector = SystemInspector::default();
+            let unknown: Vec<_> = client
+                .unknown_tools(session)
+                .await?
+                .into_iter()
+                .map(|tool| {
+                    let process_state =
+                        tool.process
+                            .as_ref()
+                            .map(|process| match inspector.liveness(process) {
+                                Liveness::Running => "running",
+                                Liveness::Exited => "exited",
+                                Liveness::Reused => "reused",
+                                Liveness::Rebooted => "rebooted",
+                                Liveness::Unknown(_) => "unknown",
+                            });
+                    UncertainEffect {
+                        tool,
+                        process_state,
+                    }
+                })
+                .collect();
             println!("{}", serde_json::to_string_pretty(&unknown)?);
             return Ok(None);
         }

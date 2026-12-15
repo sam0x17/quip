@@ -12,7 +12,7 @@
 
  Adding edge-case tests.
 
- Created tests/test_edge.py (32 lines)
+ [+] Created tests/test_edge.py (32 lines)
 
  Re-running the suite.
 

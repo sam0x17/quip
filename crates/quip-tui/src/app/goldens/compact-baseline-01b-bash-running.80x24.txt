@@ -8,14 +8,14 @@
  Run the transcript fixture scenario.
 
 
- Edited src/app.py (+4 -1)
- Created NOTES.md (25 lines)
+ [+] Edited src/app.py (+4 -1)
+ [+] Created NOTES.md (25 lines)
 
  Thinking...
 
  ⠋ Running cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
- ⠋ Working (escape to interrupt)
+ ⠋ Working (0s • esc to interrupt)
 
 ────────────────────────────────────────────────────────────────────────────────
 

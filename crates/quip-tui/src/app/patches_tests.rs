@@ -137,6 +137,89 @@ fn an_edit_shows_that_its_diff_is_loading_until_the_patch_arrives() {
     assert_eq!(sent(&mut received), [Vec::<ToolInvocationId>::new()]);
 }
 
+#[test]
+fn write_boxes_load_the_saved_diff_and_keep_legacy_overwrites_as_text() {
+    for (created, patch) in [
+        (true, Some("@@ -0,0 +1,1 @@\n+new line\n")),
+        (false, Some(PATCH)),
+        (false, None),
+    ] {
+        let mut app = attached();
+        app.apply_appearance(Appearance::default());
+        app.fullscreen = true;
+        let (actions, mut received) = mpsc::channel(16);
+        let (mut nodes, mut summaries) = edit_nodes(&app, 1);
+        let NodePayload::Message(message) = &mut nodes[0].payload else {
+            unreachable!()
+        };
+        let ContentBlock::ToolCall {
+            name, arguments, ..
+        } = &mut message.content[0]
+        else {
+            unreachable!()
+        };
+        *name = "write".into();
+        *arguments = serde_json::json!({"path":"missing.txt", "content":"new line\n"});
+        let summary = &mut summaries[0];
+        summary.name = "write".into();
+        summary.created = Some(created);
+        summary.has_patch = patch.is_some();
+        summary.diff = patch.map(quip_types::DiffStat::of_patch);
+        let tool_id = summary.tool_id;
+        let row = Item::Row {
+            node: nodes[0].id,
+            section: 0,
+        };
+        app.update(Update::History {
+            branch: app.branch.clone().unwrap(),
+            nodes,
+            older: false,
+            summaries,
+            names: Default::default(),
+        });
+        let collapsed = draw(&mut app, 80, 24);
+        let verb = if created { "Created" } else { "Wrote" };
+        assert!(
+            collapsed.contains(&format!("{verb} missing.txt")),
+            "{collapsed}"
+        );
+        if patch.is_some() {
+            let counts = if created { "+1 -0" } else { "+1 -1" };
+            assert!(collapsed.contains(counts), "{collapsed}");
+        }
+        assert!(app.transcript.edits().is_empty());
+        app.change_display(Change::Item(row));
+        draw(&mut app, 80, 24);
+        app.sync_patches(&actions);
+        let requests = sent(&mut received);
+        if let Some(patch) = patch {
+            assert_eq!(requests, [vec![tool_id]]);
+            let screen = draw(&mut app, 80, 24);
+            assert!(
+                screen.contains("Loading diff…") && !screen.contains("new line"),
+                "{screen}"
+            );
+            app.update(Update::ToolPatch {
+                tool_id,
+                view: Some(Arc::new(DiffView::new(patch, false, None, None))),
+                serial: 1,
+            });
+            app.sync_patches(&actions);
+        } else {
+            assert!(requests.iter().all(Vec::is_empty));
+        }
+        let screen = draw(&mut app, 80, 24);
+        assert!(screen.contains(" write missing.txt"), "{screen}");
+        assert_eq!(screen.matches("new line").count(), 1, "{screen}");
+        assert_eq!(screen.contains("+1 new line"), patch.is_some(), "{screen}");
+        assert_eq!(
+            screen.contains("-1 old line"),
+            patch.is_some() && !created,
+            "{screen}"
+        );
+    }
+}
+
 /// The worker's patch task, one request at a time: it takes the latest list
 /// and answers the first patch it has not answered since the terminal last
 /// took one in. The terminal syncs after each answer, as after every update,

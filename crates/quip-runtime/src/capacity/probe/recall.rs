@@ -222,7 +222,7 @@ impl Calibration {
 /// A recall request sized by the backend's token count. Its text is never
 /// stored.
 pub struct RecallPrompt {
-    pub(super) observer: Option<super::PromptObserver>,
+    pub(in crate::capacity) observer: Option<super::PromptObserver>,
     mode: RecallMode,
     request: CompletionRequest,
     markers: Markers,

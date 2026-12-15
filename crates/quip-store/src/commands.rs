@@ -523,6 +523,12 @@ fn apply_with_waiting(
             input,
             now,
         ),
+        Command::TakeQueuedInput {
+            session_id,
+            branch_id,
+            id,
+            max_bytes,
+        } => input_queue::take_one(c, *session_id, *branch_id, *id, *max_bytes, now),
         Command::TakeQueuedInputs {
             session_id,
             branch_id,
@@ -599,6 +605,7 @@ fn apply_with_waiting(
             }
             run.epoch = increment(run.epoch)?;
             run.state = RunState::Running;
+            run.attempt_started_at = Some(now);
             run.reason = None;
             run.pause_requested = false;
             run.pause_reason = None;
@@ -1034,6 +1041,7 @@ fn insert_run(
         pause_requested: false,
         pause_reason: None,
         final_response: None,
+        attempt_started_at: Some(now),
         model_retry: None,
     };
     c.execute(

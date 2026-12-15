@@ -1,5 +1,7 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
+pub(crate) mod progress;
+
 use crate::{capacity_view::CapacityView, release_update, source_update};
 use clap::Args;
 use quip_runtime::{
@@ -169,16 +171,20 @@ fn auto_enabled(paths: &RuntimePaths) -> bool {
 
 /// Whether `quip update` may install a crates.io release. A crates.io install
 /// updates through Cargo, and only when asked: the hourly launch process
-/// never builds one, a staged binary goes through the queue, and a queued
-/// update, or a queue this cannot read, applies first.
+/// never builds one, and a queued update or a queue this cannot read takes
+/// precedence. Release detection targets the running executable, so an
+/// explicit destination or staged binary must go through the queue.
 fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
     !options.automatic
         && options.from_binary.is_none()
+        && options.install_path.is_none()
         && !UpdateQueue::open(paths)
             .ok()
             .flatten()
             .is_some_and(|queue| queue.has_pending().unwrap_or(true))
 }
+
+const QUEUED_BUSY: &str = r#"{"state":"queued","reason":"busy"}"#;
 
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
     use quip_runtime::service::{
@@ -287,14 +293,63 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
     }
-    if may_install_release(&paths, &options)
-        && let Some(result) = release_update::update_command(&paths).await
+    // Explicit staging and path overrides must still check their own target.
+    // Their approvals cannot be fulfilled by an unrelated update.
+    let explicit = options.from_binary.is_some() || options.install_path.is_some();
+    let mut queued_only = false;
+    let owner = loop {
+        match progress::Session::start(&paths, !options.automatic && !explicit).await? {
+            progress::Session::Owner(owner) => break owner,
+            progress::Session::Skip if explicit => break progress::Owner::local(),
+            progress::Session::Skip => return Ok(()),
+            progress::Session::Following(stream) => {
+                eprintln!("Following the current Quip update. Ctrl-C stops watching.");
+                let result = progress::follow(stream, io::stderr()).await?;
+                if options.wait && result == QUEUED_BUSY {
+                    // The first updater did not request --wait. Compete
+                    // only to activate the queued build, never rediscover
+                    // or rebuild it. Other waiters follow the winner.
+                    queued_only = true;
+                    continue;
+                }
+                println!("{result}");
+                return Ok(());
+            }
+        }
+    };
+    let result = update(paths, options, &owner.progress, queued_only).await;
+    owner
+        .finish(match &result {
+            Ok(Some(json)) => Ok(json),
+            Ok(None) => Err(
+                "The automatic update stopped without applying a change. Run quip update again."
+                    .into(),
+            ),
+            Err(error) => Err(error.to_string()),
+        })
+        .await;
+    if let Some(json) = result? {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+async fn update(
+    paths: RuntimePaths,
+    options: UpdateArgs,
+    progress: &progress::Progress,
+    queued_only: bool,
+) -> Result<Option<String>> {
+    if !queued_only
+        && may_install_release(&paths, &options)
+        && let Some(result) = release_update::update_command(&paths, progress).await
     {
         // The daemon runs the release now, as after a Git activation.
-        if result? {
-            after_activation(&paths);
+        let (switched, json) = result?;
+        if switched {
+            after_activation(&paths, progress);
         }
-        return Ok(());
+        return Ok(Some(json));
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -306,7 +361,7 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         return Err("install a Quip user service before updating".into());
     }
     if options.automatic && (!before.enabled || before.inhibited || !auto_enabled(&paths)) {
-        return Ok(());
+        return Ok(None);
     }
     let _source_check;
     if let (Some(binary), Some(sha256)) = (options.from_binary, options.sha256) {
@@ -320,11 +375,11 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         queue.stage_for_install(queue.stamp()?, &sha256, Some(&install_path), |digest| {
             source.stage_update(digest)
         })?;
-    } else if options.automatic || !queue.has_pending()? {
+    } else if !queued_only && (options.automatic || !queue.has_pending()?) {
         _source_check = match queue.begin_source_check(options.automatic, quip_runtime::now_ms()) {
             Ok(Some(guard)) => guard,
-            Ok(None) => return Ok(()),
-            Err(UpdateQueueError::Busy) if options.automatic => return Ok(()),
+            Ok(None) => return Ok(None),
+            Err(UpdateQueueError::Busy) if options.automatic => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         if !queue.has_pending()? {
@@ -339,13 +394,15 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
                 &before,
                 &destination,
                 options.automatic,
+                progress,
             )
             .await?;
         }
     }
+    let mut announced = false;
     loop {
         if options.automatic && !auto_enabled(&paths) {
-            return Ok(());
+            return Ok(None);
         }
         match apply(
             &queue,
@@ -357,17 +414,19 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         .await
         {
             Ok(Some(status)) => {
-                println!("{}", serde_json::to_string_pretty(&status)?);
-                if !options.automatic {
-                    after_activation(&paths);
-                }
-                return Ok(());
+                after_activation(&paths, progress);
+                return Ok(Some(serde_json::to_string_pretty(&status)?));
             }
             Ok(None) => {
-                println!("{{\"state\":\"up_to_date\"}}");
-                return Ok(());
+                return Ok(Some(r#"{"state":"up_to_date"}"#.into()));
             }
             Err(error) if busy(error.as_ref()) && options.wait => {
+                if !announced {
+                    progress.write(
+                        b"Waiting for active turns to finish before restarting the Quip daemon.\n",
+                    );
+                    announced = true;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     signal = tokio::signal::ctrl_c() => {
@@ -377,8 +436,7 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
                 }
             }
             Err(error) if busy(error.as_ref()) => {
-                println!("{{\"state\":\"queued\",\"reason\":\"busy\"}}");
-                return Ok(());
+                return Ok(Some(QUEUED_BUSY.into()));
             }
             Err(error) => return Err(error),
         }
@@ -399,9 +457,9 @@ fn capacity_notice(paths: &RuntimePaths) -> Option<String> {
 
 /// Activation never starts a measurement or asks for input. A user who
 /// explicitly enabled capacity notices still sees the status.
-fn after_activation(paths: &RuntimePaths) {
+fn after_activation(paths: &RuntimePaths, progress: &progress::Progress) {
     if let Some(notice) = capacity_notice(paths) {
-        eprintln!("{notice}");
+        progress.write(format!("{notice}\n").as_bytes());
     }
 }
 
@@ -412,6 +470,7 @@ async fn discover(
     before: &ServiceStatus,
     destination: &Path,
     automatic: bool,
+    progress: &progress::Progress,
 ) -> Result<()> {
     let destination = install_entry(destination, &paths.config)?;
     let stamp = queue.stamp()?;
@@ -427,9 +486,7 @@ async fn discover(
     if installation.revision() == revision {
         return Ok(());
     }
-    if !automatic {
-        eprintln!("Building Quip at {}", &revision[..12]);
-    }
+    progress.write(format!("Building Quip at {}\n", &revision[..12]).as_bytes());
     let candidate = installation.build(&revision).await?;
     // A local Cargo reinstall, manual update, or settings change can win while
     // Cargo compiles. Only publish the source revision we started tracking.
@@ -947,6 +1004,9 @@ mod tests {
             &paths,
             &options(false, Some("/build/quip"))
         ));
+        let mut explicit = options(false, None);
+        explicit.install_path = Some(base.join("other/bin/quip"));
+        assert!(!may_install_release(&paths, &explicit));
         let queue = |contents: &[u8]| {
             fs::OpenOptions::new()
                 .write(true)

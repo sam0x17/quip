@@ -9,6 +9,10 @@ pub struct TurnPreview {
     /// Monotonic across the whole executor attempt, including stream changes.
     pub revision: u64,
     pub phase: TurnPhase,
+    /// Whether this run accepts immediate steering while generating.
+    /// Mail-only answer runs and older daemons leave Escape as pause.
+    #[serde(default)]
+    pub steerable: bool,
     pub text: String,
     pub thinking: String,
     pub tools: Vec<PreviewToolCall>,

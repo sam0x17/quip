@@ -995,7 +995,12 @@ enum Applies {
 fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> (Status, String) {
     let capacity = &view.capacity;
     let mut status = Status::Ok;
-    let requested = if capacity.automatic {
+    let requested = if let Some(Ok(rows)) = view.rows {
+        format!(
+            "{rows} simultaneous requests at {} tokens each (capacity.plan)",
+            grouped(capacity.configured)
+        )
+    } else if capacity.automatic {
         "automatic".to_owned()
     } else if view.managed() {
         format!(
@@ -1015,6 +1020,10 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
     );
     if let Some(memory) = view.memory() {
         detail.push_str(&format!(" Model memory: {}.", memory.label()));
+    }
+    if let Some(Err(reason)) = view.rows {
+        status = Status::Notice;
+        detail.push_str(&format!(" Using one row because {reason}."));
     }
     let unmeasured = capacity.automatic && view.unmeasured();
     if let Some(problem) = view.receipt_problem() {
@@ -1064,6 +1073,9 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
         status = Status::Notice;
         let live = grouped(live);
         detail.push_str(&match applies {
+            Applies::EngineStart if view.rows.is_some() => format!(
+                " The running engine uses {live} tokens. The next engine launch reads the saved rows plan and checks its measurement."
+            ),
             Applies::EngineStart => format!(
                 " The running engine uses {live} tokens. The daemon reads capacity receipts each \
                  time it starts the engine, so `quip engine restart` applies a new one; \
@@ -2061,6 +2073,25 @@ mod tests {
         assert_eq!(json["health"]["suspect"], true);
         assert_eq!(json["auto_probe"], "off");
         assert_eq!(json["context_tokens"], 262_144);
+    }
+
+    #[test]
+    fn mac_rows_name_the_checked_window_or_the_reason_for_one_row() {
+        let mut target = mac_target(false);
+        target.configured = 131_072;
+        let lookup = ReceiptLookup::Matched(receipt(&target, 131_072));
+        let mut view = view(target, lookup, Parts::default());
+        view.rows = Some(Ok(4));
+        let (_, detail) = capacity_detail(&view, Applies::EngineStart, Some(262_144));
+        assert!(detail.contains("4 simultaneous requests at 131,072 tokens each"));
+        assert!(detail.contains("next engine launch reads the saved rows plan"));
+        view.rows = Some(Err("the Mac rows check needs an explicit full probe"));
+        let (status, detail) = capacity_detail(&view, Applies::EngineStart, None);
+        assert_eq!(status, Status::Notice);
+        assert!(
+            detail
+                .contains("Using one row because the Mac rows check needs an explicit full probe.")
+        );
     }
 
     #[test]

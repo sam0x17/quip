@@ -1,6 +1,6 @@
  Adding edge-case tests.
 
- Created tests/test_edge.py (32 lines)
+ [+] Created tests/test_edge.py (32 lines)
 
  Re-running the suite.
 
@@ -31,7 +31,7 @@
 
  ⠸ Running wc -l data/sample.csv · 12s
 
- ⠸ Working (escape to interrupt)
+ ⠸ Working (0s • esc to interrupt)
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
