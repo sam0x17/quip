@@ -77,13 +77,11 @@ async fn status(paths: &RuntimePaths, name: Option<&str>) -> Result<Value> {
 fn set_enabled(paths: &RuntimePaths, name: &str, enabled: bool) -> Result<Value> {
     let store = SettingsStore::open(&paths.config)?;
     let saved = save_enabled(&store, &McpServerRef::Configured(name.to_owned()), enabled)?;
-    let transport = saved
-        .settings
-        .mcp
-        .servers
-        .get(name)
-        .ok_or(EnableError::UnknownServer)?
-        .transport();
+    let transport = match saved.settings.mcp.servers.get(name) {
+        Some(server) => server.transport(),
+        None if name == "gent" => McpTransport::Stdio,
+        None => return Err(EnableError::UnknownServer.into()),
+    };
     let mut entry = saved_entry(name, transport, enabled);
     entry["settings_revision"] = json!(saved.stamp.revision);
     Ok(entry)
@@ -153,7 +151,24 @@ fn save_enabled_with(
 ) -> std::result::Result<SettingsSnapshot, EnableError> {
     let mut retried = false;
     loop {
-        let mut snapshot = store.load()?;
+        let mut snapshot = match store.load() {
+            Ok(snapshot) => snapshot,
+            Err(SettingsError::Missing) if matches!(server, McpServerRef::Configured(name) if name == "gent") =>
+            {
+                // Automatic Gent is available even before the first settings save.
+                let mut settings = Settings::default();
+                settings.mcp.auto_gent = enabled;
+                before_write();
+                match store.initialize(settings) {
+                    Err(SettingsError::AlreadyExists) if !retried => {
+                        retried = true;
+                        continue;
+                    }
+                    result => return Ok(result?),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
         if !set_flag(&mut snapshot.settings, server, enabled)? {
             return Ok(snapshot);
         }
@@ -172,6 +187,14 @@ fn set_flag(
     enabled: bool,
 ) -> std::result::Result<bool, EnableError> {
     match server {
+        McpServerRef::Configured(name)
+            if name == "gent" && !settings.mcp.servers.contains_key(name) =>
+        {
+            if settings.mcp.auto_gent == enabled {
+                return Ok(false);
+            }
+            settings.mcp.auto_gent = enabled;
+        }
         McpServerRef::Configured(name) => {
             let server = settings
                 .mcp
@@ -242,6 +265,56 @@ url = "https://example.invalid/mcp"
         let mut settings = current.settings;
         settings.system_prompt = prompt.into();
         store.update(&current.stamp, settings).unwrap();
+    }
+
+    #[test]
+    fn gent_can_be_disabled_before_setup_and_preserves_a_concurrent_setup() {
+        for concurrent in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store = SettingsStore::open(root.path().join("config")).unwrap();
+            let mut setup = concurrent;
+            let result = save_enabled_with(
+                &store,
+                &McpServerRef::Configured("gent".into()),
+                false,
+                || {
+                    if std::mem::take(&mut setup) {
+                        let settings = Settings {
+                            system_prompt: "concurrent".into(),
+                            ..Default::default()
+                        };
+                        store.initialize(settings).unwrap();
+                    }
+                },
+            )
+            .unwrap();
+            assert!(!result.settings.mcp.auto_gent);
+            let saved = store.load().unwrap();
+            assert_eq!(saved.stamp, result.stamp);
+            assert_eq!(saved.settings.system_prompt == "concurrent", concurrent);
+        }
+    }
+
+    #[test]
+    fn gent_switch_controls_automatic_discovery_or_the_explicit_server() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = store(root.path(), DOCUMENT);
+        let entry = set_enabled(&paths, "gent", false).unwrap();
+        assert_eq!(entry["enabled"], false);
+        assert_eq!(entry["transport"], "stdio");
+        let off = store.load().unwrap();
+        assert!(!off.settings.mcp.auto_gent);
+        assert!(!off.settings.mcp.servers.contains_key("gent"));
+        let mut settings = off.settings;
+        let server = settings.mcp.servers["notes"].clone();
+        settings.mcp.servers.insert("gent".into(), server);
+        store.update(&off.stamp, settings).unwrap();
+        set_enabled(&paths, "gent", true).unwrap();
+        let saved = store.load().unwrap();
+        assert!(saved.settings.mcp.servers["gent"].enabled());
+        assert!(!saved.settings.mcp.auto_gent);
     }
 
     #[test]

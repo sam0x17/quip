@@ -1381,8 +1381,8 @@ async fn turns_around_a_refresh(scene: &Scene) -> (EnvironmentId, Output) {
     (snapshot_a, dry)
 }
 
-/// A goal's turn, then its continuation, which Quip starts with no new
-/// prompt, so the request ends with the goal turn's reply.
+/// The next attempt follows the answer with a controller reminder.
+/// The reminder must carry no environment data from either terminal.
 async fn a_goal_continues(scene: &Scene) {
     let root = scene.root.to_string();
     let start = scene.model.count();
@@ -1395,10 +1395,10 @@ async fn a_goal_continues(scene: &Scene) {
     scene
         .model
         .wait_until(start, "the goal did not continue", |body| {
-            body["messages"]
-                .as_array()
-                .and_then(|messages| messages.last())
-                .is_some_and(|last| last["role"] == "assistant")
+            matches!(body["messages"].as_array().map(Vec::as_slice),
+                Some([.., answer, reminder])
+                    if answer["role"] == "assistant" && text_of(answer) == "Done."
+                        && reminder["role"] == "user" && text_of(reminder).starts_with("[Quip] This goal is still active."))
         });
     scene
         .fixture

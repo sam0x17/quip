@@ -211,6 +211,23 @@ answer stays right after an update changes the installed version, after a
   suppressed, so if the skipped release is later yanked, the older one is not
   offered again. A newer release is offered.
 
+## Watching a build
+
+In an interactive terminal, `quip update` shows the current phase on
+stderr. During compilation the bar estimates time remaining from the
+mean of up to eight successful builds. With no samples it uses ten
+minutes. A longer build switches to elapsed time. This is a time
+estimate, independent of how many packages Cargo has compiled.
+The check, wait for active turns and offline install are excluded.
+
+Quip keeps durations in private files under the state directory,
+`update-source-times.json` for Git and `update-release-times.json` for
+crates.io. Missing or unreadable samples never prevent an update.
+A second terminal can follow the current update, including a Git build
+that started in the background. It receives the elapsed time and
+estimate from the installer. Each terminal draws its own animation.
+Redirected stderr receives text only. The JSON result stays on stdout.
+
 ## Launch sequence
 
 `main::run_chat` already decides between print mode and the terminal client:

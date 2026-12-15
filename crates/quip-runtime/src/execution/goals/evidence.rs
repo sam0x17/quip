@@ -450,6 +450,46 @@ fn observe_child_result(
     Ok(())
 }
 
+/// Use the most recent settlement only. Never interpolate a stored path,
+/// shell command or model-supplied report into a system instruction.
+pub(super) fn completion_feedback(
+    store: &Store,
+    blobs: &BlobStore,
+    previous: &GoalRecord,
+) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Prior {
+        proof: Rejection,
+    }
+    #[derive(Deserialize)]
+    struct Rejection {
+        rejected: String,
+    }
+
+    if previous.revision <= 1 {
+        return None;
+    }
+    let detail = store
+        .goal_revision(previous.id, previous.revision)
+        .ok()?
+        .detail?;
+    let reader = blobs.open_reader(&detail).ok()?;
+    let prior: Prior = serde_json::from_reader(std::io::BufReader::new(reader)).ok()?;
+    Some(match prior.proof.rejected.as_str() {
+        "reported verification has no settled shell receipt"
+        | "reported verification failed or preceded the latest file change"
+        | "workspace changes require a successful verification command" => {
+            "Quip rejected your completion report. Run the relevant verification again in this attempt as a separate bash call after the last change. Wait for success and cite the entire command exactly in checks, including any directory change or prefix. Do not repeat the edits."
+        }
+        "each criterion needs a concise assessment" => {
+            "Quip rejected your completion report. Give each criterion a concise assessment, verify any changes again and submit the corrected report."
+        }
+        _ => {
+            "Quip rejected your completion report. Inspect the current files, verify the result again and submit a corrected report."
+        }
+    })
+}
+
 fn evaluate(
     goal: &Goal,
     observed: Observations,
@@ -690,7 +730,7 @@ pub(super) fn instructions() -> &'static str {
         "\"checks\":[\"exact shell command already run\"]}},\"limitations\":[]}. ",
         "Use the current revision shown above and include every criterion. ",
         "Use an empty checks list for non-code criteria if no executable check applies. ",
-        "For file changes, run the relevant checks after the last change and cite the exact commands. ",
+        "For file changes, run the relevant checks in this attempt after the last change. Use a separate bash call for each check and cite the entire command exactly, including any prefix. ",
         "Keep working when the evidence does not satisfy a criterion."
     )
 }

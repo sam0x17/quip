@@ -475,6 +475,11 @@ fn draft(settings: &Settings) -> Draft {
             .lightpanda_executable
             .as_ref()
             .map(|_| settings.lightpanda),
+        gent_enabled: settings
+            .mcp
+            .servers
+            .get("gent")
+            .map_or(settings.mcp.auto_gent, |server| server.enabled()),
         auto_update: settings.auto_update,
         agents: settings.agents,
         system_prompt: settings.system_prompt.clone(),
@@ -813,6 +818,11 @@ impl EditSession {
             settings.lightpanda = enabled;
         }
         settings.system_prompt.clone_from(&draft.system_prompt);
+        if let Some(server) = settings.mcp.servers.get_mut("gent") {
+            server.set_enabled(draft.gent_enabled);
+        } else {
+            settings.mcp.auto_gent = draft.gent_enabled;
+        }
         settings.auto_update = draft.auto_update;
         settings.agents = draft.agents;
         // The terminal saves whether thinking shows and automatic
@@ -2072,6 +2082,58 @@ mod tests {
             .initialize(Settings::default())
             .unwrap();
         assert!(SettingsSource.open(&paths).unwrap().session.exists());
+    }
+
+    #[tokio::test]
+    async fn gent_checkbox_preserves_the_explicit_server_and_automatic_default() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n[mcp.servers.gent]\ntransport = \"stdio\"\nexecutable = \"/bin/sh\"\ncwd = \"/\"\nenabled = true\n",
+            initial.toml
+        );
+        let original = store.update_document(&initial.stamp, &document).unwrap();
+        for enabled in [false, true] {
+            let Snapshot {
+                mut draft, session, ..
+            } = SettingsSource.open(&paths).unwrap();
+            assert_ne!(draft.gent_enabled, enabled);
+            draft.gent_enabled = enabled;
+            session.save(Some(draft)).await.unwrap();
+            let saved = store.load().unwrap();
+            let mut expected = original.settings.mcp.clone();
+            expected
+                .servers
+                .get_mut("gent")
+                .unwrap()
+                .set_enabled(enabled);
+            assert!(saved.settings.mcp == expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_gent_saves_without_a_server_or_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        assert!(!initial.toml.contains("auto_gent"));
+        for enabled in [false, true] {
+            let Snapshot {
+                mut draft, session, ..
+            } = SettingsSource.open(&paths).unwrap();
+            assert_ne!(draft.gent_enabled, enabled);
+            draft.gent_enabled = enabled;
+            session.save(Some(draft)).await.unwrap();
+            let saved = store.load().unwrap();
+            assert_eq!(saved.settings.mcp.auto_gent, enabled);
+            assert!(saved.settings.mcp.servers.is_empty());
+            assert_eq!(saved.toml.contains("auto_gent = false"), !enabled);
+        }
     }
 
     #[tokio::test]

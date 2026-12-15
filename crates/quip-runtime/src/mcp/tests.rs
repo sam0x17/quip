@@ -576,6 +576,7 @@ fn alive(pid: &str) -> bool {
 impl Fixture {
     fn access(&self, ephemeral: bool) -> Access {
         Access::Full {
+            selected: true,
             environment: vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))],
             ephemeral,
             child: false,
@@ -1352,4 +1353,181 @@ async fn a_connect_that_succeeds_after_a_newer_reconnect_failed_closes_its_sessi
     assert_eq!(row(&view, "notes").attempt, attempt);
     assert_eq!(fixture.status("notes").connected_sessions, 0);
     fixture.servers.shutdown().await.unwrap();
+}
+
+/// No modification of the process environment or lookup on the host.
+/// The first PATH entry is a project executable with the expected name.
+fn fake_gent(fixture: &mut Fixture) -> PathBuf {
+    let node = fixture.root.path().canonicalize().unwrap();
+    let bin = node.join(".cargo/bin");
+    let project = node.join("project");
+    for dir in [&bin, &project] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .unwrap();
+    }
+    let executable = bin.join("gent");
+    let shim = project.join("gent");
+    fs::write(&shim, "#!/bin/sh\n: > shim-started\nexit 1\n").unwrap();
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+test "$#" = 6 && test "$*" = "--home $PWD mcp serve --host quip" || exit 2
+test "$QUIP_MCP_SCOPE" = chat && test -z "$EXTRA" || exit 2
+printf '%s %s %s\n' "$QUIP_SESSION_ID" "$QUIP_HOME" "$QUIP_CONFIG_HOME" >> identities
+{NOTES}"#
+        ),
+    )
+    .unwrap();
+    for file in [&executable, &shim] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = std::env::join_paths([project, bin.clone()]).unwrap();
+    fixture.servers.gent = gent::Discovery::from_paths(node, &path, vec![bin]);
+    fixture.ready();
+    executable
+}
+
+#[tokio::test]
+async fn automatic_gent_is_chat_scoped_and_opt_out_stops_live_calls() {
+    let mut fixture = Fixture::new(&[]);
+    fake_gent(&mut fixture);
+    let before = fixture.store.load().unwrap();
+    assert!(fixture.servers.has_chat_scoped());
+    assert!(fixture.status("gent").enabled);
+    assert_eq!(fixture.starts(), 0);
+    let root = SessionId::new();
+    let child = SessionId::new();
+    let environment = |id: SessionId| -> Vec<(OsString, OsString)> {
+        vec![
+            ("QUIP_SESSION_ID".into(), id.to_string().into()),
+            ("QUIP_HOME".into(), "/state".into()),
+            ("QUIP_CONFIG_HOME".into(), "/config".into()),
+            ("QUIP_MCP_SCOPE".into(), "root".into()),
+            ("EXTRA".into(), "omit".into()),
+            ("PATH".into(), fixture.marker("project").into_os_string()),
+        ]
+    };
+    let lease = || RunLease {
+        run_id: RunId::new(),
+        epoch: 1,
+    };
+    let cancellation = Cancellation::new();
+    let turn = fixture
+        .servers
+        .turn(root, lease(), &environment(root), false, None);
+    let agent = fixture
+        .servers
+        .for_child_turn(child, lease(), &environment(child));
+    for tools in [
+        turn.definitions(&cancellation).await,
+        agent.definitions(&cancellation).await,
+    ] {
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "mcp__gent__write_note");
+    }
+    assert_eq!(turn.definitions(&cancellation).await.len(), 1);
+    assert_eq!(fixture.starts(), 2);
+    assert_eq!(fixture.status("gent").connected_sessions, 2);
+    assert!(!fixture.marker("shim-started").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.marker("identities")).unwrap(),
+        format!("{root} /state /config\n{child} /state /config\n")
+    );
+    assert_eq!(fixture.store.load().unwrap().stamp, before.stamp);
+    let mut settings = before.settings;
+    assert!(settings.mcp.servers.is_empty());
+    settings.mcp.auto_gent = false;
+    fixture.store.update(&before.stamp, settings).unwrap();
+    assert!(!fixture.status("gent").enabled);
+    let refused = turn
+        .call(
+            "mcp__gent__write_note",
+            &json!({}),
+            &fixture.context(),
+            &cancellation,
+        )
+        .await
+        .unwrap();
+    assert!(refused.is_error);
+    assert!(turn.definitions(&cancellation).await.is_empty());
+    assert!(agent.definitions(&cancellation).await.is_empty());
+    fixture.servers.reap();
+    assert_eq!(fixture.status("gent").connected_sessions, 0);
+}
+
+#[tokio::test]
+async fn automatic_gent_respects_private_chats_restrictions_and_explicit_settings() {
+    let mut fixture = Fixture::new(&[]);
+    fake_gent(&mut fixture);
+    let session = SessionId::new();
+    let private = fixture.access(true);
+    assert!(
+        fixture
+            .servers
+            .control(session, &CONNECT, &private, None)
+            .servers
+            .is_empty()
+    );
+    let mut turn = fixture.turn(session);
+    turn.ephemeral = true;
+    assert!(turn.definitions(&Cancellation::new()).await.is_empty());
+    let restricted = Access::Restricted(view::RESTRICTED.into());
+    let view = fixture
+        .servers
+        .control(session, &CONNECT, &restricted, None);
+    assert!(matches!(
+        row(&view, "gent").state,
+        McpConnectionState::Unavailable { .. }
+    ));
+    assert_eq!(fixture.starts(), 0);
+    let explicit = McpServerSettings::Stdio {
+        enabled: false,
+        executable: "/bin/sh".into(),
+        cwd: fixture.root.path().to_owned(),
+        args: vec!["-c".into(), NOTES.into()],
+        inherit_environment: None,
+        connection_scope: McpConnectionScope::Root,
+    };
+    fixture.configure("gent", explicit);
+    assert!(!fixture.servers.has_chat_scoped());
+    assert!(!fixture.status("gent").enabled);
+    assert!(
+        fixture
+            .turn(SessionId::new())
+            .definitions(&Cancellation::new())
+            .await
+            .is_empty()
+    );
+    fixture.enable("gent", true);
+    assert!(turn.definitions(&Cancellation::new()).await.is_empty());
+    assert_eq!(
+        fixture
+            .turn(SessionId::new())
+            .definitions(&Cancellation::new())
+            .await
+            .len(),
+        1
+    );
+    assert_eq!(fixture.starts(), 1);
+    assert!(!fixture.marker("identities").exists());
+}
+
+#[test]
+fn automatic_gent_ignores_missing_unsafe_and_redirected_programs() {
+    let mut fixture = Fixture::new(&[]);
+    assert!(fixture.servers.status().unwrap().is_empty());
+    let program = fake_gent(&mut fixture);
+    assert!(fixture.status("gent").enabled);
+    for mode in [0o600, 0o777] {
+        fs::set_permissions(&program, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(fixture.servers.status().unwrap().is_empty());
+    }
+    fs::remove_file(&program).unwrap();
+    assert!(fixture.servers.status().unwrap().is_empty());
+    std::os::unix::fs::symlink(fixture.marker("project/gent"), &program).unwrap();
+    assert!(fixture.servers.status().unwrap().is_empty());
 }

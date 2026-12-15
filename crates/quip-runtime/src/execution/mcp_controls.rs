@@ -68,7 +68,15 @@ impl Supervisor {
             _ => AgentPermissions::FULL,
         };
         let tool_session = ephemeral.as_ref().map_or(session_id, |chat| chat.lifetime);
-        let access = self.mcp_access(session, ephemeral, cap, launch);
+        // The terminal also requests connections on attach, before any
+        // turn checks the chat's saved tool selection.
+        let chain = journal
+            .tool_flag_chain(session_id)
+            .await
+            .map_err(crate::execution::store_error)?;
+        let selected = ToolFilter::resolve(&self.coordination.tools(), &chain)
+            .may_enable_family(ToolFamily::Mcp);
+        let access = self.mcp_access(session, ephemeral, cap, launch, selected);
         let mut view = self
             .mcp
             .control(tool_session, action, &access, self.browsers.as_mut());
@@ -88,6 +96,7 @@ impl Supervisor {
         ephemeral: Option<Arc<EphemeralChat>>,
         cap: AgentPermissions,
         launch: Arc<LaunchResources>,
+        selected: bool,
     ) -> Access {
         let child = session.parent_id.is_some();
         if child && !self.mcp.has_chat_scoped() {
@@ -101,6 +110,7 @@ impl Supervisor {
         }
         match self.prepare_scoped_execution(session, ephemeral, launch) {
             Ok(prepared) => Access::Full {
+                selected,
                 ephemeral: prepared.ephemeral.is_some(),
                 environment: prepared.tool_context.environment,
                 child,

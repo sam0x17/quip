@@ -25,6 +25,7 @@
 //! it until a successful connect, a settings change, a reconnect or
 //! applying the saved enabled flag clears it.
 
+mod gent;
 pub(crate) mod view;
 
 use crate::{
@@ -114,6 +115,9 @@ pub(crate) enum Access {
     /// An unrestricted chat, with the environment its servers inherit. A
     /// child chat (`child`) uses only servers with one connection per chat.
     Full {
+        /// Selecting no MCP tools prevents a background connect. Lightpanda
+        /// belongs to a separate tool family.
+        selected: bool,
         environment: Vec<(OsString, OsString)>,
         ephemeral: bool,
         child: bool,
@@ -126,6 +130,7 @@ pub(crate) struct McpServers {
     settings: SettingsStore,
     settings_path: String,
     agents_from_settings: bool,
+    gent: gent::Discovery,
     chats: Chats,
     /// Notified when a turn adds a chat, so the daemon starts its reap tick.
     added: Arc<Notify>,
@@ -585,6 +590,7 @@ struct TurnTools {
     trust: Option<(Arc<ProjectTrust>, TrustContext)>,
     settings: SettingsStore,
     agents_from_settings: bool,
+    gent: gent::Discovery,
     chats: Chats,
     session: SessionId,
     /// This chat's entry: the one the chat had when the turn started, or
@@ -626,6 +632,13 @@ impl McpServers {
     ) -> Self {
         Self {
             trust: Some(trust),
+            // An embedded execution without a settings profile keeps its
+            // caller's explicit configuration.
+            gent: if agents_from_settings {
+                gent::Discovery::installed()
+            } else {
+                gent::Discovery::default()
+            },
             ..Self::with_clock(
                 settings,
                 settings_path,
@@ -650,6 +663,7 @@ impl McpServers {
             settings,
             settings_path,
             agents_from_settings,
+            gent: gent::Discovery::default(),
             chats: Chats::default(),
             added,
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
@@ -695,7 +709,7 @@ impl McpServers {
     /// Whether any configured server, enabled or not, has one connection per
     /// chat, so child chats may list it.
     pub(crate) fn has_chat_scoped(&self) -> bool {
-        load_servers(&self.settings).is_ok_and(|servers| {
+        load_servers(&self.settings, &self.gent).is_ok_and(|servers| {
             servers
                 .values()
                 .any(|server| server.connection_scope() == McpConnectionScope::Chat)
@@ -724,6 +738,7 @@ impl McpServers {
             child: false,
             trust: self.trust.clone().zip(trust),
             settings: self.settings.clone(),
+            gent: self.gent.clone(),
             agents_from_settings: self.agents_from_settings,
             chats: self.chats.clone(),
             session,
@@ -768,7 +783,7 @@ impl McpServers {
         let settings = self
             .settings
             .read_mcp()
-            .map(|mcp| mcp.servers)
+            .map(|mcp| self.gent.servers(mcp))
             .map_err(settings_error)?;
         let mut statuses = Vec::with_capacity(settings.len());
         for (name, server) in settings {
@@ -879,7 +894,16 @@ impl McpServers {
         if let Err(error) = self.settings.read_mcp() {
             notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
         }
-        let servers = load_servers(&self.settings).unwrap_or_default();
+        let mut servers = load_servers(&self.settings, &self.gent).unwrap_or_default();
+        if matches!(
+            access,
+            Access::Full {
+                ephemeral: true,
+                ..
+            }
+        ) {
+            servers.remove("gent");
+        }
         // Only a daemon started without Lightpanda reads the executable
         // here, to name the restart it needs.
         let lightpanda = match (&browsers, self.settings.load_cached()) {
@@ -894,6 +918,13 @@ impl McpServers {
         let (restriction, unavailable) = match access {
             Access::Restricted(reason) => (Some(reason.clone()), Some(reason.as_str())),
             Access::Full {
+                selected: false, ..
+            } => (
+                None,
+                Some("MCP servers are disabled by this chat's tool selection."),
+            ),
+            Access::Full {
+                selected: true,
                 environment,
                 ephemeral,
                 child,
@@ -1190,6 +1221,7 @@ impl McpServers {
             settings: settings.clone(),
             endpoint,
             store: self.settings.clone(),
+            gent: self.gent.clone(),
             agents_from_settings: self.agents_from_settings,
             environment: environment.to_vec(),
             admission: self.server_admission.clone(),
@@ -1296,7 +1328,7 @@ impl McpServers {
             return;
         }
         // Servers stay as they are while `[mcp]` cannot be read.
-        let Ok(settings) = load_servers(&self.settings) else {
+        let Ok(settings) = load_servers(&self.settings, &self.gent) else {
             return;
         };
         let (now, idle_timeout) = (self.clock.now(), self.idle_timeout);
@@ -1510,6 +1542,7 @@ struct AttemptJob {
     settings: McpServerSettings,
     endpoint: McpEndpoint,
     store: SettingsStore,
+    gent: gent::Discovery,
     agents_from_settings: bool,
     environment: Vec<(OsString, OsString)>,
     admission: Arc<Semaphore>,
@@ -1676,6 +1709,7 @@ impl AttemptJob {
         admitted(
             &self.store,
             self.agents_from_settings,
+            &self.gent,
             &self.environment,
             &self.name,
             &self.settings,
@@ -1722,10 +1756,11 @@ impl TurnTools {
     /// The servers in force that this chat may use: all of them for a root
     /// chat, those with one connection per chat for a child.
     fn servers(&self) -> ServerSettings {
-        usable(
-            &load_servers(&self.settings).unwrap_or_default(),
-            self.child,
-        )
+        let mut servers = load_servers(&self.settings, &self.gent).unwrap_or_default();
+        if self.ephemeral {
+            servers.remove("gent");
+        }
+        usable(&servers, self.child)
     }
 
     fn permission_matches(
@@ -1737,6 +1772,7 @@ impl TurnTools {
         admitted(
             &self.settings,
             self.agents_from_settings,
+            &self.gent,
             &self.environment,
             name,
             settings,
@@ -2008,7 +2044,10 @@ impl TurnTools {
             scan,
         });
         let evaluation = trust.evaluate_scan(context, &scanned.scan);
-        let servers = admitted_servers(&scanned, &evaluation);
+        let mut servers = admitted_servers(&scanned, &evaluation);
+        if self.ephemeral {
+            servers.remove("gent");
+        }
         Some((Some(scanned), servers))
     }
 
@@ -2199,6 +2238,9 @@ impl ExternalTools for TurnTools {
             else {
                 return refusal("Unknown MCP tool.");
             };
+            if self.ephemeral && server == "gent" {
+                return refusal(NOT_ADVERTISED);
+            }
             if self.agents_from_settings {
                 let cause = match self.settings.load_agents() {
                     AgentsRead::Held(keys) => Some(Cause::SettingsUnreadable(keys)),
@@ -2237,7 +2279,7 @@ impl ExternalTools for TurnTools {
                     )
                     .await;
             }
-            let configured = load_servers(&self.settings)
+            let configured = load_servers(&self.settings, &self.gent)
                 .ok()
                 .and_then(|servers| servers.get(server).cloned());
             if !configured.as_ref().is_some_and(McpServerSettings::enabled) {
@@ -2314,6 +2356,7 @@ fn allowed(store: &SettingsStore, agents_from_settings: bool) -> bool {
 fn admitted(
     store: &SettingsStore,
     agents_from_settings: bool,
+    gent: &gent::Discovery,
     environment: &[(OsString, OsString)],
     name: &str,
     settings: &McpServerSettings,
@@ -2322,7 +2365,7 @@ fn admitted(
     if !allowed(store, agents_from_settings) {
         return false;
     }
-    let Ok(servers) = load_servers(store) else {
+    let Ok(servers) = load_servers(store, gent) else {
         return false;
     };
     servers.get(name).is_some_and(|live| {
@@ -2375,8 +2418,11 @@ fn usable(servers: &ServerSettings, child: bool) -> ServerSettings {
 /// Reads only `[mcp]`, so a problem elsewhere in the file leaves the
 /// servers as they are. While `[mcp]` cannot be read, the servers last read
 /// stay in force.
-fn load_servers(settings: &SettingsStore) -> std::result::Result<ServerSettings, SettingsError> {
-    settings.load_mcp().map(|mcp| mcp.servers)
+fn load_servers(
+    settings: &SettingsStore,
+    gent: &gent::Discovery,
+) -> std::result::Result<ServerSettings, SettingsError> {
+    settings.load_mcp().map(|mcp| gent.servers(mcp))
 }
 
 fn refusal(message: impl Into<String>) -> std::result::Result<ToolResult, ToolError> {

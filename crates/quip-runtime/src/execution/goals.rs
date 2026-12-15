@@ -922,6 +922,7 @@ fn claim(
     previous: &GoalRecord,
 ) -> StoreResult<Option<GoalClaim>> {
     let id = previous.id;
+    let feedback = evidence::completion_feedback(store, blobs, previous);
     let now = crate::now_ms();
     let mut spawn = None;
     let result = store.execute_goal_operation(
@@ -995,6 +996,10 @@ fn claim(
                 now,
             )?;
             let mut instruction = prompt(&goal);
+            if let Some(feedback) = feedback {
+                instruction.push_str("\n\n");
+                instruction.push_str(feedback);
+            }
             let children = tx.goal_child_states(id)?;
             if !children.is_empty() {
                 instruction.push_str("\n\nCurrent delegated work:");

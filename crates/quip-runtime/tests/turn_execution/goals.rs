@@ -905,7 +905,22 @@ async fn a_file_change_keeps_work_moving_and_requires_a_real_verification_receip
     let (mut conclusion, _) = request(&listener).await;
     say(&mut conclusion, &completion("Wrote the summary.", &[])).await;
 
-    let (mut followup, _) = request(&listener).await;
+    let (mut followup, body) = request(&listener).await;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.last().unwrap()["role"], "user");
+    assert!(
+        messages
+            .last()
+            .unwrap()
+            .to_string()
+            .contains("goal is still active")
+    );
+    assert!(
+        messages[0]
+            .to_string()
+            .contains("Quip rejected your completion report")
+    );
+    assert!(messages[0].to_string().contains("entire command exactly"));
     let continued = view(&mut client, session.id, goal).await;
     assert_eq!(continued.work_items[0].consecutive_unchanged, 0);
     assert_eq!(
@@ -1231,6 +1246,49 @@ async fn retry_after_beyond_the_model_cap_defers_the_next_goal_attempt() {
             .await
             .is_none()
     );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_goal_reply_retries_on_the_same_attempt_and_can_finish() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let spec = create(session.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+    let (mut first, _) = request(&listener).await;
+    let lease = view(&mut client, session.id, goal)
+        .await
+        .record
+        .checkpoint
+        .attempt
+        .unwrap()
+        .lease;
+    reply(
+        &mut first,
+        &(delta(
+            json!({"reasoning_content":"unfinished private deliberation"}),
+            json!("stop"),
+        ) + "data: [DONE]\n\n"),
+    )
+    .await;
+    let (mut again, body) = request(&listener).await;
+    assert_eq!(
+        view(&mut client, session.id, goal)
+            .await
+            .record
+            .checkpoint
+            .attempt
+            .unwrap()
+            .lease,
+        lease
+    );
+    assert!(body.to_string().contains("last reply was empty"));
+    assert!(!body.to_string().contains("unfinished private deliberation"));
+    say(&mut again, &completion("The fixture returned 42.", &[])).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
     daemon.stop().await;
 }
 
@@ -1595,5 +1653,78 @@ async fn chat_while_held(pause: bool) {
     assert_eq!(body.to_string().matches(steer).count(), 1);
     say(&mut next, &completion("Confirmed the result.", &[])).await;
     await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+#[tokio::test]
+async fn a_partial_command_citation_is_rejected_then_an_exact_recheck_succeeds() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let spec = create(session.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+    let (mut first, _) = request(&listener).await;
+    reply(
+        &mut first,
+        &tool("combined", "bash", json!({"command":"pwd; test 42 = 42"})),
+    )
+    .await;
+    let (mut report, _) = request(&listener).await;
+    let check = completion("The fixture returned 42.", &["test 42 = 42"]);
+    say(&mut report, &check).await;
+
+    let (mut retry, body) = request(&listener).await;
+    assert!(
+        body["messages"][0]
+            .to_string()
+            .contains("entire command exactly")
+    );
+    reply(
+        &mut retry,
+        &tool("recheck", "bash", json!({"command":"test 42 = 42"})),
+    )
+    .await;
+    let (mut corrected, body) = request(&listener).await;
+    assert_eq!(
+        body["messages"].as_array().unwrap().last().unwrap()["role"],
+        "tool"
+    );
+    say(&mut corrected, &check).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_empty_goal_replies_have_a_bounded_retry_budget() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let spec = create(session.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+    for i in 0..3 {
+        let (mut call, body) = request(&listener).await;
+        assert_eq!(body.to_string().contains("last reply was empty"), i != 0);
+        reply(
+            &mut call,
+            &(delta(json!({"reasoning_content":"no answer"}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+    }
+    let blocked = await_status(&mut client, session.id, goal, GoalStatusKind::Blocked).await;
+    assert!(
+        blocked
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("no answer or tool calls")
+    );
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
     daemon.stop().await;
 }
