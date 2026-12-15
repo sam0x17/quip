@@ -1393,3 +1393,72 @@ async fn progress_respects_event_limits_and_cannot_complete_a_stream() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn fixed_dispatch_never_claims_a_slot_for_counting_or_rejected_requests() {
+    use quip_models::{LlamaSlot, ModelError};
+    let (config, count_server) = fake_server_route(
+        200,
+        "application/json",
+        vec![br#"{"input_tokens":739,"object":"response.input_tokens"}"#.to_vec()],
+        Some(LLAMA_COUNT_PATH),
+    )
+    .await;
+    let take = || -> quip_models::Result<LlamaSlot> { panic!("no reservation needed") };
+    let bound = llama_provider(config.clone()).with_llama_slot_dispatch(take);
+    bound.count_tokens(&llama_replay()).await.unwrap();
+    assert!(count_server.await.unwrap().get("id_slot").is_none());
+    let mut claimed = llama_replay();
+    claimed.id_slot = Some(0);
+    assert_eq!(
+        bound.count_tokens(&claimed).await.unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+    assert_eq!(
+        bound.stream(claimed).await.unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+    assert_eq!(
+        bound
+            .for_model("another")
+            .stream(llama_replay())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+    assert_eq!(
+        provider(config.clone())
+            .with_llama_slot_dispatch(take)
+            .stream(llama_replay())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+
+    let invalid = llama_provider(config.clone()).with_llama_slot_dispatch(|| {
+        Ok(LlamaSlot::new(0, 512, || {
+            panic!("invalid requests cannot start a stream")
+        }))
+    });
+    let mut empty = llama_replay();
+    empty.messages.clear();
+    assert_eq!(
+        invalid.stream(empty).await.unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
+    let closed = llama_provider(config).with_llama_slot_dispatch(|| {
+        Ok(LlamaSlot::new(0, 512, || {
+            Err(ModelError::new(ErrorKind::Cancelled, "generation retired"))
+        }))
+    });
+    assert_eq!(
+        closed
+            .stream_with_progress(llama_replay(), |_| {})
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::Cancelled
+    );
+}

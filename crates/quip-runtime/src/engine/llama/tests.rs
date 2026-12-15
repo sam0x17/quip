@@ -988,6 +988,7 @@ fn a_staged_split_carries_each_gpus_part_to_its_admission() {
         split
     };
     let split = |mode: PipelineMode| load::SplitLoad {
+        fixed_slots: None,
         layout: *fake_router::q3_layout(),
         devices: fake_router::split_loads(&[20, 22]),
         host_bytes: mode.host_bytes(262_144),
@@ -2246,5 +2247,152 @@ fn linux_layout_binds_both_digests_to_the_production_worker() {
         };
         assert!(capacity.insert(digest));
         assert!(records.insert(key.digest()));
+    }
+}
+
+mod fixed_dispatch {
+    use super::fake_router::{FakeRouter, KEY, MODEL};
+    use crate::engine::pool::{Layout, Ledger, Plan, Request};
+    use quip_models::{
+        CompletionRequest, EndpointConfig, ErrorKind, LlamaSlot, ModelError, OpenAiProvider,
+        ProviderProfile, RequestMessage, StreamLimits,
+    };
+    use quip_types::SessionId;
+    use std::sync::Mutex;
+
+    fn fixed() -> Ledger {
+        Ledger::new(Plan::Llama {
+            devices: vec![655_360, 524_288],
+            sequences: 2,
+            layout: Layout::Fixed,
+            host_cache: false,
+        })
+        .unwrap()
+    }
+
+    fn request() -> Request {
+        let session = SessionId::new();
+        Request {
+            root: session,
+            session,
+            copy: 0,
+            tokens: 262_144,
+            exclusive: false,
+        }
+    }
+
+    fn chat() -> CompletionRequest {
+        CompletionRequest {
+            messages: vec![RequestMessage::user(
+                "Marker A: 123456789. Stop after the fourth code.",
+            )],
+            max_output_tokens: Some(64),
+            ..Default::default()
+        }
+    }
+
+    fn bound(router: &FakeRouter, slot: LlamaSlot) -> OpenAiProvider {
+        let endpoint =
+            EndpointConfig::new(&format!("http://{}/v1/chat/completions", router.address))
+                .unwrap()
+                .with_api_key(KEY);
+        let prepared = Mutex::new(Some(slot));
+        OpenAiProvider::new(
+            endpoint,
+            ProviderProfile::qwen_llama_cpp(MODEL),
+            StreamLimits::default(),
+        )
+        .unwrap()
+        .with_llama_slot_dispatch(move || {
+            prepared
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| ModelError::new(ErrorKind::Backend, "no prepared slot"))
+        })
+    }
+
+    #[tokio::test]
+    async fn slots_survive_summary_chunks_and_an_interrupted_neighbour_drains() {
+        let router = FakeRouter::start().await;
+        router.with(|state| state.status = "loaded");
+        let ledger = fixed();
+        let root = request();
+        let mut a = ledger.acquire(root).await.unwrap();
+        let mut b = ledger
+            .acquire(Request {
+                root: root.root,
+                ..request()
+            })
+            .await
+            .unwrap();
+        let summary = bound(&router, a.prepare_fixed(128, 64).unwrap());
+        assert!(a.prepare_fixed(128, 64).is_err());
+        summary.complete(chat()).await.unwrap();
+        assert!(!a.stream_ended(false));
+        assert_eq!(
+            summary.stream(chat()).await.unwrap_err().kind,
+            ErrorKind::Backend
+        );
+
+        let interrupted = bound(&router, b.prepare_fixed(128, 64).unwrap());
+        let stream = interrupted.stream(chat()).await.unwrap();
+        assert!(!b.overlapped());
+        let answer = bound(&router, a.prepare_fixed(262_080, 64).unwrap());
+        answer.complete(chat()).await.unwrap();
+        assert!(a.stream_ended(false));
+        assert!(b.overlapped());
+        drop((stream, b));
+        let drains = ledger.drains();
+        assert_eq!(drains.len(), 1);
+        assert_eq!(drains[0].slot, 0);
+        a.finish(128);
+        let next = ledger.acquire(root).await.unwrap();
+        assert_eq!(next.slot(), 1);
+        drop(next);
+        ledger.confirm_idle(drains[0]);
+        assert!(ledger.activity().drained());
+        assert_eq!(
+            router.with(|state| state.chat_slots.clone()),
+            [Some(1), Some(0), Some(1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_changed_or_duplicate_admissions_send_no_chat() {
+        let router = FakeRouter::start().await;
+        router.with(|state| state.status = "loaded");
+        let ledger = fixed();
+        let session = request();
+        let mut row = ledger.acquire(session).await.unwrap();
+        let old = bound(&router, row.prepare_fixed(128, 64).unwrap());
+        drop(row);
+        let mut row = ledger.acquire(session).await.unwrap();
+        assert_eq!(
+            old.stream(chat()).await.unwrap_err().kind,
+            ErrorKind::Backend
+        );
+        let invalid = bound(&router, row.prepare_fixed(128, 64).unwrap());
+        let mut changed = chat();
+        changed.max_output_tokens = Some(65);
+        assert_eq!(
+            invalid.stream(changed).await.unwrap_err().kind,
+            ErrorKind::InvalidRequest
+        );
+        let earlier = bound(&router, row.prepare_fixed(128, 64).unwrap());
+        let mut row = row.settle(192).await.unwrap();
+        let pending = bound(&router, row.prepare_fixed(128, 64).unwrap());
+        assert_eq!(
+            earlier.stream(chat()).await.unwrap_err().kind,
+            ErrorKind::Backend
+        );
+        ledger.close();
+        assert_eq!(
+            pending.stream(chat()).await.unwrap_err().kind,
+            ErrorKind::Backend
+        );
+        drop(row);
+        assert!(ledger.activity().drained());
+        assert!(router.with(|state| state.chats.is_empty()));
     }
 }

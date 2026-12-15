@@ -157,11 +157,39 @@ impl RowStores {
     }
 }
 
+/// One prepared request, tied to its reservation until the send boundary.
+/// A rejected encoding drops the check without marking a stream active.
+pub struct LlamaSlot {
+    id: u32,
+    output: u32,
+    dispatch: Box<dyn FnOnce() -> Result<()> + Send>,
+}
+
+impl LlamaSlot {
+    pub fn new(
+        id: u32,
+        output: u32,
+        dispatch: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            id,
+            output,
+            dispatch: Box::new(dispatch),
+        }
+    }
+}
+
+struct SlotBinding {
+    model: String,
+    take: Box<dyn Fn() -> Result<LlamaSlot> + Send + Sync>,
+}
+
 #[derive(Clone)]
 pub struct OpenAiProvider {
     client: Client,
     skip_cache_store: bool,
     row_stores: Option<Arc<RowStores>>,
+    slot: Option<Arc<SlotBinding>>,
     prompt_progress: bool,
     config: EndpointConfig,
     profile: ProviderProfile,
@@ -235,6 +263,7 @@ impl OpenAiProvider {
             client,
             skip_cache_store: false,
             row_stores: None,
+            slot: None,
             prompt_progress: false,
             config,
             profile,
@@ -258,6 +287,35 @@ impl OpenAiProvider {
     pub fn with_omlx_thinking_budget(mut self) -> Self {
         self.profile.omlx_thinking_budget = true;
         self
+    }
+
+    /// Use only on a route with checked llama.cpp slots. Each generation
+    /// and summary consumes its own prepared slot from the route's gate.
+    /// Token counts never bind a slot. Keep single-sequence routes unbound.
+    pub fn with_llama_slot_dispatch(
+        mut self,
+        take: impl Fn() -> Result<LlamaSlot> + Send + Sync + 'static,
+    ) -> Self {
+        self.slot = Some(Arc::new(SlotBinding {
+            model: self.profile.model.clone(),
+            take: Box::new(take),
+        }));
+        self
+    }
+
+    fn check_slot_route(&self, request: &CompletionRequest) -> Result<()> {
+        if let Some(binding) = &self.slot
+            && (self.profile.protocol != ProviderProtocol::LlamaCpp
+                || self.profile.model != binding.model
+                || self.row_stores.is_some()
+                || request.id_slot.is_some())
+        {
+            return Err(ModelError::new(
+                ErrorKind::InvalidRequest,
+                "conflicting llama.cpp slot assignment",
+            ));
+        }
+        Ok(())
     }
 
     /// Share a single row's store accounting across every clone of this
@@ -334,6 +392,7 @@ impl OpenAiProvider {
     /// and the result is labeled with that exactness. The returned backend
     /// limit still needs hardware admission checks.
     pub async fn count_tokens(&self, request: &CompletionRequest) -> Result<TokenCount> {
+        self.check_slot_route(request)?;
         let endpoint = self.config.tokenizer_endpoint.clone().ok_or_else(|| {
             ModelError::new(
                 ErrorKind::Unsupported,
@@ -468,9 +527,23 @@ impl OpenAiProvider {
 
     async fn chat_stream(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         progress: Option<ProgressObserver>,
     ) -> Result<ChatStream> {
+        self.check_slot_route(&request)?;
+        let slot = if let Some(binding) = &self.slot {
+            let slot = (binding.take)()?;
+            if request.max_output_tokens != Some(slot.output) {
+                return Err(ModelError::new(
+                    ErrorKind::InvalidRequest,
+                    "the reserved output limit changed",
+                ));
+            }
+            request.id_slot = Some(slot.id);
+            Some(slot)
+        } else {
+            None
+        };
         let body = if progress.is_some() {
             encode_progress_request(&request, &self.profile, &self.limits)?
         } else {
@@ -502,6 +575,9 @@ impl OpenAiProvider {
             }
             None => None,
         };
+        if let Some(slot) = slot {
+            (slot.dispatch)()?;
+        }
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
             .map_err(|_| {

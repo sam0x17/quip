@@ -298,6 +298,7 @@ impl Harness {
             expected: ExpectedVram::open(records.path(), PRESET.into(), context, counts.len()),
             estimate,
             split: Some(SplitLoad {
+                fixed_slots: None,
                 layout: *q3_layout(),
                 devices: split_loads_in(&counts, mode),
                 host_bytes: mode.host_bytes(u64::from(context)),
@@ -321,6 +322,7 @@ impl Harness {
     ) -> Self {
         let clock = ManualClock::new();
         let gate = LlamaGate {
+            slots: Default::default(),
             transition: Arc::new(RwLock::new(())),
             accepting: Arc::new(AtomicBool::new(true)),
             pid: ROUTER_PID,
@@ -2378,4 +2380,209 @@ async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_t
     assert_eq!(harness.fake.with(|state| state.workers.len()), 2);
     // A spilled load never replaces the records.
     assert_eq!(harness.recorded().unwrap()[1], GPU_1_LOAD);
+}
+
+mod fixed_slots {
+    use super::*;
+    use crate::engine::{
+        llama::FixedSlots,
+        pool::{Ledger, Request},
+    };
+    use serde_json::{Value, json};
+    use std::sync::atomic::Ordering;
+
+    fn properties() -> Value {
+        json!({"model_alias":MODEL,"total_slots":2,"endpoint_slots":true,"is_sleeping":false,
+            "default_generation_settings":{"n_ctx":CONTEXT}})
+    }
+
+    fn idle() -> Value {
+        json!([{"id":0,"is_processing":false,"n_ctx":CONTEXT},
+            {"id":1,"is_processing":false,"n_ctx":CONTEXT,"id_task":22}])
+    }
+
+    async fn loaded() -> Harness {
+        let mut harness = Harness::split(CONTEXT).await;
+        harness
+            .gate
+            .loader
+            .offload
+            .as_mut()
+            .unwrap()
+            .split
+            .as_mut()
+            .unwrap()
+            .fixed_slots = Some(2);
+        harness.dispatch().await.unwrap();
+        harness.fake.with(|state| {
+            state.properties = properties();
+            state.slots = idle();
+        });
+        harness
+    }
+
+    fn request() -> Request {
+        let session = quip_types::SessionId::new();
+        Request {
+            root: session,
+            session,
+            tokens: u64::from(CONTEXT),
+            copy: 0,
+            exclusive: false,
+        }
+    }
+
+    async fn interrupted(ledger: &Ledger) {
+        let mut held = ledger.acquire(request()).await.unwrap();
+        held.dispatched();
+        drop(held);
+        assert_eq!(ledger.activity().draining, 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_draining_slot_needs_to_be_idle() {
+        let harness = loaded().await;
+        let gate = Arc::new(harness.gate);
+        let checked = FixedSlots::bind(gate.clone()).await.unwrap();
+        let ledger = checked.ledger();
+        interrupted(ledger).await;
+        let mut sibling = checked.reserve(request()).await.unwrap();
+        sibling.dispatched();
+        assert_eq!(sibling.slot(), 0);
+        harness.fake.with(|state| {
+            state.processing = 2;
+            state.slots[0]["is_processing"] = json!(true);
+            state.slots[0]["id_task"] = json!(23);
+            state.slots[1]["is_processing"] = json!(true);
+        });
+        let again = FixedSlots::bind(gate).await.unwrap();
+        assert!(!again.poll_drains().await.unwrap());
+        assert_eq!(ledger.drains().len(), 1);
+        harness.fake.with(|state| {
+            state.processing = 1;
+            state.slots[1]["is_processing"] = json!(false);
+            state.deferred = 1;
+        });
+        assert!(checked.poll_drains().await.is_err());
+        assert_eq!(ledger.drains().len(), 1);
+        harness.fake.with(|state| state.deferred = 0);
+        assert!(again.poll_drains().await.unwrap());
+        assert!(ledger.drains().is_empty());
+        assert_eq!(ledger.activity().in_flight, 1);
+        let next = again.reserve(request()).await.unwrap();
+        assert_eq!(next.slot(), 1);
+        sibling.finish(1024);
+        drop(next);
+        assert!(ledger.activity().drained());
+    }
+
+    #[tokio::test]
+    async fn a_selected_slot_must_agree_with_the_worker_before_dispatch() {
+        let harness = loaded().await;
+        let checked = FixedSlots::bind(Arc::new(harness.gate)).await.unwrap();
+        harness.fake.with(|state| state.processing = 1);
+        assert!(matches!(
+            checked.reserve(request()).await,
+            Err(LlamaError::Busy)
+        ));
+        harness
+            .fake
+            .with(|state| state.slots[1]["is_processing"] = json!(true));
+        assert!(matches!(
+            checked.reserve(request()).await,
+            Err(LlamaError::Busy)
+        ));
+        assert!(checked.ledger().activity().drained());
+    }
+
+    #[tokio::test]
+    async fn malformed_or_changed_observations_cannot_clear_a_slot() {
+        let harness = loaded().await;
+        let gate = Arc::new(harness.gate);
+        let checked = FixedSlots::bind(gate.clone()).await.unwrap();
+        interrupted(checked.ledger()).await;
+        for (key, value) in [
+            ("model_alias", json!("other")),
+            ("is_sleeping", json!(true)),
+            ("total_slots", json!(1)),
+            ("endpoint_slots", json!(false)),
+            ("default_generation_settings", json!({"n_ctx":2*CONTEXT})),
+        ] {
+            harness.fake.with(|state| {
+                state.properties = properties();
+                state.properties[key] = value;
+            });
+            assert!(checked.poll_drains().await.is_err());
+        }
+        harness.fake.with(|state| state.properties = properties());
+        for broken in [
+            json!(null),
+            json!([idle()[0]]),
+            json!([idle()[0], idle()[0]]),
+            json!([idle()[1], idle()[0]]),
+            json!([idle()[0],{"id":2,"is_processing":false,"n_ctx":CONTEXT}]),
+            json!([idle()[0],{"id":1,"is_processing":false,"n_ctx":4096}]),
+            json!([idle()[0],{"id":1,"n_ctx":CONTEXT}]),
+            json!([{"id":0,"is_processing":true,"n_ctx":CONTEXT},idle()[1]]),
+        ] {
+            harness.fake.with(|state| state.slots = broken);
+            assert!(checked.poll_drains().await.is_err());
+        }
+        harness.fake.with(|state| {
+            state.slots = idle();
+            state.status = "unloaded";
+        });
+        assert!(checked.poll_drains().await.is_err());
+        harness.fake.with(|state| state.status = "loaded");
+        gate.accepting.store(false, Ordering::Release);
+        assert!(checked.poll_drains().await.is_err());
+        assert_eq!(checked.ledger().drains().len(), 1);
+        assert_eq!(harness.fake.load_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_worker_change_invalidates_a_pending_idle_sample() {
+        let harness = loaded().await;
+        let gate = Arc::new(harness.gate);
+        let checked = FixedSlots::bind(gate.clone()).await.unwrap();
+        interrupted(checked.ledger()).await;
+        let before = harness.fake.with(|state| state.slot_reads);
+        let change = async {
+            while harness.fake.with(|state| state.slot_reads) == before {
+                tokio::task::yield_now().await;
+            }
+            let pid = harness.fake.model_pid().unwrap();
+            let stat = harness.fake.with(|state| {
+                state
+                    .proc
+                    .as_ref()
+                    .unwrap()
+                    .root
+                    .join(pid.to_string())
+                    .join("stat")
+            });
+            let original = std::fs::read_to_string(&stat).unwrap();
+            std::fs::write(stat, original.replace(&format!("{pid}77 "), "42 ")).unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(checked.poll_drains(), change)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert_eq!(checked.ledger().drains().len(), 1);
+        assert!(FixedSlots::bind(gate).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ordinary_and_unowned_workers_never_supply_a_fixed_ledger() {
+        let harness = Harness::split(CONTEXT).await;
+        harness.dispatch().await.unwrap();
+        assert!(FixedSlots::bind(Arc::new(harness.gate)).await.is_err());
+        assert_eq!(harness.fake.with(|state| state.slot_reads), 0);
+        let mut harness = loaded().await;
+        harness.gate.loader.router.owned = Arc::new(|| false);
+        assert!(FixedSlots::bind(Arc::new(harness.gate)).await.is_err());
+        assert_eq!(harness.fake.with(|state| state.slot_reads), 0);
+    }
 }

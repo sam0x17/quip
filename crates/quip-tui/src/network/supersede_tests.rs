@@ -201,7 +201,17 @@ async fn a_refused_run_resume_offers_chat_and_goal_resume_without_manual_steps()
     let server = tokio::spawn(async move {
         let mut stream = BufReader::new(listener.accept().await.unwrap().0);
         let request = read_request(&mut stream).await;
-        assert!(matches!(request.action, ClientAction::ResumeTurn(_)));
+        let ClientAction::ResumeTurn(sent) = &request.action else {
+            panic!("expected a resume");
+        };
+        reply_result(
+            &mut stream,
+            &request,
+            Err(ProtocolError::new(ErrorCode::Busy, EXECUTOR_FINISHING)),
+        )
+        .await;
+        let request = read_request(&mut stream).await;
+        assert!(matches!(&request.action, ClientAction::ResumeTurn(retried) if retried == sent));
         reply_result(
             &mut stream,
             &request,
@@ -230,6 +240,10 @@ async fn a_refused_run_resume_offers_chat_and_goal_resume_without_manual_steps()
         }))),
         after: After::RunControl,
     });
+    worker.finish_pending().await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Update::Status(message))
+        if message == "Waiting for the previous turn to stop before resuming…"));
+    assert!(worker.pending.is_some());
     worker.finish_pending().await.unwrap();
     assert!(
         matches!(rx.try_recv(), Ok(Update::Error { message, draft: None })

@@ -275,6 +275,8 @@ pub(super) struct RouterState {
     pub deferred: u64,
     pub metrics: MetricsScript,
     pub properties: Value,
+    pub slots: Value,
+    pub slot_reads: usize,
     /// The worker's work counters. A new worker starts at zero, and each
     /// request it answers adds to all of them.
     pub prompt_tokens: u64,
@@ -300,6 +302,7 @@ pub(super) struct RouterState {
     pub recall: RecallScript,
     /// The `ignore_eos` and `max_tokens` of each streamed chat request.
     pub chats: Vec<(Option<bool>, Option<u64>)>,
+    pub chat_slots: Vec<Option<u64>>,
     pub model: Option<Child>,
     /// Process IDs of every worker a load started.
     pub workers: Vec<u32>,
@@ -339,6 +342,8 @@ impl Default for RouterState {
             deferred: 0,
             metrics: MetricsScript::Counters,
             properties: Value::Null,
+            slots: Value::Null,
+            slot_reads: 0,
             prompt_tokens: 0,
             predicted_tokens: 0,
             prompt_seconds: 0.0,
@@ -356,6 +361,7 @@ impl Default for RouterState {
             margin: None,
             recall: RecallScript::Echo,
             chats: Vec::new(),
+            chat_slots: Vec::new(),
             model: None,
             workers: Vec::new(),
             proc: None,
@@ -713,6 +719,7 @@ impl FakeRouter {
             if request["stream"] == true {
                 let answer = self.with(|state| {
                     (state.status == "loaded").then(|| {
+                        state.chat_slots.push(request["id_slot"].as_u64());
                         state.chats.push((
                             request["ignore_eos"].as_bool(),
                             request["max_tokens"].as_u64(),
@@ -787,6 +794,10 @@ impl FakeRouter {
                     "200 OK",
                     json!({"data": [model], "object": "list"}).to_string(),
                 )
+            }
+            ("GET", "/slots?model=local-qwen4&autoload=false") => {
+                state.slot_reads += 1;
+                ("200 OK", state.slots.to_string())
             }
             ("GET", "/props?model=local-qwen4&autoload=false") => {
                 ("200 OK", state.properties.to_string())

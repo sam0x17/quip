@@ -298,17 +298,26 @@ async fn unknown_call(dirs: &RuntimeDirs, settings: Settings, tool: &str) {
     };
     assert_eq!(call.state, ToolState::OutcomeUnknown);
     assert!(call.outcome.is_none() && call.result_node_id.is_none());
-    let resume = Command::ResumeRun {
+    // The journal can already show Blocked while the executor is finishing.
+    // Retry only that refusal, using the same command ID as an actual client.
+    let resume = ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
         run_id: run.id,
         expected_epoch: run.epoch,
-    };
-    let Err(RuntimeError::Remote(error)) = bounded(client.request(ClientAction::ResumeTurn(
-        Box::new(CommandRequest::new(resume)),
-    )))
-    .await
-    else {
-        panic!("an unknown effect must be reconciled first")
-    };
+    })));
+    let error = bounded(async {
+        loop {
+            match client.request(resume.clone()).await {
+                Err(RuntimeError::Remote(error))
+                    if error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING =>
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(RuntimeError::Remote(error)) => break error,
+                other => panic!("unexpected resume response for an unknown effect: {other:?}"),
+            }
+        }
+    })
+    .await;
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(error.message.contains("reconcil"));
     assert_eq!(calls(&mut client, &run).await, records);

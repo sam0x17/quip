@@ -735,6 +735,7 @@ fn gpu_refusals_name_the_process_and_the_memory() {
 /// tokens in pipeline mode `mode`.
 fn split_load(counts: &[u32], context: u64, mode: PipelineMode) -> SplitLoad {
     SplitLoad {
+        fixed_slots: None,
         layout: *q3_layout(),
         devices: split_loads_in(counts, mode),
         host_bytes: mode.host_bytes(context),

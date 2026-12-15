@@ -29,7 +29,8 @@ pub use classify::MAX_RETRY_AFTER_MS;
 pub use model_provider::ModelProvider;
 pub use prompt_time::PromptTimer;
 pub use provider::{
-    Answered, CompletionStream, EndpointConfig, OpenAiProvider, PromptProgress, ProxyPolicy,
+    Answered, CompletionStream, EndpointConfig, LlamaSlot, OpenAiProvider, PromptProgress,
+    ProxyPolicy,
 };
 pub use request::{
     ChatAssistant, CompletionRequest, ImageFrame, ImageSource, RequestMessage, UserContent,

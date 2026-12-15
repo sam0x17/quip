@@ -301,6 +301,8 @@ pub(super) struct Offload {
 /// What each GPU of a split launch holds, which sizes each GPU's need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SplitLoad {
+    /// Set only by a staged fixed, multi-sequence model section.
+    pub fixed_slots: Option<u8>,
     /// The weights' layer layout the split divides.
     pub layout: LayerLayout,
     /// Each GPU's part of the model with full offload, in CUDA order.
@@ -409,6 +411,39 @@ impl Loader {
 
     fn model(&self) -> String {
         self.router.model_id.clone()
+    }
+
+    /// Use the exact worker whose full load was checked. A new server
+    /// process, including one with the same PID, has different slots.
+    pub(super) async fn fixed_worker(&self) -> Result<super::slots::Identity, LlamaError> {
+        let split = self
+            .offload
+            .as_ref()
+            .and_then(|gpu| gpu.split.as_ref())
+            .filter(|split| split.devices.len() >= 2 && !self.keep_partial)
+            .ok_or(LlamaError::InvalidStatus)?;
+        let count = split
+            .fixed_slots
+            .filter(|n| (2..=16).contains(n))
+            .ok_or(LlamaError::InvalidStatus)?;
+        let state = self.state.try_lock().map_err(|_| LlamaError::Busy)?;
+        let worker = state.worker.ok_or(LlamaError::InvalidStatus)?;
+        if state.failure.is_some()
+            || self
+                .placement()
+                .ok_or(LlamaError::InvalidStatus)?
+                .worker(self.router_pid)
+                .await
+                != Some(worker)
+        {
+            return Err(LlamaError::InvalidStatus);
+        }
+        Ok(super::slots::Identity {
+            worker,
+            count: usize::from(count),
+            window: u64::from(self.context_tokens),
+            devices: split.devices.len(),
+        })
     }
 
     fn placement(&self) -> Option<&PlacementCheck> {

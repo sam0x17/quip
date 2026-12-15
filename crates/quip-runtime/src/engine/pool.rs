@@ -4,6 +4,7 @@
 //! reservation before running tools, reading mail or waiting for a child.
 
 use quip_agent::compaction::SummaryRetry;
+use quip_models::{ErrorKind, LlamaSlot, ModelError};
 use quip_types::SessionId;
 use std::{
     collections::BTreeMap,
@@ -178,6 +179,9 @@ struct Row {
     /// A count observes dispatched neighbours but does not itself take
     /// backend sequence memory or require stream cancellation.
     count_overlap: Option<bool>,
+    /// Identity of the one prepared llama.cpp request. Encoding can fail
+    /// without a dispatch and a subsequent grant may reuse the same slot.
+    prepared: std::sync::Weak<()>,
     growth: bool,
 }
 
@@ -440,6 +444,7 @@ impl State {
                     phase: Phase::Reserved,
                     overlap: false,
                     count_overlap: None,
+                    prepared: std::sync::Weak::new(),
                     growth,
                 },
             );
@@ -745,6 +750,7 @@ impl Reservation {
             let row = state.rows.get_mut(&ticket).expect("held reservation");
             assert!(matches!(row.phase, Phase::Reserved));
             if tokens <= row.order.request.tokens {
+                row.prepared = std::sync::Weak::new();
                 row.order = self.order;
                 state.grant(Instant::now());
                 None
@@ -789,6 +795,7 @@ impl Reservation {
         let row = state.rows.get_mut(&ticket).expect("held reservation");
         debug_assert!(matches!(row.phase, Phase::Reserved | Phase::PendingStore));
         debug_assert!(row.count_overlap.is_none());
+        row.prepared = std::sync::Weak::new();
         row.count_overlap = Some(overlap);
     }
 
@@ -805,17 +812,87 @@ impl Reservation {
         overlap
     }
 
+    /// Bind one completion after counting on a checked multi-slot worker.
+    /// The route holds the reservation across all summary chunks and the
+    /// generation. Dropping this handle before dispatch leaves no drain.
+    pub fn prepare_fixed(&mut self, prompt: u64, output: u64) -> Result<LlamaSlot, ModelError> {
+        let order = self.order;
+        let slot = self.slot();
+        let mut state = self.ledger.lock();
+        if !matches!(
+            state.plan,
+            Plan::Llama {
+                layout: Layout::Fixed,
+                host_cache: false,
+                sequences: 2..,
+                ..
+            }
+        ) {
+            return Err(ModelError::new(
+                ErrorKind::InvalidRequest,
+                "the route requires fixed llama.cpp slots",
+            ));
+        }
+        if output == 0
+            || output > u64::from(u32::MAX)
+            || prompt
+                .checked_add(output)
+                .is_none_or(|n| n > order.request.tokens)
+        {
+            return Err(ModelError::new(
+                ErrorKind::ContextOverflow,
+                "the request exceeds its reserved llama.cpp window",
+            ));
+        }
+        let expired = || ModelError::new(ErrorKind::Backend, "llama.cpp slot unavailable");
+        if !state.accepting {
+            return Err(expired());
+        }
+        let row = state.rows.get_mut(&order.ticket).ok_or_else(expired)?;
+        if !matches!(row.phase, Phase::Reserved)
+            || row.count_overlap.is_some()
+            || row.prepared.upgrade().is_some()
+        {
+            return Err(expired());
+        }
+        let current = Arc::new(());
+        row.prepared = Arc::downgrade(&current);
+        let ledger = Arc::downgrade(&self.ledger.0);
+        // Check the same grant under the dispatch lock, after encoding
+        // and before the first network write. Neither the provider nor
+        // an abandoned check keeps its reservation or generation alive.
+        Ok(LlamaSlot::new(slot as u32, output as u32, move || {
+            let ledger = Ledger(ledger.upgrade().ok_or_else(expired)?);
+            let mut state = ledger.lock();
+            if !state.accepting
+                || !state.rows.get(&order.ticket).is_some_and(|row| {
+                    row.slot == slot
+                        && matches!(row.phase, Phase::Reserved)
+                        && row.count_overlap.is_none()
+                        && row.prepared.ptr_eq(&Arc::downgrade(&current))
+                })
+            {
+                return Err(expired());
+            }
+            Self::record_dispatch(&mut state, order);
+            Ok(())
+        }))
+    }
+
     /// A dropped stream now has to drain. Until dispatch cancellation
     /// releases its reservation immediately.
     pub fn dispatched(&mut self) {
-        let mut state = self.ledger.lock();
-        state.copies[self.order.request.copy].resident = true;
+        Self::record_dispatch(&mut self.ledger.lock(), self.order);
+    }
+
+    fn record_dispatch(state: &mut State, order: Order) {
+        state.copies[order.request.copy].resident = true;
         // Reservations awaiting a count haven't sent any model bytes.
         // Only dispatched work can explain a pressure error. Preserve the
         // overlap on both streams even after one has left the ledger.
         let mut overlap = false;
         for (&ticket, row) in &mut state.rows {
-            if ticket == self.order.ticket {
+            if ticket == order.ticket {
                 continue;
             }
             if let Some(observed) = &mut row.count_overlap {
@@ -826,12 +903,10 @@ impl Reservation {
                 overlap = true;
             }
         }
-        let row = state
-            .rows
-            .get_mut(&self.order.ticket)
-            .expect("held reservation");
+        let row = state.rows.get_mut(&order.ticket).expect("held reservation");
         debug_assert!(matches!(row.phase, Phase::Reserved | Phase::PendingStore));
         debug_assert!(row.count_overlap.is_none());
+        row.prepared = std::sync::Weak::new();
         row.phase = Phase::Streaming;
         row.overlap = overlap;
         if matches!(
@@ -842,7 +917,7 @@ impl Reservation {
                 ..
             }
         ) {
-            let copy = self.order.request.copy;
+            let copy = order.request.copy;
             for slot in 0..state.copies[copy].slots.len() {
                 if !state.rows.values().any(|row| row.slot == slot) {
                     state.copies[copy].slots[slot] = Cache::default();
@@ -856,12 +931,16 @@ impl Reservation {
     /// A new stream tracks only the overlap during its own dispatch.
     pub(crate) fn stream_ended(&mut self, memory_error: bool) -> bool {
         let mut state = self.ledger.lock();
+        let next = match state.plan {
+            Plan::Mac { .. } => Phase::PendingStore,
+            Plan::Llama { .. } => Phase::Reserved,
+        };
         let row = state
             .rows
             .get_mut(&self.order.ticket)
             .expect("held reservation");
         debug_assert!(matches!(row.phase, Phase::Streaming));
-        row.phase = Phase::PendingStore;
+        row.phase = next;
         let overlap = std::mem::take(&mut row.overlap);
         if overlap && memory_error {
             state.pressure(self.order.request.copy);

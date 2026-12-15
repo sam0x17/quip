@@ -902,3 +902,42 @@ async fn a_queue_position_cannot_move_to_another_chat_or_generation() {
         assert_eq!(held.order.rank, held.order.ticket);
     }
 }
+
+#[tokio::test]
+async fn fixed_dispatch_requires_a_valid_layout_and_each_complete_request_to_fit() {
+    for (sequences, layout, host_cache) in [
+        (1, Layout::Fixed, false),
+        (2, Layout::Unified { margin: 0 }, false),
+        (2, Layout::Fixed, true),
+        (2, Layout::Fixed, false),
+    ] {
+        let ledger = Ledger::new(Plan::Llama {
+            devices: vec![2048],
+            sequences,
+            layout,
+            host_cache,
+        })
+        .unwrap();
+        let mut row = ledger.acquire(request(1024)).await.unwrap();
+        if sequences == 2 && matches!(layout, Layout::Fixed) && !host_cache {
+            for (prompt, output) in [(512, 0), (1024, 1), (u64::MAX, 64), (1, u64::MAX)] {
+                assert!(matches!(
+                    row.prepare_fixed(prompt, output),
+                    Err(ModelError {
+                        kind: ErrorKind::ContextOverflow,
+                        ..
+                    })
+                ));
+            }
+            row.begin_count();
+            assert!(row.prepare_fixed(960, 64).is_err());
+            row.end_count(false);
+            drop(row.prepare_fixed(960, 64).unwrap());
+            drop(row.prepare_fixed(960, 64).unwrap());
+        } else {
+            assert!(row.prepare_fixed(960, 64).is_err());
+        }
+        drop(row);
+        assert!(ledger.activity().drained());
+    }
+}

@@ -1998,3 +1998,65 @@ async fn pooled_compaction_resumes_the_failed_chunk_across_executor_readmission(
             .contains("all three parts")
     );
 }
+
+#[tokio::test]
+async fn fixed_dispatch_binds_each_compaction_attempt_and_the_final_generation() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        Reply {
+            bytes: [
+                delta(json!({"content":"discard this"}), json!("length")),
+                b"data: [DONE]\n\n".to_vec(),
+            ]
+            .concat(),
+            hold_open: false,
+            status: 200,
+        },
+        answer("The earlier exchange."),
+        answer("Finished."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let rows = Arc::new(SharedRows::default());
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counters = sent.clone();
+    let admission = rows.clone();
+    fixture.executor.provider = OpenAiProvider::new(
+        server.endpoint.clone(),
+        ProviderProfile::qwen_llama_cpp("fixture-qwen"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .with_prompt_progress()
+    .with_llama_slot_dispatch(move || {
+        let dispatch = admission.clone();
+        let sent = counters.clone();
+        let prepared = dispatch.sizes.lock().unwrap();
+        let output = prepared.last().unwrap().1;
+        let index = prepared.len() - 1;
+        drop(prepared);
+        Ok(quip_models::LlamaSlot::new(1, output as u32, move || {
+            assert_eq!(dispatch.leases.load(Ordering::SeqCst), 1);
+            assert!(dispatch.active.load(Ordering::SeqCst));
+            assert_eq!(sent.fetch_add(1, Ordering::SeqCst), index);
+            Ok(())
+        }))
+    })
+    .into();
+    fixture.executor.inference_gate = Some(rows.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(checkpoints(&fixture), 1);
+    assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+    assert!(!rows.active.load(Ordering::SeqCst));
+    assert_eq!(sent.load(Ordering::SeqCst), 4);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|body| body["id_slot"] == 1));
+    assert_eq!(requests[0]["return_progress"], true);
+    assert_eq!(requests[1]["max_tokens"], 4096);
+    assert_eq!(requests[2]["max_tokens"], 8192);
+    assert_eq!(requests[3]["return_progress"], true);
+}

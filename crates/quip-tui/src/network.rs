@@ -2613,6 +2613,13 @@ impl Worker {
                     {
                         supersede::WAITING.to_owned()
                     }
+                    (After::RunControl, TuiError::Runtime(RuntimeError::Remote(error)))
+                        if matches!(pending.action, ClientAction::ResumeTurn(_))
+                            && error.code == ErrorCode::Busy
+                            && error.message == EXECUTOR_FINISHING =>
+                    {
+                        "Waiting for the previous turn to stop before resuming…".to_owned()
+                    }
                     _ => format!("{error}. Command receipt pending; reconnecting."),
                 };
                 self.pending = Some(pending);

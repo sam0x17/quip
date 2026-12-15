@@ -257,6 +257,7 @@ impl Inventory {
             // The split's graph inputs scale with sequences and pool
             // size. Price eight host checkpoints of 63.1 MiB per slot
             // above the existing host reserve. Every cache budget is zero.
+            load.fixed_slots = Some(section.worker.sequences());
             let slots = u64::from(section.worker.sequences());
             let inputs = layout.pipeline.host_bytes(slots * u64::from(context));
             let checkpoints = (slots * 8 * 631 * (1 << 20)).div_ceil(10);
@@ -373,6 +374,7 @@ mod tests {
                 );
                 assert!(capacities.insert(digest));
                 assert!(records.insert(prepared.preset_digest));
+                assert_eq!(prepared.split.as_ref().unwrap().fixed_slots, Some(slots));
                 let n = u64::from(slots);
                 let checkpoints = (n * 8 * 631 * 1_048_576).div_ceil(10);
                 assert_eq!(

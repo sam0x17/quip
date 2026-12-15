@@ -10,6 +10,8 @@ mod fake_router;
 mod gpu;
 mod idle;
 mod inventory;
+mod slots;
+pub use slots::FixedSlots;
 mod load;
 mod placement;
 mod probe;
@@ -352,6 +354,7 @@ impl GpuLayout {
             Compute::PartialOffload | Compute::Cpu => PipelineMode::On,
         };
         Some(load::SplitLoad {
+            fixed_slots: None,
             layout: self.layer_layout?,
             devices: self.loads.clone(),
             host_bytes: pipeline.host_bytes(u64::from(context)),
@@ -686,6 +689,7 @@ pub struct LlamaShutdownPermit {
 }
 
 struct LlamaGate {
+    slots: tokio::sync::OnceCell<Arc<slots::Binding>>,
     transition: Arc<RwLock<()>>,
     accepting: Arc<AtomicBool>,
     pid: u32,
@@ -903,6 +907,7 @@ impl LlamaEngine {
             .with_health(worker.health.clone(), worker.allow_partial_offload)
             .with_host_floor(host_floor);
             let gate = Arc::new(LlamaGate {
+                slots: Default::default(),
                 transition: transition.clone(),
                 accepting: accepting.clone(),
                 pid,
