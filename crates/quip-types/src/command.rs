@@ -303,6 +303,16 @@ pub enum Command {
         session_id: SessionId,
         through: MailSequence,
     },
+    /// Automatic editor restore after pausing an ordinary turn. The
+    /// original lease fences a delayed take. An answer run keeps the queue
+    /// for the work it borrowed. A daemon without this request must refuse
+    /// it instead of performing an unconditional take.
+    TakePausedInputs {
+        session_id: SessionId,
+        branch_id: BranchId,
+        lease: RunLease,
+        max_bytes: usize,
+    },
 }
 
 impl Command {
@@ -329,6 +339,7 @@ impl Command {
             Self::QueueGoalInput { .. } => "queue_goal_input",
             Self::TakeQueuedInput { .. } => "take_queued_input",
             Self::TakeQueuedInputs { .. } => "take_queued_inputs",
+            Self::TakePausedInputs { .. } => "take_paused_inputs",
             Self::SetRunState { .. } => "set_run_state",
             Self::RequestRunPause { .. } => "request_run_pause",
             Self::RequestRunStopPause { .. } => "request_run_stop_pause",

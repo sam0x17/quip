@@ -151,6 +151,7 @@ pub struct MacSearch {
     predicted: u64,
     candidate: Option<u64>,
     recheck: Option<u64>,
+    timed: Option<u64>,
     /// The current candidate is the one step up.
     stepping_up: bool,
     stepped_up: bool,
@@ -180,6 +181,7 @@ impl MacSearch {
             predicted,
             candidate: (predicted > inputs.calibrated).then_some(predicted),
             recheck: None,
+            timed: None,
             stepping_up: false,
             stepped_up: false,
             validations: 0,
@@ -198,6 +200,21 @@ impl MacSearch {
         {
             self.candidate = self.candidate.map(|candidate| candidate.min(context));
             self.recheck = Some(context);
+        }
+    }
+
+    /// Schedule a real validation above the calibration and at least
+    /// as large as the current usable window, subject to the prediction.
+    /// A smaller timed trial cannot be evidence for the predicted ceiling.
+    pub(crate) fn schedule(&mut self, tokens: u64, floor: u64) {
+        if self.validations != 0 || self.recheck.is_some() {
+            return;
+        }
+        let minimum = floor.max(self.inputs.calibrated.saturating_add(1));
+        let target = round_down(tokens).max(round_down(minimum.saturating_add(GRANULARITY - 1)));
+        if self.candidate.is_some_and(|context| target < context) {
+            self.candidate = Some(target);
+            self.timed = Some(target);
         }
     }
 
@@ -294,6 +311,7 @@ impl MacSearch {
         allowed: impl FnOnce(u64) -> bool,
     ) -> Option<u64> {
         if self.recheck.is_some()
+            || self.timed.is_some()
             || self.stepped_up
             || context >= self.inputs.model_limit
             || self.validations >= MAX_MAC_VALIDATIONS
@@ -383,6 +401,10 @@ impl MacSearch {
             _ if self.recheck == Some(context) => {
                 "the last verified context after a larger request hit the memory reserve".into()
             }
+            _ if self.timed == Some(context) => format!(
+                "the ordinary probe time target (memory prediction of {} tokens untested)",
+                grouped(self.predicted)
+            ),
             _ => "the memory budget B".into(),
         }
     }

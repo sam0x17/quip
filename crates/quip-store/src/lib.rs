@@ -961,6 +961,7 @@ fn execute_command(
                 request.command,
                 Command::NavigateTree { .. }
                     | Command::TakeQueuedInputs { .. }
+                    | Command::TakePausedInputs { .. }
                     // Unchanged tool flags are returned as they are.
                     | Command::SetChatTools { .. }
                     // Success without a retry record changes nothing.

@@ -244,6 +244,26 @@ fn model_panel_omits_unbound_actions() {
     assert!(!panel_text(&app, 120).contains(" applies the model"));
 }
 
+#[test]
+fn a_mac_already_using_ssd_has_no_second_mode_to_compare() {
+    let mut app = attached();
+    let mut pinned = status(None);
+    pinned.current.as_mut().unwrap().memory = vec![MemoryMode::SsdPle];
+    capacity(&mut app, pinned);
+    let (actions, _messages) = mpsc::channel(8);
+    app.command("/probe", &actions);
+    press(&mut app, &actions, KeyCode::Down);
+    press(&mut app, &actions, KeyCode::Down);
+    press(&mut app, &actions, KeyCode::Char(' '));
+    let screen = drawn_screen(&mut app, 110, 40);
+    assert!(
+        screen.contains("[✔]  Include SSD-backed embeddings"),
+        "{screen}"
+    );
+    assert!(screen.contains("About 8 minutes"), "{screen}");
+    assert!(!screen.contains("45-minute"), "{screen}");
+}
+
 /// The plan names the measurement, its duration and disruption, the
 /// capacity now and the chats it would affect; `r` switches the start
 /// policy to the next request boundary, and a Mac may include SSD-backed
@@ -259,8 +279,10 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
     let screen = drawn_screen(&mut app, 110, 40);
     for expected in [
         " Hardware probe",
-        " Measures the largest context this host holds and, while the instance count is",
-        "Up to 45 minutes with retries.",
+        " Checks the context size and, if automatic, how many instances fit.",
+        " About 8 minutes, with a 15-minute measurement limit including retries.",
+        " With capacity.plan, allow up to 45 minutes each for capacity and concurrency instead.",
+        " Allow extra time for running work to finish and for model shutdown and restart.",
         " Running turns finish first; new turns and goal continuations wait for the probe,",
         " Now: 262,144 tokens (conservative default; not measured) · 1 instance · Resident",
         " Running: A chat",
@@ -287,6 +309,12 @@ fn the_probe_plan_lists_the_work_and_starts_with_the_chosen_policy() {
         screen.contains(" ▸ [✔]  Include SSD-backed embeddings"),
         "{screen}"
     );
+    assert!(
+        screen.contains("The SSD comparison has a 45-minute measurement limit including retries."),
+        "{screen}"
+    );
+    assert!(!screen.contains("About 8 minutes"), "{screen}");
+    assert!(!screen.contains("capacity.plan"), "{screen}");
     assert!(
         screen.contains(" It starts once in-flight requests finish; a running turn's next request"),
         "{screen}"
@@ -769,7 +797,7 @@ fn the_probe_banner_shows_once_per_daemon_generation() {
     let (actions, _messages) = mpsc::channel(8);
     capacity(&mut app, status(None));
     let banner = "Capacity not measured: conservative 262,144-token context. /probe measures it \
-                  (up to 45 min).";
+                  (about 8 min).";
     let screen = drawn_screen(&mut app, 120, 30);
     assert!(screen.contains(banner), "{screen}");
     assert!(screen.contains(" /probe measure  esc dismiss"), "{screen}");
@@ -827,14 +855,14 @@ fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
         rows(prompt, EngineBackend::Omlx, 120),
         [
             " Capacity not measured: conservative 262,144-token context. /probe measures it \
-             (up to 45 min)."
+             (about 8 min)."
         ]
     );
     assert_eq!(
         rows(idle, EngineBackend::Omlx, 120),
         [
             " Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
-             idle min; /probe now (up to 45 min)."
+             idle min; /probe now (about 8 min)."
         ]
     );
     assert_eq!(
@@ -848,14 +876,14 @@ fn the_probe_offer_takes_one_row_at_120_columns_and_two_at_80() {
         rows(prompt, EngineBackend::Omlx, 80),
         [
             " Capacity not measured: conservative 262,144-token context. /probe measures it",
-            " (up to 45 min).",
+            " (about 8 min).",
         ]
     );
     assert_eq!(
         rows(idle, EngineBackend::Omlx, 80),
         [
             " Capacity not measured: conservative 262,144-token context. Daemon probes after",
-            " 10 idle min; /probe now (up to 45 min).",
+            " 10 idle min; /probe now (about 8 min).",
         ]
     );
 }
@@ -880,7 +908,7 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
         app.probe.banner.as_deref(),
         Some(
             "Capacity not measured: conservative 262,144-token context. Daemon probes after 10 \
-             idle min; /probe now (up to 45 min)."
+             idle min; /probe now (about 8 min)."
         )
     );
     let mut measured = idle.clone();

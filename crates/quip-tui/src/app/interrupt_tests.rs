@@ -244,7 +244,7 @@ fn escape_pauses_first_then_puts_the_queue_above_the_draft_and_enter_starts_over
     };
     assert_eq!((session_id, branch_id), (session, branch));
     assert_eq!(max_bytes, MAX_INPUT_BYTES - "draft λ".len() - 2);
-    assert!(after_pause);
+    assert_eq!(after_pause, Some(run.lease()));
     assert!(app.pending && app.restoring_inputs);
     assert!(rx.try_recv().is_err(), "the queue was asked for twice");
 
@@ -322,14 +322,29 @@ fn slash_pause_restores_the_queue_too() {
     assert!(app.editor.is_empty());
     pause_accepted(&mut app, &run, &tx);
     assert!(matches!(rx.try_recv(),
-        Ok(Action::TakeQueuedInputs { max_bytes, after_pause: true, .. })
-            if max_bytes == MAX_INPUT_BYTES));
+        Ok(Action::TakeQueuedInputs { max_bytes, after_pause: Some(lease), .. })
+            if lease == run.lease() && max_bytes == MAX_INPUT_BYTES));
     restored(
         &mut app,
         vec![queued(QueuedInputKind::Steering, "steer one")],
         &tx,
     );
     assert_eq!(app.editor.text(), "steer one");
+}
+
+#[test]
+fn a_different_pause_of_the_same_run_cannot_restore_the_queue() {
+    let (mut app, mut run) = working();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("draft").unwrap();
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+    run.epoch += 2;
+    pause_accepted(&mut app, &run, &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.text(), "draft");
+    assert!(!app.pending && !app.restoring_inputs);
+    assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 2);
 }
 
 /// A goal's turn, a sub-agent's and one on another branch only pause: their
@@ -438,7 +453,7 @@ fn a_refusal_leaves_the_queue_queued() {
     assert!(matches!(
         rx.try_recv(),
         Ok(Action::TakeQueuedInputs {
-            after_pause: false,
+            after_pause: None,
             ..
         })
     ));
@@ -478,4 +493,111 @@ fn a_pending_command_or_another_chat_takes_nothing() {
     });
     pause_accepted(&mut app, &run, &tx);
     assert!(rx.try_recv().is_err(), "the queue was taken");
+}
+
+#[test]
+fn automatic_and_explicit_restore_keep_literal_messages_out_of_command_dispatch() {
+    for automatic in [true, false] {
+        for literal in [
+            "!echo example",
+            " !!pwd",
+            "/debug",
+            "/goal resume",
+            "/quit",
+            "/skill:review",
+        ] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(2);
+            let items = vec![queued(QueuedInputKind::FollowUp, literal)];
+            if automatic {
+                restored(&mut app, items, &tx);
+            } else {
+                app.update(Update::RestoredInputs(items));
+            }
+            assert_eq!(app.editing_queued(), None);
+            app.refresh_completion();
+            assert!(!app.input.menu.open());
+            assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. }) if text == literal
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn restored_text_survives_edits_history_and_rejection_but_a_fresh_command_runs() {
+    for typed_ahead in [true, false] {
+        let mut app = attached();
+        let session = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(4);
+        app.update(Update::RestoredInputs(vec![queued(
+            QueuedInputKind::FollowUp,
+            "!echo",
+        )]));
+        app.editor.insert(" one").unwrap();
+        app.editor.kill_to_start();
+        app.editor.yank().unwrap();
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        app.editor.clear();
+        app.editor.undo();
+        assert_eq!(app.editor.text(), "!echo one");
+        assert!(app.save_draft());
+        app.editor.set_text("picker").unwrap();
+        app.restore_chat_draft(session);
+        app.finish_external_edit(Ok("!echo two\n".into()));
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. }) if text == "!echo two")
+        );
+        if typed_ahead {
+            app.editor.insert("next").unwrap();
+        }
+        app.update(Update::Error {
+            message: "rejected".into(),
+            draft: Some("!echo two".into()),
+        });
+        if typed_ahead {
+            assert_eq!(app.editor.text(), "next");
+            assert!(app.editor.queued.is_none());
+            app.editor.history_previous();
+        }
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. }) if text == "!echo two")
+        );
+        app.update(Update::Accepted);
+        app.editor.history_previous();
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        app.editor.clear();
+        app.editor.insert("!echo two").unwrap();
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::RunShell(request)) if request.command == "echo two")
+        );
+        app.editor.history_previous();
+        assert!(app.editor.queued.is_none());
+    }
+}
+
+#[test]
+fn requeue_only_expands_a_single_previously_expanded_template() {
+    for (expanded, draft, literal) in [
+        (true, "", false),
+        (false, "", true),
+        (true, "!echo example", true),
+    ] {
+        let (mut app, _) = working();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut input = queued(QueuedInputKind::FollowUp, "/review file");
+        input.expanded = expanded.then(|| "template body".into());
+        app.editor.set_text(draft).unwrap();
+        app.update(Update::RestoredInputs(vec![input]));
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::QueueInput { literal: actual, .. }) if actual == literal)
+        );
+    }
 }

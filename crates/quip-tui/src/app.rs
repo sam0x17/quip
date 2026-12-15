@@ -56,7 +56,7 @@ mod trust;
 
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
-    editor::{Editor, MAX_INPUT_BYTES},
+    editor::{Editor, MAX_INPUT_BYTES, QueuedText},
     external_editor, goal,
     keymap::{Action as KeyAction, Keymap, Platform},
     network::{self, Action, PickerRow, Update},
@@ -638,8 +638,8 @@ struct App {
     startup_expanded: bool,
     older: bool,
     drafts: HashMap<SessionId, String>,
-    saved_queue_ids: HashMap<SessionId, QueuedDraftId>,
-    submitted_queue_id: Option<QueuedDraftId>,
+    saved_queue_sources: HashMap<SessionId, QueuedText>,
+    submitted_queue_source: Option<QueuedText>,
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
@@ -824,8 +824,8 @@ impl Default for App {
             startup_expanded: false,
             older: false,
             drafts: HashMap::new(),
-            saved_queue_ids: HashMap::new(),
-            submitted_queue_id: None,
+            saved_queue_sources: HashMap::new(),
+            submitted_queue_source: None,
             switching: false,
             model: None,
             usage: None,
@@ -1219,11 +1219,13 @@ impl App {
             if text.len() > limit {
                 return Err(format!("Input exceeds the {limit}-byte editor limit"));
             }
-            self.tree
+            let editor = self
+                .tree
                 .as_mut()
                 .and_then(tree::Picker::summary_editor_mut)
-                .unwrap_or(&mut self.editor)
-                .set_text(text)
+                .unwrap_or(&mut self.editor);
+            editor
+                .set_draft(text, editor.queued)
                 .map_err(|error| error.to_string())
         });
         if let Err(error) = result {
@@ -1940,7 +1942,7 @@ impl App {
                     self.accept_steering(branch_id, input_id, preview);
                 }
                 self.attachments.submitted = None;
-                self.submitted_queue_id = None;
+                self.submitted_queue_source = None;
                 if let Some(session) = &self.session {
                     let keep = self.attachments.selected(session.id, self.editor.text());
                     self.attachments.forget(session.id);
@@ -1997,14 +1999,15 @@ impl App {
                         parts.push(self.editor.text());
                     }
                     let text = parts.join("\n\n");
-                    if self.editor.set_text(&text).is_ok() {
+                    let source = Some(QueuedText::restored(&items, self.editor.text()));
+                    if self.editor.set_draft(&text, source).is_ok() {
                         self.input.menu.close();
                         self.status = format!(
                             "Restored {count} queued message{} to editor",
                             if count == 1 { "" } else { "s" }
                         );
                     } else {
-                        self.editor.record_history(&text);
+                        self.editor.record_prompt(&text, source);
                         self.status = "Restored queued messages to input history.".into();
                     }
                 }
@@ -2095,13 +2098,11 @@ impl App {
                 self.switching = false;
                 self.status = safe_text(&message);
                 if let Some(text) = draft {
-                    let queued = self.submitted_queue_id.take();
+                    let queued = self.submitted_queue_source.take();
                     if self.editor.is_empty() {
-                        if self.editor.set_text(&text).is_ok() {
-                            self.editor.queued = queued;
-                        }
+                        let _ = self.editor.set_draft(&text, queued);
                     } else {
-                        self.editor.record_history(&text);
+                        self.editor.record_prompt(&text, queued);
                         self.status
                             .push_str(" Previous prompt kept in input history.");
                     }
@@ -2205,7 +2206,7 @@ impl App {
             .min(self.filtered_rows().len().saturating_sub(1));
         for id in removed {
             self.drafts.remove(&id);
-            self.saved_queue_ids.remove(&id);
+            self.saved_queue_sources.remove(&id);
             self.attachments.forget(id);
             self.picker_collapsed.remove(&id);
         }
@@ -2344,7 +2345,7 @@ impl App {
         if let Some(session) = &self.session {
             let text = self.editor.text();
             if text.is_empty() {
-                self.saved_queue_ids.remove(&session.id);
+                self.saved_queue_sources.remove(&session.id);
                 self.drafts.remove(&session.id);
                 self.attachments.forget(session.id);
                 return true;
@@ -2363,9 +2364,9 @@ impl App {
             }
             self.drafts.insert(session.id, text.to_owned());
             if let Some(draft) = self.editor.queued {
-                self.saved_queue_ids.insert(session.id, draft);
+                self.saved_queue_sources.insert(session.id, draft);
             } else {
-                self.saved_queue_ids.remove(&session.id);
+                self.saved_queue_sources.remove(&session.id);
             }
         }
         true
@@ -2427,7 +2428,7 @@ impl App {
             Ok(()) => {
                 if submitted && let Some(session) = &self.session {
                     self.drafts.remove(&session.id);
-                    self.saved_queue_ids.remove(&session.id);
+                    self.saved_queue_sources.remove(&session.id);
                     self.attachments.forget(session.id);
                 }
                 self.switching |= switching;
@@ -2465,7 +2466,11 @@ impl App {
         // whatever the chat is doing, and leaves it out of the input history.
         // A queued prompt may contain a literal shell command or slash command.
         // Restoring it does not authorize a local action.
-        let queued = self.editing_queued();
+        let queued = self.editor.queued.or_else(|| {
+            let input = self.editor.text().trim_start();
+            (follow_up && (input.starts_with('!') || debug::is_command(input)))
+                .then_some(QueuedText::Literal)
+        });
         if queued.is_some() && self.pending {
             self.status = "Waiting for the command receipt. Your draft is preserved.".into();
             return false;
@@ -2548,7 +2553,7 @@ impl App {
             return false;
         }
         let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
-        let action = match self.prompt_action(session, branch, kind, text.clone(), files) {
+        let action = match self.prompt_action(session, branch, kind, text, files, queued) {
             Ok(action) => action,
             Err(status) => {
                 self.status = status.into();
@@ -2557,10 +2562,9 @@ impl App {
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
-            self.submitted_queue_id = queued;
+            self.submitted_queue_source = queued;
             self.attachments.submitted = submitted;
-            self.editor.record_history(&text);
-            self.editor.take();
+            self.editor.take_prompt(queued);
             self.pending = true;
             self.scroll.scroll_to_end();
             self.status = if queueing {
@@ -2614,7 +2618,7 @@ impl App {
                 session_id: session.id,
                 branch_id: branch.id,
                 max_bytes,
-                after_pause: false,
+                after_pause: None,
             },
         };
         if self.send(actions, action) {

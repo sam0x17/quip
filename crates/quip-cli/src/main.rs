@@ -345,6 +345,7 @@ enum Action {
     /// Install and start managed inference on Apple Silicon or an NVIDIA RTX 4090.
     Setup(setup_cli::SetupArgs),
     /// Measure this host's model capacity, or plan it with --plan.
+    #[command(after_long_help = probe_cli::AFTER_HELP)]
     Probe(probe_cli::ProbeArgs),
     /// Inspect and update global settings.
     Settings {

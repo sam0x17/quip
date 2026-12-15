@@ -1872,6 +1872,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
             | Command::QueueGoalInput { session_id, .. }
             | Command::TakeQueuedInput { session_id, .. }
             | Command::TakeQueuedInputs { session_id, .. }
+            | Command::TakePausedInputs { session_id, .. }
             | Command::NavigateTree { session_id, .. }
             | Command::SetChatTools { session_id, .. } => Some(*session_id),
             _ => None,

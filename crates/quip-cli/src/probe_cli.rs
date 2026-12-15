@@ -38,6 +38,14 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Shown by `quip probe --help`.
+pub const AFTER_HELP: &str = "\
+Probing is optional. On a Mac, an ordinary measurement aims for about 8 minutes
+with a 15-minute limit including retries. SSD comparisons and full-context trials
+allow 45 minutes each. With capacity.plan, the capacity and concurrency checks
+each have a 45-minute limit. Allow extra time for running work to finish and
+for model shutdown and restart.";
+
 /// How often a follower asks the daemon for the run.
 const POLL: Duration = Duration::from_millis(500);
 /// How often an unchanged step is repeated as a `probe:` line.

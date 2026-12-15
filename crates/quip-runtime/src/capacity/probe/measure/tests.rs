@@ -115,6 +115,7 @@ struct MacScript {
     recall_limit: Option<u64>,
     /// Requests above this many tokens break the memory contract.
     abort_above: Option<u64>,
+    stop_twist: Twist,
     /// The first this many requests above 131,072 tokens see another
     /// backend load a model.
     neighbor_loads: u32,
@@ -138,8 +139,11 @@ impl Default for MacScript {
             guard: None,
             recall_limit: None,
             abort_above: None,
+            stop_twist: Twist::default(),
             neighbor_loads: 0,
-            prefill: 1_500.0,
+            // Leave room for all six recall attempts in search tests.
+            // Timing tests set the slower measured rates explicitly.
+            prefill: 4_500.0,
             decode: 40.0,
             load_twists: Vec::new(),
             ask_twists: Vec::new(),
@@ -256,6 +260,12 @@ impl ProbeEngines for MacEngines {
         let mut world = lock(&self.0);
         world.running = None;
         world.loaded = false;
+        if let Some(duration) = world.script.stop_twist.slow {
+            world.clock.advance(duration);
+        }
+        if world.script.stop_twist.cancel {
+            world.cancel.cancel();
+        }
         world.first_stop.get_or_insert_with(std::time::Instant::now);
     }
 }
@@ -1583,6 +1593,53 @@ async fn a_mac_recheck_still_has_to_pass_the_current_guard() {
 }
 
 #[tokio::test]
+async fn including_ssd_on_an_already_pinned_profile_still_rechecks_the_previous_pass() {
+    for compare in [true, false] {
+        let (_root, state) = state();
+        let policy = InstancePolicy::Automatic { max: 1 };
+        let mut target = mac_target(policy, None);
+        target.profile.ple_ssd_offload = true;
+        let mut probe = mac_probe(
+            MacScript {
+                abort_above: Some(940_000),
+                ..MacScript::default()
+            },
+            policy,
+            false,
+        );
+        let first = probe_run(
+            &state,
+            Production::default(),
+            request("pinned-pass", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(first.outcome.phase, ProbePhase::Applied);
+        let earlier = applied_receipt(&state, &target, 1);
+        assert_eq!(
+            validations(&probe.world),
+            [MODEL_LIMIT, earlier.context_tokens]
+        );
+        let mut repeat = mac_probe(MacScript::default(), policy, compare);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("pinned-repeat", target.clone()),
+            &mut repeat.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied);
+        assert_eq!(validations(&repeat.world), [earlier.context_tokens]);
+        assert_eq!(
+            applied_receipt(&state, &target, 1).context_tokens,
+            earlier.context_tokens
+        );
+    }
+}
+
+#[tokio::test]
 async fn dedicated_mac_trials_and_offload_comparisons_skip_the_ordinary_recheck() {
     let (_root, state) = state();
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
@@ -1781,7 +1838,7 @@ async fn a_mac_pass_well_inside_the_budget_steps_up_once_while_time_allows() {
     // At a prefill rate that leaves no room in the soft budget, it does not.
     let (_root, state) = self::state();
     let slow = MacScript {
-        prefill: 600.0,
+        prefill: 1_500.0,
         ..roomy
     };
     let mut probe = mac_probe(slow, InstancePolicy::Automatic { max: 1 }, false);
@@ -4295,6 +4352,55 @@ async fn optional_offload_expiry_preserves_a_prior_receipt_when_only_calibration
 }
 
 #[tokio::test]
+async fn a_mac_instance_change_never_restarts_after_expiry_or_cancellation_during_shutdown() {
+    for cancel in [false, true] {
+        let (_root, state) = state();
+        let policy = InstancePolicy::Automatic { max: 2 };
+        let target = mac_target(policy, None);
+        let previous = previous_receipt(&state, &target);
+        // The prior fits one instance. The measured slope would start two.
+        let mut probe = mac_probe(
+            MacScript {
+                memory_bytes: 184 * GIB,
+                calibration_bytes_per_token: 32 * 1024,
+                stop_twist: Twist {
+                    cancel,
+                    slow: Some(Duration::from_secs(15 * 60)),
+                },
+                ..MacScript::default()
+            },
+            policy,
+            false,
+        );
+        let trial = request("expired-while-stopping", target.clone());
+        lock(&probe.world).cancel = trial.cancel.clone();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        if cancel {
+            assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed);
+            assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+        }
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        assert!(validations(&probe.world).is_empty());
+        let world = lock(&probe.world);
+        assert_eq!(world.running, None);
+        assert_eq!((world.starts.len(), world.loads), (1, 1));
+    }
+}
+
+#[tokio::test]
 async fn a_spent_time_budget_applies_only_a_validated_result() {
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
     let slow = |minutes: u64| Twist {
@@ -5990,5 +6096,180 @@ async fn cancelling_a_full_window_reopens_dispatch_without_publishing_a_candidat
         assert!(run.outcome.report.is_none() && run.outcome.candidate.is_none());
         let record = read_probe_run(&state).unwrap().unwrap();
         assert!(record.engine.is_none() && record.candidate.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_first_mac_probe_tests_a_timed_size_instead_of_the_optimistic_prediction() {
+    let (_root, state) = state();
+    let instances = InstancePolicy::Automatic { max: 1 };
+    let mut target = mac_target(instances, None);
+    target.fallback = 262_144;
+    // The 128 GiB calibration slope predicts the model limit, but
+    // actually asking for that much requires two expensive step-downs.
+    let mut probe = mac_probe(
+        MacScript {
+            calibration_bytes_per_token: 36 * 1024,
+            validation_bytes_per_token: 36 * 1024,
+            abort_above: Some(800_000),
+            prefill: 1_774.0,
+            ..MacScript::default()
+        },
+        instances,
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-timed", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let measured = applied_receipt(&state, &target, 1).context_tokens;
+    assert_eq!(validations(&probe.world), [measured]);
+    assert!((400_000..=450_000).contains(&measured), "{measured}");
+    assert_eq!(measured % 4_096, 0);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(
+        report.decision.limited_by.contains("time target"),
+        "{:?}",
+        report.decision
+    );
+    assert_eq!(
+        lock(&probe.world).asks,
+        [32_768, 131_072, measured - VALIDATION_MARGIN_TOKENS]
+    );
+}
+
+#[tokio::test]
+async fn a_time_target_honors_pins_and_existing_limits_only_on_the_matching_load() {
+    let instances = InstancePolicy::Automatic { max: 1 };
+    for (pin, old, expected) in [
+        (Some(500_000), None, Some(503_808)),
+        (Some(900_000), None, Some(581_632)),
+        (None, Some("current"), Some(524_288)),
+        (None, Some("changed weights"), None),
+        (None, Some("changed instances"), None),
+        (None, Some("changed offload"), None),
+    ] {
+        let (_root, state) = state();
+        let mut target = mac_target(instances, pin);
+        target.fallback = pin.unwrap_or(262_144);
+        if let Some(change) = old {
+            let mut profile = target.profile.clone();
+            match change {
+                "changed weights" => profile.weights.push('a'),
+                "changed instances" => profile.instances = 2,
+                "changed offload" => profile.ple_ssd_offload = true,
+                "current" => {}
+                _ => unreachable!(),
+            }
+            let receipt = CapacityReceipt::new(
+                profile,
+                524_288,
+                crate::now_ms(),
+                "quip-probe v1 earlier run",
+            );
+            write_receipt(&state, &receipt).unwrap();
+        }
+        let mut probe = mac_probe(
+            MacScript {
+                prefill: 1_500.0,
+                ..MacScript::default()
+            },
+            instances,
+            false,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("mac-floor", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        let measured = applied_receipt(&state, &target, 1).context_tokens;
+        assert_eq!(validations(&probe.world), [measured]);
+        if let Some(expected) = expected {
+            assert_eq!(measured, expected, "{pin:?} {old:?}");
+        } else {
+            assert!(
+                (310_000..=370_000).contains(&measured),
+                "{old:?} {measured}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_mac_deadlines_keep_the_receipt_and_leave_extended_trials_alone() {
+    let instances = InstancePolicy::Pinned(1);
+    for (mode, compare) in [
+        (ProbeMode::FullContext, false),
+        (ProbeMode::DryRun, true),
+        (ProbeMode::DryRun, false),
+        (ProbeMode::Apply, false),
+    ] {
+        let (_root, state) = state();
+        let mut target = mac_target(instances, None);
+        target.fallback = 262_144;
+        let previous = previous_receipt(&state, &target);
+        let extended = mode == ProbeMode::FullContext || compare;
+        let mut probe = mac_probe(
+            MacScript {
+                prefill: 20_000.0,
+                ask_twists: vec![(
+                    if mode == ProbeMode::FullContext { 0 } else { 2 },
+                    Twist {
+                        cancel: false,
+                        slow: Some(Duration::from_secs(16 * 60)),
+                    },
+                )],
+                ..MacScript::default()
+            },
+            instances,
+            compare,
+        );
+        let mut trial = request("mac-deadline", target.clone());
+        trial.mode = mode;
+        let run = probe_run(
+            &state,
+            Production::default(),
+            trial,
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        if extended {
+            assert_eq!(run.outcome.phase, ProbePhase::Proposed, "{:?}", run.outcome);
+            if compare {
+                assert_eq!(validations(&probe.world), [581_632, MODEL_LIMIT]);
+                let report = read_report(&state, "omlx", "qwen4-abliterated")
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    report
+                        .alternatives
+                        .iter()
+                        .any(|a| a.ple_ssd_offload == Some(true) && a.measured)
+                );
+            } else {
+                assert!(target.full_window(&state).is_some());
+            }
+            assert!(run.outcome.report.is_some());
+        } else {
+            assert_eq!(run.outcome.phase, ProbePhase::Failed);
+            assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+        }
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
     }
 }

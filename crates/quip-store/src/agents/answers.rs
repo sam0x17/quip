@@ -41,6 +41,21 @@ pub(crate) fn answer_record(c: &Connection, run: RunId) -> Result<Option<AnswerR
     }
 }
 
+/// An answer may have returned the borrowed run before the client received
+/// the pause receipt. Keep its queue even then. With an old record lacking
+/// an epoch, leave restoration to the user's explicit queue action.
+pub(crate) fn answer_keeps_queue(c: &Connection, lease: RunLease) -> Result<bool> {
+    if !schema_available(c)? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_turns WHERE run_id = ?1 AND kind = 'answer'
+         AND (settled = 0 OR coalesce(json_extract(wake, '$.epoch'), ?2) >= ?2))",
+        params![lease.run_id.to_string(), sql_integer(lease.epoch)?],
+        |row| row.get(0),
+    )?)
+}
+
 /// Whether the user paused the root chat `id`: its live run is paused or
 /// asked to pause, an answer run is answering in it while it is paused, or
 /// its active goal is paused.
@@ -333,12 +348,13 @@ pub(in crate::agents) fn external_hold(
 
 /// Count a model request of the answer run in `run`, if it is one, so that
 /// its bound holds across restarts.
-pub(crate) fn count_answer_request(c: &Connection, run: RunId) -> Result<()> {
-    if let Some(mut record) = answer_record(c, run)? {
+pub(crate) fn count_answer_request(c: &Connection, lease: RunLease) -> Result<()> {
+    if let Some(mut record) = answer_record(c, lease.run_id)? {
+        record.epoch = Some(lease.epoch);
         record.requests = record.requests.saturating_add(1);
         c.execute(
             "UPDATE agent_turns SET wake = ?2 WHERE run_id = ?1",
-            params![run.to_string(), json(&record)?],
+            params![lease.run_id.to_string(), json(&record)?],
         )?;
     }
     Ok(())

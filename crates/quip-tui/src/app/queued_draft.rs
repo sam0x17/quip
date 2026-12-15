@@ -7,15 +7,13 @@ pub(super) const STALE: &str =
 
 impl App {
     pub(super) fn editing_queued(&self) -> Option<QueuedDraftId> {
-        self.editor.queued
+        self.editor.queued.and_then(QueuedText::id)
     }
 
     pub(super) fn restore_chat_draft(&mut self, session: SessionId) {
         let text = self.drafts.remove(&session).unwrap_or_default();
-        let queued = self.saved_queue_ids.remove(&session);
-        if self.editor.set_text(&text).is_ok() && !text.is_empty() {
-            self.editor.queued = queued;
-        }
+        let queued = self.saved_queue_sources.remove(&session);
+        let _ = self.editor.set_draft(&text, queued);
     }
 
     pub(super) fn sole_draft(items: &[QueuedInputPreview], draft: QueuedDraftId) -> bool {
@@ -52,7 +50,10 @@ impl App {
                 .is_none_or(|s| s.id != session_id || s.parent_id.is_some())
             || self.branch.as_ref().is_none_or(|b| b.id != branch_id)
             || !self.can_send_draft(branch_id, draft)
-            || self.editor.set_text(&input.text).is_err()
+            || self
+                .editor
+                .set_draft(&input.text, Some(QueuedText::Borrowed(draft)))
+                .is_err()
         {
             return;
         }
@@ -64,7 +65,6 @@ impl App {
                 .map(quip_runtime::prompt::Attachment::stored)
                 .collect(),
         );
-        self.editor.queued = Some(draft);
         self.input.menu.close();
     }
 }
@@ -127,7 +127,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         app.submit(&tx, QueuedInputKind::Steering);
         assert!(
-            matches!(rx.try_recv(),Ok(Action::Submit {text,from_queue:Some(id),..}) if text=="Edited once" && id == draft)
+            matches!(rx.try_recv(),Ok(Action::Submit {text,from_queue:Some(QueuedText::Borrowed(id)),..}) if text=="Edited once" && id == draft)
         );
         assert!(rx.try_recv().is_err());
     }
@@ -184,7 +184,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(2);
             assert!(!app.submit(&tx, QueuedInputKind::Steering));
             assert!(
-                matches!(rx.try_recv(), Ok(Action::Submit {text, from_queue: Some(id), ..})
+                matches!(rx.try_recv(), Ok(Action::Submit {text, from_queue: Some(QueuedText::Borrowed(id)), ..})
                     if text == literal && id == draft)
             );
             assert_eq!(app.editing_queued(), None);

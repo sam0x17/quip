@@ -3,6 +3,7 @@
 //! stopped one. A goal on hold stays on hold.
 
 use super::App;
+use crate::editor::QueuedText;
 use crate::network::{Action, GOAL_RESUME, QueueTarget};
 use quip_runtime::prompt::Attachment;
 use quip_types::{Branch, GoalStatusKind, QueuedInputKind, RunState, Session};
@@ -25,9 +26,10 @@ impl App {
         kind: QueuedInputKind,
         text: String,
         attachments: Vec<Attachment>,
+        from_queue: Option<QueuedText>,
     ) -> Result<Action, &'static str> {
-        let from_queue = self.editing_queued();
-        if let Some(draft) = from_queue {
+        let literal = from_queue == Some(QueuedText::Literal);
+        if let Some(draft) = from_queue.and_then(QueuedText::id) {
             if !self.can_send_draft(branch.id, draft) {
                 return Err(super::queued_draft::STALE);
             }
@@ -54,6 +56,7 @@ impl App {
                 session_id: session.id,
                 branch_id: branch.id,
                 target: QueueTarget::Goal(id),
+                literal,
                 kind,
                 text,
                 attachments,
@@ -79,6 +82,7 @@ impl App {
                     session_id: session.id,
                     branch_id: branch.id,
                     target: QueueTarget::Run(run.lease()),
+                    literal,
                     kind,
                     text,
                     attachments,

@@ -1,6 +1,7 @@
 //! Whole-probe timing for the progress display. This never changes the
 //! search, the time budget, or how much work the engine accepts.
 
+use crate::capacity::probe::search::MAX_MAC_VALIDATIONS;
 use quip_types::CapacityProbeEta;
 use std::time::Duration;
 
@@ -27,9 +28,35 @@ impl Work {
     }
 }
 
+// The first Mac validation is already priced. Allow the remaining
+// validations and one recheck of the largest calibration.
+const MAX_RETRIES: usize = MAX_MAC_VALIDATIONS as usize;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Retries {
+    attempts: [Work; MAX_RETRIES],
+}
+
+impl Retries {
+    /// Linux prices a single alternative with several related costs.
+    pub(super) fn add(&mut self, tokens: u64, seconds: u64) {
+        self.attempts[0].add(tokens, seconds);
+    }
+
+    /// Each smaller Mac prompt can end the search on a pass.
+    pub(super) fn push(&mut self, tokens: u64, seconds: u64) {
+        for attempt in &mut self.attempts {
+            if *attempt == Work::default() {
+                *attempt = Work { tokens, seconds };
+                break;
+            }
+        }
+    }
+}
+
 /// A forecast at the start of a step. The ordinary path assumes the
-/// current validation passes. The second path also prices the search's
-/// remaining fallback attempts. Both include loads and reply time.
+/// current validation passes. Also price successive fallback attempts
+/// while they fit. Both estimates include loads and reply time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeEstimate {
     pub(super) prompt: u64,
@@ -37,19 +64,17 @@ pub struct ProbeEstimate {
     comparison: Option<Comparison>,
     pub(super) rate: u64,
     pub(super) remaining: Work,
-    pub(super) retries: Work,
+    pub(super) retries: Retries,
     pub(in crate::capacity::probe) budget: Duration,
 }
 
-/// Optional SSD work is subject to the soft limit. The two paths
-/// can reach the decision with different amounts of time left.
+/// Each possible pass has its own SSD prompt size and soft limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Comparison {
     prompt: u64,
-    retry_prompt: u64,
     overhead: u64,
     latest_start: Duration,
-    retry_latest_start: Duration,
+    retry_latest_start: [Duration; MAX_RETRIES],
 }
 
 impl ProbeEstimate {
@@ -60,7 +85,7 @@ impl ProbeEstimate {
             comparison: None,
             rate,
             remaining: Work::default(),
-            retries: Work::default(),
+            retries: Retries::default(),
             budget,
         }
     }
@@ -75,7 +100,6 @@ impl ProbeEstimate {
     pub(super) fn compare_ssd(
         &mut self,
         prompt: u64,
-        retry_prompt: u64,
         overhead: u64,
         soft: Duration,
         allowance: impl Fn(u64) -> Duration,
@@ -84,10 +108,12 @@ impl ProbeEstimate {
         // admit the comparison. Live counters price the work itself.
         self.comparison = Some(Comparison {
             prompt,
-            retry_prompt,
             overhead,
             latest_start: soft.saturating_sub(allowance(prompt)),
-            retry_latest_start: soft.saturating_sub(allowance(retry_prompt)),
+            retry_latest_start: self
+                .retries
+                .attempts
+                .map(|work| soft.saturating_sub(allowance(work.tokens))),
         });
     }
 
@@ -127,12 +153,15 @@ impl ProbeEstimate {
             }
         };
         let passed = active.checked_add(self.remaining.cost(rate)?)?;
-        let including_ssd = |before: u64, retry: bool| -> Option<u64> {
+        let including_ssd = |before: u64, retry: Option<usize>| -> Option<u64> {
             let Some(comparison) = self.comparison else {
                 return Some(before);
             };
-            let (prompt, latest) = if retry {
-                (comparison.retry_prompt, comparison.retry_latest_start)
+            let (prompt, latest) = if let Some(index) = retry {
+                (
+                    self.retries.attempts[index].tokens,
+                    comparison.retry_latest_start[index],
+                )
             } else {
                 (comparison.prompt, comparison.latest_start)
             };
@@ -146,19 +175,30 @@ impl ProbeEstimate {
                 .checked_add(prompt.div_ceil(rate))?
                 .checked_add(comparison.overhead)
         };
-        let seconds = including_ssd(passed, false)?;
+        let seconds = including_ssd(passed, None)?;
         let budget = self.budget.saturating_sub(elapsed).as_secs();
         if seconds == 0 || seconds > budget {
             return None;
         }
-        // A deadline cannot tell us how long an attempt will take.
-        let with_retries_seconds = self
-            .retries
-            .cost(rate)
-            .and_then(|extra| passed.checked_add(extra))
-            .and_then(|total| including_ssd(total, true))
-            .filter(|total| *total > seconds && *total <= budget)
-            .unwrap_or(seconds);
+        // Price every prefix at the current rate. A later pass can
+        // miss the SSD cutoff even if an earlier one would compare.
+        let mut with_retries_seconds = seconds;
+        let mut prefix = Work::default();
+        for (index, attempt) in self.retries.attempts.into_iter().enumerate() {
+            if attempt == Work::default() {
+                break;
+            }
+            prefix.add(attempt.tokens, attempt.seconds);
+            if let Some(total) = prefix
+                .cost(rate)
+                .and_then(|extra| passed.checked_add(extra))
+                .and_then(|total| including_ssd(total, Some(index)))
+                && total > seconds
+                && total <= budget
+            {
+                with_retries_seconds = total;
+            }
+        }
         Some(CapacityProbeEta {
             seconds,
             with_retries_seconds,
@@ -220,9 +260,94 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_retry_can_fit_without_the_whole_search() {
+        let mut estimate = ProbeEstimate::new(523_264, 1_500, Duration::from_secs(750));
+        estimate.remaining.add(0, 10);
+        estimate.retries.push(457_728, 31);
+        estimate.retries.push(400_384, 31);
+        assert_eq!(
+            estimate.at(Duration::ZERO, None),
+            Some(CapacityProbeEta {
+                seconds: 359,
+                with_retries_seconds: 696,
+            })
+        );
+
+        // A reused calibration can require one final recheck.
+        estimate.retries.push(131_072, 31);
+        for (budget, expected) in [(695, 359), (993, 696), (994, 994), (1_200, 1_112)] {
+            estimate.budget = Duration::from_secs(budget);
+            let eta = estimate.at(Duration::ZERO, None).unwrap();
+            assert_eq!(eta.seconds, 359);
+            assert_eq!(eta.with_retries_seconds, expected);
+        }
+    }
+
+    #[test]
+    fn live_speed_and_elapsed_time_change_how_many_retries_fit() {
+        let mut estimate = ProbeEstimate::new(120_000, 1_000, Duration::from_secs(325));
+        estimate.remaining.add(0, 10);
+        estimate.retries.push(80_000, 10);
+        estimate.retries.push(50_000, 10);
+        let forecast = |speed: u64, elapsed: u64, age: u64| {
+            let counts = PromptProgress {
+                total: 120_000,
+                cache: 20_000,
+                processed: 120_000 - speed * 20,
+                time_ms: (100_000 / speed - 20) * 1_000,
+            };
+            let reading = Some((counts, 20, 20 - age));
+            let eta = estimate.at(Duration::from_secs(elapsed), reading).unwrap();
+            (eta.seconds, eta.with_retries_seconds)
+        };
+        // With 145 seconds left, zero, one or both retries fit.
+        assert_eq!(forecast(500, 180, 0), (30, 30));
+        assert_eq!(forecast(1_000, 180, 0), (30, 120));
+        assert_eq!(forecast(2_000, 180, 0), (30, 115));
+        // A poll ages only the active prompt. A later reading at the
+        // same speed with less time left can rule out another attempt.
+        assert_eq!(forecast(1_000, 190, 10), (20, 110));
+        assert_eq!(forecast(1_000, 206, 0), (30, 30));
+    }
+
+    #[test]
+    fn each_retry_uses_its_own_ssd_allowance_and_prompt() {
+        let mut estimate = ProbeEstimate::new(100_000, 1_000, Duration::from_secs(1_400));
+        estimate.remaining.add(0, 10);
+        estimate.retries.push(80_000, 10);
+        estimate.retries.push(50_000, 10);
+        let reading = PromptProgress {
+            total: 100_000,
+            cache: 0,
+            processed: 2_000,
+            time_ms: 10_000,
+        };
+        // Calibrated at 1,000 tokens/s, now running at 200. Without
+        // SSD, each pass completes at 500, 910 or 1,170 seconds.
+        let forecast = |mut estimate: ProbeEstimate, soft| {
+            estimate.compare_ssd(100_000, 5, Duration::from_secs(soft), |tokens| {
+                Duration::from_secs(90 + tokens / 1_000)
+            });
+            let eta = estimate
+                .at(Duration::from_secs(10), Some((reading, 490, 490)))
+                .unwrap();
+            (eta.seconds, eta.with_retries_seconds)
+        };
+        // Both retries would compare. The last would exceed the hard
+        // limit, so use the first retry and its 80k SSD prompt.
+        assert_eq!(forecast(estimate, 1_320), (1_005, 1_315));
+        // Only the first retry would compare. Its SSD work now runs
+        // past the hard limit, while both retries alone still fit.
+        estimate.budget = Duration::from_secs(1_200);
+        assert_eq!(forecast(estimate, 1_090), (1_005, 1_170));
+    }
+
+    #[test]
     fn a_deadline_is_never_a_prediction() {
         let mut estimate = ProbeEstimate::new(40_000, 1_000, Duration::from_secs(100));
-        estimate.retries.add(70_000, 0);
+        // Linux's alternative needs both parts, even if one would fit.
+        estimate.retries.add(40_000, 0);
+        estimate.retries.add(30_000, 0);
         let ordinary = estimate.at(Duration::ZERO, None).unwrap();
         assert_eq!(
             ordinary,

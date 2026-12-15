@@ -39,6 +39,24 @@ const PLANNED_PREFILL_TOKENS_PER_SECOND: f64 = 1_500.0;
 /// The Mac's output tokens.
 const MAC_OUTPUT_TOKENS: u32 = 32_768;
 
+/// Budget for slower attention at depth using the wall time of the
+/// largest successful calibration. Reused points have no request clock.
+/// Neither estimate substitutes for testing recall and memory at depth.
+fn timed_context(steps: &[ProbeStep], remaining: Duration) -> u64 {
+    const SLOWDOWN: f64 = 1.30;
+    const OVERHEAD: Duration = Duration::from_secs(40); // request and restoration
+    let rate = steps
+        .iter()
+        .filter(|s| s.kind == ProbeStepKind::Calibrate && s.outcome == ProbeStepOutcome::Passed)
+        .filter_map(|s| Some((s.prompt_tokens?, s.duration_ms?)))
+        .filter(|&(tokens, ms)| tokens > 0 && ms > 0)
+        .max_by_key(|&(tokens, _)| tokens)
+        .map_or(PLANNED_PREFILL_TOKENS_PER_SECOND, |(tokens, ms)| {
+            tokens as f64 * 1_000.0 / ms as f64 / SLOWDOWN
+        });
+    (remaining.saturating_sub(OVERHEAD).as_secs_f64() * rate) as u64
+}
+
 /// What a Mac measurement starts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacProbeInputs {
@@ -149,6 +167,7 @@ struct MacState<Session> {
     steps: Vec<ProbeStep>,
     conditions: ProbeConditions,
     prefill: f64,
+    forecast_floor: Option<u64>,
     guard_bytes_per_token: Option<u64>,
     progress: u32,
     // Count validation attempts, including retries at the same size.
@@ -171,6 +190,7 @@ impl<Session> MacState<Session> {
             steps: Vec::new(),
             conditions: ProbeConditions::default(),
             prefill: PLANNED_PREFILL_TOKENS_PER_SECOND,
+            forecast_floor: None,
             guard_bytes_per_token: None,
             progress: 0,
             attempts: 0,
@@ -216,6 +236,14 @@ where
             inputs,
             state: MacState::new(),
         }
+    }
+
+    fn comparing_ssd(&self, cx: &MeasureContext<'_>) -> bool {
+        self.inputs.include_offload && !cx.profile.ple_ssd_offload
+    }
+
+    fn extended(&self, cx: &MeasureContext<'_>) -> bool {
+        cx.full_context || self.comparing_ssd(cx) || self.engines.planned_rows().is_some()
     }
 
     pub fn engines(&self) -> &E {
@@ -294,6 +322,11 @@ where
         offload: bool,
     ) -> Result<(), End> {
         self.stop_engine(cx).await;
+        // A memory abort takes priority over the deadline. Cleanup can
+        // also spend the remaining time. Check before starting a retry.
+        if cx.cancel.is_cancelled() || stepper.budget.exhausted() {
+            return Err(End::interrupted(&cx.cancel));
+        }
         self.update_progress(cx, "Starting the probe engine".into(), None, None);
         let started = self
             .engines
@@ -792,6 +825,9 @@ where
         } else {
             (cx.profile.ple_ssd_offload, inputs.initial_count())
         };
+        if !self.extended(cx) {
+            self.state.forecast_floor = Some(cx.recorder.mac_context_floor(first));
+        }
         self.launch(stepper, cx, first, offload).await?;
         let unloaded = stepper
             .sample()
@@ -912,10 +948,16 @@ where
             bytes_per_token,
             calibrated,
         });
-        if !inputs.include_offload
+        if !self.comparing_ssd(cx)
             && let Some(context) = cx.recorder.mac_recheck(instances)
         {
             search.recheck(context);
+        }
+        if !self.extended(cx) {
+            search.schedule(
+                timed_context(&self.state.steps, stepper.budget.soft_remaining()),
+                cx.recorder.mac_context_floor(instances),
+            );
         }
         let mut out_of_time = false;
         while let Some(context) = search.candidate() {
@@ -1010,7 +1052,7 @@ where
             let stepper = Stepper::new(
                 Arc::clone(&self.sampler),
                 cx.cancel.clone(),
-                TimeBudget::mac(Arc::clone(&self.clock)),
+                TimeBudget::mac_extended(Arc::clone(&self.clock)),
             );
             self.state.progress = Self::STEPS;
             self.state.notice = None;
@@ -1277,7 +1319,11 @@ where
         let stepper = Stepper::new(
             Arc::clone(&self.sampler),
             cx.cancel.clone(),
-            TimeBudget::mac(Arc::clone(&self.clock)),
+            if self.extended(cx) {
+                TimeBudget::mac_extended(Arc::clone(&self.clock))
+            } else {
+                TimeBudget::mac(Arc::clone(&self.clock))
+            },
         );
         let result = self.run(&stepper, cx).await;
         self.stop_engine(cx).await;

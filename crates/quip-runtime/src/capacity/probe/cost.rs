@@ -29,9 +29,9 @@ pub const WARM_RESIDENT_PERCENT: u8 = 90;
 /// bytes from storage: the complement of the residency a warm prediction
 /// needs.
 pub const COLD_READ_PERCENT: u8 = 100 - WARM_RESIDENT_PERCENT;
-/// Soft and hard time budgets of a Mac probe.
-pub const MAC_SOFT_BUDGET: Duration = Duration::from_secs(20 * 60);
-pub const MAC_HARD_BUDGET: Duration = Duration::from_secs(45 * 60);
+/// A regular Mac probe schedules one deep validation within eight minutes.
+pub const MAC_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
+pub const MAC_HARD_BUDGET: Duration = Duration::from_secs(15 * 60);
 /// Soft and hard time budgets of one quantization tier on Linux.
 pub const LINUX_SOFT_BUDGET: Duration = Duration::from_secs(8 * 60);
 pub const LINUX_HARD_BUDGET: Duration = Duration::from_secs(20 * 60);
@@ -325,9 +325,19 @@ impl TimeBudget {
         }
     }
 
-    /// 20 minutes soft and 45 hard.
+    /// Ordinary Mac probes have eight minutes soft and fifteen hard.
     pub fn mac(clock: Arc<dyn Clock>) -> Self {
         Self::new(clock, MAC_SOFT_BUDGET, MAC_HARD_BUDGET)
+    }
+
+    /// Explicit SSD comparisons, row checks and the dedicated 1M trial
+    /// can require multiple deep prompts. Retain their longer clock.
+    pub(super) fn mac_extended(clock: Arc<dyn Clock>) -> Self {
+        Self::new(
+            clock,
+            Duration::from_secs(20 * 60),
+            Duration::from_secs(45 * 60),
+        )
     }
 
     /// 8 minutes soft and 20 hard, for one quantization tier.

@@ -487,8 +487,8 @@ impl CapacityView {
         Some(format!(
             "Capacity: {why}The engine uses {size}. A chat longer than {fallback} tokens \
              compacts at its next turn, which \
-             replaces older messages with a summary. Run `quip probe` to measure the largest \
-             context this host holds; it stops the model while it measures.{idle}"
+             replaces older messages with a summary. The optional `quip probe` command \
+             stops the model to test a stable context size.{idle}"
         ))
     }
 
@@ -1138,8 +1138,8 @@ pub(crate) mod tests {
             "Capacity: It has no capacity measurement for this host. The engine uses a \
              conservative 262,144-token context until it is measured. A chat longer than \
              262,144 tokens compacts at its next turn, which replaces older messages with a \
-             summary. Run `quip probe` to measure the largest context this host holds; it \
-             stops the model while it measures."
+             summary. The optional `quip probe` command \
+             stops the model to test a stable context size."
         );
 
         // A stale receipt names what changed.
@@ -1393,8 +1393,8 @@ pub(crate) mod tests {
             "Capacity: It has no capacity measurement for this host. The engine uses a \
              provisional 184,320-token context measured on 1 GPU until a probe measures the 2 \
              GPUs it uses now. A chat longer than 184,320 tokens compacts at its next turn, \
-             which replaces older messages with a summary. Run `quip probe` to measure the \
-             largest context this host holds; it stops the model while it measures."
+             which replaces older messages with a summary. The optional `quip probe` command \
+             stops the model to test a stable context size."
         );
         let fallback = view(split_target(), ReceiptLookup::Missing, Parts::default());
         assert_eq!(

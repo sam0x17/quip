@@ -260,6 +260,29 @@ impl MeasureRecorder for Recorder<'_> {
         self.write()
     }
 
+    fn mac_context_floor(&self, instances: u32) -> u64 {
+        let fallback = if self.target.automatic {
+            self.target.fallback
+        } else {
+            self.target.configured
+        };
+        let measured = self
+            .run
+            .previous_receipt
+            .as_ref()
+            .filter(|r| {
+                r.profile.instances == instances
+                    && self.target.instances.accepts(instances)
+                    && r.profile
+                        == crate::capacity::CapacityProfile {
+                            instances,
+                            ..self.target.profile.clone()
+                        }
+            })
+            .map_or(0, |r| r.context_tokens);
+        fallback.max(measured)
+    }
+
     fn mac_recheck(&self, instances: u32) -> Option<u64> {
         let receipt = self.run.previous_receipt.as_ref()?;
         let profile = &self.target.profile;

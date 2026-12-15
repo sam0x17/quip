@@ -643,7 +643,17 @@ fn alt_enter_queues_debug_as_a_follow_up_during_a_turn_as_upstream_does() {
     app.update(Update::Accepted);
     app.editor.history_previous();
     assert_eq!(app.editor.text(), "/debug");
-    // Enter during the turn still writes the log.
+    // Recalling the literal follow-up keeps it a message.
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        Action::QueueInput { kind: QueuedInputKind::Steering, literal: true, text, .. } if text == "/debug"
+    ));
+    assert!(!log_path(&state).exists());
+    app.update(Update::Accepted);
+
+    // Enter on a freshly typed command during the turn still writes the log.
+    app.editor.insert("/debug").unwrap();
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(log_path(&state).exists());
     assert!(rx.try_recv().is_err());

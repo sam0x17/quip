@@ -34,10 +34,9 @@ use std::{fmt::Write as _, path::Path};
 /// gets a new schema; new fields may appear within one.
 pub const PROBE_PLAN_SCHEMA: &str = "quip-probe-plan-v1";
 
-/// Planning estimate for a single pass. A failed validation can lead
-/// to two more long prompts within the same hard time limit.
+/// The ordinary Mac measurement. Retries share the same time limit.
 const MAC_EXPECTED_SECONDS: u64 = 8 * 60;
-const MAC_WORST_SECONDS: u64 = 45 * 60;
+const MAC_WORST_SECONDS: u64 = 15 * 60;
 /// Linux probe time per quantization with the weights in the page cache;
 /// a cold first load adds 70 to 80 seconds.
 const LINUX_EXPECTED_SECONDS: u64 = 2 * 60;
@@ -49,10 +48,8 @@ const LINUX_WORST_SECONDS: u64 = 20 * 60;
 const LINUX_SPLIT_EXPECTED_SECONDS: u64 = 5 * 60;
 const LINUX_SPLIT_WORST_SECONDS: u64 = 40 * 60;
 
-/// How long a probe stops the model on `backend`, as the plan, settings
-/// and dialogs say it. A context-only probe runs the same steps under the same budgets
-/// and differs from a full one by at most a relaunch at another count, so
-/// both scopes take this long.
+/// Estimate for ordinary measurements in the plan and settings. Waiting
+/// for work to finish and switching engines take additional time.
 pub fn probe_duration(backend: &str) -> String {
     probe_duration_on(backend, 1)
 }
@@ -73,7 +70,11 @@ pub fn probe_duration_on(backend: &str, gpus: usize) -> String {
             expected / 60,
             worst / 60
         ),
-        _ => format!("up to {} minutes with retries", MAC_WORST_SECONDS / 60),
+        _ => format!(
+            "about {} minutes, {}-minute measurement limit including retries",
+            MAC_EXPECTED_SECONDS / 60,
+            MAC_WORST_SECONDS / 60
+        ),
     }
 }
 
@@ -393,6 +394,7 @@ pub enum CeilingSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PlanDuration {
     pub expected_seconds: u64,
+    /// Measurement limit including retries, excluding the drain and production restart.
     pub worst_seconds: u64,
     pub disruption: String,
 }
@@ -1102,17 +1104,26 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             applies: target.automatic && set_by == CeilingSource::Unmeasured,
             set_by,
         },
-        duration: PlanDuration {
-            expected_seconds: MAC_EXPECTED_SECONDS,
-            worst_seconds: MAC_WORST_SECONDS,
-            disruption: format!(
-                "a probe stops the model for {}; --plan stops nothing",
-                probe_duration("omlx")
-            ),
+        duration: if context.settings.capacity.plan.is_some() {
+            // An explicit rows plan has a separate clock for each pass.
+            PlanDuration {
+                expected_seconds: 2 * 20 * 60,
+                worst_seconds: 2 * 45 * 60,
+                disruption: "With capacity.plan, allow up to 45 minutes each for capacity and concurrent requests. Allow extra time to finish running work and restart the model. --plan stops nothing.".into(),
+            }
+        } else {
+            PlanDuration {
+                expected_seconds: MAC_EXPECTED_SECONDS,
+                worst_seconds: MAC_WORST_SECONDS,
+                disruption: format!(
+                    "{}. Allow extra time for running work to finish and for model shutdown \
+                     and restart. --plan stops nothing.",
+                    probe_duration("omlx")
+                ),
+            }
         },
         notes: vec![
-            "The Mac's ceiling is measured by the probe; this prediction only says where it \
-             starts."
+            "The probe may test a smaller context than predicted to stay within its time budget."
                 .into(),
         ],
     })

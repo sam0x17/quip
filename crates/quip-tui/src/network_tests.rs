@@ -140,6 +140,7 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
         worker.launch_prefix = Some((id, prefix.into()));
         worker.branch = Some(branch.clone());
         worker.handle(Action::QueueInput {
+            literal: false,
             session_id: id,
             branch_id: branch.id,
             target: QueueTarget::Run(RunLease { run_id: RunId::new(), epoch: 1 }),
@@ -284,6 +285,7 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
         });
         client
             .handle(Action::QueueInput {
+                literal: false,
                 session_id,
                 branch_id,
                 target: QueueTarget::Goal(goal_id),
@@ -5153,6 +5155,7 @@ async fn other_skill_command_failures_keep_the_draft() {
 
 fn queue(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
     move |session, branch| Action::QueueInput {
+        literal: false,
         session_id: session.id,
         branch_id: branch.id,
         target: QueueTarget::Run(RunLease {
@@ -5285,7 +5288,7 @@ async fn the_editors_commands_lose_trailing_whitespace_before_expansion() {
         let prompt = UserPrompt::new("/skill:fixture\n".into(), Vec::new());
         assert_eq!(
             worker
-                .expand_template(session.id, branch.id, &prompt, false)
+                .expand_template(session.id, branch.id, &prompt, PromptOrigin::Launch)
                 .await
                 .unwrap(),
             None
@@ -11388,4 +11391,48 @@ async fn an_active_goal_refusal_releases_the_command_slot_instead_of_reconnectin
         matches!(received.try_recv(), Ok(Update::Error {message, ..}) if message.contains("/goal resume"))
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn restored_literals_skip_template_and_skill_lookup_on_send_and_requeue() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for text in ["/skill:fixture go", "/review file"] {
+            let (sent, _) = expand_twice_then_send(
+                |session, branch| Action::Submit {
+                    session,
+                    branch,
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    from_queue: Some(QueuedText::Literal),
+                    supersede: None,
+                },
+                text,
+                Vec::new(),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(turn_text(sent), text);
+            let (sent, _) = expand_twice_then_send(
+                |session, branch| Action::QueueInput {
+                    session_id: session.id,
+                    branch_id: branch.id,
+                    target: QueueTarget::Run(RunLease {
+                        run_id: RunId::new(),
+                        epoch: 1,
+                    }),
+                    kind: QueuedInputKind::FollowUp,
+                    literal: true,
+                    text: text.into(),
+                    attachments: Vec::new(),
+                },
+                text,
+                Vec::new(),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(queued(sent), (text.into(), None));
+        }
+    })
+    .await
+    .unwrap();
 }

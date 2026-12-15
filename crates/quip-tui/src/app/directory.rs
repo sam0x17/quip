@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     TerminalMode, TuiError,
+    editor::QueuedText,
     network::{Action, DirectoryChoice, DirectoryQuestion, Refused},
     palette::role,
     terminal::TerminalGuard,
@@ -23,13 +24,13 @@ use tokio::sync::mpsc;
 pub(super) struct Prompt {
     question: Box<DirectoryQuestion>,
     selector: Selector,
-    queued: Option<quip_types::QueuedDraftId>,
+    queued: Option<QueuedText>,
 }
 
 /// A refused command waiting for the chat a choice opens.
 pub(super) struct Resend {
     source: SessionId,
-    queued: Option<quip_types::QueuedDraftId>,
+    queued: Option<QueuedText>,
     refused: Refused,
     shown: bool,
 }
@@ -114,13 +115,9 @@ impl App {
                 return;
             }
             if matches!(refused, Refused::Turn(_)) {
-                queued = self.submitted_queue_id.take();
+                queued = self.submitted_queue_source.take();
             }
-            let empty = self.editor.is_empty();
-            self.take_back(refused);
-            if empty {
-                self.editor.queued = queued;
-            }
+            self.take_back(refused, queued);
         }
         self.leave_picker_for_question();
         self.directory_startup = question.startup;
@@ -145,7 +142,7 @@ impl App {
 
     /// The refused command no longer runs: its text returns to the editor,
     /// behind the question, with a prompt's files.
-    fn take_back(&mut self, refused: &Refused) {
+    fn take_back(&mut self, refused: &Refused, queued: Option<QueuedText>) {
         match refused {
             Refused::Turn(_) => {
                 if let Some((id, files)) = self.attachments.submitted.take() {
@@ -162,9 +159,9 @@ impl App {
         }
         let draft = refused.draft();
         if self.editor.is_empty() {
-            let _ = self.editor.set_text(&draft);
+            let _ = self.editor.set_draft(&draft, queued);
         } else {
-            self.editor.record_history(&draft);
+            self.editor.record_prompt(&draft, queued);
         }
     }
 
@@ -308,20 +305,16 @@ impl App {
                 self.attachments.restore(target, files);
             }
             self.drafts.remove(&source);
-            self.saved_queue_ids.remove(&source);
+            self.saved_queue_sources.remove(&source);
             if refused == Refused::RunResume {
                 return;
             }
         }
-        let _ = self.editor.set_text(&draft);
-        if let Some(id) = queued {
-            // A queue item cannot be taken on a different branch. Keep the
-            // draft visible without dispatching it as a new command.
-            self.editor.queued = Some(id);
-            if target != source {
-                self.status = "This message is still queued in the original chat.".into();
-                return;
-            }
+        let _ = self.editor.set_draft(&draft, queued);
+        if target != source && self.editing_queued().is_some() {
+            // A queue item cannot be taken on a different branch.
+            self.status = "This message is still queued in the original chat.".into();
+            return;
         }
         match refused {
             Refused::Turn(_) => self.resend_prompt(actions),
@@ -357,8 +350,9 @@ impl App {
             session,
             branch,
             QueuedInputKind::Steering,
-            text.clone(),
+            text,
             files,
+            self.editor.queued,
         ) {
             Ok(action) => action,
             Err(status) => {
@@ -368,10 +362,9 @@ impl App {
         };
         let queueing = matches!(action, Action::QueueInput { .. });
         if self.send(actions, action) {
-            self.submitted_queue_id = self.editing_queued();
+            self.submitted_queue_source = self.editor.queued;
             self.attachments.submitted = submitted;
-            self.editor.record_history(&text);
-            self.editor.take();
+            self.editor.take_prompt(self.editor.queued);
             self.pending = true;
             self.scroll.scroll_to_end();
             self.status = if queueing {

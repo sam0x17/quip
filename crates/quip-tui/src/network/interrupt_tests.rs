@@ -21,6 +21,10 @@ async fn taken_from(
 ) -> (BranchId, Update) {
     let (_directory, paths, listener) = fixture();
     let (session, branch) = session();
+    let after_pause = after_pause.then(|| RunLease {
+        run_id: RunId::new(),
+        epoch: 3,
+    });
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(socket);
@@ -28,10 +32,16 @@ async fn taken_from(
         let ClientAction::Execute(command) = &request.action else {
             panic!("expected a command");
         };
-        assert!(matches!(
-            command.command,
-            Command::TakeQueuedInputs { max_bytes: 40, .. }
-        ));
+        match after_pause {
+            Some(expected) => assert!(matches!(
+                command.command,
+                Command::TakePausedInputs { lease, max_bytes: 40, .. } if lease == expected
+            )),
+            None => assert!(matches!(
+                command.command,
+                Command::TakeQueuedInputs { max_bytes: 40, .. }
+            )),
+        }
         let answer = result(command.id);
         reply_result(&mut stream, &request, answer).await;
     });

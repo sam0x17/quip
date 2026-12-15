@@ -45,7 +45,7 @@ pub(crate) use picker::PickerRow;
 #[cfg(test)]
 pub(crate) use tests::during_an_update;
 
-use crate::{Launch, LaunchMode, TuiError, goal};
+use crate::{Launch, LaunchMode, TuiError, editor::QueuedText, goal};
 use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
 use quip_runtime::{Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation};
 use quip_types::*;
@@ -70,6 +70,11 @@ const OTHER_BRANCH_RUN: &str = "An unfinished turn belongs to another branch of 
 pub(crate) enum QueueTarget {
     Run(RunLease),
     Goal(GoalId),
+}
+
+enum PromptOrigin {
+    Launch,
+    Editor { literal: bool },
 }
 
 pub(crate) enum Action {
@@ -173,7 +178,7 @@ pub(crate) enum Action {
         branch: Branch,
         text: String,
         attachments: Vec<Attachment>,
-        from_queue: Option<QueuedDraftId>,
+        from_queue: Option<QueuedText>,
         /// The paused or interrupted turn the new one replaces.
         supersede: Option<RunLease>,
     },
@@ -181,6 +186,7 @@ pub(crate) enum Action {
         session_id: SessionId,
         branch_id: BranchId,
         target: QueueTarget,
+        literal: bool,
         kind: QueuedInputKind,
         text: String,
         attachments: Vec<Attachment>,
@@ -195,8 +201,8 @@ pub(crate) enum Action {
         session_id: SessionId,
         branch_id: BranchId,
         max_bytes: usize,
-        /// Taken after Escape paused the turn, rather than with Alt+Up.
-        after_pause: bool,
+        /// The paused turn's lease, or None for an explicit Alt+Up.
+        after_pause: Option<RunLease>,
     },
     Rename {
         ephemeral: bool,
@@ -1346,9 +1352,9 @@ impl Worker {
         session_id: SessionId,
         branch_id: BranchId,
         prompt: &mut UserPrompt,
-        from_queue: Option<QueuedDraftId>,
+        from_queue: Option<QueuedText>,
     ) -> Result<Option<String>, TuiError> {
-        if let Some(draft) = from_queue {
+        if let Some(QueuedText::Borrowed(draft)) = from_queue {
             let saved = self.read_queued_draft(session_id, branch_id, draft).await?;
             if saved.text == prompt.text {
                 if prompt
@@ -1374,8 +1380,14 @@ impl Worker {
                 return Ok(None);
             }
         }
-        self.expand_template(session_id, branch_id, prompt, true)
-            .await
+        let literal = from_queue == Some(QueuedText::Literal);
+        self.expand_template(
+            session_id,
+            branch_id,
+            prompt,
+            PromptOrigin::Editor { literal },
+        )
+        .await
     }
 
     /// The daemon's expansion of `prompt` as a `/skill:` command or a prompt
@@ -1390,7 +1402,7 @@ impl Worker {
         session_id: SessionId,
         branch_id: BranchId,
         prompt: &UserPrompt,
-        editor: bool,
+        origin: PromptOrigin,
     ) -> Result<Option<String>, TuiError> {
         if self
             .attached
@@ -1401,6 +1413,11 @@ impl Worker {
                 "The active chat or branch changed before submission.".into(),
             ));
         }
+        let editor = match origin {
+            PromptOrigin::Editor { literal: true } => return Ok(None),
+            PromptOrigin::Editor { literal: false } => true,
+            PromptOrigin::Launch => false,
+        };
         let Some(input) = prompt
             .template_input()
             .filter(|input| crate::prompt_template_name(input).is_some())
@@ -2055,7 +2072,7 @@ impl Worker {
                         &prompt,
                         expanded.as_deref(),
                         supersede,
-                        from_queue,
+                        from_queue.and_then(QueuedText::id),
                     ) {
                         Ok(pending) => {
                             self.pending = Some(pending);
@@ -2070,13 +2087,19 @@ impl Worker {
                 session_id,
                 branch_id,
                 target,
+                literal,
                 kind,
                 text,
                 attachments,
             } => {
                 let prompt = self.editor_prompt(session_id, text, attachments);
                 let expanded = match self
-                    .expand_template(session_id, branch_id, &prompt, true)
+                    .expand_template(
+                        session_id,
+                        branch_id,
+                        &prompt,
+                        PromptOrigin::Editor { literal },
+                    )
                     .await
                     .and_then(|expanded| freeze_template(&prompt, expanded.as_deref()))
                 {
@@ -2157,19 +2180,28 @@ impl Worker {
                 max_bytes,
                 after_pause,
             } => {
-                self.pending = Some(Pending {
-                    action: ClientAction::Execute(Box::new(CommandRequest::new(
+                let (command, after) = match after_pause {
+                    Some(lease) => (
+                        Command::TakePausedInputs {
+                            session_id,
+                            branch_id,
+                            lease,
+                            max_bytes,
+                        },
+                        After::TakeAfterPause { branch_id },
+                    ),
+                    None => (
                         Command::TakeQueuedInputs {
                             session_id,
                             branch_id,
                             max_bytes,
                         },
-                    ))),
-                    after: if after_pause {
-                        After::TakeAfterPause { branch_id }
-                    } else {
-                        After::TakeQueuedInputs
-                    },
+                        After::TakeQueuedInputs,
+                    ),
+                };
+                self.pending = Some(Pending {
+                    action: ClientAction::Execute(Box::new(CommandRequest::new(command))),
+                    after,
                 });
                 self.finish_pending().await?;
             }

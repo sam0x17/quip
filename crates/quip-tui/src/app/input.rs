@@ -608,8 +608,13 @@ impl App {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();
         let opening = !self.input.menu.open();
-        self.input.menu.refresh(before);
-        if arguments
+        if self.editor.queued.is_some() {
+            self.input.menu.close();
+        } else {
+            self.input.menu.refresh(before);
+        }
+        if self.editor.queued.is_none()
+            && arguments
             && !forced
             && !self.input.menu.open()
             && let Some(found) = completion::Arguments::find(before)

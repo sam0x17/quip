@@ -657,10 +657,11 @@ the measurement ran with until a full probe measures the recommended one, so
 after a probe under the `instances = 1` that earlier releases saved, it reads
 `Automatic (1 until a probe; recommended 2)`. Choosing a count other than
 the measured one asks first: `Changing instances invalidates the capacity
-measurement. Quip uses 262,144 until it is measured again (up to 45 minutes with retries).` Choosing **Automatic** while it would run
+measurement. Quip uses 262,144 until it is measured again (about 8 minutes,
+15-minute measurement limit including retries).` Choosing **Automatic** while it would run
 another count than the recommended one asks too: `Automatic runs 1
 instance, the measured count, until a probe measures the recommended 2
-(up to 45 minutes with retries).` The duration is the one
+(about 8 minutes, 15-minute measurement limit including retries).` The duration is the one
 `quip probe` plans for the backend. **Apply and
 probe** saves and applies the draft through the settings transaction and
 then asks the daemon that runs it for a probe that lets running turns finish
@@ -718,7 +719,9 @@ mode at the instance count that will run, saving applies that measurement
 as a receipt without probing again, and the rows keep reading that run's
 report. Otherwise choosing the mode asks first, as a count does:
 `SSD-backed embeddings has no measurement at this instance count. Quip uses
-262,144 until it is measured (up to 45 minutes with retries).` with **Apply** selected, **Apply and probe** and **Cancel**, and a save that
+262,144 until it is measured (about 8 minutes, 15-minute measurement limit
+including retries).` with **Apply** selected, **Apply and probe** and
+**Cancel**, and a save that
 leaves the new mode at the fallback says so: `SSD-backed embeddings has no
 measurement that applies, so Quip uses 262,144 tokens until a probe measures
 it.` The probe
@@ -1016,8 +1019,12 @@ receipt with the reason it is missing or stale, the pins, which for managed
 llama.cpp on Linux include `GPUs: all` or the chosen GPUs' labels (`pins.gpus`
 in JSON, `"all"` or a list), and the predicted
 quantization tier, context and instance count with the reasons. It also prints
-the fallback for an automatic profile without a matching receipt and how long
-a probe would stop the model: on a Mac up to 45 minutes with retries, and on Linux about 2 minutes per quantization and at most 20.
+the fallback for an automatic profile without a matching receipt and the
+estimated measurement time. Probing is optional. An ordinary Mac probe aims
+for about 8 minutes with a 15-minute measurement limit including retries.
+On Linux with one GPU, allow about 2 minutes per quantization and at most
+20. Allow extra time for running work to finish, model shutdown, probe
+teardown and model restart.
 `--json` prints the same plan as one `quip-probe-plan-v1` object. Both forms
 show each host fact as people read it, with GPU UUIDs and the host fingerprint
 cut to their first 8 hexadecimal digits, so a pasted plan carries no whole
@@ -1087,8 +1094,11 @@ run until it ends and prints the context and instances before and after:
   compares the plan's recommendation with the running count, reports a
   pinned count with `quip probe --unpin`, and runs a full probe only when an
   automatic count would change. `--include-offload` also validates PLE SSD
-  offload on a Mac. The report then lists SSD-backed embeddings at every
-  instance count, the measured one validated and the others planned from
+  offload on a Mac. Comparing resident and SSD-backed embeddings has a
+  45-minute measurement limit for both modes together. A probe of a profile
+  already pinned to SSD uses the ordinary limit. The report then lists
+  SSD-backed embeddings at every instance count, the measured one
+  validated and the others planned from
   its measured footprint, each with the reason it fits or does not. A
   validated offload alternative is kept as candidate `RUN-ssd-ple`, which
   applies once the settings switch to SSD-backed embeddings, through
@@ -1157,7 +1167,7 @@ run until it ends and prints the context and instances before and after:
   least 30 seconds and a fifth of the input. It compares two intervals
   and limits the increase to half the original estimate. Each retry
   starts its own clock.
-  A separate estimate covers the rest of the probe. For example,
+  A separate estimate covers the rest of the probe. In an extended probe,
   `Probe ~9m · ~26m with retries` means about nine minutes if the
   current check passes or about 26 minutes in total if Quip needs the
   fallback checks. Both times include the current prompt. Quip uses
@@ -1292,9 +1302,9 @@ validation and queueing separate.
 
 Run `quip probe` explicitly after saving. Quip checks that the single
 copy has enough room, then tests overlapping replies, recall and
-memory use. Allow up to 45 additional minutes. A dry run, automatic
-measurement, offload comparison or context-only probe cannot enable
-this plan. The next engine launch requires a matching result. Another
+memory use. Each of these two measurements has its own 45-minute limit.
+A dry run, automatic measurement, offload comparison or context-only
+probe cannot enable this plan. The next engine launch requires a matching result. Another
 installed model on the same server prevents activation because oMLX
 shares its scheduler across models. `quip doctor` reports the reason
 when Quip keeps the ordinary limits.
@@ -1627,23 +1637,40 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   duration and swap traffic. A probe plans 90 seconds for a cold or unknown
   load and 5 for a warm one until it measures one of that kind. Before a
   load that may be cold, it says how much the load may read and how much
-  swap the last cold load caused. Its time budget runs on a clock that tests
-  control: 20 minutes soft and 45 hard on a Mac, and 8 and 20 per
-  quantization tier on Linux, 15 and 40 for a split across several GPUs.
+  swap the last cold load caused.
+- Time budgets. Tests control the measurement clock. Ordinary Mac probes
+  target 8 minutes and stop measuring after 15 minutes including retries.
+  An explicit SSD comparison, a parallel request check and the separate
+  full-context trial retain 20 minutes soft and 45 hard on a Mac. Linux
+  allows 8 and 20 minutes per quantization tier, or 15 and 40 for a split
+  across several GPUs. If the measurement times out before validation,
+  the previous limits stand.
 - The Mac search. After the start gate, the probe launches its engine,
   reads the engine's footprint before the load and takes the budget `B`
   from total memory, the lowest free level during the gate and that
   footprint. The load gives `R`, and calibrations at 32,768 and 131,072
   tokens give `s`, with a third at 65,536 and a least-squares fit when the
   slope is nonpositive or exceeds four times the original 45 KiB estimate.
-  A previous report cannot change this plausibility check. The first
-  candidate is `(B - R) / s`, capped at the model limit and, for `k`
-  instances, the context each keeps with all of them busy. A validation
-  sends `C - 1,024` tokens. A guard refusal retries at 97% of the context
-  the guard's own numbers allow. A contract abort, a recall miss after one
+  A previous report cannot change this plausibility check. The memory
+  prediction is `(B - R) / s`, capped at the model limit and, for `k`
+  instances, the context each keeps with all of them busy.
+  An ordinary probe can start lower. It subtracts elapsed time and 40
+  seconds for overhead and restoration from the 8-minute target. It uses
+  the largest successful fresh calibration's prompt tokens per second
+  over the whole request, divided by 1.30 to allow for slower reads at
+  depth. Without that sample it uses 1,500 tokens per second. Quip rounds
+  the resulting context down to a multiple of 4,096. The time adjustment
+  keeps at least the next step above calibration, the hardware default
+  or context pin, and any matching measurement at this instance count,
+  rounding these floors up. The memory and model limits still apply.
+  A recent verified pass after a larger attempt missed the memory reserve
+  takes priority for a recheck. Quip still tests the selected depth.
+  A validation sends `C - 1,024` tokens. A guard refusal retries at 97%
+  of the context the guard's own numbers allow. A contract abort, a recall miss after one
   retry with new markers, or decode under 5 tokens a second steps down to
   seven eighths. A pass whose peak stayed within 85% of `B` steps up 6.25%
-  once if the soft budget allows. After three validations without a pass,
+  once if the soft budget allows, except on a recheck or after reducing
+  the first request for time. After three validations without a pass,
   the largest successful calibration can serve as a fallback. If it came
   from an earlier run or the probe changed the number of loaded instances,
   Quip tests the calibration sizes again, largest first. Only a pass at
@@ -9596,15 +9623,17 @@ the background once a chat opens, when `/model` opens, after a settings save
 and on a new connection, so a restarted daemon or a probe started elsewhere
 shows, and asks a running probe for its progress once a second however the
 daemon answers. A daemon that refuses a background read, such as an older
-one, is said once on the status line, not in the transcript. Once per daemon
-start, a chat on a managed engine whose automatic context is not measured
-shows `Capacity not measured: conservative 262,144-token context. /probe
-measures it (up to 45 min).` above the editor, in one row at 120 columns and
-two at 80. With `auto_probe = "idle"` it reads `Daemon probes after 10 idle
-min; /probe now` in place of `/probe measures it`. The plan `/probe` opens
-gives the full duration, up to 45 minutes with retries, before
-anything starts. Esc on an empty editor dismisses it for that daemon, also in
-terminals opened later.
+one, is said once on the status line, not in the transcript. The default
+`auto_probe = "off"` leaves the editor free of probe offers. With
+`auto_probe = "prompt"` a Mac using the unmeasured automatic default can show
+`Capacity not measured: conservative 262,144-token context. /probe measures
+it (about 8 min).` above the editor, in one row at 120 columns and two at
+80. With `auto_probe = "idle"` it reads `Daemon probes after 10 idle min;
+/probe now` in place of `/probe measures it`. Esc on an empty editor
+dismisses the offer for that daemon, also in terminals opened later.
+Before starting, `/probe` shows the ordinary Mac estimate and its 15-minute
+measurement limit, or a 45-minute limit when comparing SSD-backed
+embeddings. Waiting for running work and restarting the model can add time.
 
 When managed llama.cpp runs the model split across several GPUs, the
 capacity summaries in the dialog add the GPU count after the instances, as
@@ -12079,6 +12108,15 @@ checks that retrying accepted commands cannot duplicate their effects.
 to run. Use only disposable mounts. The daemon fixture requires a private,
 empty tmpfs owned by the non-root test user, mode 0700. The workspace
 suite skips the full-volume cases when no mounts are supplied.
+
+The macOS jobs run the [daemon check](../scripts/check-full-filesystem-macos.py)
+on both Rust versions. To run it locally, use
+`/usr/bin/python3 -IB scripts/check-full-filesystem-macos.py` as a regular
+user from the workspace root. It builds the test before mounting a
+private 16 MiB HFS+ sparse image under `/private/tmp`, then exercises the
+same idle and active daemon scenarios. The runner verifies the device,
+mount and image before detaching it normally. If it cannot establish their
+identity, it leaves the printed directory intact for inspection.
 
 CI also fails when a
 Rust file in a package's `src`, `tests`, `benches` or `examples` directory is

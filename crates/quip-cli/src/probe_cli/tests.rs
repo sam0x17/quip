@@ -23,6 +23,27 @@ fn parse(args: &[&str]) -> std::result::Result<ProbeArgs, clap::Error> {
 }
 
 #[test]
+fn help_distinguishes_ordinary_mac_measurements_from_extended_checks() {
+    let Err(error) = crate::Arguments::try_parse_from(["quip", "probe", "--help"]) else {
+        panic!("help should exit before running the probe");
+    };
+    assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = error
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for text in [
+        "Probing is optional.",
+        "about 8 minutes with a 15-minute limit including retries",
+        "SSD comparisons and full-context trials allow 45 minutes each",
+        "Allow extra time for running work to finish and for model shutdown and restart.",
+    ] {
+        assert!(help.contains(text), "{help}");
+    }
+}
+
+#[test]
 fn flags_parse_and_conflicting_ones_are_refused() {
     let args = parse(&["--dry-run", "--when-idle", "--wait", "90s", "--json"]).unwrap();
     assert!(args.dry_run && args.when_idle && args.json);

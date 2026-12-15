@@ -776,6 +776,10 @@ pub enum AnswerTools {
 /// directory is busy read and answer the mail that would start its turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerRun {
+    /// The latest executor epoch of the answer, including after a restart.
+    /// A later work turn can resume the same run under a different lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     /// How many answer runs led to this one, counting it.
     pub chain: u8,
     pub tools: AnswerTools,

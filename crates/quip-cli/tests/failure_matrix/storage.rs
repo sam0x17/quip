@@ -131,11 +131,11 @@ async fn exiting_before_blob_publication_leaves_only_a_hidden_partial() {
     next.sigkill();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "storage/full.rs"]
 mod full;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn full_volume_refuses_mutations_and_fail_stops_unpersistable_fences() {
     let Some(volume) = quip_test_support::small_volume::SmallVolume::acquire() else {

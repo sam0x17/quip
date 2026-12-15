@@ -73,10 +73,10 @@ discard saved environments when the journal is missing or empty.
 
 The failure tests cover interrupted tools and streams, environment
 inheritance, redaction, terminal reconnects and a full journal volume.
-Linux uses a dedicated 16 MiB filesystem for the daemon test. After
-a shell emits its output and saving fails, the test checks that
-freeing space and restarting preserves the unresolved effect without
-repeating the command.
+The daemon test fills a dedicated 16 MiB tmpfs on Linux and a private
+16 MiB HFS+ image on macOS. After a shell emits its output and saving
+fails, the test frees space and restarts the daemon. It checks that
+the effect remains unresolved and the command never runs again.
 
 A synthetic turn rejected a two-part edit, passed the failure to the
 model, read the unchanged file and applied the corrected edit. Journal

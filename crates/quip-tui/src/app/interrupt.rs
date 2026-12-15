@@ -6,9 +6,10 @@
 //! place of the stopped one. The pause goes first, so the turn takes no more
 //! of the queue, and the queue is taken only once the daemon accepted the
 //! pause. A goal's turn, a sub-agent's and one on another branch keep their
-//! queue for when they go on, and Alt+Up still takes it. So does any turn
-//! until the worker has reported the chat's goal card since the chat was
-//! shown: before that, a goal's turn looks like a one-off turn.
+//! queue for when they go on. The daemon also keeps the queue if an answer
+//! run borrowed the turn. Alt+Up still restores it explicitly. Until the
+//! worker has reported the goal card, leave the queue in place because a
+//! goal's turn looks like a one-off turn.
 //!
 //! `app.rs` holds only the `pause_restore` and `goal_loaded` fields, with
 //! the lines that reset and set the latter beside `goal`, the run loop's
@@ -17,10 +18,13 @@
 //! `update` and Alt+Up's restore are as they were.
 
 use super::App;
-use crate::{editor::MAX_INPUT_BYTES, network::Action};
+use crate::{
+    editor::{MAX_INPUT_BYTES, QueuedText},
+    network::Action,
+};
 use quip_runtime::prompt::Attachment;
 use quip_types::{
-    BranchId, NodeId, QueuedInput, QueuedInputKind, RunId, RunState, SessionId, SteeringRequest,
+    BranchId, NodeId, QueuedInput, QueuedInputKind, RunLease, RunState, SessionId, SteeringRequest,
     TurnPhase, TurnPreview,
 };
 use tokio::sync::mpsc;
@@ -31,7 +35,7 @@ use tokio::sync::mpsc;
 pub(super) struct Restore {
     session: SessionId,
     branch: BranchId,
-    run: RunId,
+    lease: RunLease,
 }
 
 pub(super) enum GoalPause {
@@ -215,7 +219,7 @@ impl App {
                 Some(Restore {
                     session: session.id,
                     branch: branch.id,
-                    run: run.id,
+                    lease: run.lease(),
                 })
             }
             _ => None,
@@ -278,7 +282,7 @@ impl App {
         let paused = self
             .run
             .as_ref()
-            .is_some_and(|run| run.id == restore.run && run.pause_requested);
+            .is_some_and(|run| run.lease() == restore.lease && run.pause_requested);
         let branch = self
             .branch
             .as_ref()
@@ -296,7 +300,7 @@ impl App {
             session_id: restore.session,
             branch_id: restore.branch,
             max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
-            after_pause: true,
+            after_pause: Some(restore.lease),
         };
         if self.send(actions, action) {
             self.pending = true;
@@ -332,11 +336,12 @@ impl App {
             .filter(|part| !part.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        if self.editor.set_text(&text).is_ok() {
+        let source = Some(QueuedText::restored(&items, self.editor.text()));
+        if self.editor.set_draft(&text, source).is_ok() {
             self.input.menu.close();
             self.status.clear();
         } else {
-            self.editor.record_history(&text);
+            self.editor.record_prompt(&text, source);
             self.status = "Restored queued messages to input history.".into();
         }
         // The take emptied the branch's queue, so its lines go at once.

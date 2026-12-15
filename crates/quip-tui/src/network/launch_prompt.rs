@@ -1,7 +1,7 @@
 //! The prompt a command line gives with `--continue`, `--session` or
 //! `--resume`, sent to the chat the launch opens once it is shown.
 
-use super::{OTHER_BRANCH_RUN, Update, Worker, prompt_pending};
+use super::{OTHER_BRANCH_RUN, PromptOrigin, Update, Worker, prompt_pending};
 use crate::TuiError;
 use quip_runtime::prompt::UserPrompt;
 use quip_types::{GoalStatusKind, Run, RunState, Session, SessionId};
@@ -69,7 +69,12 @@ impl Worker {
             return Ok(());
         }
         let expanded = match self
-            .expand_template(session.id, session.active_branch, &prompt, false)
+            .expand_template(
+                session.id,
+                session.active_branch,
+                &prompt,
+                PromptOrigin::Launch,
+            )
             .await
         {
             Ok(expanded) => expanded,

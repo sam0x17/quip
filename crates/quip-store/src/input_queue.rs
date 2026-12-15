@@ -523,6 +523,44 @@ pub(super) fn take_one(
     Ok(CommandResult::TakenInputs(vec![input]))
 }
 
+/// Escape can restore only the queue of the ordinary turn it paused.
+/// The pause receipt carries the original lease. Cleanup can fence that
+/// lease once before the take, but any further resume invalidates it.
+pub(super) fn take_paused(
+    c: &Connection,
+    session_id: SessionId,
+    branch: BranchId,
+    lease: RunLease,
+    max_bytes: usize,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let chat = commands::writable_session(c, session_id)?;
+    let run = commands::live_run(c, session_id)?;
+    let paused = run.is_some_and(|run| {
+        run.id == lease.run_id
+            && run.branch_id == branch
+            && run.pause_requested
+            && match run.state {
+                RunState::Running | RunState::Waiting => run.epoch == lease.epoch,
+                RunState::Paused | RunState::Blocked | RunState::Interrupted => {
+                    lease.epoch.checked_add(1) == Some(run.epoch)
+                }
+                RunState::Cancelled | RunState::Completed => false,
+            }
+    });
+    if chat.active_branch != branch || !paused {
+        return Err(StoreError::Conflict("the paused turn has changed".into()));
+    }
+    if chat.parent_id.is_some()
+        || goals::has_active_goal(c, session_id)?
+        || supersede::goal_run(c, lease.run_id)?.is_some()
+        || agents::answer_keeps_queue(c, lease)?
+    {
+        return Ok(CommandResult::TakenInputs(Vec::new()));
+    }
+    take(c, session_id, branch, max_bytes, now)
+}
+
 pub(super) fn take(
     c: &Connection,
     session: SessionId,
@@ -1004,6 +1042,74 @@ mod tests {
             Err(StoreError::Conflict(_))
         ));
         assert_eq!(chat.queued(), ["steer"]);
+    }
+
+    #[test]
+    fn a_pause_take_requires_the_exact_attempt_and_replays_only_its_receipt() {
+        let mut chat = Running::new();
+        let (session_id, branch_id, lease) = (chat.session_id, chat.branch_id, chat.lease);
+        let take = |lease| {
+            CommandRequest::new(Command::TakePausedInputs {
+                session_id,
+                branch_id,
+                lease,
+                max_bytes: 8,
+            })
+        };
+        let input = chat.queue(QueuedInputKind::Steering, "first");
+        assert!(matches!(
+            chat.store.execute(&take(lease), 4),
+            Err(StoreError::Conflict(_))
+        ));
+        chat.store
+            .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 5)
+            .unwrap();
+        for stale in [
+            RunLease {
+                run_id: RunId::new(),
+                ..lease
+            },
+            RunLease {
+                epoch: lease.epoch + 1,
+                ..lease
+            },
+        ] {
+            assert!(matches!(
+                chat.store.execute(&take(stale), 6),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        assert_eq!(chat.queued(), ["first"]);
+        let request = take(lease);
+        let receipt = chat.store.execute(&request, 7).unwrap();
+        assert!(
+            matches!(&receipt.result, CommandResult::TakenInputs(items) if items.len() == 1 && items[0].id == input)
+        );
+        let InputAdvance::Finished(paused) = chat.store.advance_input(lease, true, 8).unwrap()
+        else {
+            panic!("expected the turn to pause");
+        };
+        let resume = CommandRequest::new(Command::ResumeRun {
+            run_id: paused.id,
+            expected_epoch: paused.epoch,
+        });
+        let CommandResult::Run(resumed) = chat.store.execute(&resume, 9).unwrap().result else {
+            panic!("expected the turn to resume");
+        };
+        chat.lease = resumed.lease();
+        chat.queue(QueuedInputKind::FollowUp, "second");
+        chat.store
+            .execute(
+                &CommandRequest::new(Command::RequestRunPause { lease: chat.lease }),
+                10,
+            )
+            .unwrap();
+        assert_eq!(chat.store.execute(&request, 11).unwrap(), receipt);
+        assert!(matches!(
+            chat.store.execute(&take(lease), 12),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(chat.queued(), ["second"]);
     }
 
     #[test]

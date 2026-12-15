@@ -340,7 +340,7 @@ async fn queued_draft_reuses_frozen_body_and_blobs_and_retries_the_exact_turn() 
                 } else {
                     vec![Attachment::stored(file.item)]
                 },
-                from_queue: Some(draft),
+                from_queue: Some(QueuedText::Borrowed(draft)),
                 supersede: Some(lease),
             })
             .await
@@ -403,7 +403,7 @@ async fn queued_draft_that_disappeared_or_changed_never_starts_a_turn() {
                 branch: branch.clone(),
                 text: "keep edits".into(),
                 attachments,
-                from_queue: Some(draft),
+                from_queue: Some(QueuedText::Borrowed(draft)),
                 supersede: None,
             })
             .await

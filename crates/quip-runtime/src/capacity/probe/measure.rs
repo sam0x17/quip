@@ -466,6 +466,11 @@ pub trait MeasureRecorder: Send {
     /// The running probe engine, or none, written to `probe-run.json`
     /// before the measurement goes on.
     fn engine(&mut self, engine: Option<ProbeEngine>) -> std::io::Result<()>;
+    /// A time estimate may not by itself shrink a matching measurement,
+    /// explicit pin or hardware default. The current memory limit still applies.
+    fn mac_context_floor(&self, _instances: u32) -> u64 {
+        0
+    }
     /// A recent ordinary validation worth repeating at the chosen count.
     /// This only selects a request. The new answer must pass every check.
     fn mac_recheck(&self, _instances: u32) -> Option<u64> {

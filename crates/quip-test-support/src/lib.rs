@@ -26,7 +26,7 @@ pub mod pty;
 pub mod pty_exec;
 pub mod rpc_fixture;
 pub mod script;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod small_volume;
 pub mod sse;
 #[cfg(feature = "store")]

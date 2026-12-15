@@ -1084,10 +1084,11 @@ async fn start_probe(
     }
 }
 
-/// How long the probe after a settings change stops the model on the
-/// backend `settings` run: a context-only probe and a full one take about
-/// as long.
+/// Estimate for a measurement after a settings change.
 fn probe_duration(settings: &Settings) -> String {
+    if settings.capacity.plan.is_some() && probe_scope(settings) == CapacityScope::Full {
+        return "up to 45 minutes each for capacity and concurrency".into();
+    }
     quip_runtime::capacity::plan::probe_duration(match settings.execution {
         ExecutionSettings::ManagedLlamaCpp(_) => "llama.cpp",
         _ => "omlx",
@@ -3290,7 +3291,10 @@ url = "https://example.invalid/mcp"
         );
         assert_eq!((rows.recommended, rows.measured), (2, 1));
         assert_eq!(rows.fallback_tokens, 262_144);
-        assert_eq!(rows.probe_duration, "up to 45 minutes with retries");
+        assert_eq!(
+            rows.probe_duration,
+            "about 8 minutes, 15-minute measurement limit including retries"
+        );
 
         // The heuristic RAM limit is the hard upper bound.
         let capped = report_rows(
@@ -3495,7 +3499,10 @@ url = "https://example.invalid/mcp"
         let (resident, offloaded) =
             probed_both_modes(&paths, quip_runtime::capacity::CANDIDATE_LIFETIME_MS + 1);
         let choices = memory_choices(&resident, &paths).unwrap();
-        assert_eq!(choices.probe_duration, "up to 45 minutes with retries");
+        assert_eq!(
+            choices.probe_duration,
+            "about 8 minutes, 15-minute measurement limit including retries"
+        );
         assert_eq!(
             rows(choices),
             [
@@ -3807,6 +3814,19 @@ url = "https://example.invalid/mcp"
             execution: ExecutionSettings::ManagedOmlx(managed),
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn a_saved_rows_plan_allows_for_both_measurements() {
+        let mut settings = omlx_settings(None);
+        assert_eq!(probe_duration(&settings), mac());
+        settings.capacity.plan = Some(quip_runtime::capacity::elastic::CapacityPlanSettings::rows(
+            2, 32_768,
+        ));
+        assert_eq!(
+            probe_duration(&settings),
+            "up to 45 minutes each for capacity and concurrency"
+        );
     }
 
     /// Serve the daemon `identity` and record the probe it was asked for.

@@ -826,3 +826,41 @@ fn a_resumed_split_takes_only_points_that_name_their_gpu() {
     let one = LinuxSearch::resume(linux_inputs(), &[point(Some(0), 1)]);
     assert!(one.points().is_empty());
 }
+
+#[test]
+fn the_time_target_only_lowers_the_first_prediction_and_never_skips_a_validation() {
+    let mut search = MacSearch::new(mac_inputs());
+    let prediction = search.predicted();
+    search.schedule(410_000, 262_144);
+    assert_eq!(search.predicted(), prediction);
+    assert_eq!(search.candidate(), Some(409_600));
+    assert!(search.validated().is_none());
+    search.record(
+        MacValidation::Passed {
+            peak_bytes: Some(70 * GIB),
+        },
+        |_| true,
+    );
+    assert_eq!(search.candidate(), None);
+    assert!(search.result().limited_by.contains("time target"));
+
+    for (floor, expected) in [
+        (0, 135_168),
+        (262_144, 262_144),
+        (262_145, 266_240),
+        (u64::MAX, prediction),
+    ] {
+        let mut search = MacSearch::new(mac_inputs());
+        search.schedule(0, floor);
+        assert_eq!(search.candidate(), Some(expected));
+    }
+
+    let mut retry = MacSearch::new(mac_inputs());
+    retry.schedule(410_000, 262_144);
+    retry.record(MacValidation::ContractAbort, |_| false);
+    assert_eq!(retry.candidate(), Some(step_down(409_600)));
+    retry.record(MacValidation::Passed { peak_bytes: None }, |_| true);
+    let result = retry.result();
+    assert!(result.limited_by.contains("resource contract"));
+    assert_eq!(result.context_tokens, step_down(409_600));
+}

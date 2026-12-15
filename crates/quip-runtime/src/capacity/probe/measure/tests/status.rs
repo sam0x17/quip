@@ -104,7 +104,9 @@ async fn cancelling_during_prompt_processing_clears_the_estimate_before_shutdown
 async fn streaming_status(reply: bool) {
     let (_root, state) = state();
     let instances = InstancePolicy::Pinned(1);
-    let request = request("live-probe", mac_target(instances, None));
+    let mut target = mac_target(instances, None);
+    target.fallback = 262_144;
+    let request = request("live-probe", target);
     let mut controller = ProbeController::new(&state, Production::default());
     let mut updates = controller.progress();
     let handle = ProbeHandle::for_test(&request, controller.progress());
@@ -226,10 +228,11 @@ async fn two_reserve_misses_shorten_the_remaining_probe_forecast() {
         prefill: 1_400.0,
         ..MacScript::default()
     };
-    // Reproduce a long resident search with two full reserve misses.
+    // An explicit SSD comparison retains the extended clock. After
+    // both misses there is too little time left to compare.
     script.resident =
         script.budget() - script.unloaded - 1_003_520 * script.calibration_bytes_per_token;
-    let mut probe = mac_probe(script, instances, false);
+    let mut probe = mac_probe(script, instances, true);
     let run = probe_run(
         &state,
         Production::default(),
@@ -268,6 +271,7 @@ async fn only_the_first_pass_leaves_time_for_the_optional_ssd_check() {
         let instances = InstancePolicy::Pinned(1);
         let mut script = MacScript {
             abort_above: Some(520_000),
+            prefill: 1_500.0,
             ..MacScript::default()
         };
         script.resident =
@@ -296,10 +300,9 @@ async fn only_the_first_pass_leaves_time_for_the_optional_ssd_check() {
         estimates[1].seconds > estimates[0].seconds + 400,
         "{estimates:?}"
     );
-    assert_eq!(
-        estimates[0].with_retries_seconds, estimates[1].with_retries_seconds,
-        "{estimates:?}"
-    );
+    // Only the extended measurement can complete both retries.
+    assert_eq!(estimates[0].with_retries_seconds, estimates[0].seconds);
+    assert!(estimates[1].with_retries_seconds > estimates[1].seconds);
 }
 
 #[tokio::test]
@@ -328,7 +331,10 @@ async fn linux_clears_the_previous_forecast_before_stopping() {
 async fn live_speed_changes_ssd_cost_but_not_its_admission() {
     let (_root, state) = state();
     let instances = InstancePolicy::Pinned(1);
-    let mut script = MacScript::default();
+    let mut script = MacScript {
+        prefill: 1_500.0,
+        ..MacScript::default()
+    };
     script.resident =
         script.budget() - script.unloaded - 655_360 * script.calibration_bytes_per_token;
     let mut probe = mac_probe(script, instances, true);

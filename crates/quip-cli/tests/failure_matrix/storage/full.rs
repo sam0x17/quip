@@ -1,4 +1,4 @@
-//! Force SQLite to grow its WAL while the containing tmpfs has no free blocks.
+//! Force SQLite to grow its WAL while the containing volume has no free blocks.
 
 use super::super::{
     DEFAULT, ProcessDaemon, QUIP, RuntimeDirs, cli, history,

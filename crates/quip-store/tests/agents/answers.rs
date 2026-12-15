@@ -1944,11 +1944,7 @@ fn an_answer_run_counts_its_requests_across_restarts() {
     assert_eq!(resumed.answer.unwrap().requests, 3);
 }
 
-/// What the user types while a paused root answers mail waits, like input
-/// to any paused chat, until the user resumes the chat: the answer run
-/// answers its mail and the chat stays paused.
-#[test]
-fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
+fn root_answer_with_steering() -> (Fixture, RunLease, MailSequence) {
     let mut fixture = Fixture::new();
     let (root, branch) = (fixture.root, fixture.branch);
     let (child, _, actor) = running(&mut fixture);
@@ -1995,11 +1991,91 @@ fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
             11,
         )
         .unwrap();
+    (fixture, lease, question.item.sequence)
+}
+
+/// A paused root lends its run ID to an answer. Its queue must survive
+/// both immediate and delayed pause receipts, even across an answer restart.
+#[test]
+fn escape_preserves_a_borrowed_turns_queue_through_answer_settlement() {
+    for restart in [false, true] {
+        let (mut fixture, mut lease, _) = root_answer_with_steering();
+        let (session_id, branch_id) = (fixture.root, fixture.branch);
+        if restart {
+            run_state(&mut fixture, lease, RunState::Interrupted);
+            let AgentClaim::Started(answer) = fixture
+                .store
+                .try_claim_agent_turn_with(session_id, "fixture-qwen", PausedRootMail::OneTurn, 12)
+                .unwrap()
+            else {
+                panic!("expected the answer to resume");
+            };
+            lease = answer.run.lease();
+            assert_eq!(answer.answer.unwrap().epoch, Some(lease.epoch));
+        }
+        let take = |lease| {
+            CommandRequest::new(Command::TakePausedInputs {
+                session_id,
+                branch_id,
+                lease,
+                max_bytes: 1024,
+            })
+        };
+        let pause = |lease| CommandRequest::new(Command::RequestRunPause { lease });
+        fixture.store.execute(&pause(lease), 13).unwrap();
+        let held = |store: &mut Store, now| {
+            let receipt = store.execute(&take(lease), now).unwrap();
+            assert_eq!(receipt.result, CommandResult::TakenInputs(Vec::new()));
+            assert_eq!(store.queued_inputs(session_id, branch_id).unwrap().len(), 1);
+        };
+        held(&mut fixture.store, 14);
+        run_state(&mut fixture, lease, RunState::Paused);
+        let ended = end_stopped(&mut fixture, lease.run_id, 15);
+        assert!(fixture.store.answer_run(lease.run_id).unwrap().is_none());
+        held(&mut fixture.store, 16);
+
+        // A later ordinary resume reuses the same ID. It can take its
+        // own queue. Explicit Alt+Up also remains available without resume.
+        let request = if restart {
+            CommandRequest::new(Command::TakeQueuedInputs {
+                session_id,
+                branch_id,
+                max_bytes: 1024,
+            })
+        } else {
+            let resume = CommandRequest::new(Command::ResumeRun {
+                run_id: ended.id,
+                expected_epoch: ended.epoch,
+            });
+            let CommandResult::Run(resumed) = fixture.store.execute(&resume, 17).unwrap().result
+            else {
+                panic!("expected the ordinary turn to resume");
+            };
+            fixture.store.execute(&pause(resumed.lease()), 18).unwrap();
+            assert!(matches!(
+                fixture.store.execute(&take(lease), 19),
+                Err(StoreError::Conflict(_))
+            ));
+            take(resumed.lease())
+        };
+        let receipt = fixture.store.execute(&request, 20).unwrap();
+        assert!(matches!(receipt.result, CommandResult::TakenInputs(items)
+            if items.len() == 1 && items[0].text == "Also check the tests."));
+    }
+}
+
+/// What the user types while a paused root answers mail waits, like input
+/// to any paused chat, until the user resumes the chat: the answer run
+/// answers its mail and the chat stays paused.
+#[test]
+fn input_typed_during_a_paused_roots_answer_run_waits_for_the_resume() {
+    let (mut fixture, lease, sequence) = root_answer_with_steering();
+    let (root, branch) = (fixture.root, fixture.branch);
     assert!(matches!(
         fixture.store.advance_input(lease, false, 12).unwrap(),
         InputAdvance::Empty
     ));
-    consume(&mut fixture, root, branch, lease, question.item.sequence);
+    consume(&mut fixture, root, branch, lease, sequence);
     let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 13).unwrap()
     else {
         panic!("expected the answer run to end");
@@ -2969,4 +3045,38 @@ fn a_new_turn_replaces_no_agent_turn_and_no_unfinished_answer_run() {
     run_state(&mut fixture, answer.run.lease(), RunState::Interrupted);
     let interrupted = fixture.store.get_run(root_lease.run_id).unwrap();
     assert!(replace(&mut fixture, &interrupted).contains("answering an agent's mail"));
+}
+
+#[test]
+fn only_the_scheduler_can_resume_an_interrupted_borrowed_answer() {
+    let (mut fixture, lease, _) = root_answer_with_steering();
+    run_state(&mut fixture, lease, RunState::Interrupted);
+    let stopped = fixture.store.get_run(lease.run_id).unwrap();
+    let request = CommandRequest::new(Command::ResumeRun {
+        run_id: stopped.id,
+        expected_epoch: stopped.epoch,
+    });
+    let result = fixture.store.execute(&request, 12);
+    assert!(
+        matches!(result, Err(StoreError::Conflict(ref message)) if message.contains("answer")),
+        "{result:?}"
+    );
+    assert_eq!(fixture.store.get_run(lease.run_id).unwrap(), stopped);
+    let AgentClaim::Started(answer) = fixture
+        .store
+        .try_claim_agent_turn_with(fixture.root, "fixture-qwen", PausedRootMail::OneTurn, 13)
+        .unwrap()
+    else {
+        panic!("expected the scheduler to recover the answer")
+    };
+    assert_eq!(answer.run.id, stopped.id);
+    assert_eq!(answer.answer.unwrap().epoch, Some(answer.run.epoch));
+    assert_eq!(
+        fixture
+            .store
+            .queued_inputs(fixture.root, fixture.branch)
+            .unwrap()
+            .len(),
+        1
+    );
 }

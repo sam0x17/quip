@@ -299,7 +299,7 @@ fn apply_with_waiting(
                         [session_id.to_string()],
                     )?;
                 }
-                agents::count_answer_request(c, lease.run_id)?;
+                agents::count_answer_request(c, *lease)?;
             }
             Ok(CommandResult::Node { node, branch })
         }
@@ -572,6 +572,12 @@ fn apply_with_waiting(
             branch_id,
             max_bytes,
         } => input_queue::take(c, *session_id, *branch_id, *max_bytes, now),
+        Command::TakePausedInputs {
+            session_id,
+            branch_id,
+            lease,
+            max_bytes,
+        } => input_queue::take_paused(c, *session_id, *branch_id, *lease, *max_bytes, now),
         Command::BeginGoalContinuation {
             id,
             goal_id,
@@ -629,6 +635,15 @@ fn apply_with_waiting(
             let chat = writable_session(c, run.session_id)?;
             agents::require_execution(c, run.session_id, run.branch_id)?;
             goals::require_settled_attempt(c, run.session_id)?;
+            // After restart a borrowed answer can be interrupted before
+            // the scheduler reclaims it. Only that claim restores the
+            // answer's permissions, request budget and return state.
+            if agents::answer_record(c, run.id)?.is_some() {
+                return Err(StoreError::Conflict(
+                    "Quip is recovering an agent answer in this chat. Try again when it finishes."
+                        .into(),
+                ));
+            }
             // A cancelled goal may retain a stopped turn until a tool exits.
             // Settling that tool does not authorize the remaining calls.
             if goals::cancelled_run(c, &run)? {

@@ -1050,7 +1050,7 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
         && view.managed()
         && view.auto_probe.notifies()
     {
-        detail.push_str(" Run `quip probe` to measure the largest context this host holds.");
+        detail.push_str(" The optional `quip probe` command tests a stable context size.");
         if view.auto_probe == quip_types::AutoProbe::Idle {
             detail.push_str(&format!(" {AUTO_PROBE_IDLE_NOTE}"));
         }
@@ -1721,7 +1721,7 @@ mod tests {
     }
 
     const CHOOSE: &str = " Chats can choose a lower ceiling in /model.";
-    const PROBE: &str = " Run `quip probe` to measure the largest context this host holds.";
+    const PROBE: &str = " The optional `quip probe` command tests a stable context size.";
 
     /// The capacity check names the ceiling and where it comes from for
     /// each receipt state: a measurement, a stale one with the changed

@@ -457,12 +457,12 @@ fn claim(
                     && run.branch_id == chat.active_branch =>
             {
                 require_model(agent.as_ref(), model)?;
-                // The restart may have cut a model request short: it counts.
-                answers::count_answer_request(c, run.id)?;
-                let Some(recorded) = recorded_turn(c, run.id)? else {
-                    return Ok(AgentClaim::Idle);
-                };
                 let run = answers::resume_stopped(c, run, now)?;
+                // The restart may have cut a model request short: it counts.
+                answers::count_answer_request(c, run.lease())?;
+                let recorded = recorded_turn(c, run.id)?.ok_or_else(|| {
+                    StoreError::Corrupt("the resumed answer run has no record".into())
+                })?;
                 Ok(AgentClaim::Started(Box::new(AgentTurnClaim {
                     run,
                     agent,
@@ -617,21 +617,14 @@ fn answer(
         return Ok(AgentClaim::Idle);
     }
     require_model(agent.as_ref(), model)?;
-    let record = AnswerRun {
-        chain,
-        tools: AnswerTools::ReadAndMail,
-        requests: 0,
-        resumed: resumable.as_ref().map(|run| RunReturn {
-            state: run.state,
-            reason: run.reason.clone(),
-            pause_reason: run.pause_reason.clone(),
-            pause_requested: run.pause_requested,
-            final_response: run.final_response,
-            model_retry: run.model_retry.clone(),
-        }),
-        after: branch(c, chat.active_branch)?.head,
-        busy,
-    };
+    let resumed = resumable.as_ref().map(|run| RunReturn {
+        state: run.state,
+        reason: run.reason.clone(),
+        pause_reason: run.pause_reason.clone(),
+        pause_requested: run.pause_requested,
+        final_response: run.final_response,
+        model_retry: run.model_retry.clone(),
+    });
     let trigger = AgentTurnTrigger::Mailbox {
         sequence,
         mail: Some(mail),
@@ -639,6 +632,15 @@ fn answer(
     let run = match resumable {
         Some(run) => answers::resume_stopped(c, run, now)?,
         None => commands::begin_answer_run(c, RunId::new(), id, chat.active_branch, now)?,
+    };
+    let record = AnswerRun {
+        epoch: Some(run.epoch),
+        chain,
+        tools: AnswerTools::ReadAndMail,
+        requests: 0,
+        resumed,
+        after: branch(c, chat.active_branch)?.head,
+        busy,
     };
     c.execute(
         "INSERT INTO agent_turns(run_id, session_id, cause, settled, kind, mail_started, wake, started_at, responded)

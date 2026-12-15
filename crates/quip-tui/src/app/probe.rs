@@ -562,7 +562,7 @@ impl Probe {
         let estimate = match status.backend {
             EngineBackend::LlamaCpp if current.gpus.len() > 1 => "about 5 min",
             EngineBackend::LlamaCpp => "about 2 min",
-            _ => "up to 45 min",
+            _ => "about 8 min",
         };
         let tokens = grouped(current.context_tokens);
         self.banner = Some(match provisional(current) {
@@ -815,20 +815,55 @@ impl Modal {
                         muted,
                     );
                 } else {
-                    let gpus = status
-                        .and_then(|status| status.current.as_ref())
-                        .map_or(&[][..], |current| current.gpus.as_slice());
-                    push_text(
-                        &mut rows,
-                        &format!(
-                            "Measures the largest context this host holds and, while the \
-                             instance count is automatic, how many instances fit. {}.",
-                            capitalized(duration(backend, gpus.len()))
-                        ),
-                        " ",
-                        width,
-                        muted,
-                    );
+                    let current = status.and_then(|status| status.current.as_ref());
+                    let gpus = current.map_or(&[][..], |current| current.gpus.as_slice());
+                    if backend == EngineBackend::Omlx {
+                        let compare_ssd = self.include_offload
+                            && current.and_then(CapacitySummary::memory_mode)
+                                != Some(MemoryMode::SsdPle);
+                        for line in [
+                            "Checks the context size and, if automatic, how many instances fit.",
+                            if compare_ssd {
+                                "The SSD comparison has a 45-minute measurement limit \
+                                 including retries."
+                            } else {
+                                "About 8 minutes, with a 15-minute measurement limit \
+                                 including retries."
+                            },
+                            "Allow extra time for running work to finish and for model shutdown \
+                             and restart.",
+                        ] {
+                            push_text(&mut rows, line, " ", width, muted);
+                        }
+                        // The daemon resolves the saved plan when it starts
+                        // the probe. The status response omits that setting.
+                        if self.scope == CapacityScope::Full
+                            && !self.dry_run
+                            && !self.include_offload
+                            && current.and_then(CapacitySummary::memory_mode)
+                                != Some(MemoryMode::SsdPle)
+                        {
+                            push_text(
+                                &mut rows,
+                                "With capacity.plan, allow up to 45 minutes each for capacity and concurrency instead.",
+                                " ",
+                                width,
+                                muted,
+                            );
+                        }
+                    } else {
+                        push_text(
+                            &mut rows,
+                            &format!(
+                                "Measures the largest context this host holds and, while the \
+                                 instance count is automatic, how many instances fit. {}.",
+                                linux_duration(gpus.len())
+                            ),
+                            " ",
+                            width,
+                            muted,
+                        );
+                    }
                     if gpus.len() > 1 {
                         push_text(
                             &mut rows,
@@ -1224,15 +1259,11 @@ fn joined(labels: &[String]) -> String {
 }
 
 /// Match the daemon's plan. A standalone terminal does not link the server.
-fn duration(backend: EngineBackend, gpus: usize) -> &'static str {
-    match backend {
-        EngineBackend::LlamaCpp if gpus > 1 => {
-            "about 5 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
-        }
-        EngineBackend::LlamaCpp => {
-            "about 2 minutes, 80 seconds more if the weights are read from disk, at most 20 minutes"
-        }
-        _ => "up to 45 minutes with retries",
+fn linux_duration(gpus: usize) -> &'static str {
+    if gpus > 1 {
+        "About 5 minutes, 80 seconds more if the weights are read from disk, at most 40 minutes"
+    } else {
+        "About 2 minutes, 80 seconds more if the weights are read from disk, at most 20 minutes"
     }
 }
 

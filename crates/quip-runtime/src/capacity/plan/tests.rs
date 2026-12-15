@@ -594,6 +594,10 @@ fn a_probe_split_across_several_gpus_says_it_takes_longer() {
         probe_duration_on("llama.cpp", 1),
         probe_duration("llama.cpp")
     );
+    assert_eq!(
+        probe_duration("omlx"),
+        "about 8 minutes, 15-minute measurement limit including retries"
+    );
     assert_eq!(probe_duration_on("omlx", 2), probe_duration("omlx"));
 }
 
@@ -1161,10 +1165,34 @@ fn mac_external_and_unsupported_plans() {
         "Fallback without a matching receipt: 262,144 tokens, which sets this profile's \
          ceiling until a probe measures it.\n"
     ));
-    assert_eq!(plan.duration.worst_seconds, 45 * 60);
+    assert_eq!(plan.duration.worst_seconds, 900);
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json["duration"]["expected_seconds"], 480);
+    assert_eq!(json["duration"]["worst_seconds"], 900);
     assert!(text.contains(
-        "Duration: a probe stops the model for up to 45 minutes with retries; --plan stops nothing\n"
+        "Duration: about 8 minutes, 15-minute measurement limit including retries. Allow extra \
+         time for running work to finish and for model shutdown and restart. --plan stops nothing.\n"
     ));
+    assert!(text.contains("The probe may test a smaller context than predicted"));
+    assert!(!text.contains("45 minutes"));
+
+    let mut parallel = Settings {
+        execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new("/opt/python".into())),
+        ..Settings::default()
+    };
+    parallel.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
+        4, 131_072,
+    ));
+    let plan = build(&parallel, &mac_facts, &gpus, directory.path());
+    assert!(
+        plan.render()
+            .contains("45 minutes each for capacity and concurrent requests")
+    );
+
+    assert!(!plan.render().contains("15-minute measurement limit"));
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json["duration"]["expected_seconds"], 2 * 20 * 60);
+    assert_eq!(json["duration"]["worst_seconds"], 2 * 45 * 60);
 
     // A pinned count is what runs.
     let mut managed = ManagedOmlxSettings::new("/opt/python".into());

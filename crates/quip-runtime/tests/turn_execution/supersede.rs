@@ -137,7 +137,8 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
     let taken = command(
         ask(
             &mut client,
-            ClientAction::Execute(Box::new(CommandRequest::new(Command::TakeQueuedInputs {
+            ClientAction::Execute(Box::new(CommandRequest::new(Command::TakePausedInputs {
+                lease: run.lease(),
                 session_id: session.id,
                 branch_id: session.active_branch,
                 max_bytes: 4096,
