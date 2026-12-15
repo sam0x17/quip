@@ -3,6 +3,7 @@
 //! committed, and the daemon's own environment is never used instead.
 
 use super::*;
+use quip_test_support::mcp::CallBehavior;
 
 fn snapshot_path(fixture: &Fixture, session: &Session) -> PathBuf {
     fixture
@@ -313,45 +314,6 @@ async fn a_goal_blocks_on_its_missing_directory_or_snapshot_by_dependency() {
 
 const NOTE: &str = "mcp__notes__write_note";
 
-// Records the label in its environment at each call and its process ID at
-// each start, in its working directory.
-const LABEL_SERVER: &str = r#"
-printf '%s\n' "$$" >> process-ids
-while IFS= read -r line; do
-    field=${line#*\"id\":}
-    id=${field%%[!0-9]*}
-    case "$line" in
-      *'"method":"initialize"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
-      *'"method":"tools/list"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
-      *'"method":"tools/call"'*)
-        printf '%s\n' "$QUIP_MCP_LABEL" >> notes-calls
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"noted"}]}}\n' "$id";;
-    esac
-done
-"#;
-
-fn configure_label_server(fixture: &Fixture) {
-    use quip_runtime::{Settings, SettingsStore, settings::McpServerSettings};
-    let mut settings = Settings::default();
-    settings.mcp.servers.insert(
-        "notes".into(),
-        McpServerSettings::Stdio {
-            enabled: true,
-            executable: "/bin/sh".into(),
-            args: vec!["-c".into(), LABEL_SERVER.into()],
-            cwd: fixture.cwd.clone(),
-            inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
-            connection_scope: Default::default(),
-        },
-    );
-    SettingsStore::open(&fixture.paths.config)
-        .unwrap()
-        .initialize(settings)
-        .unwrap();
-}
-
 fn labelled(label: &str) -> Vec<(OsString, OsString)> {
     vec![
         ("SHELL".into(), "/bin/sh".into()),
@@ -450,7 +412,7 @@ fn begin(session: &Session, revision: Revision) -> ClientAction {
 #[tokio::test]
 async fn a_refresh_during_a_turn_applies_from_the_next_turn_and_reconnects_mcp() {
     let fixture = Fixture::new();
-    configure_label_server(&fixture);
+    super::mcp::initialize_with(&fixture, CallBehavior::Text("noted".into()));
     let (provider, endpoint) = listener().await;
     let (asked, asked_ready) = oneshot::channel();
     let (refreshed, refreshed_ready) = oneshot::channel();
@@ -483,8 +445,8 @@ async fn a_refresh_during_a_turn_applies_from_the_next_turn_and_reconnects_mcp()
     refreshed.send(()).unwrap();
     let finished = finished_run(&mut client, run.id).await;
     assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
-    let calls = || fs::read_to_string(fixture.cwd.join("notes-calls")).unwrap();
-    assert_eq!(calls(), "before\nbefore\n");
+    let calls = || super::mcp::notes_calls(&fixture);
+    assert_eq!(calls(), ["write_note before", "write_note before"]);
 
     // The next turn uses the new one, and its MCP server is started again
     // with it.
@@ -495,9 +457,11 @@ async fn a_refresh_during_a_turn_applies_from_the_next_turn_and_reconnects_mcp()
         RunState::Completed
     );
     provider.finish().await;
-    assert_eq!(calls(), "before\nbefore\nafter\n");
-    let ids = fs::read_to_string(fixture.cwd.join("process-ids")).unwrap();
-    let ids: Vec<_> = ids.lines().collect();
+    assert_eq!(
+        calls(),
+        ["write_note before", "write_note before", "write_note after"]
+    );
+    let ids = super::mcp::pids(&fixture);
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
 

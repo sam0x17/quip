@@ -22,6 +22,8 @@ use tokio::{
 
 #[path = "turn_execution/agents.rs"]
 mod agents;
+#[path = "failure_matrix/backend.rs"]
+mod backend_failures;
 #[path = "turn_execution/browser.rs"]
 mod browser;
 #[path = "turn_execution/builtin_skills.rs"]
@@ -56,6 +58,8 @@ mod mcp;
 mod mcp_host;
 #[path = "turn_execution/measured.rs"]
 mod measured;
+#[path = "failure_matrix/memory.rs"]
+mod memory_failures;
 #[path = "turn_execution/permission_goals.rs"]
 mod permission_goals;
 #[path = "turn_execution/permission_notes.rs"]

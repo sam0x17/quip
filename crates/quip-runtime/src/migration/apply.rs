@@ -79,6 +79,7 @@ impl LegacySource {
         let paths = import_destination(paths, &runtime, &self.config)?
             .ok_or(SessionImportError::OverlappingSource)?;
         let guard = StateGuard::acquire(&paths)?;
+        crate::environment_purge::check_journal_start(&guard.paths)?;
         let mut store = Store::open(guard.paths.database())?;
         let blobs = BlobStore::open(guard.paths.state.join("blobs"))?;
         import_captured(
@@ -277,6 +278,7 @@ pub(crate) fn prepare_legacy_file(
 
 pub(super) fn open_existing(guard: &StateGuard) -> Result<Store, SessionImportError> {
     let path = guard.paths.database();
+    crate::environment_purge::check_journal_start(&guard.paths)?;
     fs::symlink_metadata(&path)?;
     Ok(Store::open(path)?)
 }

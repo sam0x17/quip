@@ -113,6 +113,35 @@ fn shows_its_block(node: &ConversationNode, run: RunId) -> bool {
 }
 
 impl App {
+    /// A killed daemon may have streamed words that never reached the journal.
+    /// Keep the visible text only on this terminal. Never turn provisional
+    /// reasoning or a proposed tool call into a saved assistant message.
+    pub(super) fn observe_interruption(&mut self, next: Option<&Run>) {
+        let (Some(previous), Some(run), Some(preview)) =
+            (self.run.as_ref(), next, self.preview.as_ref())
+        else {
+            return;
+        };
+        if run.state != RunState::Interrupted
+            || run.reason.as_deref() != Some("daemon_interrupted")
+            || preview.lease != previous.lease()
+            || run.id != previous.id
+            || run.branch_id != previous.branch_id
+            || previous.epoch.checked_add(1) != Some(run.epoch)
+            || preview.phase != TurnPhase::Generating
+            || self.older
+            || self.preview_head != self.transcript.latest_id()
+        {
+            return;
+        }
+        if !preview.text.trim().is_empty() {
+            self.transcript.add_notice(preview.text.clone(), false);
+        }
+        self.transcript.add_error(
+            "Error: Reply interrupted by a daemon restart. The preview was not saved.".into(),
+        );
+    }
+
     /// The upstream `RetryStatusIndicator` text while the attached run backs
     /// off, until its delay has passed and the dock shows `Working`.
     pub(super) fn retry_progress(&self) -> Option<String> {
@@ -753,6 +782,78 @@ mod tests {
             settings_keys: None,
             prefill: None,
             wait: None,
+        }
+    }
+
+    fn restarted(run: &Run) -> Run {
+        Run {
+            state: RunState::Interrupted,
+            epoch: run.epoch + 1,
+            reason: Some("daemon_interrupted".into()),
+            ..run.clone()
+        }
+    }
+
+    #[test]
+    fn restart_keeps_only_visible_words_once_and_out_of_history() {
+        let mut app = attached();
+        let run = running(&app);
+        let prompt = user_prompt(&app, "Answer it");
+        history(&mut app, std::slice::from_ref(&prompt));
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Preview(TurnPreview {
+            thinking: "private thoughts".into(),
+            tools: vec![quip_types::PreviewToolCall {
+                index: 0,
+                call_id: "call-1".into(),
+                name: "bash".into(),
+                arguments: "private arguments".into(),
+                arguments_offset: 0,
+            }],
+            ..streamed(&run, "Only this partial")
+        }));
+        for _ in 0..2 {
+            app.update(Update::Run(Some(restarted(&run))));
+            history(&mut app, std::slice::from_ref(&prompt));
+        }
+        let screen = rows(&mut app).join("\n");
+        assert_eq!(screen.matches("Only this partial").count(), 1, "{screen}");
+        assert_eq!(screen.matches("Error: Reply interrupted").count(), 1);
+        assert!(!screen.contains("private"));
+        assert!(app.preview.is_none());
+        assert_eq!(app.nodes, [prompt]);
+    }
+
+    #[test]
+    fn restart_does_not_restore_a_stale_stream() {
+        for case in ["history", "lease", "run", "branch", "phase", "reason"] {
+            let mut app = attached();
+            let run = running(&app);
+            let prompt = user_prompt(&app, "Question");
+            history(&mut app, std::slice::from_ref(&prompt));
+            app.update(Update::Run(Some(run.clone())));
+            let mut preview = streamed(&run, "Stale answer");
+            if case == "phase" {
+                preview.phase = TurnPhase::ExecutingTool;
+            }
+            app.update(Update::Preview(preview));
+            let mut stop = restarted(&run);
+            match case {
+                "history" => {
+                    let later = user_prompt(&app, "Subsequent message");
+                    history(&mut app, &[prompt, later]);
+                }
+                "lease" => stop.epoch += 1,
+                "run" => stop.id = RunId::new(),
+                "branch" => stop.branch_id = quip_types::BranchId::new(),
+                "phase" => {}
+                "reason" => stop.reason = None,
+                _ => unreachable!(),
+            }
+            app.update(Update::Run(Some(stop)));
+            let screen = rows(&mut app).join("\n");
+            assert!(!screen.contains("Stale answer"), "{case}: {screen}");
+            assert!(!screen.contains("Reply interrupted"), "{case}: {screen}");
         }
     }
 

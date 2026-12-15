@@ -143,6 +143,7 @@ impl ServiceManager {
                 "manager process is live but daemon identity is unavailable".into(),
             ));
         }
+        self.check_journal_start()?;
         // Drained retries can reach this point with the candidate already
         // enabled after a failed start. A live, ready daemon returned above.
         if keep_enabled {

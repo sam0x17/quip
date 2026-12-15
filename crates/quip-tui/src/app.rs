@@ -597,6 +597,8 @@ struct App {
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// Only a preview still ahead of the same history can be an unsaved reply.
+    preview_head: Option<NodeId>,
     /// The provider notices already shown for a run attempt (CP §3.4).
     preview_notices: (Option<RunLease>, Vec<String>),
     /// Why the run's model dispatch waits for the GPU.
@@ -792,6 +794,7 @@ impl Default for App {
             agent: None,
             mailbox: None,
             preview: None,
+            preview_head: None,
             preview_notices: (None, Vec::new()),
             gpu_wait: None,
             wait_seen: connection::WaitSeen::default(),
@@ -1693,6 +1696,7 @@ impl App {
                 self.patches.resend();
             }
             Update::Run(run) => {
+                self.observe_interruption(run.as_ref());
                 self.observe_retry_end(run.as_ref());
                 self.permissions_after_run(run.as_ref());
                 if run
@@ -1742,6 +1746,7 @@ impl App {
                 self.run_notices(preview.lease, &preview.notices);
                 if running {
                     self.note_wait(&preview);
+                    self.preview_head = self.transcript.latest_id();
                     self.preview = Some(preview);
                 }
             }
@@ -4624,6 +4629,20 @@ mod tests {
             assert_eq!(app.status.contains("/reconcile"), !ephemeral);
             assert!(app.status.contains("/run-resume"));
             assert_eq!(app.editor.text(), "new task");
+            if !ephemeral {
+                app.goal = Some(GoalCard {
+                    id: Some(GoalId::new()),
+                    status: GoalStatusKind::Blocked,
+                    objective: "Held while chatting".into(),
+                    blocked_on: None,
+                });
+                assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+                assert!(rx.try_recv().is_err());
+                assert!(app.status.contains("/reconcile"));
+                assert!(app.status.contains("/run-resume"), "{}", app.status);
+                assert_eq!(app.editor.text(), "new task");
+                app.goal = None;
+            }
             for other in [
                 ToolSummary {
                     run_id: Some(RunId::new()),

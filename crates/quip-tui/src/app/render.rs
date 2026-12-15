@@ -1094,6 +1094,26 @@ impl App {
         {
             cwd.push_str(&format!(" • {}", session.name));
         }
+        if self.live_goal().is_none()
+            && let Some(run) = &self.run
+        {
+            match run.state {
+                RunState::Interrupted | RunState::Blocked => {
+                    let hint = if run.state == RunState::Interrupted {
+                        "interrupted · /run-resume"
+                    } else {
+                        "blocked · /run-resume"
+                    };
+                    let available = width.saturating_sub(hint.width() + 3);
+                    cwd = if available >= 4 {
+                        format!("{} • {hint}", truncate(&cwd, available, "…"))
+                    } else {
+                        hint.to_owned()
+                    };
+                }
+                _ => {}
+            }
+        }
         if let Some(goal) = &self.goal {
             let mut caption = format!("goal {}", card_status(goal));
             if jobs && !self.dialog_open() && self.search.is_none() {
@@ -1107,7 +1127,16 @@ impl App {
                     quip_types::GoalStatusKind::Paused | quip_types::GoalStatusKind::Blocked
                         if !self.is_working() && self.started_goal.is_none() =>
                     {
-                        if goal.id.is_some()
+                        if self.run.as_ref().is_some_and(|run| {
+                            matches!(
+                                run.state,
+                                RunState::Paused | RunState::Blocked | RunState::Interrupted
+                            )
+                        }) {
+                            // The goal card alone cannot tell us whether the
+                            // stopped turn belongs to this goal.
+                            caption.push_str(" · /run-resume");
+                        } else if goal.id.is_some()
                             && self.agent.is_none()
                             && self
                                 .session
@@ -2192,6 +2221,11 @@ mod goal_footer_tests {
             app.run = Some(running(&app));
             let line = app.footer_with_jobs(80, true)[0].to_string();
             assert!(!line.contains(&queue) && !line.contains("/goal resume"));
+            app.run.as_mut().unwrap().state = RunState::Blocked;
+            let line = app.footer_with_jobs(80, true)[0].to_string();
+            assert!(line.width() <= 80);
+            assert!(line.contains("/run-resume"), "{line}");
+            assert!(line.contains("/goal resume"), "{line}");
         }
     }
 }

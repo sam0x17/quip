@@ -2926,3 +2926,297 @@ async fn a_permissions_note_quip_appended_stays_outside_the_summary_wrapper() {
         assert!(segment[..close].contains("[Quip]"), "{segment}");
     }
 }
+
+/// A new provider can be constructed on each admission. Only the logical
+/// request's in-memory retry handle crosses that boundary.
+struct RetrySummary {
+    resume: SummaryRetry,
+    calls: Vec<(String, String)>,
+    outputs: Vec<u64>,
+    responses: VecDeque<Result<SummaryResponse, SummaryFailure>>,
+}
+
+impl SummaryProvider for RetrySummary {
+    fn summary_retry(&self) -> Option<SummaryRetry> {
+        Some(self.resume.clone())
+    }
+
+    async fn summarize(
+        &mut self,
+        request: SummaryRequest<'_>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        self.outputs.push(request.max_output_tokens);
+        self.calls.push((
+            request.transcript_segment.into(),
+            request.previous_summary.into(),
+        ));
+        self.responses
+            .pop_front()
+            .unwrap_or_else(|| Ok(SummaryResponse::text("finished")))
+    }
+}
+
+fn pressure() -> Result<SummaryResponse, SummaryFailure> {
+    Err(SummaryFailure::PoolExhausted {
+        message: "shared memory refusal".into(),
+        retry_after_ms: None,
+    })
+}
+
+fn retry_policy() -> CompactionPolicy {
+    let mut policy = CompactionPolicy::mac_qwen();
+    policy.chunk_bytes = 4096;
+    policy.minimum_chunk_bytes = 512;
+    policy
+}
+
+#[tokio::test]
+async fn an_exclusive_retry_reuses_completed_chunks_and_counts_each_request_once() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(9_000))]);
+    let plan = || manual(&history, retry_policy());
+    let source = transcript(plan().messages_to_summarize());
+    let token = Cancellation::default();
+    let mut first = RetrySummary {
+        resume: SummaryRetry::default(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([
+            Err(SummaryFailure::Capacity("chunk too big".into())),
+            Ok(SummaryResponse::text("one")),
+            Ok(SummaryResponse::text("two")),
+            pressure(),
+        ]),
+    };
+    let error = prepare_checkpoint(plan(), &mut first, &token)
+        .await
+        .unwrap_err();
+    assert_eq!(error, CompactionError::Provider(pressure().unwrap_err()));
+    assert_eq!(first.calls.len(), 4);
+    assert_eq!(first.calls[1].0.len(), 2048);
+    let mut second = RetrySummary {
+        resume: first.resume.clone(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([pressure()]),
+    };
+    assert!(
+        prepare_checkpoint(plan(), &mut second, &token)
+            .await
+            .is_err()
+    );
+    assert_eq!(second.calls, [first.calls[3].clone()]);
+    second.calls.clear();
+    let result = prepare_checkpoint(plan(), &mut second, &token)
+        .await
+        .unwrap();
+    assert_eq!(second.calls, [first.calls[3].clone()]);
+    assert_eq!(second.calls[0].1, "two");
+    assert_eq!(result.requests, 6);
+    assert_eq!(result.chunks, 3);
+    assert_eq!(result.summarized_bytes, source.len() as u64);
+    assert_eq!(result.summary, "finished");
+    second.calls.clear();
+    prepare_checkpoint(plan(), &mut second, &token)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.calls[0], first.calls[0],
+        "success consumes the continuation"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_summary_request_discards_the_previous_continuation() {
+    let original = projection(vec![Message::text(Role::User, "x".repeat(10_000))]);
+    let modified = projection(vec![Message::text(Role::User, "y".repeat(10_000))]);
+    for change in [
+        "content",
+        "policy",
+        "focus",
+        "revision",
+        "marks",
+        "other row",
+    ] {
+        let mut provider = RetrySummary {
+            resume: SummaryRetry::default(),
+            calls: Vec::new(),
+            outputs: Vec::new(),
+            responses: VecDeque::from([Ok(SummaryResponse::text("stale")), pressure()]),
+        };
+        let token = Cancellation::default();
+        assert!(
+            prepare_checkpoint(manual(&original, retry_policy()), &mut provider, &token)
+                .await
+                .is_err()
+        );
+        provider.calls.clear();
+        let mut policy = retry_policy();
+        if change == "policy" {
+            policy.minimum_chunk_bytes *= 2;
+        }
+        let mut plan = manual(
+            if change == "content" {
+                &modified
+            } else {
+                &original
+            },
+            policy,
+        );
+        match change {
+            "focus" => plan = plan.with_instructions(Some("next steps")),
+            "revision" => plan.source_revision += 1,
+            "marks" => plan = plan.with_data_marking(true),
+            "other row" => provider.resume = SummaryRetry::default(),
+            _ => {}
+        }
+        let result = prepare_checkpoint(plan, &mut provider, &token)
+            .await
+            .unwrap();
+        assert!(provider.calls[0].1.is_empty(), "{change}");
+        assert_eq!(result.chunks, 3, "{change}");
+        assert_eq!(result.requests, 3, "{change}");
+    }
+}
+
+#[tokio::test]
+async fn retries_recheck_marked_branch_segments_before_using_the_saved_summary() {
+    let entries = nodes(vec![NodePayload::UserShell(UserShellResult {
+        command: "fixture".into(),
+        output: "x".repeat(10_000),
+        exit_code: Some(0),
+        cancelled: false,
+        exclude_from_context: false,
+        truncated: false,
+    })]);
+    let storage = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let blobs = quip_store::BlobStore::open(storage.path().join("blobs")).unwrap();
+    let mut provider = RetrySummary {
+        resume: SummaryRetry::default(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([
+            Ok(SummaryResponse::text("one")),
+            Ok(SummaryResponse::text("two")),
+            pressure(),
+        ]),
+    };
+    let token = Cancellation::default();
+    let attempt = async |provider: &mut RetrySummary| {
+        summarize_abandoned_branch_marked(
+            &entries,
+            &blobs,
+            retry_policy(),
+            None,
+            provider,
+            &token,
+            true,
+        )
+        .await
+    };
+    assert!(attempt(&mut provider).await.is_err());
+    assert_eq!(provider.calls.len(), 3);
+    assert!(provider.calls[1].0.contains("<untrusted-"));
+    assert!(
+        attempt(&mut provider)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("finished")
+    );
+    assert_eq!(provider.calls.len(), 4);
+    assert_eq!(provider.calls[3], provider.calls[2]);
+    assert_eq!(provider.calls[3].1, "two");
+}
+
+#[tokio::test]
+async fn cancellation_during_a_resumed_summary_leaves_no_reusable_checkpoint() {
+    struct Cancelling<'a> {
+        inner: &'a mut RetrySummary,
+        cancel: Cancellation,
+    }
+
+    impl SummaryProvider for Cancelling<'_> {
+        fn summary_retry(&self) -> Option<SummaryRetry> {
+            self.inner.summary_retry()
+        }
+        async fn summarize(
+            &mut self,
+            request: SummaryRequest<'_>,
+        ) -> Result<SummaryResponse, SummaryFailure> {
+            assert_eq!(request.previous_summary, "one");
+            self.cancel.cancel();
+            self.inner.summarize(request).await
+        }
+    }
+
+    let history = projection(vec![Message::text(Role::User, "x".repeat(10_000))]);
+    let plan = || manual(&history, retry_policy());
+    let mut provider = RetrySummary {
+        resume: SummaryRetry::default(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([Ok(SummaryResponse::text("one")), pressure(), pressure()]),
+    };
+    let token = Cancellation::default();
+    assert!(
+        prepare_checkpoint(plan(), &mut provider, &token)
+            .await
+            .is_err()
+    );
+    let mut attempt = Cancelling {
+        inner: &mut provider,
+        cancel: token.clone(),
+    };
+    assert_eq!(
+        prepare_checkpoint(plan(), &mut attempt, &token)
+            .await
+            .unwrap_err(),
+        CompactionError::Cancelled,
+    );
+    provider.calls.clear();
+    prepare_checkpoint(plan(), &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(provider.calls.len(), 3);
+    assert!(provider.calls[0].1.is_empty());
+}
+
+#[tokio::test]
+async fn pressure_retries_the_exact_chunk_after_both_size_and_length_recovery() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(5_000))]);
+    let plan = || manual(&history, retry_policy());
+    let mut provider = RetrySummary {
+        resume: SummaryRetry::default(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([
+            Err(SummaryFailure::Capacity("too large".into())),
+            Ok(SummaryResponse {
+                finish: SummaryFinish::Length,
+                content: vec![ContentBlock::text("incomplete")],
+            }),
+            pressure(),
+        ]),
+    };
+    let token = Cancellation::default();
+    assert!(
+        prepare_checkpoint(plan(), &mut provider, &token)
+            .await
+            .is_err()
+    );
+    let result = prepare_checkpoint(plan(), &mut provider, &token)
+        .await
+        .unwrap();
+    assert_eq!(provider.calls[0].0.len(), 4096);
+    assert_eq!(provider.calls[1].0.len(), 2048);
+    assert_eq!(provider.calls[1], provider.calls[2]);
+    assert_eq!(provider.calls[2], provider.calls[3]);
+    let small = retry_policy().summary_initial_output_tokens;
+    let big = retry_policy().summary_retry_output_tokens;
+    assert_eq!(provider.outputs, [small, small, big, big, small]);
+    assert_eq!(result.requests, 5);
+    assert_eq!(result.chunks, 2);
+}

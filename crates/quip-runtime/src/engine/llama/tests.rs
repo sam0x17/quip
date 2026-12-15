@@ -5,6 +5,24 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
 };
 
+#[test]
+#[ignore = "daemon subprocess for the engine lease test"]
+fn crash_with_engine() {
+    if std::env::var_os("QUIP_TEST_CRASH_DAEMON").is_some() {
+        crate::engine::generations::survivor::crash(engine_lease(Path::new(".")).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn an_engine_surviving_daemon_death_holds_the_lease_and_is_never_signaled() {
+    crate::engine::generations::survivor::check(
+        "engine::llama::tests::crash_with_engine",
+        engine_lease,
+        |error| matches!(error, LlamaError::PreviousEngineAlive),
+    )
+    .await;
+}
+
 pub(super) fn directory(path: &Path) -> PathBuf {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     path.to_path_buf()

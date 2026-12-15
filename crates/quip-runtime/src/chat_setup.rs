@@ -474,7 +474,7 @@ async fn apply_tools(
         {
             Ok(ServerResult::ChatTools(state)) if state.session_id == session_id => state.record,
             Ok(_) => return Err(unexpected("tool selection")),
-            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Internal => {
+            Err(RuntimeError::Remote(error)) if selection_decode_error(&error) => {
                 return unreadable_tools(client, session_id, tools, error, warnings).await;
             }
             Err(error) => return Err(error),
@@ -562,14 +562,8 @@ async fn unreadable_tools(
     error: ProtocolError,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<()> {
-    // When every read above the chat succeeds, the chat's own selection is
-    // the one at fault. A walk that fails leaves the chat to blame.
-    let owner = unreadable_ancestor(client, session_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(session_id);
-    if owner == session_id && tools.is_some_and(ToolFlags::is_default) {
+    let owner = unreadable_selection(client, session_id).await?;
+    if owner.id == session_id && !owner.archived && tools.is_some_and(ToolFlags::is_default) {
         // Default flags clear a selection the store cannot decode whatever
         // revision they expect. No record holds this one, so a readable
         // selection, which the flags must not replace unread, conflicts.
@@ -589,11 +583,10 @@ async fn unreadable_tools(
                 )));
                 return Ok(());
             }
-            Err(error) if conflict(&error) => {}
             Err(error) => return Err(error),
         }
     }
-    let message = unreadable_tools_message(session_id, owner, &error.message);
+    let message = selection_advice(session_id, &owner, &error.message);
     if tools.is_none() {
         warnings.push(Diagnostic::warning(capitalized(&message)));
         return Ok(());
@@ -627,6 +620,16 @@ fn capitalized(text: &str) -> String {
     })
 }
 
+/// Only for a `GetChatTools` refusal. The records that query decodes are
+/// all tool selections. The store rejects an oversized record before JSON
+/// decoding, and allows the same reset in either case. Other journal errors
+/// cannot establish which selection, if any, needs a reset.
+pub fn selection_decode_error(error: &ProtocolError) -> bool {
+    error.code == ErrorCode::Internal
+        && (error.message.starts_with("serialization error:")
+            || error.message == "corrupt journal: stored record exceeds its size limit")
+}
+
 /// The highest ancestor of `session_id` whose tool selection the daemon
 /// cannot read, if any. A chat's selection cannot be read when its own saved
 /// selection or any above it cannot be decoded, so the last failing read on
@@ -635,40 +638,94 @@ pub async fn unreadable_ancestor(
     client: &mut Client,
     session_id: SessionId,
 ) -> Result<Option<SessionId>> {
-    let mut found = None;
-    let mut next = parent(client, session_id).await?;
-    // A chat sits at most this many levels below its root.
-    for _ in 0..AgentSettings::MAX_DEPTH {
-        let Some(ancestor) = next else { break };
-        match client
-            .request(ClientAction::GetChatTools {
-                session_id: ancestor,
-            })
-            .await
-        {
-            Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Internal => {
-                found = Some(ancestor);
-            }
-            // A readable ancestor has nothing unreadable above it, and one
-            // the daemon refuses for another reason ends the search.
-            Ok(ServerResult::ChatTools(state)) if state.session_id == ancestor => break,
-            Err(RuntimeError::Remote(_)) => break,
-            Ok(_) => return Err(unexpected("tool selection")),
-            Err(error) => return Err(error),
-        }
-        next = parent(client, ancestor).await?;
+    let owner = selection_candidate(client, session_id).await?;
+    if owner.id != session_id && selection_unreadable(client, owner.id).await? {
+        return Ok(Some(owner.id));
     }
-    Ok(found)
+    Ok(None)
 }
 
-async fn parent(client: &mut Client, session_id: SessionId) -> Result<Option<SessionId>> {
+/// Identify the chat to repair after a tool selection decode error.
+/// Never infer a damaged child from a parent repaired during the walk.
+pub async fn unreadable_selection(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<quip_types::Session> {
+    let owner = selection_candidate(client, session_id).await?;
+    // The selection may have changed while we read the metadata, even
+    // at the root. Confirm it before suggesting or sending a reset.
+    if selection_unreadable(client, owner.id).await? {
+        return Ok(owner);
+    }
+    Err(RuntimeError::Remote(ProtocolError::new(
+        ErrorCode::Conflict,
+        "the tool selection changed during lookup. Retry to see the current selection.",
+    )))
+}
+
+/// Walk only the ancestors. The starting chat remains the candidate
+/// when no ancestor is unreadable, including for a healthy chain.
+async fn selection_candidate(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<quip_types::Session> {
+    let mut owner = selection_session(client, session_id).await?;
+    for _ in 0..AgentSettings::MAX_DEPTH {
+        let Some(parent) = owner.parent_id else {
+            return Ok(owner);
+        };
+        if !selection_unreadable(client, parent).await? {
+            return Ok(owner);
+        }
+        owner = selection_session(client, parent).await?;
+    }
+    if owner.parent_id.is_some() {
+        return Err(RuntimeError::State(
+            "chat ancestry exceeds the maximum depth".into(),
+        ));
+    }
+    Ok(owner)
+}
+
+async fn selection_unreadable(client: &mut Client, session_id: SessionId) -> Result<bool> {
+    match client
+        .request(ClientAction::GetChatTools { session_id })
+        .await
+    {
+        Err(RuntimeError::Remote(error)) if selection_decode_error(&error) => Ok(true),
+        Ok(ServerResult::ChatTools(state)) if state.session_id == session_id => Ok(false),
+        Ok(_) => Err(unexpected("tool selection")),
+        Err(error) => Err(error),
+    }
+}
+
+async fn selection_session(
+    client: &mut Client,
+    session_id: SessionId,
+) -> Result<quip_types::Session> {
     match client
         .request(ClientAction::GetSession { session_id })
         .await?
     {
-        ServerResult::Session(session) if session.id == session_id => Ok(session.parent_id),
+        ServerResult::Session(session) if session.id == session_id => Ok(session),
         _ => Err(unexpected("session")),
     }
+}
+
+/// Archived chats can be read, but a reset requires an active chat tree.
+pub fn selection_advice(
+    session_id: SessionId,
+    owner: &quip_types::Session,
+    problem: &str,
+) -> String {
+    if owner.archived {
+        return format!(
+            "the tool selection of archived chat {} cannot be read: {problem}. \
+             Restore it with quip session unarchive {} before running quip session tools {} --reset.",
+            owner.id, owner.root_id, owner.id
+        );
+    }
+    unreadable_tools_message(session_id, owner.id, problem)
 }
 
 /// The warning for an existing chat whose different saved selection the

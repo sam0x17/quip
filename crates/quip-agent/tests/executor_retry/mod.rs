@@ -87,7 +87,7 @@ fn counted() -> Reply {
 
 /// oMLX's refusal of a model that does not fit in the memory free now, as
 /// on December 11, 2026 while a source update built beside it.
-fn memory_refusal() -> Reply {
+pub(super) fn memory_refusal() -> Reply {
     Reply {
         bytes: br#"{"error":{"message":"Model 'qwen' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM.","type":"server_error"}}"#.to_vec(),
         hold_open: false,
@@ -1662,4 +1662,339 @@ async fn an_agent_wake_prompt_is_not_a_goal_retry_allowance() {
     .unwrap();
     assert_eq!(server.finish().await.len(), 1);
     assert!(matches!(outcome, TurnOutcome::Blocked { .. }));
+}
+
+#[tokio::test]
+async fn a_queued_gpu_request_can_reroute_before_the_old_permit_is_available() {
+    let server = FakeServer::start(vec![answer("After switch.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let probe = Arc::new(InferenceProbe::default());
+    let mut router = ScriptedRouter::new(&fixture, []);
+    router.gate = Some(probe.clone());
+    let router = Arc::new(router);
+    let held = router.permit.clone().acquire_owned().await.unwrap();
+    fixture.executor.inference_router = Some(router.clone());
+    let switch = async {
+        probe.acquired.notified().await;
+        probe.reroute_once.notify_one();
+        probe.rerouted.notified().await;
+        drop(held);
+    };
+    let (outcome, ()) = tokio::time::timeout(HANG, async {
+        tokio::join!(run(&fixture, Cancellation::new()), switch)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(router.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(router.assignments.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.active.load(Ordering::SeqCst), 0);
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[derive(Default)]
+struct SharedRows {
+    summary: quip_agent::compaction::SummaryRetry,
+    leases: Arc<AtomicUsize>,
+    counting: AtomicBool,
+    counts: AtomicUsize,
+    capacity_errors: AtomicUsize,
+    exclusive: Mutex<Vec<bool>>,
+    sizes: Mutex<Vec<(u64, u64)>>,
+    active: AtomicBool,
+}
+
+impl InferenceGate for SharedRows {
+    fn capacity_error(&self, _: u64, _: &quip_models::ModelError) {
+        self.capacity_errors.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn acquire(&self) -> Result<Box<dyn Send>, String> {
+        assert_eq!(self.leases.fetch_add(1, Ordering::SeqCst), 0);
+        Ok(Box::new(ProbeLease(self.leases.clone())))
+    }
+
+    fn pool(&self) -> Option<&dyn quip_agent::executor::PoolAdmission> {
+        Some(self)
+    }
+}
+
+impl quip_agent::executor::PoolAdmission for SharedRows {
+    fn summary_retry(&self) -> Option<quip_agent::compaction::SummaryRetry> {
+        Some(self.summary.clone())
+    }
+
+    fn prepare(&self, _: SessionId, alone: bool) {
+        assert_eq!(self.leases.load(Ordering::SeqCst), 0);
+        self.exclusive.lock().unwrap().push(alone);
+    }
+
+    fn begin_count(&self) {
+        assert_eq!(self.leases.load(Ordering::SeqCst), 1);
+        assert!(!self.active.load(Ordering::SeqCst));
+        assert!(!self.counting.swap(true, Ordering::SeqCst));
+        self.counts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn end_count(&self, error: Option<&mut quip_models::ModelError>) {
+        assert!(self.counting.swap(false, Ordering::SeqCst));
+        if let Some(error) = error
+            && error.kind == quip_models::ErrorKind::MemoryAdmission
+        {
+            error.kind = quip_models::ErrorKind::PoolPressure;
+        }
+    }
+
+    fn begin(&self, input: u64, output: u64) -> Result<(), quip_models::ModelError> {
+        assert!(!self.counting.load(Ordering::SeqCst));
+        assert_eq!(self.leases.load(Ordering::SeqCst), 1);
+        assert!(!self.active.swap(true, Ordering::SeqCst));
+        self.sizes.lock().unwrap().push((input, output));
+        Ok(())
+    }
+
+    fn end(&self, error: Option<&mut quip_models::ModelError>) {
+        assert!(self.active.swap(false, Ordering::SeqCst));
+        if let Some(error) = error
+            && error.kind == quip_models::ErrorKind::MemoryAdmission
+        {
+            error.kind = quip_models::ErrorKind::PoolPressure;
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_memory_pressure_retries_generation_and_summary_alone() {
+    for summary in [false, true] {
+        let mut replies = Vec::new();
+        if summary {
+            replies.push(capacity_error());
+        }
+        replies.push(memory_refusal());
+        if summary {
+            replies.push(Reply {
+                bytes: [
+                    delta(json!({"content":"discard this"}), json!("length")),
+                    b"data: [DONE]\n\n".to_vec(),
+                ]
+                .concat(),
+                hold_open: false,
+                status: 200,
+            });
+            replies.push(answer("The earlier exchange."));
+        }
+        replies.push(answer("Finished."));
+        let server = FakeServer::start(replies).await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let rows = Arc::new(SharedRows::default());
+        fixture.executor.inference_gate = Some(rows.clone());
+        // Admission must not wait on both the ledger and the old semaphore.
+        let _unused = fixture
+            .executor
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+        assert!(!rows.active.load(Ordering::SeqCst));
+        assert_eq!(*rows.exclusive.lock().unwrap(), [false, true]);
+        assert_eq!(clock.delays(), [2_000]);
+        assert_eq!(checkpoints(&fixture), usize::from(summary));
+        let requests = server.finish().await;
+        let sizes = rows.sizes.lock().unwrap();
+        assert_eq!(requests.len(), if summary { 5 } else { 2 });
+        assert_eq!(requests.len(), sizes.len());
+        for (request, (input, output)) in requests.iter().zip(sizes.iter()) {
+            assert!(*input > 0);
+            assert_eq!(request["max_tokens"], *output);
+        }
+        if summary {
+            assert_eq!(requests[1], requests[2]);
+            assert_eq!(sizes[2].1, 4096);
+            assert_eq!(sizes[3].1, 8192);
+            assert!(!requests[4].to_string().contains("discard this"));
+        } else {
+            assert_eq!(requests[0], requests[1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_pool_failures_stop_after_two_retries_even_with_a_larger_retry_policy() {
+    let server =
+        FakeServer::start(vec![memory_refusal(), memory_refusal(), memory_refusal()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    fixture.executor.retry_policy = Some(Arc::new(|| RetryPolicy {
+        max_retries: 6,
+        ..RetryPolicy::BASELINE
+    }));
+    let rows = Arc::new(SharedRows::default());
+    fixture.executor.inference_gate = Some(rows.clone());
+    assert!(matches!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Blocked { .. }
+    ));
+    assert_eq!(*rows.exclusive.lock().unwrap(), [false, true, true]);
+    assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+    assert_eq!(clock.delays(), [2_000, 4_000]);
+    assert_eq!(checkpoints(&fixture), 0);
+    assert_eq!(server.finish().await.len(), 3);
+}
+
+#[tokio::test]
+async fn manual_summaries_distinguish_shared_pressure_from_a_single_memory_wait() {
+    use quip_agent::{
+        bridge::ProviderSummarizer,
+        compaction::{SummaryFailure, SummaryProvider, SummaryReasoning, SummaryRequest},
+    };
+    let server = FakeServer::start(vec![memory_refusal(), memory_refusal()]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let ask = SummaryRequest {
+        system_prompt: "Summarize the earlier turn.",
+        transcript_segment: "The earlier turn.",
+        previous_summary: "",
+        focus: None,
+        tools: &[],
+        max_output_tokens: 4096,
+        context_window: 65_536,
+        estimated_input_tokens: TokenEstimate::with_method(
+            128,
+            EstimateMethod::ConservativeUtf8BytesPlusOneEighth,
+        ),
+        reasoning: SummaryReasoning::Off,
+    };
+    let rows = SharedRows::default();
+    let _lease = rows.acquire().unwrap();
+    let mut provider = ProviderSummarizer::new(&fixture.executor.provider);
+    assert!(matches!(
+        provider.summarize(ask).await,
+        Err(SummaryFailure::Backend(_))
+    ));
+    provider.pool = Some(&rows);
+    assert!(matches!(
+        provider.summarize(ask).await,
+        Err(SummaryFailure::PoolExhausted { .. })
+    ));
+    assert_eq!(*rows.sizes.lock().unwrap(), [(128, 4096)]);
+    assert!(!rows.active.load(Ordering::SeqCst));
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
+async fn pooled_tokenizer_pressure_retries_alone_without_compaction_or_a_health_error() {
+    for refusal in [
+        memory_refusal(),
+        Reply {
+            bytes: br#"{"error":{"code":"prefill_memory_aborted","message":"retry later"}}"#
+                .to_vec(),
+            hold_open: false,
+            status: 500,
+        },
+    ] {
+        let server = FakeServer::start(vec![refusal, counted(), answer("Finished.")]).await;
+        let mut fixture = Fixture::new(counting(&server));
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        let rows = Arc::new(SharedRows::default());
+        fixture.executor.inference_gate = Some(rows.clone());
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(*rows.exclusive.lock().unwrap(), [false, true]);
+        assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+        assert_eq!(rows.counts.load(Ordering::SeqCst), 2);
+        assert_eq!(rows.capacity_errors.load(Ordering::SeqCst), 0);
+        assert_eq!(rows.sizes.lock().unwrap().len(), 1);
+        assert_eq!(clock.delays(), [2_000]);
+        assert_eq!(checkpoints(&fixture), 0);
+        assert_eq!(
+            failures(&fixture),
+            [Some((Some(TransientCause::Memory), Some(1)))]
+        );
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0], requests[1]);
+    }
+}
+
+#[tokio::test]
+async fn pooled_tokenizer_pressure_respects_the_lower_of_two_and_the_retry_ceiling() {
+    for max_retries in [0_u32, 1, 6] {
+        let attempts = max_retries.min(2) as usize + 1;
+        let server = FakeServer::start((0..attempts).map(|_| memory_refusal()).collect()).await;
+        let mut fixture = Fixture::new(counting(&server));
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        fixture.executor.retry_policy = Some(Arc::new(move || RetryPolicy {
+            max_retries,
+            ..RetryPolicy::BASELINE
+        }));
+        let rows = Arc::new(SharedRows::default());
+        fixture.executor.inference_gate = Some(rows.clone());
+        assert!(matches!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Blocked { .. }
+        ));
+        assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+        assert_eq!(rows.counts.load(Ordering::SeqCst), attempts);
+        assert_eq!(rows.capacity_errors.load(Ordering::SeqCst), 0);
+        assert!(rows.sizes.lock().unwrap().is_empty());
+        assert_eq!(clock.delays().len(), attempts - 1);
+        assert_eq!(server.finish().await.len(), attempts);
+    }
+}
+
+#[tokio::test]
+async fn pooled_compaction_resumes_the_failed_chunk_across_executor_readmission() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("first part"),
+        answer("second part"),
+        memory_refusal(),
+        answer("all three parts"),
+        answer("The report is ready."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.policy.chunk_bytes = 4096;
+    fixture.executor.policy.minimum_chunk_bytes = 512;
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "x".repeat(9_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Finish the report.",
+    )));
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let rows = Arc::new(SharedRows::default());
+    fixture.executor.inference_gate = Some(rows.clone());
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(checkpoints(&fixture), 1);
+    assert_eq!(clock.delays(), [2_000]);
+    assert_eq!(*rows.exclusive.lock().unwrap(), [false, true]);
+    assert_eq!(rows.leases.load(Ordering::SeqCst), 0);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 6);
+    assert!(requests[3]["messages"].to_string().contains("second part"));
+    assert_eq!(requests[3], requests[4]);
+    assert!(
+        requests[5]["messages"]
+            .to_string()
+            .contains("all three parts")
+    );
 }

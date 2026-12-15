@@ -548,3 +548,53 @@ fn import_refuses_destination_inside_source_via_symlink() {
     ));
     assert!(!fixture.source.runtime.join("future-state").exists());
 }
+
+#[test]
+fn offline_import_and_bind_do_not_replace_a_lost_journal() {
+    let fixture = Fixture::new();
+    let path = "before.jsonl";
+    fixture.write(path, "before", &[]);
+    let digest = fixture.digest(path);
+    let first = fixture
+        .apply(path, &digest, CommandId::new(), None)
+        .unwrap();
+    let snapshots = quip_runtime::EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let id = snapshots.save([]).unwrap();
+    let database = fixture.paths.database();
+    let backup = database.with_extension("saved");
+    fs::rename(&database, &backup).unwrap();
+
+    let import = || fixture.apply(path, &digest, CommandId::new(), None);
+    let refusal = import().unwrap_err();
+    assert!(
+        refusal.to_string().contains("restore journal.sqlite3"),
+        "{refusal}"
+    );
+    assert!(!database.exists());
+    let bind = || {
+        bind_imported_session(
+            &fixture.paths,
+            first.revision.session_id,
+            0,
+            fixture.root.path(),
+        )
+        .unwrap_err()
+    };
+    let refusal = bind();
+    assert!(
+        refusal.to_string().contains("restore journal.sqlite3"),
+        "{refusal}"
+    );
+    assert!(!database.exists());
+    fs::write(&database, []).unwrap();
+    let refusal = bind();
+    assert!(
+        refusal.to_string().contains("restore journal.sqlite3"),
+        "{refusal}"
+    );
+    assert!(fs::read(&database).unwrap().is_empty());
+    assert!(snapshots.load(id).is_ok());
+
+    fs::rename(backup, &database).unwrap();
+    assert!(!import().unwrap().applied);
+}

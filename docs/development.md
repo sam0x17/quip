@@ -1301,8 +1301,19 @@ when Quip keeps the ordinary limits.
 
 After a reply, a slot may remain busy while oMLX saves its prefix
 cache. Quip estimates the wait from the probe because the backend
-does not expose queue completion. To return to automatic sizing,
-remove the plan and its copies and restart the engine. Remove these
+does not expose queue completion. If you interrupt a request, Quip
+waits for the server to report that all requests have finished before
+reusing the cancelled slot. Other replies can continue. A probe or
+graceful restart may have to wait for those replies and cache writes.
+
+When overlapping requests run out of memory, Quip can reduce the
+number running together and retry the affected request alone.
+The retry policy permits at most two such retries. A retry on the
+same engine can reuse completed summary chunks after checking that
+the conversation and settings still match.
+
+To return to automatic sizing, remove the plan and its copies and
+restart the engine. Remove these
 tables before rolling back to an older build.
 
 #### Capacity settings
@@ -2271,6 +2282,13 @@ on edited settings.
 
 #### Offline recovery
 
+If saved environments remain but `journal.sqlite3` is missing or
+empty, restore the original journal from a consistent backup with the
+daemon stopped. Do this before retrying an interrupted update or
+starting an older executable. Current builds check before restarting
+a previous service. Older installers may create a blank journal and
+leave the original chat environments unreferenced.
+
 Recovery needs a separate decision with a fresh UUID. Preserve the previous
 candidate and proof. Confirm no daemon owns the journal. Choose one action
 for both review and recovery, with the previous approval ID as its argument.
@@ -3022,7 +3040,9 @@ the call still prepared; any other journal error while reading the selection
 before a call stops the turn and leaves the call prepared, to be decided again
 when the turn resumes. A selection that cannot be decoded, which a later Quip
 that added a field, or a hand edit, can leave, also makes `quip session tools`
-exit 1 for that chat and each chat below it, naming the decoding error.
+exit 1 for that chat and each chat below it. The message identifies the
+decoding error and, when the owner can be found, gives the reset command
+for that chat.
 `quip session tools CHAT_ID --reset` clears such a selection whatever its
 revision, so the chats can run again; run on a chat below it, whose own
 selection decodes, it exits 1 and names the chat to clear, as `quip: the tool
@@ -8900,6 +8920,11 @@ the client sends the same command again, with
 status. Enter while the pause is still being requested keeps the draft, with
 `The turn is still pausing. Your draft is preserved.` as the status.
 
+If the daemon restarts during a reply, the open terminal can still show
+the last words it received. An interruption notice marks that preview as
+unsaved. Quip keeps the draft in the editor. The preview stays local to the
+terminal and never becomes input to the next request.
+
 `/run-resume` continues a stopped turn. A paused or blocked goal also
 allows ordinary chat as described above. A blocked standalone turn, a
 turn on another branch, a turn answering agent mail or one with an
@@ -11237,7 +11262,11 @@ step, and is refused while a daemon or another Quip process holds the lock,
 when the state directory has no binding or is bound to other directories, and
 when its journal is missing or empty, as after moving `journal.sqlite3` aside
 before restoring a backup: such a purge cannot tell which snapshots chats name,
-so it exits 1 and deletes nothing until the journal is back.
+so it exits 1 and deletes nothing until the journal is back. If saved
+environment snapshots remain and the journal is missing or empty, the daemon
+also refuses to start. Restore the original journal before restarting.
+Creating a replacement would make old snapshots look unused to an online
+purge.
 `--dry-run` deletes nothing. The command prints a JSON report with the IDs of
 the snapshots deleted (or, with `--dry-run`, those that would be), the number
 of temporary files removed, and how many files were kept because a chat names
@@ -11994,7 +12023,16 @@ name check. It also runs the `quip-types` tests without fault injection and
 checks that no ordinary build enables it (see
 [Fault injection](#fault-injection)). On Linux it mounts a 64 KiB tmpfs and
 checks that writing a Claude Code or Codex session file there reports the full
-file system and leaves nothing behind (`QUIP_TEST_TINY_FS`). It fails when a
+file system and leaves nothing behind (`QUIP_TEST_TINY_FS`). A separate
+16 MiB tmpfs at `/mnt/quip-small` holds a daemon and its journal. The test
+fills the mount, checks refusal and restart behavior, frees the space and
+checks that retrying accepted commands cannot duplicate their effects.
+[The Linux check](../scripts/check-full-filesystem.sh) requires both tests
+to run. Use only disposable mounts. The daemon fixture requires a private,
+empty tmpfs owned by the non-root test user, mode 0700. The workspace
+suite skips the full-volume cases when no mounts are supplied.
+
+CI also fails when a
 Rust file in a package's `src`, `tests`, `benches` or `examples` directory is
 loaded by no target and no `mod` declaration: such a file is never compiled,
 so a merge that keeps a module's `tests.rs` but drops its `mod tests;` would

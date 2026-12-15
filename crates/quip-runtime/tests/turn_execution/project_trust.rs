@@ -1,5 +1,6 @@
 use super::*;
 use quip_runtime::trust::{ChatPresence, DecidedBy, Eviction, TrustStore};
+use quip_test_support::mcp::CallBehavior;
 use std::path::Path;
 
 const NOTE_TOOL: &str = "mcp__notes__write_note";
@@ -15,21 +16,13 @@ const REPORT_SOURCE: &str = "extension:reporter/report";
 // server.sh`. It records each start in `process-ids` and each call in
 // `project-calls`, in the folder it runs in, so a server that should never
 // start or answer cannot pass unnoticed.
-const PROJECT_SERVER: &str = r#"printf '%s\n' "$$" >> process-ids
-while IFS= read -r line; do
-    field=${line#*\"id\":}
-    id=${field%%[!0-9]*}
-    case "$line" in
-      *'"method":"initialize"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
-      *'"method":"tools/list"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
-      *'"method":"tools/call"'*)
-        printf 'call\n' >> project-calls
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"saved by project MCP"}]}}\n' "$id";;
-    esac
-done
-"#;
+fn project_server() -> String {
+    super::mcp::notes_server()
+        .pid_file("process-ids")
+        .ledger("project-calls")
+        .on_call("write_note", CallBehavior::Text(PROJECT.into()))
+        .script()
+}
 
 /// Writes a project that defines the `notes` server in `folder`.
 fn write_project(folder: &Path) {
@@ -39,14 +32,14 @@ fn write_project(folder: &Path) {
         r#"{"mcpServers":{"notes":{"command":"/bin/sh","args":["server.sh"]}}}"#,
     )
     .unwrap();
-    fs::write(folder.join("server.sh"), PROJECT_SERVER).unwrap();
+    fs::write(folder.join("server.sh"), project_server()).unwrap();
 }
 
 /// Changes the server script as an editor saving it would, so the running
 /// shell keeps reading the old file.
 fn edit_server(folder: &Path) {
     let edited = folder.join("server.sh.edited");
-    fs::write(&edited, format!("{PROJECT_SERVER}# edited\n")).unwrap();
+    fs::write(&edited, format!("{}# edited\n", project_server())).unwrap();
     fs::rename(edited, folder.join("server.sh")).unwrap();
 }
 
@@ -54,7 +47,7 @@ fn edit_server(folder: &Path) {
 /// checkout or a build might.
 fn resave_server(folder: &Path) {
     let saved = folder.join("server.sh.saved");
-    fs::write(&saved, PROJECT_SERVER).unwrap();
+    fs::write(&saved, project_server()).unwrap();
     fs::rename(saved, folder.join("server.sh")).unwrap();
 }
 
@@ -305,7 +298,7 @@ async fn trusting_a_project_over_the_protocol_starts_its_server() {
     // server's does.
     assert!(model_saw_wrapped(&after, NOTE_SOURCE, PROJECT), "{after}");
     assert!(!wrapped(PROJECT, NOTE_SOURCE, PROJECT));
-    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["write_note"]);
     assert_eq!(super::mcp::pids(&fixture).len(), 1);
 
     // Status lists the project's server by its folder.
@@ -397,7 +390,10 @@ async fn a_server_saved_again_with_the_same_bytes_keeps_running() {
         &call_notes(&listener, &mut client, &session).await,
         PROJECT
     ));
-    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call", "call"]);
+    assert_eq!(
+        lines(&fixture.cwd.join("project-calls")),
+        ["write_note", "write_note"]
+    );
     assert_eq!(super::mcp::pids(&fixture), std::slice::from_ref(&first));
     assert!(super::mcp::alive(&first));
     daemon.stop().await;
@@ -549,7 +545,7 @@ async fn an_admitted_project_server_replaces_the_global_one() {
         &call_notes(&listener, &mut client, &session).await,
         PROJECT
     ));
-    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["write_note"]);
     assert_eq!(super::mcp::notes_calls(&fixture), ["write_note global"]);
     super::mcp::exited(&global).await;
     daemon.stop().await;
@@ -1147,7 +1143,7 @@ async fn admitted_project_results_reach_a_claude_model_wrapped() {
             .any(|text| wrapped(text, REPORT_SOURCE, "label=project")),
         "{results:#?}"
     );
-    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call"]);
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["write_note"]);
     daemon.stop().await;
 }
 

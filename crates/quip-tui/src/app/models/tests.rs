@@ -1517,3 +1517,166 @@ fn the_model_panel_uses_select_bindings_and_literal_effort_arrows() {
     app.key(key(KeyCode::F(2), KeyModifiers::NONE), &tx);
     assert!(rx.try_recv().is_ok());
 }
+
+#[test]
+fn model_search_uses_the_visible_provider_and_label_in_both_orders() {
+    let item = model_item(
+        &ChatModel {
+            id: "internal/alias".into(),
+            display_id: Some("m7".into()),
+            name: "Light".into(),
+            provider: "alpha".into(),
+            ..Default::default()
+        },
+        false,
+        Section::Plain,
+    );
+    assert_eq!(item.search, "alpha alpha/m7 alpha m7 light");
+    assert!(search_score(&search_words("m7alpha"), &item.search).is_some());
+    let proxy = model_item(
+        &ChatModel {
+            id: "alpha/m7".into(),
+            provider: "gateway".into(),
+            ..Default::default()
+        },
+        false,
+        Section::Plain,
+    );
+    let words = search_words("alpha/m7");
+    assert!(
+        search_score(&words, &item.search).unwrap() < search_score(&words, &proxy.search).unwrap()
+    );
+}
+
+#[test]
+fn model_search_finds_the_configured_default_even_when_another_model_is_active() {
+    let mut app = attached();
+    let mut state = installed_state(&app);
+    state.display.model = "qwen4-standard".into();
+    state.models.last_mut().unwrap().name = "Deflector".into();
+    chat_model_update(&mut app, &state, None);
+    app.set_model_catalog(Some(curated(CatalogModelState::Installed)));
+    let (actions, _messages) = mpsc::channel(4);
+    for query in ["DEF", "default"] {
+        app.command(&format!("/model {query}"), &actions);
+        let modal = app.models.modal.take().expect("the panel opens");
+        let items = modal.items(&state);
+        assert_eq!(items[modal.selected].label, "qwen4-abliterated");
+        assert_eq!(items[0].label, "qwen4-abliterated");
+    }
+}
+
+#[test]
+fn a_late_catalog_selects_the_default_model_for_preview_and_enter() {
+    for query in ["default", "DEF"] {
+        let (release, released) = std::sync::mpsc::channel();
+        let mut app = reading_app(SlowCatalog::new(released));
+        let mut state = installed_state(&app);
+        state.display.model = "qwen4-standard".into();
+        state.models.last_mut().unwrap().name = "Deflector".into();
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(16);
+        app.command(&format!("/model {query}"), &actions);
+        assert!(app.model_catalog_reading());
+        release
+            .send(Some(curated(CatalogModelState::Installed)))
+            .unwrap();
+        poll_until_read(&mut app);
+        let modal = app.models.modal.as_ref().unwrap();
+        assert_eq!(
+            modal.highlighted_id(&state).as_deref(),
+            Some("qwen4-abliterated")
+        );
+        assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-abliterated");
+        while messages.try_recv().is_ok() {}
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert_eq!(
+            sent_change(&mut messages),
+            ChatModelChange::Model("qwen4-abliterated".into())
+        );
+    }
+}
+
+/// With an empty result list, the sliders edit the active model. A catalog
+/// answer can supply a different first match while that edit is in progress.
+#[test]
+fn a_late_catalog_keeps_the_model_whose_effort_and_context_were_edited() {
+    let (release, released) = std::sync::mpsc::channel();
+    let mut app = reading_app(SlowCatalog::new(released));
+    let mut state = installed_state(&app);
+    state.display.model = "qwen4-standard".into();
+    state.display.context_tokens = 65_536;
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(16);
+    app.command("/model default", &actions);
+    assert!(app.model_catalog_reading());
+    assert!(app.models.modal.as_ref().unwrap().items(&state).is_empty());
+    for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Tab, KeyCode::Left] {
+        app.key(key(code, KeyModifiers::NONE), &actions);
+    }
+    release
+        .send(Some(curated(CatalogModelState::Installed)))
+        .unwrap();
+    poll_until_read(&mut app);
+    let modal = app.models.modal.as_ref().unwrap();
+    assert_eq!(modal.items(&state)[0].label, "qwen4-abliterated");
+    assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-standard");
+    while messages.try_recv().is_ok() {}
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Thinking(ReasoningLevel::Low),
+            ChatModelChange::Context(Some(32_768)),
+        ])
+    );
+}
+
+#[test]
+fn a_late_catalog_keeps_a_manual_search_selection() {
+    let (release, released) = std::sync::mpsc::channel();
+    let mut app = reading_app(SlowCatalog::new(released));
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(16);
+    app.command("/model qwen4", &actions);
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    let choice = app
+        .models
+        .modal
+        .as_ref()
+        .unwrap()
+        .highlighted_id(&state)
+        .unwrap();
+    assert_eq!(choice, "qwen4-standard");
+    release
+        .send(Some(curated(CatalogModelState::Installed)))
+        .unwrap();
+    poll_until_read(&mut app);
+    let modal = app.models.modal.as_ref().unwrap();
+    assert_eq!(modal.highlighted_id(&state).as_ref(), Some(&choice));
+    assert_eq!(modal.panel_target(&state).unwrap().id, choice);
+    while messages.try_recv().is_ok() {}
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(sent_change(&mut messages), ChatModelChange::Model(choice));
+}
+
+#[test]
+fn pasting_a_model_search_updates_the_choice_even_if_the_row_number_is_unchanged() {
+    let mut app = attached();
+    let state = installed_state(&app);
+    chat_model_update(&mut app, &state, None);
+    app.set_model_catalog(Some(curated(CatalogModelState::Installed)));
+    let (actions, mut messages) = mpsc::channel(16);
+    app.command("/model", &actions);
+    app.paste_model_search("standard");
+    let modal = app.models.modal.as_ref().unwrap();
+    assert_eq!(modal.selected, 0);
+    assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-standard");
+    while messages.try_recv().is_ok() {}
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Model("qwen4-standard".into())
+    );
+}

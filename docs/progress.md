@@ -4,6 +4,27 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+When overlapping requests exhaust memory on a measured Mac plan,
+Quip can retry the affected request alone. The queue preserves its
+place on the same engine generation. If compaction was in progress,
+Quip verifies the input and reuses completed chunks in memory.
+It retries the interrupted chunk with the same input and response
+allowance. Tests cover a settings refresh, cancellation, changes to
+the history and a refusal after an earlier chunk was resized.
+
+A slow model catalog refresh preserves the model whose effort or
+context the user edited. If saved tools cannot be decoded, the user
+can reset the selection on the chat that owns it. A failed journal
+read prevents that reset. Startup and offline migration refuse to
+discard saved environments when the journal is missing or empty.
+
+The failure tests cover interrupted tools and streams, environment
+inheritance, redaction, terminal reconnects and a full journal volume.
+Linux uses a dedicated 16 MiB filesystem for the daemon test. After
+a shell emits its output and saving fails, the test checks that
+freeing space and restarting preserves the unresolved effect without
+repeating the command.
+
 A synthetic turn rejected a two-part edit, passed the failure to the
 model, read the unchanged file and applied the corrected edit. Journal
 tests cover restart after an older exact-match rejection in an ordinary
@@ -247,6 +268,28 @@ All four markers came back in order in a 35-token reply. A queued
 turn cancelled in 0.258 seconds. The next chat recovered
 4.972 seconds after the long turn settled. The image check also
 passed. The GPU kept at least 1,227 MiB free and swap use did not grow.
+
+On 15 December 2026, a private installation of `30e3ef3a` repeated
+the two-card F16 check. The probe read 1,015,770 tokens with 32,768
+reserved for output. First output took 651.1 seconds. An independent
+cold chat read 1,015,380 tokens, returned all four markers in order
+and produced its first output in 623.6 seconds. Cancelling a queued
+turn took 0.257 seconds. The next chat answered 4.61 seconds after
+the long turn finished. The image check passed. Peak temperatures
+were 81 and 68 °C and the cards kept at least 1,231 and 1,260 MiB
+free during the chat. Swap use did not grow.
+
+A separate run on the same build used only one 4090 and the CPU
+image projector. The full probe read 1,015,749 tokens and reserved
+32,768 for the reply. First output took 1,101.7 seconds. The cold
+chat read 1,015,379 tokens and returned all four markers in order
+in a 35-token reply. First output took 986.0 seconds, compared with
+623.6 seconds on the fitted pair. Cancelling a queued request took
+0.259 seconds. The next chat answered 4.37 seconds after the long
+turn finished. The selected GPU reached 76 °C and kept at least
+1,227 MiB free during the chat. The second GPU stayed idle.
+The image check identified all eight colors. Quip restored the original
+GPU selection and the ordinary two-card window after the trial.
 
 The Linux tests used 128 GiB of host memory. The one-card profile
 requires at least 70 GiB available. The fitted F16 profile also

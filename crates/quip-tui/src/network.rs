@@ -1077,6 +1077,15 @@ impl Worker {
             self.poll_summary().await
         } else if self.pending.is_some() {
             self.finish_pending().await
+        } else if self
+            .chat_flags
+            .waiting_for_tools(self.pending_attach, Instant::now())
+        {
+            // Keep the same independent polls as after a failed bind. The
+            // connection no longer belongs to the previously shown chat.
+            self.poll_model_jobs().await;
+            self.poll_service().await;
+            return Ok(());
         } else {
             self.refresh().await
         };
@@ -1430,6 +1439,14 @@ impl Worker {
         // A daemon updated while this chat was open speaks a protocol this
         // process cannot; only a new process can talk to it.
         let message = match &error {
+            TuiError::Runtime(RuntimeError::Remote(remote))
+                if matches!(
+                    remote.detail,
+                    Some(quip_types::ErrorDetail::StorageFull { .. })
+                ) =>
+            {
+                format!("Error: {}", remote.message)
+            }
             TuiError::Runtime(RuntimeError::Remote(remote))
                 if quip_runtime::refused_as_older(remote) =>
             {
@@ -2350,6 +2367,18 @@ impl Worker {
                         .await;
                     return Ok(false);
                 }
+                if matches!(pending.action, ClientAction::ResumeTurn(_))
+                    && self.private_scope.is_none()
+                    && error.code == ErrorCode::Conflict
+                    && refusal(&error)
+                        == "unknown tool outcomes require reconciliation before resume"
+                {
+                    self.emit(Update::Error {
+                        message: "Error: Check what the tool did. Use /reconcile [tool-id] succeeded|failed, then /run-resume.".into(),
+                        draft: None,
+                    }).await;
+                    return Ok(false);
+                }
                 let goal = self.goal_card.as_ref().and_then(Option::as_ref);
                 if let Some(update) = supersede::refused(&pending, &error, goal)
                     .or_else(|| interrupt::refused(&pending, &error))
@@ -2790,7 +2819,10 @@ impl Worker {
                 // run with tools they exclude. So it waits, and the bind is
                 // tried again, as after a failed bind, with the reason in
                 // the status meanwhile.
-                Err(chat_flags::FlagsFailure::Tools(error)) => return Err(error),
+                Err(chat_flags::FlagsFailure::Tools(error)) => {
+                    self.chat_flags.tools_failed(id, Instant::now());
+                    return Err(error);
+                }
                 Err(chat_flags::FlagsFailure::Later(error)) => Some((application, error)),
             },
             None => None,

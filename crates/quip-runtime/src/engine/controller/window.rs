@@ -152,8 +152,8 @@ impl EngineRoutes {
             .is_some_and(|generation| generation.temporary)
     }
 
-    // Count unassigned requests for status and ordinary shutdown, but
-    // never make a profile change wait for its own queue to drain.
+    // Include unassigned requests in status. A profile change must
+    // never wait for its own queue to drain.
     pub(super) fn requested_activity(&self) -> (u64, u64) {
         let (active, queued) = self.local_activity();
         (
@@ -166,7 +166,14 @@ impl EngineRoutes {
     /// swap or tells a probe to leave production inhibited. The later
     /// controller check alone cannot restore a withdrawn route.
     pub(crate) fn stop_would_interrupt(&self) -> bool {
-        self.requested_activity() != (0, 0) || self.gpus.has_tickets()
+        self.windows.waiters() != 0
+            || self.gpus.has_tickets()
+            || self
+                .current
+                .lock()
+                .expect("engine routes mutex")
+                .as_ref()
+                .is_some_and(|generation| generation.inference.stop_would_interrupt())
     }
 
     pub(super) fn window_check(&self) -> Option<SwapCheck> {
@@ -240,6 +247,19 @@ impl Managed {
             routes.windows.cancel_pending();
             return Ok(SwapEnd::Unchanged);
         };
+        // The ordinary generation may still be draining an abandoned
+        // stream after its last healthy assignment finished. Release the
+        // head of the FIFO without interrupting that generation or marking
+        // the measured profile stale.
+        if !restore && routes.has_orphaned_rows() {
+            let pending = routes.windows.pending.lock().expect("window queue").take();
+            if let Some(request) = pending {
+                let _ = request.reply.send(Routing::Blocked(format!(
+                    "Cannot open the 1M window. {ORPHANED_DRAIN}"
+                )));
+            }
+            return Ok(SwapEnd::Unchanged);
+        }
         // Once its sole assignment is gone, a cancelled load or a hung
         // status read on the private 1M worker must not strand the queue.
         // The ordinary engine still requires a successful drain.
@@ -395,3 +415,6 @@ impl Managed {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(test)]
+mod orphans;

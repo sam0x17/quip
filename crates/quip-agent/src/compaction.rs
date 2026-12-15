@@ -27,6 +27,8 @@ use std::sync::{
 };
 use std::task::{Poll, Waker};
 
+mod resume;
+pub use resume::SummaryRetry;
 mod system_tokens;
 pub use system_tokens::{
     ConfiguredPrompt, MEASURED_SYSTEM_TOKENS, SYSTEM_COUNT_RETRY_AFTER, SYSTEM_COUNT_USER_MESSAGE,
@@ -943,6 +945,11 @@ fn grouped(value: u64) -> String {
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SummaryFailure {
+    #[error("shared context pool: {message}")]
+    PoolExhausted {
+        message: String,
+        retry_after_ms: Option<u64>,
+    },
     #[error("capacity: {0}")]
     Capacity(String),
     #[error("transport: {0}")]
@@ -1001,6 +1008,12 @@ pub struct SummaryRequest<'a> {
 /// Dropping the returned future must stop or abandon its underlying operation.
 /// Provider adapters should connect this to their transport cancellation path.
 pub trait SummaryProvider {
+    /// Only a managed pool that can retry this request on the same
+    /// generation should supply a continuation.
+    fn summary_retry(&self) -> Option<SummaryRetry> {
+        None
+    }
+
     fn summarize<'a>(
         &'a mut self,
         request: SummaryRequest<'a>,
@@ -1611,6 +1624,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     let result = summarize_transcript(
         cursor,
         SummaryOptions {
+            source: Some(plan.source_revision),
             policy: plan.policy,
             system_prompt: if plan.mark_data {
                 SUMMARY_SYSTEM_MARKED
@@ -1661,6 +1675,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
 }
 
 struct SummaryOptions<'a> {
+    source: Option<Revision>,
     policy: CompactionPolicy,
     system_prompt: &'static str,
     focus: Option<&'a str>,
@@ -1680,10 +1695,22 @@ async fn summarize_transcript<P: SummaryProvider>(
     cancellation: &Cancellation,
     mut progress: impl FnMut(CompactionProgress),
 ) -> Result<TranscriptSummary, CompactionError> {
+    let retry = provider.summary_retry();
+    let mut prefix = resume::Prefix::default();
     let mut summary = options.previous.to_owned();
     let mut completed = 0;
     let mut consumed = 0_u64;
     let mut requests = 0;
+    if let Some(retry) = &retry
+        && let Some((accepted, prior, done)) =
+            retry.take(&options, &mut cursor, cancellation).await?
+    {
+        prefix = accepted;
+        summary = prior;
+        completed = done.completed_chunks;
+        consumed = done.summarized_bytes;
+        requests = done.requests;
+    }
     let prompt_tokens = estimate_text(options.system_prompt)
         .tokens
         .saturating_add(SUMMARY_FRAME_TOKENS)
@@ -1707,11 +1734,16 @@ async fn summarize_transcript<P: SummaryProvider>(
         }
         let minimum = options.policy.minimum_chunk_bytes.min(limit);
         let mut attempts = 0;
+        let mut output_limit = options.policy.summary_initial_output_tokens;
+        if let Some(pending) = prefix.pending.take() {
+            limit = pending.limit;
+            output_limit = pending.output;
+            attempts = pending.attempts;
+        }
         let Some((mut chunk, mut next)) = cursor.preview(limit)? else {
             break;
         };
         loop {
-            let mut output_limit = options.policy.summary_initial_output_tokens;
             let response = loop {
                 cancellation.check()?;
                 requests += 1;
@@ -1752,6 +1784,7 @@ async fn summarize_transcript<P: SummaryProvider>(
                         });
                     }
                     limit = (chunk.len() / 2).max(minimum);
+                    output_limit = options.policy.summary_initial_output_tokens;
                     (chunk, next) =
                         cursor
                             .preview(limit)?
@@ -1759,9 +1792,29 @@ async fn summarize_transcript<P: SummaryProvider>(
                                 "source cursor changed during retry",
                             ))?;
                 }
+                Err(error @ CompactionError::Provider(SummaryFailure::PoolExhausted { .. })) => {
+                    if let Some(retry) = retry {
+                        prefix.refused(limit, output_limit, attempts, &chunk);
+                        retry.save(
+                            &options,
+                            &cursor,
+                            prefix,
+                            summary,
+                            CompactionProgress {
+                                completed_chunks: completed,
+                                summarized_bytes: consumed,
+                                requests,
+                            },
+                        );
+                    }
+                    return Err(error);
+                }
                 Err(error) => return Err(error),
                 Ok(response) => {
                     summary = checked_summary(response, options.maximum_tokens)?;
+                    if retry.is_some() {
+                        prefix.accepted(limit, &chunk);
+                    }
                     consumed = consumed.saturating_add(chunk.len() as u64);
                     cursor = next;
                     completed += 1;
@@ -1895,6 +1948,7 @@ pub async fn summarize_abandoned_branch_marked<P: SummaryProvider>(
     let result = summarize_transcript(
         cursor,
         SummaryOptions {
+            source: None,
             policy,
             system_prompt: if mark_data {
                 BRANCH_SUMMARY_SYSTEM_MARKED
@@ -2007,6 +2061,7 @@ enum Piece<'a> {
 
 /// How a cursor marks data: a key made for this summary, so its IDs are
 /// unpredictable and never reused, and each message's provenance.
+#[derive(Clone)]
 struct DataMarking {
     key: MarkerKey,
     provenance: Vec<Provenance>,

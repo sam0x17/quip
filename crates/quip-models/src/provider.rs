@@ -137,6 +137,7 @@ struct RowStores {
     writer: Arc<Semaphore>,
     hold: Duration,
     pending: Arc<Mutex<bool>>,
+    dispatch: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl RowStores {
@@ -261,11 +262,23 @@ impl OpenAiProvider {
 
     /// Share a single row's store accounting across every clone of this
     /// route. The caller holds the row until its final store has drained.
-    pub fn with_omlx_row_stores(mut self, writer: Arc<Semaphore>, hold: Duration) -> Self {
+    pub fn with_omlx_row_stores(self, writer: Arc<Semaphore>, hold: Duration) -> Self {
+        self.with_omlx_row_dispatch(writer, hold, || Ok(()))
+    }
+
+    /// Like [`Self::with_omlx_row_stores`], also checking dispatch after
+    /// store admission, including for a request that opts out of writes.
+    pub fn with_omlx_row_dispatch(
+        mut self,
+        writer: Arc<Semaphore>,
+        hold: Duration,
+        dispatch: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
         self.row_stores = Some(Arc::new(RowStores {
             writer,
             hold,
             pending: Arc::default(),
+            dispatch: Arc::new(dispatch),
         }));
         self
     }
@@ -478,8 +491,16 @@ impl OpenAiProvider {
             request = request.bearer_auth(key);
         }
         let row = match &self.row_stores {
-            Some(stores) if !self.skip_cache_store => Some(stores.begin().await?),
-            _ => None,
+            Some(stores) => {
+                let held = if self.skip_cache_store {
+                    None
+                } else {
+                    Some(stores.begin().await?)
+                };
+                (stores.dispatch)()?;
+                held
+            }
+            None => None,
         };
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await

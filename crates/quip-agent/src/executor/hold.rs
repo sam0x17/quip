@@ -30,7 +30,10 @@ pub enum Ceiling {
 }
 
 /// An inference slot and the engine lease it was granted under.
-pub(super) type Permit<'a> = (tokio::sync::SemaphorePermit<'a>, Option<Box<dyn Send>>);
+pub(super) type Permit<'a> = (
+    Option<tokio::sync::SemaphorePermit<'a>>,
+    Option<Box<dyn Send>>,
+);
 
 pub(super) enum Readmission<'a> {
     Admitted(Permit<'a>),
@@ -136,7 +139,7 @@ impl Executor {
         lease: RunLease,
         mut keys: String,
         loaded: &mut LoadedContext,
-        (gate, admission): (Option<&dyn InferenceGate>, &'a Semaphore),
+        (gate, admission): (Option<&dyn InferenceGate>, RouteAdmission<'a>),
         signals: Signals<'_>,
         progress: &mut Progress,
     ) -> Result<Readmission<'a>, ExecutorError> {
@@ -144,10 +147,7 @@ impl Executor {
         // The route stays assigned through readmission. A switch can
         // interrupt a wait, but must not drop tool discovery, an append
         // or a run transition that the journal may already have committed.
-        let mut reroute: Reroute<'_> = match gate {
-            Some(gate) => gate.reroute(),
-            None => Box::pin(std::future::pending()),
-        };
+        let mut reroute = wait_for_reroute(gate);
         loop {
             let wait = tokio::select! {
                 biased;
@@ -229,7 +229,7 @@ impl Executor {
                 return self.block(lease, ENGINE_DISABLED_RUN_REASON).await.map(Readmission::Ended);
             }
             ticket = &mut reroute => return Ok(Readmission::Rerouted(ticket)),
-            slot = waits::queued(progress, admission) => slot
+            slot = admission.queued(progress) => slot
                 .map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
         };
         if let Some(gate) = gate {

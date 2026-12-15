@@ -331,6 +331,9 @@ fn prune_with(
 }
 
 #[cfg(test)]
+pub(super) mod survivor;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{

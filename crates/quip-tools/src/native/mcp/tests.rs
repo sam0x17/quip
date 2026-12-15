@@ -88,6 +88,7 @@ while IFS= read -r line; do
         fi
         printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[%s]}}\n' "$id" "$schema";;
       *'"method":"tools/call"'*'"name":"cancel_me"'*)
+        if test -f cancelled; then printf '%s\n' 'not JSON'; : > malformed; fi
         : > call_started;;
       *'"method":"tools/call"'*)
         : > refreshed
@@ -204,7 +205,9 @@ done
     assert!(cancelled["params"]["requestId"].is_number());
 
     let mut context = context;
-    context.limits.max_execution_time = Duration::from_millis(100);
+    // If the server stays connected but sends a line the transport
+    // ignores, the call deadline still leaves the result uncertain.
+    context.limits.max_execution_time = Duration::from_millis(500);
     let result = session
         .call_if(
             "mcp__fixture__cancel_me",
@@ -214,6 +217,7 @@ done
             || true,
         )
         .await;
+    assert!(root.path().join("malformed").exists());
     assert!(
         matches!(result, Err(McpError::Uncertain(reason)) if matches!(*reason, McpError::Timeout))
     );

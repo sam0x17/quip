@@ -728,6 +728,94 @@ async fn failed_candidate_activation_restores_and_restarts_previous_daemon() {
 }
 
 #[tokio::test]
+async fn a_lost_journal_blocks_rollback_before_an_older_daemon_can_start() {
+    for platform in [ServicePlatform::Launchd, ServicePlatform::Systemd] {
+        for published in [false, true] {
+            let fixture = Fixture::with_platform(true, InstallationName::Quip, platform).await;
+            let layout = &fixture.daemon.layout;
+            let paths = &fixture.manager.spec.paths;
+            let mut update = fixture.pending_update();
+            // Begin at the durable cut after the previous daemon has
+            // stopped. Ordinary stop and a drained update use different
+            // enablement policies on systemd.
+            let mut stopped = fixture.manifest();
+            stopped.current.enabled = false;
+            stopped.current.inhibited = true;
+            ownership::save(layout, &stopped).unwrap();
+            {
+                let mut state = fixture.daemon.state.lock().unwrap();
+                state.enabled = false;
+                state.daemon = None;
+            }
+            update.phase = Phase::Restoring;
+            ownership::save_update(layout, &update).unwrap();
+            if published {
+                // Publication unloads the old launch agent and reloads
+                // the systemd unit before the candidate can start.
+                fixture
+                    .manager
+                    .unload_manager(layout, &stopped)
+                    .await
+                    .unwrap();
+                ownership::activate_file(layout, &update.candidate, false).unwrap();
+                ownership::save(
+                    layout,
+                    &Manifest {
+                        current: update.candidate.clone(),
+                        previous: Some(update.before.current.clone()),
+                        generation: update.before.generation + 1,
+                        ..fixture.manifest()
+                    },
+                )
+                .unwrap();
+                fixture.manager.reload_manager(layout).await.unwrap();
+            }
+            let database = paths.database();
+            drop(quip_store::Store::open(&database).unwrap());
+            let backup = database.with_extension("saved");
+            let snapshots = crate::EnvironmentStore::open(&paths.state).unwrap();
+            let id = snapshots.save([]).unwrap();
+            fs::rename(&database, &backup).unwrap();
+            let marker = layout.directory.join("update.json");
+            let pending = fs::read(&marker).unwrap();
+            fixture.daemon.state.lock().unwrap().actions.clear();
+
+            for empty in [false, true] {
+                if empty {
+                    fs::write(&database, []).unwrap();
+                }
+                let error = fixture.manager.update().await.unwrap_err();
+                assert!(
+                    error.to_string().contains("restore journal.sqlite3"),
+                    "{platform:?} published={published} empty={empty}: {error}"
+                );
+                assert_eq!(fs::read(&marker).unwrap(), pending);
+                assert_eq!(database.exists(), empty);
+                if empty {
+                    assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+                }
+                assert!(snapshots.load(id).is_ok());
+                let state = fixture.daemon.state.lock().unwrap();
+                assert!(!state.enabled && state.daemon.is_none());
+                assert!(!state.actions.iter().any(|a| matches!(a, Action::Start(_))));
+            }
+
+            fs::rename(backup, &database).unwrap();
+            let retry = fixture.manager.update().await.unwrap_err();
+            assert!(
+                retry
+                    .to_string()
+                    .contains("previous service generation restored"),
+                "{retry}"
+            );
+            assert!(!marker.exists());
+            assert!(fixture.daemon.state.lock().unwrap().daemon.is_some());
+            assert!(snapshots.load(id).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
 async fn interrupted_predecessor_restart_preserves_the_original_policy_across_retries() {
     for phase in [
         Some("start_failed"),

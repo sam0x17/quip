@@ -3,6 +3,7 @@
 //! Reservations cover a single inference call. A caller must release its
 //! reservation before running tools, reading mail or waiting for a child.
 
+use quip_agent::compaction::SummaryRetry;
 use quip_types::SessionId;
 use std::{
     collections::BTreeMap,
@@ -13,7 +14,7 @@ use tokio::sync::oneshot;
 
 const MAX_SEQUENCES: usize = 16;
 const MAX_BACKFILL: Duration = Duration::from_secs(30);
-const ORPHAN_AFTER: Duration = Duration::from_secs(10);
+pub(super) const ORPHAN_AFTER: Duration = Duration::from_secs(10);
 
 /// A measured plan, including the memory kept free by the probe.
 #[derive(Clone, Debug)]
@@ -134,9 +135,19 @@ struct CopyState {
 
 #[derive(Clone, Copy)]
 struct Order {
+    // A fresh identity fences old stream cleanup. Only queue rank and
+    // age carry over from a refusal on this generation.
     ticket: u64,
+    rank: u64,
     since: Instant,
     request: Request,
+}
+
+#[derive(Clone)]
+pub(crate) struct Position {
+    summary: SummaryRetry,
+    ledger: std::sync::Weak<Mutex<State>>,
+    order: Order,
 }
 
 struct Waiting {
@@ -147,10 +158,16 @@ struct Waiting {
 #[derive(Clone, Copy)]
 enum Phase {
     Reserved,
+    /// This admission still owns its row between streams. Its preceding
+    /// cache store can overlap another row until the next writer hold.
+    PendingStore,
     Streaming,
     Draining(Instant),
     Orphaned,
     Storing(Instant),
+    /// An existing fixed-window admission uses a common writer with
+    /// intermediate summary requests. The writer releases this guard.
+    Writing,
 }
 
 struct Row {
@@ -158,6 +175,9 @@ struct Row {
     slot: usize,
     phase: Phase,
     overlap: bool,
+    /// A count observes dispatched neighbours but does not itself take
+    /// backend sequence memory or require stream cancellation.
+    count_overlap: Option<bool>,
     growth: bool,
 }
 
@@ -166,6 +186,9 @@ struct State {
     copies: Vec<CopyState>,
     next: u64,
     accepting: bool,
+    /// A pressure refusal on checked fixed rows can limit simultaneous
+    /// grants in this generation. The per-chat window never shrinks.
+    row_cap: Option<usize>,
     waiting: BTreeMap<u64, Waiting>,
     rows: BTreeMap<u64, Row>,
 }
@@ -253,7 +276,8 @@ impl State {
     /// Price the *resulting* batch, including all existing rows whose
     /// padding would grow. Storing rows hold their own linear cache cost.
     fn fits(&self, request: Request) -> bool {
-        if (request.exclusive && !self.rows.is_empty())
+        if self.row_cap.is_some_and(|cap| self.rows.len() >= cap)
+            || (request.exclusive && !self.rows.is_empty())
             || self.rows.values().any(|row| row.order.request.exclusive)
         {
             return false;
@@ -348,8 +372,28 @@ impl State {
             .map(|(slot, _)| slot)
     }
 
+    /// Reduce only future admissions. Until a cancelled stream clears,
+    /// a refusal need not indicate a smaller usable capacity.
+    fn pressure(&mut self, copy: usize) {
+        if self
+            .rows
+            .values()
+            .any(|row| matches!(row.phase, Phase::Draining(_) | Phase::Orphaned))
+        {
+            return;
+        }
+        // Round the initial 5% reduction down to whole rows. On another
+        // miss, retain at most 90% of occupancy, with one row usable.
+        let slots = self.copies[copy].slots.len();
+        let cap = self
+            .row_cap
+            .map_or(slots * 95 / 100, |cap| cap.min(self.rows.len() * 90 / 100));
+        self.row_cap = Some(cap.max(1));
+    }
+
     fn next_grant(&self, now: Instant) -> Option<(u64, usize)> {
         let mut candidates: Vec<_> = self.waiting.values().map(|wait| wait.order).collect();
+        candidates.sort_unstable_by_key(|order| (order.rank, order.ticket));
         // An exclusive request is a queue barrier. Earlier callers keep
         // their places even if another root has fewer active reservations.
         // Freeze the prefix before sorting by root. A later root with
@@ -365,7 +409,7 @@ impl State {
                 .values()
                 .filter(|row| row.order.request.root == order.request.root)
                 .count();
-            (active, order.ticket)
+            (active, order.rank, order.ticket)
         });
         for order in candidates {
             if let Some(slot) = self.slot(order.request)
@@ -395,6 +439,7 @@ impl State {
                     slot,
                     phase: Phase::Reserved,
                     overlap: false,
+                    count_overlap: None,
                     growth,
                 },
             );
@@ -435,6 +480,7 @@ impl Ledger {
             copies,
             next: 0,
             accepting: true,
+            row_cap: None,
             waiting: BTreeMap::new(),
             rows: BTreeMap::new(),
         }))))
@@ -453,8 +499,8 @@ impl Ledger {
         };
         for row in state.rows.values() {
             match row.phase {
-                Phase::Reserved | Phase::Streaming => activity.in_flight += 1,
-                Phase::Storing(_) => activity.storing += 1,
+                Phase::Reserved | Phase::PendingStore | Phase::Streaming => activity.in_flight += 1,
+                Phase::Storing(_) | Phase::Writing => activity.storing += 1,
                 Phase::Draining(_) => activity.draining += 1,
                 Phase::Orphaned => activity.orphaned += 1,
             }
@@ -522,12 +568,27 @@ impl Ledger {
             .collect()
     }
 
+    /// The backend is idle, but a stopped stream can still be storing.
+    /// Its measured writer delay is independent of the orphan timeout.
+    pub(crate) fn drain_writing(&self, drain: Drain) {
+        if let Some(row) = self.lock().rows.get_mut(&drain.ticket)
+            && row.slot == drain.slot
+            && row.order.request.copy == drain.copy
+            && matches!(row.phase, Phase::Draining(_) | Phase::Orphaned)
+        {
+            row.phase = Phase::Writing;
+        }
+    }
+
     pub fn confirm_idle(&self, drain: Drain) {
         let mut state = self.lock();
         if state.rows.get(&drain.ticket).is_some_and(|row| {
             row.slot == drain.slot
                 && row.order.request.copy == drain.copy
-                && matches!(row.phase, Phase::Draining(_) | Phase::Orphaned)
+                && matches!(
+                    row.phase,
+                    Phase::Draining(_) | Phase::Orphaned | Phase::Writing
+                )
         }) {
             state.rows.remove(&drain.ticket);
             state.grant(Instant::now());
@@ -535,38 +596,114 @@ impl Ledger {
     }
 
     pub async fn acquire(&self, request: Request) -> Result<Reservation, Refusal> {
-        let (order, receive) = {
+        self.acquire_reporting(request, None).await
+    }
+
+    /// Count the earlier requests still waiting, excluding grants and
+    /// cancelled tickets. Stop an unserviceable wait for an orphan so a
+    /// controller drain can replace the generation.
+    pub(crate) async fn acquire_reporting(
+        &self,
+        request: Request,
+        report: Option<&(dyn Fn(u32) + Sync)>,
+    ) -> Result<Reservation, Refusal> {
+        self.acquire_at(request, None, report).await
+    }
+
+    pub(crate) async fn acquire_at(
+        &self,
+        request: Request,
+        previous: Option<Position>,
+        report: Option<&(dyn Fn(u32) + Sync)>,
+    ) -> Result<Reservation, Refusal> {
+        let (order, receive, summary) = {
             let mut state = self.lock();
             state.validate(request)?;
             let now = Instant::now();
             state.expire(now);
+            let previous = previous.filter(|pos| {
+                let prior = pos.order.request;
+                request.exclusive
+                    && pos.ledger.ptr_eq(&Arc::downgrade(&self.0))
+                    && prior.root == request.root
+                    && prior.session == request.session
+                    && prior.copy == request.copy
+                    && prior.tokens == request.tokens
+            });
             let order = Order {
                 ticket: state.next,
-                since: now,
+                rank: previous.as_ref().map_or(state.next, |pos| pos.order.rank),
+                since: previous.as_ref().map_or(now, |pos| pos.order.since),
                 request,
             };
             state.next = state.next.checked_add(1).expect("ticket space");
-            (order, state.enqueue(order))
+            // Carry a partial summary only when the queue position
+            // survived all generation and request identity checks.
+            let summary = previous.map(|pos| pos.summary).unwrap_or_default();
+            (order, state.enqueue(order), summary)
         };
-        Reservation::wait(self.clone(), order, receive).await
+        let grant = Reservation::wait(self.clone(), order, receive, summary);
+        let Some(report) = report else {
+            return grant.await;
+        };
+        tokio::pin!(grant);
+        loop {
+            let (ahead, orphaned) = {
+                let state = self.lock();
+                (
+                    state
+                        .waiting
+                        .values()
+                        .filter(|wait| {
+                            (wait.order.rank, wait.order.ticket) < (order.rank, order.ticket)
+                        })
+                        .count(),
+                    !state.rows.is_empty()
+                        && state
+                            .rows
+                            .values()
+                            .all(|row| matches!(row.phase, Phase::Orphaned)),
+                )
+            };
+            tokio::select! {
+                biased;
+                result = &mut grant => return result,
+                _ = std::future::ready(()), if orphaned => return Err(Refusal::Draining),
+                _ = async {
+                    report(u32::try_from(ahead).unwrap_or(u32::MAX));
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                } => {}
+            }
+        }
     }
 }
 
 /// The guard exists before the first await. Dropping an unanswered wait
 /// and dropping a grant its task has not polled yet both give room back.
 pub struct Reservation {
+    pub(crate) summary: SummaryRetry,
     ledger: Ledger,
     order: Order,
     slot: usize,
 }
 
 impl Reservation {
+    pub(crate) fn position(&self) -> Position {
+        Position {
+            summary: self.summary.clone(),
+            ledger: Arc::downgrade(&self.ledger.0),
+            order: self.order,
+        }
+    }
+
     async fn wait(
         ledger: Ledger,
         order: Order,
         receive: oneshot::Receiver<Result<usize, Refusal>>,
+        summary: SummaryRetry,
     ) -> Result<Self, Refusal> {
         let mut held = Self {
+            summary,
             ledger,
             order,
             slot: 0,
@@ -627,6 +764,34 @@ impl Reservation {
         Ok(self)
     }
 
+    /// Observe a tokenizer request without changing the reservation's
+    /// phase. Dropping the lease while counting keeps any earlier store.
+    pub(crate) fn begin_count(&mut self) {
+        let mut state = self.ledger.lock();
+        let ticket = self.order.ticket;
+        let overlap = state
+            .rows
+            .iter()
+            .any(|(&other, row)| other != ticket && !matches!(row.phase, Phase::Reserved));
+        let row = state.rows.get_mut(&ticket).expect("held reservation");
+        debug_assert!(matches!(row.phase, Phase::Reserved | Phase::PendingStore));
+        debug_assert!(row.count_overlap.is_none());
+        row.count_overlap = Some(overlap);
+    }
+
+    pub(crate) fn end_count(&mut self, memory_error: bool) -> bool {
+        let mut state = self.ledger.lock();
+        let row = state
+            .rows
+            .get_mut(&self.order.ticket)
+            .expect("held reservation");
+        let overlap = row.count_overlap.take().expect("pending token count");
+        if overlap && memory_error {
+            state.pressure(self.order.request.copy);
+        }
+        overlap
+    }
+
     /// A dropped stream now has to drain. Until dispatch cancellation
     /// releases its reservation immediately.
     pub fn dispatched(&mut self) {
@@ -636,7 +801,13 @@ impl Reservation {
         // Only dispatched work can explain a pressure error. Preserve the
         // overlap on both streams even after one has left the ledger.
         let mut overlap = false;
-        for row in state.rows.values_mut() {
+        for (&ticket, row) in &mut state.rows {
+            if ticket == self.order.ticket {
+                continue;
+            }
+            if let Some(observed) = &mut row.count_overlap {
+                *observed = true;
+            }
             if !matches!(row.phase, Phase::Reserved) {
                 row.overlap = true;
                 overlap = true;
@@ -646,7 +817,8 @@ impl Reservation {
             .rows
             .get_mut(&self.order.ticket)
             .expect("held reservation");
-        debug_assert!(matches!(row.phase, Phase::Reserved));
+        debug_assert!(matches!(row.phase, Phase::Reserved | Phase::PendingStore));
+        debug_assert!(row.count_overlap.is_none());
         row.phase = Phase::Streaming;
         row.overlap = overlap;
         if matches!(
@@ -663,6 +835,47 @@ impl Reservation {
                     state.copies[copy].slots[slot] = Cache::default();
                 }
             }
+        }
+    }
+
+    /// A terminal reply to one request within a fixed-window row. Keep
+    /// its entire reservation for the next summary chunk or generation.
+    /// A new stream tracks only the overlap during its own dispatch.
+    pub(crate) fn stream_ended(&mut self, memory_error: bool) -> bool {
+        let mut state = self.ledger.lock();
+        let row = state
+            .rows
+            .get_mut(&self.order.ticket)
+            .expect("held reservation");
+        debug_assert!(matches!(row.phase, Phase::Streaming));
+        row.phase = Phase::PendingStore;
+        let overlap = std::mem::take(&mut row.overlap);
+        if overlap && memory_error {
+            state.pressure(self.order.request.copy);
+        }
+        overlap
+    }
+
+    /// A fixed row stays fully charged while it queues for the same
+    /// serialized writer used between successive requests on that row.
+    pub(crate) fn writing(&mut self) {
+        let mut state = self.ledger.lock();
+        let row = state
+            .rows
+            .get_mut(&self.order.ticket)
+            .expect("held reservation");
+        debug_assert!(matches!(row.phase, Phase::PendingStore));
+        row.phase = Phase::Writing;
+    }
+
+    /// Fence this poll to the abandoned stream, including when a later
+    /// request reuses the slot. Drop moves the request into Draining.
+    pub(crate) fn abandon(self) -> Drain {
+        Drain {
+            ticket: self.order.ticket,
+            copy: self.order.request.copy,
+            slot: self.slot,
+            orphaned: false,
         }
     }
 
@@ -732,7 +945,7 @@ impl Drop for Reservation {
                     row.phase = Phase::Draining(now);
                     state.copies[copy].slots[self.slot] = Cache::default();
                 }
-                Phase::Streaming | Phase::Reserved => {
+                Phase::Streaming | Phase::Reserved | Phase::PendingStore | Phase::Writing => {
                     if matches!(row.phase, Phase::Streaming) {
                         state.copies[copy].slots[self.slot] = Cache::default();
                     }

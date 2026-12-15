@@ -411,6 +411,10 @@ struct HealthGate {
 }
 
 impl InferenceGate for HealthGate {
+    fn pool(&self) -> Option<&dyn quip_agent::executor::PoolAdmission> {
+        self.gate.pool()
+    }
+
     fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
         self.gate.acquire()
     }
@@ -456,6 +460,10 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 
 /// How long after the engine refused a swap as busy it is tried again.
 const SWAP_RETRY: Duration = Duration::from_secs(5);
+
+/// A cancelled stream has already exceeded the ledger's drain bound.
+/// Aggregate backend activity cannot tell us whether it is safe to stop.
+const ORPHANED_DRAIN: &str = "The engine has not confirmed that an interrupted request finished. Retry when the engine is idle.";
 
 /// How long after a swap whose generation did not start it is tried
 /// again, doubling with each such swap in a row up to
@@ -987,6 +995,16 @@ impl EngineRoutes {
             .and_then(|generation| generation.inference.resident())
     }
 
+    /// Orphans retain capacity but no longer count as local activity.
+    /// A transition can release its waiters without evicting the engine.
+    fn has_orphaned_rows(&self) -> bool {
+        self.current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .is_some_and(|generation| generation.inference.has_orphaned_rows())
+    }
+
     fn local_activity(&self) -> (u64, u64) {
         self.current
             .lock()
@@ -1078,6 +1096,9 @@ impl EngineRoutes {
             }
             if !self.waits_for_next(model) {
                 break (turn, transition);
+            }
+            if self.has_orphaned_rows() {
+                return Routing::Blocked(format!("Cannot load {model}. {ORPHANED_DRAIN}"));
             }
             drop(transition);
             drop(turn);
@@ -1554,6 +1575,14 @@ impl EngineController {
         }
         if routes.swap_stop_requested() {
             return Ok(SwapEnd::Unchanged);
+        }
+        if routes.has_orphaned_rows() {
+            // Leave the added models pending. Wake existing waiters to
+            // see the same refusal as new arrivals. If the backend has
+            // recovered by then they can wait for the next attempt.
+            let end = routes.defer_swap(ORPHANED_DRAIN.into());
+            routes.generations.send_modify(|count| *count += 1);
+            return Ok(end);
         }
         // What the engine serves now, which it serves again if the next
         // generation does not start.

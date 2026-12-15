@@ -509,6 +509,29 @@ async fn a_refused_flag_is_shown_once_for_each_chat() {
     .unwrap();
 }
 
+/// A persistent tool refusal slows only that chat's automatic rebinds.
+#[test]
+fn tool_selection_retry_is_bounded_and_resets_for_a_new_attach() {
+    let mut flags = chat_flags::ChatFlags::default();
+    let id = SessionId::new();
+    let other = SessionId::new();
+    let mut now = Instant::now();
+    for millis in [500, 1000, 2000, 4000, 4000] {
+        flags.tools_failed(id, now);
+        let due = now + Duration::from_millis(millis);
+        assert!(flags.waiting_for_tools(Some(id), due - Duration::from_millis(1)));
+        assert!(!flags.waiting_for_tools(Some(id), due));
+        assert!(!flags.waiting_for_tools(Some(other), now));
+        assert!(!flags.waiting_for_tools(None, now));
+        now = due;
+    }
+    flags.tools_failed(id, now);
+    flags.chosen(id);
+    assert!(!flags.waiting_for_tools(Some(id), now));
+    flags.tools_failed(id, now);
+    assert!(!flags.waiting_for_tools(Some(id), now + Duration::from_millis(500)));
+}
+
 /// A chat whose tool selection the flags could not set, because the daemon
 /// refused to read or to write it, is not shown, since it could run with
 /// tools they exclude, and no later flag applies to it. Its bind is tried
@@ -528,12 +551,24 @@ async fn a_later_chat_whose_tool_selection_was_not_set_is_not_shown_until_it_is(
         .await;
         let launch = case.launch.id;
         case.daemon.lock().unwrap().tools_refusal = Some(busy());
+        let started = Instant::now();
         let error = case.worker.handle(Action::Attach(id)).await.unwrap_err();
         assert!(error.to_string().contains("journal busy"), "{error}");
+        assert!(
+            case.worker
+                .chat_flags
+                .waiting_for_tools(Some(id), started + Duration::from_millis(250))
+        );
         // The retry reads the selection, and its write is refused.
         case.daemon.lock().unwrap().refusals.push_back(busy());
+        let retry = Instant::now();
         let error = case.worker.refresh().await.unwrap_err();
         assert!(error.to_string().contains("journal busy"), "{error}");
+        assert!(
+            case.worker
+                .chat_flags
+                .waiting_for_tools(Some(id), retry + Duration::from_millis(500))
+        );
         assert!(shown(&drain(&mut case.updates)).is_none());
         assert_eq!(
             case.worker.attached.as_ref().map(|chat| chat.id),
@@ -567,6 +602,7 @@ async fn a_later_chat_whose_tool_selection_was_not_set_is_not_shown_until_it_is(
             ]
         );
         assert!(case.worker.pending_attach.is_none());
+        assert!(!case.worker.chat_flags.waiting_for_tools(Some(id), retry));
     })
     .await
     .unwrap();
@@ -594,6 +630,12 @@ async fn the_launch_chat_is_not_shown_until_its_tool_selection_is_set() {
         worker.chat_flags =
             chat_flags::ChatFlags::launch(flags(Some(no_tools()), Some("launch name")), Vec::new());
         assert!(worker.attach(id).await.is_err());
+        // Keep the retry beyond this test's timeout, so even a delayed
+        // worker tick must leave the chat hidden. Then force the refresh.
+        worker
+            .chat_flags
+            .tools_failed(id, Instant::now() + Duration::from_secs(60));
+        worker.tick().await.unwrap();
         assert!(shown(&drain(&mut rx)).is_none());
         assert_eq!(worker.pending_attach, Some(id));
         {

@@ -1100,6 +1100,15 @@ journal format or the library APIs.
 
 ### Fixed
 
+- On a Mac with simultaneous requests enabled, Quip can retry a
+  request alone after memory pressure. It can resume an interrupted
+  summary at the last verified chunk.
+- When the model list loads slowly, editing effort or context in
+  `/model` keeps the selected model.
+- If the journal fills up during recovery, startup tells you to free
+  space and retry. A restart with a missing or empty journal protects
+  saved chat environments.
+
 - Mac probes check the fallback size again if the number of loaded
   instances changes. They reuse calibrations only at the matching count
   and stop showing the last prompt's progress while the engine shuts down.

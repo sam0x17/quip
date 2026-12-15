@@ -128,6 +128,8 @@ pub(super) struct Modal {
     mode: Mode,
     search: Editor,
     selected: usize,
+    /// Preserve a deliberate choice when a catalog read finishes mid-search.
+    navigated: bool,
     /// The panel's curated models: Installed and Available sections, or a
     /// note for an external endpoint. `None` lists the daemon's models
     /// alone, as before the catalog.
@@ -763,6 +765,7 @@ impl App {
             mode,
             search: Editor::new(),
             selected: 0,
+            navigated: false,
             catalog: None,
             checking: Checking::Done,
             installs: self.models.installs.panel_view(),
@@ -1112,11 +1115,8 @@ impl App {
             && !text.contains(['\r', '\n'])
             && modal.search.insert(text).is_ok()
         {
-            let before = modal.highlighted_id(state);
             modal.search_changed(state);
-            if modal.highlighted_id(state) != before {
-                modal.choose_highlighted(state);
-            }
+            modal.choose_highlighted(state);
             if let Mode::Panel(panel) = &mut modal.mode {
                 panel.focus = Focus::List;
             }
@@ -1454,6 +1454,7 @@ impl Modal {
     }
 
     fn search_changed(&mut self, state: &ChatModelState) {
+        self.navigated = false;
         let items = self.items(state);
         if self.search.is_empty() {
             self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -1490,13 +1491,19 @@ impl Modal {
         {
             panel.model = None;
         }
-        // Keep the selection on the panel's model by ID, or on the curated
-        // model it highlighted: a refresh can reorder the list or switch the
-        // chat's model.
-        let target = match &self.mode {
-            Mode::Panel(panel) => panel.target(state).map(|model| &model.id),
-            _ => None,
-        };
+        self.restore_selection(state, &items, catalog_row);
+    }
+
+    /// Keep the panel's model or curated row by ID across a refresh. When
+    /// the search hides the target, the fallback index only positions the
+    /// list. It must not switch the model under an effort or context draft.
+    fn restore_selection(
+        &mut self,
+        state: &ChatModelState,
+        items: &[Item],
+        catalog_row: Option<&str>,
+    ) {
+        let target = self.panel_target(state).map(|model| &model.id);
         let catalog = catalog_row.and_then(|id| {
             items.iter().position(|item| {
                 item.catalog().is_some_and(|row| row.id == id)
@@ -1592,27 +1599,26 @@ impl Modal {
         }
     }
 
-    /// Show a newly read catalog, keeping the highlighted row.
+    /// Rerank a pending search when we learn the configured default.
+    /// Keep a selection the user has already moved to or started editing.
     fn set_catalog(&mut self, state: &ChatModelState, catalog: Option<ModelCatalog>) {
-        let items = self.items(state);
-        let highlighted = items.get(self.selected).map(|item| {
-            (
-                model_id(item).cloned(),
-                item.catalog().map(|row| row.id.clone()),
-            )
-        });
+        let highlighted = self.highlighted_catalog(state);
         self.catalog = catalog;
         self.checking = Checking::Done;
+        if !self.search.is_empty()
+            && !self.navigated
+            && matches!(&self.mode, Mode::Panel(panel) if panel.focus == Focus::List)
+        {
+            self.search_changed(state);
+            self.choose_highlighted(state);
+            return;
+        }
         let items = self.items(state);
-        self.selected = highlighted
-            .and_then(|(model, row)| {
-                items.iter().position(|item| match (&model, &row) {
-                    (Some(id), _) => model_id(item) == Some(id),
-                    (None, Some(id)) => item.catalog().is_some_and(|row| row.id == *id),
-                    (None, None) => false,
-                })
-            })
-            .unwrap_or_else(|| self.selected.min(items.len().saturating_sub(1)));
+        self.restore_selection(
+            state,
+            &items,
+            highlighted.as_ref().map(|row| row.id.as_str()),
+        );
     }
 
     /// The line under the list instead of the Available section: an
@@ -1698,10 +1704,29 @@ impl Modal {
         };
         let words = search_words(self.search.text());
         if !words.is_empty() {
+            let default = self.catalog.as_ref().and_then(configured_model);
+            let query = self
+                .search
+                .text()
+                .trim_matches(is_js_whitespace)
+                .to_lowercase();
+            let prefers_default = "default".starts_with(&query);
             items = items
                 .into_iter()
                 .filter_map(|mut item| {
-                    item.score = search_score(&words, &item.search)?;
+                    // Only a known configured model is the default. The
+                    // current chat may have selected a different one.
+                    let configured = matches!(&item.value,
+                        Value::Change(ChatModelChange::Model(id)) if Some(id.as_str()) == default
+                    );
+                    if configured {
+                        item.search.push_str(" default");
+                    }
+                    item.score = if configured && prefers_default {
+                        f64::NEG_INFINITY
+                    } else {
+                        search_score(&words, &item.search)?
+                    };
                     Some(item)
                 })
                 .collect();
@@ -1814,8 +1839,18 @@ impl Modal {
         keymap: &Keymap,
     ) -> Effect {
         let before = self.highlighted_id(state);
+        let selected = self.selected;
+        let search = self.search.text().to_owned();
         let effect = self.panel_action(key, state, probing, keymap);
-        if self.highlighted_id(state) != before {
+        if self.search.text() == search
+            && (self.selected != selected
+                || matches!(&self.mode, Mode::Panel(panel) if panel.focus != Focus::List))
+        {
+            self.navigated = true;
+        }
+        // Editing the search chooses its best match even when that row
+        // was only the fallback index of an earlier catalog refresh.
+        if self.search.text() != search || self.highlighted_id(state) != before {
             self.choose_highlighted(state);
         }
         effect
@@ -2987,8 +3022,17 @@ fn model_item(model: &ChatModel, marked: bool, section: Section) -> Item {
             format!("{name}  [{}]{untested}", model.provider)
         },
         marked,
-        // The search covers `provider/label` and the name (EP §6.1).
-        search: format!("{}/{} {}", model.provider, label, model.name).to_lowercase(),
+        // Keep the provider first so its own models outrank a proxy
+        // with the same provider embedded in a longer label.
+        search: {
+            let provider = &model.provider;
+            let mut text = format!("{provider} {provider}/{label} {provider} {label}");
+            if !model.name.is_empty() {
+                text.push(' ');
+                text.push_str(&model.name);
+            }
+            text.to_lowercase()
+        },
         score: 0.0,
     }
 }

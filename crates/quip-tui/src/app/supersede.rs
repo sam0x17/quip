@@ -87,15 +87,9 @@ impl App {
                         tool.run_id == Some(run.id) && tool.state == ToolState::OutcomeUnknown
                     }) =>
             {
-                if self.live_goal().is_some() {
-                    Err(
-                        "Check the tool outcome. Use /reconcile, then /goal resume. Draft preserved.",
-                    )
-                } else {
-                    Err(
-                        "Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.",
-                    )
-                }
+                // A held goal can coexist with a stopped chat turn. Only
+                // /run-resume asks the daemon which one can continue.
+                Err("Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.")
             }
             RunState::Paused | RunState::Interrupted | RunState::Blocked
                 if session.parent_id.is_none()

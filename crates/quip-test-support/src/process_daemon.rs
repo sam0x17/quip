@@ -42,6 +42,19 @@ impl<'a> ProcessDaemon<'a> {
         args: &[&str],
         faults: Option<&FaultPlan>,
     ) -> Self {
+        Self::spawn_with_logs(exe, dirs, dirs, ambient, args, faults)
+    }
+
+    /// Put this boot's diagnostics in a separate private home so they
+    /// survive filling the filesystem that holds the daemon's journal.
+    pub fn spawn_with_logs(
+        exe: &Path,
+        dirs: &'a RuntimeDirs,
+        diagnostics: &'a RuntimeDirs,
+        ambient: &[(OsString, OsString)],
+        args: &[&str],
+        faults: Option<&FaultPlan>,
+    ) -> Self {
         let mut command = private_command(exe, dirs);
         command
             .envs(ambient.iter().cloned())
@@ -59,7 +72,8 @@ impl<'a> ProcessDaemon<'a> {
             command.envs(plan.to_env());
         }
         let id = CommandId::new();
-        let logs = ["stdout", "stderr"].map(|kind| dirs.path().join(format!("daemon-{id}.{kind}")));
+        let logs =
+            ["stdout", "stderr"].map(|kind| diagnostics.path().join(format!("daemon-{id}.{kind}")));
         let child = ChildGuard::spawn(
             command
                 .stdout(File::create_new(&logs[0]).unwrap())
@@ -87,14 +101,22 @@ impl<'a> ProcessDaemon<'a> {
     /// Require the daemon on the socket to be this process, including
     /// when the preceding owner left a stale socket behind.
     pub async fn ready(&mut self) {
+        if let Err(exit) = self.ready_or_exit().await {
+            panic!(
+                "daemon exited ({exit}) before readiness: {}",
+                fs::read_to_string(&self.logs[1]).unwrap()
+            );
+        }
+    }
+
+    /// Run the same identity check as [Self::ready], allowing a test to
+    /// inspect a startup failure without treating a timeout as an exit.
+    pub async fn ready_or_exit(&mut self) -> Result<(), ExitStatus> {
         bounded(async {
             let socket = self.dirs.state.join("daemon.sock");
             let mut stream = loop {
                 if let Some(exit) = self.try_wait() {
-                    panic!(
-                        "daemon exited ({exit}) before readiness: {}",
-                        fs::read_to_string(&self.logs[1]).unwrap()
-                    );
+                    return Err(exit);
                 }
                 match UnixStream::connect(&socket).await {
                     Ok(stream) => break BufReader::new(stream),
@@ -126,8 +148,9 @@ impl<'a> ProcessDaemon<'a> {
                 panic!("expected status")
             };
             assert_eq!(daemon_pid, self.id());
+            Ok(())
         })
-        .await;
+        .await
     }
 
     /// Kill only the daemon, leaving child survival to the real daemon's

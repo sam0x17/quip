@@ -423,6 +423,7 @@ async fn serve_inner(
             .map_err(|error| RuntimeError::State(error.to_string()))
     };
     // State ownership excludes another daemon through the journal open.
+    crate::environment_purge::check_journal_start(&paths)?;
     let migrating = migration_check()?;
     let identity = DaemonIdentity {
         instance_id: CommandId::new(),
@@ -462,7 +463,7 @@ async fn serve_inner(
                     store
                 }
                 Err(error) => {
-                    let _ = ready_tx.send(Err(error.to_string()));
+                    let _ = ready_tx.send(Err(store_error(error).message));
                     return;
                 }
             };

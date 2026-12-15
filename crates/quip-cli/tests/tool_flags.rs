@@ -401,6 +401,24 @@ fn no_mcp_starts_no_mcp_server_and_offers_none_of_its_tools() {
 /// chats run again.
 #[test]
 fn an_unreadable_saved_selection_names_the_chat_to_clear() {
+    check_unreadable_selection(
+        r#"{"revision":1,"flags":{"no_tools":"all","future_field":true}}"#.into(),
+        "serialization error: unknown field `future_field`, expected one of `tools`, \
+         `no_tools`, `exclude`, `no_mcp` at line 1 column 54",
+    );
+}
+
+#[test]
+fn an_oversized_saved_selection_warns_on_launch_and_blocks_the_turn() {
+    let record = r#"{"revision":1,"flags":{"no_tools":"all"}}"#.to_owned()
+        + &" ".repeat(quip_store::MAX_RECORD_BYTES);
+    check_unreadable_selection(
+        record,
+        "corrupt journal: stored record exceeds its size limit",
+    );
+}
+
+fn check_unreadable_selection(record: String, problem: &str) {
     let fixture = Fixture::new();
     let (_daemon, offers) = start(&fixture);
     let next = || offers.recv_timeout(DEADLINE).unwrap();
@@ -427,14 +445,9 @@ fn an_unreadable_saved_selection_names_the_chat_to_clear() {
         .unwrap()
         .execute(
             "UPDATE chat_tool_flags SET record = ?2 WHERE session_id = ?1",
-            [
-                root.to_string(),
-                r#"{"revision":1,"flags":{"no_tools":"all","future_field":true}}"#.into(),
-            ],
+            [root.to_string(), record],
         )
         .unwrap();
-    let problem = "serialization error: unknown field `future_field`, expected one of `tools`, \
-                   `no_tools`, `exclude`, `no_mcp` at line 1 column 54";
     let named = format!(
         "the tool selection of chat {root}, above this one, cannot be read: {problem}. \
          Clear it with quip session tools {root} --reset."
