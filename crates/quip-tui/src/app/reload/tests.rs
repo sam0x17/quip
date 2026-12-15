@@ -152,6 +152,7 @@ fn reload_waits_for_a_streaming_response_and_for_compaction() {
     assert!(!enter(&mut app, "/reload", &tx));
     let mut preview = TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: app.run.as_ref().unwrap().lease(),
         stream_id: "stream".into(),
         revision: 1,
@@ -234,6 +235,7 @@ fn the_refusal_during_a_streaming_reply_stays_below_the_reply_once_it_is_saved()
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: run.lease(),
         stream_id: "stream".into(),
         revision: 1,

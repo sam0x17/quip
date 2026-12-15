@@ -1756,7 +1756,7 @@ impl Executor {
                         return self.block(lease, error.to_string()).await;
                     }
                 }
-                progress.generation();
+                progress.generation(provider.model());
                 let stream = progress.stream_id();
                 // Keep the provider's stream future out of the enclosing
                 // request state machine. It can be large on debug builds.

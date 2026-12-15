@@ -907,9 +907,9 @@ impl App {
     /// The context the chat's last saved request used, its prompt and
     /// reply, or 0 before any.
     pub(super) fn context_used(&self) -> u64 {
-        self.usage
-            .as_ref()
-            .map_or(0, |usage| prompt_tokens(usage) + usage.output)
+        self.usage.as_ref().map_or(0, |usage| {
+            prompt_tokens(usage, self.model.as_deref()).saturating_add(usage.output)
+        })
     }
 
     /// Whether the logo is on screen when the first row shown is
@@ -1222,24 +1222,36 @@ impl App {
         let latest = self
             .preview
             .as_ref()
-            .filter(|preview| preview.usage.input > 0)
-            .map(|preview| &preview.usage)
-            .or(self.usage.as_ref());
-        if (totals.cache_read > 0 || totals.cache_write > 0)
-            && let Some(usage) = latest
+            .filter(|preview| preview.usage.prompt(false) > 0)
+            .map(|preview| {
+                (
+                    &preview.usage,
+                    preview
+                        .usage
+                        .prompt(self.preview_cache_apart.unwrap_or_default()),
+                )
+            })
+            .or_else(|| {
+                self.usage
+                    .as_ref()
+                    .map(|usage| (usage, prompt_tokens(usage, self.model.as_deref())))
+            });
+        if let Some((usage, prompt)) = latest
+            && prompt > 0
+            && (usage.cache_read > 0
+                || usage.cache_write > 0
+                || totals.cache_read > 0
+                || totals.cache_write > 0)
         {
-            let prompt = prompt_tokens(usage);
-            if prompt > 0 {
-                parts.push(format!(
-                    "CH{:.1}%",
-                    usage.cache_read as f64 / prompt as f64 * 100.0
-                ));
-            }
+            parts.push(format!(
+                "CH{:.1}%",
+                usage.cache_read as f64 / prompt as f64 * 100.0
+            ));
         }
         let (context, auto) = self.effective_profile().map_or((0, false), |profile| {
             (profile.context_tokens, profile.automatic_compaction)
         });
-        let used = latest.map_or(0, |usage| prompt_tokens(usage) + usage.output);
+        let used = latest.map_or(0, |(usage, prompt)| prompt.saturating_add(usage.output));
         let context_stat = if context == 0 {
             "?/0".to_owned()
         } else {
@@ -2187,11 +2199,8 @@ fn format_age(timestamp: u64, now: u64) -> String {
     }
 }
 
-fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
-    usage
-        .input
-        .saturating_add(usage.cache_read)
-        .saturating_add(usage.cache_write)
+fn prompt_tokens(usage: &quip_types::TokenUsage, model: Option<&str>) -> u64 {
+    usage.prompt(quip_types::TokenUsage::cache_apart_for(model))
 }
 
 #[cfg(test)]

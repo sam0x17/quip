@@ -1,191 +1,256 @@
-//! The footer's token totals: the whole chat's, every branch and the
-//! history before the shown window included (performance design R-P8).
-//!
-//! The daemon's session statistics count each node of a chat once, an
-//! import's usage from the file it read. Before the worker shows a chat, and
-//! whenever the chat's active branch changes, it reads them between its read
-//! of the branch and its read of the newest window, so that both reads
-//! bracket the statistics. Afterwards it adds what each node it reads on the
-//! active branch adds, by the statistics' rules, instead of having the daemon
-//! read the whole chat at every reply. When more nodes arrived than a window
-//! holds, or the chat grew while the statistics were read, it reads them
-//! once more, and the branch right after them.
-//!
-//! Each reading takes the daemon's journal worker for a scan of the whole
-//! chat, during which every other client's and agent's journal request
-//! waits, so an attach or branch switch reads them at most twice.
+//! Show history immediately, then read whole-chat token totals on an
+//! independent connection. Each read is owned by the current attachment.
+//! Dropping it closes the connection even on a reattach to the same chat.
+//! The worker adds subsequent replies from the newest window.
 
-use super::{Update, Worker};
+use super::{Update, Worker, exchange, exchange_within, open_chat_reader};
 use crate::TuiError;
-use quip_runtime::RuntimeError;
+use quip_runtime::RuntimePaths;
 use quip_types::{
     Branch, BranchId, ClientAction, ConversationNode, ImportedMetadata, NodeId, NodePayload, Role,
-    ServerResult, SessionId, TokenUsage, is_shutdown_refusal,
+    ServerResult, SessionId, TokenUsage,
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{future::Future, pin::Pin, time::Duration};
 
-/// How long one reading may take. The statistics read every node of the
-/// chat, which for a large chat whose journal is not in the page cache takes
-/// seconds (4.3 s on the performance harness's 10M-token chat on a loaded
-/// Mac), beyond the worker's usual limit for a request, whose expiry would
-/// close the connection and fail the attach.
+/// A large cold chat can take several seconds. This connection carries
+/// no input, interrupts or other interactive requests.
 const STATS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The attached chat's totals, the node they end at, and what the client was
-/// last sent.
-#[derive(Debug, Default)]
-pub(super) struct Totals {
-    /// The chat and active branch the statistics were read for. Another chat
-    /// or branch reads them again.
-    read: Option<(SessionId, BranchId)>,
-    /// The last node of that branch the totals count, and the totals. `None`
-    /// when the daemon could not count them: they are not asked for again
-    /// until the chat or branch changes, and the client counts the nodes it
-    /// has read instead.
-    counted: Option<(Option<NodeId>, TokenUsage)>,
-    sent: Option<(SessionId, Option<TokenUsage>)>,
+/// One explicit report at a time. Dropping this future on detach also
+/// closes its private reader. Repeated commands share a pending answer.
+#[derive(Default)]
+pub(super) struct Report(Option<Pin<Box<dyn Future<Output = Update> + Send + Sync>>>);
+
+impl Report {
+    pub(super) fn begin(&mut self, paths: &RuntimePaths, session_id: SessionId, private: bool) {
+        self.0.get_or_insert_with(|| {
+            let paths = paths.clone();
+            Box::pin(async move {
+                let response = async {
+                    let mut client = open_chat_reader(&paths, session_id, private).await?;
+                    statistics(&mut client, session_id).await
+                }
+                .await;
+                match response {
+                    Ok(stats) => Update::SessionStats { session_id, stats },
+                    Err(_) => Update::SessionStatsFailed(session_id),
+                }
+            })
+        });
+    }
+
+    pub(super) async fn reading(&mut self) -> Update {
+        let Some(read) = self.0.as_mut() else {
+            return std::future::pending().await;
+        };
+        let update = read.await;
+        self.0 = None;
+        update
+    }
 }
 
-#[cfg(test)]
+async fn statistics(
+    client: &mut quip_runtime::Client,
+    session_id: SessionId,
+) -> Result<quip_types::SessionStats, TuiError> {
+    match exchange_within(
+        client,
+        ClientAction::GetSessionStats { session_id },
+        STATS_TIMEOUT,
+    )
+    .await?
+    {
+        ServerResult::SessionStats(stats) => Ok(stats),
+        _ => Err(TuiError::Message(
+            "unexpected session statistics response".into(),
+        )),
+    }
+}
+
+type Count = Result<Option<Snapshot>, TuiError>;
+type Reading = Pin<Box<dyn Future<Output = Count> + Send + Sync>>;
+
+#[derive(Default)]
+enum Retry {
+    #[default]
+    Available,
+    WhenIdle,
+    Used,
+}
+
+pub(super) struct Snapshot {
+    original: Option<NodeId>,
+    head: Option<NodeId>,
+    usage: TokenUsage,
+}
+
+#[derive(Default)]
+pub(super) struct Totals {
+    scope: Option<(SessionId, BranchId)>,
+    /// Last node shown, including replies received during the count.
+    head: Option<NodeId>,
+    counted: Option<TokenUsage>,
+    sent: Option<(SessionId, Option<TokenUsage>)>,
+    pending: Option<Reading>,
+    retry: Retry,
+}
+
 impl Totals {
-    /// Totals for `session`'s `branch` that the daemon could not count, as
-    /// the client was told: refreshes of that branch read no statistics.
+    #[cfg(test)]
     pub(super) fn uncounted(session: SessionId, branch: BranchId) -> Self {
         Self {
-            read: Some((session, branch)),
-            counted: None,
+            scope: Some((session, branch)),
             sent: Some((session, None)),
+            ..Self::default()
+        }
+    }
+
+    /// The worker polls this alongside actions and refreshes. An interrupted
+    /// poll keeps its request and socket for the next iteration.
+    pub(super) async fn reading(&mut self) -> Count {
+        match &mut self.pending {
+            Some(read) => read.await,
+            None => std::future::pending().await,
         }
     }
 }
 
-/// The statistics a window read follows ([`Worker::totals_before`]).
-pub(super) enum Before {
-    /// The totals belong to this chat and branch; the window extends them.
-    Extend,
-    /// Read while the branch ended at `head`, as read just before them.
-    /// `usage` is `None` when the daemon could not count them.
-    Read {
-        head: Option<NodeId>,
-        usage: Option<TokenUsage>,
-    },
+/// A stable branch head on both sides of the scan lets the worker add
+/// later replies exactly once. If the branch moved during the read, try
+/// once more. A continually changing chat keeps its visible-window totals.
+async fn snapshot(
+    paths: RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+    branch_id: BranchId,
+    mut head: Option<NodeId>,
+) -> Count {
+    let mut client = open_chat_reader(&paths, session_id, private).await?;
+    let original = head;
+    for _ in 0..2 {
+        let stats = statistics(&mut client, session_id).await?;
+        let ServerResult::Branch(branch) =
+            exchange(&mut client, ClientAction::GetBranch { branch_id }).await?
+        else {
+            return Err(TuiError::Message("unexpected statistics branch".into()));
+        };
+        if branch.id != branch_id || branch.session_id != session_id {
+            return Err(TuiError::Message("unexpected statistics branch".into()));
+        }
+        if head == branch.head {
+            return Ok(Some(Snapshot {
+                original,
+                head,
+                usage: stats.usage,
+            }));
+        }
+        head = branch.head;
+    }
+    Ok(None)
 }
 
 impl Worker {
-    /// Before the newest window of `branch` is read, and after `branch`
-    /// itself: the chat's statistics when the totals count another chat or
-    /// branch, or always when the chat is being shown (`showing`).
-    pub(super) async fn totals_before(
-        &mut self,
-        session_id: SessionId,
-        branch: &Branch,
-        showing: bool,
-    ) -> Result<Before, TuiError> {
-        if showing {
-            // The client may have forgotten them since they were sent.
-            self.totals.sent = None;
-        } else if self.totals.read == Some((session_id, branch.id)) {
-            return Ok(Before::Extend);
+    /// Reset on every attach and branch switch. Until the exact result
+    /// arrives the client counts just the nodes it has read.
+    pub(super) async fn update_totals(&mut self, branch: &Branch, nodes: &[ConversationNode]) {
+        let scope = (branch.session_id, branch.id);
+        let head = nodes.last().map(|node| node.id);
+        if self.totals.scope != Some(scope) {
+            self.totals.scope = Some(scope);
+            self.totals.counted = None;
+            self.begin_totals(scope, head);
+        } else if let Some(previous) = self.totals.counted.take() {
+            if let Some((_, usage)) = extend(self.totals.head, previous, nodes) {
+                self.totals.counted = Some(usage);
+            } else {
+                // The newest page no longer reaches the last counted node.
+                self.begin_totals(scope, head);
+            }
         }
-        let usage = self.session_usage(session_id).await?;
-        Ok(Before::Read {
-            head: branch.head,
-            usage,
-        })
+        self.totals.head = head;
+        self.send_totals(scope.0).await;
     }
 
-    /// Brings the totals to the end of `nodes`, the newest window of
-    /// `branch` read after [`Worker::totals_before`]. [`Worker::send_totals`]
-    /// sends them.
-    pub(super) async fn count_totals(
-        &mut self,
-        session_id: SessionId,
-        branch: BranchId,
-        before: Before,
-        nodes: &[ConversationNode],
-    ) -> Result<(), TuiError> {
-        let end = nodes.last().map(|node| node.id);
-        let counted = match before {
-            Before::Read { usage: None, .. } => Ok(None),
-            // Nothing was appended between the read of the branch before the
-            // statistics and the window's read after them.
-            Before::Read {
-                head,
-                usage: Some(usage),
-            } if head == end => Ok(Some((end, usage))),
-            Before::Read { .. } => self.settle_totals(session_id, branch).await,
-            Before::Extend => match self.totals.counted.take() {
-                None => Ok(None),
-                Some((tail, usage)) => match extend(tail, usage, nodes) {
-                    Some(counted) => Ok(Some(counted)),
-                    // More arrived than the window holds.
-                    None => self.settle_totals(session_id, branch).await,
-                },
-            },
+    fn begin_totals(&mut self, (session, branch): (SessionId, BranchId), head: Option<NodeId>) {
+        self.totals.retry = Retry::Available;
+        let read = snapshot(
+            self.paths.clone(),
+            session,
+            self.private_scope == Some(session),
+            branch,
+            head,
+        );
+        self.totals.pending = Some(Box::pin(read));
+    }
+
+    /// Two moving snapshots or a transport failure during a long turn
+    /// should not leave the footer partial forever. Retry once after a
+    /// successful refresh with no active run, never in a polling loop.
+    pub(super) fn retry_idle_totals(&mut self, session: SessionId, branch: BranchId) {
+        if matches!(self.totals.retry, Retry::WhenIdle)
+            && self.totals.scope == Some((session, branch))
+            && !self.run.as_ref().is_some_and(|run| {
+                matches!(
+                    run.state,
+                    quip_types::RunState::Running | quip_types::RunState::Waiting
+                )
+            })
+        {
+            self.begin_totals((session, branch), self.totals.head);
+            self.totals.retry = Retry::Used;
+        }
+    }
+
+    pub(super) async fn finish_totals(&mut self, result: Count) {
+        self.totals.pending = None;
+        let Some((session, branch)) = self.totals.scope else {
+            return;
         };
-        let counted = match counted {
-            Ok(counted) => counted,
-            Err(error) => {
-                // Read again once the daemon answers.
-                self.totals.read = None;
-                return Err(error);
+        let result = match result {
+            Ok(Some(snapshot)) => snapshot,
+            Err(TuiError::Runtime(quip_runtime::RuntimeError::Remote(error)))
+                if !quip_types::is_shutdown_refusal(&error)
+                    && error.code != quip_types::ErrorCode::Busy =>
+            {
+                return;
+            }
+            _ => {
+                if matches!(self.totals.retry, Retry::Available) {
+                    self.totals.retry = Retry::WhenIdle;
+                }
+                return;
             }
         };
-        self.totals.read = Some((session_id, branch));
-        self.totals.counted = counted;
-        Ok(())
-    }
-
-    /// Sends the totals of `session_id` to the client when they changed
-    /// since it was last sent them. The client keeps one chat's totals, so
-    /// an attach sends another chat's right before the chat itself, after
-    /// the steps that can fail, while the chat it still shows keeps its own.
-    pub(super) async fn send_totals(&mut self, session_id: SessionId) {
-        if self.totals.read.is_none_or(|(chat, _)| chat != session_id) {
+        if self.totals.head == result.head {
+            self.totals.counted = Some(result.usage);
+        } else if let Some(nodes) = self.window.nodes(branch)
+            && let Some((tail, usage)) = extend(result.head, result.usage.clone(), nodes)
+            && tail == self.totals.head
+        {
+            self.totals.counted = Some(usage);
+        } else if self.totals.head == result.original {
+            // Only the reader advanced. Skip replies it has already counted
+            // when the next window catches up.
+            self.totals.head = result.head;
+            self.totals.counted = Some(result.usage);
+        } else {
+            // A newer page evicted the snapshot or both readers advanced.
+            // Never pair a total for a different head with the current page.
+            if matches!(self.totals.retry, Retry::Available) {
+                self.totals.retry = Retry::WhenIdle;
+            }
             return;
         }
-        let usage = self.totals.counted.as_ref().map(|(_, usage)| usage.clone());
+        self.send_totals(session).await;
+    }
+
+    async fn send_totals(&mut self, session_id: SessionId) {
+        let usage = self.totals.counted.clone();
         let sent = Some((session_id, usage.clone()));
         if self.totals.sent != sent {
             self.totals.sent = sent;
             self.emit(Update::Totals { session_id, usage }).await;
-        }
-    }
-
-    /// Reads the statistics again, and then `branch`, whose end they count
-    /// up to. Only once: a chat that grew while they were read, as one
-    /// whose turn is running can, then misses what was appended between
-    /// the reading and the read of the branch, at most what one reply adds,
-    /// rather than have the journal scan the whole chat again. Returns the
-    /// totals and the node they end at.
-    async fn settle_totals(
-        &mut self,
-        session_id: SessionId,
-        branch: BranchId,
-    ) -> Result<Option<(Option<NodeId>, TokenUsage)>, TuiError> {
-        let Some(usage) = self.session_usage(session_id).await? else {
-            return Ok(None);
-        };
-        let head = self.branch(branch).await?.head;
-        Ok(Some((head, usage)))
-    }
-
-    /// The chat's token totals from its session statistics, or `None` when
-    /// the daemon could not count them. A connection that failed, or a
-    /// daemon that stops, fails as the worker's other reads do.
-    async fn session_usage(
-        &mut self,
-        session_id: SessionId,
-    ) -> Result<Option<TokenUsage>, TuiError> {
-        let stats = ClientAction::GetSessionStats { session_id };
-        match self.ask_within(stats, STATS_TIMEOUT).await {
-            Ok(ServerResult::SessionStats(stats)) => Ok(Some(stats.usage)),
-            Ok(_) => Ok(None),
-            Err(TuiError::Runtime(RuntimeError::Remote(error))) if !is_shutdown_refusal(&error) => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
         }
     }
 }

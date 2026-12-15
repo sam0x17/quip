@@ -559,6 +559,7 @@ async fn after_attach(
                 let streamed = stream.update(update);
                 chat.preview(TurnPreview {
                     steerable: true,
+                    cache_apart: None,
                     lease: RunLease {
                         run_id: run.id,
                         epoch: run.epoch,

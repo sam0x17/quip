@@ -13,6 +13,11 @@ pub struct TurnPreview {
     /// Mail-only answer runs and older daemons leave Escape as pause.
     #[serde(default)]
     pub steerable: bool,
+    /// Whether this request reports cached tokens separately from input.
+    /// The next model preference can change while a reply is in flight.
+    /// Absent before generation and on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_apart: Option<bool>,
     pub text: String,
     pub thinking: String,
     pub tools: Vec<PreviewToolCall>,

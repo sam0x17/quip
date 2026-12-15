@@ -370,6 +370,7 @@ pub(crate) enum Update {
         session_id: SessionId,
         stats: SessionStats,
     },
+    SessionStatsFailed(SessionId),
     /// The chat's token totals for the footer, every branch included; `None`
     /// when the daemon could not count them.
     Totals {
@@ -852,6 +853,7 @@ pub(crate) async fn work(
         trust: trust::State::new(approve),
         link: Default::default(),
         totals: Default::default(),
+        report: Default::default(),
         window: Default::default(),
     };
     let initial = match mode {
@@ -916,6 +918,14 @@ pub(crate) async fn work(
         let result = tokio::select! {
             biased;
             action = actions.recv() => match action { Some(action) => worker.handle(action).await, None => break },
+            update = worker.report.reading() => {
+                worker.emit(update).await;
+                Ok(())
+            }
+            result = worker.totals.reading() => {
+                worker.finish_totals(result).await;
+                Ok(())
+            }
             _ = tick.tick() => worker.tick().await,
         };
         if let Err(error) = result
@@ -983,6 +993,8 @@ struct Worker {
     link: outage::Link,
     /// The footer's token totals for the attached chat.
     totals: totals::Totals,
+    /// The user's /session request, separate from interactive commands.
+    report: totals::Report,
     /// The newest page of the attached chat's active branch, while the
     /// client shows it.
     window: window::Window,
@@ -1073,6 +1085,23 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
             .await
             .map_err(|_| TuiError::Message("daemon connection timed out".into()))??,
     )
+}
+
+/// A connection for a background read, bound to it when it is ephemeral.
+async fn open_chat_reader(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+) -> Result<Client, TuiError> {
+    let mut client = connect(paths).await?;
+    if private {
+        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+        if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
+        {
+            return Err(TuiError::Message("ephemeral session is unavailable".into()));
+        }
+    }
+    Ok(client)
 }
 
 /// How long the worker's connection waits for most replies. A reply that
@@ -1948,15 +1977,13 @@ impl Worker {
                 self.emit(Update::TreePage { page, after }).await;
             }
             Action::SessionStats(session_id) => {
-                let ServerResult::SessionStats(stats) = self
-                    .ask(ClientAction::GetSessionStats { session_id })
-                    .await?
-                else {
-                    return Err(TuiError::Message(
-                        "unexpected session statistics response".into(),
-                    ));
-                };
-                self.emit(Update::SessionStats { session_id, stats }).await;
+                if self.attached.as_ref().is_some_and(|s| s.id == session_id) {
+                    self.report.begin(
+                        &self.paths,
+                        session_id,
+                        self.private_scope == Some(session_id),
+                    );
+                }
             }
             Action::CopyLastAssistant(session_id) => {
                 let branch = self.session(session_id).await?.active_branch;
@@ -3011,9 +3038,7 @@ impl Worker {
         self.leave_extension_command(Some(id));
         self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
-        let totals = self.totals_before(id, &branch, true).await?;
         let nodes = self.history(branch.id, None).await?;
-        self.count_totals(id, branch.id, totals, &nodes).await?;
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
         self.shell = None;
@@ -3040,7 +3065,9 @@ impl Worker {
         // A refusal of the flags is shown with the chat, which then keeps
         // whatever the user decides after it.
         self.trust.flags_applied(id);
-        self.send_totals(id).await;
+        self.report = totals::Report::default();
+        self.totals = totals::Totals::default();
+        self.update_totals(&branch, &nodes).await;
         let shown = window::Shown::new(branch.id, nodes.clone());
         self.emit(Update::Attached {
             ephemeral,
@@ -3252,6 +3279,8 @@ impl Worker {
         self.viewing_older = false;
         self.tool_summaries.forget();
         self.patches.forget();
+        self.report = totals::Report::default();
+        self.totals = totals::Totals::default();
         self.agent_names.forget();
         self.window.forget();
         if self.pending_attach == Some(id) {
@@ -3335,11 +3364,7 @@ impl Worker {
             != Some((branch.id, branch.context_revision))
         {
             if !self.viewing_older {
-                let totals = self.totals_before(session.id, &branch, false).await?;
                 let (nodes, change) = self.newest_page(branch.id).await?;
-                self.count_totals(session.id, branch.id, totals, &nodes)
-                    .await?;
-                self.send_totals(session.id).await;
                 let summaries = self.summaries_for(session.id, &nodes).await;
                 let names = self.names_for(&session, &nodes).await;
                 history.push(Update::History {
@@ -3366,6 +3391,10 @@ impl Worker {
             self.refresh_goal_card(session.id).await;
         }
         for update in history {
+            // Only advance the count once the matching page can be shown.
+            if let Update::History { branch, nodes, .. } = &update {
+                self.update_totals(branch, nodes).await;
+            }
             self.emit(update).await;
         }
         if let Some(change) = shown {
@@ -3374,6 +3403,7 @@ impl Worker {
         if let Some(branch) = fresh {
             self.branch = Some(branch);
         }
+        self.retry_idle_totals(session.id, session.active_branch);
         if self.run != previous_run {
             self.emit(Update::Run(self.run.clone())).await;
         }

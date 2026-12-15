@@ -77,6 +77,7 @@ impl Progress {
                 observer,
                 preview: TurnPreview {
                     steerable: false,
+                    cache_apart: None,
                     lease,
                     stream_id: NodeId::new().to_string(),
                     revision: 0,
@@ -113,8 +114,11 @@ impl Progress {
             .map(|state| state.preview.stream_id.clone())
     }
 
-    pub(super) fn generation(&mut self) {
+    pub(super) fn generation(&mut self, model: &str) {
         self.clear_stream();
+        if let Some(state) = &mut self.state {
+            state.preview.cache_apart = Some(TokenUsage::cache_apart_for(Some(model)));
+        }
         self.phase(TurnPhase::Generating);
     }
 
@@ -131,6 +135,7 @@ impl Progress {
         state.preview.thinking.clear();
         state.preview.tools.clear();
         state.preview.usage = TokenUsage::default();
+        state.preview.cache_apart = None;
         state.preview.truncated = false;
         state.preview.prefill = None;
         state.prompt_timer = Default::default();
@@ -524,7 +529,7 @@ mod tests {
             },
             None,
         );
-        progress.generation();
+        progress.generation("local-qwen4");
         assert_eq!(progress.thinking_ms(), None);
         progress.event(&ModelEvent::Thinking("plan".into()));
         progress.thinking.start = Some(Instant::now() - Duration::from_secs(2));
@@ -535,7 +540,7 @@ mod tests {
         assert_eq!(progress.thinking_ms(), Some(duration));
         progress.event(&ModelEvent::Thinking("again".into()));
         assert_eq!(progress.thinking_ms(), None);
-        progress.generation();
+        progress.generation("local-qwen4");
         assert_eq!(progress.thinking_ms(), None);
         progress.event(&ModelEvent::Thinking("new".into()));
         progress.end_generation();
@@ -576,7 +581,7 @@ mod tests {
             processed: 4_000,
             time_ms: 1_000,
         };
-        progress.generation();
+        progress.generation("local-qwen4");
         progress.reading(counts);
         progress.flush();
         let read = snapshots.last();
@@ -586,9 +591,11 @@ mod tests {
         progress.event(&ModelEvent::Text("reply".into()));
         progress.flush();
         assert!(snapshots.last().prefill.is_none());
-        progress.generation();
+        assert_eq!(snapshots.last().cache_apart, Some(false));
+        progress.generation("local-qwen4");
         progress.reading(counts);
-        progress.generation();
+        progress.generation("codex/gpt-5.5");
+        assert_eq!(snapshots.last().cache_apart, Some(true));
         assert!(snapshots.last().prefill.is_none());
         progress.reading(counts);
         progress.phase(TurnPhase::Paused);
@@ -612,7 +619,7 @@ mod tests {
             time_ms: (30 * x + x * x) * 1000,
         };
         for reset in 0..3 {
-            progress.generation();
+            progress.generation("local-qwen4");
             for x in 1..=4 {
                 progress.reading(counts(x));
             }
@@ -628,7 +635,7 @@ mod tests {
                     <= 1
             );
             match reset {
-                0 => progress.generation(),
+                0 => progress.generation("local-qwen4"),
                 1 => progress.phase(TurnPhase::Paused),
                 _ => progress.event(&ModelEvent::Text("reply".into())),
             }
@@ -648,7 +655,7 @@ mod tests {
             epoch: 1,
         };
         let mut progress = Progress::new(lease, Some(snapshots.clone()));
-        progress.generation();
+        progress.generation("local-qwen4");
         let text = "🦊λ".repeat(PREVIEW_TEXT_BYTES / 4);
         let thinking = "思".repeat(PREVIEW_THINKING_BYTES / 2);
         let arguments = "\"λ\"".repeat(PREVIEW_ARGUMENT_BYTES);
@@ -694,7 +701,7 @@ mod tests {
         assert!(parsed.to_string().starts_with(&running.arguments));
         assert_eq!(executing.text_offset, first.text_offset);
 
-        progress.generation();
+        progress.generation("local-qwen4");
         progress.event(&ModelEvent::Text("next".into()));
         progress.flush();
         let second = snapshots.last();
@@ -735,7 +742,7 @@ mod tests {
             epoch: 1,
         };
         let mut progress = Progress::new(lease, Some(recorder.clone()));
-        progress.generation();
+        progress.generation("local-qwen4");
         let seal = ReasoningSeal {
             family: SealFamily::Anthropic,
             model: "claude-opus-5-5".into(),
@@ -784,7 +791,7 @@ mod tests {
         let first = recorder.0.lock().unwrap().last().unwrap().notices.clone();
         assert_eq!(first, ["Quip is using the Codex pipe."]);
 
-        progress.generation();
+        progress.generation("local-qwen4");
         progress.event(&ModelEvent::Text("partial".into()));
         // A stream's notice publishes at once, past the publish interval.
         progress.event(&ModelEvent::Notice("Codex 0.176.0 is untested.".into()));

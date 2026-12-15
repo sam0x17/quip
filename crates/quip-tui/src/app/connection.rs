@@ -333,6 +333,7 @@ mod tests {
     fn preview_with(app: &App, wait: Option<TurnWait>) -> TurnPreview {
         TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: app.run.as_ref().unwrap().lease(),
             stream_id: "stream".into(),
             revision: 1,
@@ -349,6 +350,31 @@ mod tests {
             prefill: None,
             wait,
         }
+    }
+
+    #[test]
+    fn a_late_preview_carries_the_issuing_models_cache_accounting() {
+        let mut app = running_app();
+        let mut preview = preview_with(&app, None);
+        preview.phase = TurnPhase::Generating;
+        preview.usage = TokenUsage {
+            input: 14,
+            output: 41,
+            cache_read: 4096,
+            cache_write: 322,
+        };
+        preview.cache_apart = Some(true);
+        app.update(Update::Preview(preview.clone()));
+        let shown = super::super::tests::drawn_screen(&mut app, 160, 24);
+        assert!(shown.contains("CH92.4%"), "{shown}");
+        preview.stream_id = "second".into();
+        preview.revision += 1;
+        preview.cache_apart = Some(false);
+        preview.usage.input = 5120;
+        preview.usage.cache_write = 0;
+        app.update(Update::Preview(preview));
+        let shown = super::super::tests::drawn_screen(&mut app, 160, 24);
+        assert!(shown.contains("CH80.0%"), "{shown}");
     }
 
     #[test]

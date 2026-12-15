@@ -83,6 +83,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         trust: Default::default(),
         link: Default::default(),
         totals: Default::default(),
+        report: Default::default(),
         window: Default::default(),
     }
 }
@@ -765,26 +766,9 @@ pub(super) async fn answer_trust(stream: &mut BufReader<tokio::net::UnixStream>,
     reply(stream, &request, quiet_trust(id)).await;
 }
 
-/// Answers the read of the chat's statistics that comes between the
-/// attach's branch and window reads: nothing counted yet.
-async fn answer_stats(stream: &mut BufReader<tokio::net::UnixStream>, id: SessionId) {
-    let request = read_request(stream).await;
-    assert!(
-        matches!(request.action, ClientAction::GetSessionStats { session_id } if session_id == id),
-        "expected the chat's statistics, got {:?}",
-        request.action
-    );
-    reply(
-        stream,
-        &request,
-        ServerResult::SessionStats(SessionStats::default()),
-    )
-    .await;
-}
-
-/// The footer's totals that the worker sends before it shows chat `id`.
+/// Clear the previous count until the new chat has been counted.
 fn totals_for(update: Option<Update>, id: SessionId) -> bool {
-    matches!(update, Some(Update::Totals { session_id, usage: Some(_) }) if session_id == id)
+    matches!(update, Some(Update::Totals { session_id, usage: None }) if session_id == id)
 }
 
 async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
@@ -1652,16 +1636,15 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             let mut stream = BufReader::new(stream);
             // The inventory is read on its own connection, which this
             // fixture never answers.
-            for step in 0..8 {
+            for step in 0..7 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::BindSession { .. }, 0) => ServerResult::BoundSession { session: session.clone(), ephemeral: false },
                     (ClientAction::GetProjectTrust { .. }, 1) => quiet_trust(id),
                     (ClientAction::GetBranch { .. }, 2) => ServerResult::Branch(branch.clone()),
-                    (ClientAction::GetSessionStats { session_id }, 3) if *session_id == id => ServerResult::SessionStats(SessionStats::default()),
-                    (ClientAction::ReadBranch { .. }, 4) => ServerResult::Nodes(Vec::new()),
-                    (ClientAction::GetActiveRun { .. }, 5) => ServerResult::ActiveRun(None),
-                    (ClientAction::GetChatModels { session_id }, 6) if *session_id == id => ServerResult::ChatModels(ChatModelState {
+                    (ClientAction::ReadBranch { .. }, 3) => ServerResult::Nodes(Vec::new()),
+                    (ClientAction::GetActiveRun { .. }, 4) => ServerResult::ActiveRun(None),
+                    (ClientAction::GetChatModels { session_id }, 5) if *session_id == id => ServerResult::ChatModels(ChatModelState {
                         turn_preferences: None,
                         session_id: id,
                         preferences: ChatModelPreferences::default(),
@@ -1681,7 +1664,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         switch_thinking: Default::default(),
                         providers: Vec::new(),
                     }),
-                    (ClientAction::GetQueuedInputs { .. }, 7) => ServerResult::QueuedInputs(Vec::new()),
+                    (ClientAction::GetQueuedInputs { .. }, 6) => ServerResult::QueuedInputs(Vec::new()),
                     _ => panic!("unexpected attach request {request:?}"),
                 };
                 reply(&mut stream, &request, result).await;
@@ -1785,6 +1768,7 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
                         previews += 1;
                         ServerResult::TurnPreview(Some(TurnPreview {
                             steerable: true,
+                            cache_apart: None,
                             lease,
                             stream_id: "stream".into(),
                             revision: 3,
@@ -1885,7 +1869,7 @@ async fn external_branch_selection_discards_previous_branch_run() {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
-            for step in 0..6 {
+            for step in 0..5 {
                 let request = read_request(&mut stream).await;
                 let result = match (&request.action, step) {
                     (ClientAction::GetSession { .. }, 0) => {
@@ -1894,22 +1878,17 @@ async fn external_branch_selection_discards_previous_branch_run() {
                     (ClientAction::GetBranch { branch_id }, 1) if *branch_id == new_branch.id => {
                         ServerResult::Branch(new_branch.clone())
                     }
-                    (ClientAction::GetSessionStats { session_id }, 2)
-                        if *session_id == new_session.id =>
-                    {
-                        ServerResult::SessionStats(SessionStats::default())
-                    }
-                    (ClientAction::ReadBranch { branch_id, .. }, 3)
+                    (ClientAction::ReadBranch { branch_id, .. }, 2)
                         if *branch_id == new_branch.id =>
                     {
                         ServerResult::Nodes(Vec::new())
                     }
-                    (ClientAction::GetActiveRun { session_id }, 4)
+                    (ClientAction::GetActiveRun { session_id }, 3)
                         if *session_id == new_run.session_id =>
                     {
                         ServerResult::ActiveRun(Some(new_run.clone()))
                     }
-                    (ClientAction::GetQueuedInputs { branch_id, .. }, 5)
+                    (ClientAction::GetQueuedInputs { branch_id, .. }, 4)
                         if *branch_id == new_branch.id =>
                     {
                         ServerResult::QueuedInputs(Vec::new())
@@ -7309,15 +7288,14 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
                     reply(&mut stream, &write, ServerResult::ChatModels(launch_chat_models(id, 4))).await;
                 }
                 answer_trust(&mut stream, id).await;
-                for step in 0..6 {
+                for step in 0..5 {
                     let request = read_request(&mut stream).await;
                     let result = match (&request.action, step) {
                         (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
-                        (ClientAction::GetSessionStats { .. }, 1) => ServerResult::SessionStats(SessionStats::default()),
-                        (ClientAction::ReadBranch { .. }, 2) => ServerResult::Nodes(Vec::new()),
-                        (ClientAction::GetActiveRun { .. }, 3) => ServerResult::ActiveRun(None),
-                        (ClientAction::GetChatModels { .. }, 4) => ServerResult::ChatModels(launch_chat_models(id, 4)),
-                        (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+                        (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
+                        (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
+                        (ClientAction::GetChatModels { .. }, 3) => ServerResult::ChatModels(launch_chat_models(id, 4)),
+                        (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
                         _ => panic!("unexpected attach request {request:?}"),
                     };
                     reply(&mut stream, &request, result).await;
@@ -7381,7 +7359,6 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::GetBranch { .. }));
             reply(&mut stream, &request, ServerResult::Branch(branch)).await;
-            answer_stats(&mut stream, id).await;
             let request = read_request(&mut stream).await;
             assert!(matches!(request.action, ClientAction::ReadBranch { .. }));
             reply(&mut stream, &request, ServerResult::Nodes(Vec::new())).await;
@@ -7477,19 +7454,16 @@ pub(super) async fn answer_shown(
     id: SessionId,
     branch: &Branch,
 ) {
-    for step in 0..6 {
+    for step in 0..5 {
         let request = read_request(stream).await;
         let result = match (&request.action, step) {
             (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
-            (ClientAction::GetSessionStats { session_id }, 1) if *session_id == id => {
-                ServerResult::SessionStats(SessionStats::default())
-            }
-            (ClientAction::ReadBranch { .. }, 2) => ServerResult::Nodes(Vec::new()),
-            (ClientAction::GetActiveRun { .. }, 3) => ServerResult::ActiveRun(None),
-            (ClientAction::GetChatModels { .. }, 4) => {
+            (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
+            (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
+            (ClientAction::GetChatModels { .. }, 3) => {
                 ServerResult::ChatModels(launch_chat_models(id, 3))
             }
-            (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
+            (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
             _ => panic!("unexpected attach request {request:?}"),
         };
         reply(stream, &request, result).await;
@@ -8111,13 +8085,10 @@ async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
             )
             .await;
             answer_trust(&mut stream, id).await;
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let request = read_request(&mut stream).await;
                 let result = match &request.action {
                     ClientAction::GetBranch { .. } => ServerResult::Branch(branch.clone()),
-                    ClientAction::GetSessionStats { .. } => {
-                        ServerResult::SessionStats(SessionStats::default())
-                    }
                     ClientAction::ReadBranch { .. } => ServerResult::Nodes(Vec::new()),
                     ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
                     other => panic!("unexpected attach request {other:?}"),

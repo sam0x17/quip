@@ -1,5 +1,5 @@
 //! The footer's token totals (performance design R-P8) through a daemon and
-//! the headless client: before the chat is first drawn they count the whole
+//! the headless client: after the first frame they count the whole
 //! chat as its session statistics do, an abandoned branch and an imported
 //! usage entry included, and they stay equal to the statistics as replies
 //! arrive and when another branch is selected. Claude and Codex replies and
@@ -128,7 +128,8 @@ async fn statistics(client: &mut Client, id: SessionId) -> TokenUsage {
 fn expected(usage: &TokenUsage) -> String {
     let format = |count: u64| match count {
         0..=999 => count.to_string(),
-        _ => format!("{:.1}k", count as f64 / 1000.0),
+        1000..=9999 => format!("{:.1}k", count as f64 / 1000.0),
+        _ => format!("{}k", (count + 500) / 1000),
     };
     let uncached = usage.input - usage.cache_read - usage.cache_write;
     [
@@ -160,9 +161,10 @@ fn footer(screen: &str) -> Option<String> {
     Some(counts.join(" "))
 }
 
-/// Ends a wait at the first frame showing `text`, and keeps its footer.
+/// Stop when the requested answer and its expected counts are both visible.
 struct Shows<'a> {
     text: &'a str,
+    expected: Option<String>,
     footer: Option<String>,
 }
 
@@ -173,13 +175,17 @@ impl Hooks for Shows<'_> {
             return false;
         }
         self.footer = footer(&screen);
-        true
+        self.expected.is_none() || self.expected == self.footer
     }
 }
 
-/// Waits until `chat` shows `text` and returns the footer of that frame.
-async fn shown(chat: &mut HeadlessChat, text: &str) -> Option<String> {
-    let mut hooks = Shows { text, footer: None };
+/// Wait until the background count reaches the footer.
+async fn shown(chat: &mut HeadlessChat, text: &str, whole: &TokenUsage) -> Option<String> {
+    let mut hooks = Shows {
+        text,
+        expected: Some(expected(whole)),
+        footer: None,
+    };
     chat.wait(&mut hooks, LIMIT)
         .await
         .unwrap_or_else(|error| panic!("{text} was not shown: {error}\n{}", chat.screen()));
@@ -239,14 +245,19 @@ fn the_footer_counts_the_whole_chat_as_its_statistics_do() {
         let whole = statistics(&mut client, id).await;
         assert_eq!(whole, usage(3_130, 145, 2_510, 100));
 
-        // The first frame that shows the chat already counts all of it.
+        // The first frame counts the page. The background update adds
+        // the reply on the other branch without another history read.
         let mut hooks = Shows {
             text: "The third answer.",
+            expected: None,
             footer: None,
         };
         let (mut chat, _) = attach_headless(paths.clone(), id, 120, 40, &mut hooks, LIMIT)
             .await
             .unwrap();
+        assert_eq!(hooks.footer.as_deref(), Some("↑420 ↓85 R1.5k"));
+        hooks.expected = Some(expected(&whole));
+        chat.wait(&mut hooks, LIMIT).await.unwrap();
         assert_eq!(hooks.footer.as_deref(), Some("↑520 ↓145 R2.5k W100"));
         assert_eq!(hooks.footer, Some(expected(&whole)));
 
@@ -260,7 +271,7 @@ fn the_footer_counts_the_whole_chat_as_its_statistics_do() {
         .await;
         let whole = statistics(&mut client, id).await;
         assert_eq!(
-            shown(&mut chat, "The fourth answer.").await,
+            shown(&mut chat, "The fourth answer.", &whole).await,
             Some(expected(&whole))
         );
 
@@ -268,14 +279,14 @@ fn the_footer_counts_the_whole_chat_as_its_statistics_do() {
         // to them.
         navigate(&mut client, id, second).await;
         assert_eq!(
-            shown(&mut chat, "The second answer.").await,
+            shown(&mut chat, "The second answer.", &whole).await,
             Some(expected(&whole))
         );
         turn(&mut client, id, "The fifth answer.", usage(100, 10, 0, 0)).await;
         let whole = statistics(&mut client, id).await;
         assert_eq!(whole, usage(3_730, 175, 2_910, 100));
         assert_eq!(
-            shown(&mut chat, "The fifth answer.").await,
+            shown(&mut chat, "The fifth answer.", &whole).await,
             Some("↑720 ↓175 R2.9k W100".into())
         );
         drop(chat);
@@ -333,6 +344,7 @@ fn claude_and_codex_replies_show_their_recorded_input() {
 
         let mut hooks = Shows {
             text: "The Codex answer.",
+            expected: Some(expected(&whole)),
             footer: None,
         };
         let (mut chat, _) = attach_headless(paths.clone(), id, 120, 40, &mut hooks, LIMIT)
@@ -353,7 +365,9 @@ fn claude_and_codex_replies_show_their_recorded_input() {
         .await;
         let whole = statistics(&mut client, id).await;
         assert_eq!(
-            shown(&mut chat, "The local answer.").await.as_deref(),
+            shown(&mut chat, "The local answer.", &whole)
+                .await
+                .as_deref(),
             Some("↑1.6k ↓109 R9.7k W322")
         );
         assert_eq!(expected(&whole), "↑1.6k ↓109 R9.7k W322");
@@ -538,6 +552,7 @@ fn an_imported_session_shows_the_totals_its_file_records() {
         assert_eq!(whole, usage(316 + 16_805 + 372, 90, 16_805, 372));
         let mut hooks = Shows {
             text: "The last imported answer.",
+            expected: Some(expected(&whole)),
             footer: None,
         };
         let (chat, _) = attach_headless(paths.clone(), id, 120, 40, &mut hooks, LIMIT)

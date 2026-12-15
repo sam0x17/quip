@@ -68,6 +68,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        stats_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
@@ -143,6 +144,7 @@ async fn a_test_idle_limit_closes_a_silent_client_sooner() {
         settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        stats_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: Admission::new(),
         lifecycle,
         engine: mpsc::channel(1).0,
@@ -196,6 +198,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        stats_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
@@ -357,6 +360,7 @@ async fn a_chats_tool_selection_is_read_by_the_journal_worker_without_admission(
         settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        stats_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
@@ -463,6 +467,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
         settings_hold: None,
         blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
         blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        stats_admission: Arc::new(tokio::sync::Semaphore::new(1)),
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
@@ -537,4 +542,115 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
     assert_eq!(resolve(prefix).await, Some(session_id));
     assert_eq!(resolve("not-an-id".into()).await, None);
     connection.abort();
+}
+
+#[tokio::test]
+async fn a_session_count_yields_to_other_journal_requests_and_keeps_its_boundary() {
+    let mut store = Store::in_memory().unwrap();
+    let session_id = SessionId::new();
+    let branch_id = BranchId::new();
+    let create = CommandRequest::new(Command::CreateSession {
+        id: session_id,
+        branch_id,
+        parent_id: None,
+        cwd: "/project".into(),
+        name: "statistics".into(),
+        environment: None,
+        tools: None,
+    });
+    store.execute(&create, 1).unwrap();
+    let append = move |store: &mut Store| {
+        let branch = store.get_branch(branch_id)?;
+        let request = CommandRequest::new(Command::AppendNode {
+            session_id,
+            branch_id,
+            expected_revision: branch.context_revision,
+            id: NodeId::new(),
+            lease: None,
+            consume_mail: None,
+            payload: NodePayload::Message(Message::text(Role::User, "question")),
+        });
+        store.execute(&request, 2)
+    };
+    for _ in 0..129 {
+        append(&mut store).unwrap();
+    }
+    let (sender, mut jobs) = mpsc::channel::<Job>(4);
+    let journal = JournalHandle::new(sender);
+    let blobs = Arc::new(BlobStore::in_memory());
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let scans = Arc::new(tokio::sync::Semaphore::new(1));
+        let count = session_stats(&journal, session_id, &blobs, &scans, &permits);
+        tokio::pin!(count);
+        // Drive the real queue one job at a time. Queue a write while
+        // the first page is being read, before the next can be submitted.
+        for _ in 0..2 {
+            tokio::select! {
+                job = jobs.recv() => job.unwrap()(&mut store),
+                _ = &mut count => panic!("count ended before releasing the first page"),
+            }
+        }
+        assert_eq!(scans.available_permits(), 0);
+        assert_eq!(permits.available_permits(), 1);
+        let write = journal.call(append);
+        tokio::pin!(write);
+        tokio::select! {
+            job = jobs.recv() => job.unwrap()(&mut store),
+            _ = &mut write => panic!("no write has run yet"),
+        }
+        write.await.unwrap();
+        let page = tokio::select! {
+            job = jobs.recv() => job.unwrap(),
+            _ = &mut count => panic!("the second page must run separately"),
+        };
+        page(&mut store);
+        let ServerResult::SessionStats(stats) = count.await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(stats.user_messages, 129);
+        assert_eq!(scans.available_permits(), 1);
+        assert_eq!(
+            store
+                .session_stats(session_id, &blobs)
+                .unwrap()
+                .user_messages,
+            130
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_disconnected_count_keeps_its_slot_until_the_journal_releases_the_job() {
+    let (sender, mut jobs) = mpsc::channel::<Job>(4);
+    let journal = JournalHandle::new(sender);
+    let blobs = Arc::new(BlobStore::in_memory());
+    let scans = Arc::new(tokio::sync::Semaphore::new(1));
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let count = || session_stats(&journal, SessionId::new(), &blobs, &scans, &permits);
+    let mut first = Box::pin(count());
+    let mut second = Box::pin(count());
+    // Poll each request just until it needs a slot or a journal reply.
+    async fn poll_once<F: std::future::Future>(request: &mut std::pin::Pin<Box<F>>) {
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    poll_once(&mut first).await;
+    let accepted = jobs.try_recv().unwrap();
+    drop(first);
+    poll_once(&mut second).await;
+    assert!(jobs.is_empty());
+    assert_eq!(scans.available_permits(), 0);
+    assert_eq!(permits.available_permits(), 1);
+    accepted(&mut Store::in_memory().unwrap());
+    poll_once(&mut second).await;
+    assert_eq!(jobs.len(), 1);
+    drop(second);
+    drop(jobs);
+    assert_eq!(scans.available_permits(), 1);
 }

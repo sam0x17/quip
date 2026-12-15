@@ -536,6 +536,8 @@ async fn serve_inner(
         let tool_signal = supervisor.as_ref().map(Supervisor::tool_signal);
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
+        // Imported histories can retain a large mapping across journal jobs.
+        let stats_admission = Arc::new(tokio::sync::Semaphore::new(2));
         let staging = crate::transfer::prepare_staging(&paths.state)?;
         #[cfg(test)]
         let model_environment = options
@@ -952,6 +954,7 @@ async fn serve_inner(
                         mail_views: supervisor.as_ref().map(Supervisor::mail_views),
                         blobs: blobs.clone(),
                         blob_admission: blob_admission.clone(),
+                        stats_admission: stats_admission.clone(),
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
                         engine: engine_sender.clone(),
@@ -1039,6 +1042,7 @@ struct ConnectionServices {
     mail_views: Option<crate::execution::MailViews>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
+    stats_admission: Arc<tokio::sync::Semaphore>,
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
@@ -1057,6 +1061,52 @@ async fn hung_up(stream: &mut BufReader<UnixStream>) {
         Ok([]) | Err(_) => {}
         Ok(_) => std::future::pending().await,
     }
+}
+
+/// Yield the journal to other clients between pages. The connection owns
+/// the scan, so a disconnect cancels the remaining journal reads.
+async fn session_stats(
+    journal: &JournalHandle,
+    session_id: SessionId,
+    blobs: &Arc<BlobStore>,
+    scans: &Arc<tokio::sync::Semaphore>,
+    admission: &Arc<tokio::sync::Semaphore>,
+) -> std::result::Result<ServerResult, ProtocolError> {
+    // The permit travels with the mapping, even if a client disconnects
+    // with a job still queued. Leave blob permits free until the final read.
+    let slot = scans
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| protocol(ErrorCode::Busy, "daemon is shutting down"))?;
+    let (mut scan, mut slot) = journal
+        .call(move |store| Ok((store.begin_session_stats(session_id)?, slot)))
+        .await
+        .map_err(store_error)?;
+    while scan.has_more() {
+        (scan, slot) = journal
+            .call(move |store| Ok((scan.advance(store)?, slot)))
+            .await
+            .map_err(store_error)?;
+    }
+    let stats = if scan.has_sources() {
+        let permit = admission
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| protocol(ErrorCode::Busy, "daemon is shutting down"))?;
+        let blobs = blobs.clone();
+        let owner = journal.clone();
+        tokio::task::spawn_blocking(move || {
+            let (_slot, _permit, _owner) = (slot, permit, owner);
+            scan.finish(&blobs)
+        })
+        .await
+        .map_err(|_| protocol(ErrorCode::Internal, "could not count imported messages"))?
+    } else {
+        scan.finish(blobs)
+    };
+    stats.map(ServerResult::SessionStats).map_err(store_error)
 }
 
 async fn engine_request(
@@ -1085,6 +1135,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         mail_views,
         blobs: durable_blobs,
         blob_admission,
+        stats_admission,
         admission,
         lifecycle,
         engine,
@@ -1464,6 +1515,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 result = read_context(journal, session_id, offset, limit) => {
                     result.map(|page| ServerResult::Context(Box::new(page)))
                 }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
+        } else if let ClientAction::GetSessionStats { session_id } = request.action {
+            tokio::select! {
+                result = session_stats(journal, session_id, blobs, &stats_admission, &blob_admission) => result,
                 () = hung_up(&mut stream) => return Ok(()),
             }
         } else if let ClientAction::ListSessionCards { ids } = request.action {
@@ -2160,9 +2216,6 @@ fn dispatch(
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
         ClientAction::GetRunOrigin { run_id } => ServerResult::RunOrigin(store.run_origin(run_id)?),
-        ClientAction::GetSessionStats { session_id } => {
-            ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
-        }
         ClientAction::GetSessionCard { session_id } => {
             let mut card = store.session_card(session_id)?;
             card.goal = goals::session_card_goal(store, blobs, session_id)?;
@@ -2230,6 +2283,7 @@ fn dispatch(
         | ClientAction::GetTurnPhase { .. }
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
+        | ClientAction::GetSessionStats { .. }
         | ClientAction::ListSessionCards { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::GetToolPatch { .. }

@@ -761,6 +761,45 @@ fn tree_label_cas_replay_and_clear_use_the_latest_label() {
 }
 
 #[test]
+fn stats_pages_allow_interleaved_writes_without_mixing_snapshots() {
+    let mut store = Store::in_memory().unwrap();
+    let blobs = quip_store::BlobStore::in_memory();
+    let session = new_session(&mut store);
+    let other = new_session(&mut store);
+    for i in 0..257 {
+        if i % 40 == 0 {
+            append(&mut store, &other, message(Role::User, "other chat"));
+        }
+        append(&mut store, &session, message(Role::User, "original"));
+    }
+    let incomplete = store.begin_session_stats(session.id).unwrap();
+    assert!(matches!(
+        incomplete.finish(&blobs),
+        Err(StoreError::Invalid(_))
+    ));
+    let mut scan = store.begin_session_stats(session.id).unwrap();
+    assert!(!scan.has_sources());
+    let mut pages = 0;
+    while scan.has_more() {
+        append(&mut store, &session, message(Role::Assistant, "new reply"));
+        scan = scan.advance(&store).unwrap();
+        pages += 1;
+        assert!(pages <= 3);
+    }
+    assert_eq!(pages, 3);
+    let original = scan.finish(&blobs).unwrap();
+    assert_eq!(
+        (original.total_messages, original.user_messages),
+        (257, 257)
+    );
+    let current = store.session_stats(session.id, &blobs).unwrap();
+    assert_eq!(
+        (current.total_messages, current.assistant_messages),
+        (260, 3)
+    );
+}
+
+#[test]
 fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
     let mut store = Store::in_memory().unwrap();
     let blobs = quip_store::BlobStore::in_memory();

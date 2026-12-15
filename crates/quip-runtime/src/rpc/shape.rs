@@ -63,18 +63,23 @@ pub(crate) fn thinking_levels(model: Option<&ChatModel>) -> Vec<&'static str> {
     }
 }
 
-/// Quip's prompt count, which already includes the cached part, and the upstream
-/// separate uncached count. A stream cut short can report its cache detail
-/// before its prompt total.
-fn prompt(usage: &TokenUsage) -> (u64, u64) {
-    let cached = usage.cache_read.saturating_add(usage.cache_write);
-    let prompt = usage.input.max(cached);
-    (prompt, prompt - cached)
+/// Split a prompt into whole and uncached counts. The model on the
+/// reply determines whether its input already includes the cached tokens.
+fn prompt(usage: &TokenUsage, cache_apart: bool) -> (u64, u64) {
+    let whole = usage.prompt(cache_apart);
+    let uncached = if cache_apart {
+        usage.input
+    } else {
+        whole
+            .saturating_sub(usage.cache_read)
+            .saturating_sub(usage.cache_write)
+    };
+    (whole, uncached)
 }
 
 /// The upstream `Usage`, with zero costs.
-pub(crate) fn usage(usage: &TokenUsage) -> Value {
-    let (prompt, uncached) = prompt(usage);
+pub(crate) fn usage(usage: &TokenUsage, cache_apart: bool) -> Value {
+    let (prompt, uncached) = prompt(usage, cache_apart);
     json!({
         "input": uncached,
         "output": usage.output,
@@ -87,7 +92,8 @@ pub(crate) fn usage(usage: &TokenUsage) -> Value {
 
 /// `get_session_stats`' `tokens`.
 pub(crate) fn tokens(usage: &TokenUsage) -> Value {
-    let (prompt, uncached) = prompt(usage);
+    // Session totals always include the cached part of every prompt.
+    let (prompt, uncached) = prompt(usage, false);
     json!({
         "input": uncached,
         "output": usage.output,
@@ -379,7 +385,10 @@ impl<'a> Shaper<'a> {
         shape.insert("model".into(), model.unwrap_or_default().into());
         shape.insert(
             "usage".into(),
-            usage(tokens.unwrap_or(&TokenUsage::default())),
+            usage(
+                tokens.unwrap_or(&TokenUsage::default()),
+                TokenUsage::cache_apart_for(model),
+            ),
         );
         shape.insert("stopReason".into(), stop.into());
         shape.insert("timestamp".into(), timestamp.into());
@@ -676,7 +685,7 @@ fn imported(metadata: &ImportedMetadata) -> (&'static str, Vec<(&'static str, Va
         ),
         ImportedMetadata::Usage(tokens) => (
             "usage",
-            vec![("kind", "imported".into()), ("usage", usage(tokens))],
+            vec![("kind", "imported".into()), ("usage", usage(tokens, true))],
         ),
         ImportedMetadata::Custom { kind } => custom(kind, None),
         ImportedMetadata::ExcludedShell => custom("quip.excluded_shell", None),

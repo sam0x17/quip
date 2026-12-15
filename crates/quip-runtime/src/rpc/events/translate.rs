@@ -179,6 +179,7 @@ struct Turn {
 /// A reply streaming from previews.
 struct Stream {
     id: String,
+    cache_apart: bool,
     blocks: Vec<Block>,
 }
 
@@ -1211,14 +1212,23 @@ impl Translator {
             let pending = self.pending_now();
             self.session("message_start", json!({ "message": pending }));
             self.expect_stream = false;
+            // Preferences changed during a reply apply to a later request.
+            let model = self.display.as_ref().map(|display| display.model.as_str());
+            let cache_apart = preview
+                .cache_apart
+                .unwrap_or_else(|| quip_types::TokenUsage::cache_apart_for(model));
             if let Some(turn) = self.turn() {
                 turn.stream = Some(Stream {
                     id: preview.stream_id.clone(),
+                    cache_apart,
                     blocks: Vec::new(),
                 });
             }
         }
-        let usage = shape::usage(&preview.usage);
+        let usage = shape::usage(
+            &preview.usage,
+            self.stream().is_some_and(|stream| stream.cache_apart),
+        );
         if !preview.thinking.is_empty() || preview.thinking_offset > 0 {
             self.grow(
                 BlockKind::Thinking,

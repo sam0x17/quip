@@ -537,6 +537,7 @@ pub(super) fn run_count(app: &mut App) {
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: run.lease(),
         stream_id: "fixture".into(),
         revision: 4,
@@ -676,6 +677,7 @@ fn queued(reads: usize) -> App {
     app.update(Update::Run(Some(run.clone())));
     app.update(Update::Preview(TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: run.lease(),
         stream_id: "fixture".into(),
         revision: 2,

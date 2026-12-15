@@ -90,6 +90,7 @@ use tokio::{
 
 /// Transcript rows per mouse wheel event.
 const WHEEL_ROWS: isize = 3;
+const COUNTING_CHAT: &str = "Reading chat statistics…";
 /// Image headers the worker reads per request, each at most 64 KiB.
 const IMAGE_READS_PER_BATCH: usize = 8;
 
@@ -602,6 +603,8 @@ struct App {
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// For older daemons, keep the first observed model's accounting.
+    preview_cache_apart: Option<bool>,
     /// Only a preview still ahead of the same history can be an unsaved reply.
     preview_head: Option<NodeId>,
     /// The provider notices already shown for a run attempt (CP §3.4).
@@ -802,6 +805,7 @@ impl Default for App {
             agent: None,
             mailbox: None,
             preview: None,
+            preview_cache_apart: None,
             preview_head: None,
             preview_notices: (None, Vec::new()),
             gpu_wait: None,
@@ -1654,9 +1658,19 @@ impl App {
                 provider,
                 result,
             } => self.provider_checked(session_id, provider, result),
+            Update::SessionStatsFailed(session_id) => {
+                if self.session.as_ref().is_some_and(|s| s.id == session_id) {
+                    if self.status == COUNTING_CHAT {
+                        self.status.clear();
+                    }
+                    self.notice("Could not read chat statistics. Try /session again.".into());
+                }
+            }
             Update::SessionStats { session_id, stats } => {
                 if let Some(session) = self.session.as_ref().filter(|s| s.id == session_id) {
-                    self.pending = false;
+                    if self.status == COUNTING_CHAT {
+                        self.status.clear();
+                    }
                     let file = if self.ephemeral {
                         "In-memory".into()
                     } else {
@@ -1776,6 +1790,17 @@ impl App {
                         self.clock.since(self.started),
                     );
                     self.note_wait(&preview);
+                    if preview.cache_apart.is_some()
+                        || self.preview_cache_apart.is_none()
+                        || self.preview.as_ref().is_none_or(|old| {
+                            old.stream_id != preview.stream_id || old.lease != preview.lease
+                        })
+                    {
+                        self.preview_cache_apart = preview.cache_apart.or_else(|| {
+                            self.effective_profile()
+                                .map(|profile| TokenUsage::cache_apart_for(Some(&profile.model)))
+                        });
+                    }
                     self.preview_head = self.transcript.latest_id();
                     self.preview = Some(preview);
                 }
@@ -2980,10 +3005,10 @@ impl App {
             }
             "/session" => {
                 if let Some(id) = self.session.as_ref().map(|session| session.id) {
-                    self.pending = self.send(actions, Action::SessionStats(id));
-                    if !self.pending {
+                    if !self.send(actions, Action::SessionStats(id)) {
                         return false;
                     }
+                    self.status = COUNTING_CHAT.to_owned();
                 } else {
                     self.notice("No chat attached.".into());
                 }
@@ -5274,6 +5299,10 @@ mod tests {
             assert!(
                 matches!(rx.try_recv(), Ok(Action::SessionStats(session_id)) if session_id == id)
             );
+            assert_eq!(app.status, COUNTING_CHAT);
+            assert!(!app.pending, "an explicit count must not block Enter");
+            // The report must never clear another command's pending state.
+            app.pending = true;
             let snapshot = SessionStats {
                 total_messages: 401,
                 user_messages: 100,
@@ -5297,7 +5326,9 @@ mod tests {
                 session_id: id,
                 stats: snapshot,
             });
-            assert!(!app.pending);
+            assert_ne!(app.status, COUNTING_CHAT);
+            assert!(app.pending);
+            app.pending = false;
             let rows = app.transcript.rows(100);
             let screen = rows
                 .iter()
@@ -6632,6 +6663,7 @@ mod tests {
         app.run = Some(run.clone());
         app.preview = Some(TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: run.lease(),
             stream_id: "held".into(),
             revision: 1,
@@ -6679,6 +6711,7 @@ mod tests {
         app.run = Some(run.clone());
         let mut preview = TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: run.lease(),
             stream_id: "live".into(),
             revision: 1,
@@ -6865,6 +6898,7 @@ mod tests {
         for revision in [1, 2] {
             app.update(Update::Preview(TurnPreview {
                 steerable: true,
+                cache_apart: None,
                 lease: run.lease(),
                 stream_id: "stream".into(),
                 revision,
@@ -6899,6 +6933,7 @@ mod tests {
         app.run = Some(run.clone());
         let preview = |lease| TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease,
             stream_id: "stream".into(),
             revision: 1,
@@ -6963,6 +6998,7 @@ mod tests {
         app.run = Some(run.clone());
         app.update(Update::Preview(TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: run.lease(),
             stream_id: "old".into(),
             revision: 2,
@@ -7091,6 +7127,7 @@ mod tests {
         };
         let mut preview = TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: run.lease(),
             stream_id: "live".into(),
             revision: 1,

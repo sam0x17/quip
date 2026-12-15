@@ -166,6 +166,7 @@ mod tests {
         app.update(Update::Run(Some(run.clone())));
         let preview = TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: run.lease(),
             stream_id: "one".into(),
             revision: 1,

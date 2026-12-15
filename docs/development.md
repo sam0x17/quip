@@ -13392,33 +13392,35 @@ that paragraph.
 `quip-tui/src/app/totals.rs`). The footer's `↑`, `↓`, `R` and `W` count the
 whole chat, every branch and the history above the newest page included, as
 the daemon's session statistics (`GetSessionStats`, the totals `/session`
-shows) count it. Before the network worker shows a chat, and whenever the
-chat's active branch changes, it reads the statistics between its read of
-the branch and its read of the newest page, and sends them
-(`Update::Totals`) right before the chat (`Update::Attached`), after the
-attach's other reads, so the first frame that shows the chat has them. The
-client keeps one chat's totals, and a chat it still shows during a switch
-keeps its own until the new chat arrives, also when the attach fails after
-the reading and is tried again. When the page ends where the branch read ended, nothing was
-appended in between, and the statistics count the chat up to that node.
-Otherwise the worker reads the statistics once more and then the branch,
-and the totals count up to where that read of the branch ends; a chat that
-grew again in between, as one whose turn is running can, misses what was
-appended then, at most what one reply adds. Each later page of the same
-branch adds what its nodes after the last one counted add, by the
-statistics' rules: an assistant reply, a tool result, an interrupted reply
-that does not only record an uncertain tool call, and an imported usage
-entry. Each counts its whole prompt (`TokenUsage::prompt`): a local model's
+shows) count it. When you open a chat or switch branches, the first frame
+counts the messages on the newest page. The worker reads the whole chat's
+statistics through a separate connection while it continues to accept input
+and poll for replies. That connection binds to the existing session for a
+temporary chat. Changing chats or branches closes any unfinished read.
+
+An explicit `/session` request also uses its own connection. While the
+report is pending, the worker can still steer and interrupt the run.
+Repeated requests share one pending report. Leaving the chat cancels it.
+
+The worker compares the head shown before the count with the branch head
+read after it. A changed head calls for one more scan. If both scans race
+with new replies, the footer keeps its local count and the worker makes one
+more attempt after an idle refresh. A failed attachment leaves the previous
+chat's count intact.
+
+Later pages add only replies, tool results and imported usage entries
+that follow the last counted node. An interrupted reply counts unless
+it only records an uncertain tool call. The count includes the whole
+prompt (`TokenUsage::prompt`). A local model's
 input already holds the cached part, as an OpenAI-compatible prompt count
 does, while a Claude or Codex reply, whose model id begins with its
 provider's reserved prefix (`ExternalProviderId::of_model`), and an imported
-entry keep it apart, so their cache is added to their input. A page that no longer holds the last node counted, because more
-arrived between two polls than a page holds, reads the statistics again. A
-daemon that refuses them leaves the footer counting the messages the client
-has read on the active branch, as it did before, and is not asked again
-until the chat or branch changes; a daemon that is stopping, or a lost
-connection, fails the refresh as the worker's other reads do, and the next
-one reads them again. `↑` leaves out the cached part of the prompt
+entry keep it apart, so their cache is added to their input.
+
+When more replies arrive between polls than one page can
+hold, the worker starts another count. A refused request leaves the footer
+counting the replies the client has read. A connection failure can retry
+after the next successful idle refresh. `↑` leaves out the cached part of the prompt
 (`input − cache_read − cache_write` of the totals), which `R` and `W` show,
 so it is a Claude or Codex reply's input as recorded, as the reference agent
 shows it. The rule goes by the reply's model id, so a local model whose id
@@ -13426,9 +13428,23 @@ begins with `claude/` or `codex/`, which a chat can use while that provider
 is off or when every local id has the prefix, is counted as that
 provider's.
 
-The statistics read every node of the chat on the daemon's journal worker,
-so each attach and branch switch now costs one more request and a read of
-the whole chat. On the M5 Max under other load, the warm direct attach
+Live previews carry the issuing model's accounting rule in the optional
+`cache_apart` field. Both the terminal and RPC use it even when the next
+model preference changes before the first preview arrives. With an older
+daemon, the first observed model supplies the rule for that stream.
+
+The daemon counts at most two chats at a time to bound the number of
+imported source mappings it holds. A count captures the last node ordinal,
+source mappings and source references together. The subsequent scan
+reads at most 128 immutable nodes per journal
+job, giving other sessions and agents a turn between pages. Newer nodes
+belong to the next count. Imported source files are read outside the
+journal worker under the blob reader limit. Reading the initial mapping,
+particularly for a copy of an imported chat, still uses the journal
+worker. A client that disconnects stops submitting more pages.
+
+The following measurements predate background counting.
+On the M5 Max under other load, the warm direct attach
 (B1-xl) on `xl`'s 10M-token chat, 5,012 nodes in a 137 MB journal, went
 from 32.6 ms at the median and 34.9 ms at p95 to 89.9 and 96.2 ms, still
 under B1's 500 ms. The attach cases on `long` and `host@20` did not move
@@ -13439,24 +13455,13 @@ whose journal is not yet in the page cache, and there the reading took
 15 ms on `medium`, 58 ms on `long` and 419 ms on `xl`, so the chat showed
 after 22, 67 and 426 ms where it had shown after 8 or 9 ms. In an earlier
 run the cold reading on `xl` took 4.3 s; the worker's usual two-second
-limit for a request expired, the attach failed and was tried again, and
-the chat showed after 4.4 s with 19 requests, over B4i's 16. The reading
-now has 30 s, so a slow one delays the chat instead of failing it
+limit expired. The second attach showed the chat after 4.4 s with 19
+requests, over B4i's 16. The next run allowed 30 seconds for the count
 ([before](performance/reports/2026-12-12-mac-m5max-128g-fd54208.md),
 [the failed attach](performance/reports/2026-12-12-mac-m5max-128g-9e95a99.md),
-[after](performance/reports/2026-12-12-mac-m5max-128g-9fd3fb7.md)). B1 holds
-on `long` and `xl`, so the reading stays ahead of the first frame, as the
-design asks; while it runs, the journal serves nothing else. Every other
-client's requests and every running agent's journal calls wait behind it,
-so an attach or branch switch reads the statistics at most twice, and a
-refresh that finds more new nodes than a page holds reads them once. A reading
-that takes longer than another terminal's two-second limit for a request
-(the 4.3 s one above would) makes that terminal drop its connection and
-show `daemon response timed out; reconnecting` before it connects again; a
-`/session` on the same chat did so before, and at each attach this is now
-possible for a very large chat whose journal is not in the page cache.
-Serving the statistics from a read-only connection of their own, off the
-journal worker, would remove the wait and is left for the owner.
+[after](performance/reports/2026-12-12-mac-m5max-128g-9fd3fb7.md)). The background
+reader and an explicit `/session` each allow 30 seconds per statistics
+request. The terminal shows progress for the explicit command.
 
 **Incremental history refresh** (`quip-tui/src/network/window.rs`,
 `Transcript::follow` in `quip-tui/src/transcript/follow.rs`). The network worker
@@ -13631,8 +13636,9 @@ from 136 ms to 12 ms on a copy of the journal. Building the index took
 fixture's 99,656 nodes are messages. Across 4,162 chats that scan took
 140 to 180 ms with the index and a rewritten query, against 185 to 220 ms
 without the index. The [follow-up](progress.md) optimizes the card and
-badge queries without changing the schema. B1c still needs a full run
-on a quiet host.
+badge queries without changing the schema. The [full Linux run](performance/reports/2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057.md)
+measured B1c at 326.1 ms p95, within the 500 ms budget. The Mac result
+remains separate.
 
 `attach.continue_deep`, `quip
 continue` in `host-heavy`'s project below 4,000 newer chats elsewhere, fell

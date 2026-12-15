@@ -229,7 +229,7 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
         return Err(unexpected("statistics"));
     };
     let models = chat_models(&mut lease, session_id).await?;
-    let mut latest: Option<TokenUsage> = None;
+    let mut used = 0;
     let mut before = None;
     'path: loop {
         let page = path_page(&mut lease, branch.id, before).await?;
@@ -237,10 +237,13 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
             if let NodePayload::Message(Message {
                 role: Role::Assistant,
                 usage: Some(usage),
+                model,
                 ..
             }) = &node.payload
             {
-                latest = Some(usage.clone());
+                used = usage
+                    .prompt(TokenUsage::cache_apart_for(model.as_deref()))
+                    .saturating_add(usage.output);
                 break 'path;
             }
         }
@@ -263,13 +266,6 @@ pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
     });
     let window = models.display.context_tokens;
     if window > 0 {
-        let used = latest.map_or(0, |usage| {
-            usage
-                .input
-                .saturating_add(usage.cache_read)
-                .saturating_add(usage.cache_write)
-                .saturating_add(usage.output)
-        });
         data["contextUsage"] = json!({
             "tokens": used,
             "contextWindow": window,

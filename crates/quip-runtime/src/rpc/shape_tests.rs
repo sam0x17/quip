@@ -100,13 +100,39 @@ fn usage_splits_the_prompt_count_into_uncached_and_cached_buckets() {
         cache_write: 100,
     };
     assert_eq!(
-        usage(&tokens),
+        usage(&tokens, false),
         json!({"input": 300, "output": 50, "cacheRead": 600, "cacheWrite": 100,
                "totalTokens": 1050, "cost": zero_cost()})
     );
     assert_eq!(
         self::tokens(&tokens),
         json!({"input": 300, "output": 50, "cacheRead": 600, "cacheWrite": 100, "total": 1050})
+    );
+    let external = TokenUsage {
+        input: 14,
+        output: 41,
+        cache_read: 4096,
+        cache_write: 322,
+    };
+    let reply = usage(&external, true);
+    assert_eq!(reply["input"], 14);
+    assert_eq!(reply["totalTokens"], 4473);
+    assert_eq!(
+        self::tokens(&TokenUsage {
+            input: 4432,
+            ..external.clone()
+        })["input"],
+        14
+    );
+    assert_eq!(
+        usage(
+            &TokenUsage {
+                input: u64::MAX,
+                ..external
+            },
+            true
+        )["totalTokens"],
+        u64::MAX
     );
     // A stream cut short may report its cache before its prompt total.
     let early = TokenUsage {
@@ -115,8 +141,8 @@ fn usage_splits_the_prompt_count_into_uncached_and_cached_buckets() {
         cache_read: 40,
         cache_write: 0,
     };
-    assert_eq!(usage(&early)["input"], 0);
-    assert_eq!(usage(&early)["totalTokens"], 40);
+    assert_eq!(usage(&early, false)["input"], 0);
+    assert_eq!(usage(&early, false)["totalTokens"], 40);
 }
 
 #[test]
@@ -618,7 +644,7 @@ fn records_without_an_entry_type_are_quip_custom_entries() {
             ImportedMetadata::Usage(TokenUsage::default()),
             with(
                 "usage",
-                json!({"kind": "imported", "usage": usage(&TokenUsage::default())}),
+                json!({"kind": "imported", "usage": usage(&TokenUsage::default(), true)}),
             ),
         ),
         (

@@ -208,8 +208,18 @@ impl Chat {
     }
 
     fn preview(&mut self, preview: Preview) -> Vec<Value> {
+        self.preview_with_usage(preview, TokenUsage::default(), None)
+    }
+
+    fn preview_with_usage(
+        &mut self,
+        preview: Preview,
+        usage: TokenUsage,
+        cache_apart: Option<bool>,
+    ) -> Vec<Value> {
         let preview = TurnPreview {
             steerable: true,
+            cache_apart,
             lease: RunLease {
                 run_id: self.run.id,
                 epoch: self.run.epoch,
@@ -220,7 +230,7 @@ impl Chat {
             text: preview.text.into(),
             thinking: preview.thinking.into(),
             tools: preview.tools,
-            usage: TokenUsage::default(),
+            usage,
             truncated: false,
             notices: preview.notices.into_iter().map(String::from).collect(),
             text_offset: preview.text_offset,
@@ -1268,4 +1278,35 @@ fn agent_end_lists_its_messages_within_eight_mebibytes() {
     let end = find(&ended, "agent_end");
     assert_eq!(end["messages"].as_array().unwrap().len(), 1);
     assert_eq!(end["messagesOmitted"], 3, "the empty aborted reply too");
+}
+
+#[test]
+fn a_stream_keeps_its_prompt_convention_when_the_next_model_changes() {
+    let mut chat = Chat::new();
+    chat.translator.display = Some(models("codex/gpt-5.5", "high").display);
+    chat.start();
+    chat.user("hi");
+    let usage = TokenUsage {
+        input: 14,
+        output: 41,
+        cache_read: 4096,
+        cache_write: 322,
+    };
+    let first = chat.preview_with_usage(text("s1", "Hel", 0), usage.clone(), None);
+    assert_eq!(first.last().unwrap()["usage"]["input"], 14);
+    chat.translator.display = Some(models("qwen", "high").display);
+    let more = chat.preview_with_usage(text("s1", "Hello", 0), usage.clone(), None);
+    assert_eq!(more[0]["usage"]["input"], 14);
+    assert_eq!(more[0]["usage"]["totalTokens"], 4473);
+
+    // A client attaching after preferences changed still sees the
+    // accounting of the model that actually started the stream.
+    let mut late = Chat::new();
+    late.translator.display = Some(models("qwen", "high").display);
+    late.start();
+    late.user("hi");
+    let update = late.preview_with_usage(text("s2", "Hello", 0), usage, Some(true));
+    let shown = &update.last().unwrap()["usage"];
+    assert_eq!(shown["input"], 14);
+    assert_eq!(shown["totalTokens"], 4473);
 }

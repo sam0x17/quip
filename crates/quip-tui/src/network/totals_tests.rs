@@ -1,15 +1,12 @@
-//! The footer's token totals (performance design R-P8): the worker reads
-//! the chat's statistics before it shows a chat and when the active branch
-//! changes, between its reads of the branch and of the newest window, adds
-//! what later windows add, and reads them again when a window does not reach
-//! back to the last node counted.
+//! The worker delivers the newest window first, counts whole chats on a
+//! separate connection and extends the counts from incremental windows.
 
 use super::summaries::{
-    Reply, Step, active_run, attached_worker, drain, finished, get_session, mailbox, queued_inputs,
-    read_branch, read_newer, refused, serve, step,
+    Reply, Step, active_run, attached_worker, drain, finished, queued_inputs, read_branch, refused,
+    serve, step,
 };
 use super::*;
-use quip_types::{ImportedMetadata, SHUTDOWN_ADMISSION_CLOSED};
+use quip_types::ImportedMetadata;
 
 fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
     TokenUsage {
@@ -100,17 +97,6 @@ fn totals(updates: &[Update]) -> Vec<(SessionId, Option<TokenUsage>)> {
             _ => None,
         })
         .collect()
-}
-
-/// A shown chat whose totals were not read yet.
-fn uncounted_worker(
-    paths: RuntimePaths,
-    session: &Session,
-    branch: &Branch,
-) -> (Worker, mpsc::Receiver<Update>) {
-    let (mut worker, rx) = attached_worker(paths, session, branch);
-    worker.totals = Default::default();
-    (worker, rx)
 }
 
 #[test]
@@ -204,16 +190,14 @@ fn each_node_adds_what_the_session_statistics_count_for_it() {
 }
 
 #[tokio::test]
-async fn attaching_sends_the_whole_chats_totals_before_the_chat() {
+async fn an_attach_shows_history_before_requesting_the_whole_chats_totals() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let id = session.id;
         let nodes = replies(&branch, None, &[usage(100, 10, 60, 0)]);
-        let chat = usage(900, 40, 500, 10);
         let attach = {
-            let (session, branch, nodes, chat) =
-                (session.clone(), branch.clone(), nodes.clone(), chat.clone());
+            let (session, branch, nodes) = (session.clone(), branch.clone(), nodes.clone());
             move || {
                 vec![
                     {
@@ -231,7 +215,6 @@ async fn attaching_sends_the_whole_chats_totals_before_the_chat() {
                         Ok(quiet_trust(id))
                     }),
                     branch_at(&branch, head(&nodes), 2),
-                    stats(id, counting(chat.clone())),
                     read_branch(&nodes),
                     active_run(None),
                     step(move |action| {
@@ -246,8 +229,7 @@ async fn attaching_sends_the_whole_chats_totals_before_the_chat() {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
             serve(&mut stream, attach()).await;
-            // Shown again, as after the picker: the client may have
-            // forgotten them, so they are read and sent again.
+            // Reattaching drops the unfinished first count.
             serve(&mut stream, attach()).await;
             finished(stream).await;
         });
@@ -265,8 +247,12 @@ async fn attaching_sends_the_whole_chats_totals_before_the_chat() {
                 .iter()
                 .position(|update| matches!(update, Update::Attached { .. }))
                 .expect("the chat");
-            assert_eq!(sent + 1, shown, "the totals come right before the chat");
-            assert_eq!(totals(&updates), [(id, Some(chat.clone()))]);
+            assert_eq!(
+                sent + 1,
+                shown,
+                "the previous count clears when the chat opens"
+            );
+            assert_eq!(totals(&updates), [(id, None)]);
         }
         drop(worker);
         server.await.unwrap();
@@ -275,9 +261,7 @@ async fn attaching_sends_the_whole_chats_totals_before_the_chat() {
     .unwrap();
 }
 
-/// The client keeps one chat's totals, so another chat's wait for the steps
-/// of its attach that can fail: an attach that fails after its reading
-/// sends none, and the one that succeeds sends them with the chat.
+/// The previous chat keeps its totals until the next attach succeeds.
 #[tokio::test]
 async fn another_chats_totals_wait_for_its_attach_to_succeed() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -285,10 +269,8 @@ async fn another_chats_totals_wait_for_its_attach_to_succeed() {
         let (session, branch) = session();
         let id = session.id;
         let nodes = replies(&branch, None, &[usage(100, 10, 60, 0)]);
-        let chat = usage(900, 40, 500, 10);
         let until_runs = {
-            let (session, branch, nodes, chat) =
-                (session.clone(), branch.clone(), nodes.clone(), chat.clone());
+            let (session, branch, nodes) = (session.clone(), branch.clone(), nodes.clone());
             move || {
                 vec![
                     {
@@ -306,7 +288,6 @@ async fn another_chats_totals_wait_for_its_attach_to_succeed() {
                         Ok(quiet_trust(id))
                     }),
                     branch_at(&branch, head(&nodes), 2),
-                    stats(id, counting(chat.clone())),
                     read_branch(&nodes),
                 ]
             }
@@ -353,7 +334,7 @@ async fn another_chats_totals_wait_for_its_attach_to_succeed() {
             .position(|update| matches!(update, Update::Totals { .. }))
             .expect("the totals");
         assert!(matches!(updates[sent + 1], Update::Attached { .. }));
-        assert_eq!(totals(&updates), [(id, Some(chat))]);
+        assert_eq!(totals(&updates), [(id, None)]);
         drop(worker);
         server.await.unwrap();
     })
@@ -361,387 +342,321 @@ async fn another_chats_totals_wait_for_its_attach_to_succeed() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn new_replies_extend_the_totals_without_reading_the_chat_again() {
+/// Drive just the worker's background read. Its connection must close
+/// after these steps, without sending a second unrelated request.
+async fn complete(worker: &mut Worker, listener: &UnixListener, steps: Vec<Step>) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let first = replies(
-            &branch,
-            None,
-            &[usage(100, 10, 60, 0), usage(150, 20, 100, 0)],
-        );
-        let mut second = first.clone();
-        second.extend(replies(&branch, head(&first), &[usage(200, 5, 150, 0)]));
-        let chat = usage(900, 40, 500, 10);
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, head(&first), 2),
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        };
+        let (result, ()) = tokio::join!(worker.totals.reading(), server);
+        worker.finish_totals(result).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn new_replies_extend_the_totals_and_a_gap_reads_the_whole_chat_again() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    let mut nodes = replies(&branch, None, &[usage(100, 10, 60, 0)]);
+    worker.update_totals(&branch, &nodes).await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+    let chat = usage(900, 40, 500, 10);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
             stats(id, counting(chat.clone())),
-            read_branch(&first),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-            // One more reply: the window still holds the last node counted.
-            get_session(&session),
-            branch_at(&branch, head(&second), 3),
-            read_newer(&second),
-            active_run(None),
-            mailbox(),
-            // Nothing new reads nothing and sends nothing.
-            get_session(&session),
-            branch_at(&branch, head(&second), 3),
-            active_run(None),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(chat))]);
-        worker.refresh().await.unwrap();
-        assert_eq!(
-            totals(&drain(&mut rx)),
-            [(id, Some(usage(1_100, 45, 650, 10)))]
-        );
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), []);
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
+            branch_at(&branch, head(&nodes), 2),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, Some(chat))]);
+    nodes.extend(replies(&branch, head(&nodes), &[usage(200, 5, 150, 0)]));
+    worker.update_totals(&branch, &nodes).await;
+    worker.update_totals(&branch, &nodes).await;
+    assert_eq!(
+        totals(&drain(&mut rx)),
+        [(id, Some(usage(1100, 45, 650, 10)))]
+    );
+    let later = replies(&branch, Some(NodeId::new()), &[usage(300, 30, 0, 0)]);
+    worker.update_totals(&branch, &later).await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+    let whole = usage(5_000, 400, 0, 0);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            stats(id, counting(whole.clone())),
+            branch_at(&branch, head(&later), 3),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, Some(whole))]);
 }
 
 #[tokio::test]
-async fn a_window_past_the_last_node_counted_reads_the_chat_again() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let first = replies(&branch, None, &[usage(100, 10, 0, 0)]);
-        // More arrived than one window holds: the window starts after a
-        // node the client never read.
-        let later = replies(&branch, Some(NodeId::new()), &[usage(300, 30, 0, 0)]);
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, head(&first), 2),
-            stats(id, counting(usage(100, 10, 0, 0))),
-            read_branch(&first),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-            get_session(&session),
-            branch_at(&branch, head(&later), 3),
-            read_newer(&later),
-            stats(id, counting(usage(5_000, 400, 0, 0))),
-            branch_at(&branch, head(&later), 3),
-            active_run(None),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        drain(&mut rx);
-        worker.refresh().await.unwrap();
-        assert_eq!(
-            totals(&drain(&mut rx)),
-            [(id, Some(usage(5_000, 400, 0, 0)))]
-        );
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-/// A chat that grew between the read of its branch and the read of its
-/// window is read once more, followed by its branch, whose end the reading
-/// counts up to; later windows count from there.
-#[tokio::test]
-async fn a_chat_that_grows_while_it_is_counted_is_read_again() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let nodes = replies(
-            &branch,
-            None,
-            &[usage(1, 0, 0, 0), usage(10, 0, 0, 0), usage(100, 0, 0, 0)],
-        );
-        let at = |count: usize| head(&nodes[..count]);
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, at(1), 2),
+async fn a_reply_during_the_scan_is_counted_exactly_once() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    let nodes = replies(
+        &branch,
+        None,
+        &[usage(1, 0, 0, 0), usage(10, 0, 0, 0), usage(100, 0, 0, 0)],
+    );
+    worker.update_totals(&branch, &nodes[..1]).await;
+    drain(&mut rx);
+    let end = head(&nodes[..2]);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
             stats(id, counting(usage(1, 0, 0, 0))),
-            // A reply landed after the statistics.
-            read_branch(&nodes[..2]),
+            branch_at(&branch, end, 3),
             stats(id, counting(usage(11, 0, 0, 0))),
-            branch_at(&branch, at(2), 3),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-            get_session(&session),
-            branch_at(&branch, at(3), 4),
-            read_newer(&nodes),
-            active_run(None),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(11, 0, 0, 0)))]);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(111, 0, 0, 0)))]);
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
+            branch_at(&branch, end, 3),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(11, 0, 0, 0)))]);
+    worker.update_totals(&branch, &nodes).await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(111, 0, 0, 0)))]);
 }
 
-/// Each reading scans the whole chat on the daemon's journal worker, which
-/// serves nothing else meanwhile, so a chat that keeps growing is read at
-/// most twice: the second reading stands with the branch's end after it,
-/// missing what was appended in between, and later windows count from
-/// that end.
 #[tokio::test]
-async fn a_chat_that_keeps_growing_is_read_at_most_twice() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let nodes = replies(&branch, None, &vec![usage(1, 0, 0, 0); 6]);
-        let at = |count: usize| head(&nodes[..count]);
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, at(1), 2),
+async fn a_busy_chat_limits_each_count_to_two_scans_and_never_publishes_an_unstable_total() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    worker.update_totals(&branch, &[]).await;
+    complete(
+        &mut worker,
+        &listener,
+        vec![
             stats(id, counting(usage(1, 0, 0, 0))),
-            read_branch(&nodes[..2]),
-            // The second reading counts two replies; a third landed before
-            // the branch was read.
+            branch_at(&branch, Some(NodeId::new()), 3),
             stats(id, counting(usage(2, 0, 0, 0))),
-            branch_at(&branch, at(3), 3),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-            // The next window counts from the end that reading stood with.
-            get_session(&session),
-            branch_at(&branch, at(6), 4),
-            read_newer(&nodes),
-            active_run(None),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(2, 0, 0, 0)))]);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(5, 0, 0, 0)))]);
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
+            branch_at(&branch, Some(NodeId::new()), 4),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+    // Once the run stops, another refresh makes one final reading.
+    worker.retry_idle_totals(id, branch.id);
+    let chat = usage(3, 0, 0, 0);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            stats(id, counting(chat.clone())),
+            branch_at(&branch, None, 5),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, Some(chat))]);
 }
 
 #[tokio::test]
-async fn another_active_branch_reads_the_chat_again() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let first = replies(&branch, None, &[usage(100, 10, 0, 0)]);
-        let other = Branch {
-            id: BranchId::new(),
-            ..branch.clone()
-        };
-        let switched = Session {
-            active_branch: other.id,
-            metadata_revision: session.metadata_revision + 1,
-            ..session.clone()
-        };
-        let on_other = replies(&other, head(&first), &[usage(7, 1, 0, 0)]);
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, head(&first), 2),
-            stats(id, counting(usage(100, 10, 0, 0))),
-            read_branch(&first),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-            get_session(&switched),
-            branch_at(&other, head(&on_other), 1),
-            stats(id, counting(usage(107, 11, 0, 0))),
-            read_branch(&on_other),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        drain(&mut rx);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(107, 11, 0, 0)))]);
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
+async fn another_active_branch_closes_the_previous_read_and_rebinds_the_temporary_chat() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    worker.update_totals(&branch, &[]).await;
+    let mut old = tokio::select! {
+        socket = listener.accept() => BufReader::new(socket.unwrap().0),
+        _ = worker.totals.reading() => panic!("no statistics yet"),
+    };
+    tokio::select! {
+        request = read_request(&mut old) => assert!(matches!(request.action, ClientAction::GetSessionStats { .. })),
+        _ = worker.totals.reading() => panic!("no answer yet"),
+    }
+    worker.private_scope = Some(id);
+    let other = Branch {
+        id: BranchId::new(),
+        ..branch
+    };
+    worker.update_totals(&other, &[]).await;
+    tokio::time::timeout(Duration::from_secs(2), finished(old))
+        .await
+        .unwrap();
+    let chat = usage(107, 11, 0, 0);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            step(move |action| {
+                assert!(
+                    matches!(action, ClientAction::BindSession { session_id } if *session_id == id)
+                );
+                Ok(ServerResult::BoundSession {
+                    session,
+                    ephemeral: true,
+                })
+            }),
+            stats(id, counting(chat.clone())),
+            branch_at(&other, None, 2),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None), (id, Some(chat))]);
 }
 
-/// Statistics the daemon refuses leave the footer counting what the
-/// client reads, with no error, and are not asked for again until the chat
-/// or branch changes.
 #[tokio::test]
-async fn totals_the_daemon_cannot_count_are_not_asked_for_again() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let first = replies(&branch, None, &[usage(100, 10, 0, 0)]);
-        let mut second = first.clone();
-        second.extend(replies(&branch, head(&first), &[usage(1, 1, 0, 0)]));
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, head(&first), 2),
-            stats(id, refused(ErrorCode::Internal)),
-            read_branch(&first),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-            get_session(&session),
-            branch_at(&branch, head(&second), 3),
-            read_newer(&second),
-            active_run(None),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), []);
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
+async fn unavailable_statistics_leave_the_client_counting_only_the_window() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    worker.update_totals(&branch, &[]).await;
+    complete(
+        &mut worker,
+        &listener,
+        vec![stats(id, refused(ErrorCode::Internal))],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+    worker
+        .update_totals(&branch, &replies(&branch, None, &[usage(2, 1, 0, 0)]))
+        .await;
+    assert!(totals(&drain(&mut rx)).is_empty());
 }
 
-/// A daemon draining to stop fails the refresh as its other refusals do,
-/// and the next refresh reads the statistics again.
 #[tokio::test]
-async fn a_stopping_daemon_leaves_the_totals_to_read_again() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (_directory, paths, listener) = fixture();
-        let (session, branch) = session();
-        let id = session.id;
-        let nodes = replies(&branch, None, &[usage(100, 10, 0, 0)]);
-        let steps = vec![
-            get_session(&session),
-            branch_at(&branch, head(&nodes), 2),
-            stats(
-                id,
-                Err(ProtocolError::new(
-                    ErrorCode::Busy,
-                    SHUTDOWN_ADMISSION_CLOSED,
-                )),
-            ),
-            get_session(&session),
-            branch_at(&branch, head(&nodes), 2),
-            stats(id, counting(usage(100, 10, 0, 0))),
-            read_branch(&nodes),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(socket);
-            serve(&mut stream, steps).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        assert!(worker.refresh().await.is_err());
-        assert_eq!(totals(&drain(&mut rx)), []);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(100, 10, 0, 0)))]);
-        drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-/// The statistics of a large chat whose journal is not cached take longer
-/// than the worker's usual two seconds for a request; the refresh waits for
-/// them instead of failing and closing the connection.
-#[tokio::test]
-async fn a_slow_reading_is_waited_for() {
+async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
         let (session, branch) = session();
         let id = session.id;
-        let nodes = replies(&branch, None, &[usage(100, 10, 0, 0)]);
-        let before = vec![get_session(&session), branch_at(&branch, head(&nodes), 2)];
-        let after = vec![
-            read_branch(&nodes),
-            active_run(None),
-            queued_inputs(),
-            mailbox(),
-        ];
-        let server = tokio::spawn(async move {
+        let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+        worker.totals = Default::default();
+        worker.update_totals(&branch, &[]).await;
+        let mut background = tokio::select! {
+            socket = listener.accept() => BufReader::new(socket.unwrap().0),
+            _ = worker.totals.reading() => panic!("missing background request"),
+        };
+        let request = tokio::select! {
+            request = read_request(&mut background) => request,
+            _ = worker.totals.reading() => panic!("no response yet"),
+        };
+        assert!(matches!(request.action, ClientAction::GetSessionStats { session_id } if session_id == id));
+        let foreground = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
-            serve(&mut stream, before).await;
-            let request = read_request(&mut stream).await;
-            assert!(matches!(
-                request.action,
-                ClientAction::GetSessionStats { session_id } if session_id == id
-            ));
-            tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_millis(200)).await;
-            reply_result(&mut stream, &request, counting(usage(100, 10, 0, 0))).await;
-            serve(&mut stream, after).await;
-            finished(stream).await;
-        });
-        let (mut worker, mut rx) = uncounted_worker(paths, &session, &branch);
-        worker.refresh().await.unwrap();
-        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(100, 10, 0, 0)))]);
+            serve(&mut stream, vec![branch_at(&branch, None, 1)]).await;
+            stream
+        };
+        let (stream, response) = tokio::join!(foreground, worker.branch(branch.id));
+        assert_eq!(response.unwrap().id, branch.id);
+        assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+        let chat = usage(100,10,0,0);
+        let slow = async {
+            tokio::time::sleep(REQUEST_TIMEOUT + Duration::from_millis(100)).await;
+            reply_result(&mut background, &request, counting(chat.clone())).await;
+            serve(&mut background, vec![branch_at(&branch, None, 1)]).await;
+            finished(background).await;
+        };
+        let (result, ()) = tokio::join!(worker.totals.reading(), slow);
+        worker.finish_totals(result).await;
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(chat))]);
         drop(worker);
-        server.await.unwrap();
-    })
-    .await
-    .unwrap();
+        finished(stream).await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_count_never_replaces_a_newer_page_after_a_gap() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    let old = replies(&branch, None, &[usage(1, 0, 0, 0)]);
+    worker.update_totals(&branch, &old).await;
+    let later = replies(&branch, Some(NodeId::new()), &[usage(300, 0, 0, 0)]);
+    worker.update_totals(&branch, &later).await;
+    // Even if the retained window still ends at the old node, it cannot
+    // extend the late response to the current head.
+    worker
+        .window
+        .keep(window::Change::Replace(window::Shown::new(
+            branch.id,
+            old.clone(),
+        )));
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            stats(id, counting(usage(1, 0, 0, 0))),
+            branch_at(&branch, head(&old), 1),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+    worker.retry_idle_totals(id, branch.id);
+    let full = usage(500, 0, 0, 0);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            stats(id, counting(full.clone())),
+            branch_at(&branch, head(&later), 3),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, Some(full))]);
+}
+
+#[tokio::test]
+async fn an_explicit_count_keeps_the_chat_connection_on_failure() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+        worker.handle(Action::SessionStats(id)).await.unwrap();
+        let mut reader = tokio::select! {
+            socket = listener.accept() => BufReader::new(socket.unwrap().0),
+            _ = worker.report.reading() => panic!("missing report"),
+        };
+        let request = tokio::select! {
+            request = read_request(&mut reader) => request,
+            _ = worker.report.reading() => panic!("no answer yet"),
+        };
+        assert!(matches!(request.action, ClientAction::GetSessionStats { session_id } if session_id == id));
+        worker.handle(Action::SessionStats(id)).await.unwrap();
+        let foreground = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, vec![branch_at(&branch, None, 1)]).await;
+            stream
+        };
+        let (mut stream, response) = tokio::join!(foreground, worker.branch(branch.id));
+        assert_eq!(response.unwrap().id, branch.id);
+        drop(reader);
+        assert!(matches!(worker.report.reading().await, Update::SessionStatsFailed(s) if s == id));
+        let (_, response) = tokio::join!(
+            serve(&mut stream, vec![branch_at(&branch, None, 2)]),
+            worker.branch(branch.id)
+        );
+        assert_eq!(response.unwrap().context_revision, 2);
+        assert!(drain(&mut rx).is_empty());
+        drop(worker);
+        finished(stream).await;
+    }).await.unwrap();
 }

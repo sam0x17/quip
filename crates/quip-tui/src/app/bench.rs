@@ -805,6 +805,7 @@ mod tests {
         chat.set_run(Some(run.clone()));
         chat.preview(TurnPreview {
             steerable: true,
+            cache_apart: None,
             lease: RunLease {
                 run_id: run.id,
                 epoch: run.epoch,

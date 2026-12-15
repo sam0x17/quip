@@ -7,7 +7,7 @@
 //! read, or one that kept failing, is given up until the worker reconnects,
 //! and its edit says so instead of loading forever.
 
-use super::{Update, Worker, connect, exchange};
+use super::{Update, Worker, open_chat_reader};
 use crate::{
     TuiError,
     transcript::{DiffView, EditFile},
@@ -274,23 +274,6 @@ async fn fetch(
     }
 }
 
-/// A connection for the chat's patches, bound to it when it is ephemeral.
-async fn open(
-    paths: &RuntimePaths,
-    session_id: SessionId,
-    private: bool,
-) -> Result<Client, TuiError> {
-    let mut client = connect(paths).await?;
-    if private {
-        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
-        if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
-        {
-            return Err(TuiError::Message("ephemeral session is unavailable".into()));
-        }
-    }
-    Ok(client)
-}
-
 /// One request, on `client` or a new connection. The connection is kept
 /// unless it failed.
 async fn request(
@@ -301,7 +284,7 @@ async fn request(
 ) -> (Option<Client>, Result<ServerResult, TuiError>) {
     let mut client = match client {
         Some(client) => client,
-        None => match open(paths, session_id, private).await {
+        None => match open_chat_reader(paths, session_id, private).await {
             Ok(client) => client,
             Err(error) => return (None, Err(error)),
         },

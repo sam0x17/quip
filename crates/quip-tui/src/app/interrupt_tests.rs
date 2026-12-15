@@ -75,6 +75,7 @@ fn streaming() -> (App, Run, NodeId) {
     first.goal_id = Some(quip_types::GoalId::new());
     app.update(Update::Preview(TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: run.lease(),
         stream_id: "live".into(),
         revision: 1,

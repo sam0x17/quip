@@ -1110,6 +1110,13 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Reopening a large chat shows the newest messages while Quip counts
+  older messages and other branches in the background. Other chats can
+  read and write between pages of that count. The `/session` command
+  also leaves the chat available for input and interrupts.
+- The footer and session RPC count cached prompt tokens once when
+  reporting context use, including when you switch model providers.
+
 - On a Mac with simultaneous requests enabled, Quip can retry a
   request alone after memory pressure. It can resume an interrupted
   summary at the last verified chunk.

@@ -4,6 +4,21 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Opening a chat shows its newest messages while Quip counts the rest on a
+separate connection. An explicit `/session` report also leaves the
+interactive connection free for steering and interrupts. The daemon
+admits two counts at once. After mapping imported sources, each count
+reads up to 128 nodes per journal job.
+A test inserts a write between pages and checks that the first count stays
+at 129 messages while the next sees 130. The headless client tests cover
+abandoned branches, imported files, and switching between model providers.
+The footer and session RPC now use the saved reply's model to decide
+whether its prompt count includes cached tokens. Stream updates retain
+the convention in use when the reply began. A new optional preview
+field carries that information. Older daemons omit it, so clients fall
+back to the first model observed for the stream. No journal change.
+See [footer totals](development.md#performance) for the earlier timings.
+
 Shell commands wait for completion by default. An explicit 180-second
 timeout works. Cancelling, checking a process group, and bounding output
 and cleanup still apply. Detached jobs keep the deadline, if any, across

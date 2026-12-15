@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 fn preview(text_offset: u64, thinking_offset: u64, arguments_offset: u64) -> TurnPreview {
     TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: RunLease {
             run_id: "018f0000-0000-7000-8000-000000000001".parse().unwrap(),
             epoch: 2,
@@ -36,7 +37,9 @@ fn prompt_counts_are_optional_and_do_not_change_usage() {
     let mut value = preview(0, 0, 0);
     let older = serde_json::to_value(&value).unwrap();
     assert!(older.get("prefill").is_none());
+    assert!(older.get("cache_apart").is_none());
     assert_eq!(serde_json::from_value::<TurnPreview>(older).unwrap(), value);
+    value.cache_apart = Some(false);
     value.prefill = Some(PreviewPrefill {
         processed: 2000,
         total: 8000,
@@ -44,6 +47,7 @@ fn prompt_counts_are_optional_and_do_not_change_usage() {
         eta_seconds: Some(3),
     });
     let wire = serde_json::to_value(&value).unwrap();
+    assert_eq!(wire["cache_apart"], false);
     assert_eq!(
         wire["prefill"],
         json!({"processed":2000, "total":8000, "updated_at":13000, "eta_seconds":3})

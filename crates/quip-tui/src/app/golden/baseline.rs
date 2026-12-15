@@ -419,6 +419,7 @@ fn walk(
     walk.serve_patches(boxed);
     walk.update(Update::Preview(TurnPreview {
         steerable: true,
+        cache_apart: None,
         lease: running.lease(),
         stream_id: "fixture".into(),
         revision: 3,

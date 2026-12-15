@@ -69,6 +69,7 @@ pub use legacy_import::{
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::{SCHEMA_VERSION, preflight as preflight_journal};
+pub use session_stats::SessionStatsScan;
 pub use supersede::{SUPERSEDED_CALL, SUPERSEDED_REASON};
 pub use tool_patch::{PatchSource, ToolPatchRecord, ToolPatchText};
 pub use transfer::{

@@ -3548,7 +3548,10 @@ async fn failed_observer_is_disabled_without_interrupting_native_effect_ownershi
     impl TurnObserver for FailingObserver {
         fn observe(&self, _preview: &TurnPreview) {
             self.0.fetch_add(1, Ordering::SeqCst);
-            panic!("injected observer failure");
+            // Exercise the observer's unwind boundary without invoking
+            // the process-wide panic hook. Symbolizing a full backtrace
+            // under load can exhaust this turn's five-second deadline.
+            std::panic::resume_unwind(Box::new("injected observer failure"));
         }
     }
     let server = FakeServer::start(vec![

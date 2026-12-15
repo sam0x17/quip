@@ -104,11 +104,16 @@ impl Window {
         }
     }
 
+    /// The newest window, for extending a count completed in the background.
+    pub(super) fn nodes(&self, branch: BranchId) -> Option<&[ConversationNode]> {
+        let shown = self.shown.as_ref().filter(|shown| shown.branch == branch)?;
+        Some(&shown.nodes)
+    }
+
     /// The newest node of the page the client shows of `branch`, if it
     /// shows that branch's newest page.
     pub(super) fn newest(&self, branch: BranchId) -> Option<NodeId> {
-        let shown = self.shown.as_ref().filter(|shown| shown.branch == branch)?;
-        shown.nodes.last().map(|node| node.id)
+        self.nodes(branch)?.last().map(|node| node.id)
     }
 
     /// The page the shown one becomes with `newer`, the nodes after its

@@ -456,11 +456,6 @@ async fn an_older_page_latest_and_another_branch_read_the_page_in_full() {
             // Another active branch.
             get_session(&switched),
             get_branch(&other, 1),
-            // The footer's totals are read for it first.
-            step(|action| {
-                assert!(matches!(action, ClientAction::GetSessionStats { .. }));
-                refused(ErrorCode::Internal)
-            }),
             read_branch(&forked),
             active_run(None),
             queued_inputs(),

@@ -11,14 +11,50 @@ use std::{
     io::{BufRead, BufReader, Read},
 };
 
-impl Store {
-    pub fn session_stats(&self, id: SessionId, blobs: &BlobStore) -> Result<SessionStats> {
-        let snapshot = self.connection.unchecked_transaction()?;
-        let session = self.get_session(id)?;
-        let (source, imported) = self.imported_stats_lines(session)?;
-        let mut stats = SessionStats::default();
+/// A snapshot of a chat's statistics, read over several journal jobs. Nodes
+/// never change or disappear. Freeze the last ordinal and the mapping to
+/// imported sources in one transaction, then release the journal between pages.
+pub struct SessionStatsScan {
+    session: SessionId,
+    after: i64,
+    through: i64,
+    imported: HashSet<String>,
+    sources: Vec<(BlobRef, HashSet<u64>)>,
+    stats: SessionStats,
+}
 
-        let mut stmt = self.connection.prepare(
+impl SessionStatsScan {
+    /// Whether another page of nodes remains to be counted.
+    pub fn has_more(&self) -> bool {
+        self.after < self.through
+    }
+
+    /// Whether finishing the count needs blocking reads of the original files.
+    pub fn has_sources(&self) -> bool {
+        !self.sources.is_empty()
+    }
+
+    /// Read up to 128 nodes from the same journal, including any nodes
+    /// that contribute nothing. Limit before filtering by JSON fields so
+    /// long stretches of metadata also yield to other clients.
+    pub fn advance(mut self, store: &Store) -> Result<Self> {
+        if !self.has_more() {
+            return Ok(self);
+        }
+        let id = self.session.to_string();
+        let end = store
+            .connection
+            .prepare_cached(
+                "SELECT ordinal FROM nodes WHERE session_id = ?1 AND ordinal > ?2
+             AND ordinal <= ?3 ORDER BY ordinal LIMIT 1 OFFSET 127",
+            )?
+            .query_row(params![id, self.after, self.through], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+            .unwrap_or(self.through);
+        let stats = &mut self.stats;
+        let mut stmt = store.connection.prepare_cached(
             "SELECT id, record ->> '$.payload.type',
                     CASE record ->> '$.payload.data.role' WHEN 'tool' THEN 'toolResult'
                          ELSE record ->> '$.payload.data.role' END,
@@ -29,27 +65,27 @@ impl Store {
                      WHERE blocks.value ->> '$.type' = 'tool_call'),
                     COALESCE(json_array_length(record, '$.payload.data.partial_response.tool_calls'), 0),
                     record ->> '$.payload.data.model'
-               FROM nodes WHERE session_id = ?1 AND
+               FROM nodes WHERE session_id = ?1 AND ordinal > ?2 AND ordinal <= ?3 AND
                     (record ->> '$.payload.type' IN ('message','user_shell')
                      OR (record ->> '$.payload.type' = 'interrupted_assistant'
                          AND record ->> '$.payload.data.partial_response.kind' IS NOT 'tool_uncertainty')
                      OR (record ->> '$.payload.type' = 'imported_metadata'
                          AND record ->> '$.payload.data.type' = 'usage'))",
         )?;
-        let mut rows = stmt.query([id.to_string()])?;
+        let mut rows = stmt.query(params![id, self.after, end])?;
         while let Some(row) = rows.next()? {
-            if !imported.is_empty() && imported.contains_key(&row.get::<_, String>(0)?) {
+            if !self.imported.is_empty() && self.imported.contains(&row.get::<_, String>(0)?) {
                 continue;
             }
             let kind: String = row.get(1)?;
             let role = row.get::<_, Option<String>>(2)?;
             let usage = match kind.as_str() {
-                "message" => count_message(&mut stats, role.as_deref(), read_u64(row, 4)?),
+                "message" => count_message(stats, role.as_deref(), read_u64(row, 4)?),
                 "interrupted_assistant" => {
                     let calls = read_u64(row, 4)?.saturating_add(read_u64(row, 5)?);
-                    count_message(&mut stats, Some("assistant"), calls)
+                    count_message(stats, Some("assistant"), calls)
                 }
-                "user_shell" => count_message(&mut stats, None, 0),
+                "user_shell" => count_message(stats, None, 0),
                 // A separate session-format usage entry can also be appended as native metadata.
                 _ => true,
             };
@@ -65,10 +101,46 @@ impl Store {
             }
         }
 
+        self.after = end;
+        Ok(self)
+    }
+
+    /// Finish outside the journal worker when the scan needs imported blobs.
+    pub fn finish(mut self, blobs: &BlobStore) -> Result<SessionStats> {
+        if self.has_more() {
+            return Err(StoreError::Invalid("incomplete session statistics".into()));
+        }
+        for (source, lines) in self.sources {
+            read_legacy_stats(blobs, &source, lines, &mut self.stats)?;
+        }
+        Ok(self.stats)
+    }
+}
+
+impl Store {
+    pub fn session_stats(&self, id: SessionId, blobs: &BlobStore) -> Result<SessionStats> {
+        let mut scan = self.begin_session_stats(id)?;
+        while scan.has_more() {
+            scan = scan.advance(self)?;
+        }
+        scan.finish(blobs)
+    }
+
+    /// Capture one consistent boundary for session statistics. Subsequent
+    /// edits, branch changes and imports belong to the next reading.
+    pub fn begin_session_stats(&self, id: SessionId) -> Result<SessionStatsScan> {
+        let snapshot = self.connection.unchecked_transaction()?;
+        let session = self.get_session(id)?;
+        let through = snapshot.query_row(
+            "SELECT COALESCE(MAX(ordinal), 0) FROM nodes WHERE session_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        let (source, imported) = self.imported_stats_lines(session)?;
         let mut sources = Vec::new();
         if let Some(identity) = source {
             let mut revisions: BTreeMap<Revision, HashSet<u64>> = BTreeMap::new();
-            for (rev, line) in imported.into_values() {
+            for &(rev, line) in imported.values() {
                 revisions.entry(rev).or_default().insert(line);
             }
             for (revision, lines) in revisions {
@@ -77,10 +149,14 @@ impl Store {
             }
         }
         snapshot.commit()?;
-        for (source, lines) in sources {
-            read_legacy_stats(blobs, &source, lines, &mut stats)?;
-        }
-        Ok(stats)
+        Ok(SessionStatsScan {
+            session: id,
+            after: 0,
+            through,
+            imported: imported.into_keys().collect(),
+            sources,
+            stats: SessionStats::default(),
+        })
     }
 
     /// Imported session messages can be converted into a differently classified native node

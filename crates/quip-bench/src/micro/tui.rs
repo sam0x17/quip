@@ -326,6 +326,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                 revision += 1;
                 chat.preview(TurnPreview {
                     steerable: true,
+                    cache_apart: None,
                     lease,
                     stream_id: "quip-bench".into(),
                     revision,

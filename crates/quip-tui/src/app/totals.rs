@@ -4,7 +4,7 @@ use crate::network::totals::{add, counted};
 use quip_types::{ConversationNode, NodeId, SessionId, TokenUsage};
 
 /// The footer's `↑`, `↓`, `R` and `W`. The network worker reads the whole
-/// chat's totals from the daemon before the chat is shown, every branch and
+/// chat's totals from the daemon in the background, every branch and
 /// the history before the window included, and keeps them current. Until
 /// they arrive, or when the daemon could not count them, the footer counts
 /// the nodes this client has read on the active branch, by the same rules.
@@ -177,6 +177,33 @@ mod tests {
             usage: Some(usage(9_000, 900, 0, 0)),
         });
         assert!(footer(&mut app).starts_with("↑9.0k ↓900 "));
+    }
+
+    #[test]
+    fn cache_hit_rate_and_context_follow_the_reply_model() {
+        let mut app = attached();
+        let from = |model: &str, usage| {
+            NodePayload::Message(Message {
+                model: Some(model.into()),
+                usage: Some(usage),
+                ..Message::text(Role::Assistant, "reply")
+            })
+        };
+        read(&mut app, vec![from("local-qwen4", usage(100, 10, 80, 0))]);
+        assert_eq!(app.context_used(), 110);
+        assert!(footer(&mut app).contains("CH80.0%"));
+        read(
+            &mut app,
+            vec![from("codex/gpt-5.5", usage(14, 41, 4096, 322))],
+        );
+        assert_eq!(app.context_used(), 4473);
+        assert!(footer(&mut app).contains("CH92.4%"));
+        read(
+            &mut app,
+            vec![from("local-qwen4", usage(u64::MAX, 1, 2, 0))],
+        );
+        assert_eq!(app.context_used(), u64::MAX);
+        assert!(footer(&mut app).contains("CH0.0%"));
     }
 
     /// Claude and Codex replies keep the cached part of the prompt apart
