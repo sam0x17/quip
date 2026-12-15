@@ -8,7 +8,10 @@ use quip_models::{ErrorKind, LlamaSlot, ModelError};
 use quip_types::SessionId;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
@@ -125,8 +128,23 @@ pub struct Drain {
 #[derive(Clone, Copy, Debug, Default)]
 struct Cache {
     session: Option<SessionId>,
-    tokens: u64,
+    // None until the backend supplies an actual count. A successful
+    // request gives us a routing hint, never a memory credit.
+    tokens: Option<u64>,
     last_used: u64,
+}
+
+impl Cache {
+    fn set_tokens(&mut self, tokens: u64) {
+        self.tokens = Some(tokens);
+        if tokens == 0 {
+            self.session = None;
+        }
+    }
+
+    fn occupied(self) -> bool {
+        self.tokens.map_or(self.session.is_some(), |n| n > 0)
+    }
 }
 
 struct CopyState {
@@ -266,6 +284,13 @@ impl Plan {
 }
 
 impl State {
+    fn close(&mut self) {
+        self.accepting = false;
+        for (_, waiter) in std::mem::take(&mut self.waiting) {
+            let _ = waiter.ready.send(Err(Refusal::Draining));
+        }
+    }
+
     fn validate(&self, request: Request) -> Result<(), Refusal> {
         if !self.accepting {
             return Err(Refusal::Draining);
@@ -366,12 +391,15 @@ impl State {
                 } else {
                     *slot
                 };
-                (
-                    cache.session != Some(request.session),
-                    cache.tokens > 0,
-                    cache.last_used,
-                    order,
-                )
+                let same = cache.session == Some(request.session);
+                // If concurrent requests left more than one prefix for
+                // this session, try the newest first. Otherwise evict LRU.
+                let age = if same {
+                    u64::MAX - cache.last_used
+                } else {
+                    cache.last_used
+                };
+                (!same, cache.occupied(), age, order)
             })
             .map(|(slot, _)| slot)
     }
@@ -536,10 +564,37 @@ impl Ledger {
     /// First stop admission, then let accepted streams finish. Waiting
     /// callers re-route on the replacement generation with no tokens held.
     pub fn close(&self) {
+        self.lock().close();
+    }
+
+    /// Capture the idle bindings before asynchronous slot inspection. A
+    /// chat can finish another turn in the same slot during the read.
+    pub(crate) fn idle_prefixes(&self) -> Vec<(usize, u64)> {
+        let state = self.lock();
+        state.copies[0]
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, cache)| {
+                (cache.session.is_some() && !state.rows.values().any(|row| row.slot == slot))
+                    .then_some((slot, cache.last_used))
+            })
+            .collect()
+    }
+
+    /// Apply only readings for the same idle reservation. Slot identity
+    /// alone cannot distinguish two requests from the same session.
+    pub(crate) fn refresh_prefixes(&self, previous: &[(usize, u64)], observed: &[Option<u64>]) {
         let mut state = self.lock();
-        state.accepting = false;
-        for (_, waiter) in std::mem::take(&mut state.waiting) {
-            let _ = waiter.ready.send(Err(Refusal::Draining));
+        for &(slot, ticket) in previous {
+            if let Some(&Some(tokens)) = observed.get(slot)
+                && !state.rows.values().any(|row| row.slot == slot)
+                && let Some(cache) = state.copies[0].slots.get_mut(slot)
+                && cache.last_used == ticket
+                && cache.session.is_some()
+            {
+                cache.set_tokens(tokens);
+            }
         }
     }
 
@@ -552,10 +607,7 @@ impl Ledger {
             && let Some(cache) = state.copies[0].slots.get_mut(slot)
             && cache.session == Some(session)
         {
-            cache.tokens = tokens;
-            if tokens == 0 {
-                cache.session = None;
-            }
+            cache.set_tokens(tokens);
         }
     }
 
@@ -741,13 +793,26 @@ impl Reservation {
         self.slot
     }
 
-    /// Drop and invalidate unsent preparations first, then inspect the
-    /// ticket. A stream already marked sent keeps its drain charge.
-    pub(crate) fn release_fixed(self) -> bool {
-        let ledger = self.ledger.clone();
-        let ticket = self.order.ticket;
-        drop(self);
-        ledger.lock().rows.contains_key(&ticket)
+    /// Serialize cancellation with the provider's last dispatch check.
+    /// Once a sent request is abandoned, even a sibling finishing before
+    /// the router wakes must not give an old slot to a queued caller.
+    pub(crate) fn release_fixed(self, retiring: &AtomicBool) -> bool {
+        let mut state = self.ledger.lock();
+        let row = state
+            .rows
+            .get_mut(&self.order.ticket)
+            .expect("held reservation");
+        if !matches!(row.phase, Phase::Streaming) {
+            // Invalidate the preparation before unlocking. Drop returns
+            // the unsent slot to the still-open ledger.
+            row.prepared = std::sync::Weak::new();
+            return false;
+        }
+        // Publish the redirect before waking any refused waiter. Drop
+        // keeps the stream charged for the existing drain interval.
+        retiring.store(true, Ordering::Release);
+        state.close();
+        true
     }
 
     pub(crate) fn streaming(&self) -> bool {
@@ -952,7 +1017,7 @@ impl Reservation {
     /// A terminal reply to one request within a fixed-window row. Keep
     /// its entire reservation for the next summary chunk or generation.
     /// A new stream tracks only the overlap during its own dispatch.
-    pub(crate) fn stream_ended(&mut self, memory_error: bool) -> bool {
+    pub(crate) fn stream_ended(&mut self, error: Option<ErrorKind>) -> bool {
         let mut state = self.ledger.lock();
         let next = match state.plan {
             Plan::Mac { .. } => Phase::PendingStore,
@@ -965,7 +1030,22 @@ impl Reservation {
         debug_assert!(matches!(row.phase, Phase::Streaming));
         row.phase = next;
         let overlap = std::mem::take(&mut row.overlap);
-        if overlap && memory_error {
+        if matches!(
+            state.plan,
+            Plan::Llama {
+                layout: Layout::Fixed,
+                ..
+            }
+        ) {
+            // The row stays reserved through compaction. Update the hint
+            // before dropping it can hand this slot to a waiting chat.
+            state.copies[self.order.request.copy].slots[self.slot] = Cache {
+                session: error.is_none().then_some(self.order.request.session),
+                tokens: None,
+                last_used: self.order.ticket,
+            };
+        }
+        if overlap && error == Some(ErrorKind::MemoryAdmission) {
             state.pressure(self.order.request.copy);
         }
         overlap
@@ -1037,7 +1117,7 @@ impl Reservation {
         } else {
             state.copies[copy].slots[slot] = Cache {
                 session: (cached_tokens > 0).then_some(request.session),
-                tokens: cached_tokens,
+                tokens: Some(cached_tokens),
                 last_used: ticket,
             };
             state.rows.remove(&ticket);

@@ -114,6 +114,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_frame_limit_includes_the_newline_on_both_paths() {
+        for size in [MAX_FRAME_BYTES - 1, MAX_FRAME_BYTES] {
+            // Two JSON quotes and the frame terminator.
+            let text = "x".repeat(size - 3);
+            let frame = encode_frame(&text).unwrap();
+            assert_eq!(frame.len(), size);
+            let mut input = frame.as_slice();
+            assert_eq!(
+                read_frame(&mut input).await.unwrap().unwrap(),
+                &frame[..size - 1]
+            );
+            assert!(input.is_empty());
+        }
+        let text = "x".repeat(MAX_FRAME_BYTES - 2);
+        assert!(matches!(
+            encode_frame(&text),
+            Err(RuntimeError::FrameTooLarge)
+        ));
+        let mut frame = serde_json::to_vec(&text).unwrap();
+        assert_eq!(frame.len(), MAX_FRAME_BYTES);
+        frame.push(b'\n');
+        assert!(matches!(
+            read_frame(&mut frame.as_slice()).await,
+            Err(RuntimeError::FrameTooLarge)
+        ));
+    }
+
+    #[tokio::test]
     async fn rejects_an_unterminated_oversized_frame() {
         let input = vec![b'x'; MAX_FRAME_BYTES + 1];
         let mut reader = BufReader::new(input.as_slice());

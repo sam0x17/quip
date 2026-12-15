@@ -305,15 +305,16 @@ impl PoolAdmission for ResidencyGate {
         let Some(row) = dispatch.as_mut().and_then(|dispatch| dispatch.row.as_mut()) else {
             return;
         };
-        let memory = error.filter(|error| error.kind == ErrorKind::MemoryAdmission);
         // A provider-side encoding refusal can end a request before
         // sending. Preserve an earlier store and its original accounting.
         if std::mem::take(&mut row.prepared) {
             return;
         }
-        let overlap = row.reservation.stream_ended(memory.is_some());
+        let overlap = row
+            .reservation
+            .stream_ended(error.as_deref().map(|e| e.kind));
         row.state = Stream::Ended;
-        if overlap && let Some(error) = memory {
+        if overlap && let Some(error) = error.filter(|e| e.kind == ErrorKind::MemoryAdmission) {
             error.kind = ErrorKind::PoolPressure;
             let gate = row.gate.clone();
             drop(dispatch);

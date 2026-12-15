@@ -67,15 +67,18 @@ impl Bindings {
         }
     }
 
-    fn retire(&self) {
-        // A waiter can receive its refusal on another thread as soon
-        // as close wakes it. Publish the replacement decision first.
-        self.retiring.store(true, Ordering::Release);
+    fn release(&self, reservation: Reservation) -> bool {
+        if !reservation.release_fixed(&self.retiring) {
+            return false;
+        }
+        // The ledger has closed. Wake the rest of the router's waiters
+        // outside its lock, including callers still waiting for memory.
         if let Some((_, retiring)) = self.wake.get() {
             retiring.cancel();
         }
         self.close();
         self.notify();
+        true
     }
 
     fn notify(&self) {
@@ -217,8 +220,16 @@ impl FixedSlots {
     pub(super) async fn bind(gate: Arc<LlamaGate>) -> Result<Self, LlamaError> {
         let binding = {
             let _refresh = gate.slots.refresh.lock().await;
-            let (identity, active) = observe(&gate).await?;
-            gate.slots.bind(identity, active)?
+            let previous = gate.slots.current().clone();
+            let idle = previous.as_ref().map(|old| old.ledger.idle_prefixes());
+            let (identity, slots) = observe(&gate).await?;
+            let binding = gate.slots.bind(identity, slots.active)?;
+            if let (Some(old), Some(idle)) = (previous, idle)
+                && Arc::ptr_eq(&old, &binding)
+            {
+                binding.ledger.refresh_prefixes(&idle, &slots.prefixes);
+            }
+            binding
         };
         Ok(Self { gate, binding })
     }
@@ -267,12 +278,12 @@ impl FixedSlots {
     }
 
     pub(super) async fn active(&self) -> Result<u16, LlamaError> {
-        let (identity, active) = observe(&self.gate).await?;
+        let (identity, slots) = observe(&self.gate).await?;
         if identity != self.binding.identity {
             self.binding.ledger.close();
             return Err(LlamaError::InvalidStatus);
         }
-        Ok(active)
+        Ok(slots.active)
     }
 
     #[cfg(test)]
@@ -281,7 +292,7 @@ impl FixedSlots {
     }
 }
 
-async fn observe(gate: &LlamaGate) -> Result<(Identity, u16), LlamaError> {
+async fn observe(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError> {
     timeout(CONTROL_TIMEOUT, async {
         let _lease = gate.acquire().map_err(|_| LlamaError::ListenerUnverified)?;
         gate.activity.settled().await;
@@ -314,7 +325,7 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, u16), LlamaError> {
                 .control
                 .get(&format!("/slots?model={id}&autoload=false"))
                 .await?;
-            let active = active_slots(&slots, identity)?;
+            let status = active_slots(&slots, identity)?;
             check()?;
             // A deferred request could still be waiting to occupy a slot.
             let (processing, deferred) = router.control.requests(id).await?;
@@ -328,8 +339,8 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, u16), LlamaError> {
                 return Err(LlamaError::InvalidStatus);
             }
             check()?;
-            if processing == u64::from(active.count_ones()) {
-                return Ok((identity, active));
+            if processing == u64::from(status.active.count_ones()) {
+                return Ok((identity, status));
             }
         }
         Err(LlamaError::Busy)
@@ -363,19 +374,26 @@ fn check_properties(bytes: &[u8], model: &str, identity: Identity) -> Result<(),
     Ok(())
 }
 
-fn active_slots(bytes: &[u8], identity: Identity) -> Result<u16, LlamaError> {
+struct SlotStatus {
+    active: u16,
+    prefixes: Vec<Option<u64>>,
+}
+
+fn active_slots(bytes: &[u8], identity: Identity) -> Result<SlotStatus, LlamaError> {
     #[derive(Deserialize)]
     struct Slot {
         id: usize,
         n_ctx: u64,
         is_processing: bool,
         id_task: Option<u64>,
+        n_prompt_tokens: Option<u64>,
     }
     let rows: Vec<Slot> = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
     if rows.len() != identity.count {
         return Err(LlamaError::InvalidStatus);
     }
     let mut active = 0;
+    let mut prefixes = Vec::with_capacity(identity.count);
     let mut tasks = std::collections::BTreeSet::new();
     for (id, row) in rows.into_iter().enumerate() {
         // The pinned server emits slots in index order. An idle slot
@@ -389,6 +407,12 @@ fn active_slots(bytes: &[u8], identity: Identity) -> Result<u16, LlamaError> {
             }
             active |= 1 << id;
         }
+        // Older workers may omit the count. Missing data cannot prove
+        // eviction. Active slots have no stable prefix measurement.
+        prefixes.push(
+            row.n_prompt_tokens
+                .filter(|&n| !row.is_processing && n <= identity.window),
+        );
     }
-    Ok(active)
+    Ok(SlotStatus { active, prefixes })
 }

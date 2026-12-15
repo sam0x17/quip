@@ -2385,6 +2385,7 @@ async fn a_worker_below_its_record_on_one_gpu_of_a_split_is_unloaded_and_names_t
 mod fixed_slots {
     mod routes;
     use super::*;
+    use crate::capacity::elastic::KvCache;
     use crate::engine::{
         llama::FixedSlots,
         pool::{Ledger, Request},
@@ -2393,32 +2394,44 @@ mod fixed_slots {
     use std::sync::atomic::Ordering;
 
     fn properties() -> Value {
+        properties_for(CONTEXT)
+    }
+
+    fn properties_for(window: u32) -> Value {
         json!({"model_alias":MODEL,"total_slots":2,"endpoint_slots":true,"is_sleeping":false,
-            "default_generation_settings":{"n_ctx":CONTEXT}})
+            "default_generation_settings":{"n_ctx":window}})
     }
 
     fn idle() -> Value {
-        json!([{"id":0,"is_processing":false,"n_ctx":CONTEXT},
-            {"id":1,"is_processing":false,"n_ctx":CONTEXT,"id_task":22}])
+        idle_slots(CONTEXT)
     }
 
-    async fn staged() -> Harness {
-        let prepared = crate::engine::llama::staging::fixed_pair_fixture(CONTEXT);
-        let mut harness = Harness::split(CONTEXT).await;
+    fn idle_slots(window: u32) -> Value {
+        json!([{"id":0,"is_processing":false,"n_ctx":window},
+            {"id":1,"is_processing":false,"n_ctx":window,"id_task":22}])
+    }
+
+    async fn staged_for(window: u32, cache: KvCache, bytes: [u64; 2]) -> Harness {
+        let prepared = crate::engine::llama::staging::fixed_pair_fixture(window, cache);
+        let mut harness = Harness::split(window).await;
         harness.gate.loader.offload.as_mut().unwrap().split = prepared.split;
         harness.gate.loader = harness.gate.loader.with_pool(prepared.pool);
         assert_eq!(harness.gate.loader.fixed_count(), Some(2));
-        // Per-card Q8 allocations for two 184,320-token slots. Keep the
-        // fixture independent of the budget the loader will verify.
-        let mut memory = split_memory(&[20, 22], 2 * u64::from(CONTEXT), 1);
-        memory["devices"][0]["context"] = json!(2_575_910_784_u64);
-        memory["devices"][1]["context"] = json!(2_575_320_960_u64);
+        // Per-card allocations are independent of the loader's budget.
+        let mut memory = split_memory(&[20, 22], 2 * u64::from(window), 1);
+        for (index, count) in bytes.into_iter().enumerate() {
+            memory["devices"][index]["context"] = json!(count);
+        }
         harness.fake.with(|state| {
             state.memory = Some(memory);
-            state.properties = properties();
-            state.slots = idle();
+            state.properties = properties_for(window);
+            state.slots = idle_slots(window);
         });
         harness
+    }
+
+    async fn staged() -> Harness {
+        staged_for(CONTEXT, KvCache::Q8, [2_575_910_784, 2_575_320_960]).await
     }
 
     async fn loaded() -> Harness {

@@ -86,6 +86,68 @@ pub(super) async fn ask(client: &mut Client, action: ClientAction) -> ServerResu
     client.request(action).await.expect("daemon request")
 }
 
+/// A separate journal keeps the extra messages out of the historical
+/// fixture and the other measurements. All setup is outside the timer.
+fn near_limit(runtime: &Runtime) -> Result<(Daemon, BranchId, u64), Error> {
+    use quip_types::{Command, CommandRequest, MAX_PAGE_BYTES, Message, NodeId, NodePayload, Role};
+
+    const NODES: usize = 16;
+    const MARGIN: usize = 1024;
+    let dirs = RuntimeDirs::new("large-page");
+    let paths = RuntimePaths::new(&dirs.state, &dirs.config)?;
+    let daemon = Daemon {
+        _daemon: JournalDaemon::start(paths.clone())?,
+        paths,
+        _dirs: dirs,
+    };
+    let session_id = SessionId::new();
+    let branch_id = BranchId::new();
+    let mut client = daemon.connect(runtime)?;
+    let page = runtime.block_on(async {
+        let execute = |command| ClientAction::Execute(Box::new(CommandRequest::new(command)));
+        client
+            .request(execute(Command::CreateSession {
+                id: session_id,
+                branch_id,
+                parent_id: None,
+                cwd: daemon._dirs.cwd.to_string_lossy().into_owned(),
+                name: "Large history page".into(),
+                environment: None,
+                tools: None,
+            }))
+            .await?;
+        for _ in 0..NODES {
+            let ServerResult::Branch(branch) = client
+                .request(ClientAction::GetBranch { branch_id })
+                .await?
+            else {
+                return Err(Error::Fixture("missing benchmark branch".into()));
+            };
+            let text = "x".repeat(MAX_PAGE_BYTES / NODES - MARGIN);
+            client
+                .request(execute(Command::AppendNode {
+                    session_id,
+                    branch_id,
+                    expected_revision: branch.context_revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(Role::User, text)),
+                    lease: None,
+                    consume_mail: None,
+                }))
+                .await?;
+        }
+        Ok::<_, Error>(read_page(&mut client, branch_id, None).await)
+    })?;
+    let bytes = serde_json::to_vec(&page)?.len();
+    if page.len() != NODES || !(MAX_PAGE_BYTES - NODES * MARGIN..=MAX_PAGE_BYTES).contains(&bytes) {
+        return Err(Error::Fixture(format!(
+            "large benchmark page has {} nodes and {bytes} bytes",
+            page.len()
+        )));
+    }
+    Ok((daemon, branch_id, bytes as u64))
+}
+
 pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
     let fixture = context.fixture(Profile::Long)?;
     let target = fixture.manifest.target.clone();
@@ -136,6 +198,22 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
             let mut client = page_daemon.clients(&page_runtime, 1).remove(0);
             super::timed_async(&page_runtime, iterations, async || {
                 black_box(read_page(&mut client, branch, None).await);
+            })
+        },
+    ));
+
+    // Keep the earlier fixture and ID comparable with historical reports.
+    let (large, large_branch, bytes) = near_limit(&runtime)?;
+    let large_runtime = runtime.clone();
+    cases.push(Case::new(
+        "read_branch_near_page_limit",
+        Some(Throughput::Bytes(bytes)),
+        move |iterations| {
+            let mut client = large
+                .connect(&large_runtime)
+                .expect("connect to the large page daemon");
+            super::timed_async(&large_runtime, iterations, async || {
+                black_box(read_page(&mut client, large_branch, None).await);
             })
         },
     ));

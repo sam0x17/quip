@@ -523,6 +523,23 @@ fn finite_median(values: &[f64]) -> Option<f64> {
     (!finite.is_empty()).then(|| crate::stats::median(&finite))
 }
 
+/// Report IDs have second precision. Only the process that created the
+/// run directory can write samples, even if another run starts at once.
+fn reserve_run(out: &Path, id: &str) -> Result<PathBuf, Error> {
+    let directory = out.join(id);
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Error::Report(format!(
+                "run {id} already exists. Try again in a second or use another --out directory"
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    fs::create_dir(directory.join("samples"))?;
+    Ok(directory)
+}
+
 /// Runs `options.plan` and writes the report into `<out>/<report id>/`.
 pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
     let guard = Guard::from_environment()?;
@@ -547,8 +564,7 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
         build,
         hardware,
     );
-    let directory = options.out.join(&report.id);
-    fs::create_dir_all(directory.join("samples"))?;
+    let directory = reserve_run(&options.out, &report.id)?;
     let recorder = Recorder {
         directory: directory.clone(),
         redactor: Redactor::from_environment(),
@@ -974,6 +990,37 @@ pub fn report_path(directory: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::stats::MetricClass;
+
+    #[test]
+    fn two_runs_with_the_same_id_never_share_a_directory() {
+        let out = tempfile::tempdir().unwrap();
+        let id = report::report_id(time::OffsetDateTime::UNIX_EPOCH, "test", None);
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let reserve = || {
+                start.wait();
+                reserve_run(out.path(), &id)
+            };
+            let first = scope.spawn(reserve);
+            [reserve(), first.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let error = results.into_iter().find_map(Result::err).unwrap();
+        assert!(matches!(error, Error::Report(message) if message.contains("already exists")));
+        let run = out.path().join(&id);
+        let sample = run.join("samples/check.jsonl");
+        fs::write(&sample, "original").unwrap();
+        assert!(matches!(
+            reserve_run(out.path(), &id),
+            Err(Error::Report(_))
+        ));
+        assert_eq!(fs::read_to_string(sample).unwrap(), "original");
+        // Even an empty run might be in the middle of initialization.
+        let existing = out.path().join("empty");
+        fs::create_dir(&existing).unwrap();
+        assert!(reserve_run(out.path(), "empty").is_err());
+        assert_eq!(fs::read_dir(existing).unwrap().count(), 0);
+    }
 
     #[test]
     fn plans_cover_the_budgets_and_select_cases() {

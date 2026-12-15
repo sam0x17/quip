@@ -708,6 +708,23 @@ mod tests {
     }
 
     #[test]
+    fn a_login_matching_the_program_is_still_private() {
+        let redactor = Redactor::new(None, ["example-host"], ["quip"]);
+        for (text, expected) in [
+            ("quip-perf fake backend", "<user>-perf fake backend"),
+            (
+                "/home/runner/work/quip/target/release/quip",
+                "/home/<user>/work/<user>/target/release/<user>",
+            ),
+            ("Run by Quip on example-host", "Run by <user> on <host>"),
+        ] {
+            let once = redactor.text(text);
+            assert_eq!(once, expected);
+            assert_eq!(redactor.text(&once), once);
+        }
+    }
+
+    #[test]
     fn host_and_user_names_are_whole_words() {
         let redactor = redactor();
         assert_eq!(

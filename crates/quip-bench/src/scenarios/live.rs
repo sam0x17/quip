@@ -663,8 +663,7 @@ pub fn run(options: &LiveOptions) -> Result<Outcome, Error> {
         build,
         hardware,
     );
-    let directory = options.out.join(&report.id);
-    fs::create_dir_all(directory.join("samples"))?;
+    let directory = super::reserve_run(&options.out, &report.id)?;
     let recorder = Recorder {
         directory: directory.clone(),
         redactor: credential

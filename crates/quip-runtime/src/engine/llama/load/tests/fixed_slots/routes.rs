@@ -20,7 +20,7 @@ use quip_agent::{
     executor::{InferenceRoute, PoolAdmission, RouteAdmission},
 };
 use quip_models::{CompletionRequest, EndpointConfig, ErrorKind, RequestMessage};
-use quip_types::SessionId;
+use quip_types::{RunId, SessionId};
 use tokio::time::timeout;
 
 const A: &str = "Marker A: 123456789. Stop after the fourth code.";
@@ -51,7 +51,7 @@ fn generation(
         endpoint,
         MODEL,
         "/fixture/quip-exec".into(),
-        u64::from(CONTEXT),
+        u64::from(gate.loader.context_tokens),
         8192,
     )
     .unwrap();
@@ -62,9 +62,16 @@ fn generation(
 }
 
 async fn route(routes: &EngineRoutes) -> InferenceRoute {
-    let session = SessionId::new();
+    route_for(routes, SessionId::new(), None).await
+}
+
+async fn route_for(
+    routes: &EngineRoutes,
+    session: SessionId,
+    run: Option<RunId>,
+) -> InferenceRoute {
     let route = routes
-        .route_model(session, None, false, MODEL, None)
+        .route_model(session, run, false, MODEL, None)
         .await
         .unwrap();
     pool(&route).prepare(session, false);
@@ -215,7 +222,19 @@ async fn a_worker_replacement_fences_preparations_and_waiters_but_a_clean_reload
 
 #[tokio::test]
 async fn idle_priority_reads_cannot_release_a_late_dispatch() {
-    let harness = loaded().await;
+    const WINDOW: u32 = 262_144;
+    async fn pair() -> Harness {
+        // Two F16 slots. Each card has five attention blocks and
+        // two recurrent states, one per sequence.
+        let harness = staged_for(WINDOW, KvCache::F16, [6_777_339_904, 6_776_750_080]).await;
+        harness.dispatch().await.unwrap();
+        harness
+    }
+    let full_slot = || Request {
+        tokens: u64::from(WINDOW),
+        ..request()
+    };
+    let harness = pair().await;
     let gate = Arc::new(harness.gate);
     let routes = controller(&gate, &harness.fake);
     let a = route(&routes).await;
@@ -224,8 +243,15 @@ async fn idle_priority_reads_cannot_release_a_late_dispatch() {
     let other = admit(&b).await;
     pool(&a).begin(128, 64).unwrap();
     let stream = a.provider.stream(chat(A)).await.unwrap();
+    pool(&b).begin(128, 64).unwrap();
+    let mut sibling = b.provider.stream(chat(B)).await.unwrap();
     let old = FixedSlots::bind(gate.clone()).await.unwrap();
-    let c = route(&routes).await;
+    let session = SessionId::new();
+    let run = Some(RunId::new());
+    let c = route_for(&routes, session, run).await;
+    for route in [&a, &b, &c] {
+        assert_eq!(route.context_tokens, Some(u64::from(WINDOW)));
+    }
     let waiting = c.gate.as_ref().unwrap();
     let wait_lease = waiting.acquire().unwrap();
     let mut wait = waiting.check_dispatch();
@@ -234,6 +260,8 @@ async fn idle_priority_reads_cannot_release_a_late_dispatch() {
         ()=eventually("the fixed slot waiter",||old.ledger().activity().queued==1)=>{}
     }
     drop((stream, lease));
+    assert!(!old.ledger().admission_status().0);
+    assert_eq!(old.ledger().activity().queued, 0);
     assert!(
         timeout(Duration::from_secs(3), wait)
             .await
@@ -262,7 +290,7 @@ async fn idle_priority_reads_cannot_release_a_late_dispatch() {
         assert_eq!(slots[1]["is_processing"], false);
         assert_eq!(control.requests(MODEL).await.unwrap(), (1, 0));
         assert_eq!(old.ledger().drains().len(), 1);
-        assert!(old.reserve(request()).await.is_err());
+        assert!(old.reserve(full_slot()).await.is_err());
     }
     harness.fake.with(|s| {
         s.processing = 2;
@@ -271,11 +299,15 @@ async fn idle_priority_reads_cannot_release_a_late_dispatch() {
     });
     assert_eq!(old.ledger().drains()[0].slot, 1);
     assert!(FixedSlots::bind(gate.clone()).await.is_err());
+    while sibling.next_event().await.unwrap().is_some() {}
+    assert!(sibling.into_result().unwrap().text.contains("987654321"));
+    pool(&b).end(None);
+    assert_eq!(old.ledger().drains().len(), 1);
     drop((other, b, a));
     assert_eq!(gate.activity.leases(), 1);
     assert_eq!(routes.swap_check(), SwapCheck::Waiting);
     assert!(!routes.is_idle());
-    let mut next = Box::pin(route(&routes));
+    let mut next = Box::pin(route_for(&routes, session, run));
     assert!(timeout(Duration::from_millis(25), &mut next).await.is_err());
     // After the drain deadline the controller can retire the router,
     // but this ticket must never be recycled on the old endpoint.
@@ -290,19 +322,36 @@ async fn idle_priority_reads_cannot_release_a_late_dispatch() {
     .await
     .unwrap();
     assert!(old.ledger().drains()[0].orphaned);
-    assert!(old.reserve(request()).await.is_err());
-    let replacement = loaded().await;
+    assert!(old.reserve(full_slot()).await.is_err());
+    let replacement = pair().await;
     let fresh_gate = Arc::new(replacement.gate);
     let (inference, capacity) = generation(&fresh_gate, &replacement.fake);
     routes.relaunch(inference, capacity);
     let fresh = timeout(Duration::from_secs(3), next).await.unwrap();
     drop(ticket);
-    let _held = admit(&fresh).await;
+    assert_eq!(fresh.context_tokens, Some(u64::from(WINDOW)));
+    let held = admit(&fresh).await;
     pool(&fresh).begin(128, 64).unwrap();
-    fresh.provider.complete(chat(C)).await.unwrap();
+    let answer = fresh.provider.complete(chat(C)).await.unwrap();
     pool(&fresh).end(None);
-    assert_eq!(harness.fake.with(|s| s.chats.len()), 1);
-    assert_eq!(replacement.fake.with(|s| s.chats.len()), 1);
+    assert!(answer.text.contains("222222222"));
+    // The single preparation was consumed. No replay on either endpoint.
+    assert!(fresh.provider.stream(chat(C)).await.is_err());
+    drop((held, fresh));
+    assert!(routes.is_idle());
+    assert_eq!(
+        harness.fake.with(|s| s.chat_markers.clone()),
+        ["123456789", "987654321"]
+    );
+    assert_eq!(
+        harness.fake.with(|s| s.chat_slots.clone()),
+        [Some(1), Some(0)]
+    );
+    assert_eq!(
+        replacement.fake.with(|s| s.chat_markers.clone()),
+        ["222222222"]
+    );
+    assert_eq!(replacement.fake.with(|s| s.chat_slots.clone()), [Some(1)]);
 }
 
 #[tokio::test]

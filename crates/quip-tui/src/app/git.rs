@@ -9,8 +9,149 @@
 //! that reads the branch on the client's thread never waits for one.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Two matching reads leave time for the frame throttle inside half a second.
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Follow the effective directory of the attached chat. The initial read is
+/// part of attach. Subsequent reads run off the UI thread, even when idle.
+#[derive(Default)]
+pub(super) struct Watch {
+    cwd: PathBuf,
+    last: Sample,
+    reading: Option<tokio::task::JoinHandle<Sample>>,
+}
+
+impl Watch {
+    pub(super) fn reset(&mut self, cwd: &Path) -> Option<String> {
+        // Dropping the old handle also discards any result still on its way,
+        // even if the chat later moves back to the very same directory.
+        *self = Self {
+            cwd: cwd.to_owned(),
+            last: Sample::default().read(cwd, symbolic_ref),
+            reading: None,
+        };
+        self.last.label.clone()
+    }
+
+    /// Take one sample. The run loop can select a key or an update at either
+    /// await, so keep the one outstanding read here until it completes.
+    pub(super) async fn refresh(
+        &mut self,
+        tick: &mut tokio::time::Interval,
+        shown: &mut Option<String>,
+    ) -> bool {
+        if self.reading.is_none() {
+            tick.tick().await;
+            let cwd = self.cwd.clone();
+            let last = self.last.clone();
+            self.reading = Some(tokio::task::spawn_blocking(move || {
+                last.read(&cwd, symbolic_ref)
+            }));
+        }
+        let result = self.reading.as_mut().expect("a branch read").await;
+        self.reading = None;
+        let Ok(next) = result else {
+            return false;
+        };
+        // A transient missing or truncated HEAD during checkout must not
+        // flash a blank or detached label. Unchanged labels need no frame.
+        let changed = self.last.label == next.label && *shown != next.label;
+        self.last = next;
+        if changed {
+            shown.clone_from(&self.last.label);
+        }
+        changed
+    }
+}
+
+#[derive(Clone, Default)]
+struct Sample {
+    label: Option<String>,
+    tables: Option<Tables>,
+}
+
+impl Sample {
+    fn read(&self, cwd: &Path, ask_git: impl FnOnce(&Path) -> Option<String>) -> Self {
+        // Rediscover .git too. A new repository or a redirected worktree
+        // can change the label without touching the previous HEAD.
+        let Some(paths) = find_git_paths(cwd) else {
+            return Self::default();
+        };
+        let mut tables = None;
+        let label = read_branch(&paths, |dir| {
+            tables = Some(Tables::of(&paths.head));
+            if self.tables == tables {
+                self.label.clone()
+            } else {
+                ask_git(dir)
+            }
+        });
+        Self { label, tables }
+    }
+}
+
+/// In reftable repositories the HEAD file is a fixed placeholder. Git
+/// replaces tables.list when it writes refs. Watch both a linked worktree's
+/// own stack and the shared one, asking Git only when their identity changes.
+#[derive(Clone, PartialEq, Eq)]
+struct Tables {
+    head: PathBuf,
+    local: Stamp,
+    shared: Stamp,
+}
+
+impl Tables {
+    fn of(head: &Path) -> Self {
+        let dir = head.parent().expect("HEAD under a Git directory");
+        let shared = read_file(&dir.join("commondir")).and_then(|name| {
+            let common = resolve(dir, trim(&String::from_utf8_lossy(&name)));
+            table_stamp(&common)
+        });
+        Self {
+            head: head.to_owned(),
+            local: table_stamp(dir),
+            shared,
+        }
+    }
+}
+
+type Stamp = Option<(u64, u64, u64, i64, i64)>;
+
+fn table_stamp(dir: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::metadata(dir.join("reftable/tables.list")).ok()?;
+    Some((
+        file.dev(),
+        file.ino(),
+        file.size(),
+        file.ctime(),
+        file.ctime_nsec(),
+    ))
+}
+
+/// Read only short regular files. A checkout can replace a file between
+/// metadata and open. Keep the descriptor nonblocking and recheck its type.
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    const LIMIT: u64 = 64 * 1024;
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = fs::File::from(open(path, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+}
 
 /// What a branch read needs: the directory holding `.git`, where git runs
 /// for a reftable repository, and the checkout's `HEAD` file (a worktree's
@@ -19,13 +160,6 @@ use std::process::{Command, Stdio};
 struct GitPaths {
     repo_dir: PathBuf,
     head: PathBuf,
-}
-
-/// The branch the footer shows for a chat running in `cwd`: the branch its
-/// repository's `HEAD` names, `detached` when it names none, or `None`
-/// outside a repository or when the files cannot be read.
-pub(super) fn branch(cwd: &Path) -> Option<String> {
-    read_branch(&find_git_paths(cwd)?, symbolic_ref)
 }
 
 /// Walks up from `cwd` to the first `.git` that is a directory, or a file
@@ -41,7 +175,7 @@ fn find_git_paths(cwd: &Path) -> Option<GitPaths> {
         let git = dir.join(".git");
         if let Ok(metadata) = fs::metadata(&git) {
             if metadata.is_file() {
-                let content = fs::read(&git).ok()?;
+                let content = read_file(&git)?;
                 let content = String::from_utf8_lossy(&content);
                 if let Some(target) = trim(&content).strip_prefix("gitdir: ") {
                     let gitdir = resolve(dir, trim(target));
@@ -67,8 +201,8 @@ fn find_git_paths(cwd: &Path) -> Option<GitPaths> {
 }
 
 /// Whether the `commondir` file in a worktree's `gitdir`, which names the
-/// main repository's directory, is absent or can be read. Its content is not
-/// used, since the branch comes from the worktree's own `HEAD`, but a
+/// main repository's directory, is absent or can be read. Only the reftable
+/// watch uses its content. For the worktree's own `HEAD`, a
 /// `commondir` that is a directory or cannot be read ends the search with no
 /// branch. Only a regular file is read, so a pipe named `commondir` shows no
 /// branch instead of blocking the client's thread. A symbolic link that
@@ -77,7 +211,7 @@ fn commondir_readable(gitdir: &Path) -> bool {
     let commondir = gitdir.join("commondir");
     match fs::metadata(&commondir) {
         Err(_) => true,
-        Ok(metadata) => metadata.is_file() && fs::read(&commondir).is_ok(),
+        Ok(_) => read_file(&commondir).is_some(),
     }
 }
 
@@ -88,12 +222,7 @@ fn read_branch(
     paths: &GitPaths,
     symbolic_ref: impl FnOnce(&Path) -> Option<String>,
 ) -> Option<String> {
-    // Only a regular file is read: a pipe named `HEAD` would block the
-    // client's thread.
-    if !fs::metadata(&paths.head).ok()?.is_file() {
-        return None;
-    }
-    let content = fs::read(&paths.head).ok()?;
+    let content = read_file(&paths.head)?;
     let content = String::from_utf8_lossy(&content);
     let branch = match trim(&content).strip_prefix("ref: refs/heads/") {
         Some(".invalid") => symbolic_ref(&paths.repo_dir).unwrap_or_else(|| "detached".to_owned()),
@@ -116,6 +245,9 @@ fn symbolic_ref(repo_dir: &Path) -> Option<String> {
             "HEAD",
         ])
         .current_dir(repo_dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -153,6 +285,10 @@ fn trim(text: &str) -> &str {
 mod tests {
     use super::*;
     use quip_types::Session;
+
+    fn branch(cwd: &Path) -> Option<String> {
+        Watch::default().reset(cwd)
+    }
 
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -495,10 +631,123 @@ mod tests {
         }
         let head = fs::read_to_string(repo.join(".git/HEAD")).unwrap();
         assert_eq!(head.trim(), "ref: refs/heads/.invalid");
-        assert_eq!(branch(&repo).as_deref(), Some("trunk"));
         assert!(commit(&repo));
+        let sample = Sample::default().read(&repo, symbolic_ref);
+        assert_eq!(sample.label.as_deref(), Some("trunk"));
         assert!(git(&repo, &["checkout", "-q", "--detach"]));
-        assert_eq!(branch(&repo).as_deref(), Some("detached"));
+        let sample = sample.read(&repo, symbolic_ref);
+        assert_eq!(sample.label.as_deref(), Some("detached"));
+    }
+
+    // Each new interval supplies one immediate tick, without sleeping or
+    // measuring wall time. Drive the same read and redraw decision as run.
+    async fn tick(app: &mut super::super::App) -> bool {
+        let mut timer = tokio::time::interval(WATCH_INTERVAL);
+        app.git_watch.refresh(&mut timer, &mut app.git_branch).await
+    }
+
+    #[tokio::test]
+    async fn an_idle_checkout_change_needs_one_frame_and_no_input() {
+        use super::super::schedule::THROTTLE;
+        assert!(WATCH_INTERVAL * 2 + THROTTLE <= Duration::from_millis(500));
+        let root = tempfile::tempdir().unwrap();
+        repository(root.path(), "ref: refs/heads/main\n");
+        let mut app = super::super::tests::attached();
+        let mut session = app.session.clone().unwrap();
+        session.cwd = root.path().to_string_lossy().into_owned();
+        app.update_session_metadata(session);
+        assert!(!tick(&mut app).await);
+
+        // An incomplete write followed by the same branch does not flicker.
+        repository(root.path(), "");
+        assert!(!tick(&mut app).await);
+        repository(root.path(), "ref: refs/heads/main\n");
+        assert!(!tick(&mut app).await);
+        assert_eq!(app.git_branch.as_deref(), Some("main"));
+
+        // Atomic replacement with a different branch of the same length.
+        let dir = root.path().join(".git");
+        write(&dir.join("HEAD.lock"), "ref: refs/heads/next\n");
+        fs::rename(dir.join("HEAD.lock"), dir.join("HEAD")).unwrap();
+        assert!(!tick(&mut app).await);
+        assert_eq!(app.git_branch.as_deref(), Some("main"));
+        assert!(tick(&mut app).await);
+        let screen = super::super::tests::drawn_screen(&mut app, 200, 24);
+        assert!(screen.contains(" (next) • A chat"), "{screen}");
+        assert!(!tick(&mut app).await);
+    }
+
+    #[tokio::test]
+    async fn a_directory_override_discards_an_in_flight_read_and_follows_worktree_changes() {
+        use futures_util::FutureExt;
+        use quip_types::{EnvironmentSource, SessionBinding};
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let side = root.path().join("side");
+        repository(&first, "ref: refs/heads/first\n");
+        let mut app = super::super::tests::attached();
+        let mut session = app.session.clone().unwrap();
+        session.cwd = first.to_string_lossy().into_owned();
+        app.update_session_metadata(session.clone());
+
+        let (send, recv) = tokio::sync::oneshot::channel();
+        app.git_watch.reading = Some(tokio::spawn(async move { recv.await.unwrap() }));
+        assert!(tick(&mut app).now_or_never().is_none());
+        assert!(app.git_watch.reading.is_some());
+        session.binding = Some(SessionBinding {
+            environment_revision: 2,
+            environment_bound_at: 1,
+            environment_source: EnvironmentSource::Refreshed,
+            cwd_override: Some(side.to_string_lossy().into_owned()),
+        });
+        app.update_session_metadata(session);
+        assert!(app.git_watch.reading.is_none());
+        assert!(
+            send.send(Sample::default().read(&first, git_never_runs))
+                .is_ok()
+        );
+        assert!(!tick(&mut app).await);
+        assert_eq!(app.git_branch, None);
+
+        write(&root.path().join("admin/HEAD"), "ref: refs/heads/side\n");
+        write(&side.join(".git"), "gitdir: ../admin\n");
+        assert!(!tick(&mut app).await);
+        assert!(tick(&mut app).await);
+        assert_eq!(app.git_branch.as_deref(), Some("side"));
+        write(&root.path().join("other/HEAD"), "0123456789abcdef\n");
+        write(&side.join(".git"), "gitdir: ../other\n");
+        assert!(!tick(&mut app).await);
+        assert!(tick(&mut app).await);
+        assert_eq!(app.git_branch.as_deref(), Some("detached"));
+        fs::remove_file(side.join(".git")).unwrap();
+        assert!(!tick(&mut app).await);
+        assert!(tick(&mut app).await);
+        assert_eq!(app.git_branch, None);
+    }
+
+    #[test]
+    fn a_reftable_checkout_only_asks_git_when_a_stack_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let side = root.path().join("side");
+        let admin = root.path().join("admin");
+        write(&side.join(".git"), "gitdir: ../admin\n");
+        write(&admin.join("HEAD"), "ref: refs/heads/.invalid\n");
+        write(&admin.join("commondir"), "../shared\n");
+        let local = admin.join("reftable/tables.list");
+        let shared = root.path().join("shared/reftable/tables.list");
+        write(&local, "one.ref\n");
+        write(&shared, "one.ref\n");
+        let mut sample = Sample::default().read(&side, |_| Some("first".into()));
+        for (path, label) in [(local, "second"), (shared, "third")] {
+            let old = sample.read(&side, git_never_runs);
+            assert_eq!(old.label, sample.label);
+            let lock = path.with_extension("lock");
+            write(&lock, "two.ref\n");
+            fs::rename(lock, path).unwrap();
+            sample = old.read(&side, |_| Some(label.into()));
+            assert_eq!(sample.label.as_deref(), Some(label));
+            assert_eq!(sample.read(&side, git_never_runs).label, sample.label);
+        }
     }
 
     #[test]

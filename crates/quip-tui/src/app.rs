@@ -214,6 +214,8 @@ pub(crate) async fn run(
     let mut schedule = schedule::Schedule::default();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut git_tick = tokio::time::interval(git::WATCH_INTERVAL);
+    git_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
     theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
@@ -288,6 +290,13 @@ pub(crate) async fn run(
             }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
+            }
+            changed = app.git_watch.refresh(&mut git_tick, &mut app.git_branch),
+                if app.screen == Screen::Chat && app.session.is_some() && !app.switching => {
+                if changed {
+                    frames.receive(Cause::Update, dirty);
+                    dirty = true;
+                }
             }
             // The theme watcher: look at the shown custom theme's file, and read it again off
             // the UI thread once a change has settled.
@@ -661,6 +670,7 @@ struct App {
     /// The extension command waiting for its outcome. Escape cancels it.
     extension_running: Option<String>,
     git_branch: Option<String>,
+    git_watch: git::Watch,
     picker_all: bool,
     picker_named: bool,
     picker_paths: bool,
@@ -842,6 +852,7 @@ impl Default for App {
             listing: listing::ListingCache::default(),
             extension_running: None,
             git_branch: None,
+            git_watch: git::Watch::default(),
             picker_all: false,
             picker_named: false,
             picker_paths: false,
@@ -1541,7 +1552,7 @@ impl App {
                 self.login = login::Login::default();
                 self.usage = None;
                 self.totals.restart();
-                self.git_branch = git::branch(Path::new(session.effective_cwd()));
+                self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -2282,6 +2293,7 @@ impl App {
             self.ephemeral = false;
             self.transcript.set_ephemeral(false);
             self.git_branch = None;
+            self.git_watch = git::Watch::default();
             self.older = false;
             self.scroll.scroll_to_end();
             // The picker replaces the transcript, so a search, an import
@@ -2338,7 +2350,7 @@ impl App {
             // Another client continued the chat in another directory, or a
             // refresh moved it: the footer's branch follows where it runs.
             if current.effective_cwd() != session.effective_cwd() {
-                self.git_branch = git::branch(Path::new(session.effective_cwd()));
+                self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
             }
             self.session = Some(session);
         }

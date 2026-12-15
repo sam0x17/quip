@@ -1,6 +1,64 @@
 use super::*;
 
 #[tokio::test]
+async fn a_late_provider_check_cannot_send_on_a_reassigned_slot() {
+    let harness = loaded().await;
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+    let a = route(&routes).await;
+    let first = admit(&a).await;
+    let b = route(&routes).await;
+    let sibling = admit(&b).await;
+    let c = route(&routes).await;
+    let mut grant = Box::pin(admit(&c));
+    tokio::select! {
+        _ = &mut grant => panic!("both slots are still reserved"),
+        () = eventually("third request in queue", || worker.ledger().activity().queued == 1) => {}
+    }
+
+    // Let the provider take A's preparation, then pause its last GPU check.
+    pool(&a).begin(128, 64).unwrap();
+    harness.fake.with(|s| s.gpu.foreign = python(600));
+    let mut stale = Box::pin(a.provider.complete(chat(A)));
+    tokio::select! {
+        result = &mut stale => panic!("expected a compute wait, got {result:?}"),
+        () = harness.clock.slept(1) => {}
+    }
+    assert!(gate.loader.wait_status().is_some());
+
+    // B retains its slot. Dropping A grants its slot to C synchronously,
+    // even though C's own GPU check must wait for A to release the mutex.
+    drop(first);
+    let activity = worker.ledger().activity();
+    assert_eq!((activity.queued, activity.in_flight), (0, 2));
+    assert!(worker.ledger().admission_status().0);
+    harness.fake.with(|s| s.gpu.foreign.clear());
+    harness.clock.advance(timing().gpu_poll);
+    let error = timeout(Duration::from_secs(5), stale)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Backend);
+    assert_eq!(error.message, "llama.cpp slot unavailable");
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
+
+    let replacement = timeout(Duration::from_secs(5), grant).await.unwrap();
+    pool(&c).begin(128, 64).unwrap();
+    let answer = c.provider.complete(chat(C)).await.unwrap();
+    pool(&c).end(None);
+    assert!(answer.text.contains("222222222"));
+    harness.fake.with(|s| {
+        assert_eq!(s.chat_markers, ["222222222"]);
+        assert_eq!(s.chat_slots, [Some(1)]);
+    });
+    drop((replacement, sibling, c, b, a));
+    assert!(worker.ledger().activity().drained());
+    assert!(worker.ledger().drains().is_empty());
+    assert!(routes.is_idle());
+}
+
+#[tokio::test]
 async fn a_queued_request_checks_each_gpu_again_after_grant_and_at_send() {
     let harness = loaded().await;
     let gate = Arc::new(harness.gate);
@@ -206,4 +264,58 @@ async fn sustained_shortage_or_cancellation_releases_an_unsent_grant() {
             assert_eq!(harness.fake.unload_requests(), 0);
         }
     }
+}
+
+#[tokio::test]
+async fn returning_chats_keep_their_slots_after_the_lease_ends() {
+    let harness = loaded().await;
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (session, marker) in [(a, A), (b, B), (b, B), (a, A), (c, C)] {
+        let turn = route_for(&routes, session, Some(RunId::new())).await;
+        let _lease = admit(&turn).await;
+        pool(&turn).begin(128, 64).unwrap();
+        turn.provider.complete(chat(marker)).await.unwrap();
+        pool(&turn).end(None);
+    }
+    // A cold root takes the highest empty slot. B leaves A's prefix
+    // alone. Both return to their own slots. C replaces the older B.
+    assert_eq!(
+        harness.fake.with(|s| s.chat_slots.clone()),
+        [Some(1), Some(0), Some(0), Some(1), Some(0)]
+    );
+    assert!(routes.is_idle());
+}
+
+#[tokio::test]
+async fn a_confirmed_empty_prefix_changes_the_next_slot_choice() {
+    let harness = loaded().await;
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let first = SessionId::new();
+    for (session, marker) in [(first, A), (SessionId::new(), B)] {
+        let turn = route_for(&routes, session, None).await;
+        let _lease = admit(&turn).await;
+        pool(&turn).begin(128, 64).unwrap();
+        turn.provider.complete(chat(marker)).await.unwrap();
+        pool(&turn).end(None);
+    }
+    // Slot 1 was used first. A fresh reading confirms it still has a
+    // prefix, while slot 0 has been purged.
+    harness.fake.with(|state| {
+        state.slots[0]["n_prompt_tokens"] = json!(0);
+        state.slots[1]["n_prompt_tokens"] = json!(128);
+    });
+    let third = route(&routes).await;
+    let lease = admit(&third).await;
+    pool(&third).begin(128, 64).unwrap();
+    third.provider.complete(chat(C)).await.unwrap();
+    pool(&third).end(None);
+    assert_eq!(
+        harness.fake.with(|s| s.chat_slots.clone()),
+        [Some(1), Some(0), Some(0)]
+    );
+    drop((lease, third));
+    assert!(routes.is_idle());
 }

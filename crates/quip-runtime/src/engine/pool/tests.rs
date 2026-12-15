@@ -653,29 +653,26 @@ async fn a_shared_row_restarts_overlap_tracking_for_each_stream() {
     let mut b = ledger.acquire(request(65_536)).await.unwrap();
     a.dispatched();
     assert!(
-        !a.stream_ended(false),
+        !a.stream_ended(None),
         "a reserved sibling is not generating"
     );
     b.dispatched();
     a.dispatched();
-    assert!(a.stream_ended(false));
-    assert!(
-        b.stream_ended(false),
-        "the earlier completion is remembered"
-    );
+    assert!(a.stream_ended(None));
+    assert!(b.stream_ended(None), "the earlier completion is remembered");
     b.dispatched();
     assert!(
-        b.stream_ended(false),
+        b.stream_ended(None),
         "the earlier summary still owes a store"
     );
     assert_eq!(ledger.activity().in_flight, 2);
     a.writing();
     b.dispatched();
-    assert!(b.stream_ended(false), "storing rows still occupy memory");
+    assert!(b.stream_ended(None), "storing rows still occupy memory");
     assert_eq!(ledger.activity().storing, 1);
     drop(a);
     b.dispatched();
-    assert!(!b.stream_ended(false), "a row cannot overlap its own store");
+    assert!(!b.stream_ended(None), "a row cannot overlap its own store");
     drop(b);
     assert!(ledger.activity().drained());
 }
@@ -694,7 +691,7 @@ async fn pooled_counts_observe_siblings_without_causing_overlap_or_drain() {
     assert!(!b.end_count(true), "counts do not pressure one another");
     assert_eq!(ledger.lock().row_cap, None);
     b.dispatched();
-    assert!(!b.stream_ended(false), "a count cannot pressure a stream");
+    assert!(!b.stream_ended(None), "a count cannot pressure a stream");
     b.writing();
     drop(b);
     assert!(a.end_count(true), "the sibling finished during the count");
@@ -716,7 +713,7 @@ async fn pooled_counts_and_generations_see_a_pending_sibling_store() {
     let mut a = ledger.acquire(request(65_536)).await.unwrap();
     let mut b = ledger.acquire(request(65_536)).await.unwrap();
     a.dispatched();
-    assert!(!a.stream_ended(false));
+    assert!(!a.stream_ended(None));
     a.begin_count();
     b.begin_count();
     assert!(
@@ -725,7 +722,7 @@ async fn pooled_counts_and_generations_see_a_pending_sibling_store() {
     );
     assert!(b.end_count(false), "a sibling still owes its writer hold");
     b.dispatched();
-    assert!(b.stream_ended(true));
+    assert!(b.stream_ended(Some(ErrorKind::MemoryAdmission)));
     assert_eq!(ledger.lock().row_cap, Some(1));
     a.begin_count();
     a.writing();
@@ -824,13 +821,13 @@ async fn repeated_pressure_limits_only_new_grants_and_abandoned_streams_cannot_l
     b.dispatched();
     c.dispatched();
     let drain = c.abandon();
-    assert!(a.stream_ended(true));
+    assert!(a.stream_ended(Some(ErrorKind::MemoryAdmission)));
     assert_eq!(ledger.lock().row_cap, None);
     ledger.confirm_idle(drain);
     a.dispatched();
-    assert!(a.stream_ended(true));
+    assert!(a.stream_ended(Some(ErrorKind::MemoryAdmission)));
     assert_eq!(ledger.lock().row_cap, Some(3));
-    assert!(b.stream_ended(true));
+    assert!(b.stream_ended(Some(ErrorKind::MemoryAdmission)));
     assert_eq!(ledger.lock().row_cap, Some(1));
     let mut next = Box::pin(ledger.acquire(request(65_536)));
     drop(a);
@@ -854,7 +851,7 @@ async fn a_retry_can_return_before_a_younger_root_without_reusing_its_store_iden
     assert!(poll(&mut younger).is_pending());
     let position = first.position();
     first.dispatched();
-    first.stream_ended(true);
+    first.stream_ended(Some(ErrorKind::MemoryAdmission));
     first.writing();
     let mut retry = Box::pin(ledger.acquire_at(
         Request {
@@ -904,6 +901,53 @@ async fn a_queue_position_cannot_move_to_another_chat_or_generation() {
 }
 
 #[tokio::test]
+async fn a_fixed_interrupt_fences_the_waiter_before_router_notification() {
+    const WINDOW: u64 = 262_144;
+    for sent in [false, true] {
+        let ledger = Ledger::new(Plan::Llama {
+            devices: vec![2 * WINDOW; 2],
+            sequences: 2,
+            layout: Layout::Fixed,
+            host_cache: false,
+        })
+        .unwrap();
+        let retiring = AtomicBool::new(false);
+        let mut first = ledger.acquire(request(WINDOW)).await.unwrap();
+        let mut sibling = ledger.acquire(request(WINDOW)).await.unwrap();
+        let mut waiter = Box::pin(ledger.acquire(request(WINDOW)));
+        assert!(poll(&mut waiter).is_pending());
+        sibling.dispatched();
+        let pending = if sent {
+            first.dispatched();
+            None
+        } else {
+            Some(first.prepare_fixed(WINDOW - 64, 64).unwrap())
+        };
+        let slot = first.slot();
+        assert_eq!(first.release_fixed(&retiring), sent);
+        // Exercise the old race deterministically: finish the sibling
+        // before the router gets a chance to run any further cleanup.
+        sibling.stream_ended(None);
+        drop(sibling);
+        assert_eq!(retiring.load(Ordering::Acquire), sent);
+        assert_eq!(ledger.admission_status().0, !sent);
+        if sent {
+            assert!(matches!(
+                poll(&mut waiter),
+                Poll::Ready(Err(Refusal::Draining))
+            ));
+            assert_eq!(ledger.activity().draining, 1);
+        } else {
+            let next = granted(&mut waiter);
+            assert_eq!(next.slot(), slot);
+            drop(next);
+            assert!(ledger.activity().drained());
+        }
+        drop(pending);
+    }
+}
+
+#[tokio::test]
 async fn fixed_dispatch_requires_a_valid_layout_and_each_complete_request_to_fit() {
     for (sequences, layout, host_cache) in [
         (1, Layout::Fixed, false),
@@ -940,4 +984,80 @@ async fn fixed_dispatch_requires_a_valid_layout_and_each_complete_request_to_fit
         drop(row);
         assert!(ledger.activity().drained());
     }
+}
+
+#[tokio::test]
+async fn fixed_cache_hints_survive_an_unsent_request_but_not_a_failed_send() {
+    let ledger = Ledger::new(Plan::Llama {
+        devices: vec![2048],
+        sequences: 2,
+        layout: Layout::Fixed,
+        host_cache: false,
+    })
+    .unwrap();
+    let parent = request(1024);
+    let mut one = ledger.acquire(parent).await.unwrap();
+    let mut two = ledger.acquire(parent).await.unwrap();
+    for held in [&mut one, &mut two] {
+        held.dispatched();
+        assert!(!held.stream_ended(None));
+    }
+    assert_eq!((one.slot(), two.slot()), (1, 0));
+    drop((one, two));
+    let unsent = ledger.acquire(parent).await.unwrap();
+    assert_eq!(unsent.slot(), 0, "prefer the newest of two prefixes");
+    drop(unsent);
+    let mut failed = ledger.acquire(parent).await.unwrap();
+    assert_eq!(failed.slot(), 0);
+    failed.dispatched();
+    assert!(!failed.stream_ended(Some(ErrorKind::Backend)));
+    drop(failed);
+    assert_eq!(ledger.acquire(parent).await.unwrap().slot(), 1);
+    let mut replacement = ledger.acquire(request(1024)).await.unwrap();
+    assert_eq!(
+        replacement.slot(),
+        0,
+        "prefer the failed slot to a warm slot"
+    );
+    replacement.dispatched();
+    replacement.stream_ended(None);
+    drop(replacement);
+    ledger.cached(1, parent.session, 0);
+    assert_eq!(ledger.acquire(request(1024)).await.unwrap().slot(), 1);
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn a_late_empty_slot_sample_cannot_erase_a_newer_prefix_of_the_same_chat() {
+    let ledger = Ledger::new(Plan::Llama {
+        devices: vec![2048],
+        sequences: 2,
+        layout: Layout::Fixed,
+        host_cache: false,
+    })
+    .unwrap();
+    let child = Request {
+        root: SessionId::new(),
+        ..request(1024)
+    };
+    let mut first = ledger.acquire(child).await.unwrap();
+    first.dispatched();
+    first.stream_ended(None);
+    drop(first);
+    let old = ledger.idle_prefixes();
+    assert_eq!(old.len(), 1);
+    let mut next = ledger.acquire(child).await.unwrap();
+    assert_eq!(next.slot(), 0);
+    ledger.refresh_prefixes(&old, &[Some(0), None]);
+    next.dispatched();
+    next.stream_ended(None);
+    drop(next);
+    ledger.refresh_prefixes(&old, &[Some(0), None]);
+    let fresh = ledger.idle_prefixes();
+    assert_ne!(old, fresh);
+    assert_eq!(fresh.len(), 1);
+    ledger.refresh_prefixes(&fresh, &[Some(99), None]);
+    assert_eq!(ledger.lock().copies[0].slots[0].tokens, Some(99));
+    ledger.refresh_prefixes(&fresh, &[Some(0), None]);
+    assert!(ledger.idle_prefixes().is_empty());
 }

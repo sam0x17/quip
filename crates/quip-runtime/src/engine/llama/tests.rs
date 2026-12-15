@@ -2331,7 +2331,7 @@ mod fixed_dispatch {
         let summary = bound(&router, a.prepare_fixed(128, 64).unwrap());
         assert!(a.prepare_fixed(128, 64).is_err());
         summary.complete(chat()).await.unwrap();
-        assert!(!a.stream_ended(false));
+        assert!(!a.stream_ended(None));
         assert_eq!(
             summary.stream(chat()).await.unwrap_err().kind,
             ErrorKind::Backend
@@ -2342,7 +2342,7 @@ mod fixed_dispatch {
         assert!(!b.overlapped());
         let answer = bound(&router, a.prepare_fixed(262_080, 64).unwrap());
         answer.complete(chat()).await.unwrap();
-        assert!(a.stream_ended(false));
+        assert!(a.stream_ended(None));
         assert!(b.overlapped());
         drop((stream, b));
         let drains = ledger.drains();

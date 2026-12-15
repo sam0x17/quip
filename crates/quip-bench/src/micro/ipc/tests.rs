@@ -141,3 +141,20 @@ fn attaches_and_polls_send_what_the_tui_sends() {
         );
     }
 }
+
+#[test]
+fn the_large_page_case_reads_its_measured_bytes_over_the_socket() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (daemon, branch, bytes) = near_limit(&runtime).unwrap();
+    let mut client = daemon.connect(&runtime).unwrap();
+    let page = runtime.block_on(read_page(&mut client, branch, None));
+    let length = serde_json::to_vec(&page).unwrap().len();
+    assert_eq!(length as u64, bytes);
+    assert_eq!(page.len(), 16);
+    assert!(
+        (quip_types::MAX_PAGE_BYTES - 16 * 1024..=quip_types::MAX_PAGE_BYTES).contains(&length)
+    );
+}

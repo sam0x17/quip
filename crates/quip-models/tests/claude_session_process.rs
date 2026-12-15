@@ -467,12 +467,15 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
         .await;
     let step = process.step().to_owned();
     let cc_tmp = process.cc_tmp();
+    // Once the final user message is sent, the client can append its audit
+    // records before the test task gets another turn.
+    let session_file = step.join("s").join(&session.file_name);
+    assert_eq!(std::fs::read(&session_file).unwrap(), session.bytes);
     begin(&mut process).await;
 
     // While it runs: the layout, owner-only.
     assert_eq!(step.parent().unwrap(), rig.host.instance_dir());
     assert_eq!(cc_tmp.parent().unwrap(), rig.host.instance_scratch());
-    let session_file = step.join("s").join(&session.file_name);
     for (path, expected) in [
         (step.clone(), 0o700),
         (step.join("s"), 0o700),
@@ -484,7 +487,6 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
     ] {
         assert_eq!(mode(&path), expected, "{}", path.display());
     }
-    assert_eq!(std::fs::read(&session_file).unwrap(), session.bytes);
     assert_eq!(
         std::fs::read_to_string(step.join("system.txt")).unwrap(),
         SYSTEM

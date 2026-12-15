@@ -53,17 +53,14 @@ impl Drop for Lease {
         let Some(dispatch) = dispatch else {
             return;
         };
-        // Dropping the reservation races a just-prepared send. Inspect
-        // the ticket only after Drop has fenced that send under the lock.
-        if !dispatch.reservation.release_fixed() {
+        let worker = dispatch.worker;
+        if !worker.gate.slots.release(dispatch.reservation) {
             return;
         }
         // The server handles priority /slots and /metrics during decode
         // while a previously delivered completion may still be invisible.
         // Its fate is ambiguous until this router is retired. Never grant
         // an interrupted slot on the strength of a quiet sample.
-        let worker = dispatch.worker;
-        worker.gate.slots.retire();
         tokio::spawn(async move {
             tokio::time::sleep(ORPHAN_AFTER).await;
             worker.binding.ledger.activity();
@@ -306,10 +303,10 @@ impl PoolAdmission for Route {
         if let Some(dispatch) = state.dispatch.as_mut()
             && dispatch.reservation.streaming()
         {
-            let memory = error.filter(|e| e.kind == ErrorKind::MemoryAdmission);
-            if dispatch.reservation.stream_ended(memory.is_some())
-                && let Some(error) = memory
-            {
+            let overlap = dispatch
+                .reservation
+                .stream_ended(error.as_deref().map(|e| e.kind));
+            if overlap && let Some(error) = error.filter(|e| e.kind == ErrorKind::MemoryAdmission) {
                 error.kind = ErrorKind::PoolPressure;
             }
         }

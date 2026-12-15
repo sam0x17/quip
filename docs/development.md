@@ -13263,8 +13263,13 @@ options, published under `docs/performance/reports/`.
 
 **The footer's Git branch** (`quip-tui/src/app/git.rs`). The terminal reads
 the branch when a chat opens and when the chat's directory changes, on the
-thread that draws, without starting a process. From the chat's directory it
-walks up to the first `.git`. A directory is a repository; a file whose
+thread that draws. A background task checks the directory every 200 ms.
+The footer updates after two matching samples so a checkout can replace
+`HEAD` without flashing an intermediate label. Unchanged samples request
+no redraw. Changing directories discards the old result. Slow storage or
+Git can take longer than the usual half second. For ordinary repositories
+there is no subprocess. From the chat's directory the reader walks up to
+the first `.git`. A directory is a repository; a file whose
 content starts with `gitdir: ` names a worktree's or submodule's directory,
 resolved from the file's directory by its path text, so `..` is not taken out
 of a symbolic link's target. A `.git` file without that prefix is passed over,
@@ -13279,7 +13284,9 @@ shows `(NAME)`; any other `HEAD`, a commit ID or a ref outside `refs/heads/`,
 shows `(detached)`. A reftable repository's `HEAD` always names `.invalid`, so
 for it alone the terminal runs
 `git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
-repository's directory, showing `(detached)` when git names no branch. The
+repository's directory, showing `(detached)` when git names no branch.
+The watcher checks the worktree and shared reftable lists before asking
+Git for a fresh label. The
 walk follows the directory as written, so a chat whose directory is gone shows
 the branch of the repository around it. Before this, every attach ran `git
 symbolic-ref` and a detached `HEAD` showed no branch. On the M5 Max,

@@ -387,7 +387,7 @@ impl Inventory {
 
 /// Exercise the actual staged split and budget in the fake router.
 #[cfg(test)]
-pub(super) fn fixed_pair_fixture(window: u32) -> PreparedModel {
+pub(super) fn fixed_pair_fixture(window: u32, cache: KvCache) -> PreparedModel {
     use super::tests::{fixture, private_temp, two_gpus, unreadable_gpu};
 
     let root = private_temp();
@@ -395,7 +395,7 @@ pub(super) fn fixed_pair_fixture(window: u32) -> PreparedModel {
     model.context_tokens = window;
     let devices = two_gpus(unreadable_gpu());
     let layout = model.validated_layout(Some(&devices)).unwrap();
-    let worker = LinuxLayout::new(2, Layout::Fixed, KvCache::Q8).unwrap();
+    let worker = LinuxLayout::new(2, Layout::Fixed, cache).unwrap();
     Inventory::default()
         .add_section(
             &model,

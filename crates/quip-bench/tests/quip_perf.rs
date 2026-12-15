@@ -344,16 +344,20 @@ fn a_run_is_ingested_compared_published_and_checked() {
     criterion_run(&criterion, "store/append_node", 50_000.0);
 
     // No baseline yet: rendered, redacted and published, not compared.
-    let output = sandbox.quip_perf(&[
-        "report",
-        "--ingest-criterion",
-        criterion.to_str().unwrap(),
-        "--baselines",
-        baselines.to_str().unwrap(),
-        "--publish",
-        run.to_str().unwrap(),
-        docs.join("reports").to_str().unwrap(),
-    ]);
+    // Even the program name is private when it matches the login.
+    let output = sandbox.quip_perf_as(
+        &[
+            "report",
+            "--ingest-criterion",
+            criterion.to_str().unwrap(),
+            "--baselines",
+            baselines.to_str().unwrap(),
+            "--publish",
+            run.to_str().unwrap(),
+            docs.join("reports").to_str().unwrap(),
+        ],
+        &[("USER", "quip"), ("LOGNAME", "quip")],
+    );
     assert!(output.status.success(), "{}", text(&output));
     let printed = stdout(&output);
     assert!(printed.contains("ingested 2 benchmarks"), "{printed}");
@@ -365,7 +369,7 @@ fn a_run_is_ingested_compared_published_and_checked() {
     let report = Report::load(&run.join("report.json")).unwrap();
     assert_eq!(
         report.notes,
-        "Measured under ~/x. Binary at /home/<user>/work/quip/target/release/quip."
+        "Measured under ~/x. Binary at /home/<user>/work/<user>/target/release/<user>."
     );
     let micro: Vec<&str> = report
         .results
@@ -934,25 +938,29 @@ fn a_live_run_against_the_fake_engine_divides_each_turn() {
     let sandbox = Sandbox::new();
     let out = sandbox.base.join("out");
     let cache = sandbox.base.join("fixture cache");
-    let output = sandbox.quip_perf(&[
-        "live",
-        "--quip-bin",
-        quip.to_str().unwrap(),
-        "--fake-engine",
-        "--context-tokens",
-        "65536",
-        "--turns",
-        "2",
-        // A timeout the clock cannot express waits without a deadline.
-        "--turn-timeout",
-        "18446744073709551615",
-        "--allow-shared-host",
-        "--out",
-        out.to_str().unwrap(),
-        "--fixture-cache",
-        cache.to_str().unwrap(),
-        "--check",
-    ]);
+    // Even the program name is private when it matches the login.
+    let output = sandbox.quip_perf_as(
+        &[
+            "live",
+            "--quip-bin",
+            quip.to_str().unwrap(),
+            "--fake-engine",
+            "--context-tokens",
+            "65536",
+            "--turns",
+            "2",
+            // A timeout the clock cannot express waits without a deadline.
+            "--turn-timeout",
+            "18446744073709551615",
+            "--allow-shared-host",
+            "--out",
+            out.to_str().unwrap(),
+            "--fixture-cache",
+            cache.to_str().unwrap(),
+            "--check",
+        ],
+        &[("USER", "quip"), ("LOGNAME", "quip")],
+    );
     assert!(output.status.success(), "{}", text(&output));
     let runs: Vec<PathBuf> = fs::read_dir(&out)
         .unwrap()
@@ -966,7 +974,7 @@ fn a_live_run_against_the_fake_engine_divides_each_turn() {
     let live = report.live.as_ref().expect("a live section");
     assert_eq!(live.context_limit, Some(65_536));
     assert_eq!(live.engines.len(), 1, "{:?}", live.engines);
-    assert_eq!(live.engines[0].name, "quip-perf fake backend");
+    assert_eq!(live.engines[0].name, "<user>-perf fake backend");
     assert_eq!(live.cold_samples, 0);
     // 90% of 65,536 is above the trigger's limit (49,152 less 2%), so the
     // limit, less the fixed costs and 1%, sizes the fixture.
