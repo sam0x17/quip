@@ -1061,3 +1061,103 @@ async fn a_late_empty_slot_sample_cannot_erase_a_newer_prefix_of_the_same_chat()
     ledger.refresh_prefixes(&fresh, &[Some(0), None]);
     assert!(ledger.idle_prefixes().is_empty());
 }
+
+#[tokio::test]
+async fn a_checked_pair_recovers_the_spare_slot_only_after_a_clean_request() {
+    let pair = Ledger::new(Plan::Llama {
+        devices: vec![524_288; 2],
+        sequences: 2,
+        layout: Layout::Fixed,
+        host_cache: false,
+    })
+    .unwrap();
+    let mut first = pair.acquire(request(262_144)).await.unwrap();
+    let mut other = pair.acquire(request(262_144)).await.unwrap();
+    first.dispatched();
+    other.dispatched();
+    let mut queued = Box::pin(pair.acquire(request(262_144)));
+    assert!(poll(&mut queued).is_pending());
+    assert!(first.stream_ended(Some(ErrorKind::MemoryAdmission)));
+    assert_eq!(pair.pool_status().max_requests, Some(1));
+    drop(first);
+    assert!(poll(&mut queued).is_pending());
+    assert!(other.stream_ended(None));
+    drop(other);
+    let mut solo = granted(&mut queued);
+    let mut waiting = Box::pin(pair.acquire(request(262_144)));
+    assert!(poll(&mut waiting).is_pending());
+    let stale = Instant::now();
+    pair.checked_pair(stale + Duration::from_secs(600));
+    // A pre-existing sibling's successful finish cannot clear pressure.
+    assert!(poll(&mut waiting).is_pending());
+    solo.dispatched();
+    assert!(!solo.stream_ended(Some(ErrorKind::Backend)));
+    pair.checked_pair(stale + Duration::from_secs(600));
+    assert!(poll(&mut waiting).is_pending());
+    solo.dispatched();
+    assert!(!solo.stream_ended(None));
+    pair.checked_pair(stale);
+    pair.checked_pair(Instant::now() + Duration::from_secs(5));
+    assert!(poll(&mut waiting).is_pending());
+    pair.checked_pair(Instant::now() + Duration::from_secs(16));
+    let mut fresh = granted(&mut waiting);
+    assert_ne!(fresh.slot(), solo.slot());
+    assert_eq!(pair.pool_status().max_requests, None);
+    // A second miss doubles the quiet period. Even a healthy solo
+    // result cannot bring a closed ledger back to life.
+    solo.dispatched();
+    fresh.begin_count();
+    assert!(fresh.end_count(true));
+    assert_eq!(pair.pool_status().max_requests, Some(1));
+    drop(fresh);
+    solo.stream_ended(None);
+    drop(solo);
+    let mut next = pair.acquire(request(262_144)).await.unwrap();
+    next.dispatched();
+    next.stream_ended(None);
+    pair.checked_pair(Instant::now() + Duration::from_secs(16));
+    assert_eq!(pair.pool_status().max_requests, Some(1));
+    pair.close();
+    pair.checked_pair(Instant::now() + Duration::from_secs(600));
+    assert_eq!(pair.admission_status().1.max_requests, Some(1));
+    assert!(!pair.admission_status().0);
+}
+
+#[tokio::test]
+async fn a_solo_memory_refusal_restarts_pair_recovery_without_claiming_overlap() {
+    for counting in [true, false] {
+        let pair = Ledger::new(Plan::Llama {
+            devices: vec![524_288; 2],
+            sequences: 2,
+            layout: Layout::Fixed,
+            host_cache: false,
+        })
+        .unwrap();
+        let mut a = pair.acquire(request(262_144)).await.unwrap();
+        let mut b = pair.acquire(request(262_144)).await.unwrap();
+        a.dispatched();
+        b.dispatched();
+        assert!(a.stream_ended(Some(ErrorKind::MemoryAdmission)));
+        b.stream_ended(None);
+        drop((a, b));
+        let mut solo = pair.acquire(request(262_144)).await.unwrap();
+        pair.lock().pair_pressure.as_mut().unwrap().after = Instant::now();
+        if counting {
+            solo.begin_count();
+            assert!(!solo.end_count(true));
+        } else {
+            solo.dispatched();
+            assert!(!solo.stream_ended(Some(ErrorKind::MemoryAdmission)));
+        }
+        drop(solo);
+        let mut next = pair.acquire(request(262_144)).await.unwrap();
+        next.dispatched();
+        next.stream_ended(None);
+        let mut waiting = Box::pin(pair.acquire(request(262_144)));
+        assert!(poll(&mut waiting).is_pending());
+        pair.checked_pair(Instant::now());
+        assert!(poll(&mut waiting).is_pending());
+        pair.checked_pair(Instant::now() + Duration::from_secs(31));
+        drop(granted(&mut waiting));
+    }
+}

@@ -984,6 +984,13 @@ struct Production {
     cancel_in_stop: Option<ProbeCancel>,
     stop_error: Option<ProductionError>,
     failed_launches: u32,
+    replace_on_failure: Option<(PathBuf, CapacityReceipt)>,
+    replace_on_stop: Option<(PathBuf, CapacityReceipt)>,
+    hold_on_failure: Option<(
+        PathBuf,
+        tokio::sync::oneshot::Sender<crate::capacity::ReceiptGuard>,
+    )>,
+    expect_on_restore: Option<(PathBuf, CapacityReceipt)>,
 }
 
 impl ProbeHost for Production {
@@ -1004,6 +1011,9 @@ impl ProbeHost for Production {
         if let Some(cancel) = &self.cancel_in_stop {
             cancel.cancel();
         }
+        if let Some((state, receipt)) = self.replace_on_stop.take() {
+            write_receipt(&state, &receipt).unwrap();
+        }
         self.stop_error.take().map_or(Ok(()), Err)
     }
 
@@ -1011,7 +1021,17 @@ impl ProbeHost for Production {
         self.events.push("launch");
         if self.failed_launches > 0 {
             self.failed_launches -= 1;
+            if let Some((state, receipt)) = self.replace_on_failure.take() {
+                write_receipt(&state, &receipt).unwrap();
+            }
+            if let Some((state, held)) = self.hold_on_failure.take() {
+                let guard = crate::capacity::ReceiptGuard::acquire(&state).unwrap();
+                assert!(held.send(guard).is_ok());
+            }
             return Err("the fake engine refused to launch".into());
+        }
+        if let Some((state, expected)) = self.expect_on_restore.take() {
+            assert_eq!(current_receipt(&state, &expected.profile), Some(expected));
         }
         Ok(())
     }
@@ -5280,6 +5300,166 @@ fn crash_recovery_marks_pending_and_measuring_runs_interrupted() {
 }
 
 #[test]
+fn crash_recovery_preserves_a_superseding_receipt() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    for had_previous in [true, false] {
+        let (_root, state) = state();
+        let previous = had_previous.then(|| previous_receipt(&state, &target));
+        let candidate = CapacityReceipt::new(
+            target.profile.clone(),
+            524_288,
+            1_796_774_450_000,
+            "candidate",
+        );
+        write_receipt(&state, &candidate).unwrap();
+        let mut run = recorded_run(ProbePhase::Applying, previous, Some(candidate.clone()));
+        write_probe_run(&state, &run).unwrap();
+        let plan = recovery_plan(&run, None).unwrap();
+        // A busy receipt leaves the journal intact so recovery can retry.
+        let guard = crate::capacity::ReceiptGuard::acquire(&state).unwrap();
+        assert_eq!(
+            recover(&state, &mut run, &plan).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(run.phase, ProbePhase::Applying);
+        assert_eq!(read_probe_run(&state).unwrap().unwrap(), run);
+        drop(guard);
+        // A different measurement can have the same profile and token limit.
+        let mut newer = candidate;
+        newer.measured_at_ms = run.updated_at_ms + 1;
+        write_receipt(&state, &newer).unwrap();
+        recover(&state, &mut run, &plan).unwrap();
+        assert_eq!(current_receipt(&state, &target.profile), Some(newer));
+        let saved = read_probe_run(&state).unwrap().unwrap();
+        assert_eq!(saved.phase, ProbePhase::Interrupted);
+        assert_eq!(saved.engine, None);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_launch_waits_for_the_receipt_writer_before_restarting_production() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "candidate",
+    );
+    let mut install = request("install-contended", target.clone());
+    install.mode = ProbeMode::Install(Box::new(candidate.clone()));
+    let (held, locked) = tokio::sync::oneshot::channel();
+    let writer = async {
+        let guard = locked.await.unwrap();
+        assert_eq!(
+            read_probe_run(&state).unwrap().unwrap().phase,
+            ProbePhase::Applying
+        );
+        assert_eq!(current_receipt(&state, &target.profile), Some(candidate));
+        drop(guard);
+    };
+    let mut measurement = Scripted(Measured::Failed("unexpected measurement".into()));
+    let running = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            hold_on_failure: Some((state.clone(), held)),
+            expect_on_restore: Some((state.clone(), previous.clone())),
+            ..Production::default()
+        },
+        install,
+        &mut measurement,
+        None,
+    );
+    let (run, ()) = tokio::join!(biased;running,writer);
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(run.production.expect_on_restore.is_none());
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "launch", "reopen"]
+    );
+}
+
+#[tokio::test]
+async fn applying_a_probe_never_overwrites_a_measurement_saved_since_the_drain_started() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "candidate",
+    );
+    let mut newer = previous;
+    newer.measured_at_ms += 2;
+    let mut install = request("install-conflict", target.clone());
+    install.mode = ProbeMode::Install(Box::new(candidate));
+    let run = probe_run(
+        &state,
+        Production {
+            replace_on_stop: Some((state.clone(), newer.clone())),
+            expect_on_restore: Some((state.clone(), newer.clone())),
+            ..Production::default()
+        },
+        install,
+        &mut Scripted(Measured::Failed("unexpected measurement".into())),
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(run.production.expect_on_restore.is_none());
+    assert_eq!(current_receipt(&state, &target.profile), Some(newer));
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+}
+
+#[tokio::test]
+async fn failed_launch_preserves_a_superseding_receipt() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "candidate",
+    );
+    let mut newer = candidate.clone();
+    newer.measured_at_ms += 1;
+    let mut install = request("install-superseded", target.clone());
+    install.mode = ProbeMode::Install(Box::new(candidate));
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            replace_on_failure: Some((state.clone(), newer.clone())),
+            ..Production::default()
+        },
+        install,
+        &mut Scripted(Measured::Failed("unexpected measurement".into())),
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert_eq!(current_receipt(&state, &target.profile), Some(newer));
+    assert!(
+        !run.outcome
+            .detail
+            .unwrap()
+            .contains("previous limits are restored")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "launch", "reopen"]
+    );
+}
+
+#[test]
 fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
     let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
     let (_root, state) = state();
@@ -6272,4 +6452,115 @@ async fn ordinary_mac_deadlines_keep_the_receipt_and_leave_extended_trials_alone
             ["drained", "stop", "launch", "reopen"]
         );
     }
+}
+#[tokio::test]
+async fn a_probe_write_error_after_rename_rolls_back_before_production_restarts() {
+    use quip_types::fault::{Action, Errno, FaultPlan};
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "candidate",
+    );
+    let name = crate::capacity::receipt_name(&target.profile);
+    let failure = FaultPlan::new()
+        .at(
+            &format!("settings.write.after_rename/{name}"),
+            Action::Error(Errno::Eio),
+        )
+        .on_hit(1)
+        .scoped(state.join("capacity"))
+        .install();
+    let mut install = request("install-rename", target.clone());
+    install.mode = ProbeMode::Install(Box::new(candidate));
+    let run = probe_run(
+        &state,
+        Production {
+            expect_on_restore: Some((state.clone(), previous.clone())),
+            ..Production::default()
+        },
+        install,
+        &mut Scripted(Measured::Failed("unexpected measurement".into())),
+        None,
+    )
+    .await;
+    assert!(failure.hits("settings.write.after_rename") > 0);
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(run.production.expect_on_restore.is_none());
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_rollback_stays_recoverable_and_startup_waits_for_the_writer() {
+    use quip_types::fault::{Action, Errno, FaultPlan};
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "candidate",
+    );
+    let name = crate::capacity::receipt_name(&target.profile);
+    let failure = FaultPlan::new()
+        .at(
+            &format!("settings.write.before_rename/{name}"),
+            Action::Error(Errno::Eio),
+        )
+        .on_hit(2)
+        .scoped(state.join("capacity"))
+        .install();
+    let mut install = request("install-io", target.clone());
+    install.mode = ProbeMode::Install(Box::new(candidate.clone()));
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            ..Production::default()
+        },
+        install,
+        &mut Scripted(Measured::Failed("unexpected measurement".into())),
+        None,
+    )
+    .await;
+    assert_eq!(failure.hits("settings.write.before_rename"), 2);
+    drop(failure);
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(current_receipt(&state, &target.profile), Some(candidate));
+    let mut saved = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(saved.phase, ProbePhase::Applying);
+    let plan = recovery_plan(&saved, None).unwrap();
+    let guard = crate::capacity::ReceiptGuard::acquire(&state).unwrap();
+    let mut attempts = 0;
+    let startup = crate::capacity::probe::recovery::wait_for_writer(|| {
+        attempts += 1;
+        recover(&state, &mut saved, &plan)
+    });
+    let writer = async {
+        assert_eq!(
+            read_probe_run(&state).unwrap().unwrap().phase,
+            ProbePhase::Applying
+        );
+        drop(guard);
+    };
+    let (finished, ()) = tokio::join!(biased;startup,writer);
+    finished.unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(
+        read_probe_run(&state).unwrap().unwrap().phase,
+        ProbePhase::Interrupted
+    );
 }

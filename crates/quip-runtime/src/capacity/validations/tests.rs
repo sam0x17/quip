@@ -9,7 +9,7 @@ use crate::{
         },
         read_receipt, receipt_path,
         tests::state as temp_state,
-        write_report,
+        write_receipt, write_report,
     },
     engine::llama_weights::GgufTier,
     settings::ManagedLlamaSettings,
@@ -835,4 +835,176 @@ fn linux_layout_never_carries_or_floors_a_different_worker() {
         assert_eq!((earlier.restored(), earlier.floor), (None, None));
         assert!(!earlier.carried_over());
     }
+}
+
+/// A launch resolves its measurement, starts the worker without the lock,
+/// then tries to restore it. Make the competing write during that gap.
+fn assert_preserved(state: &Path, launch: &Launch, earlier: &Earlier) {
+    let saved = || {
+        (
+            std::fs::read(receipt_path(state, &launch.target.profile)).unwrap(),
+            std::fs::read(file(state)).unwrap(),
+        )
+    };
+    let expected = saved();
+    apply(state, &launch.target, &launch.facts, earlier);
+    let current = saved();
+    assert!(current.0 == expected.0, "overwrote the receipt");
+    assert!(current.1 == expected.1, "changed validation history");
+}
+
+#[test]
+fn restore_guard_preserves_a_measurement_that_arrived_during_launch() {
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    for tokens in [765_952, 700_000] {
+        let (_root, state) = temp_state();
+        pair.record(&state, &pair.receipt(765_952));
+        let earlier = pair.earlier(&state);
+        assert!(earlier.restored().is_some());
+        assert_eq!(pair.target.lookup(&state), ReceiptLookup::Missing);
+        let mut newer = pair.receipt(tokens);
+        newer.measured_at_ms += 1;
+        write_receipt(&state, &newer).unwrap();
+        assert_preserved(&state, &pair, &earlier);
+    }
+}
+
+#[test]
+fn restore_guard_distinguishes_stale_receipts_even_without_reports() {
+    let (_root, state) = temp_state();
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    let first = launch(&[FIRST, SECOND], &[FIRST]);
+    pair.record(&state, &pair.receipt(765_952));
+    let mut stale = first.receipt(184_320);
+    write_receipt(&state, &stale).unwrap();
+    let earlier = pair.earlier(&state);
+    assert!(earlier.restored().is_some());
+    assert!(earlier.keep.is_none());
+    stale.method.push_str(" updated");
+    write_receipt(&state, &stale).unwrap();
+    assert_eq!(earlier.lookup, pair.earlier(&state).lookup);
+    assert_preserved(&state, &pair, &earlier);
+}
+
+#[test]
+fn restore_guard_rechecks_history_before_recording_even_the_replaced_receipt() {
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    let first = launch(&[FIRST, SECOND], &[FIRST]);
+    for tokens in [765_952, 700_000] {
+        let (_root, state) = temp_state();
+        first.measure(&state, 184_320);
+        pair.record(&state, &pair.receipt(765_952));
+        let earlier = pair.earlier(&state);
+        assert!(earlier.keep.is_some());
+        // A newer entry can yield exactly the same restored receipt when
+        // the method suffix is normalized. Its source still changed.
+        let mut replacement = pair.receipt(tokens);
+        replacement
+            .method
+            .push_str(" (restored from the measurement of 2026-12-08)");
+        pair.record(&state, &replacement);
+        if tokens == 765_952 {
+            assert_eq!(earlier.lookup, pair.earlier(&state).lookup);
+        }
+        assert_preserved(&state, &pair, &earlier);
+    }
+}
+
+#[test]
+fn restore_guard_excludes_history_writes_and_releases_after_contention() {
+    let (_root, state) = temp_state();
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    let first = launch(&[FIRST, SECOND], &[FIRST]);
+    let replaced = first.measure(&state, 184_320);
+    pair.record(&state, &pair.receipt(765_952));
+    let earlier = pair.earlier(&state);
+    let lock = ReceiptGuard::acquire(&state).unwrap();
+    assert_preserved(&state, &pair, &earlier);
+    let error = record_validation(
+        &state,
+        &pair.facts,
+        &pair.receipt(700_000),
+        &pair.facts,
+        None,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(lock);
+    apply(&state, &pair.target, &pair.facts, &earlier);
+    assert_eq!(pair.target.lookup(&state), earlier.lookup);
+    let history = entries(&state);
+    assert_eq!(history[0].receipt(), *earlier.restored().unwrap());
+    assert_eq!(history[1].receipt(), replaced);
+}
+
+#[test]
+fn restore_guard_checks_floor_sources_even_when_the_ceiling_hides_the_change() {
+    let (_root, state) = temp_state();
+    let before = launch(&[FIRST], &[FIRST]);
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    let record = |tokens| {
+        record_validation(
+            &state,
+            &pair.facts,
+            &before.receipt(tokens),
+            &before.facts,
+            None,
+            true,
+        )
+        .unwrap();
+    };
+    record(1_000_000);
+    let earlier = pair.earlier(&state);
+    assert_eq!(earlier.floor.unwrap().tokens, 933_888);
+    record(990_000);
+    let current = pair.earlier(&state);
+    assert_eq!(earlier.floor, current.floor);
+    let guard = ReceiptGuard::acquire(&state).unwrap();
+    guard
+        .check_earlier(&pair.target, &pair.facts, &current)
+        .unwrap();
+    let error = guard
+        .check_earlier(&pair.target, &pair.facts, &earlier)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn restore_guard_leaves_history_alone_if_the_stale_floor_was_replaced() {
+    let (_root, state) = temp_state();
+    let before = launch(&[FIRST], &[FIRST]);
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    before.measure(&state, 327_680);
+    let earlier = pair.earlier(&state);
+    assert!(earlier.keep.is_some() && earlier.restored().is_none());
+    let current = pair.measure(&state, 765_952);
+    apply(&state, &pair.target, &pair.facts, &earlier);
+    assert_eq!(pair.target.lookup(&state), ReceiptLookup::Matched(current));
+    assert!(!file(&state).exists());
+}
+
+#[test]
+fn restore_guard_checks_matched_receipts_for_a_caller_holding_the_lock() {
+    let (_root, state) = temp_state();
+    let pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    let mut receipt = pair.measure(&state, 765_952);
+    let earlier = pair.earlier(&state);
+    receipt.method.push_str(" updated");
+    write_receipt(&state, &receipt).unwrap();
+    let guard = ReceiptGuard::acquire(&state).unwrap();
+    let error = guard
+        .apply_earlier(&pair.target, &pair.facts, &earlier)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(pair.target.lookup(&state), ReceiptLookup::Matched(receipt));
+}
+
+#[test]
+fn a_launch_without_anything_to_record_never_creates_the_inventory() {
+    let (_root, state) = temp_state();
+    let first = launch(&[FIRST], &[FIRST]);
+    first.launch(&state);
+    first.record(&state, &first.receipt(184_320));
+    assert!(!state.join(RECEIPT_DIRECTORY).exists());
 }

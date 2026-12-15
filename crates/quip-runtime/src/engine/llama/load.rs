@@ -485,18 +485,19 @@ impl Loader {
 
     /// A long slot wait or prompt encoding can outlive a GPU reading.
     /// Recheck without loading or unloading the worker under its siblings.
-    pub(super) async fn fixed_dispatch(&self) -> Result<(), LlamaError> {
+    pub(super) async fn fixed_dispatch(&self) -> Result<Instant, LlamaError> {
         let pool = self.pool.ok_or(LlamaError::InvalidStatus)?;
         let _guard = self.fixed_check.lock().await;
         let _waiting = Waiting(&self.fixed_wait);
         let mut dispatch = Dispatch::default();
         let mut short = 0;
         loop {
+            let sampled = self.clock.now();
             let message = match self.admit(None, false, None, &mut dispatch).await {
                 Ok(Admit::Wait(reason)) => reason,
                 Ok(Admit::Go(Some(gpu))) if gpu.devices.len() == pool.free_mib.len() => {
                     match pool.check_reserve(Some(&gpu)) {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => return Ok(sampled),
                         Err(reason) => {
                             short += 1;
                             if short >= LOW_RESERVE_READINGS {

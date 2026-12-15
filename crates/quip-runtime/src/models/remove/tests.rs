@@ -403,6 +403,21 @@ fn a_refused_keep_preserves_the_measurement_and_seen_notice() {
 }
 
 #[test]
+fn a_busy_receipt_writer_keeps_deregistration_on_the_startup_retry_list() {
+    let f = Fixture::new(Settings::default(), false);
+    recover(&f.paths);
+    assert!(weight_removal::forget(&f.records(), ID, &f.weights).unwrap());
+    let guard = crate::capacity::ReceiptGuard::acquire(&f.paths.state).unwrap();
+    let pending = recover_pending(&f.paths, vec![entry()]);
+    assert_eq!(pending.len(), 1);
+    assert!(weight_removal::pending_keep(&f.records(), ID, &f.weights).unwrap());
+    drop(guard);
+    assert!(recover_pending(&f.paths, pending).is_empty());
+    assert!(!weight_removal::pending_keep(&f.records(), ID, &f.weights).unwrap());
+    assert!(f.files.iter().all(|file| file.is_file()));
+}
+
+#[test]
 fn a_kept_receipt_only_retries_bookkeeping_and_yields_to_a_fresh_installation() {
     for legacy in [false, true] {
         for reinstall in [false, true] {
@@ -864,6 +879,15 @@ fn removal_forgets_only_this_models_capacity_and_keeps_history() {
     for name in discard.iter().chain(&keep) {
         capacity.write(name, b"{}", || Ok(())).unwrap();
     }
+    let guard = crate::capacity::ReceiptGuard::acquire(&f.paths.state).unwrap();
+    assert_eq!(
+        forget_capacity(&f.paths.state, ID).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    for name in &discard {
+        assert!(capacity.read(name, 100).unwrap().is_some());
+    }
+    drop(guard);
     remove(&f.paths, entry(), false, None).unwrap();
     for name in discard {
         assert!(capacity.read(&name, 100).unwrap().is_none());

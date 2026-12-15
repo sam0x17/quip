@@ -38,8 +38,8 @@
 
 use super::{
     CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, HostFact,
-    MINIMUM_RECEIPT_TOKENS, RECEIPT_DIRECTORY, ReceiptLookup, SubsetFloor, bounded_text,
-    fingerprint,
+    MINIMUM_RECEIPT_TOKENS, RECEIPT_DIRECTORY, ReceiptGuard, ReceiptLookup, SubsetFloor,
+    bounded_text, fingerprint,
     fingerprint::valid_facts,
     host::{
         GpuSetFacts, LLAMA_GPU,
@@ -50,7 +50,7 @@ use super::{
     profile_file_stem, read_report,
     records::{RecordBytes, decode_record, read_record_bytes, write_record},
     stale::{legacy_fact, listed_gpus},
-    utc_date, write_receipt,
+    utc_date,
 };
 use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize};
@@ -267,14 +267,9 @@ pub fn read_validations(state_dir: &Path, backend: &str, model: &str) -> Stored 
     }
 }
 
-/// Replace the validations of `backend` and `model` with `entries`,
+/// Replace the validations in `name` with `entries`,
 /// dropping the least recently recorded while they exceed the size limit.
-fn write_validations(
-    state_dir: &Path,
-    backend: &str,
-    model: &str,
-    mut entries: Vec<Validation>,
-) -> io::Result<()> {
+fn write_validations(directory: &Path, name: &str, mut entries: Vec<Validation>) -> io::Result<()> {
     entries.truncate(VALIDATION_ENTRIES);
     loop {
         let file = ValidationsFile {
@@ -282,8 +277,8 @@ fn write_validations(
             entries,
         };
         match write_record(
-            &state_dir.join(RECEIPT_DIRECTORY),
-            &file_name(backend, model),
+            directory,
+            name,
             &file,
             MAX_VALIDATIONS_BYTES,
             ValidationsFile::validate,
@@ -315,16 +310,28 @@ pub fn record_validation(
     used: Option<&[String]>,
     newest: bool,
 ) -> io::Result<()> {
+    let Some(entry) = measurement(current, receipt, host_facts, used) else {
+        return Ok(());
+    };
+    ReceiptGuard::acquire(state_dir)?.record(entry, newest)
+}
+
+fn measurement(
+    current: &[HostFact],
+    receipt: &CapacityReceipt,
+    host_facts: &[HostFact],
+    used: Option<&[String]>,
+) -> Option<Validation> {
     let (_, token) = split_gpu_token(&receipt.profile.backend_revision);
     if listed_gpus(current).len() <= 1 && token.is_none() {
-        return Ok(());
+        return None;
     }
     if receipt.validate().is_err()
         || receipt.context_tokens < MINIMUM_RECEIPT_TOKENS
         || !valid_facts(host_facts)
         || fingerprint(host_facts) != receipt.profile.host
     {
-        return Ok(());
+        return None;
     }
     let used = match token {
         None => Vec::new(),
@@ -332,29 +339,41 @@ pub fn record_validation(
             let given = used
                 .map(|used| used.iter().map(|uuid| lowercase_uuid(uuid)).collect())
                 .filter(|used: &Vec<String>| set_token(used) == token);
-            match given.or_else(|| token_gpus(token, host_facts)) {
-                Some(used) => used,
-                None => return Ok(()),
-            }
+            given.or_else(|| token_gpus(token, host_facts))?
         }
     };
-    let (backend, model) = (&receipt.profile.backend, &receipt.profile.model);
-    let mut entries = match read_validations(state_dir, backend, model) {
-        Stored::Newer(_) | Stored::Oversize => return Ok(()),
-        stored => stored.entries(),
-    };
-    let entry = Validation::new(receipt, host_facts, used);
-    if let Some(index) = entries
-        .iter()
-        .position(|stored| stored.profile_digest == entry.profile_digest)
-    {
-        if !newest {
-            return Ok(());
-        }
-        entries.remove(index);
+    Some(Validation::new(receipt, host_facts, used))
+}
+
+impl ReceiptGuard {
+    fn validation_state(&self) -> &Path {
+        self.directory
+            .path()
+            .parent()
+            .expect("capacity directory has a parent")
     }
-    entries.insert(0, entry);
-    write_validations(state_dir, backend, model, entries)
+
+    // Keep the read, merge and replacement under one inventory lock.
+    fn record(&self, entry: Validation, newest: bool) -> io::Result<()> {
+        let state_dir = self.validation_state();
+        let (backend, model) = (&entry.profile.backend, &entry.profile.model);
+        let mut entries = match read_validations(state_dir, backend, model) {
+            Stored::Newer(_) | Stored::Oversize => return Ok(()),
+            stored => stored.entries(),
+        };
+        let name = file_name(backend, model);
+        if let Some(index) = entries
+            .iter()
+            .position(|stored| stored.profile_digest == entry.profile_digest)
+        {
+            if !newest {
+                return Ok(());
+            }
+            entries.remove(index);
+        }
+        entries.insert(0, entry);
+        write_validations(self.directory.path(), &name, entries)
+    }
 }
 
 /// The facts the report beside `receipt` holds for its host, when the
@@ -381,9 +400,13 @@ pub struct Earlier {
     /// The provisional floor of a measurement on fewer of the launch's
     /// GPUs.
     pub floor: Option<SubsetFloor>,
-    /// The receipt a launch writes for its profile.
-    restored: Option<CapacityReceipt>,
-    /// `restored` is carried over from a measurement on the same GPUs while
+    /// When the effective lookup hides a missing or stale receipt, preserve
+    /// the original lookup even if no report describes the stale host.
+    replaced: Option<ReceiptLookup>,
+    /// The selected measurement before normalizing its method or capping
+    /// a provisional floor. Both can make distinct measurements look equal.
+    source_digest: Option<String>,
+    /// The receipt is carried over from a measurement on the same GPUs while
     /// the host listed fewer, not an earlier measurement of the profile.
     carried_over: bool,
     /// The stale receipt a launch records, with its host facts and GPUs:
@@ -396,7 +419,8 @@ impl Earlier {
         Self {
             lookup,
             floor: None,
-            restored: None,
+            replaced: None,
+            source_digest: None,
             carried_over: false,
             keep: None,
         }
@@ -404,7 +428,10 @@ impl Earlier {
 
     /// Whether a receipt was restored or carried over.
     pub fn restored(&self) -> Option<&CapacityReceipt> {
-        self.restored.as_ref()
+        match &self.lookup {
+            ReceiptLookup::Matched(receipt) if self.replaced.is_some() => Some(receipt),
+            _ => None,
+        }
     }
 
     /// Whether the receipt of [`Earlier::restored`] is carried over from a
@@ -664,10 +691,11 @@ pub fn resolve(
     let keep = stale
         .as_ref()
         .map(|stale| (stale.receipt(), stale.facts.clone(), stale.used.clone()));
-    let restore = |receipt: CapacityReceipt, carried_over, keep| Earlier {
-        lookup: ReceiptLookup::Matched(receipt.clone()),
+    let restore = |receipt: CapacityReceipt, carried_over, keep, digest| Earlier {
+        lookup: ReceiptLookup::Matched(receipt),
         floor: None,
-        restored: Some(receipt),
+        replaced: Some(lookup.clone()),
+        source_digest: Some(digest),
         carried_over,
         keep,
     };
@@ -685,7 +713,7 @@ pub fn resolve(
             entry.measured_at_ms,
             method,
         );
-        return restore(receipt, false, keep);
+        return restore(receipt, false, keep, entry.receipt_digest.clone());
     }
 
     let current = Current {
@@ -714,7 +742,7 @@ pub fn resolve(
             candidate.measured_at_ms,
             method,
         );
-        return restore(receipt, true, keep);
+        return restore(receipt, true, keep, candidate.receipt().digest());
     }
 
     // 3. Provisional floor.
@@ -723,13 +751,58 @@ pub fn resolve(
             return Earlier {
                 lookup,
                 floor: Some(floor),
-                restored: None,
+                replaced: None,
+                source_digest: Some(candidate.receipt().digest()),
                 carried_over: false,
                 keep: keep.filter(|_| candidate.stale),
             };
         }
     }
     Earlier::unchanged(lookup)
+}
+
+impl ReceiptGuard {
+    /// Validate every alias under one guard before applying any restores.
+    /// Compare both the underlying lookup and the selected measurement.
+    pub(crate) fn check_earlier(
+        &self,
+        target: &CapacityTarget,
+        host_facts: &[HostFact],
+        earlier: &Earlier,
+    ) -> io::Result<()> {
+        let state = self.validation_state();
+        let current = resolve(state, target, host_facts, target.lookup(state));
+        if &current != earlier {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the capacity measurement changed during launch",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Recheck before the first write, including a history-only update.
+    pub(crate) fn apply_earlier(
+        &self,
+        target: &CapacityTarget,
+        host_facts: &[HostFact],
+        earlier: &Earlier,
+    ) -> io::Result<()> {
+        self.check_earlier(target, host_facts, earlier)?;
+        if let Some((receipt, facts, used)) = &earlier.keep
+            && let Some(entry) = measurement(host_facts, receipt, facts, Some(used))
+        {
+            self.record(entry, false)?;
+        }
+        if let Some(receipt) = earlier.restored() {
+            self.write_receipt(receipt)?;
+            let used = target.gpus.known().map(|set| set.used.as_slice());
+            if let Some(entry) = measurement(host_facts, receipt, host_facts, used) {
+                self.record(entry, true)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Write what a launch of `target` on a host with `host_facts` uses from
@@ -743,25 +816,13 @@ pub fn apply(
     host_facts: &[HostFact],
     earlier: &Earlier,
 ) {
-    let log = |what: &str, error: io::Error| {
-        eprintln!("quip: could not {what}: {error}");
-    };
-    if let Some((receipt, facts, used)) = &earlier.keep
-        && let Err(error) =
-            record_validation(state_dir, host_facts, receipt, facts, Some(used), false)
+    if earlier.keep.is_none() && earlier.restored().is_none() {
+        return;
+    }
+    if let Err(error) = ReceiptGuard::acquire(state_dir)
+        .and_then(|guard| guard.apply_earlier(target, host_facts, earlier))
     {
-        log("record the earlier capacity measurement", error);
-    }
-    let Some(receipt) = &earlier.restored else {
-        return;
-    };
-    if let Err(error) = write_receipt(state_dir, receipt) {
-        log("restore the earlier capacity measurement", error);
-        return;
-    }
-    let used = target.gpus.known().map(|set| set.used.as_slice());
-    if let Err(error) = record_validation(state_dir, host_facts, receipt, host_facts, used, true) {
-        log("record the restored capacity measurement", error);
+        eprintln!("quip: could not save the earlier capacity measurement: {error}");
     }
 }
 

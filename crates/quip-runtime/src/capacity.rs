@@ -60,7 +60,8 @@ use crate::{
     engine::llama_weights::GgufTier,
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
-        Settings, filesystem::Directory,
+        Settings,
+        filesystem::{Directory, Lock},
     },
 };
 use quip_types::TimestampMs;
@@ -1355,78 +1356,125 @@ fn classify(
     }
 }
 
-/// Atomically replace the receipt for its profile in the private state
-/// directory. A managed engine applies it at its next launch, and an
-/// external endpoint at the next daemon start.
-pub fn write_receipt(state_dir: &Path, receipt: &CapacityReceipt) -> io::Result<PathBuf> {
-    receipt
-        .validate()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    if receipt.context_tokens < MINIMUM_RECEIPT_TOKENS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "capacity receipt is below the minimum usable context",
-        ));
-    }
-    let bytes = serde_json::to_vec_pretty(receipt)?;
-    if bytes.len() > MAX_CAPACITY_RECEIPT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "capacity receipt exceeds its size limit",
-        ));
-    }
-    let directory = Directory::create(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?;
-    let name = receipt_name(&receipt.profile);
-    directory
-        .write(&name, &bytes, || Ok(()))
-        .map_err(settings_io)?;
-    Ok(receipt_path(state_dir, &receipt.profile))
+/// Serialize receipt changes with model removal. A guard covers one
+/// inventory. Drop it before waiting for production to launch or stop.
+pub(crate) struct ReceiptGuard {
+    directory: Directory,
+    _lock: Lock,
 }
 
-/// Put back the receipt `previous` for `profile`'s backend and model, as it
-/// was before a probe replaced it, or remove the receipt when there was
-/// none. Unlike [`write_receipt`], a previous receipt below the minimum is
-/// restored as it was, since the reader ignores it anyway.
-pub fn restore_receipt(
-    state_dir: &Path,
-    profile: &CapacityProfile,
-    previous: Option<&CapacityReceipt>,
-) -> io::Result<()> {
-    let name = receipt_name(profile);
-    match previous {
-        Some(receipt) => {
-            receipt
-                .validate()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+impl ReceiptGuard {
+    pub(crate) fn acquire(state_dir: &Path) -> io::Result<Self> {
+        let directory =
+            Directory::create(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?;
+        let lock = directory.try_lock("receipts.lock").map_err(settings_io)?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn write_receipt(&self, receipt: &CapacityReceipt) -> io::Result<PathBuf> {
+        if receipt.context_tokens < MINIMUM_RECEIPT_TOKENS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capacity receipt is below the minimum usable context",
+            ));
+        }
+        self.store(receipt)
+    }
+
+    fn store(&self, receipt: &CapacityReceipt) -> io::Result<PathBuf> {
+        receipt
+            .validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let bytes = serde_json::to_vec_pretty(receipt)?;
+        if bytes.len() > MAX_CAPACITY_RECEIPT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "capacity receipt exceeds its size limit",
+            ));
+        }
+        let name = receipt_name(&receipt.profile);
+        self.directory
+            .write(&name, &bytes, || Ok(()))
+            .map_err(settings_io)?;
+        Ok(self.directory.path().join(name))
+    }
+
+    fn restore(
+        &self,
+        profile: &CapacityProfile,
+        previous: Option<&CapacityReceipt>,
+    ) -> io::Result<()> {
+        let name = receipt_name(profile);
+        if let Some(receipt) = previous {
             if receipt_name(&receipt.profile) != name {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "the previous capacity receipt names another backend or model",
                 ));
             }
-            let bytes = serde_json::to_vec_pretty(receipt)?;
-            Directory::create(&state_dir.join(RECEIPT_DIRECTORY))
-                .map_err(settings_io)?
-                .write(&name, &bytes, || Ok(()))
-                .map_err(settings_io)
+            return self.store(receipt).map(|_| ());
         }
-        None => {
-            let Some(directory) =
-                Directory::open(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?
-            else {
-                return Ok(());
-            };
-            match directory.remove(&name, || Ok(())) {
-                Ok(()) => Ok(()),
-                Err(crate::settings::SettingsError::Io(error))
-                    if error.kind() == io::ErrorKind::NotFound =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(settings_io(error)),
+        match self.directory.remove(&name, || Ok(())) {
+            Ok(()) => Ok(()),
+            Err(crate::settings::SettingsError::Io(error))
+                if error.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(())
             }
+            Err(error) => Err(settings_io(error)),
         }
     }
+}
+
+/// Atomically replace the receipt for its profile in the private state
+/// directory. A managed engine applies it at its next launch, and an
+/// external endpoint at the next daemon start.
+pub fn write_receipt(state_dir: &Path, receipt: &CapacityReceipt) -> io::Result<PathBuf> {
+    ReceiptGuard::acquire(state_dir)?.write_receipt(receipt)?;
+    Ok(receipt_path(state_dir, &receipt.profile))
+}
+
+/// Put back the receipt `previous` for `profile`'s backend and model, or
+/// remove the receipt when there was none. A previous receipt below the
+/// minimum is restored as it was, since the reader ignores it anyway.
+pub fn restore_receipt(
+    state_dir: &Path,
+    profile: &CapacityProfile,
+    previous: Option<&CapacityReceipt>,
+) -> io::Result<()> {
+    ReceiptGuard::acquire(state_dir)?.restore(profile, previous)
+}
+
+/// A probe can undo only its own candidate. Return true if the previous
+/// value is back in place, including a retry after an interrupted recovery.
+fn rollback_probe_receipt(
+    state_dir: &Path,
+    candidate: &CapacityReceipt,
+    previous: Option<&CapacityReceipt>,
+) -> io::Result<bool> {
+    let guard = ReceiptGuard::acquire(state_dir)?;
+    let name = receipt_name(&candidate.profile);
+    let Some(bytes) = guard
+        .directory
+        .read(&name, MAX_CAPACITY_RECEIPT_BYTES)
+        .map_err(settings_io)?
+    else {
+        return Ok(previous.is_none());
+    };
+    let Ok(current) = serde_json::from_slice::<CapacityReceipt>(&bytes) else {
+        return Ok(false);
+    };
+    if previous == Some(&current) {
+        return Ok(true);
+    }
+    if current != *candidate {
+        return Ok(false);
+    }
+    guard.restore(&candidate.profile, previous)?;
+    Ok(true)
 }
 
 /// The receipt a probe replaces: the file for `profile`'s backend and

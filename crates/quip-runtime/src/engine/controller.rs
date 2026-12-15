@@ -1434,7 +1434,7 @@ impl EngineController {
             }
             None
         } else {
-            probe::recover(paths).await
+            probe::recover(paths).await?
         };
         let health = Arc::new(HealthMonitor::new(&paths.state));
         let mut plan = plan;
@@ -1831,6 +1831,15 @@ impl Managed {
                 "the previous engine is still stopping; retry stop with --force",
             )
             .into());
+        }
+        // A hard probe rollback failure leaves Applying recoverable.
+        // Start and restart share the same transition lock. Resolve it
+        // before either can record the disputed candidate as applied.
+        if crate::capacity::read_probe_run(&paths.state)
+            .map_err(state_error)?
+            .is_some_and(|run| run.phase == crate::capacity::ProbePhase::Applying)
+        {
+            probe::recover(paths).await?;
         }
         // Consume the deferred launch even when it fails. An explicit
         // retry can then use corrected settings.

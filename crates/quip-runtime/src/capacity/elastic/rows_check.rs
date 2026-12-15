@@ -788,7 +788,21 @@ mod tests {
             names(&receipt.profile.model)
         );
         assert!(removal_files(&directory, "unrelated").is_empty());
-        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 3);
+        // Two rows checks, the ordinary receipt and the shared writer lock.
+        let [first, second] = names(&receipt.profile.model);
+        let mut files: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let mut expected = [
+            first,
+            second,
+            crate::capacity::receipt_name(&receipt.profile),
+            "receipts.lock".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(files, expected);
     }
 
     #[test]

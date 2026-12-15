@@ -268,6 +268,12 @@ impl Default for FakeGpu {
     }
 }
 
+/// Hold a test completion until its caller supplies an override or accepts the normal response.
+pub(super) struct PendingChat {
+    pub request: Value,
+    pub respond: tokio::sync::oneshot::Sender<Option<String>>,
+}
+
 pub(super) struct RouterState {
     pub status: &'static str,
     pub failed_exit: Option<i32>,
@@ -306,6 +312,7 @@ pub(super) struct RouterState {
     pub chats: Vec<(Option<bool>, Option<u64>)>,
     pub chat_markers: Vec<String>,
     pub chat_slots: Vec<Option<u64>>,
+    pub hold_chats: Option<tokio::sync::mpsc::UnboundedSender<PendingChat>>,
     pub model: Option<Child>,
     /// Process IDs of every worker a load started.
     pub workers: Vec<u32>,
@@ -367,6 +374,7 @@ impl Default for RouterState {
             chats: Vec::new(),
             chat_markers: Vec::new(),
             chat_slots: Vec::new(),
+            hold_chats: None,
             model: None,
             workers: Vec::new(),
             proc: None,
@@ -733,7 +741,19 @@ impl FakeRouter {
                         recall_stream(&request, state.recall)
                     })
                 });
-                if let Some(answer) = answer {
+                if let Some(mut answer) = answer {
+                    if let Some(hold) = self.with(|state| state.hold_chats.clone()) {
+                        let (respond, response) = tokio::sync::oneshot::channel();
+                        if hold.send(PendingChat { request, respond }).is_err() {
+                            return;
+                        }
+                        let Ok(replacement) = response.await else {
+                            return;
+                        };
+                        if let Some(stream) = replacement {
+                            answer = stream;
+                        }
+                    }
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n",

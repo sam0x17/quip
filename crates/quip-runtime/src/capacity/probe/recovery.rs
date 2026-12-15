@@ -8,7 +8,7 @@
 //! and marks the run.
 
 use crate::capacity::{
-    AppliedCapacity, CapacityReceipt, ProbeEngine, ProbePhase, ProbeRun, restore_receipt,
+    AppliedCapacity, CapacityReceipt, ProbeEngine, ProbePhase, ProbeRun, rollback_probe_receipt,
     write_probe_run,
 };
 use std::{io, path::Path};
@@ -97,22 +97,39 @@ fn plan(
 /// receipt is put back first, so a failure leaves the run unfinished for
 /// the next start to try again.
 pub fn recover(state_dir: &Path, run: &mut ProbeRun, plan: &RecoveryPlan) -> io::Result<()> {
-    if let Some(previous) = &plan.restore_receipt {
-        let profile = run
-            .candidate
-            .as_ref()
-            .or(previous.as_ref())
-            .map(|receipt| receipt.profile.clone());
-        if let Some(profile) = profile {
-            restore_receipt(state_dir, &profile, previous.as_ref())?;
+    let superseded = match (&plan.restore_receipt, &run.candidate) {
+        (Some(previous), Some(candidate)) => {
+            !rollback_probe_receipt(state_dir, candidate, previous.as_ref())?
         }
-    }
+        _ => false,
+    };
     run.phase = plan.mark;
     run.engine = None;
     run.detail = Some(match plan.mark {
         ProbePhase::Applied => "applied before the daemon stopped".into(),
+        _ if superseded => {
+            "the daemon stopped during the probe. The saved measurement changed.".into()
+        }
         _ => "the daemon stopped during the probe".into(),
     });
     run.updated_at_ms = run.updated_at_ms.max(crate::now_ms());
     write_probe_run(state_dir, run)
+}
+
+/// Retry the short receipt transaction, never a production launch. The
+/// writer holds no lock across an await. Cancellation still needs rollback.
+pub(crate) async fn wait_for_writer<T>(
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::time::Duration;
+    let mut delay = Duration::from_millis(10);
+    loop {
+        match attempt() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(250));
+            }
+            result => return result,
+        }
+    }
 }

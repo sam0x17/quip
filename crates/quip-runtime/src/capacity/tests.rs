@@ -253,6 +253,61 @@ fn written_receipts_are_private_and_read_back_for_the_same_profile() {
 }
 
 #[test]
+fn receipt_guard_excludes_other_writers_only_in_its_own_state() {
+    let (_root, state_dir) = state();
+    let (_other, other) = state();
+    let candidate = CapacityReceipt::new(profile(), 524_288, MEASURED_AT, "probe");
+    let guard = ReceiptGuard::acquire(&state_dir).unwrap();
+    let path = guard.write_receipt(&candidate).unwrap();
+    assert_eq!(
+        path,
+        receipt_path(&state_dir.canonicalize().unwrap(), &candidate.profile)
+    );
+    for error in [
+        write_receipt(&state_dir, &candidate).unwrap_err(),
+        restore_receipt(&state_dir, &candidate.profile, None).unwrap_err(),
+        rollback_probe_receipt(&state_dir, &candidate, None).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+    write_receipt(&other, &candidate).unwrap();
+    drop(guard);
+    assert!(rollback_probe_receipt(&state_dir, &candidate, None).unwrap());
+    assert!(!path.exists());
+    assert_eq!(
+        current_receipt(&other, &candidate.profile).as_ref(),
+        Some(&candidate)
+    );
+}
+
+#[test]
+fn rollback_is_idempotent_and_preserves_removed_or_unrecognized_receipts() {
+    let (_root, state) = state();
+    let candidate = CapacityReceipt::new(profile(), 524_288, MEASURED_AT, "probe");
+    let mut previous = candidate.clone();
+    previous.profile.weights.push_str("-old");
+    previous.context_tokens = 4_096;
+    let rollback = || rollback_probe_receipt(&state, &candidate, Some(&previous)).unwrap();
+
+    let path = write_receipt(&state, &candidate).unwrap();
+    assert!(rollback());
+    assert!(rollback());
+    assert_eq!(
+        current_receipt(&state, &candidate.profile).as_ref(),
+        Some(&previous)
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(!rollback());
+    assert!(!path.exists());
+    let dir = Directory::create(path.parent().unwrap()).unwrap();
+    let other = br#"{"schema_version":999}"#;
+    dir.write(&receipt_name(&candidate.profile), other, || Ok(()))
+        .unwrap();
+    assert!(!rollback());
+    assert_eq!(std::fs::read(path).unwrap(), other);
+}
+
+#[test]
 fn a_probe_restores_the_receipt_it_replaced_or_removes_its_own() {
     let (_root, state) = state();
     assert_eq!(current_receipt(&state, &profile()), None);

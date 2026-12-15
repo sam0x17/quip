@@ -341,8 +341,11 @@ fn recover_pending(
         // A keep can also withdraw a legacy or unmarked installation.
         if let Ok(location) = storage.destination(config, id)
             && let Ok(location) = location.canonicalize()
-            && finish_keep(paths, &records, id, &location).is_err()
+            && let Err(error) = finish_keep(paths, &records, id, &location)
         {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                pending.push(entry);
+            }
             continue;
         }
         let Some(path) = store_path(config, storage, id) else {
@@ -423,6 +426,7 @@ fn finish_keep(
 /// Delete only this platform's model measurements, preserving probe history,
 /// other models, external profiles and the record of the running generation.
 fn forget_capacity(state: &Path, model: &str) -> io::Result<()> {
+    let _guard = crate::capacity::ReceiptGuard::acquire(state)?;
     for (directory, names) in capacity_files(state, model)? {
         for name in names {
             directory

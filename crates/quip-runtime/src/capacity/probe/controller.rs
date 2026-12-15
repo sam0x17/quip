@@ -18,10 +18,10 @@ use super::{
 use crate::capacity::recheck::ReserveMiss;
 use crate::capacity::{
     CAPACITY_RECORD_SCHEMA_VERSION, CapacityCandidate, CapacityReceipt, CapacityTarget, HostFact,
-    ProbeEngine, ProbeMeasurements, ProbePhase, ProbeRun, alternative_candidate_id,
-    current_receipt, read_probe_run, restore_receipt,
+    ProbeEngine, ProbeMeasurements, ProbePhase, ProbeRun, ReceiptGuard, alternative_candidate_id,
+    current_receipt, read_probe_run, rollback_probe_receipt,
     validations::{record_validation, report_facts},
-    write_candidate, write_probe_run, write_receipt, write_report,
+    write_candidate, write_probe_run, write_report,
 };
 use std::{
     future::Future,
@@ -716,25 +716,43 @@ impl<H: ProbeHost> ProbeController<H> {
         mut outcome: Ended,
     ) -> ProbeOutcome {
         let cancel = &request.cancel;
-        if let Err(error) = self.advance(run, ProbePhase::Applying) {
+        // The drain and measurement may have taken minutes. Do not
+        // publish over a newer receipt or journal a rollback against it.
+        let mut attempted = false;
+        let publish = (|| {
+            let guard = ReceiptGuard::acquire(&self.state_dir)?;
+            if current_receipt(&self.state_dir, &receipt.profile) != run.previous_receipt {
+                return Err(io::Error::other(
+                    "the saved measurement changed during the probe",
+                ));
+            }
+            self.advance(run, ProbePhase::Applying)?;
+            attempted = true;
+            guard.write_receipt(&receipt)
+        })();
+        if let Err(error) = publish {
+            let why = format!("could not write the receipt: {error}");
+            if attempted {
+                // An error syncing the directory can follow a successful
+                // rename. Check ownership before restoring production.
+                return self
+                    .rollback(run, &receipt, ProbePhase::Failed, outcome, why)
+                    .await;
+            }
             return self
-                .finish(run, ProbePhase::Failed, outcome.record(error))
-                .await;
-        }
-        if let Err(error) = write_receipt(&self.state_dir, &receipt) {
-            return self
-                .finish(
-                    run,
-                    ProbePhase::Failed,
-                    outcome.detail(format!("could not write the receipt: {error}")),
-                )
+                .finish(run, ProbePhase::Failed, outcome.detail(why))
                 .await;
         }
         tokio::task::yield_now().await;
         if cancel.is_cancelled() {
-            let detail = self.restore_previous(run, &receipt, "cancelled");
             return self
-                .finish(run, ProbePhase::Cancelled, outcome.detail(detail))
+                .rollback(
+                    run,
+                    &receipt,
+                    ProbePhase::Cancelled,
+                    outcome,
+                    "cancelled".into(),
+                )
                 .await;
         }
         match self.host.launch_measured(&receipt).await {
@@ -751,12 +769,8 @@ impl<H: ProbeHost> ProbeController<H> {
             }
             Err(error) => {
                 let error = record_text(&error, MAX_DETAIL_BYTES);
-                let detail = self.restore_previous(
-                    run,
-                    &receipt,
-                    &format!("could not apply {}. {error}", receipt_summary(run)),
-                );
-                self.finish(run, ProbePhase::Failed, outcome.detail(detail))
+                let why = format!("could not apply {}. {error}", receipt_summary(run));
+                self.rollback(run, &receipt, ProbePhase::Failed, outcome, why)
                     .await
             }
         }
@@ -797,16 +811,37 @@ impl<H: ProbeHost> ProbeController<H> {
         }
     }
 
-    /// Put the run's previous receipt back in place of `receipt`.
-    fn restore_previous(&self, run: &ProbeRun, receipt: &CapacityReceipt, why: &str) -> String {
-        match restore_receipt(
-            &self.state_dir,
-            &receipt.profile,
-            run.previous_receipt.as_ref(),
-        ) {
-            Ok(()) => format!("{why}; the previous limits are restored"),
-            Err(error) => format!("{why}; the previous receipt could not be restored: {error}"),
-        }
+    /// A transient writer must not turn a rejected candidate into the
+    /// next production launch. Leave Applying recoverable on a hard error.
+    async fn rollback(
+        &mut self,
+        run: &mut ProbeRun,
+        receipt: &CapacityReceipt,
+        phase: ProbePhase,
+        mut outcome: Ended,
+        why: String,
+    ) -> ProbeOutcome {
+        let restored = super::recovery::wait_for_writer(|| {
+            rollback_probe_receipt(&self.state_dir, receipt, run.previous_receipt.as_ref())
+        })
+        .await;
+        let detail = match restored {
+            Ok(true) => format!("{why}; the previous limits are restored"),
+            Ok(false) => format!(
+                "{why}. The saved measurement changed during the probe and was left untouched."
+            ),
+            Err(error) => {
+                let error = record_text(&error.to_string(), MAX_DETAIL_BYTES);
+                let detail = append(
+                    &why,
+                    &format!(
+                        "; could not restore the previous limits: {error}. Production remains stopped. Restart the daemon to retry."
+                    ),
+                );
+                return outcome.into_outcome(ProbePhase::Failed, Some(detail));
+            }
+        };
+        self.finish(run, phase, outcome.detail(detail)).await
     }
 
     /// End a run in `phase`. When production may have stopped, the run

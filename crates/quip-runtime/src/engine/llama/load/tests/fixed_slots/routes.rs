@@ -1,3 +1,4 @@
+mod agents;
 mod queued;
 mod status;
 
@@ -40,21 +41,25 @@ fn controller(gate: &Arc<LlamaGate>, fake: &FakeRouter) -> EngineRoutes {
     EngineRoutes::launched(inference, capacity)
 }
 
-fn generation(
-    gate: &Arc<LlamaGate>,
-    fake: &FakeRouter,
-) -> (ManagedInference, Arc<GenerationCapacity>) {
+fn execution(gate: &LlamaGate, fake: &FakeRouter) -> ExecutionConfig {
     let endpoint = EndpointConfig::new(&format!("http://{}/v1/chat/completions", fake.address))
         .unwrap()
         .with_api_key(KEY);
-    let config = ExecutionConfig::llama_with_endpoint(
+    ExecutionConfig::llama_with_endpoint(
         endpoint,
         MODEL,
         "/fixture/quip-exec".into(),
         u64::from(gate.loader.context_tokens),
         8192,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn generation(
+    gate: &Arc<LlamaGate>,
+    fake: &FakeRouter,
+) -> (ManagedInference, Arc<GenerationCapacity>) {
+    let config = execution(gate, fake);
     let inference = ManagedInference::single(config.provider.clone(), gate.clone(), None)
         .with_fixed_pool(FixedPool::new(gate).unwrap())
         .unwrap();

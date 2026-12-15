@@ -203,6 +203,16 @@ struct Row {
     growth: bool,
 }
 
+/// One reduced pair may recover in place. No additional memory is
+/// allocated and both fixed slots still need the normal dispatch checks.
+struct PairPressure {
+    delay: Duration,
+    after: Instant,
+    clean: Option<Instant>,
+    // Only a new grant after the refusal can establish solo progress.
+    solo: Option<u64>,
+}
+
 struct State {
     plan: Plan,
     copies: Vec<CopyState>,
@@ -211,6 +221,7 @@ struct State {
     /// A pressure refusal on checked fixed rows can limit simultaneous
     /// grants in this generation. The per-chat window never shrinks.
     row_cap: Option<usize>,
+    pair_pressure: Option<PairPressure>,
     waiting: BTreeMap<u64, Waiting>,
     rows: BTreeMap<u64, Row>,
 }
@@ -406,7 +417,12 @@ impl State {
 
     /// Reduce only future admissions. Until a cancelled stream clears,
     /// a refusal need not indicate a smaller usable capacity.
-    fn pressure(&mut self, copy: usize) {
+    fn pressure(&mut self, copy: usize, overlap: bool) {
+        // A lone refusal cannot establish contention, but invalidates
+        // a recovery already in progress. Keep the caller's error kind.
+        if !overlap && (self.row_cap != Some(1) || self.pair_pressure.is_none()) {
+            return;
+        }
         if self
             .rows
             .values()
@@ -421,6 +437,29 @@ impl State {
             .row_cap
             .map_or(slots * 95 / 100, |cap| cap.min(self.rows.len() * 90 / 100));
         self.row_cap = Some(cap.max(1));
+        if matches!(
+            self.plan,
+            Plan::Llama {
+                layout: Layout::Fixed,
+                sequences: 2,
+                ..
+            }
+        ) {
+            let now = Instant::now();
+            let delay = self
+                .pair_pressure
+                .as_ref()
+                .filter(|last| now.saturating_duration_since(last.after) < Duration::from_secs(300))
+                .map_or(Duration::from_secs(15), |last| {
+                    (last.delay * 2).min(Duration::from_secs(300))
+                });
+            self.pair_pressure = Some(PairPressure {
+                delay,
+                after: now + delay,
+                clean: None,
+                solo: None,
+            });
+        }
     }
 
     fn next_grant(&self, now: Instant) -> Option<(u64, usize)> {
@@ -460,6 +499,11 @@ impl State {
             let growth = !self.rows.is_empty();
             if wait.ready.send(Ok(slot)).is_err() {
                 continue;
+            }
+            if self.row_cap == Some(1)
+                && let Some(recovery) = &mut self.pair_pressure
+            {
+                recovery.solo = Some(ticket);
             }
             for row in self.rows.values_mut() {
                 row.growth |= row.order.request.copy == index;
@@ -506,6 +550,27 @@ impl State {
 pub struct Ledger(Arc<Mutex<State>>);
 
 impl Ledger {
+    /// Restore a previously verified pair only after a successful solo
+    /// completion, a cooldown and a *later* live placement and slot check.
+    /// A status reader or elapsed time alone cannot schedule any work.
+    pub(crate) fn checked_pair(&self, started: Instant) {
+        let mut state = self.lock();
+        if state.accepting
+            && state.row_cap == Some(1)
+            && state
+                .pair_pressure
+                .as_ref()
+                .is_some_and(|p| started >= p.after && p.clean.is_some_and(|at| started >= at))
+            && !state
+                .rows
+                .values()
+                .any(|row| matches!(row.phase, Phase::Draining(_) | Phase::Orphaned))
+        {
+            state.row_cap = None;
+            state.grant(Instant::now());
+        }
+    }
+
     pub fn new(plan: Plan) -> Result<Self, Refusal> {
         let copies = plan.validate()?;
         Ok(Self(Arc::new(Mutex::new(State {
@@ -514,6 +579,7 @@ impl Ledger {
             next: 0,
             accepting: true,
             row_cap: None,
+            pair_pressure: None,
             waiting: BTreeMap::new(),
             rows: BTreeMap::new(),
         }))))
@@ -894,8 +960,8 @@ impl Reservation {
             .get_mut(&self.order.ticket)
             .expect("held reservation");
         let overlap = row.count_overlap.take().expect("pending token count");
-        if overlap && memory_error {
-            state.pressure(self.order.request.copy);
+        if memory_error {
+            state.pressure(self.order.request.copy, overlap);
         }
         overlap
     }
@@ -1045,8 +1111,13 @@ impl Reservation {
                 last_used: self.order.ticket,
             };
         }
-        if overlap && error == Some(ErrorKind::MemoryAdmission) {
-            state.pressure(self.order.request.copy);
+        if error == Some(ErrorKind::MemoryAdmission) {
+            state.pressure(self.order.request.copy, overlap);
+        } else if state.row_cap == Some(1)
+            && let Some(recovery) = &mut state.pair_pressure
+            && recovery.solo == Some(self.order.ticket)
+        {
+            recovery.clean = error.is_none().then(Instant::now);
         }
         overlap
     }

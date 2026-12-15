@@ -41,7 +41,7 @@ use crate::{
             controller::append,
             decision::{MAX_DETAIL_BYTES, record_text},
             recover as recover_run,
-            recovery::stored_plan,
+            recovery::{stored_plan, wait_for_writer},
         },
         read_applied, read_candidate, read_probe_run,
     },
@@ -1218,26 +1218,31 @@ impl ProbeHost for DaemonHost {
 /// by identity, remove the engine's directory, put the previous receipt
 /// back unless production already launched with the new one, and mark the
 /// run. Returns the run as it now stands.
-pub(super) async fn recover(paths: &RuntimePaths) -> Option<CapacityRun> {
+pub(super) async fn recover(paths: &RuntimePaths) -> crate::Result<Option<CapacityRun>> {
     let mut run = match read_probe_run(&paths.state) {
         Ok(Some(run)) => run,
-        Ok(None) => return None,
+        Ok(None) => return Ok(None),
         Err(error) => {
             eprintln!("quip: could not read the capacity probe run: {error}");
-            return None;
+            return Ok(None);
         }
     };
     let applied = read_applied(&paths.state).ok().flatten();
     let Some(plan) = stored_plan(&paths.state, &run, applied.as_ref()) else {
-        return Some(recorded_run(&run));
+        return Ok(Some(recorded_run(&run)));
     };
     if let Some(engine) = &plan.stop_engine {
         stop_orphan(engine).await;
     }
-    if let Err(error) = recover_run(&paths.state, &mut run, &plan) {
+    if let Err(error) = wait_for_writer(|| recover_run(&paths.state, &mut run, &plan)).await {
+        if plan.restore_receipt.is_some() {
+            return Err(super::state_error(format!(
+                "could not restore capacity before launch: {error}"
+            )));
+        }
         eprintln!("quip: could not recover the interrupted capacity probe: {error}");
     }
-    Some(recorded_run(&run))
+    Ok(Some(recorded_run(&run)))
 }
 
 /// The start time and executable of process `pid`, which tell it from a

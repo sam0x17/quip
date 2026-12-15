@@ -334,6 +334,62 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     );
     assert!(directories(&lease, "probe-").is_empty());
 
+    // A rollback disk error leaves Applying on disk and the engine
+    // stopped. Start and restart must recover in this same daemon before
+    // reading or recording a new production generation.
+    for command in [
+        EngineCommand::Start,
+        EngineCommand::Restart { force: false },
+    ] {
+        use crate::capacity::{ProbePhase, read_probe_run, receipt_path};
+        use quip_types::fault::{Action, Errno, FaultPlan};
+        let path = receipt_path(&state, &profile);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let fault = FaultPlan::new()
+            .at(
+                &format!("settings.write.before_rename/{name}"),
+                Action::Error(Errno::Eio),
+            )
+            .on_hit(2)
+            .scoped(path.parent().unwrap())
+            .install();
+        *failures.lock().unwrap() = 1;
+        let run = probe(&mut client).await;
+        assert_eq!(run.phase, CapacityPhase::Failed, "{run:?}");
+        assert_eq!(fault.hits("settings.write.before_rename"), 2);
+        drop(fault);
+        assert_eq!(
+            read_probe_run(&state).unwrap().unwrap().phase,
+            ProbePhase::Applying
+        );
+        assert!(
+            engine(&mut client, EngineCommand::Status)
+                .await
+                .process_id
+                .is_none()
+        );
+        assert_eq!(
+            crate::capacity::current_receipt(&state, &profile)
+                .unwrap()
+                .context_tokens,
+            131_072
+        );
+        assert!(engine(&mut client, command).await.process_id.is_some());
+        assert_eq!(
+            read_probe_run(&state).unwrap().unwrap().phase,
+            ProbePhase::Interrupted
+        );
+        assert_eq!(
+            crate::capacity::current_receipt(&state, &profile),
+            Some(receipt.clone())
+        );
+        assert_eq!(
+            read_applied(&state).unwrap().unwrap().receipt_digest,
+            Some(receipt.digest())
+        );
+        assert_eq!(staged(&lease), "ctx-size = 184320\npredict = 23040");
+    }
+
     // Production holds the lease while it runs, and once it has stopped
     // nothing does.
     assert!(engine_lease(&lease).is_err());
