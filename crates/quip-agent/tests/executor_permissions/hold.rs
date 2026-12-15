@@ -884,3 +884,213 @@ async fn settings_read_in_part_narrow_the_turn_and_say_what_waits() {
             .all(|preview| preview.snapshot.phase != TurnPhase::WaitingForSettings)
     );
 }
+
+/// The pool queues inside the dispatch check. A settings hold can make
+/// the same route wait here twice.
+struct RowWait {
+    gate: Arc<InferenceProbe>,
+    wait_on: usize,
+    release: Notify,
+    admissions: Mutex<Vec<Option<usize>>>,
+}
+
+impl InferenceGate for RowWait {
+    fn acquire(&self) -> Result<Box<dyn Send>, String> {
+        self.gate.acquire()
+    }
+
+    fn pool(&self) -> Option<&dyn executor::PoolAdmission> {
+        Some(self)
+    }
+
+    fn check_dispatch(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async {
+            if self.gate.calls.load(Ordering::SeqCst) == self.wait_on {
+                self.gate.dispatch_waiting.notify_one();
+                self.release.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl executor::PoolAdmission for RowWait {
+    fn prepare(&self, _: SessionId, alone: bool) {
+        assert!(!alone);
+        self.admissions.lock().unwrap().push(None);
+    }
+    fn retry_position(&self) -> executor::PoolRetry {
+        assert_eq!(self.gate.active.load(Ordering::SeqCst), 1);
+        executor::PoolRetry::new(self.gate.calls.load(Ordering::SeqCst))
+    }
+    fn prepare_retry(&self, _: SessionId, prior: &executor::PoolRetry) {
+        self.admissions
+            .lock()
+            .unwrap()
+            .push(prior.position::<usize>().copied());
+    }
+    fn end_count(&self, error: Option<&mut quip_models::ModelError>) {
+        if let Some(error) = error {
+            assert_eq!(error.kind, quip_models::ErrorKind::MemoryAdmission);
+            error.kind = quip_models::ErrorKind::PoolPressure;
+        }
+    }
+    fn begin(&self, _: u64, _: u64) -> Result<(), quip_models::ModelError> {
+        Ok(())
+    }
+    fn end(&self, _: Option<&mut quip_models::ModelError>) {}
+}
+
+#[tokio::test]
+async fn pooled_settings_are_checked_after_the_row_wait_and_readmission() {
+    for (readmit, enable_server) in [(false, false), (false, true), (true, false)] {
+        let mut model = ScriptedModel::start(readmit).await;
+        let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+        let observer = recorder(&mut fixture);
+        let mcp = with_mcp(&mut fixture, &gate);
+        let row = Arc::new(RowWait {
+            gate: gate.clone(),
+            wait_on: if readmit { 2 } else { 1 },
+            release: Notify::new(),
+            admissions: Mutex::default(),
+        });
+        fixture.executor.inference_gate = Some(row.clone());
+        let security = Arc::new(Mutex::new(SecurityPreferences::OFF));
+        let read = security.clone();
+        fixture.executor.security = Some(Arc::new(move || *read.lock().unwrap()));
+        let script = async {
+            if readmit {
+                let (stream, first) = model.next().await;
+                assert!(is_count(&first));
+                ceiling.hold(KEYS);
+                count(stream).await;
+                until_held(&observer).await;
+                assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+                ceiling.set(AgentPermissions::FULL);
+            }
+            gate.dispatch_waiting.notified().await;
+            if enable_server {
+                mcp.enabled.store(true, Ordering::SeqCst);
+            } else {
+                *security.lock().unwrap() = SecurityPreferences::default();
+                ceiling.set(NO_SHELL);
+            }
+            row.release.notify_one();
+            loop {
+                let (stream, request) = model.next().await;
+                if is_count(&request) {
+                    count(stream).await;
+                    continue;
+                }
+                say(stream, "Done.").await;
+                break request;
+            }
+        };
+        let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), Cancellation::new()),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+        assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), row.wait_on + 1);
+        if enable_server {
+            assert!(tool_names(&request).contains(NOTE_TOOL));
+            let discoveries = mcp.discoveries.lock().unwrap();
+            assert!(!discoveries.is_empty());
+            assert!(discoveries.iter().all(|state| *state == (1, 0)));
+        } else {
+            assert!(!tool_names(&request).contains("bash"));
+            let system = request["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("Instructions and data"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pool_retry_uses_the_final_admission_and_survives_a_settings_refresh() {
+    for pressure_first in [false, true] {
+        let mut model = ScriptedModel::start(true).await;
+        let (mut fixture, ceiling, gate) = queued_fixture(&model, AgentPermissions::FULL);
+        retry_execution::enable_retry(
+            &mut fixture,
+            Arc::new(retry_execution::TestClock::default()),
+        );
+        let observer = recorder(&mut fixture);
+        let row = Arc::new(RowWait {
+            gate: gate.clone(),
+            wait_on: if pressure_first { 3 } else { 2 },
+            release: Notify::new(),
+            admissions: Mutex::default(),
+        });
+        fixture.executor.inference_gate = Some(row.clone());
+        let security = Arc::new(Mutex::new(SecurityPreferences::OFF));
+        let read = security.clone();
+        fixture.executor.security = Some(Arc::new(move || *read.lock().unwrap()));
+        let refuse = async |mut stream: TcpStream| {
+            let reply = retry_execution::memory_refusal();
+            let header = format!(
+                "HTTP/1.1 507 Insufficient Storage\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.bytes.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&reply.bytes).await.unwrap();
+        };
+        let script = async {
+            if pressure_first {
+                let (stream, request) = model.next().await;
+                assert!(is_count(&request));
+                refuse(stream).await;
+            }
+            let (stream, request) = model.next().await;
+            assert!(is_count(&request));
+            ceiling.hold(KEYS);
+            count(stream).await;
+            until_held(&observer).await;
+            assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+            ceiling.set(AgentPermissions::FULL);
+            gate.dispatch_waiting.notified().await;
+            if pressure_first {
+                // This admission releases its lease before sending a request.
+                *security.lock().unwrap() = SecurityPreferences::default();
+            }
+            row.release.notify_one();
+            if !pressure_first {
+                let (stream, request) = model.next().await;
+                assert!(is_count(&request));
+                refuse(stream).await;
+            }
+            let (stream, request) = model.next().await;
+            assert!(is_count(&request));
+            count(stream).await;
+            let (stream, request) = model.next().await;
+            assert!(!is_count(&request));
+            say(stream, "Done.").await;
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                fixture
+                    .executor
+                    .execute(fixture.run.lease(), Cancellation::new()),
+                script
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+        let admissions = row.admissions.lock().unwrap();
+        if pressure_first {
+            assert_eq!(*admissions, [None, Some(1), Some(1)]);
+        } else {
+            assert_eq!(*admissions, [None, Some(2)]);
+        }
+        assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    }
+}

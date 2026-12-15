@@ -152,8 +152,8 @@ fn message_text(node: &ConversationNode) -> (Role, Option<&str>, String) {
 /// in the same transaction. Input still queued on the branch waits for the
 /// new turn, and a retry returns the receipt.
 #[test]
-fn a_new_turn_replaces_a_paused_or_interrupted_one() {
-    for stopped in [RunState::Paused, RunState::Interrupted] {
+fn a_new_turn_replaces_a_stopped_turn() {
+    for stopped in [RunState::Paused, RunState::Interrupted, RunState::Blocked] {
         let mut store = Store::in_memory().unwrap();
         let session = chat(&mut store);
         let first = begin(&mut store, &session);
@@ -231,7 +231,7 @@ fn a_new_turn_replaces_a_paused_or_interrupted_one() {
     }
 }
 
-/// Only the chat's own paused or interrupted turn, under the lease the client
+/// Only the chat's own stopped turn, under the lease the client
 /// read and on the branch it names, is replaced; each refusal changes
 /// nothing.
 #[test]
@@ -251,21 +251,8 @@ fn only_the_unfinished_turn_the_client_read_is_replaced() {
     };
     // A running turn still owns the chat.
     let request = turn(&store, &session, "start over", Some(first.lease()));
-    refused(
-        &mut store,
-        &request,
-        &first,
-        "only a paused or interrupted turn",
-    );
-    // A blocked turn waits for its blocker and /run-resume.
+    refused(&mut store, &request, &first, "only a stopped turn");
     let blocked = set_state(&mut store, &first, RunState::Blocked);
-    let request = turn(&store, &session, "start over", Some(blocked.lease()));
-    refused(
-        &mut store,
-        &request,
-        &blocked,
-        "only a paused or interrupted turn",
-    );
     let resumed = as_run(execute(
         &mut store,
         Command::ResumeRun {
@@ -326,39 +313,131 @@ fn only_the_unfinished_turn_the_client_read_is_replaced() {
     refused(&mut store, &request, &completed, "no unfinished turn");
 }
 
-/// A call that is prepared, or whose outcome is unknown, keeps the turn for
-/// `/run-resume` and reconciliation.
 #[test]
-fn a_turn_with_an_unsettled_call_is_not_replaced() {
-    for started in [false, true] {
+fn detached_calls_and_bound_processes_still_prevent_replacement() {
+    for bound in [false, true] {
         let mut store = Store::in_memory().unwrap();
         let session = chat(&mut store);
         let run = begin(&mut store, &session);
-        append(&mut store, &session, &run, calls(&["edit"]));
+        if bound {
+            append(&mut store, &session, &run, calls(&["edit"]));
+        }
         let tool = prepare(&mut store, &run, "edit", EffectKind::Mutating);
-        if started {
-            start(&mut store, &run, &tool);
+        start(&mut store, &run, &tool);
+        if bound {
+            execute(
+                &mut store,
+                Command::BindToolProcess {
+                    lease: run.lease(),
+                    id: tool.id,
+                    process: ProcessIdentity {
+                        pid: 123,
+                        start_identity: "then".into(),
+                        boot_identity: "boot".into(),
+                        process_group: None,
+                    },
+                },
+            );
         }
         let paused = set_state(&mut store, &run, RunState::Paused);
-        let state = store.get_tool(tool.id).unwrap().state;
-        assert_eq!(
-            state,
-            if started {
-                ToolState::OutcomeUnknown
-            } else {
-                ToolState::Prepared
-            }
-        );
         let before = store.last_event_sequence().unwrap();
         let request = turn(&store, &session, "start over", Some(paused.lease()));
         let result = store.execute(&request, 20);
-        assert!(
-            matches!(&result, Err(StoreError::Conflict(message)) if message.contains("has not settled")),
-            "{result:?}"
-        );
+        assert!(matches!(result, Err(StoreError::Conflict(_))));
         assert_eq!(store.last_event_sequence().unwrap(), before);
         assert_eq!(store.get_run(run.id).unwrap(), paused);
+        assert_eq!(
+            store.get_tool(tool.id).unwrap().state,
+            ToolState::OutcomeUnknown
+        );
+        if bound {
+            store.set_process_exit_check(|_| false);
+            assert!(matches!(
+                store.execute(&request, 21),
+                Err(StoreError::Conflict(_))
+            ));
+            store.set_process_exit_check(|recorded| {
+                recorded.pid == 123 && recorded.start_identity == "then"
+            });
+            store.execute(&request, 22).unwrap();
+            let recovered = store.get_tool(tool.id).unwrap();
+            assert_eq!(recovered.process.unwrap().pid, 123);
+            assert_eq!(
+                recovered.outcome.unwrap().structured_content["outcome_unknown"],
+                true
+            );
+        }
     }
+}
+
+#[test]
+fn a_new_message_closes_the_interrupted_group_once_without_claiming_an_effect() {
+    let mut store = Store::in_memory().unwrap();
+    let session = chat(&mut store);
+    let run = begin(&mut store, &session);
+    let head = append(
+        &mut store,
+        &session,
+        &run,
+        calls(&["lost", "prepared", "later"]),
+    );
+    let lost = prepare(&mut store, &run, "lost", EffectKind::Mutating);
+    start(&mut store, &run, &lost);
+    let prepared = prepare(&mut store, &run, "prepared", EffectKind::Mutating);
+    let blocked = set_state(&mut store, &run, RunState::Blocked);
+    let before = store.last_event_sequence().unwrap();
+    let mut bad = turn(&store, &session, "duplicate node", Some(blocked.lease()));
+    if let Command::BeginTurn { user_node_id, .. } = &mut bad.command {
+        *user_node_id = head;
+    }
+    assert!(matches!(
+        store.execute(&bad, 20),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(store.last_event_sequence().unwrap(), before);
+    assert_eq!(
+        store.get_tool(lost.id).unwrap().state,
+        ToolState::OutcomeUnknown
+    );
+    assert_eq!(
+        store.get_tool(prepared.id).unwrap().state,
+        ToolState::Prepared
+    );
+    let request = turn(&store, &session, "continue here", Some(blocked.lease()));
+    let receipt = store.execute(&request, 20).unwrap();
+    assert_eq!(store.execute(&request, 21).unwrap(), receipt);
+    assert_eq!(store.last_event_sequence().unwrap(), receipt.last_event);
+    assert_eq!(store.get_run(run.id).unwrap().state, RunState::Cancelled);
+    assert!(!store.session_has_unknown_tool_effects(session.id).unwrap());
+    let tool = store.get_tool(lost.id).unwrap();
+    let outcome = tool.outcome.unwrap();
+    assert!(outcome.is_error);
+    assert_eq!(outcome.structured_content["outcome_unknown"], true);
+    assert!(
+        store
+            .get_tool(prepared.id)
+            .unwrap()
+            .outcome
+            .unwrap()
+            .not_started()
+    );
+    let mut nodes = store.read_branch(session.active_branch, None, 10).unwrap();
+    nodes.reverse();
+    assert_eq!(nodes.len(), 6);
+    assert_eq!(tool.result_node_id, Some(nodes[2].id));
+    assert!(message_text(&nodes[2]).2.contains("may have taken effect"));
+    for (node, id) in nodes[2..5].iter().zip(["lost", "prepared", "later"]) {
+        let (role, call, text) = message_text(node);
+        assert_eq!((role, call), (Role::Tool, Some(id)));
+        if id != "lost" {
+            assert!(text.contains(SUPERSEDED_CALL));
+        }
+    }
+    assert_eq!(
+        message_text(&nodes[5]),
+        (Role::User, None, "continue here".into())
+    );
+    assert_eq!(store.mailbox_cursor(session.id).unwrap().accepted, 0);
 }
 
 /// The calls of the replaced turn's last response that have no result get

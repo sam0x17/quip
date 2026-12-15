@@ -23,6 +23,7 @@ pub struct GoalTransaction<'a> {
     connection: &'a rusqlite::Transaction<'a>,
     path: Option<&'a Path>,
     limits: crate::MailLimits,
+    process_exited: Option<&'a ExitCheck>,
     blobs: &'a BlobStore,
     now: TimestampMs,
     unclaimed: Vec<RunLease>,
@@ -86,6 +87,7 @@ impl Store {
             connection: &tx,
             path: self.path.as_deref(),
             limits: self.limits,
+            process_exited: self.process_exited.as_deref(),
             blobs,
             now,
             unclaimed: Vec::new(),
@@ -195,12 +197,9 @@ impl GoalTransaction<'_> {
     /// shares the resume transaction and the normal tool safety checks.
     pub fn yield_chat_turn(&mut self, session_id: SessionId, lease: RunLease) -> Result<()> {
         let result = (|| {
-            if supersede::goal_run(self.connection, lease.run_id)?.is_some()
-                || commands::session_has_unknown(self.connection, session_id)?
-            {
+            if supersede::goal_run(self.connection, lease.run_id)?.is_some() {
                 return Err(StoreError::Conflict(
-                    "check the current turn and reconcile unknown tool outcomes before resuming"
-                        .into(),
+                    "the goal cannot replace another goal's turn".into(),
                 ));
             }
             let branch = self.get_branch(self.get_session(session_id)?.active_branch)?;
@@ -211,11 +210,79 @@ impl GoalTransaction<'_> {
                 branch.context_revision,
                 lease,
                 self.now,
+                self.process_exited,
             )?;
+            if commands::session_has_unknown(self.connection, session_id)? {
+                return Err(StoreError::Conflict(
+                    "another turn still has an unresolved tool".into(),
+                ));
+            }
             Ok(())
         })();
         self.failed |= result.is_err();
         result
+    }
+
+    /// Close an interrupted group before a user resumes or cancels the goal.
+    /// A cancellation settling after a stop must still be able to release the
+    /// attempt when the evidence for automatic recovery is incomplete.
+    pub fn recover_goal_turn(&mut self, goal_id: GoalId, lease: RunLease) -> Result<()> {
+        let result = self.recover_stopped_goal(goal_id, lease, false);
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// Unlike ordinary resume, cancellation must close the group even
+    /// when no call has started yet. A later prompt would otherwise
+    /// follow an assistant request with no corresponding results.
+    pub fn cancel_goal_turn(&mut self, goal_id: GoalId, lease: RunLease) -> Result<()> {
+        let result = self.recover_stopped_goal(goal_id, lease, true);
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn recover_stopped_goal(&self, id: GoalId, lease: RunLease, cancel: bool) -> Result<()> {
+        let c = self.connection;
+        let goal = get_goal(c, id)?;
+        let chat = self.get_session(goal.session_id)?;
+        let Some(mut run) = self.active_run(chat.id)? else {
+            return Err(StoreError::Conflict("the goal turn has ended".into()));
+        };
+        let cancelling = goal.checkpoint.status == GoalStatusKind::Cancelled
+            && goal.checkpoint.attempt.is_some_and(|a| {
+                a.lease.run_id == lease.run_id && a.lease.epoch.checked_add(1) == Some(lease.epoch)
+            });
+        if goal.slot != GoalSlot::Active
+            || !(cancel && cancelling
+                || goal.checkpoint.attempt.is_none()
+                    && (cancel
+                        || matches!(
+                            goal.checkpoint.status,
+                            GoalStatusKind::Blocked | GoalStatusKind::Paused
+                        )))
+            || run.lease() != lease
+            || run.branch_id != chat.active_branch
+            || !matches!(
+                run.state,
+                RunState::Blocked | RunState::Interrupted | RunState::Paused
+            )
+            || !self.goal_owns_run(id, run.id)?
+        {
+            return Err(StoreError::Conflict("the stopped goal turn changed".into()));
+        }
+        if chat.parent_id.is_some()
+            || agents::answer_record(c, run.id)?.is_some()
+            || (!cancel && !commands::has_unknown(c, run.id)?)
+            || !supersede::recover_open_group(c, &run, self.now, self.process_exited)?
+        {
+            return Ok(());
+        }
+        let reason = if cancel {
+            Some("goal cancelled".into())
+        } else {
+            run.reason.clone()
+        };
+        supersede::finish(c, &mut run, reason, self.now)
     }
 
     /// The last settled attempt, even if the user has had ordinary
@@ -360,7 +427,7 @@ impl GoalTransaction<'_> {
         command_receipt(self.connection, request.id, &request_hash(request)?)
     }
 
-    /// Confirm that this receipt names the exact user reconciliation of the
+    /// Confirm that this receipt names the exact reconciliation of the
     /// given invocation. A normal tool settlement is insufficient.
     pub fn has_reconciliation(&self, id: CommandId, invocation: ToolInvocationId) -> Result<bool> {
         let tool = self.get_tool(invocation)?;
@@ -381,7 +448,7 @@ impl GoalTransaction<'_> {
         }
     }
 
-    /// Look up the user reconciliation receipt for the invocation's exact
+    /// Look up the reconciliation receipt for the invocation's exact
     /// settled result. The ordinary settlement request has a different hash.
     pub fn reconciliation_receipt(
         &self,
@@ -416,8 +483,16 @@ impl GoalTransaction<'_> {
     /// Related commands have their normal receipts. Any newly applied run
     /// acquisition must become a goal attempt before this transaction commits.
     pub fn execute_command(&mut self, request: &CommandRequest) -> Result<CommandExecution> {
-        let result = request_hash(request)
-            .and_then(|hash| execute_command(self.connection, self.path, request, &hash, self.now));
+        let result = request_hash(request).and_then(|hash| {
+            execute_command(
+                self.connection,
+                self.path,
+                request,
+                &hash,
+                self.now,
+                self.process_exited,
+            )
+        });
         self.failed |= result.is_err();
         let execution = result?;
         if execution.disposition == CommandDisposition::Applied

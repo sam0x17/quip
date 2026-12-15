@@ -417,7 +417,7 @@ impl From<std::io::Error> for SkillError {
 impl SkillCatalog {
     /// The location to show for a skill in a listing or user invocation.
     pub fn origin_label(&self, skill: &SkillDescriptor) -> PathBuf {
-        self.labels.path(skill.origin())
+        self.labels.skill_label(skill.origin())
     }
 
     /// Only these entries should be advertised to the model for selection.

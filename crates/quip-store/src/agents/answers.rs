@@ -642,7 +642,7 @@ pub(crate) fn settle_unrun(
                 .or(run.reason.clone())
                 .unwrap_or_else(|| "no reason recorded".into());
             format!(
-                "Outcome unknown: this call was stopped after it started ({reason}). Its effects stay unknown until the user reconciles it. Do not assume it ran or did not run, and do not repeat it."
+                "Outcome unknown: this call was stopped after it started ({reason}). It may have taken effect. Inspect the current state before proceeding. Do not repeat it without verifying that it is still needed and safe."
             )
         }
     };

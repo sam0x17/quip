@@ -118,8 +118,8 @@ fn held(hold: &MailHold) -> String {
     match &hold.reason {
         HoldReason::UserPaused => format!("Held: chat paused. Resume to deliver {messages}."),
         HoldReason::UnknownEffect => match &hold.detail {
-            Some(call) => format!("Held: reconcile {call} to continue."),
-            None => "Held: reconcile the tool call with an unknown outcome to continue.".into(),
+            Some(call) => format!("Held: the outcome of {call} is unknown."),
+            None => "Held: a tool call has an unknown outcome.".into(),
         },
         HoldReason::Blocked { reason } => {
             format!("Held: chat blocked ({reason}). Resume to retry.")
@@ -184,7 +184,7 @@ fn hold_label(reason: &HoldReason) -> String {
     match reason {
         HoldReason::EngineStopped => "engine stopped".into(),
         HoldReason::UserPaused => "chat paused".into(),
-        HoldReason::UnknownEffect => "a tool call needs reconciling".into(),
+        HoldReason::UnknownEffect => "a tool call has an unknown outcome".into(),
         HoldReason::Blocked { reason } => format!("chat blocked ({reason})"),
         HoldReason::Interrupted => "chat interrupted".into(),
         HoldReason::RecipientBroken { reason } => format!("last mail turn failed ({reason})"),

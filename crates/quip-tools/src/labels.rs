@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const SKILL_ROOT: &str = "quip-resource://skill-root/";
 const LINKED_SKILL: &str = "quip-resource://linked-skill/";
 const CODEX: &str = "quip-resource://codex";
 const CLAUDE: &str = "quip-resource://claude";
@@ -14,7 +15,7 @@ const AGENT: &str = "quip-resource://agent";
 #[derive(Clone, Debug, Default)]
 pub struct ResourceLabels {
     roots: Vec<(PathBuf, &'static str)>,
-    // Display only. Native reads always resolve against the captured paths.
+    // Discovery only. Native reads recheck the captured paths.
     skill_aliases: Vec<(PathBuf, &'static str)>,
 }
 
@@ -133,8 +134,8 @@ impl ResourceLabels {
         canonical: &Path,
         is_link: bool,
     ) -> Option<PathBuf> {
-        let Some(label) = self.shorten(origin) else {
-            return Some(self.path(canonical));
+        let Some(label) = self.shorten_for(origin, true) else {
+            return Some(self.skill_label(canonical));
         };
         let spelling = label.to_str()?;
         if !is_link {
@@ -181,6 +182,20 @@ impl ResourceLabels {
 
     #[cfg(feature = "native")]
     fn resolve_root(&self, path: &str) -> Option<PathBuf> {
+        if let Some(bound) = path.strip_prefix(SKILL_ROOT) {
+            let (digest, rest) = bound.split_once('/')?;
+            let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            if tail.starts_with('/') || tail.contains('\0') {
+                return None;
+            }
+            let (root, _) = self
+                .roots
+                .iter()
+                .find(|(root, label)| root.is_absolute() && root_name(label) == name)?;
+            let canonical = root.canonicalize().ok()?;
+            // Use the checked directory directly, even if the link changes again.
+            return (skill_target(&canonical) == digest).then(|| canonical.join(tail));
+        }
         self.roots.iter().find_map(|(root, label)| {
             if *label == "~" || !root.is_absolute() {
                 return None;
@@ -222,13 +237,30 @@ impl ResourceLabels {
         {
             return None;
         }
-        Some(self.path(target))
+        Some(self.skill_label(target))
     }
 
     pub(crate) fn shorten(&self, path: &Path) -> Option<PathBuf> {
+        self.shorten_for(path, false)
+    }
+
+    pub(crate) fn skill_label(&self, path: &Path) -> PathBuf {
+        self.shorten_for(path, true)
+            .unwrap_or_else(|| path.to_owned())
+    }
+
+    fn shorten_for(&self, path: &Path, skill: bool) -> Option<PathBuf> {
         let (root, label) = self.display_root(path)?;
         let tail = path.strip_prefix(root).ok()?;
-        let mut short = PathBuf::from(label);
+        // When discovery used the physical directory, a captured alias can
+        // move without changing the skill's origin. Bind sibling reads to
+        // the original directory while keeping its private spelling hidden.
+        let mut short = if skill && self.root(label) != Some(root.as_path()) {
+            let digest = skill_target(root);
+            PathBuf::from(format!("{SKILL_ROOT}{digest}/{}", root_name(label)))
+        } else {
+            PathBuf::from(label)
+        };
         if !tail.as_os_str().is_empty() {
             short.push(tail);
         }
@@ -244,6 +276,10 @@ impl ResourceLabels {
     pub(crate) fn text(&self, path: &Path) -> String {
         self.path(path).to_string_lossy().into_owned()
     }
+}
+
+fn root_name(label: &str) -> &str {
+    label.strip_prefix("quip-resource://").unwrap_or(label)
 }
 
 fn skill_target(target: &Path) -> String {

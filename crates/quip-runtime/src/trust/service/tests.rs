@@ -650,8 +650,11 @@ fn a_write_keeps_every_chat_decision_while_the_settings_file_cannot_be_read() {
     let fixture = Fixture::new();
     let paths = fixture.trust.paths.clone();
     // A configuration directory that others can read is not read at all.
-    assert_eq!(fixture.trust.policy(), DefaultProjectTrust::Ask);
-    assert_eq!(fixture.trust.eviction(), Eviction::KeepGrants);
+    // A private umask can otherwise make this directory safe at creation.
+    fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o755)).unwrap();
+    let trust = ProjectTrust::new(&paths);
+    assert_eq!(trust.policy(), DefaultProjectTrust::Ask);
+    assert_eq!(trust.eviction(), Eviction::KeepGrants);
     fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o700)).unwrap();
     let trust = ProjectTrust::new(&paths);
     // No settings file means the defaults.

@@ -476,8 +476,8 @@ fn an_offline_purge_holds_the_state_lock_and_leaves_the_journal_as_it_was() {
     ));
 }
 
-#[test]
-fn an_offline_purge_without_the_journal_deletes_nothing() {
+#[tokio::test]
+async fn an_offline_purge_without_the_journal_deletes_nothing() {
     let fixture = Fixture::new();
     let root = fixture.state.parent().unwrap().to_owned();
     let paths = RuntimePaths::new(&fixture.state, root.join("config")).unwrap();
@@ -528,11 +528,31 @@ fn an_offline_purge_without_the_journal_deletes_nothing() {
         assert_eq!(error.to_string(), NO_JOURNAL);
         assert_eq!(fixture.names(), before);
     }
-    assert!(!database.exists());
+    // A new empty journal would make the next online purge consider
+    // every snapshot unreferenced, even after another daemon restart.
+    for _ in 0..2 {
+        let error = crate::serve(paths.clone(), std::future::ready(()))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("restore journal.sqlite3"),
+            "{error}"
+        );
+        assert!(!database.exists());
+        assert_eq!(fixture.names(), before);
+    }
     // Nor does an empty journal, as a partial restore leaves.
     fs::write(&database, b"").unwrap();
     let error = purge_offline(&paths, GRACE_MS, false).unwrap_err();
     assert_eq!(error.to_string(), NO_JOURNAL);
+    assert_eq!(fixture.names(), before);
+    let error = crate::serve(paths.clone(), std::future::ready(()))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("restore journal.sqlite3"),
+        "{error}"
+    );
     assert_eq!(fixture.names(), before);
     assert_eq!(fs::read(&database).unwrap(), b"");
 

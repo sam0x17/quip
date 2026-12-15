@@ -123,75 +123,61 @@ pub async fn run(paths: &RuntimePaths, args: ToolsArgs) -> Result<()> {
         bind(&mut client, args.id).await?;
         state = read(&mut client, args.id).await?;
     }
-    let Some(flags) = flags else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&state.map_err(refusal)?)?
-        );
-        return Ok(());
-    };
     let mut retried = false;
     loop {
-        // A selection the daemon cannot decode, the chat's own or an
-        // ancestor's, fails the read. Default flags clear the chat's own
-        // whatever its revision, so a reset then sends a revision no record
-        // holds: a conflict means the chat's own selection is readable, and
-        // an ancestor's is the one to clear.
-        let (expected_revision, unreadable) = match state {
-            Ok(state) => (state.record.revision, None),
-            Err(error) if error.code == ErrorCode::Internal && flags.is_default() => {
-                (Revision::MAX, Some(error))
+        let (expected_revision, repairing) = match state {
+            Ok(state) => {
+                if flags.is_none() {
+                    println!("{}", serde_json::to_string_pretty(&state)?);
+                    return Ok(());
+                }
+                (state.record.revision, false)
+            }
+            Err(error) if chat_setup::selection_decode_error(&error) => {
+                let owner = match chat_setup::unreadable_selection(&mut client, args.id).await {
+                    Ok(owner) => owner,
+                    Err(RuntimeError::Remote(error)) => return Err(refusal(error)),
+                    Err(error) => return Err(error.into()),
+                };
+                if owner.id != args.id
+                    || owner.archived
+                    || !flags.as_ref().is_some_and(ToolFlags::is_default)
+                {
+                    return Err(CliExit::new(
+                        ExitCode::Error,
+                        chat_setup::selection_advice(args.id, &owner, &error.message),
+                    )
+                    .into());
+                }
+                // Only an unreadable record can be cleared under this
+                // revision. A concurrent repair must not be overwritten.
+                (Revision::MAX, true)
             }
             Err(error) => return Err(refusal(error)),
         };
+        let flags = flags.as_ref().expect("a selection change was requested");
         let request = CommandRequest::new(Command::SetChatTools {
             session_id: args.id,
             expected_revision,
             flags: flags.clone(),
         });
-        match (
-            client
-                .request(ClientAction::Execute(Box::new(request)))
-                .await,
-            unreadable,
-        ) {
-            (Ok(result), _) => {
+        match client
+            .request(ClientAction::Execute(Box::new(request)))
+            .await
+        {
+            Ok(result) => {
                 println!("{}", serde_json::to_string_pretty(&result)?);
                 return Ok(());
             }
-            // Another client changed the selection after the read. The whole
-            // selection is replaced, so it is read again and replaced once more.
-            (Err(RuntimeError::Remote(error)), _)
-                if error.code == ErrorCode::Conflict && !retried =>
+            Err(RuntimeError::Remote(error))
+                if error.code == ErrorCode::Conflict && !repairing && !retried =>
             {
                 retried = true;
             }
-            (Err(RuntimeError::Remote(error)), Some(unreadable))
-                if error.code == ErrorCode::Conflict =>
-            {
-                return Err(ancestor_refusal(&mut client, args.id, unreadable).await);
-            }
-            (Err(RuntimeError::Remote(error)), _) => return Err(refusal(error)),
-            (Err(error), _) => return Err(error.into()),
+            Err(RuntimeError::Remote(error)) => return Err(refusal(error)),
+            Err(error) => return Err(error.into()),
         }
         state = read(&mut client, args.id).await?;
-    }
-}
-
-/// The refusal of a reset whose chat's own selection is readable but an
-/// ancestor's is not, naming that ancestor when it can be found.
-async fn ancestor_refusal(
-    client: &mut Client,
-    id: SessionId,
-    unreadable: ProtocolError,
-) -> Box<dyn Error> {
-    match chat_setup::unreadable_ancestor(client, id).await {
-        Ok(Some(ancestor)) => CliExit::new(
-            ExitCode::Error,
-            chat_setup::unreadable_tools_message(id, ancestor, &unreadable.message),
-        )
-        .into(),
-        Ok(None) | Err(_) => refusal(unreadable),
     }
 }
 

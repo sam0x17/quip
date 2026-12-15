@@ -344,14 +344,11 @@ fn shell_output_text(output: String, final_newline: bool, exit: Option<i32>) -> 
     text.trim().to_owned()
 }
 
-/// How to settle an unknown outcome. `quip run reconcile-effect` settles
-/// only an ephemeral chat's call whose outcome is still unknown: it reads the
-/// ephemeral effects, not a saved chat's calls, and a call recorded as
-/// settled whose result still reports an unknown effect has nothing left for
-/// it to settle. Otherwise the line only says to check the effect.
+/// Only an outstanding ephemeral effect needs the command-line procedure.
+/// A saved chat can move on while the original effect remains unknown.
 fn unknown_hint(summary: &ToolSummary, ephemeral: bool) -> String {
     if !ephemeral || summary.state != ToolState::OutcomeUnknown {
-        return "Outcome unknown. Check the effect before you continue.".into();
+        return "Outcome unknown. This tool may have taken effect.".into();
     }
     match summary.run_id {
         Some(run) => format!(

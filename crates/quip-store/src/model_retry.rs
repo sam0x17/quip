@@ -38,6 +38,7 @@ impl Store {
             &request,
             &request_hash(&request)?,
             now,
+            None,
         )?;
         let CommandResult::Run(pausing) = execution.outcome.result else {
             unreachable!("request_run_pause returns the run");

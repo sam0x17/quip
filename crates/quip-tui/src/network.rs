@@ -488,6 +488,8 @@ pub(crate) enum Update {
     /// Why the run's model dispatch waits for the GPU, or `None` once it
     /// does not.
     GpuWait(Option<String>),
+    /// A shared pool changed since the last capacity or model read.
+    PoolNotice(Option<String>),
     /// The daemon's capacity and probe run, or why it refused the request,
     /// with the daemon generation that answered, and whether the user made
     /// the request or it was read in the background.
@@ -973,6 +975,8 @@ const CAPACITY_POLL: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct CapacityPoll {
     follow: bool,
+    /// Updated by both status reads and the regular model refresh.
+    pool_notice: Option<String>,
     /// When the daemon last answered a capacity request, however it
     /// answered.
     checked: Option<Instant>,
@@ -1077,6 +1081,15 @@ impl Worker {
             self.poll_summary().await
         } else if self.pending.is_some() {
             self.finish_pending().await
+        } else if self
+            .chat_flags
+            .waiting_for_tools(self.pending_attach, Instant::now())
+        {
+            // Keep the same independent polls as after a failed bind. The
+            // connection no longer belongs to the previously shown chat.
+            self.poll_model_jobs().await;
+            self.poll_service().await;
+            return Ok(());
         } else {
             self.refresh().await
         };
@@ -1184,6 +1197,10 @@ impl Worker {
         self.capacity.checked = Some(Instant::now());
         self.capacity.reconnected = false;
         if let Ok(status) = &status {
+            self.capacity.pool_notice = status
+                .health
+                .as_ref()
+                .and_then(|health| health.pool_notice.clone());
             self.capacity.follow = status
                 .run
                 .as_ref()
@@ -1230,7 +1247,7 @@ impl Worker {
             Some(update) => self.ask(ClientAction::SetChatModels(update.clone())).await,
             None => self.ask(ClientAction::GetChatModels { session_id }).await,
         };
-        let (state, error) = match result {
+        let (mut state, error) = match result {
             Ok(ServerResult::ChatModels(state)) if state.session_id == session_id => {
                 (Some(Box::new(state)), None)
             }
@@ -1255,6 +1272,24 @@ impl Worker {
                 (state, Some(message))
             }
         };
+        // The regular model read carries the fixed pool's current state,
+        // even when the user who cancelled a request is in another chat.
+        // Extract it before comparing picker rows. A notice alone need
+        // never disturb an open picker or request the probe's list of chats.
+        if let Some(state) = &mut state {
+            let notice = state
+                .models
+                .iter_mut()
+                .find_map(|model| model.local.as_mut()?.pool.take())
+                .and_then(PoolStatus::notice);
+            if self.capacity.generation.is_some()
+                && !self.capacity.follow
+                && self.capacity.pool_notice != notice
+            {
+                self.capacity.pool_notice.clone_from(&notice);
+                self.emit(Update::PoolNotice(notice)).await;
+            }
+        }
         if quiet && (state.is_none() || state == self.chat_model_state) {
             return;
         }
@@ -1430,6 +1465,14 @@ impl Worker {
         // A daemon updated while this chat was open speaks a protocol this
         // process cannot; only a new process can talk to it.
         let message = match &error {
+            TuiError::Runtime(RuntimeError::Remote(remote))
+                if matches!(
+                    remote.detail,
+                    Some(quip_types::ErrorDetail::StorageFull { .. })
+                ) =>
+            {
+                format!("Error: {}", remote.message)
+            }
             TuiError::Runtime(RuntimeError::Remote(remote))
                 if quip_runtime::refused_as_older(remote) =>
             {
@@ -2350,8 +2393,35 @@ impl Worker {
                         .await;
                     return Ok(false);
                 }
-                let goal = self.goal_card.as_ref().and_then(Option::as_ref);
-                if let Some(update) = supersede::refused(&pending, &error, goal)
+                // Resuming the original run requires its tool results.
+                // A new message or goal resume can instead move past an
+                // unconfirmed call without repeating it.
+                if matches!(pending.action, ClientAction::ResumeTurn(_))
+                    && self.private_scope.is_none()
+                    && self.agent_card.is_none()
+                    && self
+                        .attached
+                        .as_ref()
+                        .is_some_and(|chat| chat.parent_id.is_none())
+                    && error.code == ErrorCode::Conflict
+                    && refusal(&error)
+                        == "unknown tool outcomes require reconciliation before resume"
+                {
+                    let held = matches!(&self.goal_card, Some(Some(card))
+                        if matches!(card.status, GoalStatusKind::Paused | GoalStatusKind::Blocked));
+                    let next = if held {
+                        "Send a new message to chat or use /goal resume to continue the goal."
+                    } else {
+                        "Send a new message to continue without repeating the tool call."
+                    };
+                    self.emit(Update::Error {
+                        message: format!("Error: The tool result is unknown. {next}"),
+                        draft: None,
+                    })
+                    .await;
+                    return Ok(false);
+                }
+                if let Some(update) = supersede::refused(&pending, &error)
                     .or_else(|| interrupt::refused(&pending, &error))
                 {
                     self.emit(update).await;
@@ -2790,7 +2860,10 @@ impl Worker {
                 // run with tools they exclude. So it waits, and the bind is
                 // tried again, as after a failed bind, with the reason in
                 // the status meanwhile.
-                Err(chat_flags::FlagsFailure::Tools(error)) => return Err(error),
+                Err(chat_flags::FlagsFailure::Tools(error)) => {
+                    self.chat_flags.tools_failed(id, Instant::now());
+                    return Err(error);
+                }
                 Err(chat_flags::FlagsFailure::Later(error)) => Some((application, error)),
             },
             None => None,

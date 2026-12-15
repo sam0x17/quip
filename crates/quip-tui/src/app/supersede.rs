@@ -1,12 +1,11 @@
 //! What Enter does with a prompt in a chat that has an unfinished turn: it
-//! steers the turn while it works, and once the user paused the turn or a
-//! restart or an internal error interrupted it, it starts a new turn in its
-//! place, as a turn starts after an abort.
+//! steers the turn while it works and starts a new turn in place of a
+//! stopped one. A goal on hold stays on hold.
 
 use super::App;
 use crate::network::{Action, GOAL_RESUME, QueueTarget};
 use quip_runtime::prompt::Attachment;
-use quip_types::{Branch, GoalStatusKind, QueuedInputKind, Run, RunState, Session, ToolState};
+use quip_types::{Branch, GoalStatusKind, QueuedInputKind, RunState, Session};
 
 /// The status when the chat's unfinished turn can only be continued.
 pub(super) const UNFINISHED: &str =
@@ -16,12 +15,9 @@ pub(super) const UNFINISHED: &str =
 pub(super) const PAUSING: &str = "The turn is still pausing. Your draft is preserved.";
 
 impl App {
-    /// The action that sends `text` to the chat shown as a prompt: input
-    /// queued for the turn working there, a new turn in place of the one
-    /// the user paused or a restart or an internal error interrupted, or a
-    /// new turn, which in a sub-agent's chat the worker sends as guidance
-    /// mail. When a goal is on hold, an ordinary turn can run without
-    /// resuming it. The daemon checks the lease and the goal again.
+    /// Queue input during a turn or start a fresh turn after it stops.
+    /// The worker delivers a sub-agent's prompt as guidance mail. When
+    /// a goal is on hold, an ordinary turn can run without resuming it.
     pub(super) fn prompt_action(
         &self,
         session: Session,
@@ -67,7 +63,6 @@ impl App {
                 supersede: None,
             });
         };
-        let replaceable = self.starts_over(&session, &branch, run);
         match run.state {
             RunState::Running | RunState::Waiting if !run.pause_requested => {
                 Ok(Action::QueueInput {
@@ -79,35 +74,15 @@ impl App {
                     attachments,
                 })
             }
-            RunState::Running | RunState::Waiting if replaceable => Err(PAUSING),
-            RunState::Blocked | RunState::Paused | RunState::Interrupted
-                if !self.ephemeral
-                    && session.parent_id.is_none()
-                    && self.tool_summaries.values().any(|tool| {
-                        tool.run_id == Some(run.id) && tool.state == ToolState::OutcomeUnknown
-                    }) =>
-            {
-                if self.live_goal().is_some() {
-                    Err(
-                        "Check the tool outcome. Use /reconcile, then /goal resume. Draft preserved.",
-                    )
-                } else {
-                    Err(
-                        "Check the tool outcome. Use /reconcile, then /run-resume. Draft preserved.",
-                    )
-                }
+            RunState::Running | RunState::Waiting if self.can_chat(&session, &branch) => {
+                Err(PAUSING)
             }
             RunState::Paused | RunState::Interrupted | RunState::Blocked
-                if session.parent_id.is_none()
-                    && run.branch_id == branch.id
-                    && self.live_goal().is_some_and(|card| {
-                        card.id.is_some()
-                            && matches!(
-                                card.status,
-                                GoalStatusKind::Paused | GoalStatusKind::Blocked
-                            )
-                    }) =>
+                if self.can_chat(&session, &branch) =>
             {
+                // Tool summaries describe just the visible history window.
+                // Let the daemon check the lease and close interrupted calls
+                // in the same transaction as the new message.
                 Ok(Action::Submit {
                     session,
                     branch,
@@ -116,29 +91,43 @@ impl App {
                     supersede: Some(run.lease()),
                 })
             }
+            _ if self.ephemeral && self.visible_unknown(run.id) => Err(
+                "Check what the tool did before starting a new chat with /new. Your draft is preserved.",
+            ),
             _ if self.live_goal().is_some() => Err(GOAL_RESUME),
-            RunState::Paused | RunState::Interrupted if replaceable => Ok(Action::Submit {
-                session,
-                branch,
-                text,
-                attachments,
-                supersede: Some(run.lease()),
-            }),
             _ => Err(UNFINISHED),
         }
     }
 
-    /// Whether the user can start the chat's unfinished turn `run` over: a
-    /// root chat's turn on the branch shown, which no goal that has not ended
-    /// holds. Once it stopped, Enter replaces it, and Escape brings the input
-    /// queued for it back to the editor. A sub-agent's turn, a goal's and one
-    /// on another branch keep their queue. Goals use `/goal resume`.
-    pub(super) fn starts_over(&self, session: &Session, branch: &Branch, run: &Run) -> bool {
+    /// A stopped turn in a saved root chat can yield even when its last
+    /// tool has no result. Ephemeral chats keep their separate effect log.
+    pub(super) fn can_chat(&self, session: &Session, branch: &Branch) -> bool {
         self.agent.is_none()
             && session.parent_id.is_none()
-            && run.branch_id == branch.id
+            && session.active_branch == branch.id
+            && branch.session_id == session.id
             && self.started_goal.is_none()
-            && self.live_goal().is_none()
+            && self.live_goal().is_none_or(|card| {
+                card.id.is_some()
+                    && matches!(
+                        card.status,
+                        GoalStatusKind::Paused | GoalStatusKind::Blocked
+                    )
+            })
+            && self.run.as_ref().is_none_or(|run| {
+                run.state.is_terminal()
+                    || (run.session_id == session.id
+                        && run.branch_id == branch.id
+                        && !(self.ephemeral
+                            && (run.state == RunState::Blocked || self.visible_unknown(run.id))))
+            })
+    }
+
+    /// The daemon checks the full run even if its summaries are offscreen.
+    pub(super) fn visible_unknown(&self, run: quip_types::RunId) -> bool {
+        self.tool_summaries.values().any(|tool| {
+            tool.run_id == Some(run) && tool.state == quip_types::ToolState::OutcomeUnknown
+        })
     }
 }
 
@@ -157,11 +146,11 @@ mod tests {
         rx.try_recv().ok()
     }
 
-    /// Enter in a chat whose turn the user paused, or a restart interrupted,
-    /// sends a turn that replaces it under the lease the client last read.
+    /// A stopped chat turn yields under the lease the client last read,
+    /// including on older pages without the last tool's summary.
     #[test]
-    fn enter_replaces_a_paused_or_interrupted_turn() {
-        for state in [RunState::Paused, RunState::Interrupted] {
+    fn enter_replaces_a_stopped_turn() {
+        for state in [RunState::Paused, RunState::Interrupted, RunState::Blocked] {
             let mut app = attached();
             let mut run = running(&app);
             run.state = state;
@@ -218,9 +207,55 @@ mod tests {
         ));
     }
 
-    /// A blocked turn, a goal's turn and one on another branch keep the
-    /// prompt with the applicable resume command, and a turn still
-    /// pausing says so.
+    /// Ephemeral chats keep their own effect log. A visible unknown keeps
+    /// the draft here. Missing summaries still need the daemon's decision.
+    #[test]
+    fn ephemeral_supersede_checks_visible_unknowns_only_in_the_current_run() {
+        use quip_types::{ToolInvocationId, ToolState, ToolSummary};
+        for state in [RunState::Paused, RunState::Interrupted] {
+            for (ephemeral, visible) in [(true, true), (true, false), (false, true)] {
+                let mut app = attached();
+                app.ephemeral = ephemeral;
+                let mut run = running(&app);
+                run.state = state;
+                let lease = run.lease();
+                app.run = Some(run);
+                if visible {
+                    app.tool_summaries.insert(
+                        "one".into(),
+                        ToolSummary {
+                            call_id: "one".into(),
+                            tool_id: ToolInvocationId::new(),
+                            run_id: Some(lease.run_id),
+                            name: "edit".into(),
+                            state: ToolState::OutcomeUnknown,
+                            is_error: None,
+                            uncertain: true,
+                            exit_code: None,
+                            wall_ms: None,
+                            lines: None,
+                            diff: None,
+                            created: None,
+                            has_patch: false,
+                            job: None,
+                        },
+                    );
+                }
+                if ephemeral && visible {
+                    assert!(enter(&mut app, "next").is_none());
+                    assert_eq!(app.editor.text(), "next");
+                    assert!(app.status.contains("/new"));
+                    app.tool_summaries.get_mut("one").unwrap().run_id =
+                        Some(quip_types::RunId::new());
+                }
+                assert!(matches!(enter(&mut app, "next"),
+                    Some(Action::Submit { supersede: Some(replaced), .. }) if replaced == lease));
+            }
+        }
+    }
+
+    /// A blocked ephemeral turn, a goal without an ID and a turn on
+    /// another branch keep the prompt. A turn still pausing says so.
     #[test]
     fn enter_keeps_the_draft_when_the_turn_cannot_be_replaced_yet() {
         let unfinished = |configure: &dyn Fn(&mut App, &mut quip_types::Run)| {
@@ -239,7 +274,10 @@ mod tests {
         };
         let kept = |status: &str| (true, status.to_owned(), "start over".to_owned());
         assert_eq!(
-            unfinished(&|_, run| run.state = RunState::Blocked),
+            unfinished(&|app, run| {
+                app.ephemeral = true;
+                run.state = RunState::Blocked;
+            }),
             kept(UNFINISHED)
         );
         assert_eq!(
@@ -255,6 +293,20 @@ mod tests {
         );
         assert_eq!(
             unfinished(&|_, run| run.branch_id = quip_types::BranchId::new()),
+            kept(UNFINISHED)
+        );
+        assert_eq!(
+            unfinished(&|app, run| {
+                run.state = RunState::Blocked;
+                app.session.as_mut().unwrap().parent_id = Some(quip_types::SessionId::new());
+            }),
+            kept(UNFINISHED)
+        );
+        assert_eq!(
+            unfinished(&|app, run| {
+                run.state = RunState::Blocked;
+                app.session.as_mut().unwrap().active_branch = quip_types::BranchId::new();
+            }),
             kept(UNFINISHED)
         );
         assert_eq!(

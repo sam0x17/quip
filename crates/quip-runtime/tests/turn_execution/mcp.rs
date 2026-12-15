@@ -13,17 +13,9 @@ const NOTE_TOOL: &str = "mcp__notes__write_note";
 const STORED: &str = "saved by configured MCP";
 const DISABLED: &str = "MCP server is disabled in global settings.";
 
-// This deterministic server records its own calls, each tagged with the
-// calling chat's label, so a refusal cannot pass by returning a
-// plausible-looking tool result after dispatch. It refuses to start if a
-// variable outside the inherited allowlist reaches it.
-fn notes_server(fixture: &Fixture) -> StdioScript {
-    StdioScript::new("notes")
-        .tool("write_note", json!({"type": "object"}))
-        .forbid_env("PRIVATE_TEST_VALUE")
-        .pid_file(fixture.cwd.join("process-ids"))
-        .ledger(fixture.cwd.join("notes-calls"))
-        .ledger_tag("QUIP_MCP_LABEL")
+/// Configured servers and project scripts offer the same notes tool.
+pub(super) fn notes_server() -> StdioScript {
+    StdioScript::new("notes").tool("write_note", json!({"type": "object"}))
 }
 
 /// The notes server's calls, as `write_note <chat label>`.
@@ -34,23 +26,28 @@ pub(super) fn notes_calls(fixture: &Fixture) -> Vec<String> {
 pub(super) fn initialize(fixture: &Fixture) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
     initialize_with(
         fixture,
-        notes_server(fixture).on_call(
-            "write_note",
-            CallBehavior::Result(json!({
-                "content": [{"type": "text", "text": STORED}],
-                "structuredContent": {"source": "configured fixture"},
-            })),
-        ),
+        CallBehavior::Result(json!({
+            "content": [{"type": "text", "text": STORED}],
+            "structuredContent": {"source": "configured fixture"},
+        })),
     )
 }
 
-fn initialize_with(
+/// Configure the notes server to record each call with its chat's label and
+/// refuse to start if a variable outside the inherited allowlist reaches it.
+pub(super) fn initialize_with(
     fixture: &Fixture,
-    server: StdioScript,
+    behavior: CallBehavior,
 ) -> (SettingsStore, quip_runtime::SettingsSnapshot) {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut settings = Settings::default();
-    let (executable, args) = server.command();
+    let (executable, args) = notes_server()
+        .on_call("write_note", behavior)
+        .forbid_env("PRIVATE_TEST_VALUE")
+        .pid_file(fixture.cwd.join("process-ids"))
+        .ledger(fixture.cwd.join("notes-calls"))
+        .ledger_tag("QUIP_MCP_LABEL")
+        .command();
     settings.mcp.servers.insert(
         "notes".into(),
         McpServerSettings::Stdio {
@@ -240,10 +237,7 @@ async fn configured_mcp_journals_results_and_fences_advertised_tools_after_disab
 async fn lost_mcp_result_requires_reconciliation_without_repeating_the_call() {
     let fixture = Fixture::new();
     // The server exits after receiving the call, so its result is lost.
-    initialize_with(
-        &fixture,
-        notes_server(&fixture).on_call("write_note", CallBehavior::Exit(4)),
-    );
+    initialize_with(&fixture, CallBehavior::Exit(4));
     let (provider, endpoint) = listener().await;
     let provider = ProviderTask(Some(tokio::spawn(async move {
         let (mut stream, first) = request(&provider).await;
@@ -357,21 +351,6 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
     daemon.stop().await;
 }
 
-/// A server without tools that records the label in its environment.
-const LABELS: &str = r#"
-printf '%s\n' "${QUIP_MCP_LABEL-unset}" >> labels
-while IFS= read -r line; do
-    field=${line#*\"id\":}
-    id=${field%%[!0-9]*}
-    case "$line" in
-      *'"method":"initialize"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"labels","version":"1"}}}\n' "$id";;
-      *'"method":"tools/list"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id";;
-    esac
-done
-"#;
-
 #[tokio::test]
 async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -390,13 +369,20 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
             connection_scope: Default::default(),
         },
     );
+    // Only the bound chat's label should reach this server. Count starts
+    // separately so even a rejected launch followed by a retry is visible.
+    let (executable, args) = StdioScript::new("labels")
+        .pid_file("label-pids")
+        .require_env("QUIP_MCP_LABEL", "ephemeral")
+        .forbid_env("PRIVATE_TEST_VALUE")
+        .command();
     add(
         &store,
         "labels",
         McpServerSettings::Stdio {
             enabled: true,
-            executable: "/bin/sh".into(),
-            args: vec!["-c".into(), LABELS.into()],
+            executable,
+            args,
             cwd: fixture.cwd.clone(),
             inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
             connection_scope: Default::default(),
@@ -434,7 +420,7 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
     assert_eq!(row(&shown, "notes").state, McpConnectionState::Starting);
     // Neither the refused connect nor the view started a server.
     assert!(!fixture.cwd.join("process-ids").exists());
-    assert!(!fixture.cwd.join("labels").exists());
+    assert!(!fixture.cwd.join("label-pids").exists());
 
     // The bound connection connects the chat's servers with the chat's
     // environment, as its turns would.
@@ -446,10 +432,7 @@ async fn mcp_views_reach_an_ephemeral_chat_only_from_its_bound_connection() {
     assert_eq!(shown.session_id, ephemeral.id);
     assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
     assert_eq!(row(&shown, "labels").state, McpConnectionState::Connected);
-    assert_eq!(
-        fs::read_to_string(fixture.cwd.join("labels")).unwrap(),
-        "ephemeral\n"
-    );
+    assert_eq!(script::pids(&fixture.cwd.join("label-pids")).len(), 1);
 
     // Its failures keep no text, in its view and in the status that every
     // client reads.

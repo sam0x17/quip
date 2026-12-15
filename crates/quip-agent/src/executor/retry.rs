@@ -83,6 +83,9 @@ pub trait RetryClock: Send + Sync {
 pub(super) struct RequestRetry {
     /// Retries already scheduled for this request.
     pub attempt: u32,
+    /// Pool failures share a limit of two exclusive retries, including
+    /// failures during an in-turn summary.
+    pub pool_retries: u32,
     /// The request's one compaction (plan line 154), kept across its retries.
     /// Spent when a compaction commits, or when the threshold check finds
     /// nothing to remove; the other sites block when nothing can be removed.

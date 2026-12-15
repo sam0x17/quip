@@ -49,7 +49,7 @@ use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
-pub use waits::{QueuePlace, name_route_wait, queue_place};
+pub use waits::{QueuePlace, RouteAdmission, name_route_wait, queue_place};
 
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
@@ -191,10 +191,98 @@ pub trait Journal: Send + Sync {
 /// returned ticket preserves its place until the router assigns it again.
 pub type Reroute<'a> = Pin<Box<dyn Future<Output = Box<dyn Send>> + Send + 'a>>;
 
+/// The previous request's place in an engine queue. It may carry a
+/// summary in memory, but no reservation or engine lease during backoff.
+#[derive(Default)]
+pub struct PoolRetry(Option<Box<dyn std::any::Any + Send + Sync>>);
+
+impl PoolRetry {
+    pub fn new<T: Send + Sync + 'static>(position: T) -> Self {
+        Self(Some(Box::new(position)))
+    }
+
+    pub fn position<T: 'static>(&self) -> Option<&T> {
+        self.0.as_deref()?.downcast_ref()
+    }
+}
+
+/// One managed, shared context pool. Preparing the route holds no
+/// reservation. The dispatch check reserves a row, then every generation
+/// and summary chunk declares its full size before sending model bytes.
+pub trait PoolAdmission: Send + Sync {
+    fn prepare(&self, root: SessionId, exclusive: bool);
+
+    fn summary_retry(&self) -> Option<compaction::SummaryRetry> {
+        None
+    }
+
+    fn retry_position(&self) -> PoolRetry {
+        PoolRetry::default()
+    }
+
+    fn prepare_retry(&self, root: SessionId, _prior: &PoolRetry) {
+        self.prepare(root, true);
+    }
+
+    /// Observe sibling work during a request's tokenizer call. Counting
+    /// never starts a stream. Cancellation drops the lease without end_count.
+    fn begin_count(&self) {}
+    /// A tokenizer refusal can be shared pressure even when a sibling
+    /// finished while the count was in flight.
+    fn end_count(&self, _error: Option<&mut ModelError>) {}
+    fn begin(&self, prompt: u64, output: u64) -> Result<(), ModelError>;
+    /// Called by a managed provider after any cache write wait, immediately
+    /// before sending model bytes. A cancelled wait has no active stream.
+    fn dispatched(&self) -> Result<(), ModelError> {
+        Ok(())
+    }
+    /// A complete response or a terminal backend refusal. The pool may
+    /// attribute a refusal to overlap. On an abandoned stream skip this
+    /// call so releasing the lease drains the backend first.
+    fn end(&self, error: Option<&mut ModelError>);
+}
+
+/// A terminal capacity refusal ends a stream. A transport loss or a
+/// cancellation instead leaves the reservation for backend drain.
+pub(crate) fn pool_refusal(pool: &dyn PoolAdmission, error: &mut ModelError) {
+    if matches!(
+        error.kind,
+        ErrorKind::MemoryAdmission
+            | ErrorKind::ContextOverflow
+            | ErrorKind::PoolExhausted
+            | ErrorKind::PoolPressure
+    ) {
+        pool.end(Some(error));
+        mark_pool_retry(error);
+    }
+}
+
+fn mark_pool_retry(error: &mut ModelError) {
+    if matches!(
+        error.kind,
+        ErrorKind::PoolPressure | ErrorKind::PoolExhausted
+    ) {
+        error.transient = Some(TransientCause::Memory);
+    }
+}
+
+/// Wait for a GPU switch while queued as well as during the load check.
+pub fn wait_for_reroute(gate: Option<&dyn InferenceGate>) -> Reroute<'_> {
+    match gate {
+        Some(gate) => gate.reroute(),
+        None => Box::pin(std::future::pending()),
+    }
+}
+
 /// Lets the engine track work from the moment an executor enters its inference
 /// queue until the current model operation settles. Rejections are journaled.
 pub trait InferenceGate: Send + Sync {
     fn acquire(&self) -> Result<Box<dyn Send>, String>;
+
+    /// Single-sequence and external routes need only the permit.
+    fn pool(&self) -> Option<&dyn PoolAdmission> {
+        None
+    }
 
     /// Resolves only while a dispatch still waiting for the model must
     /// release its route. Never polled once inference has started.
@@ -627,6 +715,9 @@ impl Executor {
         let mut replies_restated = answer.is_some();
         let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
         let mut retry = RequestRetry::default();
+        // The pressure counter is a ceiling across attempts. Exclusivity
+        // applies only to the next retry of a pressure refusal.
+        let mut pool_retry: Option<PoolRetry> = None;
         let mut projection_cache = None;
         let mut priority = None;
         'request: loop {
@@ -872,6 +963,7 @@ impl Executor {
                         InputAdvance::Appended
                     )
                 {
+                    pool_retry = None;
                     continue;
                 }
             }
@@ -922,6 +1014,15 @@ impl Executor {
                 .map_or(self.inference_gate.as_deref(), |route| {
                     route.gate.as_deref()
                 });
+            let admission = RouteAdmission::new(admission, gate);
+            let pool = admission.pool();
+            if let Some(pool) = pool {
+                if let Some(prior) = &pool_retry {
+                    pool.prepare_retry(session.root_id, prior);
+                } else {
+                    pool.prepare(session.root_id, false);
+                }
+            }
             let revoked = route.as_ref().map(|route| &route.revoked);
             let signals = (&cancellation, revoked);
             let inference_lease = match gate.map(|gate| gate.acquire()).transpose() {
@@ -949,38 +1050,34 @@ impl Executor {
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                permit = waits::queued(progress, admission) => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
+                ticket = wait_for_reroute(gate) => {
+                    priority = Some(ticket);
+                    continue 'request;
+                }
+                permit = admission.queued(progress) => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
             let mut permit = (slot, inference_lease);
-            // Settings that broke while the request waited send it back to
-            // the loop top, which waits without the permit.
-            let Ok(latest) = self.current_permissions() else {
-                drop(permit);
-                continue;
-            };
-            // Tools of a browser, MCP server or extension allowed, selected,
-            // enabled or changed while the request waited are discovered at
-            // the loop top, never under a permit, so the request then queues
-            // again. Removing those of one switched off needs no discovery:
-            // every pass below does it under the permit.
-            if self
-                .external_tools_changed(
+            // Run this after the actual queue. FIFO routes wait for the
+            // permit above. Pools wait in check_dispatch below. Discovery,
+            // security section changes and broken settings all need the
+            // loop top, outside the admission lease. Tools switched off
+            // while waiting are removed by recheck_permissions below.
+            let needs_refresh = async || {
+                let Ok(latest) = self.current_permissions() else {
+                    return true;
+                };
+                self.external_tools_changed(
                     run.session_id,
                     (permissions, &filter),
                     latest,
                     &external_seen,
                 )
                 .await
-            {
+                    || self.current_security() != security
+            };
+            if pool.is_none() && needs_refresh().await {
                 drop(permit);
-                continue;
-            }
-            // A `[security]` change made while the request waited reaches it
-            // too: the loop top reconciles the system section first, and the
-            // request then queues again.
-            if self.current_security() != security {
-                drop(permit);
-                continue;
+                continue 'request;
             }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
@@ -1004,6 +1101,10 @@ impl Executor {
             if stop.is_cancelled() {
                 drop(permit);
                 return self.pause(lease, BOUNDARY_PAUSE).await;
+            }
+            if pool.is_some() && needs_refresh().await {
+                drop(permit);
+                continue 'request;
             }
             // Mail is staged here, after admission, so a message accepted
             // while this request waited for the engine is part of it. Queued
@@ -1165,6 +1266,10 @@ impl Executor {
                                 continue 'request;
                             }
                         };
+                        if pool.is_some() && needs_refresh().await {
+                            drop(permit);
+                            continue 'request;
+                        }
                         continue;
                     }
                 };
@@ -1293,7 +1398,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator, &fixed),
+                            (lease, provider, estimator, &fixed, pool),
                             loaded,
                             policy,
                             &costs,
@@ -1351,7 +1456,7 @@ impl Executor {
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
-                                        (lease, provider, estimator, &fixed),
+                                        (lease, provider, estimator, &fixed, pool),
                                         loaded,
                                         policy,
                                         &costs,
@@ -1395,12 +1500,21 @@ impl Executor {
                     && provider.counts_unanchored();
                 if provider.supports_token_counting() || on_demand {
                     progress.phase(TurnPhase::CountingTokens);
-                    let count = tokio::select! {
+                    if let Some(pool) = pool {
+                        pool.begin_count();
+                    }
+                    let mut count = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                         count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
+                    if let Some(pool) = pool {
+                        pool.end_count(count.as_mut().err());
+                        if let Err(error) = &mut count {
+                            mark_pool_retry(error);
+                        }
+                    }
                     if let (Err(error), Some(gate)) = (&count, gate)
                         && is_capacity(error)
                         && !std::mem::replace(&mut retry.reported_capacity, true)
@@ -1452,7 +1566,7 @@ impl Executor {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider, estimator, &fixed),
+                                    (lease, provider, estimator, &fixed, pool),
                                     loaded,
                                     policy,
                                     &costs,
@@ -1544,7 +1658,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator, &fixed),
+                            (lease, provider, estimator, &fixed, pool),
                             loaded,
                             policy,
                             &costs,
@@ -1586,6 +1700,18 @@ impl Executor {
                 request.max_output_tokens = provider
                     .request_output_tokens(policy.output_tokens, input_tokens)
                     .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
+                if let Some(pool) = pool {
+                    let Some(output) = request.max_output_tokens else {
+                        drop(permit);
+                        return self
+                            .block(lease, "A shared request requires an output limit.")
+                            .await;
+                    };
+                    if let Err(error) = pool.begin(input_tokens, u64::from(output)) {
+                        drop(permit);
+                        return self.block(lease, error.to_string()).await;
+                    }
+                }
                 notice.sent();
                 requests = requests.saturating_add(1);
                 boundary_policy = Some(policy);
@@ -1595,18 +1721,32 @@ impl Executor {
                 // request state machine. It can be large on debug builds.
                 let generated =
                     Box::pin(self.generate(provider, request, &stop, revoked, progress));
-                let Some(generation) = self
+                let Some(mut generation) = self
                     .generate_until_steered(generated, &mut steering, stream, lease, policy)
                     .await?
                 else {
                     // The new input is durable. Its larger prompt can need its
                     // own compaction. Keep staged mail and the retry limits.
                     retry.recovered_capacity = false;
+                    pool_retry = None;
                     progress.clear_stream();
                     progress.phase(TurnPhase::WaitingForModel);
                     steering_checked = true;
                     continue 'request;
                 };
+                if let Some(pool) = pool {
+                    match &mut generation {
+                        Generation::Complete(_) => pool.end(None),
+                        Generation::Interrupted { partial, error }
+                            if error.kind == ErrorKind::Truncated
+                                && partial.finish_reason
+                                    == Some(quip_models::FinishReason::Length) =>
+                        {
+                            pool.end(None);
+                        }
+                        Generation::Interrupted { error, .. } => pool_refusal(pool, error),
+                    }
+                }
                 // A near-limit request used the exact count to spend the
                 // automatic reserve. Do not commit an answer or execute
                 // tools if the backend cannot confirm that whole prompt.
@@ -1658,7 +1798,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator, &fixed),
+                            (lease, provider, estimator, &fixed, pool),
                             loaded,
                             policy,
                             &costs,
@@ -1688,6 +1828,11 @@ impl Executor {
                 }
                 break Attempt::Generated(generation);
             };
+            // A settings hold can release and replace the row. Retry from
+            // the position of the actual attempt and preserve an exclusive
+            // retry through pre-dispatch reroutes and settings refreshes.
+            let position = pool.map(PoolAdmission::retry_position);
+            pool_retry = None;
             drop(permit);
             let (partial, failure) = match attempt {
                 Attempt::Generated(Generation::Complete(response)) => {
@@ -1823,6 +1968,21 @@ impl Executor {
                 // Output retries have no backoff to journal. Charge them
                 // against the same ceiling without skipping a schedule ID.
                 policy.max_retries = policy.ceiling().saturating_sub(output_retries);
+            }
+            if matches!(
+                failure.error.kind,
+                ErrorKind::PoolPressure | ErrorKind::PoolExhausted
+            ) && pool.is_some()
+            {
+                // Share the ordinary retry policy and journal. Never
+                // compact a request merely to make room for a neighbour.
+                policy.max_retries = policy.max_retries.min(
+                    retry
+                        .attempt
+                        .saturating_add(2_u32.saturating_sub(retry.pool_retries)),
+                );
+                retry.pool_retries += 1;
+                pool_retry = position;
             }
             let decision = decide(policy, &retry, &failure.error);
             let (attempt, max_attempts, delay_ms) = match decision {

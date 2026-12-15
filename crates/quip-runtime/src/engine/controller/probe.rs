@@ -414,6 +414,22 @@ impl EngineController {
         };
         let routes = &managed.routes;
         let capacity = routes.capacity();
+        let mut health = routes
+            .model_health(&capacity, model)
+            .and_then(|monitor| monitor.status());
+        let notice = routes
+            .current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .filter(|generation| {
+                !generation.temporary && Arc::ptr_eq(&capacity, &generation.capacity)
+            })
+            .and_then(|generation| generation.inference.pool_status(model))
+            .and_then(quip_types::PoolStatus::notice);
+        if let Some(notice) = notice {
+            health.get_or_insert_with(Default::default).pool_notice = Some(notice);
+        }
         let mut other_health = std::collections::BTreeMap::new();
         for row in routes.removals.listed(&capacity).iter() {
             if row.id != model
@@ -430,9 +446,7 @@ impl EngineController {
             current: Some(summary(capacity.of(model).0, managed.plan.memory_mode())),
             run: run.map(ended_run),
             work: None,
-            health: routes
-                .model_health(&capacity, model)
-                .and_then(|monitor| monitor.status()),
+            health,
             other_health,
             auto_probe: managed.plan.capacity_settings().auto_probe,
         }

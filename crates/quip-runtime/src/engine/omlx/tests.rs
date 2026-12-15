@@ -15,7 +15,7 @@ fn spare_port() -> NonZeroU16 {
 }
 
 fn prepared(base: &Path, port: NonZeroU16) -> PreparedOmlx {
-    PreparedOmlx {
+    let mut fixture = PreparedOmlx {
         base: base.to_owned(),
         model_directory: base.join("models"),
         aliases: vec!["local-qwen4".to_owned(), "local-qwen4-2".to_owned()],
@@ -26,7 +26,13 @@ fn prepared(base: &Path, port: NonZeroU16) -> PreparedOmlx {
         ],
         port,
         api_key: FIXTURE_KEY.to_owned(),
+    };
+    if base.join("fixed-rows").exists() {
+        fixture.aliases.truncate(1);
+        fixture.models.truncate(1);
+        fixture.directories.truncate(1);
     }
+    fixture
 }
 
 fn fixture_command(prepared: &PreparedOmlx) -> Command {
@@ -258,6 +264,9 @@ fn mock_server() {
                     OMLX_VERSION
                 };
                 let active = u8::from(mode == "active");
+                if active > 0 && Path::new("fixed-rows").exists() {
+                    fs::write("observed-active", []).unwrap();
+                }
                 let waiting = u8::from(mode == "waiting");
                 let loading = u8::from(mode == "loading");
                 let loaded = if mode == "resident" { 1 } else { loaded.len() };

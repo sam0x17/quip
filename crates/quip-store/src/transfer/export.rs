@@ -16,6 +16,7 @@ impl Store {
         Ok(Self {
             connection,
             path: None,
+            process_exited: None,
             limits: Default::default(),
         })
     }

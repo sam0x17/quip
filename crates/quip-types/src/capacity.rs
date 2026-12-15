@@ -430,6 +430,10 @@ pub struct CapacityHealth {
     /// Why the cap was set and what to do about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_notice: Option<String>,
+    /// Shared memory or a cancelled stream limits concurrency. This
+    /// notice says nothing about an individual request's token limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_notice: Option<String>,
     /// Repeated loads that did not land on the GPU make the measurement
     /// suspect; the notice suggests a re-probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -208,7 +208,9 @@ impl App {
     pub(super) fn interrupt(&mut self, actions: &mpsc::Sender<Action>) {
         let restore = match (&self.session, &self.branch, &self.run) {
             (Some(session), Some(branch), Some(run))
-                if self.goal_loaded && self.starts_over(session, branch, run) =>
+                if self.goal_loaded
+                    && self.live_goal().is_none()
+                    && self.can_chat(session, branch) =>
             {
                 Some(Restore {
                     session: session.id,

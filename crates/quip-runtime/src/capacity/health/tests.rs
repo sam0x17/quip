@@ -425,3 +425,43 @@ fn a_second_model_keeps_only_its_own_receipt_history() {
     assert!(open(&launch).record().unwrap().errors.is_empty());
     assert_eq!(primary.record().unwrap().receipt_digest, Some(digest('a')));
 }
+
+#[test]
+fn shared_events_survive_relaunch_without_setting_a_token_cap() {
+    let (_root, state) = state_dir();
+    let (clock, read) = Clock::new();
+    let monitor = HealthMonitor::with_clock(Some(&state), read.clone());
+    let mut launch = applied(Some(digest('a')), 65_536);
+    launch.backend = "omlx".into();
+    monitor.launched(&launch, None);
+    let empty = monitor.record().unwrap();
+    assert!(
+        serde_json::to_value(&empty)
+            .unwrap()
+            .get("pool_events")
+            .is_none()
+    );
+    for _ in 0..MAX_HEALTH_ENTRIES {
+        monitor.pool_event(PoolEventKind::Pressure);
+        clock.advance(1);
+    }
+    monitor.pool_event(PoolEventKind::Orphaned);
+    let saved = read_health(&state, &launch.backend, &launch.model)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.pool_events.len(), MAX_HEALTH_ENTRIES);
+    assert_eq!(saved.pool_events.first().unwrap().at_ms, START + 1);
+    assert_eq!(
+        saved.pool_events.last().unwrap().kind,
+        PoolEventKind::Orphaned
+    );
+    assert!(saved.errors.is_empty());
+    assert_eq!(monitor.status(), None);
+    let again = HealthMonitor::with_clock(Some(&state), read);
+    again.launched(&launch, None);
+    assert_eq!(again.status(), None);
+    assert_eq!(again.record().unwrap(), saved);
+    launch.receipt_digest = Some(digest('b'));
+    again.launched(&launch, None);
+    assert!(again.record().unwrap().pool_events.is_empty());
+}

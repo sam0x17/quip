@@ -291,6 +291,267 @@ fn deleting_a_chat_waits_for_its_goal_attempt_then_cancels_the_idle_run() {
     );
 }
 
+/// Closing an attempt must answer even the calls that never got
+/// far enough to create an invocation. Otherwise the next prompt
+/// would appear in the middle of a tool group.
+#[test]
+fn cancelling_a_goal_closes_prepared_and_unstarted_calls_before_chat() {
+    for (cancel_first, prepared) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut fixture = Fixture::new();
+        let run = fixture.claim();
+        let lease = run.lease();
+        let args = serde_json::json!({"command": "echo fixture"});
+        let mut message = Message::text(Role::Assistant, "Checking.");
+        for name in ["first", "next"] {
+            message
+                .content
+                .push(ContentBlock::tool_call(name, "bash", args.clone()));
+        }
+        fixture.execute(Command::AppendNode {
+            session_id: fixture.session,
+            branch_id: run.branch_id,
+            expected_revision: fixture
+                .store
+                .get_branch(run.branch_id)
+                .unwrap()
+                .context_revision,
+            id: NodeId::new(),
+            payload: NodePayload::Message(message),
+            lease: Some(lease),
+            consume_mail: None,
+        });
+        let id = ToolInvocationId::new();
+        fixture.execute(Command::PrepareTool {
+            lease,
+            id,
+            call_id: "first".into(),
+            name: "bash".into(),
+            arguments: args,
+            effect: EffectKind::Mutating,
+        });
+        if !prepared {
+            fixture.execute(Command::StartTool { lease, id });
+            fixture.execute(Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("recorded")],
+                    is_error: false,
+                    structured_content: serde_json::Value::Null,
+                },
+            });
+        }
+        let stop = |fixture: &mut Fixture| {
+            fixture.control(
+                GoalUserCommand::Cancel {
+                    target: target(&fixture.view()),
+                },
+                true,
+            );
+        };
+        if cancel_first {
+            stop(&mut fixture);
+        } else {
+            fixture.control(
+                GoalUserCommand::Pause {
+                    target: target(&fixture.view()),
+                },
+                true,
+            );
+        }
+        fixture.execute(Command::SetRunState {
+            lease,
+            state: RunState::Paused,
+            reason: Some("paused".into()),
+        });
+        fixture.settle(&run, true);
+        if !cancel_first {
+            stop(&mut fixture);
+        }
+        assert_eq!(
+            fixture.view().record.checkpoint.status,
+            GoalStatusKind::Cancelled
+        );
+        assert!(fixture.store.active_run(fixture.session).unwrap().is_none());
+        fixture.execute(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: fixture.session,
+            branch_id: run.branch_id,
+            expected_revision: fixture
+                .store
+                .get_branch(run.branch_id)
+                .unwrap()
+                .context_revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "Continue in chat."),
+            supersede: None,
+        });
+        let tools = fixture.store.list_run_tools(run.id, None, 10).unwrap();
+        assert_eq!(tools.len(), 2);
+        for call in tools {
+            assert_eq!(call.state, ToolState::Settled);
+            assert!(call.result_node_id.is_some());
+            let outcome = call.outcome.unwrap();
+            let skipped = prepared || call.id != id;
+            assert_eq!(outcome.is_error, skipped);
+            assert_eq!(
+                outcome.content,
+                vec![ContentBlock::text(if skipped {
+                    quip_store::SUPERSEDED_CALL
+                } else {
+                    "recorded"
+                })]
+            );
+        }
+    }
+}
+
+/// An interrupted call reported either side of cancellation must not
+/// strand the chat after its goal releases the active slot.
+#[test]
+fn goal_cancel_keeps_a_lost_tool_result_before_or_after_attempt_settlement() {
+    for (cancel_first, check_process) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut fixture = Fixture::new();
+        let run = fixture.claim();
+        let lease = run.lease();
+        let id = ToolInvocationId::new();
+        let arguments = serde_json::json!({"path": "target", "content": "change"});
+        let mut message = Message::text(Role::Assistant, "Writing.");
+        message.content.push(ContentBlock::tool_call(
+            "write-1",
+            "write",
+            arguments.clone(),
+        ));
+        fixture.execute(Command::AppendNode {
+            session_id: fixture.session,
+            branch_id: run.branch_id,
+            expected_revision: fixture
+                .store
+                .get_branch(run.branch_id)
+                .unwrap()
+                .context_revision,
+            id: NodeId::new(),
+            payload: NodePayload::Message(message),
+            lease: Some(lease),
+            consume_mail: None,
+        });
+        fixture.execute(Command::PrepareTool {
+            lease,
+            id,
+            call_id: "write-1".into(),
+            name: "write".into(),
+            arguments,
+            effect: EffectKind::Mutating,
+        });
+        fixture.execute(Command::StartTool { lease, id });
+        if check_process {
+            fixture.execute(Command::BindToolProcess {
+                id,
+                lease,
+                process: ProcessIdentity {
+                    pid: 4123,
+                    start_identity: "then".into(),
+                    boot_identity: "boot".into(),
+                    process_group: None,
+                },
+            });
+        }
+        let cancel = |fixture: &mut Fixture| {
+            fixture.control(
+                GoalUserCommand::Cancel {
+                    target: target(&fixture.view()),
+                },
+                true,
+            );
+        };
+        if cancel_first {
+            cancel(&mut fixture);
+        }
+        fixture.execute(Command::MarkToolUncertain {
+            lease,
+            id,
+            reason: "interrupted".into(),
+        });
+        fixture.settle(&run, true);
+        if !cancel_first {
+            assert_eq!(
+                fixture.view().record.checkpoint.status,
+                GoalStatusKind::Blocked
+            );
+            if check_process {
+                let before = fixture.view();
+                let replace = GoalRequest {
+                    id: CommandId::new(),
+                    session_id: fixture.session,
+                    command: GoalUserCommand::Replace {
+                        target: target(&before),
+                        spec: GoalSpec {
+                            objective: "Another task".into(),
+                            criteria: vec![],
+                        },
+                    },
+                };
+                assert!(matches!(
+                    control::apply(&mut fixture.store, &fixture.blobs, &replace, true),
+                    Err(StoreError::Busy(_))
+                ));
+                assert_eq!(fixture.view(), before);
+            }
+            cancel(&mut fixture);
+        }
+        let cancelled = fixture.view();
+        assert_eq!(
+            cancelled.record.checkpoint.status,
+            GoalStatusKind::Cancelled
+        );
+        assert_eq!(cancelled.record.slot, GoalSlot::History);
+        assert!(cancelled.record.checkpoint.attempt.is_none());
+        if check_process {
+            let stopped = fixture.store.active_run(fixture.session).unwrap().unwrap();
+            let request = CommandRequest::new(Command::BeginTurn {
+                session_id: fixture.session,
+                branch_id: run.branch_id,
+                id: RunId::new(),
+                expected_revision: fixture
+                    .store
+                    .get_branch(run.branch_id)
+                    .unwrap()
+                    .context_revision,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "inspect progress"),
+                supersede: Some(stopped.lease()),
+            });
+            assert!(matches!(
+                fixture.store.execute(&request, crate::now_ms()),
+                Err(StoreError::Conflict(_))
+            ));
+            fixture.store.set_process_exit_check(|_| true);
+            fixture.store.execute(&request, crate::now_ms()).unwrap();
+            assert!(fixture.store.get_tool(id).unwrap().result_node_id.is_some());
+            continue;
+        }
+        assert!(fixture.store.active_run(fixture.session).unwrap().is_none());
+        assert!(fixture.store.next_goal_wake().unwrap().is_none());
+        let tool = fixture.store.get_tool(id).unwrap();
+        assert_eq!(tool.state, ToolState::Settled);
+        assert!(tool.result_node_id.is_some());
+        let outcome = tool.outcome.unwrap();
+        assert!(outcome.is_error);
+        assert_eq!(outcome.structured_content["outcome_unknown"], true);
+
+        // Reopening reuses the same receipt. No retry of the old call.
+        fixture.control(
+            GoalUserCommand::Reopen {
+                target: target(&cancelled),
+            },
+            true,
+        );
+        assert_ne!(fixture.claim().id, run.id);
+    }
+}
+
 /// Blocks the goal's next work item on a dependency, as admission does when
 /// its chat cannot run.
 fn block(store: &mut Store, blobs: &BlobStore, id: GoalId) {
@@ -1302,4 +1563,148 @@ fn a_transient_failure_is_charged_even_after_a_settings_refusal() {
         view.work_items[0].last_failure.as_deref(),
         Some("Service Unavailable")
     );
+}
+
+/// Leave a stopped turn on a cancelled goal. The process for the first
+/// call has no exit evidence yet, and the second call never ran.
+fn cancel_during_tool() -> (Fixture, Run, ToolInvocationId) {
+    let mut f = Fixture::new();
+    let run = f.claim();
+    let lease = run.lease();
+    let id = ToolInvocationId::new();
+    let arguments = serde_json::json!({"command": "echo fixture"});
+    let mut group = Message::text(Role::Assistant, "Checking.");
+    for call in ["first", "second"] {
+        group
+            .content
+            .push(ContentBlock::tool_call(call, "bash", arguments.clone()));
+    }
+    f.execute(Command::AppendNode {
+        session_id: f.session,
+        branch_id: run.branch_id,
+        expected_revision: f.store.get_branch(run.branch_id).unwrap().context_revision,
+        id: NodeId::new(),
+        payload: NodePayload::Message(group),
+        lease: Some(lease),
+        consume_mail: None,
+    });
+    f.execute(Command::PrepareTool {
+        lease,
+        id,
+        call_id: "first".into(),
+        name: "bash".into(),
+        arguments,
+        effect: EffectKind::Mutating,
+    });
+    f.execute(Command::StartTool { lease, id });
+    f.execute(Command::BindToolProcess {
+        lease,
+        id,
+        process: ProcessIdentity {
+            pid: 4123,
+            start_identity: "then".into(),
+            boot_identity: "boot".into(),
+            process_group: None,
+        },
+    });
+    f.execute(Command::MarkToolUncertain {
+        lease,
+        id,
+        reason: "interrupted".into(),
+    });
+    f.settle(&run, true);
+    f.control(
+        GoalUserCommand::Cancel {
+            target: target(&f.view()),
+        },
+        true,
+    );
+    assert_eq!(f.view().record.slot, GoalSlot::History);
+    let stopped = f.store.active_run(f.session).unwrap().unwrap();
+    assert_eq!(stopped.id, run.id);
+    assert_eq!(stopped.state, RunState::Blocked);
+    f.store.set_process_exit_check(|_| true);
+    (f, stopped, id)
+}
+
+#[test]
+fn cancelled_goal_reconciliation_cannot_resume_the_remaining_calls() {
+    let (mut f, run, id) = cancel_during_tool();
+    f.execute(Command::ReconcileTool {
+        id,
+        outcome: ToolOutcome {
+            content: vec![ContentBlock::text("Checked the first command.")],
+            is_error: false,
+            structured_content: serde_json::Value::Null,
+        },
+    });
+    assert!(!f.store.session_has_unknown_tool_effects(f.session).unwrap());
+    let request = CommandRequest::new(Command::ResumeRun {
+        run_id: run.id,
+        expected_epoch: run.epoch,
+    });
+    assert!(matches!(
+        f.store.execute(&request, crate::now_ms()),
+        Err(StoreError::Conflict(reason)) if reason.contains("goal was cancelled")
+    ));
+    assert_eq!(f.store.get_run(run.id).unwrap(), run);
+    f.execute(Command::BeginTurn {
+        session_id: f.session,
+        branch_id: run.branch_id,
+        id: RunId::new(),
+        expected_revision: f.store.get_branch(run.branch_id).unwrap().context_revision,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Inspect progress."),
+        supersede: Some(run.lease()),
+    });
+    let calls = f.store.list_run_tools(run.id, None, 10).unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert!(call.result_node_id.is_some());
+        assert_eq!(call.outcome.unwrap().is_error, call.id != id);
+    }
+}
+
+#[test]
+fn cancelled_goal_with_legacy_unknown_effect_keeps_the_slot_free_for_recovery() {
+    let (mut f, run, id) = cancel_during_tool();
+    // Older versions ended the run before the missing result was available.
+    f.execute(Command::SetRunState {
+        lease: run.lease(),
+        state: RunState::Cancelled,
+        reason: Some("goal cancelled".into()),
+    });
+    assert!(f.store.active_run(f.session).unwrap().is_none());
+    let spec = GoalSpec {
+        objective: "Start another task.".into(),
+        criteria: vec![],
+    };
+    for command in [
+        GoalUserCommand::Create { spec: spec.clone() },
+        GoalUserCommand::Queue { spec },
+    ] {
+        let request = GoalRequest {
+            id: CommandId::new(),
+            session_id: f.session,
+            command,
+        };
+        assert!(matches!(
+            control::apply(&mut f.store, &f.blobs, &request, true),
+            Err(StoreError::Conflict(reason)) if reason.contains("Send a new message")
+        ));
+        assert!(f.store.active_goal(f.session).unwrap().is_none());
+        assert!(f.store.next_queued_goal(f.session).unwrap().is_none());
+        assert!(f.store.session_has_unknown_tool_effects(f.session).unwrap());
+    }
+    f.execute(Command::BeginTurn {
+        session_id: f.session,
+        branch_id: run.branch_id,
+        id: RunId::new(),
+        expected_revision: f.store.get_branch(run.branch_id).unwrap().context_revision,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Inspect progress."),
+        supersede: None,
+    });
+    assert!(f.store.get_tool(id).unwrap().result_node_id.is_some());
+    assert!(!f.store.session_has_unknown_tool_effects(f.session).unwrap());
 }

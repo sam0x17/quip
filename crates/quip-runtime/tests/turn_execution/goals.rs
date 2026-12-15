@@ -470,19 +470,17 @@ async fn turn_abort_pauses_goal_and_restart_does_not_schedule_it() {
     second_daemon.stop().await;
 }
 
-#[tokio::test]
-async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dispatch() {
-    let fixture = Fixture::new();
-    let (listener, endpoint) = listener().await;
-    let (mut daemon, mut client) = fixture.start(&endpoint).await;
-    let session = fixture.session(&mut client).await;
-    let request_spec = create(session.id);
-    let goal = GoalId(request_spec.id.0);
-    submit(&mut client, &request_spec).await;
-    let (call, _) = request(&listener).await;
-    let current = view(&mut client, session.id, goal).await;
-    let lease = current.record.checkpoint.attempt.unwrap().lease;
-
+/// Interrupt a write before its result reaches the journal. Without a
+/// matching assistant group there is nowhere to put a result, so the
+/// orphan case must still refuse automatic recovery.
+async fn lose_tool_result(
+    fixture: &Fixture,
+    mut daemon: Daemon,
+    client: Client,
+    call: TcpStream,
+    lease: RunLease,
+    with_group: bool,
+) -> ToolInvocationId {
     // Drop the daemon supervisor before it can journal a provider result.
     let task = daemon.task.take().unwrap();
     task.abort();
@@ -500,6 +498,34 @@ async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dis
     })
     .await;
     let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+    let arguments = json!({"path": "fixture", "content": "effect"});
+    if with_group {
+        let run = store.get_run(lease.run_id).unwrap();
+        let branch = store.get_branch(run.branch_id).unwrap();
+        let mut message = Message::text(Role::Assistant, "Starting work.");
+        message.content.extend([
+            ContentBlock::tool_call("lost-tool", "write", arguments.clone()),
+            ContentBlock::tool_call(
+                "sibling",
+                "write",
+                json!({"path": "sibling", "content": "not started"}),
+            ),
+        ]);
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: run.session_id,
+                    branch_id: branch.id,
+                    expected_revision: branch.context_revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(message),
+                    lease: Some(lease),
+                    consume_mail: None,
+                }),
+                quip_runtime::now_ms(),
+            )
+            .unwrap();
+    }
     let invocation = ToolInvocationId::new();
     for command in [
         Command::PrepareTool {
@@ -507,7 +533,7 @@ async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dis
             id: invocation,
             call_id: "lost-tool".into(),
             name: "write".into(),
-            arguments: json!({"path": "fixture", "content": "effect"}),
+            arguments,
             effect: EffectKind::Mutating,
         },
         Command::StartTool {
@@ -521,16 +547,27 @@ async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dis
     }
     drop(store);
     drop(guard);
+    invocation
+}
+
+#[tokio::test]
+async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dispatch() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let request_spec = create(session.id);
+    let goal = GoalId(request_spec.id.0);
+    submit(&mut client, &request_spec).await;
+    let (call, _) = request(&listener).await;
+    let current = view(&mut client, session.id, goal).await;
+    let lease = current.record.checkpoint.attempt.unwrap().lease;
+
+    let invocation = lose_tool_result(&fixture, daemon, client, call, lease, false).await;
 
     let (second_daemon, mut client) = fixture.start(&endpoint).await;
     let blocked = await_status(&mut client, session.id, goal, GoalStatusKind::Blocked).await;
-    assert!(
-        blocked
-            .reason
-            .as_deref()
-            .unwrap()
-            .contains("UncertainEffect")
-    );
+    assert!(blocked.reason.as_deref().unwrap().contains("/goal resume"));
     let ServerResult::Tool(tool) = ask(
         &mut client,
         ClientAction::GetTool {
@@ -584,6 +621,154 @@ async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dis
     let done = await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
     assert_eq!(done.record.slot, GoalSlot::History);
     second_daemon.stop().await;
+}
+
+#[tokio::test]
+async fn goal_resume_covers_a_lost_tool_result_without_repeating_the_group() {
+    enum Interrupted {
+        Goal,
+        GoalThenChat,
+        ChatDuringPause,
+    }
+    use Interrupted::*;
+    for scenario in [Goal, GoalThenChat, ChatDuringPause] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let session = fixture.session(&mut client).await;
+        let (call, lease, goal, status) = if matches!(scenario, ChatDuringPause) {
+            let (turn, response, target) =
+                chat_during_pause(&mut client, &listener, &session).await;
+            (response, turn.lease(), target.id, GoalStatusKind::Paused)
+        } else {
+            let spec = create(session.id);
+            let goal = GoalId(spec.id.0);
+            submit(&mut client, &spec).await;
+            let (call, _) = request(&listener).await;
+            let current = view(&mut client, session.id, goal).await;
+            (
+                call,
+                current.record.checkpoint.attempt.unwrap().lease,
+                goal,
+                GoalStatusKind::Blocked,
+            )
+        };
+        let lost = lose_tool_result(&fixture, daemon, client, call, lease, true).await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let held = await_status(&mut client, session.id, goal, status).await;
+        let stopped = get_run(&mut client, lease.run_id).await;
+        let calls = invocations(&mut client, stopped.id).await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].state, ToolState::OutcomeUnknown);
+        assert!(
+            request_within(&listener, Duration::from_millis(80))
+                .await
+                .is_none()
+        );
+
+        let target = GoalTarget {
+            id: goal,
+            revision: held.record.revision,
+        };
+        let resume = |retry_item| GoalRequest {
+            id: CommandId::new(),
+            session_id: session.id,
+            command: if let Some(lease) = held.stopped_chat_turn {
+                GoalUserCommand::ResumeAfterChat {
+                    target,
+                    retry_item,
+                    lease,
+                }
+            } else {
+                GoalUserCommand::Resume { target, retry_item }
+            },
+        };
+        // A failure *after* recovery has to roll back both the result
+        // and the cancellation of the stopped run.
+        let invalid = client
+            .request(ClientAction::GoalCommand(Box::new(resume(Some(999)))))
+            .await;
+        assert!(matches!(invalid, Err(RuntimeError::Remote(_))));
+        assert_eq!(get_run(&mut client, stopped.id).await, stopped);
+        assert_eq!(invocations(&mut client, stopped.id).await, calls);
+        assert_eq!(view(&mut client, session.id, goal).await, held);
+
+        if matches!(scenario, GoalThenChat) {
+            let ServerResult::Branch(branch) = ask(
+                &mut client,
+                ClientAction::GetBranch {
+                    branch_id: session.active_branch,
+                },
+            )
+            .await
+            else {
+                panic!("expected chat branch")
+            };
+            let mut chat = prompt(&session, branch.context_revision);
+            let Command::BeginTurn { supersede, .. } = &mut chat.command else {
+                unreachable!()
+            };
+            *supersede = Some(stopped.lease());
+            let turn = receipt_run(&command(
+                ask(&mut client, ClientAction::StartTurn(Box::new(chat))).await,
+            ));
+            let (mut response, _) = request(&listener).await;
+            say(&mut response, "Use the revised plan.").await;
+            assert_eq!(
+                finished_run(&mut client, turn.id).await.state,
+                RunState::Completed
+            );
+            assert_eq!(
+                view(&mut client, session.id, goal).await.record,
+                held.record
+            );
+        }
+
+        let resume = resume(None);
+        assert_eq!(
+            submit(&mut client, &resume).await,
+            submit(&mut client, &resume).await
+        );
+        let (mut response, body) = request(&listener).await;
+        let calls = invocations(&mut client, stopped.id).await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            get_run(&mut client, stopped.id).await.state,
+            RunState::Cancelled
+        );
+        for call in &calls {
+            assert_eq!(call.state, ToolState::Settled);
+            assert!(call.result_node_id.is_some());
+            let result = call.outcome.as_ref().unwrap();
+            assert!(result.is_error);
+            let [ContentBlock::Text { text, .. }] = &result.content[..] else {
+                panic!("expected a tool diagnostic")
+            };
+            if call.id == lost {
+                assert_eq!(result.structured_content["outcome_unknown"], true);
+                assert!(text.contains("may have taken effect"));
+                assert!(text.contains("Inspect the current state"));
+            } else {
+                assert_eq!(text, quip_store::SUPERSEDED_CALL);
+            }
+            let saved = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|msg| msg["role"] == "tool" && msg["tool_call_id"] == call.call_id)
+                .collect::<Vec<_>>();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0]["content"].to_string().contains(text));
+        }
+        if matches!(scenario, GoalThenChat) {
+            assert!(body.to_string().contains("Use the revised plan."));
+        }
+        assert!(!fixture.cwd.join("fixture").exists());
+        assert!(!fixture.cwd.join("sibling").exists());
+        say(&mut response, &completion("Checked the state.", &[])).await;
+        await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+        daemon.stop().await;
+    }
 }
 
 pub(super) fn completion(assessment: &str, checks: &[&str]) -> String {

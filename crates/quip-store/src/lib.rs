@@ -93,7 +93,10 @@ const _: () = assert!(MAX_SEAL_PAYLOAD_BYTES <= MAX_RECORD_BYTES / 2);
 // Clients bound the pages they keep with the same value.
 pub use quip_types::MAX_PAGE_BYTES;
 
+type ExitCheck = dyn Fn(&ProcessIdentity) -> bool + Send + Sync;
+
 pub struct Store {
+    process_exited: Option<Box<ExitCheck>>,
     connection: Connection,
     path: Option<PathBuf>,
     limits: MailLimits,
@@ -113,6 +116,16 @@ pub struct CommandExecution {
 }
 
 impl Store {
+    /// Install the daemon's read-only process identity check. A stopped
+    /// tool with a recorded process cannot be retired automatically without
+    /// positive evidence that the recorded process has exited.
+    pub fn set_process_exit_check(
+        &mut self,
+        check: impl Fn(&ProcessIdentity) -> bool + Send + Sync + 'static,
+    ) {
+        self.process_exited = Some(Box::new(check));
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let existing = match fs::symlink_metadata(path) {
@@ -183,6 +196,7 @@ impl Store {
             connection,
             path: Some(path),
             limits: MailLimits::default(),
+            process_exited: None,
         })
     }
 
@@ -195,6 +209,7 @@ impl Store {
             connection,
             path: None,
             limits: MailLimits::default(),
+            process_exited: None,
         })
     }
 
@@ -226,7 +241,14 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
+        let execution = execute_command(
+            &tx,
+            self.path.as_deref(),
+            request,
+            &hash,
+            now,
+            self.process_exited.as_deref(),
+        )?;
         // Only an accepted ordinary prompt alongside a goal can create
         // two recipients. A stale request or replay needs no backup.
         if execution.disposition == CommandDisposition::Applied
@@ -320,6 +342,13 @@ impl Store {
         session(&self.connection, session_id)?;
         commands::session_has_unknown(&self.connection, session_id)
     }
+
+    /// Whether a run still has a prepared, started or uncertain tool.
+    /// Check the entire run without loading its arguments or results.
+    pub fn run_has_unsettled_tools(&self, run_id: RunId) -> Result<bool> {
+        commands::has_unsettled(&self.connection, run_id)
+    }
+
     pub fn get_tool(&self, id: ToolInvocationId) -> Result<ToolInvocation> {
         tool(&self.connection, id)
     }
@@ -886,6 +915,7 @@ fn execute_command(
     request: &CommandRequest,
     hash: &str,
     now: TimestampMs,
+    process_exited: Option<&ExitCheck>,
 ) -> Result<CommandExecution> {
     if let Some(outcome) = command_receipt(connection, request.id, hash)? {
         return Ok(CommandExecution {
@@ -895,7 +925,7 @@ fn execute_command(
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
-    let result = commands::apply_request(connection, path, &request.command, now)?;
+    let result = commands::apply_request(connection, path, &request.command, now, process_exited)?;
     let after = last_sequence(connection)?;
     if after < before
         || (after == before

@@ -6,6 +6,7 @@
 use crate::{
     compaction::{SummaryFailure, SummaryFinish, SummaryProvider, SummaryRequest, SummaryResponse},
     context::NativeProjection,
+    executor::PoolAdmission,
     untrusted::{self, DataSource, Marking, MessageOrigin, Provenance},
 };
 use quip_models::{
@@ -874,6 +875,8 @@ pub struct StoredArtifacts(pub Arc<BlobStore>);
 /// the runtime caller's responsibility; dropping preparation drops this stream.
 pub struct ProviderSummarizer<'a> {
     pub provider: &'a ModelProvider,
+    /// The reservation shared with counting and generation on managed rows.
+    pub pool: Option<&'a dyn PoolAdmission>,
     /// Whether `[security]` marks data: the summarizer's input is then
     /// wrapped by the caller and control tokens are neutralised here.
     pub marks: bool,
@@ -886,6 +889,7 @@ impl<'a> ProviderSummarizer<'a> {
     pub fn new(provider: &'a ModelProvider) -> Self {
         Self {
             provider,
+            pool: None,
             marks: false,
             control_tokens: None,
         }
@@ -900,11 +904,22 @@ impl<'a> ProviderSummarizer<'a> {
 }
 
 impl SummaryProvider for ProviderSummarizer<'_> {
+    fn summary_retry(&self) -> Option<crate::compaction::SummaryRetry> {
+        self.pool.and_then(PoolAdmission::summary_retry)
+    }
+
     async fn summarize(
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        summarize(self.provider, request, &mut None, self.control_tokens).await
+        summarize(
+            self.provider,
+            self.pool,
+            request,
+            &mut None,
+            self.control_tokens,
+        )
+        .await
     }
 }
 
@@ -914,15 +929,17 @@ impl SummaryProvider for ProviderSummarizer<'_> {
 /// manual compaction and branch summaries keep using that one.
 pub(crate) struct InTurnSummarizer<'a> {
     provider: &'a ModelProvider,
+    pool: Option<&'a dyn PoolAdmission>,
     /// The latest request's transient failure, if it had one.
     pub(crate) transient: Option<ModelError>,
     control_tokens: Option<&'static [&'static str]>,
 }
 
 impl<'a> InTurnSummarizer<'a> {
-    pub(crate) fn new(provider: &'a ModelProvider) -> Self {
+    pub(crate) fn new(provider: &'a ModelProvider, pool: Option<&'a dyn PoolAdmission>) -> Self {
         Self {
             provider,
+            pool,
             transient: None,
             control_tokens: None,
         }
@@ -936,12 +953,23 @@ impl<'a> InTurnSummarizer<'a> {
 }
 
 impl SummaryProvider for InTurnSummarizer<'_> {
+    fn summary_retry(&self) -> Option<crate::compaction::SummaryRetry> {
+        self.pool.and_then(PoolAdmission::summary_retry)
+    }
+
     async fn summarize(
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
         let mut failed = None;
-        let result = summarize(self.provider, request, &mut failed, self.control_tokens).await;
+        let result = summarize(
+            self.provider,
+            self.pool,
+            request,
+            &mut failed,
+            self.control_tokens,
+        )
+        .await;
         self.transient = failed.filter(ModelError::is_transient);
         result
     }
@@ -952,6 +980,7 @@ impl SummaryProvider for InTurnSummarizer<'_> {
 /// request, so a file cannot forge a turn of the summarizer's prompt.
 async fn summarize(
     provider: &ModelProvider,
+    pool: Option<&dyn PoolAdmission>,
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
     control_tokens: Option<&'static [&'static str]>,
@@ -975,6 +1004,7 @@ async fn summarize(
     if let Some(focus) = request.focus {
         messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
     }
+    let prompt = request.estimated_input_tokens.tokens;
     let mut request = CompletionRequest {
         messages,
         tools: Vec::new(),
@@ -987,9 +1017,28 @@ async fn summarize(
     if let Some(tokens) = control_tokens {
         neutralize_request(&mut request, tokens);
     }
-    let mut fail = |error: ModelError| {
+    if let Some(pool) = pool {
+        pool.begin(prompt, u64::from(max_output_tokens))
+            .map_err(summary_failure)?;
+    }
+    let mut fail = |mut error: ModelError| {
+        if let Some(pool) = pool {
+            crate::executor::pool_refusal(pool, &mut error);
+        }
         *failed = Some(error.clone());
-        summary_failure(error)
+        if pool.is_some()
+            && matches!(
+                error.kind,
+                ErrorKind::PoolPressure | ErrorKind::PoolExhausted
+            )
+        {
+            SummaryFailure::PoolExhausted {
+                message: error.message,
+                retry_after_ms: error.retry_after_ms,
+            }
+        } else {
+            summary_failure(error)
+        }
     };
     // A summary's events reach no one, so it leaves the provider's own
     // notices for the next turn step.
@@ -1008,6 +1057,9 @@ async fn summarize(
                 if error.kind == ErrorKind::Truncated
                     && stream.partial().finish_reason == Some(FinishReason::Length)
                 {
+                    if let Some(pool) = pool {
+                        pool.end(None);
+                    }
                     return Ok(SummaryResponse {
                         finish: SummaryFinish::Length,
                         content: Vec::new(),
@@ -1018,6 +1070,9 @@ async fn summarize(
         }
     }
     let response = stream.into_result().map_err(fail)?;
+    if let Some(pool) = pool {
+        pool.end(None);
+    }
     if !response.tool_calls.is_empty() {
         return Err(SummaryFailure::InvalidRequest(
             "summary attempted a tool call".into(),

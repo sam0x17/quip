@@ -1,3 +1,6 @@
+mod rows;
+use rows::{Row, StoreGate};
+
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, OmlxUnloader, check_python,
     config::{OmlxModel, ReviewedCode, Staging, check_capacity, maximum_instances_for_memory},
@@ -572,7 +575,7 @@ impl ManagedOmlxPlan {
             execution.provider.clone(),
             idle,
             rows.as_ref()
-                .map(|checked| (checked.rows.count, checked.hold)),
+                .map(|checked| (checked.rows, checked.hold, engine.pid())),
         )?);
         Ok((execution, engine))
     }
@@ -941,105 +944,79 @@ struct ResidencyGate {
     model: String,
     session: SessionId,
     admission: Arc<Mutex<Option<Dispatch>>>,
+    request: Mutex<(SessionId, bool, Option<crate::engine::pool::Position>)>,
     stores: Option<Arc<StoreGate>>,
 }
 
-/// A completed stream can still have a cache in oMLX's store queue.
-/// The dispatch permit returns at stream end. A second permit accounts
-/// for each occupied or storing row until its store bound expires.
-struct StoreGate {
-    permits: Arc<Semaphore>,
-    count: usize,
-    storing: AtomicUsize,
-    writer: Arc<Semaphore>,
-    hold: Duration,
-}
-
-impl StoreGate {
-    fn new((count, hold): (u8, Duration)) -> Arc<Self> {
-        Arc::new(Self {
-            count: count.into(),
-            permits: Arc::new(Semaphore::new(count.into())),
-            storing: AtomicUsize::new(0),
-            writer: Arc::new(Semaphore::new(1)),
-            hold,
-        })
-    }
-}
-
 struct Dispatch {
-    _admission: Admission,
-    store: Option<(Arc<StoreGate>, tokio::sync::OwnedSemaphorePermit)>,
+    admission: Admission,
+    engine: Option<Box<dyn Send>>,
+    row: Option<Row>,
 }
 
 struct AdmissionLease {
     dispatch: Arc<Mutex<Option<Dispatch>>>,
-    engine: Option<Box<dyn Send>>,
+    _engine: Option<Box<dyn Send>>,
 }
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
-        let Some(dispatch) = self
+        let dispatch = self
             .dispatch
             .lock()
             .expect("residency admission mutex")
-            .take()
-        else {
-            return;
-        };
-        let Some((gate, _)) = &dispatch.store else {
-            return;
-        };
-        let gate = gate.clone();
-        let engine = self.engine.take();
-        gate.storing.fetch_add(1, Ordering::Relaxed);
-        tokio::spawn(async move {
-            // oMLX stores through one writer. A burst cannot release
-            // every permit after the time needed to store just one row.
-            let _writer = gate
-                .writer
-                .acquire()
-                .await
-                .expect("store writer stays open");
-            tokio::time::sleep(gate.hold).await;
-            drop((dispatch, engine));
-            gate.storing.fetch_sub(1, Ordering::Relaxed);
-        });
+            .take();
+        if let Some(mut dispatch) = dispatch
+            && let Some(row) = dispatch.row.take()
+        {
+            row.release(dispatch);
+        }
     }
 }
 
 impl InferenceGate for ResidencyGate {
     fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
-        let lease = self.gate.acquire()?;
+        // A fixed rows launch has exactly one alias. Wait for a row
+        // without holding an engine or residency lease. Single-sequence
+        // routes retain their idle lease while queued as before.
+        let engine = self
+            .stores
+            .is_none()
+            .then(|| self.gate.acquire())
+            .transpose()?;
         Ok(Box::new(AdmissionLease {
             dispatch: self.admission.clone(),
-            engine: Some(lease),
+            _engine: engine,
         }))
+    }
+
+    fn pool(&self) -> Option<&dyn quip_agent::executor::PoolAdmission> {
+        self.stores
+            .as_ref()
+            .map(|_| self as &dyn quip_agent::executor::PoolAdmission)
     }
 
     fn check_dispatch(
         &self,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
         Box::pin(async move {
+            let (row, engine) = if let Some(gate) = &self.stores {
+                let (root, alone, position) =
+                    self.request.lock().expect("row request mutex").clone();
+                let row = gate.reserve(root, self.session, alone, position).await?;
+                (Some(row), Some(self.gate.acquire()?))
+            } else {
+                (None, None)
+            };
             let admission = self
                 .residency
                 .admit_window(&self.model, self.session, self.exclusive)
                 .await?;
-            let store = if let Some(gate) = &self.stores {
-                let permit = gate
-                    .permits
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "the Mac row gate closed")?;
-                Some((gate.clone(), permit))
-            } else {
-                None
-            };
             self.gate.check_dispatch().await?;
             let dispatch = Dispatch {
-                _admission: admission,
-                store,
+                admission,
+                engine,
+                row,
             };
             let replaced = self
                 .admission
@@ -1093,12 +1070,15 @@ impl ManagedInference {
     /// Each slot serves the catalog model its alias was staged for, with
     /// that model's output limit. With `idle`, the engine unloads a model
     /// idle that long by itself.
-    fn new(
+    pub(crate) fn new(
         admission: OmlxAdmission,
         first: OpenAiProvider,
         idle: Option<Duration>,
-        rows: Option<(u8, Duration)>,
+        rows: Option<(Rows, Duration, u32)>,
     ) -> RuntimeResult<Self> {
+        let stores = rows
+            .map(|settings| StoreGate::new(settings, admission.clone()))
+            .transpose()?;
         let mut slots = Vec::with_capacity(admission.aliases().len());
         for (slot, (alias, model)) in admission
             .aliases()
@@ -1122,8 +1102,10 @@ impl ManagedInference {
             slots.push(Slot {
                 model_id: model.clone(),
                 provider: provider.with_omlx_thinking_budget(),
-                permit: Arc::new(Semaphore::new(rows.map_or(1, |(n, _)| n.into()))),
-                stores: rows.map(StoreGate::new),
+                permit: Arc::new(Semaphore::new(
+                    rows.map_or(1, |(rows, _, _)| rows.count.into()),
+                )),
+                stores: stores.clone(),
                 gate: Arc::new(SlotGate {
                     admission: admission.clone(),
                     slot,
@@ -1196,19 +1178,67 @@ impl ManagedInference {
         Self { residency, ..self }
     }
 
+    /// Fixed rows currently require one slot serving one model.
+    pub(crate) fn observe_pool(
+        &self,
+        observer: impl Fn(crate::capacity::health::PoolEventKind) + Send + Sync + 'static,
+    ) {
+        if let [slot] = self.slots.as_ref()
+            && let Some(stores) = &slot.stores
+        {
+            stores.observe(Box::new(observer));
+        }
+    }
+
+    pub(crate) fn pool_status(&self, model: &str) -> Option<quip_types::PoolStatus> {
+        let [slot] = self.slots.as_ref() else {
+            return None;
+        };
+        if slot.model_id != model {
+            return None;
+        }
+        Some(slot.stores.as_ref()?.pool_status())
+    }
+
+    pub(crate) fn has_orphaned_rows(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.stores.as_ref().is_some_and(|gate| gate.has_orphans()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn row_writer(&self) -> Arc<Semaphore> {
+        self.slots[0]
+            .stores
+            .as_ref()
+            .expect("fixed rows")
+            .writer
+            .clone()
+    }
+
     pub(crate) fn activity(&self) -> (u64, u64) {
+        self.count_activity(false)
+    }
+
+    // A drain may release its waiters on an orphan. A graceful stop must
+    // protect the whole interval, including the handoff to the writer.
+    pub(crate) fn stop_would_interrupt(&self) -> bool {
+        self.count_activity(true) != (0, 0)
+    }
+
+    fn count_activity(&self, include_orphans: bool) -> (u64, u64) {
         self.slots.iter().fold((0, 0), |(active, queued), slot| {
             let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
-            let (active_here, storing) = match &slot.stores {
-                Some(gate) => (
-                    (gate.count - gate.permits.available_permits()) as u64,
-                    gate.storing.load(Ordering::Relaxed) as u64,
-                ),
-                None => (1 - slot.permit.available_permits() as u64, 0),
+            let (active_here, serving) = match &slot.stores {
+                Some(gate) => gate.activity(include_orphans),
+                None => {
+                    let active = 1 - slot.permit.available_permits() as u64;
+                    (active, active)
+                }
             };
             (
                 active + active_here,
-                queued + assigned.saturating_sub(active_here.saturating_sub(storing)),
+                queued + assigned.saturating_sub(serving),
             )
         })
     }
@@ -1232,23 +1262,33 @@ impl ManagedInference {
             .chain(self.slots[..start].iter())
             .filter(|slot| slot.model_id == model_id)
             .min_by_key(|slot| slot.assigned.load(Ordering::Relaxed))?;
+        if exclusive && slot.stores.is_some() {
+            // A dedicated 1M worker must have its own generation.
+            return None;
+        }
         slot.assigned.fetch_add(1, Ordering::Relaxed);
         let mut provider = slot.provider.clone().with_prompt_progress();
+        let gate = Arc::new(ResidencyGate {
+            exclusive,
+            gate: slot.gate.clone(),
+            residency: self.residency.clone(),
+            model: model_id.to_owned(),
+            session,
+            admission: Arc::default(),
+            request: Mutex::new((session, false, None)),
+            stores: slot.stores.clone(),
+        });
         if let Some(stores) = &slot.stores {
-            provider = provider.with_omlx_row_stores(stores.writer.clone(), stores.hold);
+            let dispatch = gate.clone();
+            provider =
+                provider.with_omlx_row_dispatch(stores.writer.clone(), stores.hold, move || {
+                    quip_agent::executor::PoolAdmission::dispatched(&*dispatch)
+                });
         }
         Some(ManagedRoute {
             provider,
             permit: slot.permit.clone(),
-            gate: Arc::new(ResidencyGate {
-                exclusive,
-                gate: slot.gate.clone(),
-                residency: self.residency.clone(),
-                model: model_id.to_owned(),
-                session,
-                admission: Arc::default(),
-                stores: slot.stores.clone(),
-            }),
+            gate,
             assignment: SlotAssignment(slot.assigned.clone()),
         })
     }
@@ -1258,39 +1298,24 @@ impl ManagedInference {
 mod tests {
     use super::*;
     use crate::engine::omlx::AdmissionState;
-    use std::{net::SocketAddrV4, process::Stdio, sync::atomic::AtomicBool};
+    use std::{net::SocketAddrV4, sync::atomic::AtomicBool};
+
+    #[test]
+    #[ignore = "daemon subprocess for the engine lease test"]
+    fn crash_with_engine() {
+        if std::env::var_os("QUIP_TEST_CRASH_DAEMON").is_some() {
+            crate::engine::generations::survivor::crash(engine_lease(Path::new(".")).unwrap());
+        }
+    }
 
     #[tokio::test]
-    async fn orphaned_child_keeps_the_managed_engine_lease() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("managed-omlx");
-        owned_directory(&root).unwrap();
-        let lease = engine_lease(&root).unwrap();
-        let mut child = tokio::process::Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(Stdio::from(lease.try_clone().unwrap()))
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        drop(lease);
-        assert!(matches!(
-            engine_lease(&root),
-            Err(OmlxError::PreviousEngineAlive)
-        ));
-        child.kill().await.unwrap();
-        // A parallel test may fork while the lease descriptor is open. Such
-        // a child can retain the lease until it execs and closes inherited
-        // descriptors.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            match engine_lease(&root) {
-                Ok(_) => break,
-                Err(OmlxError::PreviousEngineAlive) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("the lease stayed held after its child exited: {error}"),
-            }
-        }
+    async fn an_engine_surviving_daemon_death_holds_the_lease_and_is_never_signaled() {
+        crate::engine::generations::survivor::check(
+            "engine::omlx::managed::tests::crash_with_engine",
+            engine_lease,
+            |error| matches!(error, OmlxError::PreviousEngineAlive),
+        )
+        .await;
     }
 
     #[test]
@@ -1340,8 +1365,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_burst_keeps_storage_and_residency_while_single_requests_release_at_once() {
+    fn row_fixture() -> (OmlxAdmission, OpenAiProvider) {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),
@@ -1359,7 +1383,16 @@ mod tests {
         )
         .unwrap();
         drop(first);
-        for rows in [None, Some((4, Duration::from_millis(100)))] {
+        (admission, provider)
+    }
+
+    #[tokio::test]
+    async fn a_burst_keeps_storage_and_residency_while_single_requests_release_at_once() {
+        let (admission, provider) = row_fixture();
+        for rows in [
+            None,
+            Some((Rows::new(4, 65_536).unwrap(), Duration::from_millis(100), 1)),
+        ] {
             let routes =
                 ManagedInference::new(admission.clone(), provider.clone(), None, rows).unwrap();
             let route = || {
@@ -1367,13 +1400,18 @@ mod tests {
                     .route_model(SessionId::new(), "qwen4-abliterated")
                     .unwrap()
             };
-            let n = rows.map_or(1, |(n, _)| n);
+            let n = rows.map_or(1, |(rows, _, _)| rows.count);
             let mut live = Vec::new();
             for _ in 0..n {
                 let next = route();
                 let engine = next.gate.acquire().unwrap();
                 let slot = next.permit.clone().try_acquire_owned().unwrap();
                 next.gate.check_dispatch().await.unwrap();
+                if let Some(pool) = next.gate.pool() {
+                    pool.begin(32_768, 8_192).unwrap();
+                    pool.dispatched().unwrap();
+                    pool.end(None);
+                }
                 live.push((next, slot, engine));
             }
             let waiting = route();
@@ -1395,6 +1433,11 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            if let Some(pool) = waiting.gate.pool() {
+                pool.begin(32_768, 8_192).unwrap();
+                pool.dispatched().unwrap();
+                pool.end(None);
+            }
             drop((slot, lease, waiting));
             if rows.is_some() {
                 assert!(admission.0.transition.try_write().is_err());
@@ -1409,6 +1452,221 @@ mod tests {
             assert_eq!(routes.activity(), (0, 0));
             assert!(admission.0.transition.try_write().is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn only_overlapping_memory_refusals_on_checked_rows_are_retried_alone() {
+        use quip_models::ErrorKind;
+        use quip_types::TransientCause;
+        let (admission, provider) = row_fixture();
+        let config = (Rows::new(2, 65_536).unwrap(), Duration::from_millis(1), 1);
+        let routes =
+            ManagedInference::new(admission.clone(), provider, None, Some(config)).unwrap();
+        let session = SessionId::new();
+        let model = "qwen4-abliterated";
+        assert!(routes.route_window(session, model, true).is_none());
+        let a = routes.route_model(session, model).unwrap();
+        let b = routes.route_model(SessionId::new(), model).unwrap();
+        let lease_a = a.gate.acquire().unwrap();
+        let lease_b = b.gate.acquire().unwrap();
+        assert!(
+            admission.0.transition.try_write().is_ok(),
+            "no lease while waiting"
+        );
+        a.gate.check_dispatch().await.unwrap();
+        b.gate.check_dispatch().await.unwrap();
+        let first = a.gate.pool().unwrap();
+        let second = b.gate.pool().unwrap();
+        assert_eq!(
+            first.begin(61_440, 8_192).unwrap_err().kind,
+            ErrorKind::ContextOverflow
+        );
+        let mut memory = ModelError {
+            status: Some(507),
+            ..ModelError::transient(
+                ErrorKind::MemoryAdmission,
+                "The model was asked to unload under memory pressure.",
+                TransientCause::Memory,
+            )
+        };
+        first.begin_count();
+        first.end_count(Some(&mut memory));
+        assert_eq!(memory.kind, ErrorKind::MemoryAdmission);
+        second.begin_count();
+        first.begin(61_440, 4_096).unwrap();
+        first.dispatched().unwrap();
+        first.end(Some(&mut memory));
+        assert_eq!(
+            memory.kind,
+            ErrorKind::MemoryAdmission,
+            "a count alone cannot cause overlap"
+        );
+        let mut refused_count = memory.clone();
+        second.end_count(Some(&mut refused_count));
+        assert_eq!(refused_count.kind, ErrorKind::PoolPressure);
+        first.begin(1_024, 8_192).unwrap();
+        first.dispatched().unwrap();
+        second.begin(32_768, 8_192).unwrap();
+        second.dispatched().unwrap();
+        second.end(None);
+        first.end(Some(&mut memory));
+        assert_eq!(memory.kind, ErrorKind::PoolPressure);
+        assert_eq!(memory.transient, Some(TransientCause::Memory));
+
+        let waiting = routes.route_model(session, model).unwrap();
+        let retry = waiting.gate.pool().unwrap();
+        retry.prepare(session, true);
+        let lease = waiting.gate.acquire().unwrap();
+        let mut dispatch = waiting.gate.check_dispatch();
+        drop((lease_a, a));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut dispatch)
+                .await
+                .is_err(),
+            "exclusive work waits behind the other active row"
+        );
+        drop((lease_b, b));
+        tokio::time::timeout(Duration::from_secs(5), dispatch)
+            .await
+            .unwrap()
+            .unwrap();
+        retry.begin_count();
+        drop((lease, waiting));
+        // Cancelling a count never dispatched a stream for the final row.
+        assert!(admission.0.transition.try_write().is_ok());
+        assert_eq!(routes.activity(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_sibling_that_drained_while_waiting_for_a_store_does_not_explain_a_refusal() {
+        use quip_models::ErrorKind;
+
+        let (admission, provider) = row_fixture();
+        let rows = (Rows::new(2, 65_536).unwrap(), Duration::from_millis(1), 1);
+        let routes = ManagedInference::new(admission, provider, None, Some(rows)).unwrap();
+        let route = || {
+            routes
+                .route_model(SessionId::new(), "qwen4-abliterated")
+                .unwrap()
+        };
+        let a = route();
+        let b = route();
+        let lease_a = a.gate.acquire().unwrap();
+        let lease_b = b.gate.acquire().unwrap();
+        a.gate.check_dispatch().await.unwrap();
+        b.gate.check_dispatch().await.unwrap();
+        let first = a.gate.pool().unwrap();
+        let sibling = b.gate.pool().unwrap();
+        first.begin(1_024, 4_096).unwrap();
+        first.dispatched().unwrap();
+        first.end(None);
+        sibling.begin(1_024, 4_096).unwrap();
+        sibling.dispatched().unwrap();
+        // A second chunk is prepared but its cache write still has to run.
+        first.begin(1_024, 4_096).unwrap();
+        sibling.end(None);
+        drop((lease_b, b));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while routes.activity() != (1, 0) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        first.dispatched().unwrap();
+        let mut error = ModelError::new(ErrorKind::MemoryAdmission, "model does not fit");
+        first.end(Some(&mut error));
+        assert_eq!(error.kind, ErrorKind::MemoryAdmission);
+        drop((lease_a, a));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_queued_exclusive_row_clears_its_barrier() {
+        let (admission, provider) = row_fixture();
+        let config = (Rows::new(2, 65_536).unwrap(), Duration::from_millis(1), 1);
+        let routes =
+            ManagedInference::new(admission.clone(), provider, None, Some(config)).unwrap();
+        let route = || {
+            routes
+                .route_model(SessionId::new(), "qwen4-abliterated")
+                .unwrap()
+        };
+        let first = route();
+        let lease = first.gate.acquire().unwrap();
+        first.gate.check_dispatch().await.unwrap();
+        let waiting = route();
+        let waiter = waiting.gate.acquire().unwrap();
+        waiting.gate.pool().unwrap().prepare(SessionId::new(), true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), waiting.gate.check_dispatch())
+                .await
+                .is_err()
+        );
+        drop((waiting, waiter));
+        let next = route();
+        let other = next.gate.acquire().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), next.gate.check_dispatch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(routes.activity(), (2, 0));
+        drop((first, next, lease, other));
+        assert_eq!(routes.activity(), (0, 0));
+        assert!(admission.0.transition.try_write().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_mac_stream_keeps_the_engine_and_row_until_the_backend_is_idle() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("fixed-rows"), []).unwrap();
+        let mut engine = crate::engine::omlx::tests::start_mock(root.path())
+            .await
+            .unwrap();
+        let admission = engine.admission();
+        let first = admission.try_acquire(0).unwrap();
+        let provider = OpenAiProvider::new(
+            first.endpoint_config().unwrap(),
+            ProviderProfile::qwen_omlx(first.alias()),
+            StreamLimits::default(),
+        )
+        .unwrap();
+        drop(first);
+        let config = (
+            Rows::new(2, 65_536).unwrap(),
+            Duration::from_millis(1),
+            engine.pid(),
+        );
+        let routes =
+            ManagedInference::new(admission.clone(), provider, None, Some(config)).unwrap();
+        let route = routes
+            .route_model(SessionId::new(), "qwen4-abliterated")
+            .unwrap();
+        let lease = route.gate.acquire().unwrap();
+        route.gate.check_dispatch().await.unwrap();
+        route.gate.pool().unwrap().begin(1_024, 4_096).unwrap();
+        route.gate.pool().unwrap().dispatched().unwrap();
+        let mode = root.path().join("fixture-mode");
+        fs::write(&mode, "active").unwrap();
+        drop((route, lease));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !root.path().join("observed-active").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(routes.activity(), (1, 0));
+        assert!(admission.0.transition.try_write().is_err());
+        fs::write(&mode, "idle").unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while routes.activity() != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(admission.0.transition.try_write().is_ok());
+        engine.stop(false).await.unwrap();
     }
 
     #[test]

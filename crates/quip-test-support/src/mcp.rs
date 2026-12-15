@@ -60,6 +60,8 @@ pub enum CallBehavior {
     NonJson,
     /// A well-formed result whose text holds at least this many bytes.
     Oversized(usize),
+    /// Write the inner reply and immediately close the transport.
+    CloseAfter(Box<CallBehavior>),
     /// Send `notifications/tools/list_changed`, then behave as the inner
     /// behavior.
     NotificationThen(Box<CallBehavior>),
@@ -97,6 +99,7 @@ impl CallBehavior {
                     "result": {"content": [{"type": "text", "text": "truncated"}]},
                 })) + "exit 0\n"
             }
+            Self::CloseAfter(reply) => reply.shell(index) + "exit 0\n",
             Self::NonJson => script::print_line(script::NOT_JSON),
             Self::Oversized(bytes) => script::print_oversized(
                 r#","jsonrpc":"2.0","result":{"content":[{"type":"text","text":""#,

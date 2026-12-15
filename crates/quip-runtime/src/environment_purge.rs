@@ -363,6 +363,25 @@ fn millis(time: SystemTime) -> TimestampMs {
     })
 }
 
+/// Called under the state lock before creating a journal. An empty
+/// replacement would turn every saved snapshot into a purge candidate,
+/// even if the user intended to put the original journal back.
+pub(crate) fn check_journal_start(paths: &RuntimePaths) -> crate::Result<()> {
+    match fs::metadata(paths.database()) {
+        Ok(meta) if meta.len() > 0 => return Ok(()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    if !snapshot_names(&paths.state.join("environments"))?.is_empty() {
+        return Err(RuntimeError::State(
+            "saved environment snapshots remain but the journal is missing or empty. \
+             To protect those snapshots, restore journal.sqlite3 before starting the daemon."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The refusal of an offline purge of a bound state directory whose journal
 /// is missing or empty.
 const NO_JOURNAL: &str = "this state directory has a binding but no journal, so the snapshots \

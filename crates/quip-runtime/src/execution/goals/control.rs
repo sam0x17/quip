@@ -55,6 +55,9 @@ pub(crate) fn apply_at(
                         ));
                     }
                     retire_idle_run(tx, &record)?;
+                    // An interrupted process can still own the chat. A
+                    // replacement goal would have no way to acquire it.
+                    no_active_run(tx, session.id)?;
                     mutate(
                         tx,
                         blobs,
@@ -131,11 +134,28 @@ pub(crate) fn apply_at(
                         tx.yield_chat_turn(session.id, *lease)?;
                     }
                     if matches!(operation, GoalCommand::Resume { .. } | GoalCommand::Reopen) {
-                        if let Some(run) = tx.active_run(session.id)?
-                            && !tx.goal_owns_run(record.id, run.id)?
-                        {
+                        if let Some(run) = tx.active_run(session.id)? {
+                            if !tx.goal_owns_run(record.id, run.id)? {
+                                return Err(StoreError::Conflict(
+                                    "Finish the current chat turn before resuming the goal.".into(),
+                                ));
+                            }
+                            // The user picked this exact goal revision. Close its
+                            // interrupted tool group before the controller looks up
+                            // receipts, so no sibling call can run on the next claim.
+                            if matches!(operation, GoalCommand::Resume { .. })
+                                && goal.attempt().is_none()
+                                && tx.session_has_unknown_tool_effects(session.id)?
+                            {
+                                tx.recover_goal_turn(record.id, run.lease())?;
+                            }
+                        }
+                        // A work item only names the first unknown invocation.
+                        // Never commit a resume if another one would stop the
+                        // scheduler from acquiring the next turn.
+                        if tx.session_has_unknown_tool_effects(session.id)? {
                             return Err(StoreError::Conflict(
-                                "Finish the current chat turn before resuming the goal.".into(),
+                                "Quip could not safely recover every interrupted tool. The goal is unchanged.".into(),
                             ));
                         }
                         record = reconcile_goal(tx, blobs, record, &mut goal, now)?;
@@ -354,6 +374,11 @@ fn no_active_run(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<()
             "this chat already has an unfinished turn".into(),
         ));
     }
+    if tx.session_has_unknown_tool_effects(session)? {
+        return Err(StoreError::Conflict(
+            "Send a new message to recover the interrupted tool before starting a goal.".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -379,18 +404,18 @@ fn retire_idle_run(tx: &mut GoalTransaction<'_>, record: &GoalRecord) -> StoreRe
         if matches!(run.state, RunState::Running | RunState::Waiting) {
             return Err(StoreError::Busy("the goal turn is still executing".into()));
         }
-        close_run(tx, &run)?;
+        close_run(tx, record.id, &run)?;
     }
     Ok(())
 }
 
-pub(super) fn close_run(tx: &mut GoalTransaction<'_>, run: &Run) -> StoreResult<()> {
-    tx.execute_command(&CommandRequest::new(Command::SetRunState {
-        lease: run.lease(),
-        state: RunState::Cancelled,
-        reason: Some("goal cancelled".into()),
-    }))?;
-    Ok(())
+/// Cancellation can arrive either before the executor reports its final
+/// state or after its goal attempt settles. Preserve the missing tool result
+/// in the chat in both cases before the goal gives up the active slot.
+pub(super) fn close_run(tx: &mut GoalTransaction<'_>, id: GoalId, run: &Run) -> StoreResult<()> {
+    // If a process outlives cancellation the store leaves its stopped
+    // turn addressable. Enter can check again once the process exits.
+    tx.cancel_goal_turn(id, run.lease())
 }
 
 pub(super) fn promote(

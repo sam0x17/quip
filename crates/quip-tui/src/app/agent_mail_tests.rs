@@ -180,7 +180,7 @@ fn pending_area_shows_held_deferred_and_background_lines() {
         (
             HoldReason::UnknownEffect,
             Some("bash `cargo build`"),
-            "Held: reconcile bash `cargo build` to continue.",
+            "Held: the outcome of bash `cargo build` is unknown.",
         ),
         (
             HoldReason::Blocked {

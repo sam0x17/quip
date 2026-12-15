@@ -1301,8 +1301,19 @@ when Quip keeps the ordinary limits.
 
 After a reply, a slot may remain busy while oMLX saves its prefix
 cache. Quip estimates the wait from the probe because the backend
-does not expose queue completion. To return to automatic sizing,
-remove the plan and its copies and restart the engine. Remove these
+does not expose queue completion. If you interrupt a request, Quip
+waits for the server to report that all requests have finished before
+reusing the cancelled slot. Other replies can continue. A probe or
+graceful restart may have to wait for those replies and cache writes.
+
+When overlapping requests run out of memory, Quip can reduce the
+number running together and retry the affected request alone.
+The retry policy permits at most two such retries. A retry on the
+same engine can reuse completed summary chunks after checking that
+the conversation and settings still match.
+
+To return to automatic sizing, remove the plan and its copies and
+restart the engine. Remove these
 tables before rolling back to an older build.
 
 #### Capacity settings
@@ -1412,6 +1423,16 @@ The daemon keeps the engine's capacity health in
 with; a new receipt starts it again. It holds sizes, kinds and times only,
 never prompts or replies:
 
+- On a measured Mac plan with simultaneous requests, `pool_events`
+  records memory refusals during overlap and cancelled streams still
+  awaiting backend confirmation after ten seconds. It keeps the 16 most
+  recent events. These events do not count toward a chat's token cap.
+  Status and the terminal show the live limit on concurrent requests
+  or a wait for cancelled work. The wait clears when the engine confirms
+  it is idle. Restarting the engine clears the concurrency limit.
+  Open terminals receive these changes from the regular chat model
+  refresh. The managed model's optional `local.pool` reports
+  `waiting_for_idle` and the current `max_requests` limit, if any.
 - Capacity errors model requests meet (the memory guard's refusal, a context
   overflow such as llama.cpp's `exceed_context_size_error`, a llama.cpp
   allocation failure). Each model turn counts once, however often its retry
@@ -2271,6 +2292,13 @@ on edited settings.
 
 #### Offline recovery
 
+If saved environments remain but `journal.sqlite3` is missing or
+empty, restore the original journal from a consistent backup with the
+daemon stopped. Do this before retrying an interrupted update or
+starting an older executable. Current builds check before restarting
+a previous service. Older installers may create a blank journal and
+leave the original chat environments unreferenced.
+
 Recovery needs a separate decision with a fresh UUID. Preserve the previous
 candidate and proof. Confirm no daemon owns the journal. Choose one action
 for both review and recovery, with the previous approval ID as its argument.
@@ -3022,7 +3050,9 @@ the call still prepared; any other journal error while reading the selection
 before a call stops the turn and leaves the call prepared, to be decided again
 when the turn resumes. A selection that cannot be decoded, which a later Quip
 that added a field, or a hand edit, can leave, also makes `quip session tools`
-exit 1 for that chat and each chat below it, naming the decoding error.
+exit 1 for that chat and each chat below it. The message identifies the
+decoding error and, when the owner can be found, gives the reset command
+for that chat.
 `quip session tools CHAT_ID --reset` clears such a selection whatever its
 revision, so the chats can run again; run on a chat below it, whose own
 selection decodes, it exits 1 and names the chat to clear, as `quip: the tool
@@ -7352,7 +7382,7 @@ share one configured retry count across transient and length failures.
 
 Use `/goal resume` if a goal stops after both retries or an earlier
 build left it blocked at the output limit. The same command works after
-the daemon restarts. A tool with an unknown outcome still needs review.
+the daemon restarts.
 While the goal is running or waiting, Enter sends guidance for its
 next model request, including between attempts. Steering follows the
 chat branch. The next eligible turn takes it even if the original
@@ -7366,7 +7396,9 @@ both keys address that turn. Let the current turn finish or
 pause it before resuming the goal. If the ordinary turn is stopped,
 `/run-resume` continues that turn and `/goal resume` ends it and returns
 to the goal. With no separate turn, `/run-resume` also resumes the goal.
-A failed tool with an uncertain outcome still requires `/reconcile`.
+If you send a saved steering message verbatim while the goal is on hold,
+Quip consumes one matching plain-text entry with the new prompt. It leaves
+attachments, expanded templates, other drafts and follow-ups alone.
 
 The first successful goal creation advances the journal to schema 3 and saves
 a verified backup of the previous schema. Queuing input for a goal or
@@ -8869,9 +8901,9 @@ draft of only whitespace gives way to the queue. Each message comes back as it
 was typed, so a prompt template call stays the call, where the reference agent
 puts back the text the template expanded to. No status is shown, and the
 pending lines and their editing hint go. Once the turn has stopped, Enter
-sends the text as a new turn in place of it, as described below, unless the
-turn left a tool call unsettled. This happens only for a root chat's turn on
-the branch shown that no goal holds: a goal's turn, a sub-agent's and one on
+sends the text as a new turn in place of it, as described below. The client
+only takes the queue for an ordinary root turn on the branch shown. A goal's
+turn, a sub-agent's turn and one on
 another branch only pause, and keep their queue for when they go on, where
 Alt+Up still takes it. So does any turn in the moment after a chat is shown,
 before the client has read whether a goal holds it. When the daemon refuses
@@ -8883,11 +8915,12 @@ A daemon that stops answering gets the same take again once the client
 reconnects, so a queue it took is never lost. `quip run cancel`, another
 client's pause and a daemon stop leave the queue where it is.
 
-Enter in a chat whose turn the user paused, or a restart or an internal error
-interrupted, starts a new turn in place of that one, as a turn starts after an
-abort. The old turn ends Cancelled with the reason
-`interrupted by the user; superseded by a new turn`, in the same transaction
-that adds the new prompt, and what it committed stays in the transcript. Its
+Enter starts a new turn in place of a paused, interrupted or blocked turn
+in a saved root chat. Quip cancels the old turn in the same transaction that
+adds the new prompt. A blocked goal turn keeps its original reason so resume
+can recognize a response cutoff. Other turns record
+`interrupted by the user; superseded by a new turn`. Everything the old turn
+committed stays in the transcript. Its
 interrupted response stays there too, but is not sent to the model again. A
 tool call it never ran gets the error result
 `Not run: the turn was stopped before this call ran.`, and a call that
@@ -8896,19 +8929,31 @@ request answers every call. Shell output the open calls held back appears
 before the new prompt, and input still queued on the branch goes to the new
 turn. While the stopped turn's executor finishes, the daemon answers Busy and
 the client sends the same command again, with
-`Waiting for the paused turn to stop; your prompt is sent next…` as the
+`Waiting for the previous turn to stop. Your prompt is next…` as the
 status. Enter while the pause is still being requested keeps the draft, with
 `The turn is still pausing. Your draft is preserved.` as the status.
 
-`/run-resume` continues a stopped turn. A paused or blocked goal also
-allows ordinary chat as described above. A blocked standalone turn, a
-turn on another branch, a turn answering agent mail or one with an
-unsettled tool call cannot be replaced. A command stopped while it ran
-is such a call. Enter in a persistent root chat keeps the draft and points
-to `/reconcile` when a tool in the unfinished turn has an unknown outcome.
-Check what happened, record it with `/reconcile [tool-id] succeeded|failed`,
-then use `/run-resume` to continue. The other unfinished turns keep the draft
-with `Use /run-resume to continue the unfinished turn. Your draft is preserved.`
+If the daemon restarts during a reply, the open terminal can still show
+the last words it received. An interruption notice marks that preview as
+unsaved. Quip keeps the draft in the editor. The preview stays local to the
+terminal and never becomes input to the next request.
+
+Enter keeps a paused or blocked goal on hold. Use `/goal resume` to
+continue the goal. Either action can close an interrupted tool group.
+The journal matches the stopped turn, branch and remaining calls. It
+records missing results as errors with `outcome_unknown: true`, keeps
+the original process identity, and asks the model to inspect the current
+state before taking further action. It skips calls that never started.
+The user does not have to decide whether the action succeeded. Reopening
+a chat by itself never authorizes repeating an uncertain action.
+
+A recorded process must have exited, lost its PID to another process or
+belong to an earlier boot. While that check is inconclusive, the process
+is still running, or the call cannot be matched, Quip keeps the draft.
+Turns answering agent mail remain under the agent controller.
+`/run-resume` continues the original ordinary turn and still needs a
+known result for each started tool. If you have verified an outcome,
+`/reconcile [tool-id] succeeded|failed` records it before you resume.
 When another branch holds the unfinished turn, a prompt refused for that
 reason returns to the editor with a reminder to select that branch.
 In a sub-agent's chat, Enter sends the prompt to the agent as guidance
@@ -10569,10 +10614,9 @@ An earlier daemon could mark an exact-match failure as unknown. On
 startup, Quip checks the saved command receipt against the blocked
 run, prior lease, edit ID, argument index and exact failure reason.
 When they match and this was the only unknown call in the run,
-Quip records the failure without running the tool. Use `/run-resume`
-to continue that ordinary turn. A held goal stays on hold. A crash
-without that receipt or a failure after replacing the file still
-requires checking what happened.
+Quip records the failure without running the tool. Send a new message
+or use `/run-resume` to continue that ordinary turn. A held goal stays
+on hold. Without the receipt, Quip keeps the outcome uncertain.
 
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified
@@ -11237,7 +11281,11 @@ step, and is refused while a daemon or another Quip process holds the lock,
 when the state directory has no binding or is bound to other directories, and
 when its journal is missing or empty, as after moving `journal.sqlite3` aside
 before restoring a backup: such a purge cannot tell which snapshots chats name,
-so it exits 1 and deletes nothing until the journal is back.
+so it exits 1 and deletes nothing until the journal is back. If saved
+environment snapshots remain and the journal is missing or empty, the daemon
+also refuses to start. Restore the original journal before restarting.
+Creating a replacement would make old snapshots look unused to an online
+purge.
 `--dry-run` deletes nothing. The command prints a JSON report with the IDs of
 the snapshots deleted (or, with `--dry-run`, those that would be), the number
 of temporary files removed, and how many files were kept because a chat names
@@ -11994,7 +12042,16 @@ name check. It also runs the `quip-types` tests without fault injection and
 checks that no ordinary build enables it (see
 [Fault injection](#fault-injection)). On Linux it mounts a 64 KiB tmpfs and
 checks that writing a Claude Code or Codex session file there reports the full
-file system and leaves nothing behind (`QUIP_TEST_TINY_FS`). It fails when a
+file system and leaves nothing behind (`QUIP_TEST_TINY_FS`). A separate
+16 MiB tmpfs at `/mnt/quip-small` holds a daemon and its journal. The test
+fills the mount, checks refusal and restart behavior, frees the space and
+checks that retrying accepted commands cannot duplicate their effects.
+[The Linux check](../scripts/check-full-filesystem.sh) requires both tests
+to run. Use only disposable mounts. The daemon fixture requires a private,
+empty tmpfs owned by the non-root test user, mode 0700. The workspace
+suite skips the full-volume cases when no mounts are supplied.
+
+CI also fails when a
 Rust file in a package's `src`, `tests`, `benches` or `examples` directory is
 loaded by no target and no `mod` declaration: such a file is never compiled,
 so a merge that keeps a module's `tests.rs` but drops its `mod tests;` would

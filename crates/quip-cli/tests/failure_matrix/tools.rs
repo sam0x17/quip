@@ -102,7 +102,7 @@ pub(super) async fn completed(rpc: &mut Client, id: RunId) {
     .await;
 }
 
-async fn launch<'a>(
+pub(super) async fn launch<'a>(
     dirs: &'a RuntimeDirs,
     provider: &FakeProvider,
     fault: Option<&FaultPlan>,

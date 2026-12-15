@@ -374,6 +374,55 @@ fn insert(
     Ok(CommandResult::QueuedInput(input.id))
 }
 
+/// Older clients left steering addressed to a held goal in the queue even
+/// after ordinary chat turns. If the user submits it verbatim as a new
+/// prompt, that prompt delivers it. Retire one matching plain-text entry
+/// within BeginTurn, leaving repeats, templates and attachments intact.
+pub(super) fn consume_retyped_steering(
+    c: &Connection,
+    session: SessionId,
+    branch: BranchId,
+    message: &Message,
+    now: TimestampMs,
+) -> Result<()> {
+    let [ContentBlock::Text { text, item: None }] = message.content.as_slice() else {
+        return Ok(());
+    };
+    if !has_queued_inputs(c, branch)? {
+        return Ok(());
+    }
+    let Some(goal) = goals::active(c, session)?.filter(|goal| {
+        goal.checkpoint.attempt.is_none()
+            && matches!(
+                goal.checkpoint.status,
+                GoalStatusKind::Paused | GoalStatusKind::Blocked
+            )
+    }) else {
+        return Ok(());
+    };
+    let inputs = if schema::version(c)? >= schema::GOAL_INPUTS_SCHEMA_VERSION {
+        records(
+            c,
+            "SELECT record FROM queued_inputs
+             WHERE branch_id = ?1 AND priority = 0 AND goal_id = ?2 ORDER BY ordinal",
+            params![branch.to_string(), goal.id.to_string()],
+        )?
+    } else {
+        // The first ordinary turn may precede the ownership migration.
+        // As in goal_inputs.sql, the active goal owned this queue.
+        read(c, branch)?
+    };
+    if let Some(input) = inputs.iter().find(|input| {
+        input.kind == QueuedInputKind::Steering
+            && input.text == *text
+            && input.expanded.is_none()
+            && input.attachments.is_empty()
+    }) {
+        take_one(c, session, branch, input.id, text.len(), now)?;
+    }
+    Ok(())
+}
+
 pub(super) fn take_one(
     c: &Connection,
     session: SessionId,

@@ -1101,11 +1101,21 @@ async fn compaction_chunks_and_retries_share_the_store_queue_for_their_row() {
     use tokio::sync::Semaphore;
     let (config, server) = capturing_server(4).await;
     let writer = Arc::new(Semaphore::new(0));
-    let route = provider(config).with_omlx_row_stores(writer.clone(), Duration::from_millis(15));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sends = sent.clone();
+    let route = provider(config).with_omlx_row_dispatch(
+        writer.clone(),
+        Duration::from_millis(15),
+        move || {
+            sends.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+    );
     route.complete(request()).await.unwrap();
     // While another row owns the writer, retrying or sending the next
     // summary chunk on the same lease must not consume a second store.
-    for _ in 0..2 {
+    for dispatched in 1..=2 {
         let retry = route.clone();
         let mut pending = Box::pin(retry.complete(request()));
         assert!(
@@ -1113,6 +1123,7 @@ async fn compaction_chunks_and_retries_share_the_store_queue_for_their_row() {
                 .await
                 .is_err()
         );
+        assert_eq!(sent.load(Ordering::Relaxed), dispatched);
         let start = tokio::time::Instant::now();
         writer.add_permits(1);
         tokio::time::timeout(Duration::from_secs(3), pending)
@@ -1128,6 +1139,7 @@ async fn compaction_chunks_and_retries_share_the_store_queue_for_their_row() {
         .complete(request())
         .await
         .unwrap();
+    assert_eq!(sent.load(Ordering::Relaxed), 4);
     assert_eq!(server.await.unwrap().len(), 4);
 }
 

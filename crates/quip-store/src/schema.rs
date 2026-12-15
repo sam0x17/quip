@@ -596,6 +596,7 @@ mod tests {
         let legacy_count = (USER_SHELL_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, None, &MIGRATIONS[..legacy_count]).unwrap();
         let mut store = Store {
+            process_exited: None,
             connection,
             path: None,
             limits: Default::default(),
@@ -681,6 +682,7 @@ mod tests {
             LEGACY_RECONVERSION_SCHEMA_VERSION
         );
         let mut store = Store {
+            process_exited: None,
             connection,
             path: Some(path.clone()),
             limits: Default::default(),
@@ -806,6 +808,7 @@ mod tests {
             initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released])
                 .unwrap();
             let mut store = Store {
+                process_exited: None,
                 connection,
                 path: Some(path.clone()),
                 limits: Default::default(),
@@ -992,6 +995,7 @@ mod tests {
         let released = (AGENT_COMMS_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            process_exited: None,
             connection,
             path: Some(path.clone()),
             limits: Default::default(),
@@ -1147,6 +1151,7 @@ mod tests {
         let released = (INTERCHANGE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            process_exited: None,
             connection,
             path: Some(path.clone()),
             limits: Default::default(),
@@ -1304,6 +1309,7 @@ mod tests {
         let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            process_exited: None,
             connection,
             path: Some(path.clone()),
             limits: Default::default(),
@@ -1487,6 +1493,7 @@ mod tests {
         let released = (LEGACY_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            process_exited: None,
             connection,
             path: Some(path),
             limits: Default::default(),

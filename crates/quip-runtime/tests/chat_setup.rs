@@ -702,6 +702,7 @@ async fn without_tool_flags_an_unreadable_selection_is_named_and_the_rest_applie
         vec![
             unreadable(),
             chat(root, None),
+            unreadable(),
             Ok(ServerResult::ChatModels(state(root, 4))),
             Ok(ServerResult::ChatModels(state(root, 5))),
         ],
@@ -718,6 +719,7 @@ async fn without_tool_flags_an_unreadable_selection_is_named_and_the_rest_applie
             [
                 ClientAction::GetChatTools { .. },
                 ClientAction::GetSession { .. },
+                ClientAction::GetChatTools { .. },
                 ClientAction::GetChatModels { .. },
                 ClientAction::SetChatModels(_),
             ]
@@ -739,6 +741,7 @@ async fn without_tool_flags_an_unreadable_selection_is_named_and_the_rest_applie
             chat(child, Some(root)),
             unreadable(),
             chat(root, None),
+            unreadable(),
         ],
         async |client| {
             warnings = apply(
@@ -761,7 +764,8 @@ async fn without_tool_flags_an_unreadable_selection_is_named_and_the_rest_applie
                 ClientAction::GetSession { session_id: b },
                 ClientAction::GetChatTools { session_id: c },
                 ClientAction::GetSession { session_id: d },
-            ] if *a == child && *b == child && *c == root && *d == root
+                ClientAction::GetChatTools { session_id: e },
+            ] if *a == child && *b == child && *c == root && *d == root && *e == root
         ),
         "{seen:?}"
     );
@@ -784,6 +788,7 @@ async fn flags_that_select_every_tool_clear_an_unreadable_selection() {
         vec![
             unreadable(),
             chat(id, None),
+            unreadable(),
             tools_receipt(8, ToolFlags::default()),
         ],
         async |client| {
@@ -833,7 +838,7 @@ async fn tool_flags_on_an_unreadable_selection_name_the_chat_to_clear() {
         (
             root,
             tool_flags(Some(&["read"]), &[]),
-            vec![unreadable(), chat(root, None)],
+            vec![unreadable(), chat(root, None), unreadable()],
             root,
         ),
         (
@@ -844,21 +849,7 @@ async fn tool_flags_on_an_unreadable_selection_name_the_chat_to_clear() {
                 chat(child, Some(root)),
                 unreadable(),
                 chat(root, None),
-            ],
-            root,
-        ),
-        // The chat's own selection is readable after all: a clear under a
-        // revision no record holds conflicts, and nothing is replaced unread.
-        (
-            root,
-            ToolFlags::default(),
-            vec![
                 unreadable(),
-                chat(root, None),
-                Err(ProtocolError::new(
-                    ErrorCode::Conflict,
-                    "chat tool settings changed",
-                )),
             ],
             root,
         ),
@@ -1312,4 +1303,203 @@ async fn a_daemon_without_project_trust_has_no_notice_but_a_lost_connection_is_a
         assert!(quip_runtime::daemon_state::is_draining(&error), "{error}");
     })
     .await;
+}
+
+#[tokio::test]
+async fn inconclusive_ancestor_lookup_does_not_blame_the_childs_selection() {
+    let child = SessionId::new();
+    let parent = SessionId::new();
+    for code in [ErrorCode::Busy, ErrorCode::Internal] {
+        let seen = scripted(
+            vec![
+                unreadable(),
+                chat(child, Some(parent)),
+                Err(ProtocolError::new(code, "journal unavailable")),
+            ],
+            async |client| {
+                let error = apply(
+                    client,
+                    child,
+                    &tools_setup(Some(tool_flags(Some(&["read"]), &[]))),
+                    false,
+                    ChatOrigin::Existing,
+                )
+                .await
+                .unwrap_err();
+                let RuntimeError::Remote(error) = error else {
+                    panic!("expected remote refusal")
+                };
+                assert_eq!(error.message, "journal unavailable");
+            },
+        )
+        .await;
+        assert_eq!(seen.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_journal_error_cannot_trigger_a_reset() {
+    let child = SessionId::new();
+    for failure in [
+        ProtocolError::new(ErrorCode::Internal, "journal unavailable"),
+        ProtocolError::new(
+            ErrorCode::Internal,
+            "corrupt journal: invalid chat ancestry",
+        ),
+        ProtocolError::new(
+            ErrorCode::Busy,
+            "corrupt journal: stored record exceeds its size limit",
+        ),
+    ] {
+        let seen = scripted(vec![Err(failure.clone())], async |client| {
+            let error = apply(
+                client,
+                child,
+                &tools_setup(Some(ToolFlags::default())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, RuntimeError::Remote(reason) if reason == failure));
+        })
+        .await;
+        assert_eq!(seen.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_repaired_parent_does_not_prompt_a_reset_of_a_restrictive_child() {
+    let root = SessionId::new();
+    let child = SessionId::new();
+    for flags in [None, Some(ToolFlags::default())] {
+        let seen = scripted(
+            vec![
+                unreadable(),
+                chat(child, Some(root)),
+                saved_tools(root, 8, ToolFlags::default()),
+                saved_tools(child, 3, tool_flags(Some(&["read"]), &[])),
+            ],
+            async |client| {
+                let error = apply(
+                    client,
+                    child,
+                    &tools_setup(flags.clone()),
+                    false,
+                    ChatOrigin::Existing,
+                )
+                .await
+                .unwrap_err();
+                let RuntimeError::Remote(error) = error else {
+                    panic!("expected conflict");
+                };
+                assert_eq!(error.code, ErrorCode::Conflict);
+                assert!(!error.message.contains("--reset"));
+            },
+        )
+        .await;
+        assert!(
+            matches!(seen.last(), Some(ClientAction::GetChatTools { session_id }) if *session_id == child)
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|action| matches!(action, ClientAction::Execute(_)))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_concurrent_repair_during_reset_keeps_the_new_selection() {
+    let id = SessionId::new();
+    let seen = scripted(
+        vec![unreadable(), chat(id, None), unreadable(), conflict()],
+        async |client| {
+            let error = apply(
+                client,
+                id,
+                &tools_setup(Some(ToolFlags::default())),
+                false,
+                ChatOrigin::Existing,
+            )
+            .await
+            .unwrap_err();
+            let RuntimeError::Remote(error) = error else {
+                panic!("expected conflict");
+            };
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(!error.message.contains("--reset"));
+        },
+    )
+    .await;
+    assert_eq!(seen.len(), 4);
+    assert!(matches!(seen.last(), Some(ClientAction::Execute(_))));
+}
+
+#[tokio::test]
+async fn a_healthy_chat_has_no_unreadable_ancestor() {
+    let root = SessionId::new();
+    let child = SessionId::new();
+    for (id, replies) in [
+        (root, vec![chat(root, None)]),
+        (
+            child,
+            vec![
+                chat(child, Some(root)),
+                saved_tools(root, 8, ToolFlags::default()),
+            ],
+        ),
+    ] {
+        scripted(replies, async |client| {
+            assert_eq!(
+                chat_setup::unreadable_ancestor(client, id).await.unwrap(),
+                None
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_repaired_root_cannot_trigger_reset_advice_or_a_write() {
+    let root = SessionId::new();
+    let child = SessionId::new();
+    for id in [root, child] {
+        for flags in [None, Some(ToolFlags::default())] {
+            let mut replies = vec![unreadable()];
+            if id == child {
+                replies.extend([chat(child, Some(root)), unreadable()]);
+            }
+            replies.extend([
+                chat(root, None),
+                saved_tools(root, 8, tool_flags(Some(&["read"]), &[])),
+            ]);
+            let seen = scripted(replies, async |client| {
+                let error = apply(
+                    client,
+                    id,
+                    &tools_setup(flags.clone()),
+                    false,
+                    ChatOrigin::Existing,
+                )
+                .await
+                .unwrap_err();
+                let RuntimeError::Remote(error) = error else {
+                    panic!("expected conflict");
+                };
+                assert_eq!(error.code, ErrorCode::Conflict);
+                assert!(!error.message.contains("--reset"));
+            })
+            .await;
+            assert!(matches!(
+                seen.last(),
+                Some(ClientAction::GetChatTools { session_id }) if *session_id == root
+            ));
+            assert!(
+                !seen
+                    .iter()
+                    .any(|action| matches!(action, ClientAction::Execute(_)))
+            );
+        }
+    }
 }

@@ -364,13 +364,26 @@ impl Supervisor {
             .with_external(external);
         let system_tokens = self.config.system_tokens.clone();
         let security = self.security_sampler();
+        let retry_policy = self.retry_sampler();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
         let kind = request.span_kind();
         let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
             let mut priority = None;
+            let mut pool_retries = 0;
+            let mut pool_retry = None;
+            let mut backoff: Option<(std::time::Duration, Cancellation)> = None;
             loop {
+                // Drop the previous route, writer and row before waiting.
+                if let Some((delay, revoked)) = backoff.take() {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(summary_cancelled()),
+                        _ = revoked.cancelled() => return Err(engine_disabled()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
                 // Summaries respect the generation's and the chat's own context
                 // ceilings, like its turns.
                 let base = policy;
@@ -430,20 +443,33 @@ impl Supervisor {
                 count_options.reasoning = route.reasoning;
                 count_options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                let admission = quip_agent::executor::RouteAdmission::new(&permit, gate.as_deref());
+                let pool = admission.pool();
+                if let Some(pool) = pool {
+                    let root = journal.call(move |store| store.get_session(session).map(|session| session.root_id))
+                        .await.map_err(store_error)?;
+                    if let Some(prior) = &pool_retry {
+                        pool.prepare_retry(root, prior);
+                    } else {
+                        pool.prepare(root, false);
+                    }
+                }
                 let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                     if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
                 })?;
                 // A turn queued for the same slots counts this summary among
                 // the work ahead of it while it waits.
-                let place = quip_agent::executor::queue_place(&permit);
                 let _permit = tokio::select! {
                     biased;
                     _ = token.cancelled() => return Err(summary_cancelled()),
                     _ = revoked.cancelled() => return Err(engine_disabled()),
-                    result = permit.acquire_owned() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
+                    ticket = quip_agent::executor::wait_for_reroute(gate.as_deref()) => {
+                        priority = Some(ticket);
+                        continue;
+                    }
+                    result = admission.acquire() => result.map_err(|_| protocol(ErrorCode::Busy, "inference admission closed"))?,
                 };
-                drop(place);
-                if let Some(gate) = gate {
+                if let Some(gate) = &gate {
                     tokio::select! {
                         biased;
                         _ = token.cancelled() => return Err(summary_cancelled()),
@@ -458,6 +484,7 @@ impl Supervisor {
                 let summarization_cancel = compaction::Cancellation::default();
                 let marks = security().marks();
                 let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
+                summarizer.pool = pool;
                 let estimator = estimator
                     .as_deref()
                     .unwrap_or(LocalEstimator::for_policy(policy));
@@ -492,6 +519,21 @@ impl Supervisor {
                     _ = revoked.cancelled() => return Err(engine_disabled()),
                     result = &mut summary => result,
                 };
+                if pool.is_some()
+                    && let Err(compaction::CompactionError::Provider(
+                        compaction::SummaryFailure::PoolExhausted { message, retry_after_ms },
+                    )) = &result
+                {
+                    let Some(delay) = pool_retry_delay(retry_policy(), pool_retries, *retry_after_ms) else {
+                        return Err(protocol(ErrorCode::Busy, message.clone()));
+                    };
+                    // No result has been committed. Reload the branch
+                    // after the backoff and request a row alone.
+                    backoff = Some((delay, revoked));
+                    pool_retry = pool.map(|gate| gate.retry_position());
+                    pool_retries += 1;
+                    continue;
+                }
                 return result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
             }
         }));
@@ -510,6 +552,51 @@ impl Supervisor {
         );
         Ok(running)
     }
+}
+
+/// Manual summaries share the turn's live retry settings. A server
+/// delay beyond the policy limit is a refusal to retry early.
+fn pool_retry_delay(
+    policy: RetryPolicy,
+    used: u32,
+    retry_after_ms: Option<u64>,
+) -> Option<std::time::Duration> {
+    if used >= policy.ceiling().min(2)
+        || retry_after_ms.is_some_and(|delay| delay > policy.max_delay_ms)
+    {
+        return None;
+    }
+    Some(std::time::Duration::from_millis(
+        policy.delay_ms(used + 1, retry_after_ms),
+    ))
+}
+
+#[test]
+fn manual_pool_retry_respects_lower_limits_and_provider_backoff() {
+    use std::time::Duration;
+    let mut policy = RetryPolicy {
+        enabled: false,
+        max_retries: 1,
+        ..RetryPolicy::BASELINE
+    };
+    assert_eq!(pool_retry_delay(policy, 0, None), None);
+    policy.enabled = true;
+    assert_eq!(
+        pool_retry_delay(policy, 0, None),
+        Some(Duration::from_secs(2))
+    );
+    assert_eq!(pool_retry_delay(policy, 1, None), None);
+    policy.max_retries = 4;
+    assert_eq!(
+        pool_retry_delay(policy, 1, None),
+        Some(Duration::from_secs(4))
+    );
+    assert_eq!(
+        pool_retry_delay(policy, 1, Some(7000)),
+        Some(Duration::from_secs(7))
+    );
+    assert_eq!(pool_retry_delay(policy, 1, Some(10001)), None);
+    assert_eq!(pool_retry_delay(policy, 2, None), None);
 }
 
 fn engine_disabled() -> ProtocolError {

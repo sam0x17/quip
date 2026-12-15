@@ -1094,9 +1094,47 @@ impl App {
         {
             cwd.push_str(&format!(" • {}", session.name));
         }
+        let controls = jobs && !self.dialog_open() && self.search.is_none();
+        let chat = self.keymap.text(TuiInputSubmit);
+        let can_chat = controls
+            && !self.is_working()
+            && self
+                .session
+                .as_ref()
+                .zip(self.branch.as_ref())
+                .is_some_and(|(session, branch)| self.can_chat(session, branch));
+        if self.live_goal().is_none()
+            && let Some(run) = &self.run
+            && matches!(run.state, RunState::Interrupted | RunState::Blocked)
+        {
+            let state = if run.state == RunState::Interrupted {
+                "interrupted"
+            } else {
+                "blocked"
+            };
+            let mut hint = state.to_owned();
+            let unknown = self.visible_unknown(run.id);
+            if self.ephemeral && unknown {
+                hint.push_str(" · /new");
+            } else if !can_chat || !unknown {
+                hint.push_str(" · /run-resume");
+            }
+            if can_chat && !chat.is_empty() && !self.ephemeral {
+                hint.push_str(&format!(" · {chat} chat"));
+            }
+            let available = width.saturating_sub(hint.width() + 3);
+            cwd = if available >= 4 {
+                format!("{} • {hint}", truncate(&cwd, available, "…"))
+            } else {
+                hint
+            };
+        }
         if let Some(goal) = &self.goal {
-            let mut caption = format!("goal {}", card_status(goal));
-            if jobs && !self.dialog_open() && self.search.is_none() {
+            // Some cards include a shortcut in the reason. Only advertise
+            // resume once, alongside the other available actions.
+            let resume = " · /goal resume";
+            let mut caption = format!("goal {}", card_status(goal).trim_end_matches(resume));
+            if controls {
                 match goal.status {
                     quip_types::GoalStatusKind::Running | quip_types::GoalStatusKind::Waiting => {
                         let key = self.keymap.text(AppClear);
@@ -1107,30 +1145,25 @@ impl App {
                     quip_types::GoalStatusKind::Paused | quip_types::GoalStatusKind::Blocked
                         if !self.is_working() && self.started_goal.is_none() =>
                     {
-                        if goal.id.is_some()
-                            && self.agent.is_none()
-                            && self
-                                .session
-                                .as_ref()
-                                .is_some_and(|session| session.parent_id.is_none())
-                        {
-                            for (action, label) in [
-                                (TuiInputSubmit, "chat"),
-                                (AppMessageFollowUp, "queue for goal"),
-                            ] {
-                                let key = self.keymap.text(action);
-                                if !key.is_empty() {
-                                    caption.push_str(&format!(" · {key} {label}"));
-                                }
+                        if can_chat {
+                            if !chat.is_empty() {
+                                caption.push_str(&format!(" · {chat} chat"));
+                            }
+                            let key = self.keymap.text(AppMessageFollowUp);
+                            let queue = format!(" · {key} queue for goal");
+                            if !key.is_empty()
+                                && caption.width() + queue.width() + resume.width() <= width
+                            {
+                                caption.push_str(&queue);
                             }
                         }
-                        caption.push_str(" · /goal resume");
+                        caption.push_str(resume);
                     }
                     _ => {}
                 }
             }
             // Long project paths should not hide the goal controls.
-            if !goal.status.is_terminal() && jobs && !self.dialog_open() && self.search.is_none() {
+            if !goal.status.is_terminal() && controls {
                 let available = width.saturating_sub(caption.width() + 3);
                 cwd = if available >= 4 {
                     truncate(&cwd, available, "…")
@@ -2192,7 +2225,47 @@ mod goal_footer_tests {
             app.run = Some(running(&app));
             let line = app.footer_with_jobs(80, true)[0].to_string();
             assert!(!line.contains(&queue) && !line.contains("/goal resume"));
+            app.run.as_mut().unwrap().state = RunState::Blocked;
+            let line = app.footer_with_jobs(80, true)[0].to_string();
+            assert!(line.width() <= 80);
+            assert!(line.contains(&chat) && line.contains(&queue), "{line}");
+            assert!(line.ends_with("/goal resume"), "{line}");
+            assert!(!line.contains("/run-resume"), "{line}");
+            app.run.as_mut().unwrap().branch_id = quip_types::BranchId::new();
+            let line = app.footer_with_jobs(80, true)[0].to_string();
+            assert!(!line.contains(&chat) && !line.contains(&queue), "{line}");
         }
+    }
+
+    #[test]
+    fn a_blocked_goal_hints_once_even_with_an_older_output_limit_card() {
+        let mut app = attached();
+        app.goal = Some(GoalCard {
+            id: Some(GoalId::new()),
+            objective: "Finish the fixture".into(),
+            status: GoalStatusKind::Blocked,
+            blocked_on: Some("output limit · /goal resume".into()),
+        });
+        let mut run = running(&app);
+        run.state = RunState::Blocked;
+        app.run = Some(run);
+        let chat = format!("{} chat", app.keymap.text(TuiInputSubmit));
+        for width in [60, 80, 140] {
+            let line = app.footer_with_jobs(width, true)[0].to_string();
+            assert!(
+                line.contains("goal blocked: output limit") && line.contains(&chat),
+                "{line}"
+            );
+            assert_eq!(line.matches("/goal resume").count(), 1, "{line}");
+            assert!(line.ends_with("/goal resume"), "{line}");
+            assert!(!line.contains("/run-resume"), "{line}");
+        }
+        app.run.as_mut().unwrap().state = RunState::Running;
+        let line = app.footer_with_jobs(140, true)[0].to_string();
+        assert!(
+            !line.contains(&chat) && !line.contains("/goal resume"),
+            "{line}"
+        );
     }
 }
 

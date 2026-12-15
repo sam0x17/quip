@@ -467,6 +467,19 @@ impl Probe {
         notice.filter(|_| self.modal.is_none()).map(Said::Notice)
     }
 
+    /// Only the concurrency notice changed. Keep probe progress, the
+    /// dismissal history and any independent token cap.
+    pub(super) fn pool_notice(&mut self, notice: Option<String>) {
+        if let Some(status) = &mut self.status {
+            let health = status.health.get_or_insert_with(Default::default);
+            health.pool_notice = notice;
+            if *health == quip_types::CapacityHealth::default() {
+                status.health = None;
+            }
+            self.refresh_banner();
+        }
+    }
+
     fn refresh_banner(&mut self) {
         self.banner = None;
         self.banner_key = None;
@@ -485,6 +498,7 @@ impl Probe {
         let health = status.health.clone().unwrap_or_default();
         let notices = [
             health.cap_notice,
+            health.pool_notice,
             health.degraded,
             health.pipeline_off,
             health.suspect.filter(|_| notifies),

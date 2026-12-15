@@ -946,6 +946,157 @@ fn settle_unrun_call_is_idempotent() {
     );
 }
 
+/// A stopped root lends its run to a one-turn answer. The answer pairs a
+/// lost tool call before writing its own response and returning the run.
+#[test]
+fn a_new_prompt_reuses_only_a_verified_answer_placeholder() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, _, actor) = running(&mut fixture);
+    let lease = fixture.run(root, branch);
+    let id = ToolInvocationId::new();
+    let arguments = serde_json::json!({"command": "make build"});
+    let mut message = Message::text(Role::Assistant, "Building");
+    message
+        .content
+        .push(ContentBlock::tool_call("build", "bash", arguments.clone()));
+    for command in [
+        Command::AppendNode {
+            session_id: root,
+            branch_id: branch,
+            expected_revision: fixture.store.get_branch(branch).unwrap().context_revision,
+            id: NodeId::new(),
+            payload: NodePayload::Message(message),
+            lease: Some(lease),
+            consume_mail: None,
+        },
+        Command::PrepareTool {
+            lease,
+            id,
+            call_id: "build".into(),
+            name: "bash".into(),
+            arguments: arguments.clone(),
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool { lease, id },
+        Command::BindToolProcess {
+            lease,
+            id,
+            process: ProcessIdentity {
+                pid: 123,
+                start_identity: "then".into(),
+                boot_identity: "boot".into(),
+                process_group: None,
+            },
+        },
+        Command::RequestRunPause { lease },
+    ] {
+        fixture
+            .store
+            .execute(&CommandRequest::new(command), 8)
+            .unwrap();
+    }
+    let question = accepted(
+        fixture
+            .operation(
+                actor,
+                &send(child.id, root, MailKind::Question, None, "Still building?"),
+            )
+            .unwrap(),
+    );
+    run_state(&mut fixture, lease, RunState::Blocked);
+    let AgentClaim::Started(answer) = fixture
+        .store
+        .try_claim_agent_turn_with(root, "fixture-qwen", PausedRootMail::OneTurn, 10)
+        .unwrap()
+    else {
+        panic!("expected an answer run");
+    };
+    let lease = answer.run.lease();
+    let node_id = NodeId::new();
+    let placeholder = CommandRequest::new(Command::SettleUnrunCall {
+        lease,
+        call_id: "build".into(),
+        name: "bash".into(),
+        arguments,
+        disposition: UnrunCall::UnknownPlaceholder,
+        expected_revision: fixture.store.get_branch(branch).unwrap().context_revision,
+        node_id,
+    });
+    fixture.store.execute(&placeholder, 10).unwrap();
+    consume(&mut fixture, root, branch, lease, question.item.sequence);
+    let InputAdvance::Finished(ended) = fixture.store.advance_input(lease, true, 13).unwrap()
+    else {
+        panic!("expected the answer run to end");
+    };
+    fixture.store.settle_agent_turn(ended.id, 13).unwrap();
+    fixture.reopen();
+    let before = fixture.store.get_branch(branch).unwrap();
+    let prompt = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: root,
+        branch_id: branch,
+        expected_revision: before.context_revision,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "What changed?"),
+        supersede: Some(ended.lease()),
+    });
+    let refused = |store: &mut Store| {
+        let sequence = store.last_event_sequence().unwrap();
+        assert!(matches!(
+            store.execute(&prompt, 14),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(store.last_event_sequence().unwrap(), sequence);
+        assert_eq!(store.get_tool(id).unwrap().state, ToolState::OutcomeUnknown);
+        assert_eq!(store.get_run(ended.id).unwrap(), *ended);
+    };
+    // A placeholder does not establish that the process exited.
+    refused(&mut fixture.store);
+    fixture
+        .store
+        .set_process_exit_check(|identity| identity.pid == 123);
+
+    // Neither another node in this conversation nor a placeholder without
+    // its exact receipt authorizes retiring the invocation.
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    let point_at = |node: NodeId| {
+        db.execute(
+            "UPDATE tools SET record = json_set(record, '$.result_node_id', ?1) WHERE id = ?2",
+            [node.to_string(), id.to_string()],
+        )
+        .unwrap();
+    };
+    point_at(before.head.unwrap());
+    refused(&mut fixture.store);
+    point_at(node_id);
+    db.execute(
+        "UPDATE commands SET request_hash = 'wrong' || request_hash WHERE id = ?1",
+        [placeholder.id.to_string()],
+    )
+    .unwrap();
+    refused(&mut fixture.store);
+    db.execute(
+        "UPDATE commands SET request_hash = substr(request_hash, 6) WHERE id = ?1",
+        [placeholder.id.to_string()],
+    )
+    .unwrap();
+
+    let result = fixture.store.execute(&prompt, 15).unwrap();
+    assert_eq!(fixture.store.execute(&prompt, 16).unwrap(), result);
+    let tool = fixture.store.get_tool(id).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    assert_eq!(tool.result_node_id, Some(node_id));
+    let outcome = tool.outcome.unwrap();
+    assert!(outcome.is_error);
+    assert_eq!(outcome.structured_content["outcome_unknown"], true);
+    // Only the new user message was appended.
+    assert_eq!(
+        fixture.store.get_branch(branch).unwrap().context_revision,
+        before.context_revision + 1
+    );
+}
+
 /// The user's reconciliation tells the session quietly, once, and resumes
 /// nothing.
 #[test]

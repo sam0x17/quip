@@ -293,6 +293,27 @@ fn a_chats_tool_selection_is_shown_replaced_and_reset() {
 /// selection is readable, it names the chat to clear.
 #[test]
 fn reset_clears_a_selection_this_build_cannot_read() {
+    check_reset(
+        r#"{"revision":7,"flags":{"tools":["read"],"allow_net":true}}"#.into(),
+        "serialization error: unknown field `allow_net`, expected one of `tools`, \
+         `no_tools`, `exclude`, `no_mcp` at line 1 column 51",
+        8,
+    );
+}
+
+#[test]
+fn reset_clears_an_oversized_selection_at_revision_one() {
+    // Whitespace alone takes a readable record over the limit.
+    let record = r#"{"revision":7,"flags":{"tools":["read"]}}"#.to_owned()
+        + &" ".repeat(quip_store::MAX_RECORD_BYTES);
+    check_reset(
+        record,
+        "corrupt journal: stored record exceeds its size limit",
+        1,
+    );
+}
+
+fn check_reset(record: String, problem: &str, revision: Revision) {
     let fixture = Fixture::new();
     let _daemon = fixture.daemon();
     let root = fixture.create(None);
@@ -303,23 +324,26 @@ fn reset_clears_a_selection_this_build_cannot_read() {
         .unwrap()
         .execute(
             "UPDATE chat_tool_flags SET record = ?2 WHERE session_id = ?1",
-            [
-                root.id.to_string(),
-                r#"{"revision":7,"flags":{"tools":["read"],"allow_net":true}}"#.into(),
-            ],
+            [root.id.to_string(), record],
         )
         .unwrap();
-    let problem = "serialization error: unknown field `allow_net`, expected one of `tools`, \
-                   `no_tools`, `exclude`, `no_mcp` at line 1 column 51";
     for (id, options) in [
         (root.id, &[][..]),
         (child.id, &[]),
         (root.id, &["--tools", "bash"]),
     ] {
+        let owner = if id == root.id {
+            "this chat's tool selection".to_owned()
+        } else {
+            format!("the tool selection of chat {}, above this one,", root.id)
+        };
         refused(
             &fixture.tools(id, options),
             1,
-            &format!("quip: {problem}\n"),
+            &format!(
+                "quip: {owner} cannot be read: {problem}. Clear it with quip session tools {} --reset.\n",
+                root.id
+            ),
         );
     }
     refused(
@@ -332,10 +356,26 @@ fn reset_clears_a_selection_this_build_cannot_read() {
         ),
     );
 
+    let archive = fixture.quip(&["session", "archive", &root.id.to_string()]);
+    assert!(archive.status.success(), "{archive:?}");
+    for id in [root.id, child.id] {
+        refused(
+            &fixture.tools(id, &[]),
+            1,
+            &format!(
+                "quip: the tool selection of archived chat {root} cannot be read: {problem}. \
+                 Restore it with quip session unarchive {root} before running quip session tools {root} --reset.\n",
+                root = root.id
+            ),
+        );
+    }
+    let restore = fixture.quip(&["session", "unarchive", &root.id.to_string()]);
+    assert!(restore.status.success(), "{restore:?}");
+
     assert_eq!(
         fixture.set(root.id, &["--reset"]),
         ToolFlagRecord {
-            revision: 8,
+            revision,
             flags: ToolFlags::default(),
         }
     );
@@ -601,4 +641,70 @@ fn a_chat_the_journal_does_not_know_is_bound_and_read_again() {
         client.join().unwrap()
     });
     refused(&output, 7, &format!("quip: session {id} was not found\n"));
+}
+
+#[test]
+fn a_repaired_parent_does_not_reset_the_child_from_the_cli() {
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.path("state").join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let root = SessionId::new();
+    let child = SessionId::new();
+    let mut session = chat(child);
+    session.parent_id = Some(root);
+    session.root_id = root;
+
+    for options in [&[][..], &["--reset"]] {
+        let output = thread::scope(|scope| {
+            let client = scope.spawn(|| fixture.tools(child, options));
+            let mut stream = accept(&listener);
+            let request = read_request(&mut stream);
+            assert!(
+                matches!(request.action, ClientAction::GetChatTools {session_id} if session_id == child)
+            );
+            answer(
+                &mut stream,
+                &request,
+                Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "serialization error: old flags",
+                )),
+            );
+            let request = read_request(&mut stream);
+            assert!(
+                matches!(request.action, ClientAction::GetSession {session_id} if session_id == child)
+            );
+            answer(
+                &mut stream,
+                &request,
+                Ok(ServerResult::Session(session.clone())),
+            );
+            for id in [root, child] {
+                let request = read_request(&mut stream);
+                assert!(
+                    matches!(request.action, ClientAction::GetChatTools {session_id} if session_id == id)
+                );
+                let mut record = ToolFlagRecord::default();
+                if id == child {
+                    record.flags.no_mcp = true;
+                }
+                answer(
+                    &mut stream,
+                    &request,
+                    Ok(ServerResult::ChatTools(ChatToolsState {
+                        session_id: id,
+                        record,
+                        ancestors: if id == child { vec![None] } else { Vec::new() },
+                    })),
+                );
+            }
+            drop(stream);
+            client.join().unwrap()
+        });
+        refused(
+            &output,
+            3,
+            "quip: the tool selection changed during lookup. Retry to see the current selection.\n",
+        );
+    }
 }

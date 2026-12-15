@@ -755,3 +755,258 @@ fn stale_goal_guidance_neither_spills_into_another_turn_nor_makes_a_backup() {
     );
     assert_eq!(before(), backups);
 }
+
+#[test]
+fn retyping_held_goal_steering_after_reopen_delivers_the_prompt_once() {
+    let mut fixture = Fixture::new();
+    let session_id = fixture.session;
+    let branch_id = fixture.branch;
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let attempt = fixture.claim(goal.clone(), 3);
+    let text = "Add a chart.";
+    let queued = QueuedInput {
+        id: NodeId::new(),
+        kind: QueuedInputKind::Steering,
+        text: text.into(),
+        expanded: None,
+        attachments: Vec::new(),
+    };
+    let enqueue = |input| {
+        CommandRequest::new(Command::QueueInput {
+            session_id,
+            branch_id,
+            lease: attempt.lease,
+            input,
+        })
+    };
+    fixture.store.execute(&enqueue(queued.clone()), 4).unwrap();
+    let later = NodeId::new();
+    fixture
+        .store
+        .execute(
+            &enqueue(QueuedInput {
+                id: later,
+                kind: QueuedInputKind::FollowUp,
+                ..queued.clone()
+            }),
+            4,
+        )
+        .unwrap();
+    let held = checkpoint(&fixture.blobs, 3, GoalStatusKind::Blocked, None, None);
+    let event = detail(&fixture.blobs, "blocked");
+    fixture
+        .operation(5, |tx| {
+            tx.execute_command(&CommandRequest::new(Command::SetRunState {
+                lease: attempt.lease,
+                state: RunState::Blocked,
+                reason: Some("output limit".into()),
+            }))?;
+            tx.checkpoint_goal(goal.id, 2, held.clone(), event)?;
+            Ok(())
+        })
+        .unwrap();
+    fixture.reopen();
+    let prompt = Message::text(Role::User, text);
+    let supersede = Some(fixture.store.get_run(attempt.lease.run_id).unwrap().lease());
+    let request = |expected_revision| {
+        CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id,
+            branch_id,
+            expected_revision,
+            user_node_id: NodeId::new(),
+            message: prompt.clone(),
+            supersede,
+        })
+    };
+    let pending = |store: &Store| store.queued_inputs(session_id, branch_id).unwrap();
+    assert!(matches!(
+        fixture.store.execute(&request(0), 6),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(pending(&fixture.store)[0].id, Some(queued.id));
+    let accepted = request(1);
+    let receipt = fixture.store.execute(&accepted, 7).unwrap();
+    fixture.reopen();
+    assert_eq!(fixture.store.execute(&accepted, 8).unwrap(), receipt);
+    let remaining = pending(&fixture.store);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, Some(later));
+    assert_eq!(remaining[0].goal_id, Some(goal.id));
+    assert_eq!(fixture.store.get_goal(goal.id).unwrap().checkpoint, held);
+    let events = fixture
+        .store
+        .read_events(receipt.first_event - 1, 100)
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|item| matches!(item.event, Event::InputQueueChanged { .. })
+                && item.sequence <= receipt.last_event)
+            .count(),
+        1
+    );
+    let CommandResult::Run(run) = receipt.result else {
+        panic!("missing run")
+    };
+    assert!(matches!(
+        fixture.store.advance_input(run.lease(), false, 9).unwrap(),
+        quip_store::InputAdvance::Empty
+    ));
+    let history = fixture.store.read_branch(branch_id, None, 100).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].payload, NodePayload::Message(prompt));
+}
+
+#[test]
+fn retyping_steering_preserves_other_drafts_and_intentional_repeats() {
+    let mut fixture = Fixture::new();
+    let session_id = fixture.session;
+    let branch_id = fixture.branch;
+    let goal = fixture.create_goal(GoalSlot::Active, 2);
+    let text = "Review chart.png";
+    let plain = || QueuedInput {
+        id: NodeId::new(),
+        kind: QueuedInputKind::Steering,
+        text: text.into(),
+        expanded: None,
+        attachments: Vec::new(),
+    };
+    let inputs = [
+        QueuedInput {
+            text: format!("{text} "),
+            ..plain()
+        },
+        QueuedInput {
+            expanded: Some("Another instruction".into()),
+            ..plain()
+        },
+        QueuedInput {
+            attachments: vec![InputAttachment {
+                label: "chart.png".into(),
+                source: blob(&fixture.blobs, b"chart", "image/png"),
+            }],
+            ..plain()
+        },
+        plain(),
+        plain(),
+    ];
+    for input in &inputs {
+        fixture
+            .store
+            .execute(
+                &CommandRequest::new(Command::QueueGoalInput {
+                    goal_id: goal.id,
+                    session_id,
+                    branch_id,
+                    input: input.clone(),
+                }),
+                3,
+            )
+            .unwrap();
+    }
+    let held = checkpoint(&fixture.blobs, 2, GoalStatusKind::Paused, None, None);
+    let event = detail(&fixture.blobs, "pause");
+    fixture
+        .operation(4, |tx| {
+            tx.checkpoint_goal(goal.id, 1, held, event)?;
+            Ok(())
+        })
+        .unwrap();
+    let prompt = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id,
+        branch_id,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, text),
+        supersede: None,
+    });
+    let receipt = fixture.store.execute(&prompt, 5).unwrap();
+    assert_eq!(fixture.store.execute(&prompt, 6).unwrap(), receipt);
+    let pending: Vec<_> = fixture
+        .store
+        .queued_inputs(session_id, branch_id)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id.unwrap())
+        .collect();
+    assert_eq!(
+        pending,
+        [inputs[0].id, inputs[1].id, inputs[2].id, inputs[4].id]
+    );
+}
+
+#[test]
+fn a_prompt_after_legacy_goal_cancellation_preserves_the_unknown_result() {
+    let mut f = Fixture::new();
+    let goal = f.create_goal(GoalSlot::Active, 2);
+    let lease = f.claim(goal.clone(), 3).lease;
+    let id = ToolInvocationId::new();
+    let arguments = serde_json::json!({"path":"target","content":"change"});
+    let mut group = Message::text(Role::Assistant, "Updating");
+    group
+        .content
+        .push(ContentBlock::tool_call("call", "write", arguments.clone()));
+    for command in [
+        Command::AppendNode {
+            session_id: f.session,
+            branch_id: f.branch,
+            expected_revision: 1,
+            id: NodeId::new(),
+            payload: NodePayload::Message(group),
+            lease: Some(lease),
+            consume_mail: None,
+        },
+        Command::PrepareTool {
+            lease,
+            id,
+            call_id: "call".into(),
+            name: "write".into(),
+            arguments,
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool { lease, id },
+        Command::SetRunState {
+            lease,
+            state: RunState::Cancelled,
+            reason: Some("goal cancelled".into()),
+        },
+    ] {
+        f.store.execute(&CommandRequest::new(command), 4).unwrap();
+    }
+    let state = checkpoint(&f.blobs, 3, GoalStatusKind::Cancelled, None, None);
+    let event = detail(&f.blobs, "legacy cancel");
+    f.operation(5, |tx| {
+        tx.checkpoint_goal(goal.id, 2, state, event)?;
+        Ok(())
+    })
+    .unwrap();
+    f.reopen();
+    assert!(f.store.session_has_unknown_tool_effects(f.session).unwrap());
+    let (mut prompt, _) = begin(f.session, f.branch);
+    assert!(matches!(
+        f.store.execute(&prompt, 6),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(f.store.session_has_unknown_tool_effects(f.session).unwrap());
+    if let Command::BeginTurn {
+        expected_revision, ..
+    } = &mut prompt.command
+    {
+        *expected_revision = f.store.get_branch(f.branch).unwrap().context_revision;
+    }
+    let receipt = f.store.execute(&prompt, 7).unwrap();
+    assert_eq!(receipt, f.store.execute(&prompt, 8).unwrap());
+    let call = f.store.get_tool(id).unwrap();
+    assert!(call.result_node_id.is_some());
+    assert_eq!(
+        call.outcome.unwrap().structured_content["outcome_unknown"],
+        true
+    );
+    assert_eq!(f.store.get_goal(goal.id).unwrap().slot, GoalSlot::History);
+    assert_eq!(
+        f.store.get_run(lease.run_id).unwrap().state,
+        RunState::Cancelled
+    );
+}

@@ -641,3 +641,264 @@ async fn mixed_arrivals_counts_cancellations_and_completions_never_leak_or_overb
         assert_eq!(ledger.activity(), Activity::default());
     }
 }
+
+#[tokio::test]
+async fn a_shared_row_restarts_overlap_tracking_for_each_stream() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    let mut b = ledger.acquire(request(65_536)).await.unwrap();
+    a.dispatched();
+    assert!(
+        !a.stream_ended(false),
+        "a reserved sibling is not generating"
+    );
+    b.dispatched();
+    a.dispatched();
+    assert!(a.stream_ended(false));
+    assert!(
+        b.stream_ended(false),
+        "the earlier completion is remembered"
+    );
+    b.dispatched();
+    assert!(
+        b.stream_ended(false),
+        "the earlier summary still owes a store"
+    );
+    assert_eq!(ledger.activity().in_flight, 2);
+    a.writing();
+    b.dispatched();
+    assert!(b.stream_ended(false), "storing rows still occupy memory");
+    assert_eq!(ledger.activity().storing, 1);
+    drop(a);
+    b.dispatched();
+    assert!(!b.stream_ended(false), "a row cannot overlap its own store");
+    drop(b);
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn pooled_counts_observe_siblings_without_causing_overlap_or_drain() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    let mut b = ledger.acquire(request(65_536)).await.unwrap();
+    a.begin_count();
+    b.begin_count();
+    assert!(!b.end_count(true), "counts do not pressure one another");
+    assert_eq!(ledger.lock().row_cap, None);
+    b.dispatched();
+    assert!(!b.stream_ended(false), "a count cannot pressure a stream");
+    b.writing();
+    drop(b);
+    assert!(a.end_count(true), "the sibling finished during the count");
+    assert_eq!(ledger.lock().row_cap, Some(1));
+    a.begin_count();
+    assert!(!a.end_count(true), "a fresh count forgets earlier overlap");
+    a.begin_count();
+    drop(a);
+    assert_eq!(ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
+async fn pooled_counts_and_generations_see_a_pending_sibling_store() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    let mut b = ledger.acquire(request(65_536)).await.unwrap();
+    a.dispatched();
+    assert!(!a.stream_ended(false));
+    a.begin_count();
+    b.begin_count();
+    assert!(
+        !a.end_count(true),
+        "the earlier store belongs to the caller"
+    );
+    assert!(b.end_count(false), "a sibling still owes its writer hold");
+    b.dispatched();
+    assert!(b.stream_ended(true));
+    assert_eq!(ledger.lock().row_cap, Some(1));
+    a.begin_count();
+    a.writing();
+    assert_eq!(
+        ledger.activity().storing,
+        1,
+        "cancelling a count preserves the earlier store"
+    );
+    drop((a, b));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn a_cancelled_stream_keeps_its_row_through_a_long_serial_store() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    a.dispatched();
+    let drain = a.abandon();
+    assert_eq!(ledger.activity().draining, 1);
+    let mut next = Box::pin(ledger.acquire(Request {
+        exclusive: true,
+        ..request(65_536)
+    }));
+    assert!(poll(&mut next).is_pending());
+    ledger.drain_writing(drain);
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    assert_eq!(ledger.activity().storing, 1);
+    assert!(!ledger.activity().drained());
+    assert!(poll(&mut next).is_pending());
+    ledger.confirm_idle(drain);
+    drop(granted(&mut next));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn an_idle_orphan_finishes_its_write_before_exclusive_work() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut active = ledger.acquire(request(65_536)).await.unwrap();
+    active.dispatched();
+    let drain = active.abandon();
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    assert_eq!(ledger.activity().orphaned, 1);
+    ledger.drain_writing(drain);
+    assert_eq!(ledger.activity().orphaned, 0);
+    assert_eq!(ledger.activity().storing, 1);
+    let mut waiter = Box::pin(ledger.acquire(Request {
+        exclusive: true,
+        ..request(65_536)
+    }));
+    assert!(poll(&mut waiter).is_pending());
+    ledger.confirm_idle(drain);
+    drop(granted(&mut waiter));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn reported_positions_exclude_live_rows_and_earlier_cancelled_work() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let ledger = llama(2, 100);
+    let active = ledger.acquire(request(100)).await.unwrap();
+    let mut waiting = Box::pin(ledger.acquire(request(100)));
+    assert!(poll(&mut waiting).is_pending());
+    let position = AtomicU32::new(99);
+    let report = |ahead| position.store(ahead, Ordering::Relaxed);
+    let mut next = Box::pin(ledger.acquire_reporting(request(100), Some(&report)));
+    assert!(poll(&mut next).is_pending());
+    assert_eq!(position.load(Ordering::Relaxed), 1);
+    drop((waiting, next));
+    let mut replacement = Box::pin(ledger.acquire_reporting(request(100), Some(&report)));
+    assert!(poll(&mut replacement).is_pending());
+    assert_eq!(position.load(Ordering::Relaxed), 0);
+    drop(active);
+    drop(granted(&mut replacement));
+    assert_eq!(ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
+async fn repeated_pressure_limits_only_new_grants_and_abandoned_streams_cannot_lower_the_cap() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(4)],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    let mut b = ledger.acquire(request(65_536)).await.unwrap();
+    let mut c = ledger.acquire(request(65_536)).await.unwrap();
+    a.dispatched();
+    b.dispatched();
+    c.dispatched();
+    let drain = c.abandon();
+    assert!(a.stream_ended(true));
+    assert_eq!(ledger.lock().row_cap, None);
+    ledger.confirm_idle(drain);
+    a.dispatched();
+    assert!(a.stream_ended(true));
+    assert_eq!(ledger.lock().row_cap, Some(3));
+    assert!(b.stream_ended(true));
+    assert_eq!(ledger.lock().row_cap, Some(1));
+    let mut next = Box::pin(ledger.acquire(request(65_536)));
+    drop(a);
+    assert!(poll(&mut next).is_pending());
+    drop(b);
+    drop(granted(&mut next));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn a_retry_can_return_before_a_younger_root_without_reusing_its_store_identity() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let initial = request(65_536);
+    let mut first = ledger.acquire(initial).await.unwrap();
+    let second = ledger.acquire(request(65_536)).await.unwrap();
+    let mut younger = Box::pin(ledger.acquire(request(65_536)));
+    assert!(poll(&mut younger).is_pending());
+    let position = first.position();
+    first.dispatched();
+    first.stream_ended(true);
+    first.writing();
+    let mut retry = Box::pin(ledger.acquire_at(
+        Request {
+            exclusive: true,
+            ..initial
+        },
+        Some(position.clone()),
+        None,
+    ));
+    assert!(poll(&mut retry).is_pending());
+    drop(first);
+    assert!(poll(&mut younger).is_pending());
+    drop(second);
+    let current = granted(&mut retry);
+    assert_eq!(current.order.rank, position.order.rank);
+    assert_eq!(current.order.since, position.order.since);
+    assert_ne!(current.order.ticket, position.order.ticket);
+    drop(current);
+    drop(granted(&mut younger));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn a_queue_position_cannot_move_to_another_chat_or_generation() {
+    let ledger = llama(2, 100);
+    let initial = request(100);
+    let first = ledger.acquire(initial).await.unwrap();
+    let position = first.position();
+    drop(first);
+    let next = llama(2, 100);
+    drop(next.acquire(initial).await.unwrap());
+    for (target, current) in [(&ledger, request(100)), (&next, initial)] {
+        let held = target
+            .acquire_at(
+                Request {
+                    exclusive: true,
+                    ..current
+                },
+                Some(position.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(held.order.rank, position.order.rank);
+        assert_eq!(held.order.rank, held.order.ticket);
+    }
+}

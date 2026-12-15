@@ -56,9 +56,18 @@ impl Supervisor {
 
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {
         let limits = self.config.mail_limits;
+        let inspector = self.config.process_inspector.clone();
         self.journal
             .call(move |store| {
                 store.set_mail_limits(limits);
+                store.set_process_exit_check(move |identity| {
+                    matches!(
+                        inspector.liveness(identity),
+                        process::Liveness::Exited
+                            | process::Liveness::Reused
+                            | process::Liveness::Rebooted
+                    )
+                });
                 Ok(())
             })
             .await

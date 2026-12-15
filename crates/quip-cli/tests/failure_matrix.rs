@@ -14,16 +14,22 @@ mod agents;
 mod binding;
 #[path = "failure_matrix/compaction.rs"]
 mod compaction;
+#[path = "failure_matrix/environment.rs"]
+mod environment;
 #[path = "failure_matrix/journal.rs"]
 mod journal;
 #[path = "failure_matrix/mail.rs"]
 mod mail;
 #[path = "failure_matrix/recovery.rs"]
 mod recovery;
+#[path = "failure_matrix/secrets.rs"]
+mod secrets;
 #[path = "failure_matrix/settings.rs"]
 mod settings;
 #[path = "failure_matrix/storage.rs"]
 mod storage;
+#[path = "failure_matrix/terminal.rs"]
+mod terminal;
 #[path = "failure_matrix/tools.rs"]
 mod tools;
 

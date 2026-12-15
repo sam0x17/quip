@@ -5636,6 +5636,48 @@ async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
     .unwrap();
 }
 
+/// Ordinary model reads must pick up and clear pool notices even if
+/// the chat stays open. Neither an extra capacity probe read nor a
+/// picker update is needed when the pool alone changes.
+#[tokio::test]
+async fn model_refresh_tracks_shared_pool_notices_without_extra_requests() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let id = SessionId::new();
+        let mut initial = launch_chat_models(id, 1);
+        initial.models[0].local = Some(LocalModelInfo::default());
+        let mut worker = worker(paths);
+        worker.chat_model_state = Some(Box::new(initial.clone()));
+        let (updates, mut received) = mpsc::channel(8);
+        worker.updates = updates;
+        let active = PoolStatus { waiting_for_idle: false, max_requests: Some(1) };
+        let waiting = PoolStatus { waiting_for_idle: true, ..active };
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for pool in [Some(active), Some(active), Some(waiting), Some(active), None] {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(request.action, ClientAction::GetChatModels { session_id } if session_id == id));
+                let mut state = initial.clone();
+                state.models[0].local.as_mut().unwrap().pool = pool;
+                reply(&mut stream, &request, ServerResult::ChatModels(state)).await;
+            }
+        });
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.capacity.generation = Some("same daemon".into());
+        worker.capacity.asked = true;
+        for event in [Some(active.notice()), None, Some(waiting.notice()), Some(active.notice()), Some(None)] {
+            worker.chat_models(id, None, true).await;
+            worker.poll_capacity().await;
+            if let Some(expected) = event {
+                assert!(matches!(received.try_recv().unwrap(), Update::PoolNotice(notice) if notice == expected));
+            }
+            assert!(received.try_recv().is_err());
+        }
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
 /// A background read, a daemon that keeps refusing it and a new
 /// connection: each answer, a refusal too, counts toward the poll
 /// interval, the updates say the user did not ask, and a new connection,

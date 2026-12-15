@@ -9,6 +9,10 @@ use quip_runtime::{
     CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
     settings::{ExtensionSettings, McpServerSettings},
 };
+use quip_test_support::{
+    extension::{ExtensionScript, InvokeBehavior},
+    script,
+};
 
 pub(super) const NO_SHELL: AgentPermissions = AgentPermissions {
     shell: false,
@@ -582,24 +586,6 @@ while IFS= read -r line; do
 done
 "#;
 
-/// An extension with one tool that speaks just enough of the wire format
-/// and writes its PID to `extension-pid`.
-const EXTENSION: &str = r#"
-echo $$ > extension-pid
-while IFS= read -r line; do
-    field=${line#*\"id\":}
-    id=${field%%[!0-9]*}
-    case "$line" in
-      *'"type":"hello"'*)
-        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
-      *'"type":"describe"'*)
-        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"echo","description":"Echo","parameters":{"type":"object"}}],"commands":[]}}\n' "$id";;
-      *'"type":"shutdown"'*)
-        exit 0;;
-    esac
-done
-"#;
-
 /// Configures the `notes` MCP server and the `fake` extension, both
 /// disabled, as `/settings` leaves them until the user turns them on.
 pub(super) fn configure_external_tools(fixture: &Fixture, store: &SettingsStore) {
@@ -616,8 +602,15 @@ pub(super) fn configure_external_tools(fixture: &Fixture, store: &SettingsStore)
             connection_scope: Default::default(),
         },
     );
-    let mut extension = ExtensionSettings::new("/bin/sh");
-    extension.args = vec!["-c".into(), EXTENSION.into()];
+    // This fixture advertises the tool but never answers an invocation.
+    let (command, args) = ExtensionScript::new("fake")
+        .tool("echo", json!({"type": "object"}))
+        .on_invoke("echo", InvokeBehavior::Hang)
+        .without_cancellation()
+        .pid_file("extension-pid")
+        .command();
+    let mut extension = ExtensionSettings::new(command);
+    extension.args = args;
     settings.extensions.insert("fake", extension);
     store.update(&snapshot.stamp, settings).unwrap();
 }
@@ -639,9 +632,11 @@ pub(super) fn switch_external_tools(store: &SettingsStore, mcp: bool, extension:
 /// Whether the process whose PID the fixture wrote to `file` still runs.
 /// The shell's own `kill` asks, since not every system has `/bin/kill`.
 fn running(fixture: &Fixture, file: &str) -> bool {
-    let pid = fs::read_to_string(fixture.cwd.join(file)).unwrap();
+    let pids = script::pids(&fixture.cwd.join(file));
+    assert_eq!(pids.len(), 1, "expected one process start in {file}");
     std::process::Command::new("/bin/sh")
-        .args(["-c", "kill -0 \"$1\"", "sh", pid.trim()])
+        .args(["-c", "kill -0 \"$1\"", "sh"])
+        .arg(pids[0].to_string())
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap()

@@ -10,7 +10,10 @@ use crate::{
         records::{read_record, write_record},
         short_digest,
     },
-    engine::{omlx::capacity_preset_digest, pool::MacCopy},
+    engine::{
+        omlx::capacity_preset_digest,
+        pool::{MacCopy, Plan},
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::Duration};
@@ -41,10 +44,10 @@ impl Rows {
         Ok(Self { count, window })
     }
 
-    pub(crate) fn fits(self, tokens: u64) -> bool {
+    fn copy(self) -> MacCopy {
         // Price the old half-rung and the fixed cost of every live row
         // using the same conservative oQ8e costs as the evaluator.
-        let copy = MacCopy {
+        MacCopy {
             sequences: self.count.into(),
             window: self.window,
             weights: 0,
@@ -53,7 +56,23 @@ impl Rows {
             bytes_per_row: 66_165_146,
             store_fixed: Duration::ZERO,
             store_per_token: Duration::ZERO,
-        };
+        }
+    }
+
+    /// The receipt already checked this exact fixed layout. Give the
+    /// ledger only that much context memory, never the single-chat
+    /// receipt's remaining headroom. The shared writer owns the hold.
+    pub(crate) fn pool(self) -> Plan {
+        let copy = self.copy();
+        let bytes = copy.charge(copy.sequences, copy.window, true);
+        Plan::Mac {
+            bytes: u64::try_from(bytes).expect("bounded Mac rows"),
+            copies: vec![copy],
+        }
+    }
+
+    pub(crate) fn fits(self, tokens: u64) -> bool {
+        let copy = self.copy();
         let usable = tokens.saturating_sub(1024 + tokens.div_ceil(50));
         copy.charge(copy.sequences, self.window, true)
             <= u128::from(usable) * u128::from(copy.bytes_per_token)

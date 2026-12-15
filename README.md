@@ -151,6 +151,8 @@ Press **Ctrl+C** in the chat to pause a running goal and keep your draft and que
 
 You can keep chatting while a goal is paused or blocked. Pending steering goes to the next turn that can take it in this chat. When you resume the goal, it sees the conversation since it stopped.
 
+If Quip lost a tool result, send a message with **Enter** or use `/goal resume`. Quip tells the model to check what happened before trying the action again. It skips any remaining calls in the interrupted group. If a recorded process may still be running, Quip keeps your draft so you can try again after it stops.
+
 Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal cancel` to control the goal, and `/goal queue <objective>` to line up another one. See `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
 
 Use `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.

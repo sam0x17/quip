@@ -34,11 +34,23 @@ use super::{TuiError, Worker};
 use quip_runtime::RuntimeError;
 use quip_runtime::chat_setup::{self, ChatOrigin, PreparedSetup};
 use quip_types::{Session, SessionId, ToolFlags};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 /// Applying the flags reads and writes the chat's tool selection and
 /// models, rereading and retrying each once after another client's change.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A refusal can last until the saved selection is repaired elsewhere.
+/// Delay only this chat's next bind, keeping the worker free for input.
+#[derive(Debug)]
+struct ToolRetry {
+    id: SessionId,
+    delay: Duration,
+    due: Instant,
+}
 
 /// The flags and the chat they apply to next. The default applies them to
 /// no chat.
@@ -66,6 +78,10 @@ pub(super) struct ChatFlags {
     /// launch chat: while the launch's own step runs, and after it when that
     /// step showed the startup picker, whose choice is the launch chat.
     choice_is_launch: bool,
+    retry: Option<ToolRetry>,
+    /// A repair on this bind is verified, never replayed over a concurrent
+    /// replacement. It survives backoff and reconnects until a fresh open.
+    repair: Option<SessionId>,
     /// Every line shown, so that each is shown once.
     reported: HashSet<Reported>,
 }
@@ -98,7 +114,8 @@ pub(super) enum Target {
 pub(super) enum FlagsFailure {
     /// The tool selection, so the chat must not be shown.
     Tools(TuiError),
-    /// The model, level or name, after the tool selection applied.
+    /// The model, level or name, or a reset superseded by another client.
+    /// The chat can open safely but any launch prompt stays in the editor.
     Later(TuiError),
 }
 
@@ -182,9 +199,31 @@ impl ChatFlags {
     /// The flags apply to the chat `id` next, unless the launch chat, which
     /// it then is, is still to be shown.
     fn open(&mut self, id: SessionId) {
+        self.retry = None;
+        self.repair = None;
         if self.target != Some(Target::Launch) {
             self.target = Some(Target::Chosen(id));
         }
+    }
+
+    /// Keep a transient refusal short, but avoid re-reading a broken
+    /// selection on every 250 ms refresh, including the first immediate tick.
+    pub(super) fn tools_failed(&mut self, id: SessionId, now: Instant) {
+        let delay = match &self.retry {
+            Some(last) if last.id == id => (last.delay * 2).min(Duration::from_secs(4)),
+            _ => Duration::from_millis(500),
+        };
+        self.retry = Some(ToolRetry {
+            id,
+            delay,
+            due: now + delay,
+        });
+    }
+
+    pub(super) fn waiting_for_tools(&self, pending: Option<SessionId>, now: Instant) -> bool {
+        self.retry
+            .as_ref()
+            .is_some_and(|retry| Some(retry.id) == pending && now < retry.due)
     }
 
     /// The chat `from`, whose directory is gone, was replaced by the chat
@@ -239,6 +278,8 @@ impl ChatFlags {
         let resolution = std::mem::take(&mut self.launch_warnings);
         self.target = None;
         self.created = None;
+        self.retry = None;
+        self.repair = None;
         let held = self
             .held
             .take()
@@ -284,26 +325,36 @@ impl Worker {
         let setup = &self.chat_flags.setup;
         let deadline = tokio::time::Instant::now() + APPLY_TIMEOUT;
         let mut warnings = Vec::new();
-        let tools = chat_setup::apply_tool_flags(
+        let tools = chat_setup::bind_tool_flags(
             client,
             session_id,
             setup,
             application.origin,
             &mut warnings,
+            &mut self.chat_flags.repair,
         );
         let applied = match within(deadline, tools).await {
+            Ok(false) => {
+                self.chat_flags.hold(session_id, warnings);
+                return Err(FlagsFailure::Later(TuiError::Message(
+                    "Could not confirm the tool reset. Review the saved selection before continuing.".into(),
+                )));
+            }
             // A launch chat this client created has the name already.
-            Ok(()) => within(
-                deadline,
-                chat_setup::apply_model_and_name(
-                    client,
-                    session_id,
-                    setup,
-                    application.launch && application.origin == ChatOrigin::Existing,
-                ),
-            )
-            .await
-            .map_err(FlagsFailure::Later),
+            Ok(true) => {
+                self.chat_flags.retry = None;
+                within(
+                    deadline,
+                    chat_setup::apply_model_and_name(
+                        client,
+                        session_id,
+                        setup,
+                        application.launch && application.origin == ChatOrigin::Existing,
+                    ),
+                )
+                .await
+                .map_err(FlagsFailure::Later)
+            }
             Err(error) => Err(FlagsFailure::Tools(error)),
         };
         self.chat_flags.hold(session_id, warnings);
@@ -349,10 +400,10 @@ impl Worker {
 }
 
 /// Runs one step of applying the flags, which must end by `deadline`.
-async fn within(
+async fn within<T>(
     deadline: tokio::time::Instant,
-    step: impl Future<Output = quip_runtime::Result<()>>,
-) -> Result<(), TuiError> {
+    step: impl Future<Output = quip_runtime::Result<T>>,
+) -> Result<T, TuiError> {
     tokio::time::timeout_at(deadline, step)
         .await
         .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))?

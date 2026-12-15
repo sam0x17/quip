@@ -149,11 +149,12 @@ impl Executor {
     /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider, estimator, fixed): (
+        (lease, provider, estimator, fixed, pool): (
             RunLease,
             &ModelProvider,
             &dyn ContextEstimator,
             &FixedPrompt,
+            Option<&dyn PoolAdmission>,
         ),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
@@ -219,7 +220,7 @@ impl Executor {
         let marks = self.current_security().marks();
         let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut summarizer = InTurnSummarizer::new(provider).marking(marks);
+        let mut summarizer = InTurnSummarizer::new(provider, pool).marking(marks);
         let prepared = {
             let preparation =
                 compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);

@@ -597,6 +597,8 @@ struct App {
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
+    /// Only a preview still ahead of the same history can be an unsaved reply.
+    preview_head: Option<NodeId>,
     /// The provider notices already shown for a run attempt (CP §3.4).
     preview_notices: (Option<RunLease>, Vec<String>),
     /// Why the run's model dispatch waits for the GPU.
@@ -792,6 +794,7 @@ impl Default for App {
             agent: None,
             mailbox: None,
             preview: None,
+            preview_head: None,
             preview_notices: (None, Vec::new()),
             gpu_wait: None,
             wait_seen: connection::WaitSeen::default(),
@@ -1693,6 +1696,7 @@ impl App {
                 self.patches.resend();
             }
             Update::Run(run) => {
+                self.observe_interruption(run.as_ref());
                 self.observe_retry_end(run.as_ref());
                 self.permissions_after_run(run.as_ref());
                 if run
@@ -1705,6 +1709,7 @@ impl App {
                 self.observe_run(run);
             }
             Update::GpuWait(message) => self.gpu_wait = message,
+            Update::PoolNotice(notice) => self.probe.pool_notice(notice),
             Update::Capacity {
                 status,
                 generation,
@@ -1742,6 +1747,7 @@ impl App {
                 self.run_notices(preview.lease, &preview.notices);
                 if running {
                     self.note_wait(&preview);
+                    self.preview_head = self.transcript.latest_id();
                     self.preview = Some(preview);
                 }
             }
@@ -4550,20 +4556,22 @@ mod tests {
         );
     }
 
-    /// Only an ephemeral chat's unknown outcome names `quip run
-    /// reconcile-effect`, which reads ephemeral effects only.
+    /// A saved chat may start a new turn after an unknown tool result.
+    /// An ephemeral chat uses its separate effect log.
     #[test]
-    fn unknown_outcome_shows_the_reconcile_command_for_the_attached_chat() {
+    fn enter_after_an_unknown_result_sends_one_new_turn_without_resuming_a_held_goal() {
         let existing = attached();
         let mut run = running(&existing);
-        run.state = RunState::Blocked;
         let session = existing.session.unwrap();
         let branch = existing.branch.unwrap();
         let mut message = Message::text(Role::Assistant, "");
         message.content = vec![ContentBlock::ToolCall {
             call_id: "u1".into(),
-            name: "bash".into(),
-            arguments: serde_json::json!({"command": "make migrate"}),
+            name: "edit".into(),
+            arguments: serde_json::json!({
+                "path": "src/app.rs",
+                "edits": [{"oldText": "old", "newText": "new"}]
+            }),
             item: None,
         }];
         let node = ConversationNode {
@@ -4578,7 +4586,7 @@ mod tests {
             call_id: "u1".into(),
             tool_id: ToolInvocationId::new(),
             run_id: Some(run.id),
-            name: "bash".into(),
+            name: "edit".into(),
             state: ToolState::OutcomeUnknown,
             is_error: None,
             uncertain: true,
@@ -4591,7 +4599,17 @@ mod tests {
             job: None,
         };
         let mut app = App::default();
-        for ephemeral in [true, false, true] {
+        for (state, held, ephemeral) in [
+            (RunState::Blocked, None, true),
+            (RunState::Blocked, Some(GoalStatusKind::Blocked), false),
+            (RunState::Paused, Some(GoalStatusKind::Paused), false),
+            (RunState::Interrupted, Some(GoalStatusKind::Blocked), false),
+            (RunState::Blocked, None, false),
+            (RunState::Paused, None, false),
+            (RunState::Interrupted, None, false),
+            (RunState::Blocked, None, true),
+        ] {
+            run.state = state;
             app.update(Update::Attached {
                 ephemeral,
                 session: Box::new(session.clone()),
@@ -4601,6 +4619,28 @@ mod tests {
                 summaries: vec![summary.clone()],
                 names: Default::default(),
             });
+            let goal = held.map(|status| GoalCard {
+                id: Some(GoalId::new()),
+                status,
+                objective: "Held while chatting".into(),
+                blocked_on: Some("output limit · /goal resume".into()),
+            });
+            app.update(Update::GoalCard {
+                session_id: session.id,
+                goal: goal.clone(),
+            });
+            if held.is_some() {
+                app.update(Update::InputQueue {
+                    branch_id: branch.id,
+                    items: vec![QueuedInputPreview {
+                        id: Some(NodeId::new()),
+                        kind: QueuedInputKind::Steering,
+                        goal_id: None,
+                        preview: "Include progress indicators".into(),
+                    }],
+                });
+            }
+            let queue = app.input_queue.clone();
             let shown = drawn_screen(&mut app, 200, 24);
             assert!(shown.contains("Outcome unknown."), "{shown}");
             assert_eq!(
@@ -4610,33 +4650,25 @@ mod tests {
             );
             let (tx, mut rx) = mpsc::channel(2);
             app.editor.set_text("new task").unwrap();
-            if !ephemeral {
-                for state in [RunState::Paused, RunState::Interrupted] {
-                    app.run.as_mut().unwrap().state = state;
-                    assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
-                    assert!(app.status.contains("/reconcile"));
-                    assert_eq!(app.editor.text(), "new task");
-                }
-                app.run.as_mut().unwrap().state = RunState::Blocked;
-            }
             assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
-            assert!(rx.try_recv().is_err());
-            assert_eq!(app.status.contains("/reconcile"), !ephemeral);
-            assert!(app.status.contains("/run-resume"));
-            assert_eq!(app.editor.text(), "new task");
-            for other in [
-                ToolSummary {
-                    run_id: Some(RunId::new()),
-                    ..summary.clone()
-                },
-                ToolSummary {
-                    state: ToolState::Settled,
-                    ..summary.clone()
-                },
-            ] {
-                app.update(Update::ToolSummaries(vec![other]));
-                assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
-                assert_eq!(app.status, supersede::UNFINISHED);
+            if ephemeral {
+                assert!(rx.try_recv().is_err());
+                assert!(app.status.contains("/new"), "{}", app.status);
+                assert!(!app.status.contains("/run-resume"));
+                assert!(shown.contains("/new"), "{shown}");
+                assert_eq!(app.editor.text(), "new task");
+            } else {
+                assert!(
+                    !shown.contains("/reconcile") && !shown.contains("/run-resume"),
+                    "{shown}"
+                );
+                assert!(matches!(rx.try_recv(), Ok(Action::Submit {
+                    supersede: Some(lease), text, ..
+                }) if lease == run.lease() && text == "new task"));
+                assert!(rx.try_recv().is_err());
+                assert!(app.editor.is_empty());
+                assert_eq!(app.goal, goal);
+                assert_eq!(app.input_queue, queue);
             }
         }
     }

@@ -268,6 +268,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
         cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
         suspect: None,
         degraded: None,
+        pool_notice: None,
         pipeline_off: None,
     });
     unhealthy.other_health.insert(
@@ -293,6 +294,13 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
     assert_eq!(
         serde_json::from_value::<CapacityStatus>(value).unwrap(),
         unhealthy
+    );
+    round_trip(
+        &CapacityHealth {
+            pool_notice: Some("Waiting for the engine".into()),
+            ..Default::default()
+        },
+        json!({"pool_notice":"Waiting for the engine"}),
     );
     // A mode from a later daemon reads as unknown.
     let later: CapacityStatus =

@@ -509,6 +509,29 @@ async fn a_refused_flag_is_shown_once_for_each_chat() {
     .unwrap();
 }
 
+/// A persistent tool refusal slows only that chat's automatic rebinds.
+#[test]
+fn tool_selection_retry_is_bounded_and_resets_for_a_new_attach() {
+    let mut flags = chat_flags::ChatFlags::default();
+    let id = SessionId::new();
+    let other = SessionId::new();
+    let mut now = Instant::now();
+    for millis in [500, 1000, 2000, 4000, 4000] {
+        flags.tools_failed(id, now);
+        let due = now + Duration::from_millis(millis);
+        assert!(flags.waiting_for_tools(Some(id), due - Duration::from_millis(1)));
+        assert!(!flags.waiting_for_tools(Some(id), due));
+        assert!(!flags.waiting_for_tools(Some(other), now));
+        assert!(!flags.waiting_for_tools(None, now));
+        now = due;
+    }
+    flags.tools_failed(id, now);
+    flags.chosen(id);
+    assert!(!flags.waiting_for_tools(Some(id), now));
+    flags.tools_failed(id, now);
+    assert!(!flags.waiting_for_tools(Some(id), now + Duration::from_millis(500)));
+}
+
 /// A chat whose tool selection the flags could not set, because the daemon
 /// refused to read or to write it, is not shown, since it could run with
 /// tools they exclude, and no later flag applies to it. Its bind is tried
@@ -528,12 +551,24 @@ async fn a_later_chat_whose_tool_selection_was_not_set_is_not_shown_until_it_is(
         .await;
         let launch = case.launch.id;
         case.daemon.lock().unwrap().tools_refusal = Some(busy());
+        let started = Instant::now();
         let error = case.worker.handle(Action::Attach(id)).await.unwrap_err();
         assert!(error.to_string().contains("journal busy"), "{error}");
+        assert!(
+            case.worker
+                .chat_flags
+                .waiting_for_tools(Some(id), started + Duration::from_millis(250))
+        );
         // The retry reads the selection, and its write is refused.
         case.daemon.lock().unwrap().refusals.push_back(busy());
+        let retry = Instant::now();
         let error = case.worker.refresh().await.unwrap_err();
         assert!(error.to_string().contains("journal busy"), "{error}");
+        assert!(
+            case.worker
+                .chat_flags
+                .waiting_for_tools(Some(id), retry + Duration::from_millis(500))
+        );
         assert!(shown(&drain(&mut case.updates)).is_none());
         assert_eq!(
             case.worker.attached.as_ref().map(|chat| chat.id),
@@ -567,6 +602,77 @@ async fn a_later_chat_whose_tool_selection_was_not_set_is_not_shown_until_it_is(
             ]
         );
         assert!(case.worker.pending_attach.is_none());
+        assert!(!case.worker.chat_flags.waiting_for_tools(Some(id), retry));
+    })
+    .await
+    .unwrap();
+}
+
+/// An explicit reset of an unreadable selection races another client's
+/// repair. The automatic rebind must not replace that client's restrictions.
+#[tokio::test]
+async fn a_rebind_preserves_a_concurrently_repaired_tool_selection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for lost_reply in [false, true] {
+            let (_directory, paths, listener) = fixture();
+            let chat = root("/", "launch");
+            let id = chat.0.id;
+            let daemon = SharedDaemon::default();
+            {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.chats.push(chat);
+                // Both the initial read and the confirmation fail to decode.
+                for _ in 0..2 {
+                    daemon.failures.push((
+                        |action| matches!(action, ClientAction::GetChatTools { .. }),
+                        ProtocolError::new(
+                            ErrorCode::Internal,
+                            "serialization error: unknown field",
+                        ),
+                    ));
+                }
+                if lost_reply {
+                    daemon.hang_ups = 1;
+                } else {
+                    daemon
+                        .refusals
+                        .push_back(ProtocolError::new(ErrorCode::Conflict, "selection changed"));
+                }
+            }
+            let mut seen = serve_directory(listener, daemon.clone());
+            let mut worker = worker(paths);
+            let (updates, mut rx) = mpsc::channel(128);
+            worker.updates = updates;
+            worker.chat_flags =
+                chat_flags::ChatFlags::launch(launch_tools_setup(ToolFlags::default()), Vec::new());
+            worker.deferred_prompt = Some((id, UserPrompt::from("launch prompt")));
+            worker.attach(id).await.unwrap_err();
+            assert_eq!(worker.pending_attach, Some(id));
+            assert!(drain_seen(&mut seen).iter().any(|action| matches!(
+                action, ClientAction::Execute(command) if matches!(
+                    &command.command, Command::SetChatTools { expected_revision: u64::MAX, .. }
+                )
+            )));
+            daemon.lock().unwrap().tools = vec![(id, no_tools())];
+
+            worker.refresh().await.unwrap();
+            assert_eq!(flag_requests(&drain_seen(&mut seen), id), ["GetChatTools"]);
+            assert_eq!(daemon.lock().unwrap().tools, [(id, no_tools())]);
+            let updates = drain(&mut rx);
+            assert_eq!(shown(&updates).unwrap().id, id);
+            assert!(updates.iter().any(|update| matches!(
+                update, Update::Warning(message) if *message == kept(id)
+            )));
+            assert!(updates.iter().any(|update| matches!(
+                update, Update::Error { draft: Some(draft), .. } if draft == "launch prompt"
+            )));
+            assert!(worker.pending.is_none());
+            assert!(worker.pending_attach.is_none());
+
+            // A new explicit open still gets the command line's flags.
+            worker.handle(Action::Attach(id)).await.unwrap();
+            assert_eq!(daemon.lock().unwrap().tools, [(id, ToolFlags::default())]);
+        }
     })
     .await
     .unwrap();
@@ -594,6 +700,12 @@ async fn the_launch_chat_is_not_shown_until_its_tool_selection_is_set() {
         worker.chat_flags =
             chat_flags::ChatFlags::launch(flags(Some(no_tools()), Some("launch name")), Vec::new());
         assert!(worker.attach(id).await.is_err());
+        // Keep the retry beyond this test's timeout, so even a delayed
+        // worker tick must leave the chat hidden. Then force the refresh.
+        worker
+            .chat_flags
+            .tools_failed(id, Instant::now() + Duration::from_secs(60));
+        worker.tick().await.unwrap();
         assert!(shown(&drain(&mut rx)).is_none());
         assert_eq!(worker.pending_attach, Some(id));
         {

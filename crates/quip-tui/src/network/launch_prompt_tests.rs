@@ -5,7 +5,8 @@
 
 use super::*;
 use launch_prompt::{
-    LAUNCH_PROMPT_WHILE_HELD, LAUNCH_PROMPT_WHILE_UNFINISHED, LAUNCH_PROMPT_WHILE_WORKING,
+    LAUNCH_PROMPT_WHILE_HELD, LAUNCH_PROMPT_WHILE_STOPPED, LAUNCH_PROMPT_WHILE_UNFINISHED,
+    LAUNCH_PROMPT_WHILE_WORKING,
 };
 
 const MODEL: &str = "qwen4-standard";
@@ -336,7 +337,7 @@ async fn the_startup_picker_choice_gets_the_prompt() {
 async fn a_chat_with_an_unfinished_turn_keeps_the_prompt_in_the_editor() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for (state, pause_requested, status) in [
-            (RunState::Paused, false, LAUNCH_PROMPT_WHILE_UNFINISHED),
+            (RunState::Paused, false, LAUNCH_PROMPT_WHILE_STOPPED),
             (RunState::Blocked, false, LAUNCH_PROMPT_WHILE_HELD),
             (RunState::Running, true, LAUNCH_PROMPT_WHILE_UNFINISHED),
             (RunState::Running, false, LAUNCH_PROMPT_WHILE_WORKING),

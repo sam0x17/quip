@@ -19,7 +19,7 @@ use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt};
 use tokio::net::TcpListener;
 
-fn git(cwd: &Path, args: &[&str]) -> String {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> String {
     let output = success(
         Command::new("git")
             .current_dir(cwd)

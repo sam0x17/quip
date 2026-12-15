@@ -174,8 +174,8 @@ pub enum Command {
         expected_revision: Revision,
         user_node_id: NodeId,
         message: Message,
-        /// Cancel this paused or interrupted one-off run and start the turn
-        /// in its place, as a turn starts after an abort. The daemon answers
+        /// Replace this stopped turn, preserving any held goal and closing
+        /// interrupted calls without repeating them. The daemon answers
         /// Busy with [`EXECUTOR_FINISHING`] while the run's executor is still
         /// finishing, and Conflict at once when the lease is no later than
         /// that executor's, as after the run was resumed.

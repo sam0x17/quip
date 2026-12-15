@@ -21,9 +21,9 @@ pub(super) fn recover(c: &Connection, run: &Run, now: TimestampMs) -> Result<()>
     let Some(index) = mismatch(reason) else {
         return Ok(());
     };
-    // Only repair ordinary turns. A goal needs the user's reconciliation
-    // receipt even after the controller settles its attempt. Agent and
-    // mail-answer runs also have their own lifecycle.
+    // Only repair ordinary turns on startup. A held goal can close an
+    // interrupted group when the user continues the chat or resumes it.
+    // Agent and mail-answer runs also have their own lifecycle.
     if supersede::goal_run(c, run.id)?.is_some()
         || agents::find_agent(c, run.session_id)?.is_some()
         || agents::answer_record(c, run.id)?.is_some()

@@ -543,6 +543,13 @@ impl ServiceManager {
         Ok(Some(status))
     }
 
+    // A previous executable may predate the daemon's own missing-journal
+    // check. Refuse before enabling or starting it, including on retries.
+    fn check_journal_start(&self) -> ServiceResult<()> {
+        crate::environment_purge::check_journal_start(&self.spec.paths)
+            .map_err(|error| ServiceError::Degraded(error.to_string()))
+    }
+
     async fn restore_install(
         &self,
         layout: &Layout,
@@ -550,6 +557,9 @@ impl ServiceManager {
         previous: Option<&Manifest>,
     ) -> ServiceResult<()> {
         let file = recovery_registration(layout, attempted, previous)?;
+        if previous.is_some_and(|owner| owner.current.enabled) {
+            self.check_journal_start()?;
+        }
         let mut rollback = attempted.clone();
         rollback.current.enabled = false;
         rollback.current.inhibited = true;

@@ -55,6 +55,7 @@ pub(crate) fn local_model_info(
             LocalReceipt::Fallback
         },
         resident,
+        pool: None,
     }
 }
 
@@ -2281,6 +2282,13 @@ impl Supervisor {
             routes.request_reread();
         }
         let mut state = models.state(session_id, preferences);
+        if let Some(routes) = &self.config.engine_routes {
+            for model in &mut state.models {
+                if let Some(local) = &mut model.local {
+                    local.pool = routes.pool_status(&model.id);
+                }
+            }
+        }
         state.turn_preferences = Some(match &self.live_settings {
             Some(live) => live.turn_preferences(),
             None => quip_types::ChatTurnPreferences {

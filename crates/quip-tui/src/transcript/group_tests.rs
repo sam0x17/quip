@@ -743,8 +743,8 @@ fn a_command_moved_to_the_background_has_a_row_naming_its_job() {
 
 /// TX-10: failures, refusals, cancellations, unknown outcomes and
 /// interrupted output are error boxes and lines with every switch on.
-/// An unknown outcome says how to settle it: in an ephemeral chat whose call
-/// is still unknown, with the command that does; otherwise by checking it.
+/// Only an ephemeral chat with an outstanding effect names the command
+/// to settle it.
 #[test]
 fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
     let mut chat = Chat::default();
@@ -815,8 +815,8 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
     ] {
         assert!(rows.contains(&row.into()), "{row:?} in {rows:#?}");
     }
-    // A saved chat's call cannot be settled from the command line.
-    let check = " Outcome unknown. Check the effect before you continue.";
+    // A saved chat can move on without a manual outcome.
+    let check = " Outcome unknown. This tool may have taken effect.";
     assert_eq!(
         rows.iter().filter(|row| *row == check).count(),
         2,

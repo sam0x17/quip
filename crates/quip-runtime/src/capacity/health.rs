@@ -108,6 +108,24 @@ pub struct DegradedLoad {
     pub expected: bool,
 }
 
+/// A failure of shared admission, independent of any one prompt's size.
+/// These events never count against a chat's token ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolEventKind {
+    /// Memory ran short during overlapping requests.
+    Pressure,
+    /// A cancelled request exceeded the wait for backend confirmation.
+    Orphaned,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolEvent {
+    pub at_ms: TimestampMs,
+    pub kind: PoolEventKind,
+}
+
 /// `capacity/health-<backend>-<model>.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,6 +139,9 @@ pub struct HealthRecord {
     pub receipt_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<CapacityError>,
+    /// History only. Active row limits belong to the running engine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool_events: Vec<PoolEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loads: Vec<DegradedLoad>,
     /// When unexplained degraded loads marked the receipt suspect.
@@ -158,6 +179,7 @@ impl HealthRecord {
             model: model.to_owned(),
             receipt_digest,
             errors: Vec::new(),
+            pool_events: Vec::new(),
             loads: Vec::new(),
             suspect_at_ms: None,
         }
@@ -170,6 +192,7 @@ impl HealthRecord {
         if self.backend.is_empty()
             || self.model.is_empty()
             || self.errors.len() > MAX_HEALTH_ENTRIES
+            || self.pool_events.len() > MAX_HEALTH_ENTRIES
             || self.loads.len() > MAX_HEALTH_ENTRIES
             || self.receipt_digest.as_deref().is_some_and(|digest| {
                 digest.strip_prefix("sha256:").is_none_or(|hex| {
@@ -597,6 +620,19 @@ impl HealthMonitor {
             .is_some_and(|record| record.model == model)
     }
 
+    /// Record one overlap or drain failure. Unlike a request error, it
+    /// changes neither the single-chat limit nor the per-run error budget.
+    pub(crate) fn pool_event(&self, kind: PoolEventKind) {
+        let at_ms = (self.clock)();
+        let mut state = self.lock();
+        if let Some(record) = &mut state.record {
+            let events = &mut record.pool_events;
+            events.push(PoolEvent { at_ms, kind });
+            events.drain(..events.len().saturating_sub(MAX_HEALTH_ENTRIES));
+            self.write(&mut state);
+        }
+    }
+
     /// The ceiling requests are held to below the generation's, if any.
     pub fn cap(&self) -> Option<u64> {
         self.lock().cap.map(|cap| cap.tokens)
@@ -606,6 +642,7 @@ impl HealthMonitor {
     pub fn status(&self) -> Option<quip_types::CapacityHealth> {
         let state = self.lock();
         let health = quip_types::CapacityHealth {
+            pool_notice: None,
             cap_tokens: state.cap.map(|cap| cap.tokens),
             cap_notice: state.cap.map(|cap| cap.notice()),
             suspect: state

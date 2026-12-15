@@ -219,6 +219,157 @@ impl Fixture {
     }
 }
 
+/// A stopped ephemeral turn's in-memory results must stay consistent
+/// with its separately recorded effects, even for direct StartTurn.
+#[tokio::test]
+async fn ephemeral_supersede_requires_a_settled_turn() {
+    for (state, tool_state) in [
+        (RunState::Paused, None),
+        (RunState::Interrupted, None),
+        (RunState::Paused, Some(ToolState::Prepared)),
+        (RunState::Paused, Some(ToolState::OutcomeUnknown)),
+        (RunState::Interrupted, Some(ToolState::OutcomeUnknown)),
+        (RunState::Blocked, Some(ToolState::OutcomeUnknown)),
+    ] {
+        let mut fixture = Fixture::new().await;
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        let (chat, _) = crate::ephemeral::EphemeralChats::default()
+            .open(
+                CommandRequest::new(Command::CreateSession {
+                    id: session_id,
+                    branch_id,
+                    parent_id: None,
+                    cwd: fixture.directory.path().to_str().unwrap().into(),
+                    name: String::new(),
+                    environment: None,
+                    tools: None,
+                }),
+                InlineEnvironment(String::new()),
+                &fixture.journal,
+            )
+            .await
+            .unwrap();
+        let execute = |command| {
+            chat.journal
+                .execute_with_disposition(CommandRequest::new(command))
+        };
+        let turn = |expected_revision, supersede| Command::BeginTurn {
+            id: RunId::new(),
+            session_id,
+            branch_id,
+            expected_revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "next"),
+            supersede,
+        };
+        let CommandResult::Run(run) = execute(turn(0, None)).await.unwrap().outcome.result else {
+            panic!("expected a run");
+        };
+        let lease = run.lease();
+        let id = ToolInvocationId::new();
+        if let Some(expected) = tool_state {
+            let mut message = Message::text(Role::Assistant, "Writing.");
+            let arguments = serde_json::json!({"path":"target","content":"change"});
+            message
+                .content
+                .push(ContentBlock::tool_call("one", "write", arguments.clone()));
+            execute(Command::AppendNode {
+                session_id,
+                branch_id,
+                expected_revision: 1,
+                id: NodeId::new(),
+                payload: NodePayload::Message(message),
+                lease: Some(lease),
+                consume_mail: None,
+            })
+            .await
+            .unwrap();
+            execute(Command::PrepareTool {
+                lease,
+                id,
+                call_id: "one".into(),
+                name: "write".into(),
+                arguments,
+                effect: EffectKind::Mutating,
+            })
+            .await
+            .unwrap();
+            if expected == ToolState::OutcomeUnknown {
+                execute(Command::StartTool { lease, id }).await.unwrap();
+            }
+        }
+        let CommandResult::Run(stopped) = execute(Command::SetRunState {
+            lease,
+            state,
+            reason: Some("interrupted".into()),
+        })
+        .await
+        .unwrap()
+        .outcome
+        .result
+        else {
+            panic!("expected the stopped run");
+        };
+        fixture
+            .journal
+            .call(move |store| store.fence_ephemeral_effects(run.id))
+            .await
+            .unwrap();
+        let branch = chat
+            .journal
+            .call(move |store| store.get_branch(branch_id))
+            .await
+            .unwrap();
+        let request = CommandRequest::new(turn(branch.context_revision, Some(stopped.lease())));
+        let (reply, response) = oneshot::channel();
+        fixture
+            .supervisor
+            .handle(Control {
+                action: ClientAction::StartTurn(Box::new(request)),
+                ephemeral: Some(chat.clone()),
+                reply,
+                launch: Arc::default(),
+                _activity: None,
+                caller: crate::perf_trace::daemon::Caller::current(),
+            })
+            .await;
+        let result = response.await.unwrap();
+        if let Some(expected) = tool_state {
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::Conflict);
+            assert!(refusal.message.contains("unsettled tool"));
+            assert_eq!(chat.journal.get_run(run.id).await.unwrap(), stopped);
+            assert_eq!(chat.journal.get_tool(id).await.unwrap().state, expected);
+            assert_eq!(
+                chat.journal
+                    .call(move |store| store.get_branch(branch_id))
+                    .await
+                    .unwrap(),
+                branch
+            );
+            assert!(fixture.supervisor.active.is_empty());
+            if expected == ToolState::OutcomeUnknown {
+                assert_eq!(
+                    fixture
+                        .journal
+                        .call(|store| store.uncertain_ephemeral_effects(None, 2))
+                        .await
+                        .unwrap(),
+                    [(run.id, id)]
+                );
+            }
+        } else {
+            assert!(matches!(result.unwrap(), ServerResult::Command(_)));
+            assert_eq!(
+                chat.journal.get_run(run.id).await.unwrap().state,
+                RunState::Cancelled
+            );
+            fixture.stop().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
     timeout(Duration::from_secs(10), async {

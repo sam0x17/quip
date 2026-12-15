@@ -401,6 +401,9 @@ impl ServiceManager {
         before: &Registration,
     ) -> ServiceResult<ServiceStatus> {
         ownership::check_registration(layout, manifest)?;
+        if before.enabled {
+            self.check_journal_start()?;
+        }
         manifest.current.enabled = before.enabled;
         manifest.current.inhibited = before.inhibited;
         ownership::save(layout, manifest)?;

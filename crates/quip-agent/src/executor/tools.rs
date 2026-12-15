@@ -403,9 +403,9 @@ impl Executor {
             run_id: lease.run_id,
             model: None,
             usage: None,
-            reason: "tool effect requires reconciliation".into(),
+            reason: "tool result unavailable".into(),
             partial_response: serde_json::json!({"kind":"tool_uncertainty","tool_id":tool.id}),
-            content: vec![ContentBlock::text(format!("Tool {} ({}) requires reconciliation. Its observed output and process diagnostics are saved below.", tool.name, tool.id)),
+            content: vec![ContentBlock::text(format!("Tool {} ({}) may have taken effect. Its observed output and process diagnostics are saved below.", tool.name, tool.id)),
                 ContentBlock::Resource { source, description: "Observed tool output; effect remains uncertain".into() }],
             failure: None,
         }).await?;

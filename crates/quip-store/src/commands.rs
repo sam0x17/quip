@@ -1,7 +1,7 @@
 use crate::*;
 
 pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
-    apply_with_waiting(c, None, command, now, false)
+    apply_with_waiting(c, None, command, now, false, None)
 }
 
 /// Apply the command of a journal request. Only this entry point can take a
@@ -11,8 +11,16 @@ pub(super) fn apply_request(
     path: Option<&Path>,
     command: &Command,
     now: TimestampMs,
+    process_exited: Option<&ExitCheck>,
 ) -> Result<CommandResult> {
-    apply_with_waiting(tx, Some(schema::Steps::new(tx, path)), command, now, false)
+    apply_with_waiting(
+        tx,
+        Some(schema::Steps::new(tx, path)),
+        command,
+        now,
+        false,
+        process_exited,
+    )
 }
 
 /// The steps of a command that writes records older builds cannot read. An
@@ -98,6 +106,7 @@ fn apply_with_waiting(
     command: &Command,
     now: TimestampMs,
     allow_waiting_append: bool,
+    process_exited: Option<&ExitCheck>,
 ) -> Result<CommandResult> {
     match command {
         Command::CreateSession {
@@ -464,7 +473,18 @@ fn apply_with_waiting(
                     *expected_revision,
                     *lease,
                     now,
+                    process_exited,
                 )?,
+                None if commands::session_has_unknown(c, *session_id)? => {
+                    supersede::recover_cancelled_goal(
+                        c,
+                        *session_id,
+                        *branch_id,
+                        *expected_revision,
+                        now,
+                        process_exited,
+                    )?
+                }
                 None => *expected_revision,
             };
             let run = begin_run(c, *id, *session_id, *branch_id, now, true)?;
@@ -481,6 +501,7 @@ fn apply_with_waiting(
                 },
                 now,
             )?;
+            input_queue::consume_retyped_steering(c, *session_id, *branch_id, message, now)?;
             Ok(CommandResult::Run(run))
         }
         Command::BeginRun {
@@ -591,6 +612,13 @@ fn apply_with_waiting(
             let chat = writable_session(c, run.session_id)?;
             agents::require_execution(c, run.session_id, run.branch_id)?;
             goals::require_settled_attempt(c, run.session_id)?;
+            // A cancelled goal may retain a stopped turn until a tool exits.
+            // Settling that tool does not authorize the remaining calls.
+            if goals::cancelled_run(c, &run)? {
+                return Err(StoreError::Conflict(
+                    "This goal was cancelled. Send a new message to continue the chat.".into(),
+                ));
+            }
             if chat.active_branch != run.branch_id {
                 return Err(StoreError::Conflict(
                     "select the run's branch before resuming it".into(),
@@ -787,6 +815,7 @@ fn apply_with_waiting(
                 },
                 now,
                 true,
+                None,
             )?;
             invocation.result_node_id = Some(*node_id);
             put_tool(c, &invocation)?;

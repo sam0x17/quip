@@ -6,8 +6,9 @@ use crate::TuiError;
 use quip_runtime::prompt::UserPrompt;
 use quip_types::{GoalStatusKind, Run, RunState, Session, SessionId};
 
-/// The status when the command line's prompt finds its chat paused or
-/// blocked mid-turn, as when the same prompt is typed there.
+/// A prompt from the command line alone never replaces a stopped turn.
+pub(super) const LAUNCH_PROMPT_WHILE_STOPPED: &str =
+    "Send the draft to start a new turn in this chat.";
 pub(super) const LAUNCH_PROMPT_WHILE_UNFINISHED: &str =
     "Use /run-resume to continue the unfinished turn. Your draft is preserved.";
 pub(super) const LAUNCH_PROMPT_WHILE_HELD: &str =
@@ -55,6 +56,8 @@ impl Worker {
                 LAUNCH_PROMPT_WHILE_HELD
             } else if matches!(&self.goal_card, Some(Some(card)) if !card.status.is_terminal()) {
                 super::GOAL_RESUME
+            } else if !working && session.parent_id.is_none() && self.private_scope.is_none() {
+                LAUNCH_PROMPT_WHILE_STOPPED
             } else {
                 LAUNCH_PROMPT_WHILE_UNFINISHED
             };

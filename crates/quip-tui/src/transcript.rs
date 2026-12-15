@@ -2920,7 +2920,11 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
         },
         NodePayload::InterruptedAssistant {
             partial_response, ..
-        } if partial_response["output_recovery"] == true => TurnMark::InTurn,
+        } if partial_response["output_recovery"] == true
+            || partial_response["kind"] == "tool_uncertainty" =>
+        {
+            TurnMark::InTurn
+        }
         NodePayload::InterruptedAssistant { .. } => TurnMark::Ends,
         NodePayload::AgentMail {
             items,
@@ -3080,6 +3084,27 @@ fn entry(node: &ConversationNode) -> Entry {
                 result: Box::new(failed_result(&message)),
                 message,
             };
+        }
+        NodePayload::InterruptedAssistant {
+            content,
+            partial_response,
+            ..
+        } if partial_response["kind"] == "tool_uncertainty" => {
+            // Older executors included a manual reconciliation instruction
+            // in the text. Keep the diagnostic attachments and distinguish
+            // a dispatched tool from an incomplete assistant response.
+            builder.section(
+                "Interrupted tool",
+                "The action may have taken effect. The result was not confirmed.",
+                Kind::Plain,
+                Tone::Error,
+            );
+            for block in content
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Resource { .. }))
+            {
+                builder.content(std::slice::from_ref(block), true, Tone::Default, true);
+            }
         }
         NodePayload::InterruptedAssistant {
             content,
@@ -4176,6 +4201,24 @@ mod tests {
         assert!(rows.iter().any(|row| row.to_string().contains("e\u{301}")));
         assert!(rows.iter().all(|row| !row.to_string().contains('\x1b')));
         assert!(wrap_preview(&"x".repeat(128 * 1024), 1).len() <= MAX_ROWS);
+    }
+
+    #[test]
+    fn interrupted_tool_diagnostics_do_not_claim_the_call_never_ran() {
+        let mut transcript = Transcript::new();
+        transcript.append(&node(NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content: vec![ContentBlock::text("Tool bash requires reconciliation.")],
+            model: None,
+            usage: None,
+            failure: None,
+            reason: "tool effect requires reconciliation".into(),
+            partial_response: serde_json::json!({"kind":"tool_uncertainty"}),
+        }));
+        let shown = lines(&mut transcript, 120);
+        assert!(shown.contains("may have taken effect"));
+        assert!(!shown.contains("reconcil"));
+        assert!(!shown.contains("not executed"));
     }
 
     #[test]

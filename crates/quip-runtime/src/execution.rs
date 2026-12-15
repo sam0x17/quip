@@ -1248,8 +1248,20 @@ impl Supervisor {
                 "a shared child is still working in this directory",
             ));
         }
+        let private = ephemeral.is_some();
         let mut execution = journal
             .call(move |store| {
+                // The ephemeral journal cannot settle a call on behalf of
+                // its separate durable effect log. Check the old run in the
+                // same journal job that would accept the replacement.
+                if private
+                    && let Command::BeginTurn { supersede: Some(lease), .. } = request.command
+                    && store.run_has_unsettled_tools(lease.run_id)?
+                {
+                    return Err(quip_store::StoreError::Conflict(
+                        "This ephemeral turn has an unsettled tool. Check what it did before continuing in a new chat.".into(),
+                    ));
+                }
                 match store.get_agent(session_id) {
                     Ok(_) => {
                         return Err(quip_store::StoreError::Busy(

@@ -823,6 +823,10 @@ fn model_markers(health: &quip_types::CapacityHealth, suggest_probe: bool) -> St
             grouped(cap)
         ));
     }
+    if let Some(notice) = &health.pool_notice {
+        markers.push_str(" · ");
+        markers.push_str(notice);
+    }
     if health.degraded.is_some() {
         markers.push_str(" · partly on the CPU");
     }
@@ -1247,6 +1251,7 @@ pub(crate) mod tests {
             cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
             suspect: Some("3 llama.cpp loads".into()),
             degraded: Some("kept".into()),
+            pool_notice: None,
             pipeline_off: None,
         });
         assert_eq!(
@@ -1274,6 +1279,14 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("qwen4-standard · held to 135,000 tokens after capacity errors")
         );
+        let mut shared = measured.clone();
+        shared.health = Some(quip_types::CapacityHealth {
+            pool_notice: Some("Waiting for the engine to release cancelled work.".into()),
+            ..Default::default()
+        });
+        let line = status_line(Some(&shared), None).unwrap();
+        assert!(line.contains("release cancelled work"));
+        assert!(!line.contains("held to"));
         let mut fell_back = measured.clone();
         fell_back.health = Some(quip_types::CapacityHealth {
             pipeline_off: Some("llama.cpp turned pipeline parallelism off".into()),

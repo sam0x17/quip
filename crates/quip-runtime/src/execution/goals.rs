@@ -810,6 +810,15 @@ fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
     {
         return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into();
     }
+    if matches!(
+        block,
+        quip_agent::goals::GoalBlock::Work {
+            reason: BlockReason::UncertainEffect { .. },
+            ..
+        }
+    ) {
+        return "A tool stopped before its result was saved. Use /goal resume to continue without repeating the call.".into();
+    }
     let mut reason = format!("{block:?}");
     if let quip_agent::goals::GoalBlock::NoProgress { item } = block
         && let Some(failure) = goal
@@ -1029,7 +1038,7 @@ fn settle(
     store.execute_goal_operation(blobs, CommandId::new(), &(id, lease, "settle"), now, |tx| {
         let record = tx.get_goal(id)?;
         let mut goal = read_goal(blobs, &record)?;
-        let run = tx.get_run(lease.run_id)?;
+        let mut run = tx.get_run(lease.run_id)?;
         let mut record = record;
         if run.pause_requested
             && !matches!(
@@ -1053,7 +1062,8 @@ fn settle(
             )?;
         }
         if matches!(goal.status(now), GoalStatus::Cancelled) && !run.state.is_terminal() {
-            close_run(tx, &run)?;
+            close_run(tx, record.id, &run)?;
+            run = tx.get_run(run.id)?;
         }
         let permissions = permissions::PermissionView::of(tx, record.session_id, settings)?;
         let (progress, directive, proof) =

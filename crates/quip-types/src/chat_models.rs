@@ -260,6 +260,38 @@ pub struct LocalModelInfo {
     /// it starts without a load. The engine loads one model at a time, and
     /// a model loads at its first request.
     pub resident: bool,
+    /// Live limits on simultaneous requests. An older daemon or a
+    /// model without a shared pool omits this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<PoolStatus>,
+}
+
+/// The current shared pool, independent of each chat's token ceiling.
+/// Existing model refreshes can observe a change without polling the
+/// journal for a full probe status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolStatus {
+    pub waiting_for_idle: bool,
+    pub max_requests: Option<usize>,
+}
+
+impl PoolStatus {
+    /// A wait takes priority until the engine confirms cancellation.
+    pub fn notice(self) -> Option<String> {
+        if self.waiting_for_idle {
+            return Some(
+                "Waiting for the engine to release cancelled work. Some requests may queue.".into(),
+            );
+        }
+        self.max_requests.map(|limit| {
+            if limit == 1 {
+                "Memory pressure limited Quip to one request at a time. Chat context is unchanged.".into()
+            } else {
+                format!("Memory pressure limited Quip to {limit} simultaneous requests. Chat context is unchanged.")
+            }
+        })
+    }
 }
 
 /// Where a managed model's context ceiling comes from.
@@ -1249,6 +1281,7 @@ mod tests {
             local: Some(LocalModelInfo {
                 receipt: LocalReceipt::Measured,
                 resident: true,
+                pool: None,
             }),
             ..ChatModel::default()
         };
@@ -1258,6 +1291,20 @@ mod tests {
             serde_json::json!({"receipt": "measured", "resident": true})
         );
         assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), model);
+        let shared = LocalModelInfo {
+            pool: Some(PoolStatus {
+                waiting_for_idle: true,
+                max_requests: Some(1),
+            }),
+            ..LocalModelInfo::default()
+        };
+        let wire = serde_json::to_value(shared).unwrap();
+        assert_eq!(wire["pool"]["waiting_for_idle"], true);
+        assert_eq!(wire["pool"]["max_requests"], 1);
+        assert_eq!(
+            serde_json::from_value::<LocalModelInfo>(wire).unwrap(),
+            shared
+        );
         let fallback = serde_json::to_value(LocalModelInfo::default()).unwrap();
         assert_eq!(
             fallback,

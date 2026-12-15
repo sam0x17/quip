@@ -1,9 +1,8 @@
 //! A prompt sent in place of a paused turn waits, retrying the same
 //! command, while the daemon still finishes that turn, and a refusal keeps
-//! the prompt in the editor with `/run-resume` as the way to continue.
+//! the prompt in the editor with the reason.
 
 use super::*;
-use launch_prompt::LAUNCH_PROMPT_WHILE_UNFINISHED;
 
 #[tokio::test]
 async fn a_prompt_replacing_a_paused_turn_waits_for_it_and_keeps_the_draft_when_refused() {
@@ -70,7 +69,8 @@ async fn a_prompt_replacing_a_paused_turn_waits_for_it_and_keeps_the_draft_when_
         assert!(matches!(
             rx.recv().await,
             Some(Update::Error { message, draft: Some(draft) })
-                if message == LAUNCH_PROMPT_WHILE_UNFINISHED && draft == "start over λ"
+                if message == "the turn to replace has changed since it was read. Your draft is preserved."
+                    && draft == "start over λ"
         ));
         assert!(worker.pending.is_none() && worker.run.is_none());
         server.await.unwrap();
@@ -186,6 +186,52 @@ async fn a_goal_ownership_conflict_keeps_the_daemons_goal_advice() {
     assert!(
         matches!(rx.try_recv(), Ok(Update::Error {message, draft: Some(text)})
         if message == advice && text == "new prompt")
+    );
+    assert!(worker.pending.is_none());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_run_resume_offers_chat_and_goal_resume_without_manual_steps() {
+    let (_directory, paths, listener) = fixture();
+    let (chat, branch) = session();
+    let server = tokio::spawn(async move {
+        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+        let request = read_request(&mut stream).await;
+        assert!(matches!(request.action, ClientAction::ResumeTurn(_)));
+        reply_result(
+            &mut stream,
+            &request,
+            Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                "conflict: unknown tool outcomes require reconciliation before resume",
+            )),
+        )
+        .await;
+    });
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    worker.updates = updates;
+    worker.attached = Some(chat);
+    worker.branch = Some(branch);
+    worker.goal_card = Some(Some(GoalCard {
+        id: Some(GoalId::new()),
+        objective: "Resume later".into(),
+        status: GoalStatusKind::Blocked,
+        blocked_on: None,
+    }));
+    worker.pending = Some(Pending {
+        action: ClientAction::ResumeTurn(Box::new(CommandRequest::new(Command::ResumeRun {
+            run_id: RunId::new(),
+            expected_epoch: 2,
+        }))),
+        after: After::RunControl,
+    });
+    worker.finish_pending().await.unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::Error { message, draft: None })
+        if message.contains("Send a new message") && message.contains("/goal resume")
+            && !message.contains("reconcile"))
     );
     assert!(worker.pending.is_none());
     server.await.unwrap();

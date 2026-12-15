@@ -1,7 +1,7 @@
 //! What a turn waits for before its model request goes out, so that its
 //! preview can say so: the engine, a free inference slot or the model.
 
-use super::preview::Progress;
+use super::{InferenceGate, PoolAdmission, preview::Progress};
 use quip_types::{TURN_WAIT_GRACE_MS, TurnWait};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -73,6 +73,52 @@ pub(super) async fn named<F: Future>(
                 return output;
             }
             Ok(()) = wait.changed() => {}
+        }
+    }
+}
+
+/// A managed pool acquires its own reservation in the cancellable
+/// dispatch check. Do not hold a semaphore while waiting for that row.
+/// Other routes retain the existing FIFO permit and queue display.
+#[derive(Clone, Copy)]
+pub enum RouteAdmission<'a> {
+    Permit(&'a Semaphore),
+    Pool(&'a dyn PoolAdmission),
+}
+
+impl<'a> RouteAdmission<'a> {
+    pub fn new(permit: &'a Semaphore, gate: Option<&'a dyn InferenceGate>) -> Self {
+        match gate.and_then(InferenceGate::pool) {
+            Some(pool) => Self::Pool(pool),
+            None => Self::Permit(permit),
+        }
+    }
+
+    pub fn pool(self) -> Option<&'a dyn PoolAdmission> {
+        match self {
+            Self::Pool(pool) => Some(pool),
+            Self::Permit(_) => None,
+        }
+    }
+
+    /// Summaries have no turn preview but still count in the same queue.
+    pub async fn acquire(self) -> Result<Option<SemaphorePermit<'a>>, AcquireError> {
+        match self {
+            Self::Pool(_) => Ok(None),
+            Self::Permit(permit) => {
+                let _place = queue_place(permit);
+                permit.acquire().await.map(Some)
+            }
+        }
+    }
+
+    pub(super) async fn queued(
+        self,
+        progress: &mut Progress,
+    ) -> Result<Option<SemaphorePermit<'a>>, AcquireError> {
+        match self {
+            Self::Pool(_) => Ok(None),
+            Self::Permit(permit) => queued(progress, permit).await.map(Some),
         }
     }
 }

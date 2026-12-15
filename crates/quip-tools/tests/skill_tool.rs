@@ -482,6 +482,88 @@ async fn override_locations_read_skill_siblings_and_never_redirect_home_paths() 
 }
 
 #[tokio::test]
+async fn canonical_skill_locations_refuse_a_retargeted_directory_alias() {
+    use quip_tools::{ResourceLabels, skills::discover_with_labels};
+    use quip_types::compat;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
+
+    for variable in [
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        compat::AGENT_DIR_VAR,
+        "HOME",
+    ] {
+        let mut fixture = common::Fixture::new();
+        let home = &fixture.context.cwd;
+        let file = skill(home, "real/private-location/demo", "Read notes.txt");
+        fs::write(file.with_file_name("notes.txt"), "original notes").unwrap();
+        let decoy = skill(home, "other/private-location/demo", "Different skill");
+        fs::write(decoy.with_file_name("notes.txt"), "other notes").unwrap();
+        let alias = home.join("alias");
+        symlink("real", &alias).unwrap();
+
+        let environment = &mut fixture.context.environment;
+        environment.retain(|(key, _)| key != "HOME");
+        if variable != "HOME" {
+            environment.push(("HOME".into(), home.as_os_str().into()));
+        }
+        environment.push((
+            variable.into(),
+            alias.join("private-location").into_os_string(),
+        ));
+        let paths = SkillPaths::from_environment_snapshot(environment)
+            .unwrap()
+            .unwrap();
+        // The configured directory uses the real path. Only its public label
+        // depends on the captured alias.
+        let mut settings = SkillSettings::default();
+        settings
+            .additional_dirs
+            .push(file.parent().unwrap().to_owned());
+        let catalog = discover_with_labels(
+            &paths,
+            &settings,
+            &DiscoveryLimits::default(),
+            &AtomicBool::new(false),
+            ResourceLabels::from_snapshot(environment, home),
+        )
+        .unwrap();
+        let loaded = catalog
+            .load_tool(
+                json!({"name":"editing"}),
+                Invocation::Model,
+                &[],
+                &Artifacts::default(),
+                &Cancellation::new(),
+            )
+            .unwrap();
+        let source = loaded.structured_content["skill"]["source_path"]
+            .as_str()
+            .unwrap();
+        assert_eq!(catalog.origin_label(&catalog.skills[0]), Path::new(source));
+        let index = catalog.prompt_index().unwrap();
+        assert!(index.contains(source));
+        for text in [
+            index,
+            serde_json::to_string(&catalog).unwrap(),
+            serde_json::to_string(&loaded).unwrap(),
+        ] {
+            assert!(!text.contains("private-location"), "{text}");
+        }
+        let notes = Path::new(source).with_file_name("notes.txt");
+        let read = fixture.call("read", json!({"path":notes})).await.unwrap();
+        assert!(common::text(&read).contains("original notes"));
+
+        fs::remove_file(&alias).unwrap();
+        symlink("other", &alias).unwrap();
+        catalog.load("editing", Invocation::Model).unwrap();
+        assert!(fixture.call("read", json!({"path":source})).await.is_err());
+        assert!(fixture.call("read", json!({"path":notes})).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_link_to_just_the_skill_file_keeps_the_targets_siblings() {
     use quip_tools::{ResourceLabels, skills::discover_with_labels};
     use std::{fs, os::unix::fs::symlink, sync::atomic::AtomicBool};
@@ -677,6 +759,13 @@ async fn links_into_a_private_override_hide_its_canonical_spelling() {
             // An unlabelled origin advertises the original target directly.
             let read = fixture.call("read", json!({"path":notes})).await.unwrap();
             assert!(common::text(&read).contains("from the target"));
+            // That location still depends on the override's directory alias.
+            let other = home.join("other/private-override/shared");
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join("notes.txt"), "other notes").unwrap();
+            fs::remove_file(home.join("alias")).unwrap();
+            symlink("other", home.join("alias")).unwrap();
+            assert!(fixture.call("read", json!({"path":notes})).await.is_err());
         } else {
             assert!(fixture.call("read", json!({"path":notes})).await.is_err());
         }

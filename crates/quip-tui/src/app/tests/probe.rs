@@ -911,6 +911,7 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
         ),
         suspect: Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU".into()),
         degraded: None,
+        pool_notice: None,
         pipeline_off: None,
     };
     off.current = Some(summary(524_288, true));
@@ -924,6 +925,24 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     press(&mut app, &actions, KeyCode::Esc);
     capacity(&mut app, off.clone());
     // Under `off` the suspect measurement waits for doctor.
+    assert!(app.probe.banner.is_none());
+    app.update(Update::PoolNotice(Some("Waiting for the engine.".into())));
+    assert_eq!(app.probe.banner.as_deref(), Some("Waiting for the engine."));
+    app.update(Update::PoolNotice(None));
+    assert!(app.probe.banner.is_none());
+    assert_eq!(app.probe.status.as_ref().unwrap().health, off.health);
+    let mut shared = off.clone();
+    shared.health = Some(CapacityHealth {
+        pool_notice: Some("Memory pressure limited Quip to one request at a time.".into()),
+        ..Default::default()
+    });
+    capacity(&mut app, shared.clone());
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some("Memory pressure limited Quip to one request at a time.")
+    );
+    press(&mut app, &actions, KeyCode::Esc);
+    capacity(&mut app, shared);
     assert!(app.probe.banner.is_none());
     let mut second = off.clone();
     second.health = None;

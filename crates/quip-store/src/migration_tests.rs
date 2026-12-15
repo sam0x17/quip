@@ -46,6 +46,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     );
     assert!(table_exists(&migrated, "v3"));
     let mut migrated = Store {
+        process_exited: None,
         connection: migrated,
         path: Some(path.clone()),
         limits: Default::default(),
@@ -62,6 +63,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     assert!(!table_exists(&backup, "v2"));
     assert!(!table_exists(&backup, "v3"));
     let backup = Store {
+        process_exited: None,
         connection: backup,
         path: Some(saved[0].clone()),
         limits: Default::default(),
@@ -103,6 +105,7 @@ fn failed_upgrade_rolls_back_every_schema_step_and_keeps_the_backup() {
     assert_eq!(saved.len(), 1);
     let backup_bytes = fs::read(&saved[0]).unwrap();
     let backup = Store {
+        process_exited: None,
         connection: schema::read_only(&saved[0]).unwrap(),
         path: Some(saved[0].clone()),
         limits: Default::default(),
@@ -162,6 +165,7 @@ fn goal_schema_upgrade_retains_existing_legacy_records_and_receipts() {
     .unwrap();
     assert_eq!(version(&connection), 2);
     let mut original = Store {
+        process_exited: None,
         connection,
         path: Some(path.clone()),
         limits: Default::default(),
@@ -236,6 +240,7 @@ fn goal_schema_upgrade_retains_existing_legacy_records_and_receipts() {
     assert_eq!(version(&backup), 2);
     assert!(!table_exists(&backup, "goal_heads"));
     let backup = Store {
+        process_exited: None,
         connection: backup,
         path: None,
         limits: Default::default(),
@@ -296,6 +301,7 @@ fn open_v1(path: &Path) -> Store {
     let mut connection = Connection::open(path).unwrap();
     schema::initialize_with_migrations(&mut connection, Some(path), &[]).unwrap();
     Store {
+        process_exited: None,
         connection,
         path: Some(path.to_owned()),
         limits: Default::default(),
