@@ -107,12 +107,14 @@ done
 /// refuses to execute a file that is open for writing anywhere ("Text file
 /// busy").
 fn write_script(path: &Path, script: &str) {
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut writer = quip_types::spawning::exclusive(|| {
+        Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+    })
+    .unwrap();
     writer
         .stdin
         .take()

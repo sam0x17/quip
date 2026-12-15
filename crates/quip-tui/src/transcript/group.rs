@@ -12,14 +12,15 @@
 //! changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Place, Region, Rows,
-    Section, ToolPreview, Transcript, TranscriptTheme, TurnNotices, agent, compact,
+    AgentNames, DiffView, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Place, Region,
+    Rows, Section, ToolPreview, Transcript, TranscriptTheme, TurnNotices, agent, compact,
     tool::{BoxState, render_tool},
 };
-use quip_types::{Collapse, JobId, NodeId, SessionId, ToolSummary};
+use quip_types::{Collapse, JobId, NodeId, SessionId, ToolState, ToolSummary};
 use ratatui::{style::Style, text::Line};
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -31,6 +32,8 @@ pub(super) struct Call {
     pub(super) section: usize,
     pub(super) result: Option<NodeId>,
     pub(super) summary: Option<Box<ToolSummary>>,
+    /// Proposed replacements for an edit in the live overlay only.
+    proposal: Option<Arc<DiffView>>,
 }
 
 impl Call {
@@ -257,6 +260,7 @@ pub(super) struct CallView<'a> {
     pub(super) name: &'a str,
     pub(super) preview: &'a ToolPreview,
     pub(super) args: &'a str,
+    pub(super) proposal: Option<&'a DiffView>,
     pub(super) result: Option<&'a Entry>,
     pub(super) summary: Option<&'a ToolSummary>,
     /// The names of the chat's parent and child agents.
@@ -949,6 +953,7 @@ impl Transcript {
                 name: &section.title,
                 preview,
                 args: &section.body,
+                proposal: None,
                 result,
                 summary,
                 names: &self.names,
@@ -971,6 +976,7 @@ impl Transcript {
                 section: section_index,
                 result: result.map(|entry| entry.id),
                 summary: summary.cloned().map(Box::new),
+                proposal: None,
             };
             calls.push((call, shape, view.kind(), preview, unknown));
         }
@@ -1013,7 +1019,26 @@ impl Transcript {
                 grouping.push(Piece::Notices(entry.id, Place::BeforeCall(index)));
             }
             if live.is_some_and(|live| call.section >= live) {
+                // Only the committed assistant message has final arguments.
+                // Compute the visible proposal once per grouping pass.
+                let proposal = if kind == ToolKind::Edit
+                    && call.result.is_none()
+                    && (!self.collapse.changes
+                        || display.tools
+                        || display.overrides.get(&Item::Row {
+                            node: entry.id,
+                            section: call.section,
+                        }) == Some(&true))
+                    && let Some(id) = &preview.id
+                    && self.summaries.get(id).is_none_or(|summary| {
+                        matches!(summary.state, ToolState::Prepared | ToolState::Started)
+                    }) {
+                    DiffView::proposal(&entry.sections[call.section].body).map(Arc::new)
+                } else {
+                    None
+                };
                 pending.push(Call {
+                    proposal,
                     summary: None,
                     ..call
                 });
@@ -1204,6 +1229,7 @@ impl Transcript {
             name: &section.title,
             preview,
             args: &section.body,
+            proposal: call.proposal.as_deref(),
             result,
             summary: call.summary.as_deref(),
             names: &self.names,

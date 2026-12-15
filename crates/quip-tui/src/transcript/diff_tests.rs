@@ -212,3 +212,54 @@ fn a_truncated_view_names_the_saved_patch() {
     assert!(view.bytes() > 0);
     assert_eq!(DiffView::new("", false, None, None).truncated, None);
 }
+
+#[test]
+fn proposed_replacements_use_safe_fragments_without_guessed_line_numbers() {
+    let args = serde_json::json!({"path": "src/table.py", "edits": [
+        {"oldText": "keep\r\n\told value\r\nend", "newText": "keep\n\tnew value\nend"},
+        {"oldText": "\u{1b}[31mremove 界\u{1b}[0m\n", "newText": ""},
+        {"oldText": "unchanged", "newText": "unchanged"},
+    ]});
+    let view = DiffView::proposal(&args.to_string()).unwrap();
+    let lines = &view.lines;
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0].text, "-    old value");
+    assert_eq!(lines[1].text, "+    new value");
+    assert_eq!(lines[0].role, DiffRole::Removed);
+    assert_eq!(lines[1].role, DiffRole::Added);
+    assert_eq!(&lines[0].text[lines[0].inverse[0].clone()], "old");
+    assert_eq!(&lines[1].text[lines[1].inverse[0].clone()], "new");
+    assert!(lines[2].skip);
+    assert_eq!(lines[3].text, "- remove 界");
+    assert_eq!(lines[3].gutter, 1);
+    assert_eq!(view.truncated, None);
+
+    let spaces = serde_json::json!({"path":"f", "edits":[{"oldText":"a  b","newText":"a b"}]});
+    let view = DiffView::proposal(&spaces.to_string()).unwrap();
+    assert_eq!(view.lines[0].text, "- a  b");
+    assert_eq!(view.lines[1].text, "+ a b");
+}
+
+#[test]
+fn edit_proposal_checks_the_whole_call_and_bounds_both_sides() {
+    let mut args = serde_json::json!({"path": "f", "edits": [
+        {"oldText": "before\n".repeat(60), "newText": "after\n".repeat(60)}
+    ]});
+    let view = DiffView::proposal(&args.to_string()).unwrap();
+    assert_eq!(view.lines.len(), 20);
+    assert_eq!(view.lines[0].text, "- before");
+    assert_eq!(view.lines[19].text, "+ after");
+    assert!(view.truncated.is_some());
+    let full = args.to_string();
+    assert!(DiffView::proposal(&full[..full.len() - 1]).is_none());
+    args["edits"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"oldText": "missing"}));
+    assert!(DiffView::proposal(&args.to_string()).is_none());
+    for old in ["", "identical", "\u{1b}[31m"] {
+        let args =
+            serde_json::json!({"path":"f", "edits": [{"oldText":old, "newText":"identical"}]});
+        assert!(DiffView::proposal(&args.to_string()).is_none());
+    }
+}

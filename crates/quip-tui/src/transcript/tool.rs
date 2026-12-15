@@ -119,18 +119,39 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
             },
         ));
     }
-    // Keep the timer clear of the filename link, without causing
-    // a long title to rewrap as the clock ticks.
-    if let Some(time) = view
-        .duration()
-        .or_else(|| elapsed.and_then(super::compact::running))
-    {
+    // Keep the timer out of file links and copied commands. A running
+    // clock may change width, so only a settled time gets its own row.
+    let mut fallback = view.duration();
+    let running = elapsed.and_then(super::compact::running);
+    let mut inline = None;
+    if let Some(time) = fallback.as_ref().or(running.as_ref()) {
         let suffix = Span::styled(format!(" · {time}"), rows.theme.tool_output);
-        if title.iter().map(Span::width).sum::<usize>() + suffix.width() + 2 <= usize::from(width) {
+        let from = title.iter().map(Span::width).sum::<usize>() + 1;
+        let to = from + suffix.width();
+        if to < usize::from(width) {
             title.push(suffix);
+            inline = Some((from as u16, to as u16));
+            fallback = None;
         }
     }
+    let header = rows.pushed;
     rows.styled_linked(&title, &links, width, base, true);
+    if let Some(hole) = inline
+        && let Some(source) = rows.source_mut(header)
+    {
+        source.hole = hole;
+    }
+    if let Some(time) = fallback {
+        let label = format!("Took {time}");
+        let text = if label.len() + 2 <= usize::from(width) {
+            &label
+        } else {
+            &time
+        };
+        let start = rows.pushed;
+        rows.padded(text, width, rows.theme.muted, base, true);
+        rows.synthetic_since(start);
+    }
     if agent {
         // A failure shows what was asked only when expanded, above the
         // error output; a success or pending call shows it with what the
@@ -155,6 +176,12 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                 rows.theme.tool_output,
             );
         }
+    } else if let Some(proposal) = view.proposal {
+        rows.blank(base);
+        let start = rows.pushed;
+        rows.padded("Proposed edit", width, rows.theme.muted, base, true);
+        rows.synthetic_since(start);
+        render_diff(rows, width, proposal, base);
     } else if name == "write" && !write_diff && !args.is_empty() {
         rows.blank(base);
         render_write_body(rows, width, args, expanded, base);

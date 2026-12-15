@@ -176,6 +176,22 @@ fn tool_boxes_copy_their_title_and_output_without_the_box() {
 }
 
 #[test]
+fn a_command_copies_without_its_timer_on_either_side_of_a_resize() {
+    let command = "echo Hello from 東京";
+    let mut answer = result("b", "done");
+    answer.step_ms = Some(152_000);
+    let nodes = [
+        call("b", "bash", serde_json::json!({"command": command})),
+        answer,
+    ];
+    for (width, label) in [(80, " · 2m 32s"), (18, "Took 2m 32s"), (6, "2m")] {
+        let drawn = Drawn::new(&nodes, width);
+        assert!(drawn.screen().iter().any(|row| row.contains(label)));
+        assert_eq!(drawn.copy_all(), format!("$ {command}\ndone"));
+    }
+}
+
+#[test]
 fn diffs_keep_their_sign_column_and_drop_line_numbers() {
     let patch = "@@ -1,3 +1,3 @@\n context line\n-old  value\n+new  value\n";
     let drawn = Drawn::with(

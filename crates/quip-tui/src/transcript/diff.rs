@@ -57,7 +57,7 @@ impl EditFile {
     }
 }
 
-/// A patch converted for display once, when it arrives.
+/// A recorded patch or a pending proposal converted for display.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DiffView {
     pub(crate) lines: Vec<DiffLine>,
@@ -88,6 +88,68 @@ impl DiffView {
         }
     }
 
+    /// Only the replacement fragments are known until the edit runs. Strip
+    /// their shared lines and reuse the patch styles without file coordinates.
+    /// The section holds at most 8 KiB of JSON and may end mid-argument.
+    pub(super) fn proposal(args: &str) -> Option<Self> {
+        const LIMIT: usize = 20;
+        let args: serde_json::Value = serde_json::from_str(args).ok()?;
+        if args.as_object()?.len() != 2 || args.get("path")?.as_str()?.trim().is_empty() {
+            return None;
+        }
+        let mut changes = Vec::new();
+        let mut truncated = false;
+        for edit in args.get("edits")?.as_array()? {
+            if edit.as_object()?.len() != 2 {
+                return None;
+            }
+            let mut old = fragment_lines(edit.get("oldText")?.as_str()?)?;
+            let new = fragment_lines(edit.get("newText")?.as_str()?)?;
+            if new.is_empty() && old.last().is_some_and(String::is_empty) {
+                old.pop();
+            }
+            if old.is_empty() {
+                return None;
+            }
+            if truncated || old == new {
+                continue;
+            }
+            let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+            let old = &old[start..];
+            let new = &new[start..];
+            let end = old
+                .iter()
+                .rev()
+                .zip(new.iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let removed = &old[..old.len() - end];
+            let added = &new[..new.len() - end];
+            // Give both sides room even when a large removal comes first.
+            let gap = usize::from(!changes.is_empty());
+            let budget = LIMIT.saturating_sub(changes.len() + gap);
+            if budget < usize::from(!removed.is_empty()) + usize::from(!added.is_empty()) {
+                truncated = true;
+                continue;
+            }
+            if gap != 0 {
+                changes.push((Mark::Skip, 0, String::new()));
+            }
+            let before = removed.len().min(budget - added.len().min(budget / 2));
+            for (mark, lines, cap) in [
+                (Mark::Removed, removed, before),
+                (Mark::Added, added, budget - before),
+            ] {
+                truncated |= lines.len() > cap;
+                changes.extend(lines.iter().take(cap).map(|text| (mark, 0, text.clone())));
+            }
+        }
+        (!changes.is_empty()).then(|| Self {
+            lines: format_lines(&changes, 0),
+            truncated: truncated.then(|| "... (proposal truncated)".to_owned()),
+        })
+    }
+
     /// Bytes held, for the patch cache's bound.
     pub(crate) fn bytes(&self) -> usize {
         let line = std::mem::size_of::<DiffLine>();
@@ -100,6 +162,20 @@ impl DiffView {
                 .map(|diff| line + diff.text.len() + diff.inverse.len() * range)
                 .sum::<usize>()
     }
+}
+
+/// Decode controls only after parsing JSON, just as for a pending write.
+/// Retain an empty final fragment so a newline change remains visible.
+fn fragment_lines(text: &str) -> Option<Vec<String>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "   ");
+    let safe = super::safe_text_whole(&normalized);
+    (!safe.is_empty()).then(|| safe.split('\n').map(str::to_owned).collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,6 +298,11 @@ pub(crate) fn display_lines(patch: &str, file: Option<EditFile>) -> Vec<DiffLine
             .to_string()
             .len(),
     };
+    format_lines(&numbered, width)
+}
+
+// A zero-width gutter marks a proposal without file line numbers.
+fn format_lines(numbered: &[(Mark, usize, String)], width: usize) -> Vec<DiffLine> {
     let mut lines = Vec::with_capacity(numbered.len());
     let mut index = 0;
     while index < numbered.len() {
@@ -231,8 +312,8 @@ pub(crate) fn display_lines(patch: &str, file: Option<EditFile>) -> Vec<DiffLine
             index += 1;
             continue;
         }
-        let removed_end = run_end(&numbered, index, Mark::Removed);
-        let added_end = run_end(&numbered, removed_end, Mark::Added);
+        let removed_end = run_end(numbered, index, Mark::Removed);
+        let added_end = run_end(numbered, removed_end, Mark::Added);
         let pair = (removed_end - index == 1 && added_end - removed_end == 1)
             .then(|| paired(&numbered[index], &numbered[removed_end], width))
             .flatten();
@@ -278,7 +359,11 @@ fn prefix(mark: Mark, number: usize, width: usize) -> String {
         Mark::Added => '+',
         Mark::Context | Mark::Skip => ' ',
     };
-    format!("{sign}{number:>width$} ")
+    if width == 0 {
+        format!("{sign} ")
+    } else {
+        format!("{sign}{number:>width$} ")
+    }
 }
 
 fn role(mark: Mark) -> DiffRole {
@@ -357,6 +442,14 @@ fn paired(
         }
     }
     let [removed, added] = lines;
+    // The word diff can normalize unchanged whitespace. Keep proposed
+    // replacement text exact even when that means no word highlights.
+    if width == 0
+        && (removed.text.strip_prefix("- ") != Some(old)
+            || added.text.strip_prefix("+ ") != Some(new))
+    {
+        return None;
+    }
     Some((removed, added))
 }
 

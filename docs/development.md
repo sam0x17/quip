@@ -8488,10 +8488,11 @@ Editing src/calc.py…`, `⠋ Running cargo test · 12s`, `⠋ Starting Reviewer
 calls in order, so the calls after it wait, and they, like a call the model is
 still streaming, show no time. A write's or edit's text is not shown, hence
 the `…`. The row is cut as other rows are. With the kind's switch off, or while
-Ctrl-O is on, the call is its pending box instead, with
-a write's preview. The rows before the first such call are drawn once; the
-calls after it are drawn on every frame, before the notices that follow them,
-so the spinner and the time move without drawing the transcript again. A call
+Ctrl-O is on, the call is its pending box instead. A write previews its
+content. An edit can show its proposed replacements after the assistant
+finishes streaming. Quip draws the rows before the first such call once.
+It redraws the calls after it on every frame, before the notices that follow
+them, so the spinner and timer move without redrawing the transcript. A call
 the model is still streaming is drawn the same way under the streaming reply.
 A pending call ends a run of rows, so a message's hidden thinking shows
 `Thinking...` while its call runs; when the call settles, it joins the row
@@ -8659,18 +8660,25 @@ edit, so line numbers are padded to the longer file's line breaks plus one and
 a final `...` is shown only when lines follow the last change. An
 edit recorded before those facts, or one sent by an older daemon, pads to the
 last line a hunk covers and shows a final `...` after four lines of context.
-Two differences from the reference agent remain open. `similar`, which
-produces Quip's patch, and jsdiff, which the reference agent uses, can choose
-different hunks around repeated lines. Once a pending edit's arguments are
-final, the reference agent draws its diff before the tool runs, computed from
-the file in its own process. Quip's terminal does not
-read the project's files, and the daemon has no request for such a preview yet,
-so a pending edit's box, such as that of an edit waiting behind a running
-command, shows only its title until the call settles, as it does while the
-arguments stream. This difference is not one of the deviations the design
-permits: closing it needs a daemon request that the design does not define yet.
-The local `pending` PTY scenario compares that state with the reference agent
-and reports it as a known gap. A pending write's box shows a preview of its
+The patch generator `similar` and the reference agent's jsdiff can choose
+different hunks around repeated lines.
+
+A pending edit waiting behind another call shows **Proposed edit** in its
+box once the assistant message is saved. The terminal compares the
+`oldText` and `newText` fragments in each replacement, omits matching
+leading and trailing lines, and shows up to 20 lines in argument order.
+The preview appears in the full preset, under Ctrl-O and when opening
+a compact row. While the model is streaming, or when the arguments
+are incomplete or cut by the history limit, the box keeps its title.
+A failure replaces the proposal with the error. A successful edit
+uses the recorded patch.
+
+Exact pending previews remain open for TX-06. The terminal has no
+verified file snapshot and never reads the working file to compute a
+diff. Only the actual edit can check the match and supply surrounding
+lines and file line numbers.
+
+A pending write's box shows a preview of its
 content: the first
 ten lines, without empty lines at the end, then `... (N more lines, M total,
 ctrl+o to expand)`. Quip draws a write's lines in the tool output color,
@@ -13662,6 +13670,51 @@ The `load_context` microbenchmarks exercise fresh projections. Compare
 the traced harness's `load_context` spans within a multi-step turn to
 measure projection reuse.
 
+### Failure matrix
+
+Run these tests in a disposable checkout with isolated homes and a local
+provider fixture. They interrupt child processes, restart private daemons
+and fill disposable storage. Keep personal service directories and the
+user service manager outside the test environment.
+
+```sh
+cargo test --locked -p quip-cli -p quip-runtime -p quip-store -p quip-tools --features quip-runtime/server --test failure_matrix
+QUIP_TEST_SEEDS=50 cargo test --locked -p quip-cli --test failure_matrix journal_stays_consistent
+cargo test --locked -p quip-runtime --features server --test turn_execution full_mailbox_refusal
+cargo test --locked -p quip-runtime --features server --test turn_execution a_refresh_during_a_turn
+cargo test --locked -p quip-runtime --features server --lib an_engine_surviving_daemon_death
+```
+
+The first command exercises the four integration targets. Use a positive
+`QUIP_TEST_SEEDS` to vary how many journal commit points the seeded crash
+test tries. The default is five. The final three commands cover backpressure
+at the real mailbox limit, a refresh between two tool calls, and ownership
+of surviving llama.cpp and oMLX workers. Run the full workspace suite too.
+It includes service activation and rollback, settings writes and terminal
+behavior outside the four targets.
+
+| Failure | What to check after recovery |
+| --- | --- |
+| Interrupted commit, settings write or activation | A complete document or generation, consistent journal and one result for each accepted command |
+| Lost response during a tool call, Git integration or compaction | Settled results appear once. An uncertain side effect stays marked unknown. Raw history survives an incomplete summary. |
+| Full mailbox or lost mail acknowledgment | A refused send can be retried. An accepted send reaches the recipient once. |
+| Disconnected client, malformed stream or unavailable provider | Other connections remain usable and retries respect their budgets. A partial call never becomes runnable. |
+| Environment refresh or lost snapshot | A running turn keeps its environment. A missing snapshot blocks dispatch. A refresh applies to the next turn. |
+| Full file system | New writes fail safely, reads remain available where possible and a retry after freeing space preserves accepted work. |
+
+An ordinary test run can skip the real storage exercise when there is no
+dedicated volume. For the separate [CI storage step](#ci-and-packaging),
+the platform scripts supply `QUIP_TEST_SMALL_VOLUME` and set
+`QUIP_TEST_REQUIRE_SMALL_VOLUME=1` so missing storage fails the run. Never
+point the test at a general-purpose volume. On macOS also verify the
+private image was detached and removed. On Linux check both the daemon
+test and the smaller external-session write test.
+
+Use [test support](#test-support) for prebuilt fixture overrides and
+[the fault plan](#fault-injection) for role and marker selection. The
+rehearsals use isolated service fixtures. Running these tests does not
+qualify an installed service or a live model.
+
 ### Fault injection
 
 `quip_types::fault` marks places in production code where a test may pause,
@@ -13691,13 +13744,14 @@ or rebuild it with `cargo build -p quip-cli --locked`. CI runs `cargo test -p
 quip-types` without the feature and checks that the normal dependency trees of
 `quip-cli` and the workspace build `quip-types` without it.
 
-`quip_types::fault::KNOWN_POINTS` lists the points; each accepts only the
-actions its call site can perform. Production code calls one so far,
-`settings.vanished_grace_ms`: a `param` there sets how long a `settings.toml`
-that disappeared keeps its last contents in force, one second otherwise, so a
-test can keep an editor's rename window open however slow the machine. The
-journal, settings write, blob, environment, setup, executor and workspace
-sites land with the failure-matrix rows that use them.
+`quip_types::fault::KNOWN_POINTS` is the [catalog of injection
+sites](../crates/quip-types/src/fault.rs). It specifies allowed actions for
+each point. For example, the daemon can pause just after a journal commit,
+return a storage error during a blob write or stop before confirming a Git
+integration. The tests also interrupt settings replacement, environment
+publication, activation and rollback, tool dispatch and settlement, and
+checkpoint creation. `settings.vanished_grace_ms` controls how long the
+previous settings remain in force after a file disappears.
 
 A `quip` process reads its plan once, from `QUIP_FAULTS`, after the hidden
 `__exec-gate`, `__shell-guard` and clipboard helpers have returned, so those

@@ -1509,11 +1509,13 @@ mod tests {
         use super::*;
 
         for (force, expire_inspection) in [(false, false), (false, true), (true, false)] {
-            let child = Command::new("/bin/sh")
-                .args(["-c", "exit 0"])
-                .process_group(0)
-                .spawn()
-                .unwrap();
+            let child = quip_types::spawning::shared(|| {
+                Command::new("/bin/sh")
+                    .args(["-c", "exit 0"])
+                    .process_group(0)
+                    .spawn()
+            })
+            .unwrap();
             let mut process = OwnedProcess::new(child).unwrap();
             assert!(
                 waitid(
@@ -1557,11 +1559,13 @@ mod tests {
     fn forced_cleanup_gets_a_fresh_deadline_that_does_not_extend() {
         use super::*;
 
-        let child = Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let child = quip_types::spawning::shared(|| {
+            Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .process_group(0)
+                .spawn()
+        })
+        .unwrap();
         let mut process = OwnedProcess::new(child).unwrap();
         waitid(
             WaitId::Pid(process.pid),
@@ -1649,14 +1653,16 @@ mod tests {
     fn stopped_child_is_not_reported_as_exited() {
         use super::*;
 
-        let child = Command::new("/bin/sh")
-            .args(["-c", "kill -STOP $$; exit 0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let child = quip_types::spawning::shared(|| {
+            Command::new("/bin/sh")
+                .args(["-c", "kill -STOP $$; exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        })
+        .unwrap();
         let mut process = OwnedProcess::new(child).unwrap();
         let stopped = waitid(
             WaitId::Pid(process.pid),
@@ -1754,10 +1760,14 @@ mod tests {
     async fn a_drain_that_runs_after_its_deadline_reads_the_pipes_that_ended() {
         use std::io::Write;
 
-        let ((mut stdout, mut stderr), (mut stdout_writer, mut stderr_writer)) = pipes();
-        stdout_writer.write_all(&[b'o'; 8192]).unwrap();
-        stderr_writer.write_all(&[b'e'; 4096]).unwrap();
-        drop((stdout_writer, stderr_writer));
+        // Close both writers before any other test can start a process.
+        // Even a close-on-exec writer stays open between fork and exec.
+        let (mut stdout, mut stderr) = quip_types::spawning::exclusive(|| {
+            let (readers, (mut out, mut err)) = pipes();
+            out.write_all(&[b'o'; 8192]).unwrap();
+            err.write_all(&[b'e'; 4096]).unwrap();
+            readers
+        });
         let mut capture = capture();
         // The drain ran late: its deadline passed before it first polled
         // the pipes, and the runtime has not yet seen that they ended.
@@ -1779,7 +1789,8 @@ mod tests {
     async fn a_pipe_still_held_at_the_deadline_is_not_drained() {
         use std::io::Write;
 
-        let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) = pipes();
+        let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) =
+            quip_types::spawning::exclusive(pipes);
         stdout_writer.write_all(b"partial").unwrap();
         // A process outside the stopped group may still hold a pipe and
         // write to it all the while; the silent case follows below.
@@ -1818,7 +1829,8 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         for stdout_ended in [false, true] {
-            let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) = pipes();
+            let ((mut stdout, mut stderr), (mut stdout_writer, stderr_writer)) =
+                quip_types::spawning::exclusive(pipes);
             stdout_writer.write_all(b"done").unwrap();
             drop(stdout_writer);
             let mut chunk = [0_u8; 16];

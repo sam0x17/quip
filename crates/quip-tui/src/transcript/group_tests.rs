@@ -2455,6 +2455,116 @@ fn saved_step_times_survive_reopening_and_clicks_without_extending_file_links() 
 }
 
 #[test]
+fn a_long_command_keeps_one_time_through_clicks_and_resizing() {
+    let command =
+        "cargo test --workspace --all-targets --all-features --no-fail-fast --message-format short";
+    let mut chat = Chat::default();
+    chat.user("Test.")
+        .assistant(vec![bash("b", command)])
+        .result("b", "first\n2\n3\n4\n5\nlast", false)
+        .fact(ToolSummary {
+            wall_ms: Some(3100),
+            ..summary("b", "bash")
+        });
+    chat.nodes.last_mut().unwrap().step_ms = Some(4_000);
+    let mut transcript = chat.transcript(Appearance::default());
+    let closed = text(&mut transcript, 80);
+    assert!(
+        closed
+            .iter()
+            .any(|s| s.starts_with(" Ran cargo") && s.ends_with("(3.1s)"))
+    );
+    click(&mut transcript, 80, "Ran cargo");
+    for expanded in [false, true] {
+        let rows = text(&mut transcript, 80);
+        let at = rows.iter().position(|s| s == " Took 3.1s").unwrap();
+        assert_eq!(transcript.row_sources()[at], RowSource::SYNTHETIC);
+        assert_eq!(rows.concat().matches("3.1s").count(), 1);
+        assert!(!rows.concat().contains("4s"));
+        assert_eq!(rows.iter().any(|s| s == " first"), expanded);
+        let wide = text(&mut transcript, 120);
+        assert!(wide.contains(&format!(" $ {command} · 3.1s")));
+        assert_eq!(wide.concat().matches("3.1s").count(), 1);
+        click(&mut transcript, 80, "Took 3.1s");
+    }
+    assert_eq!(text(&mut transcript, 80), closed);
+    transcript.set_visibility(false, true);
+    assert_eq!(
+        text(&mut transcript, 80)
+            .concat()
+            .matches("Took 3.1s")
+            .count(),
+        1
+    );
+    transcript.set_visibility(false, false);
+    assert_eq!(text(&mut transcript, 80), closed);
+}
+
+#[test]
+fn a_box_time_keeps_file_links_intact_and_wraps_only_when_needed() {
+    let path = "src/components/menu.rs";
+    let mut chat = Chat::default();
+    chat.assistant(vec![read("r", path)])
+        .result("r", "hello", false);
+    chat.nodes.last_mut().unwrap().step_ms = Some(152_000);
+    let mut transcript = chat.transcript(Appearance::full());
+    transcript.set_links(true, Some("/work"), None);
+    let file = link(path, "file:///work/src/components/menu.rs");
+    let title = format!(" read {path}");
+    let timed = format!("{title} · 2m 32s");
+    let fits = timed.width() as u16 + 1;
+    assert_eq!(
+        linked_rows(&mut transcript, fits),
+        [(timed, vec![file.clone()])]
+    );
+    assert_eq!(
+        linked_rows(&mut transcript, fits - 1),
+        [(title, vec![file])]
+    );
+    assert!(
+        text(&mut transcript, fits - 1)
+            .iter()
+            .any(|s| s == " Took 2m 32s")
+    );
+    assert!(text(&mut transcript, 8).iter().any(|s| s == " 2m 32s"));
+    for width in 1..=8 {
+        let rows = text(&mut transcript, width);
+        assert!(rows.iter().all(|s| s.width() <= usize::from(width)));
+        let timer: String = rows
+            .iter()
+            .zip(transcript.row_sources())
+            .filter(|(_, source)| source.synthetic)
+            .flat_map(|(s, _)| s.split_whitespace())
+            .collect();
+        assert_eq!(timer, "2m32s");
+    }
+}
+
+#[test]
+fn a_running_or_unmeasured_box_does_not_grow_a_timer_row() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![bash("b", "cargo check --workspace")]);
+    let mut live = chat.transcript(Appearance::full());
+    live.set_live(true);
+    let initial = with_live(&mut live, 24, Duration::ZERO);
+    assert!(initial.iter().any(|s| s.contains("$ cargo")));
+    assert_eq!(with_live(&mut live, 24, Duration::from_secs(152)), initial);
+    chat.result("b", "failed", true);
+    let mut failed = chat.transcript(Appearance::full());
+    assert!(!text(&mut failed, 24).concat().contains("Took"));
+    chat.nodes.last_mut().unwrap().step_ms = Some(35);
+    let mut failed = chat.transcript(Appearance::full());
+    assert!(text(&mut failed, 24).iter().any(|s| s == " Took <1s"));
+    chat.fact(ToolSummary {
+        uncertain: true,
+        is_error: Some(true),
+        ..summary("b", "bash")
+    });
+    let mut uncertain = chat.transcript(Appearance::default());
+    assert!(!text(&mut uncertain, 24).concat().contains("Took"));
+}
+
+#[test]
 fn a_group_exposes_each_time_separately_and_does_not_guess_a_total() {
     let mut chat = Chat::default();
     chat.user("Read two files.")
@@ -2495,4 +2605,104 @@ fn quick_completed_steps_show_a_duration_too() {
         shown(&mut transcript, 60, "Thinking"),
         [" Thinking (<1s)...", " B"]
     );
+}
+
+fn proposed_edit() -> serde_json::Value {
+    serde_json::json!({"path": "src/table.py", "edits": [
+        {"oldText": "row = old", "newText": "row = new"}
+    ]})
+}
+
+#[test]
+fn an_edit_waiting_behind_a_command_shows_a_proposal_only_in_its_live_box() {
+    let mut chat = Chat::default();
+    chat.user("Update the table.")
+        .assistant(vec![bash("b", "make"), call("e", "edit", proposed_edit())]);
+    let mut transcript = chat.transcript(Appearance::full());
+    assert!(
+        !text(&mut transcript, 80)
+            .iter()
+            .any(|s| s.contains("Proposed"))
+    );
+    transcript.set_live(true);
+    for expanded in [false, true] {
+        transcript.set_visibility(true, expanded);
+        let rows = shown_live(&mut transcript, 80, "edit src/table.py", Duration::ZERO);
+        let rows: Vec<_> = rows
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                " edit src/table.py",
+                " Proposed edit",
+                " - row = old",
+                " + row = new"
+            ]
+        );
+        assert!(transcript.edits().is_empty());
+    }
+
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    let folded = with_live(&mut transcript, 80, Duration::ZERO);
+    assert!(!folded.iter().any(|s| s.contains("row =")));
+    let at = folded
+        .iter()
+        .position(|s| s.contains("Editing src/table.py"))
+        .unwrap();
+    assert!(transcript.click(at, 3, 80));
+    let open = with_live(&mut transcript, 80, Duration::ZERO);
+    let at = open.iter().position(|s| s.contains("+ row = new")).unwrap();
+    assert!(transcript.click(at, 3, 80));
+    assert_eq!(with_live(&mut transcript, 80, Duration::ZERO), folded);
+}
+
+#[test]
+fn a_proposal_never_comes_from_streaming_or_replaces_an_error_or_saved_patch() {
+    let mut chat = Chat::default();
+    chat.user("Update.")
+        .assistant(vec![call("e", "edit", proposed_edit())]);
+    let mut transcript = chat.transcript(Appearance::full());
+    let live = Live {
+        spinner: &|_| ' ',
+        elapsed: &|_| None,
+    };
+    // Even a complete JSON object can still be part of a streaming reply.
+    let (stream, _, _) =
+        transcript.tool_preview_rows("edit", &proposed_edit().to_string(), 80, false, &live, "e");
+    assert!(!stream.iter().any(|s| s.to_string().contains("row =")));
+    transcript.set_live(true);
+    assert!(
+        with_live(&mut transcript, 80, Duration::ZERO)
+            .iter()
+            .any(|s| s.contains("Proposed"))
+    );
+    transcript.set_summaries(&HashMap::from([("e".into(), summary("e", "edit"))]));
+    assert!(
+        !with_live(&mut transcript, 80, Duration::ZERO)
+            .iter()
+            .any(|s| s.contains("Proposed"))
+    );
+    for failed in [true, false] {
+        let mut finished = Chat::default();
+        finished
+            .user("Update.")
+            .assistant(vec![call("e", "edit", proposed_edit())])
+            .result("e", if failed { "oldText mismatch" } else { "ok" }, failed);
+        transcript.replace(&finished.nodes);
+        transcript.set_diffs(HashMap::from([(
+            "e".into(),
+            EditDiff::ready("@@ -1 +1 @@\n-before\n+saved\n"),
+        )]));
+        let rows = with_live(&mut transcript, 80, Duration::ZERO).join("\n");
+        assert!(
+            !rows.contains("Proposed") && !rows.contains("row ="),
+            "{rows}"
+        );
+        assert_eq!(rows.contains("oldText mismatch"), failed);
+        assert_eq!(rows.contains("+1 saved"), !failed);
+    }
 }

@@ -326,6 +326,21 @@ The warm probe dropped 4,096 tokens and measured both replies again on a fresh w
 
 All three loads used cached weights. Even the first read only 155,660,288 bytes from storage. The five-minute estimate covers a typical single near-full input. A second near-full input took the warm run to nearly eight minutes. The separate 80-second disk allowance still needs a fully uncached measurement. Both probes finished within the 15-minute soft budget and 40-minute limit.
 
+#### Two simultaneous chats on the raw router
+
+On December 15, 2026, llama.cpp `b13085` ran the Q3_K_M model on two RTX 4090s with the 20/22 layer split, F16 KV and two fixed slots of 262,144 tokens each. The server used flash attention with prompt caching and pipeline parallelism disabled. The capacity is per slot. The longest prompt in this trial used 100,022 tokens.
+
+The first attempt passed text recall but failed the image check. In a fresh run we removed unrelated recall markers from the image prompt and delimited its padding. The second run passed all four recall markers, identified eight colors in order with a 9,956-token image prompt and returned one streamed synthetic tool call. The harness did not execute the tool.
+
+| Active streams | Median summed decode (tokens/s) | Median total by elapsed time (tokens/s) |
+| ---: | ---: | ---: |
+| 1 | 141.63 | 123.57 |
+| 2 | 241.73 | 197.08 |
+
+Each row covers three short runs after the mixed inputs. The cache check is excluded. Both slot counters advanced together in the paired runs. Each of three mid-generation disconnects was followed by a successful response on the other slot. Free memory stayed at or above 7,075 and 8,126 MiB respectively. The cards peaked at 60 °C and 58 °C.
+
+Quip still needs separate checks of managed admission, recovery of queued work and the latency of a short prompt while a long one is loading. These results leave the managed concurrency setting unchanged.
+
 #### GPU switching and recovery
 
 On `711200c5` with two unlocked RTX 4090s, a normal turn ran at the warm measurement of 925,696 tokens. Quip wrote matching memory records for both GPUs. A second worker measured the same usage and reused those records. Both workers kept at least 1,231 MiB free on GPU 0 and 2,260 MiB on GPU 1.
