@@ -7,6 +7,9 @@ use std::{
 pub struct RuntimePaths {
     pub state: PathBuf,
     pub config: PathBuf,
+    /// The socket forwards to another computer. Its filesystem and
+    /// environment belong to the remote account.
+    pub remote: bool,
     /// Sent at connect time, including reconnects and secondary sockets.
     pub launch: std::sync::Arc<quip_types::LaunchResources>,
 }
@@ -16,6 +19,7 @@ impl RuntimePaths {
         Ok(Self {
             state: absolute(state.as_ref())?,
             config: absolute(config.as_ref())?,
+            remote: false,
             launch: Default::default(),
         })
     }
@@ -57,6 +61,10 @@ impl RuntimePaths {
             return Ok(legacy);
         }
         Ok(quip)
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote
     }
 
     pub fn socket(&self) -> PathBuf {

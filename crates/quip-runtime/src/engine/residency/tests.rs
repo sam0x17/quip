@@ -533,3 +533,22 @@ async fn a_younger_model_cannot_starve_the_first_full_window() {
         .unwrap();
     assert_eq!(engine.events(), ["load a", "unload a"]);
 }
+
+#[tokio::test]
+async fn inspect_prompt_requires_a_resident_model_with_time_to_count() {
+    let idle = Duration::from_secs(30);
+    let budget = Duration::from_secs(3);
+    let residency = Residency::new(Arc::new(NoUnload), Some(idle));
+    assert!(!residency.can_inspect("first", budget));
+    let active = residency.admit("first", session(1)).await.unwrap();
+    assert!(residency.can_inspect("first", budget));
+    assert!(!residency.can_inspect("other", budget));
+    let mut other = Box::pin(residency.admit("other", session(2)));
+    assert!(pending(&mut other).await);
+    assert!(!residency.can_inspect("first", budget));
+    drop(other);
+    drop(active);
+    assert!(residency.can_inspect("first", budget));
+    assert!(!residency.can_inspect("first", idle));
+    assert_eq!(residency.resident().as_deref(), Some("first"));
+}

@@ -1,6 +1,9 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
+pub(crate) mod activity;
 pub(crate) mod progress;
+pub(crate) mod timing;
+use activity::Phase;
 
 use crate::{capacity_view::CapacityView, release_update, source_update};
 use clap::Args;
@@ -304,7 +307,7 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
             progress::Session::Skip => return Ok(()),
             progress::Session::Following(stream) => {
                 eprintln!("Following the current Quip update. Ctrl-C stops watching.");
-                let result = progress::follow(stream, io::stderr()).await?;
+                let result = progress::follow_terminal(stream).await?;
                 if options.wait && result == QUEUED_BUSY {
                     // The first updater did not request --wait. Compete
                     // only to activate the queued build, never rediscover
@@ -399,21 +402,23 @@ async fn update(
             .await?;
         }
     }
-    let mut announced = false;
+    let mut waiting = None;
     loop {
         if options.automatic && !auto_enabled(&paths) {
             return Ok(None);
         }
-        match apply(
+        let result = apply(
             &queue,
             &running_cli,
             &paths,
             &home,
             options.install_path.as_deref(),
+            waiting.is_none().then_some(progress),
         )
-        .await
-        {
+        .await;
+        match result {
             Ok(Some(status)) => {
+                drop(waiting);
                 after_activation(&paths, progress);
                 return Ok(Some(serde_json::to_string_pretty(&status)?));
             }
@@ -421,11 +426,11 @@ async fn update(
                 return Ok(Some(r#"{"state":"up_to_date"}"#.into()));
             }
             Err(error) if busy(error.as_ref()) && options.wait => {
-                if !announced {
+                if waiting.is_none() {
                     progress.write(
                         b"Waiting for active turns to finish before restarting the Quip daemon.\n",
                     );
-                    announced = true;
+                    waiting = Some(progress.start(Phase::Waiting));
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -484,12 +489,21 @@ async fn discover(
         return Ok(());
     };
     verify_destination(&destination, before)?;
-    let revision = source_update::latest().await?;
+    let revision = progress
+        .during(Phase::Checking, source_update::latest())
+        .await?;
     if installation.revision() == revision {
         return Ok(());
     }
     progress.write(format!("Building Quip at {}\n", &revision[..12]).as_bytes());
-    let candidate = installation.build(&revision).await?;
+    let (candidate, elapsed) = progress
+        .build(
+            paths,
+            timing::BuildKind::Source,
+            installation.build(&revision),
+        )
+        .await?;
+    timing::remember(paths, timing::BuildKind::Source, elapsed);
     // A local Cargo reinstall, manual update, or settings change can win while
     // Cargo compiles. Only publish the source revision we started tracking.
     if automatic && !auto_enabled(paths) {
@@ -532,10 +546,12 @@ async fn apply(
     paths: &RuntimePaths,
     home: &Path,
     requested_path: Option<&Path>,
+    progress: Option<&progress::Progress>,
 ) -> Result<Option<ServiceStatus>> {
     let Some(claim) = queue.claim(|digest| installed.staged_update(digest))? else {
         return Ok(None);
     };
+    let _installing = progress.map(|p| p.start(Phase::Installing));
     let queued = claim.candidate().install_path.as_deref();
     // A queue created by an older CLI used ~/.local/bin/quip unless the caller
     // supplied --install-path. Its record does not identify the command.

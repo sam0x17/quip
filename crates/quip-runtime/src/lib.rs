@@ -65,6 +65,8 @@ mod preparation;
 #[cfg(feature = "client")]
 pub mod prompt;
 #[cfg(feature = "server")]
+mod prompt_inspection;
+#[cfg(feature = "server")]
 mod resources;
 #[cfg(feature = "client")]
 pub mod rpc;

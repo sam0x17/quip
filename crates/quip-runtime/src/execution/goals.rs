@@ -336,6 +336,18 @@ impl Supervisor {
         }
         let blobs = self.blobs.clone();
         let engine_available = self.engine_available();
+        let boundary = match &request.command {
+            GoalUserCommand::StopAfterTool { target, lease, .. } => self
+                .active
+                .get(&lease.run_id)
+                .filter(|active| {
+                    active.lease == *lease
+                        && active.session_id == request.session_id
+                        && active.goal == Some(target.id)
+                })
+                .and_then(|active| active.stop_after_tool.clone()),
+            _ => None,
+        };
         let (outcome, cancel) = self
             .journal
             .call(move |store| {
@@ -348,7 +360,13 @@ impl Supervisor {
                     Err(StoreError::NotFound { .. }) => {}
                     Err(error) => return Err(error),
                 }
-                control::apply(store, &blobs, &request, engine_available)
+                let result = control::apply(store, &blobs, &request, engine_available)?;
+                // Arm the exact executor inside the ordered journal job. A
+                // subsequent tool commit must observe the accepted request.
+                if let Some(boundary) = boundary {
+                    boundary.cancel();
+                }
+                Ok(result)
             })
             .await
             .map_err(store_error)?;
@@ -804,11 +822,21 @@ pub(crate) fn get_goal(
 /// The reason a blocked goal gives, which names the model failure that
 /// ended the last attempt of work that made no progress.
 fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
-    if matches!(block, quip_agent::goals::GoalBlock::Work {
-        reason: BlockReason::Dependency { dependency: DependencyId(1), detail, .. }, ..
-    } if detail == OUTPUT_LIMIT)
+    if let quip_agent::goals::GoalBlock::Work {
+        reason:
+            BlockReason::Dependency {
+                dependency: DependencyId(1),
+                detail,
+                ..
+            },
+        ..
+    } = block
     {
-        return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into();
+        match detail.as_str() {
+            OUTPUT_LIMIT => return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into(),
+            EMPTY_ANSWER => return "The model returned no answer or tool calls after retries. Use /goal resume to try again.".into(),
+            _ => {}
+        }
     }
     if matches!(
         block,
@@ -837,6 +865,9 @@ fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
 fn blocked_on(goal: &Goal) -> Option<String> {
     match goal.status(crate::now_ms()) {
         GoalStatus::Blocked {
+            block: quip_agent::goals::GoalBlock::NoProgress { .. },
+        } => Some("no new evidence · /goal resume".into()),
+        GoalStatus::Blocked {
             block:
                 quip_agent::goals::GoalBlock::Work {
                     reason: BlockReason::Permission { next_action, .. },
@@ -854,7 +885,11 @@ fn blocked_on(goal: &Goal) -> Option<String> {
                         },
                     ..
                 },
-        } if detail == OUTPUT_LIMIT => Some("output limit · /goal resume".into()),
+        } => match detail.as_str() {
+            OUTPUT_LIMIT => Some("output limit · /goal resume".into()),
+            EMPTY_ANSWER => Some("empty reply · /goal resume".into()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -892,20 +927,27 @@ pub(crate) fn render_card_goal(
 // interruptions and incomplete tool calls alone never qualify.
 const OUTPUT_LIMIT: &str = "Truncated: model output reached its length limit";
 
-fn output_cutoff(run: &Run) -> bool {
-    run.state == RunState::Blocked && run.reason.as_deref() == Some(OUTPUT_LIMIT)
+const EMPTY_ANSWER: &str =
+    "context is not valid for this request: provider returned no answer or tool calls";
+
+fn retryable_output(run: &Run, expected: RunState) -> Option<&str> {
+    run.reason
+        .as_deref()
+        .filter(|reason| run.state == expected && matches!(*reason, OUTPUT_LIMIT | EMPTY_ANSWER))
 }
 
 /// A user prompt ended the old turn, but not its goal. Only the latest
-/// settled attempt of this very goal on this branch can carry a cutoff.
-fn yielded_cutoff(tx: &GoalTransaction<'_>, goal: &GoalRecord) -> StoreResult<bool> {
+/// settled attempt of this very goal on this branch can supply the reason.
+fn yielded_output(tx: &GoalTransaction<'_>, goal: &GoalRecord) -> StoreResult<Option<String>> {
     let branch = tx.get_session(goal.session_id)?.active_branch;
-    Ok(tx.last_settled_goal_run(goal.id)?.is_some_and(|run| {
-        run.session_id == goal.session_id
-            && run.branch_id == branch
-            && run.state == RunState::Cancelled
-            && run.reason.as_deref() == Some(OUTPUT_LIMIT)
-    }))
+    Ok(tx
+        .last_settled_goal_run(goal.id)?
+        .filter(|run| {
+            run.session_id == goal.session_id
+                && run.branch_id == branch
+                && retryable_output(run, RunState::Cancelled).is_some()
+        })
+        .and_then(|run| run.reason))
 }
 
 pub(super) struct GoalTurn {
@@ -922,6 +964,7 @@ fn claim(
     previous: &GoalRecord,
 ) -> StoreResult<Option<GoalClaim>> {
     let id = previous.id;
+    let feedback = evidence::completion_feedback(store, blobs, previous);
     let now = crate::now_ms();
     let mut spawn = None;
     let result = store.execute_goal_operation(
@@ -944,7 +987,7 @@ fn claim(
             let trigger = tx.take_agent_wake(session.id)?;
             let mut retry_output = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
-                retry_output = output_cutoff(&run);
+                retry_output = retryable_output(&run, RunState::Blocked).is_some();
                 if !tx.goal_owns_run(record.id, run.id)? {
                     return Err(StoreError::Busy(
                         "another turn already owns this chat".into(),
@@ -955,7 +998,7 @@ fn claim(
                     expected_epoch: run.epoch,
                 }
             } else if tx.goal_started_on_branch(id, session.active_branch)? {
-                retry_output = yielded_cutoff(tx, &record)?;
+                retry_output = yielded_output(tx, &record)?.is_some();
                 Command::BeginGoalContinuation {
                     id: RunId::new(),
                     goal_id: id,
@@ -995,6 +1038,10 @@ fn claim(
                 now,
             )?;
             let mut instruction = prompt(&goal);
+            if let Some(feedback) = feedback {
+                instruction.push_str("\n\n");
+                instruction.push_str(feedback);
+            }
             let children = tx.goal_child_states(id)?;
             if !children.is_empty() {
                 instruction.push_str("\n\nCurrent delegated work:");

@@ -145,6 +145,7 @@ impl CapacityView {
     /// journal-only installation.
     pub(crate) fn read(settings: &Settings, state: &Path, config: &Path) -> Option<Self> {
         let paths = quip_runtime::RuntimePaths {
+            remote: false,
             launch: Default::default(),
             state: state.to_owned(),
             config: config.to_owned(),

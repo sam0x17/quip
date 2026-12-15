@@ -4,7 +4,11 @@ impl App {
     pub(super) fn window_title(&self) -> String {
         // A session name may come from an imported conversation. Never
         // let it end the OSC, contain another escape, or span lines.
-        let name = self.session.as_ref().map_or("", |s| s.name.as_str());
+        let name = if self.anonymous.active() {
+            "Quip · anonymous"
+        } else {
+            self.session.as_ref().map_or("", |s| s.name.as_str())
+        };
         let name = safe_text(name);
         let name: String = name
             .trim()
@@ -14,6 +18,9 @@ impl App {
             .take(160)
             .collect();
         let name = if name.is_empty() { "Quip" } else { &name };
+        if let Some(transfer) = self.attachments.transfer() {
+            return format!("{transfer} · {name}");
+        }
         if self.is_working()
             || self.running_shell().is_some()
             || self.compaction.is_some()

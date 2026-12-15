@@ -1192,6 +1192,7 @@ mod tests {
         assert_eq!(verified.directory, weights.canonicalize().unwrap());
         assert_eq!(verified.tier, GgufTier::setup(catalog));
         let paths = RuntimePaths {
+            remote: false,
             launch: Default::default(),
             state: plan.state_dir.clone(),
             config: config_dir,
@@ -1394,12 +1395,16 @@ mod tests {
     /// it. One chosen GPU stages today's preset.
     #[tokio::test]
     async fn every_gpu_of_two_stages_the_split_the_capacity_profile_names() {
-        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND, indexed};
         let root = tempfile::tempdir().unwrap();
         let runtime = private(root.path().join("runtime"));
         let executable = runtime.join("llama-server");
         std::fs::write(&executable, []).unwrap();
-        let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+        // A split has a fixed CUDA order even when GPU 1 would win
+        // a tie between two independent one-card candidates.
+        let mut inventory = two_rtx_4090s();
+        inventory.details = Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]);
+        let (plan, store) = two_gpu_plan(root.path(), inventory);
         let staged = |name: &str| {
             let gpus = plan.read_gpus_now();
             let target = plan

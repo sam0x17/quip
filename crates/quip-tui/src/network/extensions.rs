@@ -43,6 +43,9 @@ impl Tasks {
 
 impl Worker {
     fn extension_target(&self, session_id: SessionId) -> Option<bool> {
+        if self.anonymous.is_some() {
+            return None;
+        }
         self.attached
             .as_ref()
             .filter(|session| session.id == session_id)
@@ -139,7 +142,11 @@ impl Worker {
                         Ok(ServerResult::ExtensionCommand(outcome)) => Ok(*outcome),
                         Ok(_) => Err("unexpected extension command response".to_owned()),
                         Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
-                            match super::directory::refused_question(&error, private, refused) {
+                            match super::directory::refused_question(
+                                &error,
+                                private || paths.is_remote(),
+                                refused,
+                            ) {
                                 Some(question) => {
                                     let _ = updates
                                         .send(Update::DirectoryMissing(Box::new(question)))

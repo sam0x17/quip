@@ -57,6 +57,7 @@ enum GoalAction {
         retry_item: Option<u64>,
     },
     /// Cancel the goal.
+    #[command(visible_alias = "clear")]
     Cancel(TargetArgs),
     /// Reopen a completed or cancelled goal by ID.
     Reopen { goal_id: GoalId },

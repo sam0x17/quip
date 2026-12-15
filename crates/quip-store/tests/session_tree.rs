@@ -1249,3 +1249,152 @@ mod context_pages {
         assert_eq!(delta.nodes[0].id, head);
     }
 }
+
+#[test]
+fn anonymous_copy_keeps_only_active_context_and_owns_all_its_blobs() {
+    use quip_store::BlobStore;
+    let mut store = Store::in_memory().unwrap();
+    let source = new_session(&mut store);
+    let id = source.active_branch;
+    let blobs = BlobStore::in_memory();
+    let body = "the complete saved text";
+    let text = blobs.put(body.as_bytes(), "text/plain", 100).unwrap();
+    let section = blobs.put_section("checkpoint instructions").unwrap();
+    let first = append(&mut store, &source, message(Role::User, "question"));
+    let CommandResult::Branch(sibling) = execute(
+        &mut store,
+        Command::ForkBranch {
+            session_id: source.id,
+            id: BranchId::new(),
+            from: Some(first),
+        },
+    ) else {
+        panic!("expected branch")
+    };
+    append(
+        &mut store,
+        &Session {
+            active_branch: sibling.id,
+            ..source.clone()
+        },
+        message(Role::User, "unrelated branch"),
+    );
+    append(
+        &mut store,
+        &source,
+        NodePayload::ContextEdit {
+            target: first,
+            replacement: Some(vec![ContentBlock::TextBlob {
+                source: text.clone(),
+                preview: "preview".into(),
+                kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
+            }]),
+        },
+    );
+    let revision = store.get_branch(id).unwrap().context_revision;
+    append(
+        &mut store,
+        &source,
+        NodePayload::Compaction {
+            first_kept: Some(first),
+            source_revision: revision,
+            summary: "checkpoint".into(),
+            system_checkpoint: SystemPatch {
+                sections: vec![(
+                    "intro".into(),
+                    Some(SectionText::Blob {
+                        blob: section.clone(),
+                    }),
+                )],
+                ..Default::default()
+            },
+            controller_notes: None,
+        },
+    );
+    store
+        .set_chat_model_preferences(
+            source.id,
+            ChatModelPreferences {
+                context_tokens: Some(262_144),
+                ..Default::default()
+            },
+            43,
+        )
+        .unwrap();
+    execute(
+        &mut store,
+        Command::SetChatTools {
+            session_id: source.id,
+            expected_revision: 0,
+            flags: ToolFlags {
+                no_tools: Some(NoTools::All),
+                ..Default::default()
+            },
+        },
+    );
+    let active = store.get_branch(id).unwrap();
+    let create = CommandRequest::new(Command::CreateSession {
+        id: SessionId::new(),
+        branch_id: BranchId::new(),
+        parent_id: None,
+        cwd: "/tmp".into(),
+        name: String::new(),
+        environment: None,
+        tools: None,
+    });
+    let cursor = store.last_event_sequence().unwrap();
+    assert!(
+        store
+            .anonymous_copy(
+                &store.get_branch(sibling.id).unwrap(),
+                create.clone(),
+                &blobs,
+                45
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .anonymous_copy(&active, create.clone(), &BlobStore::in_memory(), 45)
+            .is_err()
+    );
+    let (mut private, copied, receipt) = store.anonymous_copy(&active, create, &blobs, 45).unwrap();
+    drop(blobs);
+    assert!(copied.is_ephemeral());
+    assert_eq!(copied.read_range(&text, 0, 100).unwrap(), body.as_bytes());
+    assert_eq!(
+        copied.read_range(&section, 0, 100).unwrap(),
+        b"checkpoint instructions"
+    );
+    let CommandResult::Session(copy) = receipt.result else {
+        panic!("expected a chat")
+    };
+    assert_eq!(
+        private
+            .chat_model_preferences(copy.id)
+            .unwrap()
+            .context_tokens,
+        Some(262_144)
+    );
+    assert_eq!(
+        private.chat_tool_flags(copy.id).unwrap().flags.no_tools,
+        Some(NoTools::All)
+    );
+    let path = private.read_branch(copy.active_branch, None, 8).unwrap();
+    assert_eq!(path.len(), 3);
+    assert_ne!(path[2].id, first);
+    assert!(
+        matches!(path[0].payload, NodePayload::Compaction { first_kept: Some(node), .. } if node == path[2].id)
+    );
+    assert!(
+        matches!(path[1].payload, NodePayload::ContextEdit { target, .. } if target == path[2].id)
+    );
+    append(&mut private, &copy, message(Role::User, "private only"));
+    private.check_consistency().unwrap();
+    assert!(private.get_session(source.id).is_err());
+    assert!(store.get_session(copy.id).is_err());
+    assert_eq!(store.last_event_sequence().unwrap(), cursor);
+    assert_eq!(store.get_branch(id).unwrap(), active);
+}

@@ -20,6 +20,10 @@ const REPORT_START: &str = "```quip-goal\n";
 const REPORT_END: &str = "\n```";
 const MAX_REPORT_BYTES: usize = 65_536;
 const MAX_VERIFICATION_BYTES: usize = 16_384;
+const MAX_RECENT_CHECKS: usize = 32;
+const MISSING_CHECK: &str = "reported verification has no settled shell receipt";
+const FAILED_CHECK: &str = "reported verification failed or preceded the latest file change";
+const REQUIRED_CHECK: &str = "workspace changes require a successful verification command";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +46,20 @@ struct Report {
 struct CriterionReport {
     assessment: String,
     #[serde(default)]
-    checks: Vec<String>,
+    checks: Checks,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Checks {
+    Exact(Vec<String>),
+    Recent { last: usize },
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self::Exact(Vec::new())
+    }
 }
 
 #[derive(Serialize)]
@@ -79,10 +96,93 @@ struct FileVersion {
 #[derive(Default)]
 struct Observations {
     files: BTreeMap<PathBuf, (FileVersion, EventSequence)>,
-    checks: BTreeMap<String, CheckedOutcome>,
+    checks: ShellChecks,
     unknown: BTreeSet<ToolInvocationId>,
     /// What the agent permissions in settings refused calls, in order.
     refused: Vec<AgentCapability>,
+}
+
+#[derive(Default)]
+struct ShellChecks {
+    // An exact command names its latest outcome. A suffix counts every
+    // invocation, even repeats, denials and unusable command arguments.
+    exact: BTreeMap<String, CheckedOutcome>,
+    recent: BTreeMap<EventSequence, Option<CheckedOutcome>>,
+}
+
+impl ShellChecks {
+    fn observe(&mut self, tool: &ToolInvocation, sequence: EventSequence) {
+        let receipt = tool
+            .arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= MAX_VERIFICATION_BYTES && !s.trim().is_empty())
+            .map(|command| CheckedOutcome {
+                command: command.to_owned(),
+                invocation: tool.id,
+                sequence,
+                passed: tool.outcome.as_ref().is_some_and(|outcome| {
+                    !outcome.is_error
+                        && outcome.structured_content["exit_code"] == 0
+                        && outcome.structured_content["output_complete"] == true
+                        && outcome.structured_content["outcome_unknown"] == false
+                }),
+            });
+        if let Some(outcome) = &receipt
+            && self
+                .exact
+                .get(&outcome.command)
+                .is_none_or(|prior| prior.sequence < sequence)
+        {
+            self.exact.insert(outcome.command.clone(), outcome.clone());
+        }
+        // Tools are paged by ID, which need not match settlement order.
+        self.recent.insert(sequence, receipt);
+        if self.recent.len() > MAX_RECENT_CHECKS {
+            let _ = self.recent.pop_first();
+        }
+    }
+
+    fn verify(
+        &self,
+        citation: &Checks,
+        newest_file: EventSequence,
+        required: bool,
+        cited: &mut BTreeSet<ToolInvocationId>,
+        audit: &mut Vec<CheckedOutcome>,
+    ) -> std::result::Result<(), &'static str> {
+        let mut verify = |receipt: Option<&CheckedOutcome>| {
+            let outcome = receipt.ok_or(MISSING_CHECK)?;
+            // Several criteria can name the same suffix. Copy each full
+            // command to the audit once, even for a very short citation.
+            if cited.insert(outcome.invocation) {
+                audit.push(outcome.clone());
+            }
+            if !outcome.passed || outcome.sequence <= newest_file {
+                return Err(FAILED_CHECK);
+            }
+            Ok(())
+        };
+        match citation {
+            Checks::Exact(commands) => {
+                if required && commands.is_empty() {
+                    return Err(REQUIRED_CHECK);
+                }
+                for command in commands {
+                    verify(self.exact.get(command))?;
+                }
+            }
+            Checks::Recent { last } => {
+                if *last == 0 || *last > self.recent.len() {
+                    return Err(MISSING_CHECK);
+                }
+                for receipt in self.recent.values().skip(self.recent.len() - last) {
+                    verify(receipt.as_ref())?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The settlement of `run`, the goal's attempt. Work that the settings
@@ -106,7 +206,7 @@ pub(super) fn settle(
         .attempt()
         .ok_or_else(|| StoreError::Corrupt("goal controller is missing its attempt".into()))?;
     let mut progress = goal.work()[&attempt.item].progress.clone();
-    let mut observed = observe_tools(tx, goal.id(), run, &mut progress)?;
+    let mut observed = observe_tools(tx, goal.id(), run, attempt.lease, &mut progress)?;
     if let Some(&invocation) = observed.unknown.first() {
         return Ok((
             progress,
@@ -262,9 +362,11 @@ fn observe_tools(
     tx: &GoalTransaction<'_>,
     goal: GoalId,
     run: &Run,
+    lease: RunLease,
     progress: &mut ProgressSnapshot,
 ) -> StoreResult<Observations> {
     let mut observed = Observations::default();
+    let start = tx.goal_attempt_start_sequence(goal, lease)?;
     let mut after = None;
     loop {
         let tools = tx.list_run_tools(run.id, after, 128)?;
@@ -280,6 +382,14 @@ fn observe_tools(
                 }
                 ToolState::Prepared | ToolState::Started => continue,
                 ToolState::Settled => {}
+            }
+            // Count refused and malformed shell outcomes too. Omitting one
+            // would silently shift a relative reference onto an older call.
+            if tool.name == "bash" {
+                let sequence = tx.tool_settlement_sequence(&tool)?;
+                if sequence > start {
+                    observed.checks.observe(&tool, sequence);
+                }
             }
             let Some(outcome) = &tool.outcome else {
                 continue;
@@ -341,38 +451,6 @@ fn observe_tools(
                             &tool.arguments,
                             &outcome.content,
                         ))?));
-                }
-                "bash" => {
-                    let Some(command) = tool
-                        .arguments
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .filter(|value| {
-                            value.len() <= MAX_VERIFICATION_BYTES && !value.trim().is_empty()
-                        })
-                    else {
-                        continue;
-                    };
-                    let stamp = tx.tool_settlement_sequence(&tool)?;
-                    let passed = !outcome.is_error
-                        && outcome.structured_content["exit_code"] == 0
-                        && outcome.structured_content["output_complete"] == true
-                        && outcome.structured_content["outcome_unknown"] == false;
-                    if observed
-                        .checks
-                        .get(command)
-                        .is_none_or(|prior| prior.sequence < stamp)
-                    {
-                        observed.checks.insert(
-                            command.to_owned(),
-                            CheckedOutcome {
-                                command: command.to_owned(),
-                                invocation: tool.id,
-                                sequence: stamp,
-                                passed,
-                            },
-                        );
-                    }
                 }
                 _ => {}
             }
@@ -450,6 +528,63 @@ fn observe_child_result(
     Ok(())
 }
 
+/// Read only the most recent settlement, looking through a single user
+/// resume of the same exhausted item. Only fixed instructions reach the
+/// prompt, never paths, shell commands or model-supplied report text.
+pub(super) fn completion_feedback(
+    store: &Store,
+    blobs: &BlobStore,
+    previous: &GoalRecord,
+) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Prior {
+        proof: Option<Rejection>,
+        kind: Option<String>,
+        retry_item: Option<WorkItemId>,
+    }
+    #[derive(Deserialize)]
+    struct Rejection {
+        rejected: String,
+    }
+
+    if previous.revision <= 1 {
+        return None;
+    }
+    let read = |revision: &GoalRevision| -> Option<Prior> {
+        let reader = blobs.open_reader(revision.detail.as_ref()?).ok()?;
+        serde_json::from_reader(std::io::BufReader::new(reader)).ok()
+    };
+    let mut prior = read(&store.goal_revision(previous.id, previous.revision).ok()?)?;
+    if prior.kind.as_deref() == Some("resumed") {
+        let retry = prior.retry_item?;
+        let before = store
+            .goal_revision(previous.id, previous.revision - 1)
+            .ok()?;
+        if before.goal.checkpoint.status != GoalStatusKind::Blocked
+            || !matches!(read_goal(blobs, &before.goal).ok()?.status(crate::now_ms()),
+                GoalStatus::Blocked { block: quip_agent::goals::GoalBlock::NoProgress { item } }
+                    if item == retry)
+        {
+            return None;
+        }
+        prior = read(&before)?;
+    }
+    Some(match prior.proof?.rejected.as_str() {
+        MISSING_CHECK | FAILED_CHECK | REQUIRED_CHECK => {
+            "Quip rejected your completion report. Run the relevant check again now in a separate bash call after your final change. Use the direct check without a filter that could hide failure. Wait for success and cite it with \"checks\":{\"last\":1}. Earlier attempts do not count. If using a command list, copy the entire command exactly, including any directory change or prefix. Do not repeat completed edits."
+        }
+        "each criterion needs a concise assessment" => {
+            "Quip rejected your completion report. Give each criterion a concise assessment, verify any changes again and submit the corrected report."
+        }
+        reason if reason.ends_with(" changed after it was written") => {
+            "Quip rejected your completion report because a file changed after it was written. Inspect its current contents. Finish any necessary edits or formatting before verification. Run the direct check in this attempt and cite its successful bash call with \"checks\":{\"last\":1}."
+        }
+        _ => {
+            "Quip rejected your completion report. Inspect the current files, verify the result again and submit a corrected report."
+        }
+    })
+}
+
 fn evaluate(
     goal: &Goal,
     observed: Observations,
@@ -502,6 +637,7 @@ fn evaluate(
             }
         }
     }
+    let mut cited = BTreeSet::new();
     for (criterion, summary) in report.criteria.unwrap_or_default() {
         if audit.rejected.is_some() {
             break;
@@ -510,27 +646,15 @@ fn evaluate(
             audit.rejected = Some("each criterion needs a concise assessment".into());
             break;
         }
-        if requires_checks && summary.checks.is_empty() {
-            audit.rejected =
-                Some("workspace changes require a successful verification command".into());
+        if let Err(reason) = observed.checks.verify(
+            &summary.checks,
+            newest_file,
+            requires_checks,
+            &mut cited,
+            &mut audit.verification,
+        ) {
+            audit.rejected = Some(reason.into());
             audit.unverified = true;
-            break;
-        }
-        for command in summary.checks {
-            let Some(outcome) = observed.checks.get(&command) else {
-                audit.rejected = Some("reported verification has no settled shell receipt".into());
-                audit.unverified = true;
-                break;
-            };
-            audit.verification.push(outcome.clone());
-            if !outcome.passed || outcome.sequence <= newest_file {
-                audit.rejected =
-                    Some("reported verification failed or preceded the latest file change".into());
-                audit.unverified = true;
-                break;
-            }
-        }
-        if audit.rejected.is_some() {
             break;
         }
         let id = EvidenceId(criterion.0);
@@ -658,19 +782,37 @@ fn report(blobs: &BlobStore, node: &ConversationNode) -> StoreResult<Option<Repo
     let Some(text) = text else {
         return Ok(None);
     };
-    let Some((_, block)) = text.trim_end().rsplit_once(REPORT_START) else {
-        return Ok(None);
-    };
-    let Some(body) = block
-        .strip_suffix(REPORT_END)
-        .filter(|body| body.len() <= MAX_REPORT_BYTES)
-    else {
-        return Ok(None);
-    };
-    // A report names every criterion, unless it names what the work needs.
-    Ok(serde_json::from_str::<Report>(body)
-        .ok()
-        .filter(|report| report.criteria.is_some() || !report.needs.is_empty()))
+    Ok(parse_report(&text))
+}
+
+fn parse_report(text: &str) -> Option<Report> {
+    let text = text.trim_end().strip_suffix(REPORT_END)?;
+    let (start, fence) = [REPORT_START, "```json\n"]
+        .into_iter()
+        .filter_map(|fence| text.rfind(fence).map(|start| (start, fence)))
+        .max_by_key(|&(start, _)| start)?;
+    let generic = fence != REPORT_START;
+    let body = &text[start + fence.len()..];
+    // Some models use the standard JSON fence even when the body
+    // follows the protocol. Never infer permission requests or accept
+    // a bare assessment from an ordinary code example.
+    if generic && start != 0 && !text[..start].ends_with('\n') {
+        return None;
+    }
+    if body.len() > MAX_REPORT_BYTES {
+        return None;
+    }
+    let report: Report = serde_json::from_str(body).ok()?;
+    if generic
+        && (!report.needs.is_empty()
+            || !report.criteria.as_ref()?.values().any(|c| match &c.checks {
+                Checks::Recent { .. } => true,
+                Checks::Exact(commands) => !commands.is_empty(),
+            }))
+    {
+        return None;
+    }
+    (report.criteria.is_some() || !report.needs.is_empty()).then_some(report)
 }
 
 fn tail(mut file: impl Read + Seek, size: u64) -> StoreResult<String> {
@@ -685,12 +827,13 @@ pub(super) fn instructions() -> &'static str {
     concat!(
         "\nWork on the objective and verify the result using the available tools. ",
         "Take one concrete step at a time. Use tools early and split large changes into small, independently verifiable edits. ",
-        "After the work is complete, end a final assistant message with a ```quip-goal fenced JSON block. ",
-        "Use {\"revision\":1,\"criteria\":{\"1\":{\"assessment\":\"What passed and how you checked it\",",
-        "\"checks\":[\"exact shell command already run\"]}},\"limitations\":[]}. ",
+        "After the work is complete, end a final assistant message exactly like this:\n",
+        "```quip-goal\n{\"revision\":1,\"criteria\":{\"1\":{\"assessment\":\"What passed and how you checked it\",",
+        "\"checks\":{\"last\":1}}},\"limitations\":[]}\n```\n",
         "Use the current revision shown above and include every criterion. ",
-        "Use an empty checks list for non-code criteria if no executable check applies. ",
-        "For file changes, run the relevant checks after the last change and cite the exact commands. ",
+        "After all edits and formatting, run the relevant checks in this attempt, one direct bash call per check. Avoid output filters that can hide failure. ",
+        "Use last for the final 1 to 32 bash calls in this attempt. All must have succeeded. For two checks, use \"checks\":{\"last\":2}. ",
+        "Alternatively, list each entire command exactly, including any prefix. Use \"checks\":[] only if no files changed and no executable check applies. ",
         "Keep working when the evidence does not satisfy a criterion."
     )
 }
@@ -698,6 +841,142 @@ pub(super) fn instructions() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shell(command: &str, code: u32) -> ToolInvocation {
+        ToolInvocation {
+            id: ToolInvocationId::new(),
+            run_id: RunId::new(),
+            session_id: SessionId::new(),
+            call_id: "check".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": command}),
+            effect: EffectKind::Mutating,
+            state: ToolState::Settled,
+            process: None,
+            result_node_id: None,
+            outcome: Some(ToolOutcome {
+                content: Vec::new(),
+                is_error: code != 0,
+                structured_content: serde_json::json!({
+                    "exit_code":code, "output_complete":true, "outcome_unknown":false
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn standard_json_fence_requires_a_terminal_report_with_verification() {
+        let report = concat!(
+            "```json\n",
+            r#"{"revision":1,"criteria":{"1":{"assessment":"Five tests passed","checks":{"last":1}}},"limitations":[]}"#,
+            "\n```"
+        );
+        assert!(parse_report(&format!("Finished.\n{report}\n")).is_some());
+        assert!(parse_report(&report.replace(r#"{"last":1}"#, r#"["cargo test"]"#)).is_some());
+        for other in [
+            format!("Example: {report}"),
+            format!("{report}\nEnd of example."),
+            format!("````markdown\n{report}\n````"),
+            report.replace("json", "rust"),
+            report.replace("revision", "version"),
+            report.replace(r#"{"last":1}"#, "[]"),
+            report.replace(r#""limitations":[]"#, r#""needs":["shell"]"#),
+        ] {
+            assert!(parse_report(&other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn recent_checks_include_failures_and_duplicates_in_settlement_order() {
+        let mut checks = ShellChecks::default();
+        let command = "cd project && cargo test";
+        let first = shell(command, 0);
+        let failed = shell(command, 1);
+        let retry = shell(command, 0);
+        checks.observe(&retry, 30);
+        checks.observe(&first, 10);
+        checks.observe(&failed, 20);
+        let mut audit = Vec::new();
+        let mut cited = BTreeSet::new();
+        let mut verify = |citation: Checks, newest| {
+            checks.verify(&citation, newest, true, &mut cited, &mut audit)
+        };
+        assert_eq!(verify(Checks::Recent { last: 3 }, 0), Err(FAILED_CHECK));
+        assert_eq!(verify(Checks::Recent { last: 1 }, 30), Err(FAILED_CHECK));
+        assert_eq!(verify(Checks::Recent { last: 1 }, 29), Ok(()));
+        assert_eq!(verify(Checks::Exact(vec![command.into()]), 29), Ok(()));
+        assert_eq!(
+            verify(Checks::Exact(vec!["cargo test".into()]), 0),
+            Err(MISSING_CHECK)
+        );
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[0].invocation, first.id);
+        assert_eq!(audit[1].invocation, failed.id);
+        assert!(!audit[1].passed);
+        assert_eq!(audit[2].invocation, retry.id);
+        assert_eq!(audit[2].sequence, 30);
+        assert_eq!(audit[2].command, command);
+    }
+
+    #[test]
+    fn recent_checks_never_fall_back_to_older_successes() {
+        let verify = |checks: &ShellChecks, last| {
+            checks.verify(
+                &Checks::Recent { last },
+                0,
+                false,
+                &mut BTreeSet::new(),
+                &mut Vec::new(),
+            )
+        };
+        let mut checks = ShellChecks::default();
+        assert_eq!(verify(&checks, 0), Err(MISSING_CHECK));
+        assert_eq!(verify(&checks, 1), Err(MISSING_CHECK));
+        for i in 1..=MAX_RECENT_CHECKS + 1 {
+            checks.observe(&shell("verify", 0), i as u64);
+        }
+        assert_eq!(verify(&checks, MAX_RECENT_CHECKS), Ok(()));
+        assert_eq!(verify(&checks, MAX_RECENT_CHECKS + 1), Err(MISSING_CHECK));
+        let mut sequence = MAX_RECENT_CHECKS as u64 + 1;
+        for (key, value) in [
+            ("exit_code", serde_json::json!(7)),
+            ("output_complete", serde_json::json!(false)),
+            ("outcome_unknown", serde_json::json!(true)),
+        ] {
+            let mut tool = shell("verify", 0);
+            tool.outcome.as_mut().unwrap().structured_content[key] = value;
+            sequence += 1;
+            checks.observe(&tool, sequence);
+            assert_eq!(verify(&checks, 1), Err(FAILED_CHECK));
+        }
+        assert_eq!(
+            checks.verify(
+                &Checks::Exact(vec!["verify".into()]),
+                0,
+                true,
+                &mut BTreeSet::new(),
+                &mut Vec::new()
+            ),
+            Err(FAILED_CHECK)
+        );
+        let mut denied = shell("verify", 0);
+        denied.outcome.as_mut().unwrap().is_error = true;
+        checks.observe(&denied, sequence + 1);
+        assert_eq!(verify(&checks, 1), Err(FAILED_CHECK));
+        checks.observe(
+            &shell(&"x".repeat(MAX_VERIFICATION_BYTES + 1), 0),
+            sequence + 2,
+        );
+        assert_eq!(verify(&checks, 1), Err(MISSING_CHECK));
+        for invalid in [
+            r#"{"last":1,"skip":1}"#,
+            r#"{"last":-1}"#,
+            r#"{"last":"1"}"#,
+            r#"[1]"#,
+        ] {
+            assert!(serde_json::from_str::<Checks>(invalid).is_err());
+        }
+    }
 
     fn blocked(model_retry: Option<ModelRetry>) -> Run {
         Run {

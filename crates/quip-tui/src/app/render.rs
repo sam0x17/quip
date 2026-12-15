@@ -425,6 +425,16 @@ impl App {
                 cursor: None,
             };
         }
+        if let Some(prompt) = &self.anonymous.prompt {
+            let mut dock = prompt.selector.render_with(width, &self.keymap);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(target) = &self.delete_dialog {
             let mut dock = vec![Line::raw(""), rule(width, role("border")), Line::raw("")];
             dock.extend(
@@ -727,6 +737,24 @@ impl App {
                 selected: view.selected,
             });
             self.view.composer_dock = Some((editor_row, lines_count));
+        }
+        // Keep the location, branch and chat name visible over SSH.
+        // Leave the last two rows for the regular footer.
+        if self.show_ssh_tip()
+            && self.attachments.transfer().is_none()
+            && dock.len() + 3 < usize::from(height)
+        {
+            let key = self.keymap.text(AppInterrupt);
+            let tip = format!(
+                "Use quip connect on your computer for automatic SSH reconnects · {key} dismiss"
+            );
+            let width = usize::from(width);
+            let tip = if tip.width() <= width {
+                tip
+            } else {
+                format!("quip connect · {key} dismiss")
+            };
+            dock.push(Line::styled(truncate(&tip, width, "…"), role("dim")));
         }
         // No dock modal is open, so the footer shows a running model job.
         dock.extend(self.footer_with_jobs(width, true));
@@ -1056,13 +1084,16 @@ impl App {
     /// terminal's scrollback. A logo that left the screen is already on its
     /// front face ([`App::inline_document`]).
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        if self.anonymous.active() {
+            return Vec::new();
+        }
         if self.fullscreen || self.inline_top_on_screen() {
             self.logo_frame = 0;
         }
         if self.session.is_none() {
             return Vec::new();
         }
-        self.input.close_hint_until = None;
+        self.input.disarm_close();
         self.lay_out_images_for_exit();
         let mut surface = self.surface(width, height).owned(self.view.focus.clone());
         if !self.fullscreen {
@@ -1071,6 +1102,7 @@ impl App {
         }
         let mut lines: Vec<_> = surface.document.into_iter().chain(surface.dock).collect();
         if let Some(session) = &self.session
+            && self.fresh.id.is_none()
             && (!self.transcript.is_empty() || self.goal.is_some())
         {
             lines.push(Line::styled("To resume this session:", role("dim")));
@@ -1085,8 +1117,22 @@ impl App {
         self.footer_with_jobs(width, false)
     }
 
-    /// The footer, with `jobs` the `models` segment of a running model
-    /// install job on the path line.
+    pub(super) fn show_ssh_tip(&self) -> bool {
+        self.ssh_tip
+            && self.screen == Screen::Chat
+            && !self.is_working()
+            && !self.pending
+            && !self.switching
+            && self.running_shell().is_none()
+            && self.goal.is_none()
+            && self.service_notice.is_none()
+            && self.extension_running.is_none()
+            && self.editor.is_empty()
+            && self.probe.banner.is_none()
+            && !self.keymap.text(AppInterrupt).is_empty()
+            && !self.attachments.reading
+    }
+
     fn footer_with_jobs(&self, width: u16, jobs: bool) -> [Line<'static>; 2] {
         let width = usize::from(width);
         let mut cwd = self.session.as_ref().map_or_else(
@@ -1204,6 +1250,10 @@ impl App {
             cwd.push_str(&format!(" • {notice}"));
         }
 
+        if let Some(transfer) = self.attachments.transfer() {
+            cwd = transfer;
+        }
+
         let mut parts = Vec::new();
         let totals = self
             .totals
@@ -1257,7 +1307,8 @@ impl App {
         } else {
             let auto = if auto { " (auto)" } else { "" };
             format!(
-                "{:.1}%/{}{auto}",
+                "{} {:.1}%/{}{auto}",
+                context_wheel(used, context),
                 used as f64 / context as f64 * 100.0,
                 format_tokens(context)
             )
@@ -1292,16 +1343,38 @@ impl App {
             }
         }
 
-        let location = if self.input.close_hint_until.is_some() {
+        let location = if self.input.closing {
+            Line::styled(
+                truncate("Waiting for pause confirmation…", width, "..."),
+                role("accent"),
+            )
+        } else if self.input.close_hint_until.is_some() {
             Line::styled(
                 truncate(
-                    &format!("Press {} again to close", self.keymap.text(AppClear)),
+                    &format!(
+                        "Press {} again to {}",
+                        self.keymap.text(AppClear),
+                        if self.anonymous.active() {
+                            "close and discard this anonymous chat"
+                        } else if matches!(self.input.close_target, super::close::Target::Turn(_)) {
+                            "pause and close · /close leaves saved work running"
+                        } else {
+                            "close"
+                        }
+                    ),
                     width,
                     "...",
                 ),
                 role("accent"),
             )
         } else {
+            let cwd = if self.anonymous.active() {
+                format!("[anonymous · RAM only] {cwd}")
+            } else if self.fresh.id.is_some() {
+                format!("[unsaved] {cwd}")
+            } else {
+                cwd
+            };
             Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
         };
         [location, footer_stats(stats, &safe_text(&model), width)]
@@ -2070,6 +2143,32 @@ fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, fram
             line.spans.splice(0..0, mark.spans);
         }
     }
+}
+
+fn context_wheel(used: u64, context: u64) -> char {
+    if context == 0 {
+        return '?';
+    }
+    // Round to the nearest quarter. Keep the percentage alongside it.
+    let index = (u128::from(used.min(context)) * 4 + u128::from(context / 2)) / u128::from(context);
+    ['○', '◔', '◑', '◕', '●'][index as usize]
+}
+
+#[cfg(test)]
+#[test]
+fn context_wheel_tracks_usage_even_at_large_or_overfull_windows() {
+    for (used, glyph) in [
+        (0, '○'),
+        (25, '◔'),
+        (50, '◑'),
+        (75, '◕'),
+        (100, '●'),
+        (101, '●'),
+    ] {
+        assert_eq!(context_wheel(used, 100), glyph);
+    }
+    assert_eq!(context_wheel(0, 0), '?');
+    assert_eq!(context_wheel(u64::MAX, u64::MAX), '●');
 }
 
 fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {

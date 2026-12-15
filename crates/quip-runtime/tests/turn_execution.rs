@@ -22,6 +22,8 @@ use tokio::{
 
 #[path = "turn_execution/agents.rs"]
 mod agents;
+#[path = "turn_execution/anonymous.rs"]
+mod anonymous;
 #[path = "failure_matrix/backend.rs"]
 mod backend_failures;
 #[path = "turn_execution/browser.rs"]

@@ -9,6 +9,7 @@
 //! and the terminal draws the image over them ([`kitty`], [`iterm2`]).
 
 pub(crate) mod cache;
+pub(crate) mod fit;
 pub(crate) mod iterm2;
 pub(crate) mod kitty;
 

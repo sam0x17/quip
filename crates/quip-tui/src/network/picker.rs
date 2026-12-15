@@ -130,6 +130,19 @@ pub(super) async fn list_ephemeral(
 
 impl Worker {
     pub(super) async fn picker(&mut self) -> Result<(), TuiError> {
+        let result = Box::pin(self.read_picker()).await;
+        // The initial SSH picker has no attached chat whose polling would
+        // otherwise retry it. It also uses its own connection.
+        if self.paths.is_remote() {
+            self.link.retry_picker = result.as_ref().is_err_and(|error| self.is_outage(error));
+            if result.is_ok() {
+                self.answered().await;
+            }
+        }
+        result
+    }
+
+    async fn read_picker(&mut self) -> Result<(), TuiError> {
         let mut client = connect(&self.paths).await?;
         let mut rows = HashMap::<SessionId, PickerRow>::new();
         // Persistent chats newest first, the order their cards are read in.
@@ -169,10 +182,12 @@ impl Worker {
                 break;
             }
         }
-        for session in list_ephemeral(&mut client).await? {
-            let mut row = PickerRow::new(session);
-            row.ephemeral = true;
-            rows.insert(row.session.id, row);
+        if !self.paths.is_remote() {
+            for session in list_ephemeral(&mut client).await? {
+                let mut row = PickerRow::new(session);
+                row.ephemeral = true;
+                rows.insert(row.session.id, row);
+            }
         }
         let carded = read_cards(&mut client, &mut rows, listed).await?;
         let mut expired = Vec::new();

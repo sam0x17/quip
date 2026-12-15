@@ -824,6 +824,8 @@ fn fork_and_open(drained: bool) {
     let prefix = source_id.to_string()[..8].to_owned();
     let mut command = Process::new(env!("CARGO_BIN_EXE_quip"));
     command
+        // An SSH suggestion must not hide the name of the fork.
+        .env("SSH_TTY", "/dev/pts/fixture")
         .env_remove("HOME")
         .env("NO_COLOR", "1")
         .current_dir(&cwd)

@@ -546,6 +546,21 @@ async fn text_upload_roundtrip_deduplicates_and_invalid_input_creates_no_artifac
         .await;
         assert_eq!(files(), before);
     }
+    // The client can reject oversized text before starting a transfer.
+    // Check the daemon independently with a well-formed first part.
+    rejected(
+        &mut client,
+        ClientAction::StoreBlobPart {
+            upload_id: CommandId::new(),
+            image: false,
+            offset: 0,
+            total: MAX_STORED_TEXT_BYTES + 1,
+            base64: BASE64.encode(vec![b'x'; UPLOAD_PART_BYTES]),
+        },
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    assert_eq!(files(), before);
     assert_eq!(last_event(&mut client).await, 0);
     drop(client);
     daemon.stop().await;

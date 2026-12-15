@@ -321,7 +321,7 @@ impl Supervisor {
         });
         context.process_observer = observer.clone();
         let directory = context.cwd.clone();
-        let cancel = Cancellation::new();
+        let cancel = EphemeralChat::cancellation(ephemeral.as_ref());
         let worker_cancel = cancel.clone();
         let command = request.command.clone();
         let tools = self.tools.clone();

@@ -199,6 +199,10 @@ impl App {
     /// The upstream `handleDebugCommand`: record the screen as it is now, then add the notice. A failure
     /// shows in the status line and adds nothing.
     pub(super) fn write_debug_log(&mut self) {
+        if self.anonymous.active() {
+            self.status = "Debug logs are disabled in anonymous chats.".into();
+            return;
+        }
         let Some(state) = self.paths.as_ref().map(|paths| paths.state.clone()) else {
             self.status = format!("{FAILED}the state directory is unknown");
             return;

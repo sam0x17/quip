@@ -17,7 +17,7 @@ const UNREADABLE: &str = "the daemon cannot read this request (unknown variant `
                           was updated, run `quip restart` so the daemon matches this client";
 /// A protocol-12 service's answer to a client of a later protocol: older,
 /// yet it may have model installs.
-const MISMATCH: &str = "protocol 13 is unsupported; daemon uses 12; upgrade client/daemon \
+const MISMATCH: &str = "protocol 14 is unsupported; daemon uses 12; upgrade client/daemon \
                         together; the daemon is older than this client: if Quip was updated, run \
                         `quip restart`";
 
@@ -503,7 +503,7 @@ async fn an_older_service_is_a_state_and_other_refusals_keep_their_codes() {
 
     // A newer one cannot be helped by a restart: its own words stay.
     let newer = format!(
-        "protocol 13 is unsupported; daemon uses 14; upgrade client/daemon together\
+        "protocol 14 is unsupported; daemon uses 15; upgrade client/daemon together\
          {NEWER_DAEMON_HINT}"
     );
     let mut newer_service = Fake::new([Err(Unanswered::Refused(ProtocolError::new(

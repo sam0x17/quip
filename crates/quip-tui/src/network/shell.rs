@@ -129,6 +129,7 @@ impl Worker {
                 if starting || error.code != ErrorCode::Busy =>
             {
                 if starting
+                    && !self.paths.is_remote()
                     && let Some(job) = &self.shell
                     && let Some(question) = super::directory::refused_question(
                         &error,

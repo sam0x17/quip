@@ -5,7 +5,8 @@
 //! and the panel's search ranking.
 
 use super::super::tests::{
-    attached, chat_model_update, claude_state, key, model_state, on_claude, panel_text, sent_change,
+    attached, chat_model_update, claude_state, key, model_state, on_claude, panel_text, running,
+    sent_change,
 };
 use super::*;
 use crate::network::{ModelJobsUpdate, Update};
@@ -25,6 +26,254 @@ pub(in crate::app) fn role(name: &str) -> ratatui::style::Style {
     name.hash(&mut hasher);
     let [red, green, blue, ..] = hasher.finish().to_le_bytes();
     ratatui::style::Style::new().fg(ratatui::style::Color::Rgb(red, green, blue))
+}
+
+#[test]
+fn model_picker_and_effort_work_while_a_turn_receipt_is_pending() {
+    for command in ["/model", "/effort low", "/thinking low"] {
+        let mut app = attached();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        app.pending = true;
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.editor.set_text(command).unwrap();
+        assert!(!app.submit(&actions, quip_types::QueuedInputKind::Steering));
+        assert!(app.editor.is_empty(), "{command}");
+        let expected = if command == "/model" {
+            assert!(app.models.modal.is_some());
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+            state.display.model = "qwen-standard".into();
+            ChatModelChange::Model(state.display.model.clone())
+        } else {
+            state.display.thinking = "low".into();
+            ChatModelChange::Thinking(ReasoningLevel::Low)
+        };
+        let change = sent_change(&mut messages);
+        assert_eq!(change, expected);
+        // Only one preference save can own revision 5.
+        app.request_chat_model(&actions, Request::CycleThinking);
+        assert!(messages.try_recv().is_err());
+        state.preferences.revision += 1;
+        chat_model_update(&mut app, &state, Some(change));
+        assert!(app.status.contains("next model request"), "{}", app.status);
+        assert!(!app.models.saving && app.models.modal.is_none());
+        assert!(app.pending);
+        assert_eq!(app.run.as_ref().unwrap().lease(), run.lease());
+    }
+}
+
+#[test]
+fn effort_requested_before_the_model_snapshot_survives_a_pending_receipt() {
+    let mut app = attached();
+    app.run = Some(running(&app));
+    app.pending = true;
+    let state = model_state(&app);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.request_chat_model(&actions, Request::Effort("low".into()));
+    assert!(
+        matches!(messages.try_recv(), Ok(Action::ReadChatModels(id)) if id == state.session_id)
+    );
+    chat_model_update(&mut app, &state, None);
+    app.apply_requested_chat_model(&actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+    assert!(app.pending);
+}
+
+fn next_update(messages: &mut mpsc::Receiver<Action>) -> ChatModelUpdate {
+    let Action::SetChatModels(update) = messages.try_recv().expect("a model change") else {
+        panic!("expected a model change");
+    };
+    update
+}
+
+#[test]
+fn rapid_model_then_effort_resolves_in_order_even_before_the_first_snapshot() {
+    for loading in [false, true] {
+        let mut app = attached();
+        crate::app::tests::prime_patch_subscription(&mut app);
+        app.pending = true;
+        let mut state = claude_state(&app);
+        let (tx, mut rx) = mpsc::channel(4);
+        if !loading {
+            chat_model_update(&mut app, &state, None);
+        }
+        for command in ["/model claude-opus-5-5", "/effort max", "/thinking low"] {
+            app.editor.set_text(command).unwrap();
+            app.submit(&tx, quip_types::QueuedInputKind::Steering);
+            assert!(app.editor.is_empty(), "{command}");
+        }
+        app.editor.set_text("keep my draft").unwrap();
+        if loading {
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::ReadChatModels(id)) if id == state.session_id)
+            );
+            assert!(!app.apply_requested_chat_model(&tx));
+            assert!(rx.try_recv().is_err(), "one read serves every command");
+            chat_model_update(&mut app, &state, None);
+            app.apply_requested_chat_model(&tx);
+        }
+        let switch = next_update(&mut rx);
+        assert_eq!(switch.session_id, state.session_id);
+        assert_eq!(switch.expected_revision, 5);
+        assert_eq!(
+            switch.change,
+            ChatModelChange::Model("claude/claude-opus-5-5".into())
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Refreshes and other chats cannot acknowledge a pending write.
+        chat_model_update(&mut app, &state, None);
+        let mut other = state.clone();
+        other.session_id = SessionId::new();
+        chat_model_update(&mut app, &other, Some(switch.change.clone()));
+        assert!(!app.apply_requested_chat_model(&tx));
+        assert!(rx.try_recv().is_err());
+
+        on_claude(&mut state);
+        state.preferences.revision += 1;
+        app.worker_update(
+            Update::ChatModels {
+                session_id: state.session_id,
+                state: Some(Box::new(state.clone())),
+                change: Some(switch.change),
+                error: None,
+            },
+            &tx,
+        );
+        let effort = next_update(&mut rx);
+        assert_eq!(effort.expected_revision, 6);
+        assert_eq!(effort.change, ChatModelChange::Effort(Some("max".into())));
+        assert!(rx.try_recv().is_err());
+
+        state.preferences.revision += 1;
+        state.display.thinking = "max".into();
+        chat_model_update(&mut app, &state, Some(effort.change));
+        assert!(app.apply_requested_chat_model(&tx));
+        let thinking = next_update(&mut rx);
+        assert_eq!(thinking.expected_revision, 7);
+        assert_eq!(thinking.change, ChatModelChange::Effort(Some("low".into())));
+        assert_eq!(app.editor.text(), "keep my draft");
+        assert!(app.pending);
+    }
+}
+
+#[test]
+fn a_full_worker_queue_retries_chat_model_reads_and_writes_on_a_draw_tick() {
+    use crate::app::frame_trace::Frames;
+    let mut app = attached();
+    let mut state = model_state(&app);
+    let (tx, mut rx) = mpsc::channel(1);
+    let tick = |app: &mut App| {
+        app.draw_tick(&tx, &mut Frames::new(None), false, |_, _, _| Ok(()))
+            .unwrap();
+    };
+    assert!(tx.try_send(Action::CapacityCheck).is_ok());
+    app.command("/effort low", &tx);
+    tick(&mut app);
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+    tick(&mut app);
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(id)) if id == state.session_id));
+
+    assert!(tx.try_send(Action::CapacityCheck).is_ok());
+    chat_model_update(&mut app, &state, None);
+    tick(&mut app);
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, None);
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+    tick(&mut app);
+    let effort = next_update(&mut rx);
+    assert_eq!(effort.expected_revision, 6);
+    assert_eq!(
+        effort.change,
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+    tick(&mut app);
+    assert!(rx.try_recv().is_err(), "a sent edit is never replayed");
+}
+
+#[test]
+fn a_confirmed_panel_edit_waits_for_channel_space_with_its_original_revision() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(1);
+    app.command("/effort", &tx);
+    assert!(tx.try_send(Action::CapacityCheck).is_ok());
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.models.saving);
+    state.preferences.revision += 1;
+    chat_model_update(&mut app, &state, None);
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+    assert!(app.apply_requested_chat_model(&tx));
+    let effort = next_update(&mut rx);
+    assert_eq!(effort.expected_revision, 5);
+    assert_eq!(
+        effort.change,
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+    assert!(!app.apply_requested_chat_model(&tx));
+}
+
+#[test]
+fn a_full_chat_model_queue_preserves_the_unsent_command_in_the_editor() {
+    let mut app = attached();
+    let (tx, _rx) = mpsc::channel(1);
+    for _ in 0..MAX_REQUESTS {
+        app.command("/thinking low", &tx);
+    }
+    app.editor.set_text("/effort high").unwrap();
+    app.submit(&tx, quip_types::QueuedInputKind::Steering);
+    assert_eq!(app.editor.text(), "/effort high");
+    assert!(app.status.contains("Draft preserved"));
+}
+
+#[test]
+fn a_lost_save_reply_and_newer_readback_do_not_imply_a_competing_client() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let update = next_update(&mut rx);
+    state.preferences.revision += 1;
+    state.display.thinking = "low".into();
+    app.chat_models_update(
+        state.session_id,
+        Some(Box::new(state)),
+        Some(update.change),
+        Some("Reply timed out".into()),
+    );
+    assert_eq!(app.status, "Reply timed out");
+    assert!(app.models.modal.is_some());
+    assert!(!app.models.saving);
+}
+
+#[test]
+fn a_delayed_save_reply_never_rolls_back_the_revision_for_a_queued_change() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/thinking low", &tx);
+    let first = next_update(&mut rx);
+    app.command("/effort high", &tx);
+    state.preferences.revision = 8;
+    chat_model_update(&mut app, &state, None);
+    state.preferences.revision = 6;
+    chat_model_update(&mut app, &state, Some(first.change));
+    assert!(app.apply_requested_chat_model(&tx));
+    let next = next_update(&mut rx);
+    assert_eq!(next.expected_revision, 8);
+    assert_eq!(next.change, ChatModelChange::Thinking(ReasoningLevel::High));
 }
 
 /// A model switch without a level takes the level saved for the new model,

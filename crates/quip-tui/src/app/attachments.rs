@@ -1,14 +1,24 @@
+mod document;
 use super::App;
 use crate::clipboard::{self, Clipboard};
 use crate::keymap::{Action::*, Keymap};
 use crossterm::event::Event;
 use quip_runtime::prompt::{Attachment, UserPrompt};
+use quip_runtime::{Client, RuntimePaths};
+use quip_types::{ClientAction, ServerResult};
 use quip_types::{MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, SessionId};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
 use std::{collections::VecDeque, future::Future, pin::Pin};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 /// Draft data is confined to the chat where it was pasted. A queued attachment
 /// restored by another client uses its existing blob instead of rereading a path.
@@ -17,6 +27,7 @@ pub(super) struct Attachments {
     drafts: HashMap<SessionId, Vec<Attachment>>,
     pub(super) paste: Option<Paste>,
     pub(super) reading: bool,
+    progress: Progress,
     queued: VecDeque<Event>,
     queued_bytes: usize,
     pub(super) submitted: Option<(SessionId, Vec<Attachment>)>,
@@ -54,6 +65,9 @@ impl Attachments {
         Some(event)
     }
 
+    pub(super) fn transfer(&self) -> Option<String> {
+        self.reading.then(|| self.progress.label()).flatten()
+    }
     pub(super) fn cancel(&mut self) {
         self.reading = false;
         self.queued.clear();
@@ -154,6 +168,42 @@ pub(super) fn dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     .then_some(paths)
 }
 
+// An oversized file can only be accepted after a bounded local decode.
+// Avoid following a replacement FIFO or device while opening a dropped file.
+fn larger_image(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use crate::images::fit::{SOURCE_BYTES, prepare};
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::{Read, Seek};
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len()
+        <= quip_types::MAX_UPLOAD_IMAGE_BYTES as u64
+    {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > SOURCE_BYTES as u64 {
+        return Err("File exceeds the local image decoder’s budget.".into());
+    }
+    let mut header = [0; 16];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if quip_types::image_media_type(&header).is_none() {
+        return Err("Expected an image or a text document up to 4 MiB.".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    prepare(bytes).map(Some)
+}
+
 async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), String> {
     tokio::task::spawn_blocking(move || {
         if paths.len() > MAX_PROMPT_IMAGES {
@@ -171,11 +221,17 @@ async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), Strin
             if !path.is_absolute() {
                 return Err("Expected an absolute attachment path.".into());
             }
-            let mut prompt =
-                UserPrompt::with_files(&[path], Path::new("/")).map_err(|e| e.to_string())?;
-            let file = prompt.attachments.pop().or_else(|| {
-                (!prompt.text.is_empty()).then(|| Attachment::text(label.clone(), prompt.text))
-            });
+            let file = if let Some(text) = document::extract(&path)? {
+                Some(Attachment::text(label.clone(), text))
+            } else if let Some(image) = larger_image(&path)? {
+                Some(Attachment::image(label.clone(), image).map_err(|e| e.to_string())?)
+            } else {
+                let mut prompt =
+                    UserPrompt::with_files(&[path], Path::new("/")).map_err(|e| e.to_string())?;
+                prompt.attachments.pop().or_else(|| {
+                    (!prompt.text.is_empty()).then(|| Attachment::text(label.clone(), prompt.text))
+                })
+            };
             if let Some(mut file) = file {
                 file.item.label.clone_from(&label);
                 bytes += file.item.source.byte_length;
@@ -192,6 +248,77 @@ async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), Strin
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Clone, Default)]
+struct Progress {
+    acknowledged: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+}
+
+impl Progress {
+    fn label(&self) -> Option<String> {
+        let total = self.total.load(Ordering::Relaxed);
+        if total == 0 {
+            return None;
+        }
+        let done = self.acknowledged.load(Ordering::Relaxed).min(total);
+        let pct = done * 100 / total;
+        let filled = pct / 10;
+        Some(format!(
+            "Uploading [{}{}] {pct}% · {:.1}/{:.1} MiB",
+            "━".repeat(filled),
+            "─".repeat(10 - filled),
+            done as f64 / 1048576.,
+            total as f64 / 1048576.
+        ))
+    }
+}
+
+async fn upload(
+    paths: &RuntimePaths,
+    id: SessionId,
+    files: &mut [Attachment],
+    progress: &Progress,
+) -> Result<(), String> {
+    let (_, uploads) = UserPrompt::new(String::new(), files.to_vec())
+        .prepare()
+        .map_err(|e| e.to_string())?;
+    if uploads.is_empty() {
+        return Ok(());
+    }
+    let total = uploads
+        .iter()
+        .map(|u| u.reference.byte_length as usize)
+        .sum();
+    progress.total.store(total, Ordering::Relaxed);
+    // Use a separate socket so a large upload cannot delay the stream or
+    // interrupt the chat when its own connection is cancelled.
+    let mut client = Client::connect(paths)
+        .await
+        .map_err(|_| "Cannot connect to the remote chat. Paste again after reconnecting.")?;
+    let binding = client
+        .request(ClientAction::BindSession { session_id: id })
+        .await;
+    if !matches!(binding,Ok(ServerResult::BoundSession{session,ephemeral:false}) if session.id==id)
+    {
+        return Err("Could not verify the remote chat. Paste again after reconnecting.".into());
+    }
+    let mut done = 0;
+    for file in uploads {
+        client
+            .upload(&file, |part| {
+                progress.acknowledged.store(done + part, Ordering::Relaxed)
+            })
+            .await
+            .map_err(|e| format!("Attachment transfer failed. Paste again. {e}"))?;
+        done += file.reference.byte_length as usize;
+    }
+    // Enter now needs only the verified content references.
+    for file in files {
+        *file = Attachment::stored(file.item.clone());
+    }
+    Ok(())
+}
+
 pub(super) struct Read {
     pub(super) target: SessionId,
     pub(super) dropped_text: Option<String>,
@@ -199,7 +326,14 @@ pub(super) struct Read {
 }
 
 impl Read {
-    pub(super) fn start(target: SessionId, paste: Paste) -> Self {
+    pub(super) fn start(
+        target: SessionId,
+        paste: Paste,
+        remote: Option<RuntimePaths>,
+        attachments: &mut Attachments,
+    ) -> Self {
+        let progress = Progress::default();
+        attachments.progress = progress.clone();
         let dropped_text = match &paste {
             Paste::Drop { text, .. } => Some(text.clone()),
             Paste::Clipboard => None,
@@ -207,7 +341,20 @@ impl Read {
         Self {
             target,
             dropped_text,
-            future: Box::pin(paste.read()),
+            future: Box::pin(async move {
+                let mut pasted = paste.read().await?;
+                if let (Some(paths), Pasted::Files(_, files)) = (remote, &mut pasted) {
+                    tokio::time::timeout(
+                        Duration::from_secs(300),
+                        upload(&paths, target, files, &progress),
+                    )
+                    .await
+                    .map_err(|_| {
+                        "Transfer timed out. Paste again after reconnecting.".to_string()
+                    })??;
+                }
+                Ok(pasted)
+            }),
         }
     }
 }
@@ -222,6 +369,10 @@ impl Paste {
             Self::Drop { paths, .. } => capture(paths).await?,
             Self::Clipboard => match clipboard::read().await? {
                 Clipboard::Image(bytes) => {
+                    let bytes =
+                        tokio::task::spawn_blocking(move || crate::images::fit::prepare(bytes))
+                            .await
+                            .map_err(|e| e.to_string())??;
                     let label = format!("[Image {}]", quip_types::NodeId::new());
                     let image =
                         Attachment::image(label.clone(), bytes).map_err(|e| e.to_string())?;

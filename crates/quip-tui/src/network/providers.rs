@@ -23,7 +23,7 @@ impl Worker {
         let Some(private) = self
             .attached
             .as_ref()
-            .filter(|session| session.id == session_id)
+            .filter(|session| session.id == session_id && self.anonymous.is_none())
             .map(|_| self.private_scope == Some(session_id))
         else {
             self.emit(Update::ProviderCheck {

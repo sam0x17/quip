@@ -1056,6 +1056,22 @@ impl EngineRoutes {
         self.swap_stopped.load(Ordering::Acquire)
     }
 
+    /// Inspect only an existing resident model. This path has no route
+    /// assignment, engine transition, or model loading side effect.
+    pub(crate) fn tokenizer(
+        &self,
+        model: &str,
+        alias: &str,
+    ) -> Option<quip_models::OpenAiProvider> {
+        let current = self.current.lock().expect("engine routes mutex");
+        let generation = current.as_ref()?;
+        if generation.activity.retiring.is_cancelled() || generation.activity.revoked.is_cancelled()
+        {
+            return None;
+        }
+        generation.inference.tokenizer(model, alias)
+    }
+
     /// The model the current generation has loaded, as far as Quip knows.
     pub(crate) fn resident(&self) -> Option<String> {
         self.current

@@ -8,7 +8,7 @@ use crate::{
         transitions::{self, InventoryWatch, Transition},
     },
     environment_purge,
-    ephemeral::{EphemeralChat, EphemeralChats},
+    ephemeral::{Binding, EphemeralChats},
     execution::{Control, Supervisor, environment, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
@@ -36,6 +36,8 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
+
+mod uploads;
 
 type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
 
@@ -472,7 +474,9 @@ async fn serve_inner(
 
     // Join on orderly shutdown and errors. Cancellation may detach the thread,
     // but the worker retains the state lock until its store has closed.
-    let outcome = async {
+    // Keep the engine, supervisor and shutdown futures out of every
+    // caller's stack frame. One allocation covers the daemon's lifetime.
+    let outcome = Box::pin(async {
         ready_rx
             .await
             .map_err(|_| RuntimeError::WorkerStopped)?
@@ -519,6 +523,7 @@ async fn serve_inner(
         // `quip engine stop` requests that arrived during a probe or an
         // inventory swap, which run once it has ended.
         let mut held_stops: VecDeque<(EngineControl, EngineCommand)> = VecDeque::new();
+        let inspector = Arc::new(crate::prompt_inspection::Inspector::new(execution.as_ref(), engine_routes.clone()));
         let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
             execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
@@ -948,6 +953,7 @@ async fn serve_inner(
                         ephemeral_chats: ephemeral_chats.clone(),
                         journal: journal.clone(),
                         display_profile: display_profile.clone(),
+                        inspector: inspector.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
                         settings_hold: supervisor.as_ref().map(Supervisor::settings_hold),
@@ -1013,7 +1019,7 @@ async fn serve_inner(
         });
         stopped?;
         loop_result
-    }
+    })
     .await;
     drop(journal);
     tokio::task::spawn_blocking(move || worker.join())
@@ -1032,6 +1038,7 @@ async fn serve_inner(
 }
 
 struct ConnectionServices {
+    inspector: Arc<crate::prompt_inspection::Inspector>,
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
@@ -1125,6 +1132,7 @@ async fn engine_request(
 
 async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<()> {
     let ConnectionServices {
+        inspector,
         mut resources,
         ephemeral_chats,
         journal: durable,
@@ -1147,7 +1155,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
-    let mut bound: Option<Arc<EphemeralChat>> = None;
+    let mut binding = Binding::default();
+    // Persistent binds share a journal, so remember the exact session too.
+    let mut inspection_session = None;
+    let mut partial = None;
     let mut transfer = Transfer::default();
     let mut tool_summaries = RequestPace::default();
     let mut first_request = true;
@@ -1156,6 +1167,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let idle = idle_limit.map_or(transfer.idle_timeout(), |limit| {
             limit.min(transfer.idle_timeout())
         });
+        let idle = if partial.is_some() {
+            idle.min(Duration::from_secs(60))
+        } else {
+            idle
+        };
         let frame = tokio::time::timeout(idle, framing::read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
@@ -1178,11 +1194,17 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 continue;
             }
         };
+        if !matches!(request.action, ClientAction::StoreBlobPart { .. })
+            || request.version != PROTOCOL_VERSION
+        {
+            partial = None;
+        }
         if let Some(traced) = &mut traced {
             traced.decoded();
         }
         // Session references always name persistent chats. Looking one up
         // must not change which chat subsequent requests use.
+        let bound = binding.current();
         let journal = match request.action {
             ClientAction::ResolveSession { .. } => &durable,
             _ => bound.as_ref().map_or(&durable, |chat| &chat.journal),
@@ -1200,6 +1222,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let mut activity = if matches!(
             &request.action,
             ClientAction::OpenEphemeral { .. }
+                | ClientAction::OpenAnonymous { .. }
                 | ClientAction::ReconcileEphemeralEffect { .. }
                 | ClientAction::Execute(_)
                 | ClientAction::StartTurn(_)
@@ -1208,6 +1231,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
                 | ClientAction::KillJob { .. }
+                | ClientAction::StoreBlobPart { .. }
                 | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
@@ -1299,12 +1323,33 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             // connection bound to an ephemeral chat.
             let activity = activity.as_mut().ok().and_then(Option::take);
             environment_purge::serve(&durable, &state, action, activity).await
-        } else if let ClientAction::OpenEphemeral {
-            request,
-            environment,
-        } = request.action
-        {
-            match ephemeral_chats.open(*request, environment, &durable).await {
+        } else if matches!(
+            request.action,
+            ClientAction::OpenEphemeral { .. } | ClientAction::OpenAnonymous { .. }
+        ) {
+            let opened = match request.action {
+                ClientAction::OpenEphemeral {
+                    request,
+                    environment,
+                } => ephemeral_chats.open(*request, environment, &durable).await,
+                ClientAction::OpenAnonymous {
+                    request,
+                    environment,
+                    source,
+                } => {
+                    ephemeral_chats
+                        .open_anonymous(
+                            *request,
+                            environment,
+                            source,
+                            bound.as_ref(),
+                            &transfer_services,
+                        )
+                        .await
+                }
+                _ => unreachable!(),
+            };
+            match opened {
                 Ok((chat, receipt)) => {
                     resources.trust().begin_opened(
                         &chat,
@@ -1312,7 +1357,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         &durable,
                         resources.paths().launch.extensions.clone(),
                     );
-                    bound = Some(chat);
+                    inspection_session = Some(chat.id);
+                    binding.bind(Some(chat));
                     Ok(receipt)
                 }
                 Err(error) => Err(error),
@@ -1325,8 +1371,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             } else {
                 ephemeral_chats.active(session_id).await
             };
-            let binding = chat.as_ref().map_or(&durable, |chat| &chat.journal);
-            match binding
+            let target_journal = chat.as_ref().map_or(&durable, |chat| &chat.journal);
+            match target_journal
                 .call(move |store| store.get_session(session_id))
                 .await
             {
@@ -1343,7 +1389,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 )),
                 Ok(session) => {
                     let ephemeral = chat.is_some();
-                    bound = chat;
+                    inspection_session = Some(session_id);
+                    binding.bind(chat);
                     Ok(ServerResult::BoundSession { session, ephemeral })
                 }
                 Err(error) => Err(store_error(error)),
@@ -1385,6 +1432,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             environment::check_command(journal, &state, &request.action).await
         {
             Err(error)
+        } else if let ClientAction::InspectPrompt { session_id } = request.action {
+            if inspection_session != Some(session_id) {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "bind this chat before inspecting its prompt",
+                ))
+            } else {
+                tokio::select! {
+                    result = inspector.inspect(journal, session_id, blobs) => result.map(ServerResult::PromptInspection),
+                    () = hung_up(&mut stream) => return Ok(()),
+                }
+            }
         } else if let ClientAction::GetSessionResources { session_id } = request.action {
             resources
                 .query(journal, bound.as_ref(), session_id, None)
@@ -1607,72 +1666,107 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     }
                 }
             }
-        } else if let ClientAction::StoreTextBlob { base64 }
-        | ClientAction::StoreImageBlob { base64 } = &request.action
-        {
-            let image = matches!(request.action, ClientAction::StoreImageBlob { .. });
+        } else if matches!(
+            &request.action,
+            ClientAction::StoreBlobPart { .. }
+                | ClientAction::StoreTextBlob { .. }
+                | ClientAction::StoreImageBlob { .. }
+        ) {
+            let image = matches!(
+                request.action,
+                ClientAction::StoreImageBlob { .. }
+                    | ClientAction::StoreBlobPart { image: true, .. }
+            );
             let limit = if image {
                 MAX_UPLOAD_IMAGE_BYTES
             } else {
                 MAX_STORED_TEXT_BYTES
             };
-            if base64.len() > limit.div_ceil(3) * 4 {
-                Err(protocol(
-                    ErrorCode::InvalidRequest,
-                    "blob upload exceeds 4 MiB",
-                ))
-            } else {
-                let encoded = base64.clone();
-                let blobs = blobs.clone();
-                let owner = journal.clone();
-                let activity = activity.as_mut().expect("admitted upload").take();
-                let permit = blob_admission
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| RuntimeError::WorkerStopped)?;
-                tokio::task::spawn_blocking(move || {
-                    let (_permit, _owner, _activity) = (permit, owner, activity);
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|_| {
-                            protocol(
-                                ErrorCode::InvalidRequest,
-                                "blob upload must use standard base64",
-                            )
-                        })?;
-                    if bytes.len() > limit {
-                        return Err(protocol(
-                            ErrorCode::InvalidRequest,
-                            "blob upload exceeds 4 MiB",
-                        ));
-                    }
-                    let media_type = if image {
-                        image_media_type(&bytes).ok_or_else(|| {
-                            protocol(
-                                ErrorCode::InvalidRequest,
-                                "expected a PNG, JPEG, GIF or WebP image",
-                            )
-                        })?
-                    } else {
-                        std::str::from_utf8(&bytes).map_err(|_| {
-                            protocol(ErrorCode::InvalidRequest, "text upload must be UTF-8")
-                        })?;
-                        "text/plain"
+            let uploaded = match &request.action {
+                ClientAction::StoreBlobPart { .. } => {
+                    uploads::accept(&mut partial, &request.action).map(Some)
+                }
+                ClientAction::StoreImageBlob { base64 }
+                | ClientAction::StoreTextBlob { base64 }
+                    if base64.len() > limit.div_ceil(3) * 4 =>
+                {
+                    Err(protocol(
+                        ErrorCode::InvalidRequest,
+                        "blob upload exceeds the size limit",
+                    ))
+                }
+                _ => Ok(None),
+            };
+            match uploaded {
+                Err(e) => Err(e),
+                Ok(Some(uploads::Received::More(received))) => {
+                    Ok(ServerResult::BlobProgress { received })
+                }
+                Ok(complete) => {
+                    let encoded = match &request.action {
+                        ClientAction::StoreImageBlob { base64 }
+                        | ClientAction::StoreTextBlob { base64 } => Some(base64.clone()),
+                        _ => None,
                     };
-                    let reference = blobs
-                        .put(bytes.as_slice(), media_type, limit as u64)
-                        .map_err(|error| {
-                            if error.is_storage_full() {
-                                ProtocolError::storage_full(quip_types::StorageArea::Blobs)
-                            } else {
-                                store_error(error)
-                            }
-                        })?;
-                    Ok(ServerResult::StoredBlob(reference))
-                })
-                .await
-                .map_err(|_| RuntimeError::WorkerStopped)?
+                    let blobs = blobs.clone();
+                    let owner = journal.clone();
+                    let activity = activity.as_mut().expect("admitted upload").take();
+                    let permit = blob_admission
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| RuntimeError::WorkerStopped)?;
+                    tokio::task::spawn_blocking(move || {
+                        let (_permit, _owner, _activity) = (permit, owner, activity);
+                        let bytes = if let Some(uploads::Received::Complete(bytes)) = complete {
+                            bytes
+                        } else {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(encoded.expect("single upload"))
+                                .map_err(|_| {
+                                    protocol(
+                                        ErrorCode::InvalidRequest,
+                                        "blob upload must use standard base64",
+                                    )
+                                })?
+                        };
+                        if bytes.len() > limit {
+                            return Err(protocol(
+                                ErrorCode::InvalidRequest,
+                                if image {
+                                    "blob upload exceeds 16 MiB"
+                                } else {
+                                    "blob upload exceeds 4 MiB"
+                                },
+                            ));
+                        }
+                        let media_type = if image {
+                            image_media_type(&bytes).ok_or_else(|| {
+                                protocol(
+                                    ErrorCode::InvalidRequest,
+                                    "expected a PNG, JPEG, GIF or WebP image",
+                                )
+                            })?
+                        } else {
+                            std::str::from_utf8(&bytes).map_err(|_| {
+                                protocol(ErrorCode::InvalidRequest, "text upload must be UTF-8")
+                            })?;
+                            "text/plain"
+                        };
+                        let reference = blobs
+                            .put(bytes.as_slice(), media_type, limit as u64)
+                            .map_err(|error| {
+                                if error.is_storage_full() {
+                                    ProtocolError::storage_full(quip_types::StorageArea::Blobs)
+                                } else {
+                                    store_error(error)
+                                }
+                            })?;
+                        Ok(ServerResult::StoredBlob(reference))
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::WorkerStopped)?
+                }
             }
         } else if let ClientAction::StartTurn(command) | ClientAction::ResumeTurn(command) =
             &request.action
@@ -2095,6 +2189,7 @@ fn dispatch(
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
         ClientAction::OpenEphemeral { .. }
+        | ClientAction::OpenAnonymous { .. }
         | ClientAction::BindSession { .. }
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
@@ -2226,6 +2321,7 @@ fn dispatch(
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
         ClientAction::SetLaunchResources(_)
+        | ClientAction::InspectPrompt { .. }
         | ClientAction::GetSessionResources { .. }
         | ClientAction::ExpandPromptTemplate { .. }
         | ClientAction::ReloadSessionResources { .. } => {
@@ -2287,6 +2383,7 @@ fn dispatch(
         | ClientAction::ListSessionCards { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::GetToolPatch { .. }
+        | ClientAction::StoreBlobPart { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(

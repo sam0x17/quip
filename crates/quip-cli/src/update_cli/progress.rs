@@ -1,11 +1,14 @@
 //! A second update command observes the first one. Only the owner checks,
 //! builds, queues or activates. Keep output in memory for this invocation.
-use super::Result;
+use super::{
+    Result,
+    activity::{Activity, Display},
+};
 use quip_runtime::{RuntimePaths, binding};
 use std::{
     collections::VecDeque,
     fs::{self, File, TryLockError},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
     time::Duration,
@@ -22,26 +25,42 @@ const MAX_OBSERVERS: usize = 32;
 const PROGRESS: u8 = 1;
 const SUCCESS: u8 = 2;
 const FAILURE: u8 = 3;
+const ACTIVITY: u8 = 4;
 const INTERRUPTED: &str = "The updater stopped before reporting its result. Run quip update again.";
 
 #[derive(Default)]
 struct History {
     output: VecDeque<u8>,
     written: u64,
+    activity: Option<Activity>,
     result: Option<(u8, String)>,
 }
 
 #[derive(Default)]
-pub(crate) struct Progress(Option<watch::Sender<History>>);
+pub(crate) struct Progress {
+    events: Option<watch::Sender<History>>,
+    display: std::sync::Mutex<Display>,
+}
 
 impl Progress {
     pub(crate) fn write(&self, bytes: &[u8]) {
-        let _ = io::stderr().write_all(bytes);
+        let _ = self
+            .display
+            .lock()
+            .expect("update display")
+            .write(io::stderr(), bytes);
         self.record(bytes);
     }
 
+    pub(super) fn show(&self, activity: Option<Activity>) {
+        self.display.lock().expect("update display").set(activity);
+        if let Some(tx) = &self.events {
+            tx.send_modify(|state| state.activity = activity);
+        }
+    }
+
     pub(crate) fn record(&self, bytes: &[u8]) {
-        if let Some(tx) = &self.0 {
+        if let Some(tx) = &self.events {
             tx.send_modify(|state| {
                 state.written += bytes.len() as u64;
                 // Make room first so wrapping a full history never grows it.
@@ -105,7 +124,7 @@ impl Owner {
     }
 
     pub(crate) async fn finish(mut self, result: std::result::Result<&str, String>) {
-        if let (Some(tx), Some(server)) = (&self.progress.0, self.server.as_mut()) {
+        if let (Some(tx), Some(server)) = (&self.progress.events, self.server.as_mut()) {
             // Close admission before waking the listener. Existing connections
             // and those already waiting in the kernel still get the result.
             server.unpublish();
@@ -223,7 +242,10 @@ impl Session {
             while observers.join_next().await.is_some() {}
         });
         Ok(Self::Owner(Owner {
-            progress: Progress(Some(tx)),
+            progress: Progress {
+                events: Some(tx),
+                ..Progress::default()
+            },
             server: Some(Server {
                 lock: Some(lock),
                 path: Some(path),
@@ -236,8 +258,11 @@ impl Session {
 
 async fn send(mut stream: UnixStream, mut rx: watch::Receiver<History>) -> io::Result<()> {
     let mut seen = 0;
+    let mut offered = false;
+    let mut animations = false;
+    let mut showing = None;
     loop {
-        let (chunk, result) = {
+        let (chunk, result, activity) = {
             let state = rx.borrow_and_update();
             let available = (state.written - seen).min(state.output.len() as u64) as usize;
             let chunk: Vec<u8> = state
@@ -246,7 +271,7 @@ async fn send(mut stream: UnixStream, mut rx: watch::Receiver<History>) -> io::R
                 .copied()
                 .collect();
             seen = state.written;
-            (chunk, state.result.clone())
+            (chunk, state.result.clone(), state.activity)
         };
         if !chunk.is_empty() {
             frame(&mut stream, PROGRESS, &chunk).await?;
@@ -254,9 +279,24 @@ async fn send(mut stream: UnixStream, mut rx: watch::Receiver<History>) -> io::R
         if let Some((kind, result)) = result {
             return frame(&mut stream, kind, result.as_bytes()).await;
         }
+        // An empty text frame is a no-op for older clients. Only send
+        // timing frames to a terminal that opts in after this offer.
+        if !offered && activity.is_some() {
+            frame(&mut stream, PROGRESS, &[]).await?;
+            offered = true;
+        }
+        if animations && showing != activity {
+            match activity {
+                Some(state) => frame(&mut stream, ACTIVITY, &state.encode()).await?,
+                None => frame(&mut stream, ACTIVITY, &[]).await?,
+            }
+            showing = activity;
+        }
         tokio::select! {
-            // A follower never writes. EOF also frees its slot during a quiet build.
-            _ = stream.read_u8() => return Ok(()),
+            input=stream.read_u8() => match input {
+                Ok(ACTIVITY) if offered && !animations=>animations=true,
+                _=>return Ok(()),
+            },
             changed = rx.changed() => if changed.is_err() { return Ok(()); },
         }
     }
@@ -268,7 +308,22 @@ async fn frame(stream: &mut UnixStream, kind: u8, bytes: &[u8]) -> io::Result<()
     stream.write_all(bytes).await
 }
 
-pub(super) async fn follow(mut stream: UnixStream, mut progress: impl Write) -> Result<String> {
+pub(super) async fn follow_terminal(stream: UnixStream) -> Result<String> {
+    observe(stream, io::stderr(), io::stderr().is_terminal()).await
+}
+
+#[cfg(test)]
+async fn follow(stream: UnixStream, progress: impl Write) -> Result<String> {
+    observe(stream, progress, false).await
+}
+
+async fn observe(
+    mut stream: UnixStream,
+    mut progress: impl Write,
+    terminal: bool,
+) -> Result<String> {
+    let mut display = Display::default();
+    let mut opted_in = false;
     loop {
         let kind = stream.read_u8().await.map_err(|_| INTERRUPTED)?;
         let size = stream.read_u32().await.map_err(|_| INTERRUPTED)? as usize;
@@ -281,7 +336,16 @@ pub(super) async fn follow(mut stream: UnixStream, mut progress: impl Write) -> 
             .await
             .map_err(|_| INTERRUPTED)?;
         match kind {
-            PROGRESS => progress.write_all(&data)?,
+            PROGRESS if terminal && !opted_in && data.is_empty() => {
+                // The owner may have finished and closed the socket
+                // while we were reading the history. Still read its result.
+                opted_in = stream.write_u8(ACTIVITY).await.is_ok();
+            }
+            PROGRESS => display.write(&mut progress, &data)?,
+            ACTIVITY if opted_in && data.is_empty() => display.set(None),
+            ACTIVITY if opted_in => display.set(Some(
+                Activity::decode(&data).ok_or("invalid update timing")?,
+            )),
             SUCCESS => return Ok(String::from_utf8(data)?),
             FAILURE => return Err(String::from_utf8(data)?.into()),
             _ => return Err("unsupported update output".into()),
@@ -295,10 +359,107 @@ mod tests {
 
     fn bound_state() -> (tempfile::TempDir, RuntimePaths) {
         let root = tempfile::tempdir_in("/tmp").unwrap();
-        let paths =
-            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        // On macOS /tmp is a symlink. Resolve it before the state
+        // directory exists, just as an existing profile is resolved.
+        let dir = root.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(dir.join("state"), dir.join("config")).unwrap();
         drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
         (root, paths)
+    }
+
+    async fn receive(stream: &mut UnixStream, expected: u8) -> Vec<u8> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(stream.read_u8().await.unwrap(), expected);
+            let mut data = vec![0; stream.read_u32().await.unwrap() as usize];
+            stream.read_exact(&mut data).await.unwrap();
+            data
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_build_clears_the_watch_without_teaching_a_bad_time() {
+        use super::super::{
+            activity::Phase,
+            timing::{self, BuildKind},
+        };
+        let (_root, paths) = bound_state();
+        let Session::Owner(owner) = Session::start(&paths, true).await.unwrap() else {
+            panic!()
+        };
+        let total = Duration::from_secs(58);
+        timing::remember(&paths, BuildKind::Source, total);
+        let Session::Following(mut stream) = Session::start(&paths, true).await.unwrap() else {
+            panic!()
+        };
+        {
+            let build = owner.progress.build(
+                &paths,
+                BuildKind::Source,
+                std::future::pending::<io::Result<()>>(),
+            );
+            tokio::pin!(build);
+            tokio::select! {
+                biased;
+                _=&mut build=>panic!(),
+                bytes=receive(&mut stream, PROGRESS)=>assert!(bytes.is_empty()),
+            }
+            stream.write_u8(ACTIVITY).await.unwrap();
+            let frame = receive(&mut stream, ACTIVITY).await;
+            assert_eq!(
+                Activity::decode(&frame).unwrap().phase,
+                Phase::Building(total)
+            );
+        }
+        assert!(receive(&mut stream, ACTIVITY).await.is_empty());
+        assert_eq!(timing::estimate(&paths, BuildKind::Source), total);
+        owner.finish(Err("cancelled".into())).await;
+        assert_eq!(receive(&mut stream, FAILURE).await, b"cancelled");
+    }
+
+    #[tokio::test]
+    async fn legacy_observers_receive_only_text_and_the_final_result() {
+        use super::super::activity::Phase;
+        let (_root, paths) = bound_state();
+        let Session::Owner(owner) = Session::start(&paths, true).await.unwrap() else {
+            panic!()
+        };
+        let Session::Following(mut stream) = Session::start(&paths, true).await.unwrap() else {
+            panic!()
+        };
+        let checking = owner.progress.start(Phase::Checking);
+        assert!(receive(&mut stream, PROGRESS).await.is_empty());
+        drop(checking);
+        let waiting = owner.progress.start(Phase::Waiting);
+        owner.progress.record(b"busy\n");
+        assert_eq!(receive(&mut stream, PROGRESS).await, b"busy\n");
+        drop(waiting);
+        owner.finish(Ok("{}")).await;
+        assert_eq!(receive(&mut stream, SUCCESS).await, b"{}");
+    }
+
+    #[tokio::test]
+    async fn terminals_stay_silent_until_offered_timing_and_accept_a_racing_result() {
+        for offer in [false, true] {
+            let (mut server, stream) = UnixStream::pair().unwrap();
+            frame(&mut server, PROGRESS, b"building\n").await.unwrap();
+            if offer {
+                frame(&mut server, PROGRESS, b"").await.unwrap();
+            }
+            frame(&mut server, SUCCESS, b"{}").await.unwrap();
+            let mut output = Vec::new();
+            if offer {
+                drop(server);
+                assert_eq!(observe(stream, &mut output, true).await.unwrap(), "{}");
+            } else {
+                assert_eq!(observe(stream, &mut output, true).await.unwrap(), "{}");
+                let mut reply = Vec::new();
+                server.read_to_end(&mut reply).await.unwrap();
+                assert!(reply.is_empty());
+            }
+            assert_eq!(output, b"building\n");
+        }
     }
 
     #[tokio::test]

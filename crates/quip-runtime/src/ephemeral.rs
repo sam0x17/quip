@@ -6,6 +6,7 @@ use crate::{
     live::LivePreviews,
 };
 use quip_store::{BlobStore, Store};
+use quip_tools::native::Cancellation;
 use quip_types::*;
 use std::{
     collections::HashMap,
@@ -33,9 +34,18 @@ pub(crate) struct EphemeralChat {
     /// and gone with the chat.
     pub trust_grant: crate::trust::GrantCell,
     active: AtomicUsize,
+    // Only an anonymous chat belongs to one connection. A running turn
+    // can retain its journal while the cancellation settles, never its owner.
+    disconnect: Option<Cancellation>,
 }
 
 impl EphemeralChat {
+    pub fn cancellation(chat: Option<&Arc<Self>>) -> Cancellation {
+        chat.and_then(|chat| chat.disconnect.as_ref())
+            .map(Cancellation::child_token)
+            .unwrap_or_default()
+    }
+
     pub fn set_active(&self, active: bool) {
         if active {
             self.active.fetch_add(1, Ordering::AcqRel);
@@ -45,7 +55,7 @@ impl EphemeralChat {
     }
 
     fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire) != 0
+        self.disconnect.is_none() && self.active.load(Ordering::Acquire) != 0
     }
 
     /// A chat with a journal that runs nothing, for tests of what it owns.
@@ -55,15 +65,50 @@ impl EphemeralChat {
         Arc::new(Self {
             id,
             lifetime: SessionId::new(),
-            journal: JournalHandle(sender, None, Default::default()),
+            journal: JournalHandle(sender, None, Default::default(), Default::default()),
             blobs: Arc::new(BlobStore::in_memory()),
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,
             trust_grant: Default::default(),
             active: AtomicUsize::new(0),
+            disconnect: None,
         })
     }
+}
+
+/// One connection owns its anonymous chat. Rebinding to the same chat
+/// keeps the owner. Switching away or dropping the connection cancels it.
+#[derive(Default)]
+pub(crate) struct Binding(Option<Arc<EphemeralChat>>);
+
+impl Binding {
+    pub fn current(&self) -> &Option<Arc<EphemeralChat>> {
+        &self.0
+    }
+
+    pub fn bind(&mut self, chat: Option<Arc<EphemeralChat>>) {
+        if let Some(previous) = self.0.take()
+            && let Some(token) = &previous.disconnect
+            && !chat
+                .as_ref()
+                .is_some_and(|next| Arc::ptr_eq(next, &previous))
+        {
+            token.cancel();
+        }
+        self.0 = chat;
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.bind(None);
+    }
+}
+
+enum Opening {
+    Ephemeral,
+    Anonymous(Option<Box<(Store, BlobStore, CommandOutcome)>>),
 }
 
 #[derive(Clone, Default)]
@@ -76,6 +121,68 @@ impl EphemeralChats {
         environment: InlineEnvironment,
         durable: &JournalHandle,
     ) -> Reply<(Arc<EphemeralChat>, ServerResult)> {
+        self.install(request, environment, durable, Opening::Ephemeral)
+            .await
+    }
+
+    pub async fn open_anonymous(
+        &self,
+        request: CommandRequest,
+        environment: InlineEnvironment,
+        branch: Option<Branch>,
+        current: Option<&Arc<EphemeralChat>>,
+        services: &crate::transfer::TransferServices,
+    ) -> Reply<(Arc<EphemeralChat>, ServerResult)> {
+        // Copy from the journal this connection is using. A separate
+        // read-only snapshot keeps the durable journal free during the copy.
+        let copy = if let Some(branch) = branch {
+            let create = request.clone();
+            let copied = if let Some(chat) = current {
+                if branch.session_id != chat.id {
+                    return Err(protocol(
+                        ErrorCode::Conflict,
+                        "anonymous source is not the current conversation",
+                    ));
+                }
+                let blobs = chat.blobs.clone();
+                chat.journal
+                    .call(move |store| {
+                        store.anonymous_copy(&branch, create, &blobs, crate::now_ms())
+                    })
+                    .await
+                    .map_err(store_error)?
+            } else {
+                let database = services.database.clone();
+                let blobs = services.blobs.clone();
+                crate::transfer::blocking(&services.permits, move || {
+                    let store = Store::open_snapshot(database).map_err(store_error)?;
+                    store
+                        .anonymous_copy(&branch, create, &blobs, crate::now_ms())
+                        .map_err(store_error)
+                })
+                .await?
+            };
+            Some(Box::new(copied))
+        } else {
+            None
+        };
+        self.install(
+            request,
+            environment,
+            &services.journal,
+            Opening::Anonymous(copy),
+        )
+        .await
+    }
+
+    async fn install(
+        &self,
+        request: CommandRequest,
+        environment: InlineEnvironment,
+        durable: &JournalHandle,
+        opening: Opening,
+    ) -> Reply<(Arc<EphemeralChat>, ServerResult)> {
+        let anonymous = matches!(opening, Opening::Anonymous(_));
         let Command::CreateSession {
             id,
             parent_id: None,
@@ -93,7 +200,9 @@ impl EphemeralChats {
         let mut chats = self.0.lock().await;
         chats.retain(|_, chat| chat.strong_count() != 0);
         if let Some(chat) = chats.get(&id).and_then(Weak::upgrade) {
-            if chat.environment != environment {
+            // An anonymous open is never an attach or a replay. In
+            // particular a normal ephemeral open cannot claim its ID.
+            if anonymous || chat.disconnect.is_some() || chat.environment != environment {
                 return Err(protocol(
                     ErrorCode::Conflict,
                     "ephemeral creation parameters changed",
@@ -139,14 +248,17 @@ impl EphemeralChats {
         std::thread::Builder::new()
             .name("quip-ephemeral".into())
             .spawn(move || {
-                let opened = Store::in_memory().and_then(|mut store| {
-                    let outcome = store.execute(&request, crate::now_ms())?;
-                    Ok((store, outcome))
-                });
+                let opened = match opening {
+                    Opening::Anonymous(Some(copy)) => Ok(*copy),
+                    _ => Store::in_memory().and_then(|mut store| {
+                        let outcome = store.execute(&request, crate::now_ms())?;
+                        Ok((store, BlobStore::in_memory(), outcome))
+                    }),
+                };
                 match opened {
-                    Ok((mut store, outcome)) => {
+                    Ok((mut store, blobs, outcome)) => {
                         worker_commits.publish(&store);
-                        let _ = ready.send(Ok(outcome));
+                        let _ = ready.send(Ok((blobs, outcome)));
                         run_jobs(&mut store, &mut receiver, &worker_commits);
                     }
                     Err(error) => {
@@ -155,20 +267,26 @@ impl EphemeralChats {
                 }
             })
             .map_err(|_| protocol(ErrorCode::Busy, "unable to allocate an ephemeral journal"))?;
-        let outcome = initialized
+        let (blobs, outcome) = initialized
             .await
             .map_err(|_| protocol(ErrorCode::Internal, "ephemeral journal stopped"))?
             .map_err(store_error)?;
         let chat = Arc::new(EphemeralChat {
             id,
             lifetime: SessionId::new(),
-            journal: JournalHandle(sender, Some(Box::new(durable.clone())), commits),
-            blobs: Arc::new(BlobStore::in_memory()),
+            journal: JournalHandle(
+                sender,
+                Some(Box::new(durable.clone())),
+                commits,
+                Default::default(),
+            ),
+            blobs: Arc::new(blobs),
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,
             trust_grant: Default::default(),
             active: AtomicUsize::new(0),
+            disconnect: anonymous.then(Cancellation::new),
         });
         chats.insert(id, Arc::downgrade(&chat));
         Ok((chat, ServerResult::Command(Box::new(outcome))))

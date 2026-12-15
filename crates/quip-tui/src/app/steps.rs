@@ -16,9 +16,19 @@ use tokio::sync::mpsc;
 impl App {
     /// What the client does with an update from its network worker once the
     /// layout is set.
-    pub(super) fn worker_update(&mut self, update: Update, actions: &mpsc::Sender<Action>) {
+    /// Returns true when a requested pause has cleared the way to exit.
+    pub(super) fn worker_update(&mut self, update: Update, actions: &mpsc::Sender<Action>) -> bool {
+        if let Update::FirstReady(id) = update {
+            self.send_first(id, actions);
+            return false;
+        }
+        self.observe_close(&update);
         self.update(update);
         self.follow_pause(actions);
+        if self.finish_close(actions) {
+            return true;
+        }
+        self.follow_goal_commands(actions);
         self.apply_requested_chat_model(actions);
         self.trust_after_update(actions);
         self.send_probe_requests(actions);
@@ -30,6 +40,7 @@ impl App {
         self.read_image_dimensions(actions);
         self.fetch_images(actions);
         self.send_next_copy(actions);
+        false
     }
 
     /// A draw tick after its terminal events and palette reports: the checks
@@ -46,6 +57,7 @@ impl App {
         frames.receive(Cause::Settings, dirty);
         dirty |= self.poll_settings(actions);
         frames.receive(Cause::Settings, dirty);
+        dirty |= self.apply_requested_chat_model(actions);
         dirty |= self.poll_model_catalog();
         dirty |= self.poll_terminal_download();
         // `/model install ID` may have opened a screen on the catalog read.

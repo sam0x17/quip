@@ -277,9 +277,14 @@ impl App {
     /// window's patches fit in the cache, the rest of the window, newest
     /// first.
     pub(super) fn sync_patches(&mut self, actions: &mpsc::Sender<Action>) {
-        let Some(wanted) = self.update_diffs() else {
+        let Some(mut wanted) = self.update_diffs() else {
             return;
         };
+        if self.anonymous.active() {
+            // The private worker reads patches serially on the same socket
+            // as the user's messages. Its next update requests the next one.
+            wanted.1.truncate(1);
+        }
         let wanted = Some(wanted);
         if self.patches.sent != wanted {
             let (session_id, tool_ids, seen) = wanted.clone().expect("a wanted list");

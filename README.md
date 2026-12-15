@@ -103,6 +103,8 @@ cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip se
 
 The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
+Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
+
 ## Quick start
 
 ```sh
@@ -123,7 +125,13 @@ Type `/hotkeys` in a chat for the keyboard shortcuts.
 
 ### Chats and attachments
 
-Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In a chat, drop files into the editor or press Ctrl-V to paste from the clipboard. Quip sends the captured contents, including when you queue the message for later. Each file can be up to 4 MiB. Images can be PNG, JPEG, GIF, or WebP. Context sizing charges an image for its pixel dimensions, not its file size: a 1920 x 1080 screenshot counts as 2,042 tokens however it is encoded. Quip sends images at their original size. The oMLX and llama.cpp servers that Quip manages scale large ones down. An endpoint that Quip does not manage is charged as if it might not.
+A plain `quip` launch starts with a blank draft. Quip saves the chat when you send a message, start a goal or take an action that needs a saved chat, such as naming it. Terminals attached to the same saved chat share its timeline. Your unsent draft stays in your terminal.
+
+Use `/anon` to keep a conversation in memory. In an existing conversation you can start empty or copy the current context. The original stays saved. An empty chat goes straight into anonymous mode. Closing or disconnecting discards the private conversation. Changes to files and other tool effects persist. External tools and model providers may retain data.
+
+Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In the terminal, drop files into the editor or press Ctrl-V to paste. Quip captures the contents when you paste, including when you queue the message for later. In a remote chat, transfer starts before you press Enter.
+
+Quip accepts PNG, JPEG, GIF and WebP images. It can shrink large pasted images to fit 16 MiB each, within a 40 megapixel decoding budget. You can attach up to 16 files totaling 32 MiB. Drop a PDF or DOCX to attach its text. Extracted text must fit in 4 MiB. Scanned PDFs need a text layer. On Linux, PDF extraction uses `pdftotext` from poppler-utils and DOCX extraction uses Python 3.
 
 `quip resume` shows chats from all projects immediately. Tab switches to the current folder. Inside a chat, `/resume` starts in the current folder.
 
@@ -135,7 +143,7 @@ While Quip works, press **Enter** to steer it after the current response and any
 
 The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs and `/stop` to stop them. Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
 
-Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Use `/quit` to detach while a goal runs. Otherwise, pressing Ctrl-C twice detaches the terminal.
+Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Use `/close` to detach and leave saved work running. To pause the work and close, press Ctrl-C twice within half a second.
 
 ### Goals and agents
 
@@ -147,19 +155,21 @@ Start a goal in a chat with `/goal` followed by an objective. Quip continues acr
 - The full test suite passes
 ```
 
-Press **Ctrl+C** in the chat to pause a running goal and keep your draft and queued messages. A text selection still takes priority for copying. When a response hits its output limit, Quip automatically tries smaller steps and includes queued steering. If the model still runs out of room after two retries, or an older version already stopped here, use `/goal resume`.
+You can enter goal commands while Quip is thinking. `/goal pause` and `/goal clear` let the next tool call or final response finish. Clear cancels the selected goal and keeps the chat. A queued goal can then start. To interrupt immediately, press **Ctrl+C**. This pauses the running goal and keeps your draft and queued messages. A text selection still takes priority for copying. When a response hits its output limit, Quip automatically tries smaller steps and includes queued steering. If the model still runs out of room after two retries, or an older version already stopped here, use `/goal resume`.
 
 You can keep chatting while a goal is paused or blocked. Pending steering goes to the next turn that can take it in this chat. When you resume the goal, it sees the conversation since it stopped.
 
 If Quip lost a tool result, send a message with **Enter** or use `/goal resume`. Quip tells the model to check what happened before trying the action again. It skips any remaining calls in the interrupted group. If a recorded process may still be running, Quip keeps your draft so you can try again after it stops.
 
-Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal cancel` to control the goal, and `/goal queue <objective>` to line up another one. See `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
+Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal clear` (also `/goal cancel`) to control the goal, and `/goal queue <objective>` to line up another one. A new objective entered with `/goal` while a goal runs also joins the queue. Expand a **Goal report** row to inspect the model's checks and limitations. Use `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
 
 Use `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.
 
 Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell, and **Agent permissions and coordination** in `/settings` sets file, shell, browser, and subagent access one by one. A change needs no restart. It reaches running chats, goals and subagents at their next tool call and their next model request, which offers only the tools the permissions allow; a tool that has already started is not stopped. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 
 ### Models and context
+
+Open `/model`, `/effort` or `/permissions` during a response. Model and effort changes apply to the next model request. Saved permissions apply at the next permission check. An operation already in progress keeps its current settings.
 
 Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. Highlight a model and press **Tab** to reach **Effort**, then use **←** or **→** to choose a level. Press **Enter** to apply your changes. If you use a model scope, **Tab** switches lists. `/effort` opens the panel on the effort row, and `/effort high` sets the level directly. Automatic sizing follows the ordinary limit for the model, backend and host. Hardware probing is optional. Setup and updates skip it by default. You can measure a larger window with `quip probe` or `/probe`. `quip doctor` explains the limit and `quip status` shows it with any running probe.
 
@@ -170,6 +180,23 @@ At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose th
 With `[providers.claude] enabled`, `/model`, `--model` and `--list-models` also offer the Claude models a chat in the current directory would list, as `claude/<id>`, by label, or through Claude Code's aliases with `--provider claude`. With `[providers.codex] enabled`, they offer the Codex models it would list, as `codex/<slug>` or by slug. Configured Claude and Codex logins also add their models to `/model`, listed by default but never selected: a chat stays on its model until you pick another, and `enabled = "off"` hides a provider. `/login` shows each provider's state and credential source and rechecks it. `quip provider list`, `quip provider show claude|codex` and `quip provider check [claude|codex]` report where a provider's endpoint, credential and models come from, by label only, and check the endpoint with one free models request. They exit 3 when the provider is unusable or off, 7 for a missing directory or chat, 8 for an unreachable endpoint and 9 for a rejected credential. A print-mode turn that an unusable provider blocks exits 3 with a typed `provider_unavailable` error. [Claude models](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-models-in-chats), [Codex models](https://github.com/sam0x17/quip/blob/main/docs/development.md#codex-models-in-chats) and [provider commands](https://github.com/sam0x17/quip/blob/main/docs/development.md#provider-commands)
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
+
+In `/settings`, use **Tab** to reach **Prompt & skills**. Inspect the system prompt and the skills advertised to the model. Quip labels the latest request on this branch or a reconstruction from saved state. Token counts depend on the available tokenizer. If the chat has no prompt yet, send a message and refresh.
+
+### Connecting over SSH
+
+Use `quip connect workstation` to pick a remote chat. Replace `workstation` with an SSH config alias or `user@host`. Both computers need compatible Quip versions. The remote daemon must be running. Check that SSH can log in without prompts and allows Unix socket forwarding.
+
+```sh
+quip connect workstation --chat 'release checklist'
+quip connect workstation '~/work/my project' 'release checklist'
+quip connect -p 2222 -i ~/.ssh/work workstation --dir '~/work/my project'
+quip connect workstation --new --dir '~/work/my project' --chat 'design review'
+```
+
+Quote paths starting with `~` so the remote machine expands them. A directory alone opens its most recent chat or creates a new one there. A chat name must match exactly. When names repeat, supply the directory or use the full session ID.
+
+The remote account runs tools and keeps the chat. Your terminal handles the mouse, clipboard and file attachments locally. Anything you attach travels to the remote daemon over SSH. If the connection drops, keep the terminal open. Quip retains your draft and reconnects to the same chat. Paste again if an upload fails. Use `/close` to disconnect and `quip connect --new` to start another chat. Run Quip directly on the host for `/anon`, `/settings`, `/permissions`, `/move` and environment changes.
 
 ### Chat flags
 

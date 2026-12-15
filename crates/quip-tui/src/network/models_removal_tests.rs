@@ -55,6 +55,7 @@ async fn removal_rechecks_both_directories_on_the_connection_used_for_each_step(
     // The service reports canonical paths even when the terminal reached
     // both directories through aliases.
     let alias = RuntimePaths {
+        remote: false,
         launch: Default::default(),
         state: paths.state.join("state alias"),
         config: paths.state.join("config alias"),

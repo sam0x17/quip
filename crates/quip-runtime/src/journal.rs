@@ -19,13 +19,15 @@ pub(crate) struct JournalHandle(
     pub(crate) Option<Box<JournalHandle>>,
     /// The commits this journal's worker publishes after every job.
     pub(crate) Arc<CommitBus>,
+    /// A private journal drops its prompts with the chat.
+    pub(crate) crate::prompt_inspection::History,
 );
 
 impl JournalHandle {
     /// A durable journal's handle, with a commit bus of its own for the
     /// journal's worker to drive through [`run_jobs`].
     pub(crate) fn new(jobs: mpsc::Sender<Job>) -> Self {
-        Self(jobs, None, Default::default())
+        Self(jobs, None, Default::default(), Default::default())
     }
 
     pub(crate) async fn call<T: Send + 'static>(
@@ -72,6 +74,19 @@ fn stopped() -> StoreError {
 }
 
 impl Journal for JournalHandle {
+    fn observe_prompt(
+        &self,
+        branch: &Branch,
+        model: &str,
+        provider: &quip_models::ModelProvider,
+        request: &quip_models::CompletionRequest,
+        skills: Option<&str>,
+        revoked: Option<&quip_tools::native::Cancellation>,
+    ) {
+        self.3
+            .record(branch, model, provider, request, skills, revoked);
+    }
+
     fn execute_with_disposition(
         &self,
         request: CommandRequest,

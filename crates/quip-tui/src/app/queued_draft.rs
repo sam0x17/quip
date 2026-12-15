@@ -179,7 +179,14 @@ mod tests {
 
     #[test]
     fn queued_literal_is_never_an_editor_command() {
-        for literal in ["!echo example", "/debug", "/goal resume", "/quit"] {
+        for literal in [
+            "!echo example",
+            "/debug",
+            "/goal resume",
+            "/quit",
+            "/close",
+            "/anon",
+        ] {
             let (mut app, draft) = offered(literal);
             let (tx, mut rx) = mpsc::channel(2);
             assert!(!app.submit(&tx, QueuedInputKind::Steering));

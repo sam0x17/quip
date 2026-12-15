@@ -15,6 +15,7 @@ mod capacity_view;
 mod cargo_install;
 mod chat_flags;
 mod companion;
+mod connect_cli;
 mod daemon_cli;
 mod deliver_cli;
 mod diagnostics;
@@ -294,6 +295,11 @@ impl From<TuiMode> for quip_tui::TerminalMode {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Open a remote Quip chat over SSH, keeping this terminal and clipboard local.
+    Connect(connect_cli::Options),
+    /// Resolve the remote endpoint and chat before starting a local terminal client.
+    #[command(name = "__connect", hide = true)]
+    ConnectEndpoint,
     /// Open the cross-project picker, or attach directly to a session.
     Resume {
         session: Option<SessionId>,
@@ -1005,6 +1011,10 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::ExecGate | Action::ShellGuard | Action::JobSpool { .. } => {
             unreachable!("exec gate is handled before runtime startup")
         }
+        Action::Connect(options) => {
+            connect_cli::run(options, arguments.tui_mode.map(Into::into)).await?
+        }
+        Action::ConnectEndpoint => connect_cli::endpoint(&paths).await?,
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
         Action::Start => daemon_cli::run(paths, DaemonAction::Start).await?,
         Action::Stop { force } => daemon_cli::run(paths, DaemonAction::Stop { force }).await?,
@@ -1124,7 +1134,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                     .await?;
                     return Ok(());
                 }
-                Action::Daemon { .. }
+                Action::Connect(_)
+                | Action::ConnectEndpoint
+                | Action::Daemon { .. }
                 | Action::Status
                 | Action::Start
                 | Action::Stop { .. }

@@ -65,6 +65,7 @@ pub struct Candidate {
     static_rows: bool,
     concurrent: bool,
     score: f64,
+    automatic_gpu: Option<(u32, f64)>,
 }
 
 fn positive(rate: f64) -> bool {
@@ -169,6 +170,7 @@ impl Candidate {
             0.
         };
         Ok(Self {
+            automatic_gpu: None,
             plan,
             evaluation,
             profile: profile.digest(),
@@ -177,6 +179,32 @@ impl Candidate {
             concurrent,
             score: if score.is_finite() { score } else { 0. },
         })
+    }
+
+    /// Rank automatic single-card alternatives using the current driver
+    /// indexes. The UUID still identifies the measured card. A layer
+    /// split is one candidate and keeps its validated device order.
+    pub fn from_inventory(
+        profile: &CapacityProfile,
+        plan: CapacityPlan,
+        memory: &MemoryBudget,
+        data: &Measurements,
+        inventory: &crate::capacity::host::DetectedGpus,
+    ) -> Result<Self, String> {
+        let mut candidate = Self::new(profile, plan, memory, data)?;
+        if let MemoryBudget::Gpu(gpu) = memory
+            && inventory.choice.is_all()
+            && candidate.plan.copies[0].devices.is_none()
+        {
+            candidate.automatic_gpu = inventory
+                .selection
+                .used
+                .iter()
+                .find(|card| !card.unqualified && card.device.uuid == gpu.device_uuid)
+                .and_then(|card| card.details.as_ref()?.index)
+                .map(|index| (index, data.single_decode));
+        }
+        Ok(candidate)
     }
 
     pub fn plan(&self) -> &CapacityPlan {
@@ -232,6 +260,15 @@ impl Candidate {
         }
         if (self.score - other.score).abs() > 0.01 * self.score.max(other.score) {
             return self.score > other.score;
+        }
+        if let Some(((index, speed), (other_index, other_speed))) =
+            self.automatic_gpu.zip(other.automatic_gpu)
+            && self.plan == other.plan
+            && self.score == other.score
+        {
+            // The capacity score caps speed near the baseline, so a
+            // tie can still hide a faster card.
+            return speed > other_speed || (speed == other_speed && index > other_index);
         }
         (
             self.evaluation.agent_sequences,

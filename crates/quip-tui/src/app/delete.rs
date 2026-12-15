@@ -215,7 +215,7 @@ impl App {
         clear: bool,
         actions: &mpsc::Sender<Action>,
     ) -> bool {
-        if clear && self.input.press_clear(std::time::Instant::now()) {
+        if clear && self.clear_dialog(actions) {
             return true;
         }
         if self.pending {

@@ -283,7 +283,8 @@ impl Worker {
     pub(super) async fn directory_ready(&mut self, session: &mut Session) -> bool {
         // Shown in the directory just chosen, even when the stored one is
         // back or is a file.
-        if self.directory.checked == Some(session.id)
+        if self.paths.is_remote()
+            || self.directory.checked == Some(session.id)
             || self
                 .deferred_tree
                 .as_ref()

@@ -322,6 +322,24 @@ impl Session {
         }
     }
 
+    fn wait_for_build_time(&mut self, minimum: u32) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(seconds) = self
+                .text()
+                .rsplit(" elapsed · ETA ~")
+                .skip(1)
+                .filter_map(|s| s.rsplit_once("  0:")?.1.parse::<u32>().ok())
+                .find(|&seconds| seconds >= minimum)
+            {
+                return seconds;
+            }
+            assert!(Instant::now() < deadline, "build timer stopped");
+            self.read();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_for(&mut self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !self.text().contains(needle) {
@@ -600,6 +618,13 @@ fn ctrl_c_during_the_build_or_the_check_cancels_the_update() {
         session.wait_for(&format!("Update cancelled. Quip {VERSION} is unchanged."));
         assert_eq!(child.wait().unwrap().code(), Some(130));
         assert!(!session.text().contains("Update failed"));
+        assert!(
+            !fixture
+                .state
+                .path()
+                .join("update-release-times.json")
+                .exists()
+        );
     }
     assert_eq!(fixture.cargo_calls().len(), 2);
     assert_eq!(
@@ -685,6 +710,13 @@ fn update_now_builds_installs_and_continues_on_the_new_binary() {
 
     let calls = fixture.cargo_calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
+    // The offline install pass must not skew the build estimate.
+    let samples: Vec<Duration> = serde_json::from_slice(
+        &fs::read(fixture.state.path().join("update-release-times.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert!(!samples[0].is_zero());
     let target = &calls[0][5];
     let root = fixture.cargo_root().canonicalize().unwrap();
     // The second pass installs the same build over the launcher, offline.
@@ -891,17 +923,23 @@ fn a_manual_update_follows_the_prompt_build_and_its_failure() {
         ),
     );
     fixture.fake_cargo(Cargo::Stalls(&stall));
-    let mut install = Session::start(fixture.command());
+    let mut owner = fixture.command();
+    owner.env("TERM", "xterm-256color");
+    let mut install = Session::start(owner);
     install.wait_for("Skip this version");
     std::thread::sleep(SETTLE);
     install.type_keys("1");
     install.wait_for("compiling-fixture");
+    install.wait_for("elapsed · ETA ~");
+    // Wait through a full second of quiet Cargo before joining.
+    install.wait_for_build_time(1);
     let watch = || {
         let mut command = fixture.command();
-        command.arg("update");
+        command.env("TERM", "xterm-256color").arg("update");
         let mut terminal = Session::start(command);
         terminal.wait_for(&format!("Updating Quip {VERSION} -> {}", next()));
         terminal.wait_for("compiling-fixture");
+        terminal.wait_for("elapsed · ETA ~");
         assert!(
             terminal
                 .child
@@ -915,6 +953,9 @@ fn a_manual_update_follows_the_prompt_build_and_its_failure() {
     };
     drop(watch());
     let mut observer = watch();
+    let joined = observer.wait_for_build_time(1);
+    observer.wait_for_build_time(joined + 1);
+    install.wait_for_build_time(joined + 1);
     assert!(
         install
             .child
@@ -933,6 +974,13 @@ fn a_manual_update_follows_the_prompt_build_and_its_failure() {
     }
     assert!(!observer.child.take().unwrap().wait().unwrap().success());
     assert_eq!(fixture.cargo_calls().len(), 1);
+    assert!(
+        !fixture
+            .state
+            .path()
+            .join("update-release-times.json")
+            .exists()
+    );
     assert_eq!(fixture.proxied().len(), 1);
 
     // The prompt is still waiting for Enter. It must no longer hold

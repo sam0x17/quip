@@ -26,10 +26,13 @@ const PAGE_OVERLAP: usize = 4;
 #[derive(Default)]
 pub(super) struct Input {
     pub(super) menu: Menu,
+    pub(super) goal_commands: super::goal_commands::Queue,
     pub(super) goal_pause: Option<super::interrupt::GoalPause>,
     pub(super) edit_external: bool,
     pub(super) suspend: bool,
     pub(super) close_hint_until: Option<Instant>,
+    pub(super) close_target: super::close::Target,
+    pub(super) closing: bool,
     jump_forward: Option<bool>,
     /// The idle Escape on an empty editor that a second one within
     /// [`DOUBLE_INTERRUPT`] completes. The upstream `lastEscapeTime`.
@@ -37,10 +40,17 @@ pub(super) struct Input {
 }
 
 impl Input {
+    pub(super) fn disarm_close(&mut self) {
+        self.close_hint_until = None;
+        self.close_target = super::close::Target::Idle;
+        self.closing = false;
+    }
+
     pub(super) fn press_clear(&mut self, now: Instant) -> bool {
         if self.close_hint_until.take().is_some_and(|end| now < end) {
             return true;
         }
+        self.disarm_close();
         self.close_hint_until = Some(now + DOUBLE_INTERRUPT);
         false
     }
@@ -73,7 +83,7 @@ impl App {
         }
         let clear = self.keymap.matches(AppClear, &key);
         if !clear {
-            self.input.close_hint_until = None;
+            self.input.disarm_close();
         }
         // A visible mouse selection takes its copy keys, Cmd+C among them, and Esc.
         if self.selection_key(key, actions) {
@@ -85,6 +95,7 @@ impl App {
             // Questions only take explicit selection bindings. A Super
             // shortcut in the chat must not reach an unrelated confirmation.
             let question = self.trust_open()
+                || self.anonymous.prompt.is_some()
                 || self.directory_prompt.is_some()
                 || self.import_prompt.is_some()
                 || self.models.removal.is_some()
@@ -112,6 +123,10 @@ impl App {
         }
         if self.directory_prompt.is_some() {
             return self.directory_key(key, clear, actions);
+        }
+        if self.anonymous.prompt.is_some() {
+            self.anonymous_key(key, actions);
+            return false;
         }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
@@ -144,7 +159,7 @@ impl App {
         // The picker draws over both modals, so it also takes their keys.
         let picker = self.screen == Screen::Picker;
         if self.models.removal.is_some() && !picker {
-            if clear && self.input.press_clear(Instant::now()) {
+            if clear && self.clear_dialog(actions) {
                 return true;
             }
             self.removal_key(key, actions);
@@ -165,7 +180,7 @@ impl App {
         // closes it, or keeps its job in the background, so a second one
         // quits as from the editor.
         if self.models.installs.screen.is_some() && !picker {
-            if clear && !self.downloading_in_terminal() && self.input.press_clear(Instant::now()) {
+            if clear && !self.downloading_in_terminal() && self.clear_dialog(actions) {
                 return true;
             }
             self.install_key(key, actions);
@@ -184,10 +199,10 @@ impl App {
             self.settings_effect(effect, actions);
             return false;
         }
+        if clear && self.rename_dialog.is_some() && self.clear_dialog(actions) {
+            return true;
+        }
         if let Some(editor) = &mut self.rename_dialog {
-            if clear && self.input.press_clear(Instant::now()) {
-                return true;
-            }
             if self.pending {
                 return false;
             }
@@ -225,14 +240,14 @@ impl App {
             return self.delete_dialog_key(key, clear, actions);
         }
         if self.import_prompt.is_some() {
-            if clear && self.input.press_clear(Instant::now()) {
+            if clear && self.clear_dialog(actions) {
                 return true;
             }
             self.import_prompt_key(key, actions);
             return false;
         }
         if self.login.dialog.is_some() && !picker {
-            if clear && self.input.press_clear(Instant::now()) {
+            if clear && self.clear_dialog(actions) {
                 return true;
             }
             self.login_key(key, actions);
@@ -248,7 +263,7 @@ impl App {
         // The reference agent's reload box takes the editor's place and every
         // key until the reload ends; a double Ctrl+C still exits.
         if self.reload_shown() {
-            return clear && self.input.press_clear(Instant::now());
+            return clear && self.clear_dialog(actions);
         }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
@@ -263,7 +278,7 @@ impl App {
                 || clear
                 || self.keymap.matches(TuiSelectCancel, &key))
         {
-            if clear && self.input.press_clear(Instant::now()) {
+            if clear && self.clear_dialog(actions) {
                 return true;
             }
             self.tree_key(key, actions);
@@ -339,6 +354,7 @@ impl App {
             }
             AppInterrupt if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
             AppInterrupt if self.pending || self.switching => self.pause(actions),
+            AppInterrupt if self.show_ssh_tip() => self.ssh_tip = false,
             AppInterrupt if self.editor.text().trim().is_empty() => {
                 self.double_escape(Instant::now(), actions)
             }
@@ -350,15 +366,7 @@ impl App {
                 }
                 return self.submit(actions, QueuedInputKind::FollowUp);
             }
-            AppClear if self.pause_goal(actions) => return false,
-            AppClear => {
-                if self.input.press_clear(Instant::now()) {
-                    return true;
-                }
-                self.input.menu.close();
-                self.editor.clear();
-                return false;
-            }
+            AppClear => return self.clear_chat(actions),
             AppThinkingCycle => {
                 self.request_chat_model(actions, super::models::Request::CycleThinking)
             }
@@ -529,6 +537,7 @@ impl App {
     /// not open over it.
     pub(super) fn dialog_open(&self) -> bool {
         self.trust_open()
+            || self.anonymous.prompt.is_some()
             || self.directory_prompt.is_some()
             || self.import_prompt.is_some()
             || self.login.dialog.is_some()
@@ -629,6 +638,12 @@ impl App {
             let cwd = self
                 .session
                 .as_ref()
+                .filter(|_| {
+                    !self
+                        .paths
+                        .as_ref()
+                        .is_some_and(quip_runtime::RuntimePaths::is_remote)
+                })
                 .map_or(self.launch_cwd.as_path(), |session| {
                     std::path::Path::new(session.effective_cwd())
                 });

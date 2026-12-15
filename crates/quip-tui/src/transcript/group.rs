@@ -426,9 +426,8 @@ impl Entry {
         runs
     }
 
-    /// Whether each item a click toggles is open: an assistant message's
-    /// thinking runs, then its skill cards; a user message's skill card; a
-    /// compaction or branch card; a shell card or unmatched result.
+    /// Record which clickable items are open. For assistant messages the
+    /// order is thinking runs, skill cards and the final goal report.
     fn levels(&self, display: &Display<'_>) -> Vec<bool> {
         match &self.kind {
             EntryKind::User
@@ -456,7 +455,12 @@ impl Entry {
                             section: index,
                         })
                     });
-                thinking.chain(skills).collect()
+                let report = self
+                    .sections
+                    .iter()
+                    .any(|section| matches!(section.kind, Kind::GoalReport))
+                    .then(|| display.expanded(&Item::Card(self.id)));
+                thinking.chain(skills).chain(report).collect()
             }
             EntryKind::Custom { collapsed: Some(_) } => {
                 vec![display.expanded(&Item::Card(self.id))]
@@ -474,7 +478,7 @@ impl Entry {
             self.sections.iter().any(|section| match section.kind {
                 Kind::Tool(_) => false,
                 Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
-                Kind::Skill(_) => true,
+                Kind::Skill(_) | Kind::GoalReport => true,
                 Kind::Markdown | Kind::Plain => {
                     !(section.title.is_empty() && section.body.trim().is_empty())
                 }
@@ -498,7 +502,7 @@ impl Entry {
     /// Whether the message holds text a reader sees whatever thinking does.
     fn has_text(&self) -> bool {
         self.sections.iter().any(|section| match section.kind {
-            Kind::Skill(_) => true,
+            Kind::Skill(_) | Kind::GoalReport => true,
             Kind::Markdown | Kind::Plain => {
                 !(section.title.is_empty() && section.body.trim().is_empty())
             }

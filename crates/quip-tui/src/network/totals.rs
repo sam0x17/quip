@@ -156,6 +156,31 @@ impl Worker {
     pub(super) async fn update_totals(&mut self, branch: &Branch, nodes: &[ConversationNode]) {
         let scope = (branch.session_id, branch.id);
         let head = nodes.last().map(|node| node.id);
+        if self.anonymous == Some(scope.0) {
+            // The independent statistics reader cannot bind a private
+            // session. Count the latest snapshot on the opening socket.
+            if self.totals.scope != Some(scope) || self.totals.head != head {
+                self.totals.scope = Some(scope);
+                self.totals.head = head;
+                self.totals.counted = if head.is_none() {
+                    Some(TokenUsage::default())
+                } else if let Ok(ServerResult::SessionStats(stats)) = self
+                    .ask_within(
+                        ClientAction::GetSessionStats {
+                            session_id: scope.0,
+                        },
+                        STATS_TIMEOUT,
+                    )
+                    .await
+                {
+                    Some(stats.usage)
+                } else {
+                    None
+                };
+            }
+            self.send_totals(scope.0).await;
+            return;
+        }
         if self.totals.scope != Some(scope) {
             self.totals.scope = Some(scope);
             self.totals.counted = None;
@@ -313,4 +338,17 @@ pub(crate) fn add(totals: &mut TokenUsage, more: &TokenUsage) {
     totals.output = totals.output.saturating_add(more.output);
     totals.cache_read = totals.cache_read.saturating_add(more.cache_read);
     totals.cache_write = totals.cache_write.saturating_add(more.cache_write);
+}
+
+impl Worker {
+    pub(super) async fn anonymous_report(&mut self, session_id: SessionId) {
+        let update = match self
+            .ask_within(ClientAction::GetSessionStats { session_id }, STATS_TIMEOUT)
+            .await
+        {
+            Ok(ServerResult::SessionStats(stats)) => Update::SessionStats { session_id, stats },
+            _ => Update::SessionStatsFailed(session_id),
+        };
+        self.emit(update).await;
+    }
 }

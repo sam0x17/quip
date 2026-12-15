@@ -20,8 +20,10 @@ pub const MAX_QUERY_ITEMS: u32 = 1000;
 pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BLOB_CHUNK_BYTES: u32 = 64 * 1024;
 pub const MAX_STORED_TEXT_BYTES: usize = 4 * 1024 * 1024;
-/// Per-image upload bound leaves room for base64 and the IPC envelope.
-pub const MAX_UPLOAD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Match the model request builder. Larger inputs are fitted before upload.
+pub const MAX_UPLOAD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// One MiB of base64 per acknowledged frame. Keep complete base64 triples.
+pub const UPLOAD_PART_BYTES: usize = 768 * 1024;
 pub const MAX_PROMPT_IMAGES: usize = 16;
 pub const MAX_PROMPT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TREE_LABEL_BYTES: usize = 1024;
@@ -32,6 +34,22 @@ pub const MAX_COMPACTION_INSTRUCTIONS_BYTES: usize = 8192;
 pub struct SessionCursor {
     pub updated_at: TimestampMs,
     pub id: SessionId,
+}
+
+/// System text for the bound chat, excluding messages and tool schemas.
+/// `prompt` is a UTF-8 prefix of `prompt_bytes` bytes of text. Counts are
+/// measured on the complete text or absent, never estimates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptInspection {
+    pub model: String,
+    pub source: String,
+    pub prompt: String,
+    pub prompt_bytes: u64,
+    /// Advertised skill names in prompt order, excluding loaded bodies.
+    pub skills: Vec<String>,
+    pub tokens: Option<u64>,
+    pub skill_tokens: Option<u64>,
+    pub token_note: String,
 }
 
 /// Active inference settings safe to display in terminal clients.
@@ -531,6 +549,10 @@ pub enum ClientAction {
     SetLaunchResources(Box<LaunchResources>),
     /// Export or import a persistent chat through private daemon staging.
     SessionTransfer(Box<SessionTransferAction>),
+    /// Read only the session already bound on this connection.
+    InspectPrompt {
+        session_id: SessionId,
+    },
     GetSessionResources {
         session_id: SessionId,
     },
@@ -550,6 +572,13 @@ pub enum ClientAction {
     OpenEphemeral {
         request: Box<CommandRequest>,
         environment: InlineEnvironment,
+    },
+    /// Open a private chat for this connection alone. When supplied, the
+    /// source must still be the exact active branch displayed by the client.
+    OpenAnonymous {
+        request: Box<CommandRequest>,
+        environment: InlineEnvironment,
+        source: Option<Branch>,
     },
     /// Select the journal for all following operations, including reads and uploads.
     BindSession {
@@ -682,6 +711,14 @@ pub enum ClientAction {
         reference: BlobRef,
         offset: u64,
         length: u32,
+    },
+    /// Consecutive parts on this connection. The final reply is StoredBlob.
+    StoreBlobPart {
+        upload_id: CommandId,
+        image: bool,
+        offset: usize,
+        total: usize,
+        base64: String,
     },
     StoreTextBlob {
         base64: String,
@@ -941,6 +978,7 @@ pub enum ServerResult {
     SteeringRequested(bool),
     SessionTransfer(Box<SessionTransferResult>),
     SessionResources(ResourceInventory),
+    PromptInspection(PromptInspection),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     Engine(EngineStatus),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
@@ -993,6 +1031,9 @@ pub enum ServerResult {
         reference: BlobRef,
         offset: u64,
         bytes: Vec<u8>,
+    },
+    BlobProgress {
+        received: usize,
     },
     StoredBlob(BlobRef),
     Session(Session),

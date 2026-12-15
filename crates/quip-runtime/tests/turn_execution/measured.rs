@@ -243,3 +243,174 @@ async fn compact_counts_a_small_system_prompt_before_it_summarizes() {
     drop(client);
     daemon.stop().await;
 }
+
+/// A matching tokenizer. The placeholder and all non-system framing take
+/// 11 tokens, the prompt without skills adds 20, and the skills add 9.
+#[tokio::test]
+async fn inspect_prompt_counts_only_the_actual_system_message_and_its_advertised_skills() {
+    let (listener, _) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = counting_daemon(&fixture, &listener, "inspect this").await;
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let saved = store.load().unwrap();
+    let mut settings = saved.settings;
+    settings.skills.enabled = true;
+    settings.skills.builtin = false;
+    let dir = fixture.cwd.join("test-skills");
+    fs::create_dir_all(&dir).unwrap();
+    for name in ["one", "two"] {
+        let skill = dir.join(name);
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join("SKILL.md"), format!("---\nname: {name}\ndescription: Test skill {name}\n---\nUnloaded instruction body\n")).unwrap();
+    }
+    settings.skills.additional_dirs = vec![dir.clone()];
+    store.update(&saved.stamp, settings).unwrap();
+    // Discovery needs a captured HOME even for additional_dirs.
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("HOME".into(), fixture.cwd.clone().into_os_string()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
+        )
+        .await;
+    let session_id = session.id;
+    let inspect = ClientAction::InspectPrompt { session_id };
+    assert!(matches!(
+        client.request(inspect.clone()).await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }))
+    ));
+    ask(&mut client, ClientAction::BindSession { session_id }).await;
+    let run = turn(&mut client, &session, "do not count this user history").await;
+    let sent = loop {
+        let (mut stream, body) = request(&listener).await;
+        if body.get("add_generation_prompt").is_some() {
+            count(&mut stream, 999).await;
+        } else {
+            let sent = super::settings::system(&body);
+            reply(&mut stream, &super::settings::stop()).await;
+            break sent;
+        }
+    };
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(sent.contains("inspect this"));
+    assert!(sent.contains("Test skill one"));
+    // Source changes after generation must not change what was sent.
+    fs::remove_file(dir.join("one/SKILL.md")).unwrap();
+    let tokenizer = async {
+        for tokens in [11, 40, 31] {
+            let (mut stream, body) = request(&listener).await;
+            assert!(body.get("add_generation_prompt").is_some());
+            assert!(body.get("tools").is_none_or(|tools| tools == &json!([])));
+            assert!(!body.to_string().contains("do not count this user history"));
+            if tokens == 11 {
+                assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+            } else {
+                assert!(counts_system(&body));
+                let text = super::settings::system(&body);
+                if tokens == 40 {
+                    assert_eq!(text, sent);
+                } else {
+                    assert!(text.contains("inspect this"));
+                    assert!(!text.contains("Test skill"));
+                }
+            }
+            count(&mut stream, tokens).await;
+        }
+    };
+    let (shown, ()) = tokio::join!(ask(&mut client, inspect), tokenizer);
+    let ServerResult::PromptInspection(shown) = shown else {
+        panic!("expected inspection");
+    };
+    assert_eq!(shown.prompt, sent);
+    assert_eq!(shown.prompt_bytes, sent.len() as u64);
+    assert_eq!(shown.tokens, Some(29));
+    assert_eq!(shown.skill_tokens, Some(9));
+    assert_eq!(shown.skills, ["one", "two"]);
+    assert_eq!(shown.model, "fixture-qwen");
+    assert!(!shown.prompt.contains("Unloaded instruction body"));
+    drop(client);
+    daemon.stop().await;
+
+    // After restart a saved projection remains available, even without
+    // an engine. Its original tokenizer is no longer known.
+    let (daemon, mut client) = fixture.start_config(None).await;
+    ask(&mut client, ClientAction::BindSession { session_id }).await;
+    let ServerResult::PromptInspection(saved) =
+        ask(&mut client, ClientAction::InspectPrompt { session_id }).await
+    else {
+        panic!("expected saved prompt");
+    };
+    assert_eq!(saved.source, "Current saved projection");
+    assert!(saved.prompt.contains("inspect this"));
+    assert_eq!(saved.skills, ["one", "two"]);
+    assert_eq!(saved.tokens, None);
+    assert_eq!(saved.skill_tokens, None);
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn inspect_prompt_requires_the_bound_chat_and_never_estimates() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut owner) = fixture.start(&endpoint).await;
+    let durable = fixture.session(&mut owner).await;
+    let CommandResult::Session(private) =
+        command(ask(&mut owner, fixture.ephemeral_create()).await).result
+    else {
+        panic!("expected private chat");
+    };
+    let run = turn(&mut owner, &private, "private user").await;
+    let (mut stream, body) = request(&listener).await;
+    let inspect = ClientAction::InspectPrompt {
+        session_id: private.id,
+    };
+    let ServerResult::PromptInspection(shown) = ask(&mut owner, inspect.clone()).await else {
+        panic!("expected inspection");
+    };
+    assert_eq!(shown.prompt, super::settings::system(&body));
+    assert_eq!(shown.tokens, None);
+    assert_eq!(shown.skill_tokens, None);
+    assert!(!shown.token_note.is_empty());
+    let mut other = Client::connect(&fixture.paths).await.unwrap();
+    ask(
+        &mut other,
+        ClientAction::BindSession {
+            session_id: durable.id,
+        },
+    )
+    .await;
+    for (client, action) in [
+        (&mut other, inspect),
+        (
+            &mut owner,
+            ClientAction::InspectPrompt {
+                session_id: durable.id,
+            },
+        ),
+    ] {
+        assert!(matches!(
+            client.request(action).await,
+            Err(RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                ..
+            }))
+        ));
+    }
+    reply(&mut stream, &super::settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut owner, run.id).await.state,
+        RunState::Completed
+    );
+    drop(owner);
+    drop(other);
+    daemon.stop().await;
+}

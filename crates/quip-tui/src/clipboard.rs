@@ -3,7 +3,8 @@
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
 
-use quip_types::{MAX_STORED_TEXT_BYTES, MAX_UPLOAD_IMAGE_BYTES, image_media_type};
+use crate::images::fit::SOURCE_BYTES;
+use quip_types::{MAX_STORED_TEXT_BYTES, image_media_type};
 use std::{ffi::OsStr, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
@@ -105,8 +106,10 @@ fn files(paths: Vec<PathBuf>) -> Result<Clipboard, String> {
 }
 
 fn image(bytes: Vec<u8>) -> Result<Clipboard, String> {
-    if bytes.len() > MAX_UPLOAD_IMAGE_BYTES || image_media_type(&bytes).is_none() {
-        return Err("Expected a PNG, JPEG, GIF or WebP clipboard image up to 4 MiB.".into());
+    if bytes.len() > SOURCE_BYTES || image_media_type(&bytes).is_none() {
+        return Err(
+            "Expected a PNG, JPEG, GIF or WebP clipboard image within the decoding budget.".into(),
+        );
     }
     Ok(Clipboard::Image(bytes))
 }
@@ -169,7 +172,7 @@ async fn linux(wayland: bool, wl_paste: &OsStr, xclip: &OsStr) -> Result<Clipboa
     let limit = if file_list {
         MAX_FILES_BYTES
     } else if kind.starts_with("image/") {
-        MAX_UPLOAD_IMAGE_BYTES
+        SOURCE_BYTES
     } else {
         MAX_STORED_TEXT_BYTES
     };

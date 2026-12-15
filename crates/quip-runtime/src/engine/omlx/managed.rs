@@ -1144,6 +1144,21 @@ impl ManagedInference {
         }
     }
 
+    /// A tokenizer query must never request a route, load a model, or
+    /// substitute the provider of a different model instance.
+    pub(crate) fn tokenizer(&self, model: &str, alias: &str) -> Option<OpenAiProvider> {
+        if !self
+            .residency
+            .can_inspect(model, crate::prompt_inspection::COUNT_LIMIT)
+        {
+            return None;
+        }
+        self.slots
+            .iter()
+            .find(|slot| slot.model_id == model && slot.provider.profile().model == alias)
+            .map(|slot| slot.provider.clone())
+    }
+
     /// The model the engine has loaded, as far as Quip knows.
     pub(crate) fn resident(&self) -> Option<String> {
         self.residency.resident()

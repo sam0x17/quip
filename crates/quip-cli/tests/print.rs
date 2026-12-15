@@ -1106,16 +1106,40 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
         fixture.bind(&mut stream);
         fixture.tools(&mut stream);
         fixture.branch(&mut stream);
-        let request = read(&mut stream);
-        let ClientAction::StoreTextBlob { base64 } = &request.action else {
-            panic!("large prompt needs an upload after session selection");
-        };
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
+        let mut received = 0;
+        let mut id = None;
+        let request = loop {
+            let request = read(&mut stream);
+            let ClientAction::StoreBlobPart {
+                upload_id,
+                image: false,
+                offset,
+                total,
+                base64,
+            } = &request.action
+            else {
+                panic!("large prompt needs a chunked text upload after session selection");
+            };
+            assert_eq!(id.get_or_insert(*upload_id), upload_id);
+            assert_eq!(*total, expected.len());
+            assert_eq!(*offset, received);
+            let end = (received + UPLOAD_PART_BYTES).min(*total);
+            let part = base64::engine::general_purpose::STANDARD
                 .decode(base64)
-                .unwrap(),
-            expected.as_bytes()
-        );
+                .unwrap();
+            assert_eq!(part, &expected.as_bytes()[received..end]);
+            received = end;
+            if end == *total {
+                assert_eq!(request.request_id, *upload_id);
+                break request;
+            }
+            assert_ne!(request.request_id, *upload_id);
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::BlobProgress { received },
+            );
+        };
         let (_, uploads) = quip_runtime::prompt::UserPrompt::from(expected.clone())
             .prepare()
             .unwrap();

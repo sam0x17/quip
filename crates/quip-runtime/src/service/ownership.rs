@@ -1189,6 +1189,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let layout = layout(root.path());
         let paths = RuntimePaths {
+            remote: false,
             launch: Default::default(),
             state: layout.identity.state.clone(),
             config: layout.identity.config.clone(),

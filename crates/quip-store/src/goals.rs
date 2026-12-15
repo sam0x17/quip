@@ -323,6 +323,26 @@ impl GoalTransaction<'_> {
         )?)
     }
 
+    /// Journal sequence at which this lease took ownership. A resumed
+    /// goal can have earlier receipts under the very same run ID.
+    pub fn goal_attempt_start_sequence(
+        &self,
+        goal: GoalId,
+        lease: RunLease,
+    ) -> Result<EventSequence> {
+        Ok(self.connection.query_row(
+            "SELECT r.event_sequence FROM goal_attempts a JOIN goal_revisions r
+             ON r.goal_id = a.goal_id AND r.revision = a.started_revision
+             WHERE a.goal_id = ?1 AND a.run_id = ?2 AND a.epoch = ?3",
+            params![
+                goal.to_string(),
+                lease.run_id.to_string(),
+                sql_integer(lease.epoch)?
+            ],
+            |row| read_u64(row, 0),
+        )?)
+    }
+
     /// Find the last assistant node owned by a completed goal attempt. The
     /// terminal run event fences out unrelated appends after the attempt.
     pub fn completed_goal_message(
@@ -334,17 +354,7 @@ impl GoalTransaction<'_> {
         if run.state != RunState::Completed || run.epoch <= lease.epoch {
             return Ok(None);
         }
-        let start: i64 = self.connection.query_row(
-            "SELECT r.event_sequence FROM goal_attempts a JOIN goal_revisions r
-             ON r.goal_id = a.goal_id AND r.revision = a.started_revision
-             WHERE a.goal_id = ?1 AND a.run_id = ?2 AND a.epoch = ?3",
-            params![
-                goal.to_string(),
-                run.id.to_string(),
-                sql_integer(lease.epoch)?
-            ],
-            |row| row.get(0),
-        )?;
+        let start = sql_integer(self.goal_attempt_start_sequence(goal, lease)?)?;
         let end: i64 = self.connection.query_row(
             "SELECT sequence FROM events WHERE session_id = ?1 AND sequence > ?2
              AND json_extract(event, '$.type') = 'run_changed'

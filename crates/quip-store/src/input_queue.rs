@@ -330,7 +330,12 @@ fn insert(
                 )
                 || item.source.sha256.len() != 64
                 || !item.source.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                || item.source.byte_length > MAX_UPLOAD_IMAGE_BYTES as u64
+                || item.source.byte_length
+                    > if item.source.media_type == "text/plain" {
+                        MAX_STORED_TEXT_BYTES
+                    } else {
+                        MAX_UPLOAD_IMAGE_BYTES
+                    } as u64
                 || item.source.byte_length == 0
         })
         || input

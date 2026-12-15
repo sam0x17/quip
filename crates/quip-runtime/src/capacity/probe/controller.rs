@@ -857,7 +857,9 @@ impl<H: ProbeHost> ProbeController<H> {
             // A record that cannot be written still ends the run: daemon
             // start recovers whatever phase the file last holds.
             let _ = self.advance(run, ProbePhase::Restoring);
-            if let Err(error) = self.host.restore_production().await {
+            // Every exit from measurement awaits this cleanup. Keep the
+            // router launch state out of each of those futures.
+            if let Err(error) = Box::pin(self.host.restore_production()).await {
                 let error = record_text(&error, MAX_DETAIL_BYTES);
                 let detail = outcome.text.take().unwrap_or_default();
                 outcome.text = Some(append(

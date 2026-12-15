@@ -3136,6 +3136,25 @@ until it restarts, also after the settings stop naming one.
 
 ### Configured MCP servers
 
+Quip automatically offers Gent to chats with full MCP access when the daemon
+finds a trusted installation and a private Gent node. Each chat, including a
+child agent with full permissions, gets its own `gent --home <node> mcp serve
+--host quip` connection. Private chats skip the `gent` server. Discovery
+starts no process and writes no settings. The daemon checks its own
+`GENT_HOME` (default `~/.gent`) and looks for the executable in
+`$CARGO_HOME/bin` (default `~/.cargo/bin`), `~/.local/bin`, `~/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`. Its PATH orders
+these directories. A chat's PATH cannot select the executable. For other
+locations and symlinked installations, configure the server explicitly.
+
+Turn off **Gent MCP** in `/settings`, run `quip mcp disable gent`,
+or set `auto_gent = false` in `[mcp]`. The daemon checks this on next use.
+`/mcp` and `quip mcp status gent` show the discovered server.
+`quip mcp list` only lists saved definitions. An explicit
+`[mcp.servers.gent]` always wins, including one with `enabled` omitted or
+false. In that case `/settings`, `/mcp` and the CLI change the server’s
+`enabled` flag and leave `auto_gent` alone.
+
 Set up a named server in the global settings file. Stdio uses an absolute
 executable path and working directory and passes arguments directly.
 
@@ -5126,6 +5145,21 @@ run `quip session refresh-env SESSION_ID --cwd DIR` once it runs.
 
 ### Chat history
 
+A plain local `quip` launch starts with an unsaved, in-memory chat so you can
+choose a model and inspect resources without adding an empty picker row.
+The first message, goal, shell command, rename, move or environment refresh
+creates the saved chat. Creation precedes submission, so an interruption
+between them can leave an empty chat. A launch prompt, requested name,
+reserved ID and explicit `/new` keep their usual creation behavior.
+
+`/anon` opens a separate in-memory chat on the current connection. If the
+chat already has history, you can start empty or copy the active context.
+`/new` and `/resume` discard the anonymous chat before switching. A disconnect
+also ends it and requests cancellation. Anonymous chats cannot be resumed,
+exported, forked or cloned. Changes to files and settings persist. Tools and
+providers may retain data. Use `--ephemeral` for the separate mode in which a
+running turn can outlive the terminal and appear in the picker.
+
 Use `/tree` to browse both the active and inactive paths in a chat. Selecting a
 user message opens its parent and restores the selected message to the draft.
 Selecting an assistant message opens the history through that response. The
@@ -5322,11 +5356,12 @@ Current limits:
   (`ReadBranchAfter`), of many picker cards in one request
   (`ListSessionCards`) and of the chat `quip continue` opens
   (`LatestSessionAt`) use protocol 11. Protocol 12 treats the largest local
-  context choice as automatic. This build uses protocol 13 so an explicit
-  1M choice stays pinned even when the default is also 1M, and a terminal
-  can show the automatic size below a separate 1M choice. Older daemons
-  still accept lifecycle requests such as `quip restart`. A
-  protocol 3 to 12 daemon answers every other request from this client, new
+  context choice as automatic. Protocol 13 preserves an explicit 1M pin
+  even when the default is also 1M. This build uses protocol 14 for
+  acknowledged attachment uploads, inspection of the system prompt and
+  anonymous chats tied to one connection. Older daemons still accept
+  lifecycle requests such as `quip restart`. A protocol 3 to 13 daemon
+  answers every other request from this client, new
   actions included, with a version mismatch, which the client reports with
   a hint to run `quip restart`. So a daemon from before the providers answers a
   Recheck (`CheckProvider`) or an effort change (`ChatModelChange::Effort`)
@@ -7330,6 +7365,28 @@ and `FakeResponses`.
 
 ### Persistent goals
 
+In a chat, `/goal` shows status. `/goal pause` holds the goal, `/goal resume`
+continues it from the latest conversation and `/goal clear` or `/goal cancel`
+ends it while keeping the chat. Typing a new objective with `/goal` while a
+goal runs queues another goal. `/goal queue` makes that choice explicit.
+
+You can enter goal commands during a step. Pause and clear target the
+displayed goal and allow a running tool to finish before stopping. A command
+waiting in the terminal for a step to finish or another command's receipt
+is local to that terminal. Keep it open until Quip confirms the change.
+
+The transcript folds a structured completion report at the end of an
+assistant reply. The report is a proposal that Quip can reject. Expand its
+row to inspect the checks and limitations. The saved reply stays intact.
+
+Quip asks the model to cite the last successful shell checks from this
+attempt. For example, `"checks":{"last":2}` names the two most recent
+shell calls, including any failures. Both must have succeeded after the
+last recorded edit. Quip also accepts exact commands. The model can use
+a standard JSON fence for a final goal report that cites checks. It must
+use the dedicated `quip-goal` fence to request a missing permission.
+When verification fails, Quip tells the next attempt what to recheck.
+
 Use `quip session list` to find the chat ID, then set an objective and any
 acceptance criteria. Repeat `--criterion` to supply multiple criteria.
 
@@ -7426,8 +7483,8 @@ While the goal is paused or blocked, Enter starts ordinary conversation
 in the same chat. Resuming the goal uses the latest chat history, including
 any intervening messages and tool results. Alt+Enter can still leave a
 follow-up specifically for the held goal. During an ordinary turn,
-both keys address that turn. Let the current turn finish or
-pause it before resuming the goal. If the ordinary turn is stopped,
+both keys address that turn. A `/goal resume` entered during the ordinary
+turn waits until the turn settles. If the ordinary turn is stopped,
 `/run-resume` continues that turn and `/goal resume` ends it and returns
 to the goal. With no separate turn, `/run-resume` also resumes the goal.
 When you reopen a saved chat with a blocked goal and a single pending
@@ -8384,7 +8441,8 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Esc | Interrupt an active turn, bringing its queued messages back to the editor in a chat where Enter can start the turn over, or return from the picker to an attached chat |
 | Esc twice within 500 ms | On an idle chat with an empty draft, open `/tree`, `/fork` or nothing, as `[ui] double_escape_action` sets |
 | Ctrl-C | Pause a running or waiting goal while retaining the draft and queue. Otherwise clear the draft and show “Press Ctrl+C again to close” for 500 ms |
-| Ctrl-C twice outside an active goal, Ctrl-D on an empty draft, or `/quit` | Detach the client while accepted work continues |
+| Ctrl-C twice | Pause the observed turn and close after acknowledgement |
+| Ctrl-D on an empty draft, `/quit` or `/close` | Detach the client while accepted work continues in saved chats |
 
 Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 `$EDITOR`, or `nano`. Include arguments when the editor needs to wait for the
@@ -8420,7 +8478,7 @@ off screen scrolls to one third of the way down. Selecting a match also stops
 the view from following new output, even when the match is already on screen.
 The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
 current scroll position. The search field ignores Ctrl-C, so close
-the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
+the search before using Ctrl-C in the chat. Search also closes when the client suspends or opens
 the external editor. Ctrl-Shift-F does not open search while a question, the
 project trust question, the `/login` selector, the `/probe` window, the `/mcp`
 manager, the `/reload` box, the rename or delete dialog, a settings, model or
@@ -8833,7 +8891,7 @@ the last assistant reply on the active branch, including its full stored text.
 
 `/delete` opens a confirmation that names the current chat and its ID. The
 default is No: only `y` or `Y` deletes. Enter, `n`, Esc, a single Ctrl-C, a
-paste, and any other key cancel. Ctrl-C twice still detaches. In the resume
+paste, and any other key cancel. In the resume
 picker, Ctrl-D (or Ctrl-Backspace with an empty search) asks the same question
 for the selected row in the header, with the keys on the row below so a long
 name cannot hide them. The picker refuses the attached chat, delegated agent
@@ -8918,7 +8976,7 @@ installed version and source revision with a link to the commit history.
 the key for inspecting one item (Alt-O by default). The Fullscreen table
 appears only in fullscreen mode.
 Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/probe`, `/goal`, `/tree`,
-`/fork`, `/clone`, `/new`, `/delete`,
+`/fork`, `/clone`, `/new`, `/anon`, `/close`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
 `/env`, `/older`, `/latest`, and `/quit`. `/run-resume` retries an unfinished
 turn after its blockers are resolved.
@@ -9059,14 +9117,21 @@ report Shift with Ctrl can send it, such as kitty, Ghostty, WezTerm, or iTerm2
 with CSI u reporting. Elsewhere the press arrives as Ctrl-D. Without
 an attached chat, as in the picker `quip resume` opens, the key does nothing.
 
+Use `/model`, `/effort` or `/permissions` while a turn runs. A chat model
+or effort change applies on the next model request, even within that turn.
+The current generation keeps its model. A permission change applies across
+chats at the next permission check and leaves a running tool alone. These
+controls also work while a command receipt is pending in the current chat.
+Wait for it before using `/model install` or `/model remove`.
+
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,
 Tab switches between scoped and all models. Down past the last model, or Tab
 without a scope, reaches the **Effort** row and then the **Context** slider.
 The effort row lists the levels of the highlighted model and marks the level
 the chat would get on it. Left and Right change the focused row, and Home on
-the slider selects the highlighted model's default: max for a local model,
-400K for a 1M Claude model. Enter saves the rows you changed together as one
+the slider selects automatic sizing. A local model can have a separate
+1M choice above its automatic size. Enter saves the rows you changed together as one
 change. An effort row you did not change saves no level, so after a model
 switch the daemon picks the level as it does for Ctrl+P, which is the level
 the row showed. For a Claude or Codex model the row does not yet show an
@@ -9816,6 +9881,44 @@ After any other `/settings` save the terminal reads the chat's resources again
 without a status, so the listing and the slash menu follow changed
 `prompt_paths` and extensions without `/reload`. **Apply saved settings /
 reload resources** runs the whole reload instead.
+
+### Remote chats and local attachments
+
+Use `quip connect HOST` from an interactive terminal to choose a saved chat.
+Both installations need compatible protocols. Verify noninteractive SSH
+access and Unix socket forwarding first. Quote remote paths beginning with
+`~` and use `--dir` for an ambiguous relative path. `--chat` accepts an exact
+root chat name or full ID. The client reconnects to the selected ID after a
+tunnel failure. For another remote chat use `quip connect HOST --new`.
+Run global settings, permissions, anonymous chat, directory and environment
+commands on the host itself.
+
+Ctrl-V and file drops read local data. A paste consisting of existing
+absolute file paths can attach those files. **On SSH, Quip can upload
+the contents before Enter.** The progress bar measures acknowledged bytes.
+A transfer times out after five minutes. Paste again if it fails.
+
+The interactive client extracts PDF text and the main DOCX body locally.
+It performs no OCR. Linux uses `pdftotext` and Python 3 respectively.
+macOS uses PDFKit and the system archive reader. Extracted text must fit
+in 4 MiB. Images can use up to 16 MiB each after preparation. The client
+may re-encode or resize a large pasted image and limits decoding to
+40 megapixels. A draft accepts up to 16 attachments totaling 32 MiB.
+
+### Inspecting the system prompt
+
+Open `/settings` and use Tab or the left and right arrows to select
+**Prompt & skills**. The system prompt and advertised skill names come
+from the latest captured request on this branch when available. Otherwise
+Quip labels the reconstruction from saved state. An empty chat may need a
+first message. Refresh after a request to see its prompt. Unsaved settings
+do not change this view.
+
+The viewer shows up to 256 KiB of prompt text. Skill counts describe the
+advertised index, excluding instructions loaded later. Where the model's
+tokenizer is available, Quip measures the difference with and without the
+system message, then with and without the skills index. A missing tokenizer
+or a three-second timeout can leave counts unavailable.
 
 ### Terminal preferences
 
@@ -11229,9 +11332,10 @@ exist: DIR", with "Continue in CWD (asks again next time)", "Fork into CWD
 directory and the question is all the screen shows. In a chat it is the
 directory the chat shown runs in, or the terminal's when that is gone too, and
 the question takes the editor's place. Up or `k` and Down or `j` move, Enter
-selects, and Escape or Ctrl+C cancels; in a chat Ctrl+O still toggles tool
-output and Ctrl+C twice still detaches. Only a missing path asks: a
-stored path that is a regular file opens, and its first turn is refused.
+selects, and Escape or Ctrl+C cancels. In a chat Ctrl+O still toggles tool
+output. Two presses of Ctrl+C follow the chat's normal close behavior.
+Only a missing path triggers this question. A regular file at the stored
+path opens the chat, and its first turn is refused.
 Ephemeral and deleted chats are never asked about, and neither is the chat a
 `/tree` move, fork or clone or a branch summary's jump opens: the question
 comes only when a client switches to or imports a chat.
@@ -12470,7 +12574,7 @@ count down `Retrying (2/2) in 4s` and end with
 `Error: Retry failed after 2 attempts: …` after three requests, the run
 blocked. Escape during the countdown must add `… Retry cancelled` and pause
 the run, and `/run-resume` must then make exactly one more request. After a
-detach with two Ctrl-C presses during a 6-second wait, `quip resume` must
+detach with `/close` during a 6-second wait, `quip resume` must
 show the seconds left. With **Automatic model retry** turned off in `/settings`,
 `quip settings show` must hold `enabled = false` under `[retry]`, and a 503
 must show its `Error:` line and no retry row. The first case runs again in

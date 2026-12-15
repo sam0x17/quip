@@ -65,6 +65,10 @@ impl App {
     }
 
     pub(super) fn cancel_shell(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.fresh.cancel_shell() {
+            self.status = "Shell command cancelled.".into();
+            return;
+        }
         if let Some(shell) = self.running_shell() {
             self.send(
                 actions,

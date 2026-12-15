@@ -21,4 +21,4 @@
 
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main) • models: qwen4-standard 19% · 9m
-0.0%/1.0M (auto)                                 (oMLX) qwen4-abliterated • high
+○ 0.0%/1.0M (auto)                               (oMLX) qwen4-abliterated • high

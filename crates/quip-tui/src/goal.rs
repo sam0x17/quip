@@ -8,9 +8,10 @@ pub(crate) const HELP: &str =
 /goal edit <objective>  Revise the goal. Include criteria to revise them.
 /goal replace <objective>  Replace the active goal after its turn settles.
 /goal queue <objective>  Start after the active goal.
-/goal pause [goal-id]  Pause a goal and interrupt its turn.
+/goal pause [goal-id]  Pause after the next tool or response. Ctrl+C interrupts now.
 /goal resume [work-item]  Continue from the latest chat, including after an interrupted tool call.
-/goal cancel [goal-id]  Cancel a goal.
+/goal clear [goal-id]  Cancel after the next tool or response. Keep the chat.
+/goal cancel [goal-id]  Same as /goal clear.
 /goal reopen <goal-id>  Reopen a completed or cancelled goal.";
 
 pub(crate) enum Action {
@@ -29,6 +30,10 @@ pub(crate) enum Change {
     Resume(Option<u64>, Option<quip_types::RunLease>),
     ResumeRun(quip_types::RunLease),
     Cancel,
+    StopAfterTool {
+        lease: quip_types::RunLease,
+        cancel: bool,
+    },
     Reopen,
 }
 
@@ -66,7 +71,7 @@ impl Action {
                     ),
                 )
             }
-            "cancel" => Self::Change(optional_id(rest)?, Change::Cancel),
+            "clear" | "cancel" => Self::Change(optional_id(rest)?, Change::Cancel),
             "reopen" => Self::Change(
                 Some(
                     optional_id(rest)?
@@ -160,7 +165,12 @@ pub(crate) fn details(view: &GoalView) -> String {
     if let Some(reason) = &view.reason
         && view.record.slot != GoalSlot::Queued
     {
-        let _ = write!(message, "\n{reason}");
+        if reason.starts_with("NoProgress {") {
+            message
+                .push_str("\nThree attempts produced no new evidence. Use /goal resume to retry.");
+        } else {
+            let _ = write!(message, "\n{reason}");
+        }
     }
     for (index, criterion) in view.spec.criteria.iter().enumerate() {
         let _ = write!(message, "\n{}. {criterion}", index + 1);
@@ -250,6 +260,8 @@ mod tests {
             ],
         };
         let details = details(&view);
+        assert!(details.contains("/goal resume"));
+        assert!(!details.contains("NoProgress"));
         let lines: Vec<_> = details.lines().collect();
         assert_eq!(
             lines[lines.len() - 2..],
@@ -291,6 +303,11 @@ mod tests {
             Action::parse("resume 7"),
             Ok(Action::Change(None, Change::Resume(Some(7), None)))
         ));
+        assert!(matches!(
+            Action::parse("clear"),
+            Ok(Action::Change(None, Change::Cancel))
+        ));
+        assert!(Action::parse("clear extra").is_err());
         assert!(Action::parse("pause extra").is_err());
         assert!(Action::parse("resume 0").is_err());
         assert!(Action::parse("reopen").is_err());

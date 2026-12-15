@@ -158,6 +158,20 @@ pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> 
     .await
 }
 
+/// Connect to the remote daemon via a private local socket. A local
+/// settings source would edit the wrong installation.
+pub async fn run_connected(
+    paths: RuntimePaths,
+    session: Option<SessionId>,
+    terminal: Option<TerminalMode>,
+) -> Result<(), TuiError> {
+    let mode = LaunchMode::Resume {
+        session,
+        initial_prompt: None,
+    };
+    app::run(paths, mode.into(), terminal, None, Presentation::default()).await
+}
+
 /// Run chat with a provider for global settings and this run's theme
 /// options. `terminal` is the layout the command line asked for; without one,
 /// chat uses the saved `[ui].tui_mode`, and fullscreen when the settings

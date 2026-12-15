@@ -37,7 +37,10 @@ use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, oneshot};
 use unicode_width::UnicodeWidthStr;
 
@@ -60,7 +63,10 @@ const PANEL_CHROME_ROWS: u16 = 19;
 pub(super) struct Controls {
     state: Option<Box<ChatModelState>>,
     pub(super) modal: Option<Modal>,
-    requested: Option<Request>,
+    requested: Option<Requests>,
+    /// A confirmed panel edit retains exactly the revision the user saw
+    /// while it waits for a free slot on the worker channel.
+    unsent: Option<ChatModelUpdate>,
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
@@ -114,6 +120,16 @@ enum Checking {
     /// Running for longer than [`SLOW_CATALOG`].
     Slow,
 }
+
+/// Preserve the actual commands, including keyboard cycles. Which model
+/// offers a given effort can change with the preceding command's reply.
+struct Requests {
+    session_id: SessionId,
+    reading: bool,
+    items: VecDeque<Request>,
+}
+
+const MAX_REQUESTS: usize = 64;
 
 pub(super) enum Request {
     Model(String),
@@ -422,21 +438,58 @@ impl Controls {
 
 impl App {
     pub(super) fn request_chat_model(&mut self, actions: &mpsc::Sender<Action>, request: Request) {
+        self.queue_chat_model(actions, request);
+    }
+
+    /// The caller keeps a typed command in the editor if we cannot accept it.
+    pub(super) fn queue_chat_model(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        request: Request,
+    ) -> bool {
         let Some(session_id) = self.session.as_ref().map(|session| session.id) else {
             self.status = "Open a chat before changing its model or thinking level.".into();
-            return;
+            return false;
         };
-        if self.models.saving || self.pending {
-            self.status = "Waiting for the current command receipt.".into();
-            return;
-        }
-        let Some(state) = &self.models.state else {
-            if self.models.requested.is_none()
-                && self.send(actions, Action::ReadChatModels(session_id))
-            {
-                self.models.requested = Some(request);
-                self.status = "Loading chat models...".into();
+        // A selector only needs the current snapshot. A busy or
+        // disconnected worker must not prevent inspecting its contents.
+        let inspect = match &request {
+            Request::Model(query) | Request::Effort(query) | Request::Thinking(query) => {
+                query.is_empty()
             }
+            Request::Scope => true,
+            Request::CycleModel { .. } | Request::CycleThinking => false,
+        };
+        if !self.chat_change_pending() && self.models.state.is_some() && inspect {
+            self.resolve_chat_model(actions, request);
+            return true;
+        }
+        if self.switching || actions.is_closed() {
+            self.status = "Chat unavailable. Draft preserved.".into();
+            return false;
+        }
+        if !self.chat_change_pending() && self.models.state.is_some() && actions.capacity() > 0 {
+            self.resolve_chat_model(actions, request);
+            return true;
+        }
+        let queue = self.models.requested.get_or_insert_with(|| Requests {
+            session_id,
+            reading: false,
+            items: VecDeque::new(),
+        });
+        if queue.session_id != session_id || queue.items.len() >= MAX_REQUESTS {
+            self.status = "The chat model queue is busy. Draft preserved.".into();
+            return false;
+        }
+        queue.items.push_back(request);
+        if !self.apply_requested_chat_model(actions) {
+            self.status = "Chat model command queued.".into();
+        }
+        true
+    }
+
+    fn resolve_chat_model(&mut self, actions: &mpsc::Sender<Action>, request: Request) {
+        let Some(state) = &self.models.state else {
             return;
         };
         let scoped = !state.preferences.scoped_models.is_empty();
@@ -785,21 +838,50 @@ impl App {
         let Some(state) = &self.models.state else {
             return;
         };
-        let action = Action::SetChatModels(ChatModelUpdate {
+        self.models.unsent = Some(ChatModelUpdate {
             session_id: state.session_id,
             expected_revision: state.preferences.revision,
             change,
         });
-        self.models.saving = self.send(actions, action);
-        if self.models.saving {
-            self.status = "Saving chat model preferences...".into();
-        }
+        self.models.saving = true;
+        self.status = "Saving chat model preferences...".into();
+        self.send_chat_model(actions);
     }
 
-    /// Whether a change of the chat's model or level, or another request,
-    /// waits for its answer, which a quiet level change does not cut into.
+    fn send_chat_model(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let Some(update) = self.models.unsent.take() else {
+            return false;
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.id != update.session_id)
+        {
+            self.models.saving = false;
+            self.status = "Chat changed. Model edit skipped.".into();
+            return true;
+        }
+        match actions.try_reserve() {
+            Ok(slot) => slot.send(Action::SetChatModels(update)),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.models.unsent = Some(update);
+                return false;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => self.chat_models_update(
+                update.session_id,
+                None,
+                Some(update.change),
+                Some("Chat model changes could not be sent.".into()),
+            ),
+        }
+        true
+    }
+
+    /// Preferences have their own revision and acknowledgment. A turn or
+    /// steering receipt can still be pending when the next model is chosen.
+    /// Serialize preference saves and keep them pinned to the attached chat.
     pub(super) fn chat_change_pending(&self) -> bool {
-        self.models.saving || self.pending
+        self.models.saving || self.models.requested.is_some() || self.switching
     }
 
     /// Sets the chat's level or effort, `change`, without a status of its
@@ -867,11 +949,14 @@ impl App {
             return;
         }
         let was_saving = self.models.saving;
-        let previous_revision = self
-            .models
-            .state
-            .as_ref()
-            .map(|state| state.preferences.revision);
+        // A refresh can overtake a delayed reply. Settle the save, but
+        // always resolve the next command using the newest known revision.
+        let state = state.filter(|next| {
+            self.models
+                .state
+                .as_ref()
+                .is_none_or(|current| next.preferences.revision >= current.preferences.revision)
+        });
         // The first state since the chat was attached, as at startup.
         let attached = self.models.state.is_none();
         // The curated model the list highlights has no ID among the chat's
@@ -912,24 +997,38 @@ impl App {
             None
         };
         if let Some(error) = error {
-            let revised = self
-                .models
-                .state
-                .as_ref()
-                .is_some_and(|state| Some(state.preferences.revision) != previous_revision);
-            if change.is_some() && revised && self.models.modal.is_some() {
+            // A lost acknowledgment can also yield a newer revision on
+            // readback. Only a daemon conflict calls for reviewing a draft.
+            if change.is_some() && error.starts_with("Conflict: ") && self.models.modal.is_some() {
                 // Another client saved first. Keep the drafts so the user can
                 // review the refreshed values and apply again.
                 self.status = match self.keymap.display(TuiSelectConfirm) {
                     "" => "Chat model settings changed in another client. No confirmation key is bound.".into(),
                     key => format!("Chat model settings changed in another client. Review and press {key} to apply."),
                 };
-            } else if change.is_some() || self.models.requested.take().is_some() {
+            } else if change.is_some() || (attached && self.models.requested.is_some()) {
                 self.status = safe_text(&error);
+            }
+            // A failed switch must never apply the next effort to the old model.
+            if (change.is_some() || attached)
+                && let Some(queue) = self.models.requested.take()
+            {
+                let count = queue.items.len();
+                let noun = if count == 1 { "command" } else { "commands" };
+                self.notice(format!(
+                    "Skipped {count} queued model {noun}. {}",
+                    safe_text(&error)
+                ));
             }
             return;
         }
         self.announce_conservative_context(attached);
+        let for_next_request = !quiet
+            && self.is_working()
+            && !matches!(
+                change,
+                None | Some(ChatModelChange::Scope(_) | ChatModelChange::ScopedThinking(_))
+            );
         let Some(state) = &self.models.state else {
             return;
         };
@@ -977,6 +1076,9 @@ impl App {
                 self.status = "Model scope saved for this chat.".into();
             }
             None => {}
+        }
+        if for_next_request {
+            self.status.push_str(" · applies on the next model request");
         }
         if let Some(model) = pending_default
             && state.display.model == model
@@ -1028,12 +1130,50 @@ impl App {
         ));
     }
 
-    pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) {
-        if self.models.state.is_some()
-            && let Some(request) = self.models.requested.take()
-        {
-            self.request_chat_model(actions, request);
+    /// Drain one step per worker update or draw tick. Some actions consume a
+    /// channel slot without producing an update, so a full channel needs the
+    /// tick as well. A refresh alone never releases an in-flight save.
+    pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if self.switching || self.input.closing {
+            return false;
         }
+        if self.models.saving {
+            return self.send_chat_model(actions);
+        }
+        let Some(queue) = &mut self.models.requested else {
+            return false;
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| s.id != queue.session_id)
+            || actions.is_closed()
+        {
+            self.models.requested = None;
+            self.status = "Chat unavailable. Queued model commands skipped.".into();
+            return true;
+        }
+        if self.models.modal.is_some() || actions.capacity() == 0 {
+            return false;
+        }
+        if self.models.state.is_none() {
+            if queue.reading
+                || actions
+                    .try_send(Action::ReadChatModels(queue.session_id))
+                    .is_err()
+            {
+                return false;
+            }
+            queue.reading = true;
+            self.status = "Loading chat models...".into();
+            return true;
+        }
+        let request = queue.items.pop_front().expect("a nonempty model queue");
+        if queue.items.is_empty() {
+            self.models.requested = None;
+        }
+        self.resolve_chat_model(actions, request);
+        true
     }
 
     fn open_model_probe_plan(&mut self, model: String, actions: &mpsc::Sender<Action>) {

@@ -46,7 +46,7 @@ pub struct Attachment {
 impl Attachment {
     pub fn image(label: String, bytes: Vec<u8>) -> Result<Self> {
         if bytes.len() > MAX_UPLOAD_IMAGE_BYTES {
-            return Err(RuntimeError::State("attached image exceeds 4 MiB".into()));
+            return Err(RuntimeError::State("attached image exceeds 16 MiB".into()));
         }
         let media_type = image_media_type(&bytes)
             .ok_or_else(|| RuntimeError::State("expected a PNG, JPEG, GIF or WebP image".into()))?;
