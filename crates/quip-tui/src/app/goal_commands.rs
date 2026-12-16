@@ -302,12 +302,19 @@ impl App {
 
     pub(super) fn goal_commands_need_tick(&self) -> bool {
         let queue = &self.input.goal_commands;
-        queue.waiting_for_space || (queue.waiting_for_settings && !self.chat_settings_pending())
+        queue.waiting_for_space
+            || (queue.waiting_for_settings && !self.chat_settings_pending())
+            || (!self.pending
+                && !self.switching
+                && matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..))))
     }
 
     pub(super) fn retry_goal_commands(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if !self.goal_commands_need_tick() || (actions.capacity() == 0 && !actions.is_closed()) {
             return false;
+        }
+        if matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..))) {
+            self.follow_pause(actions);
         }
         self.follow_goal_commands(actions);
         true
@@ -316,7 +323,11 @@ impl App {
     pub(super) fn follow_goal_commands(&mut self, actions: &mpsc::Sender<Action>) {
         self.input.goal_commands.waiting_for_space = false;
         self.input.goal_commands.waiting_for_settings = false;
-        if self.pending || self.switching || self.input.closing {
+        if self.pending
+            || self.switching
+            || self.input.closing
+            || matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..)))
+        {
             return;
         }
         while let Some(index) = self

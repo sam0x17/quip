@@ -48,6 +48,8 @@ mod environment;
 mod extensions;
 #[path = "turn_execution/external_mail.rs"]
 mod external_mail;
+#[path = "turn_execution/first_turn.rs"]
+mod first_turn;
 #[path = "turn_execution/goals.rs"]
 mod goals;
 #[path = "turn_execution/imports.rs"]

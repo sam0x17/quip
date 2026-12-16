@@ -820,6 +820,7 @@ fn publish(
         archived: false,
         binding: None,
     };
+    crate::first_turn::check_destination(tx, session_id)?;
     tx.execute(
         "INSERT INTO sessions(id,root_id,parent_id,active_branch,metadata_revision,updated_at,archived,record)
          VALUES (?1,?1,NULL,?2,0,?3,0,?4)",

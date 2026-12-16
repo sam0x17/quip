@@ -174,6 +174,8 @@ mod with_the_feature {
                 "journal.commit.before",
                 "journal.commit.after",
                 "journal.max_page_count",
+                "first_turn.prepare",
+                "first_turn.resolve",
                 "blob.write.data",
                 "blob.write.before_publish",
                 "environment.save.before_rename",
@@ -263,6 +265,8 @@ mod with_the_feature {
             ("daemon:setup.restore=pause", "pause"),
             ("daemon:journal.commit.before=param:1", "supply a parameter"),
             ("daemon:journal.max_page_count=delay:5", "delay"),
+            ("daemon:first_turn.prepare=error:EIO", "fail with an error"),
+            ("daemon:first_turn.resolve=delay:5", "delay"),
         ] {
             let error = FaultPlan::parse(entry).unwrap_err();
             assert!(
@@ -356,6 +360,8 @@ mod with_the_feature {
         // Command kinds and file names are open sets; setup steps are fixed.
         for entry in [
             "daemon:journal.commit.before/append_node=pause",
+            "daemon:first_turn.prepare=delay:5",
+            "daemon:first_turn.resolve=error:EIO",
             "daemon:journal.commit.after/agent.send_mail=exit",
             "cli:settings.write.before_rename/settings.toml=error:EIO",
             "cli:settings.write.after_rename/receipt-1.json=pause",
@@ -394,6 +400,16 @@ mod with_the_feature {
             (
                 "daemon:journal.max_page_count/x=param:8",
                 "journal.max_page_count",
+                "x",
+            ),
+            (
+                "daemon:first_turn.prepare/x=delay:5",
+                "first_turn.prepare",
+                "x",
+            ),
+            (
+                "daemon:first_turn.resolve/x=error:EIO",
+                "first_turn.resolve",
                 "x",
             ),
             (

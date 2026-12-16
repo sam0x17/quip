@@ -24,6 +24,52 @@ pub struct CommandRequest {
     pub command: Command,
 }
 
+/// Save a blank local draft with its first prompt, goal or shell command. The
+/// command ID in the inner request identifies the entire operation.
+/// The daemon verifies the draft on a fresh submission. Reading a committed
+/// receipt does not require the original draft to still be open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FirstTurnRequest<T = CommandRequest> {
+    pub draft: SessionId,
+    pub creation: CommandId,
+    /// CreateSession for a new root with a captured environment.
+    pub create: Command,
+    /// The acknowledged settings of the draft, including its own revision.
+    pub preferences: ChatModelPreferences,
+    pub trust: FirstTurnTrust,
+    /// BeginTurn on the empty branch or a new goal for this root.
+    pub turn: T,
+}
+
+/// Snapshot of the decision the user reviewed, not a grant of authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstTurnTrust {
+    /// A dismissed question leaves the unreviewed resources disabled.
+    /// A new question during preparation still invalidates this snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<TrustPromptReason>,
+    pub root: String,
+    pub manifest_digest: String,
+    pub session_grant: Option<bool>,
+    pub effective_trusted: bool,
+    pub folder: FolderDecision,
+    pub policy: DefaultProjectTrust,
+}
+
+impl From<&ProjectTrustView> for FirstTurnTrust {
+    fn from(view: &ProjectTrustView) -> Self {
+        Self {
+            prompt: view.prompt,
+            root: view.root.clone(),
+            manifest_digest: view.manifest_digest.clone(),
+            session_grant: view.session_grant,
+            effective_trusted: view.effective_trusted,
+            folder: view.folder.clone(),
+            policy: view.policy,
+        }
+    }
+}
+
 impl CommandRequest {
     pub fn new(command: Command) -> Self {
         Self {

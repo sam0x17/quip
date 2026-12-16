@@ -843,7 +843,7 @@ impl CoordinatedTools for ModelCoordination {
                     let records = coordination
                         .journal
                         .call(move |store| {
-                            store.list_agents(
+                            store.agent_list_page(
                                 session,
                                 args.after,
                                 args.limit.unwrap_or(PAGE).min(PAGE),
@@ -851,12 +851,12 @@ impl CoordinatedTools for ModelCoordination {
                         })
                         .await
                         .map_err(|error| refused(Act::Read, &error))?;
-                    let summaries = records.iter().map(|child| serde_json::json!({
-                        "id": child.id, "model": child.model, "state": child.state, "objective": child.objective.chars().take(512).collect::<String>(),
-                        "workspace": child.workspace,
-                    })).collect::<Vec<_>>();
                     let ceiling = coordination.settings().permissions;
-                    output(&with_effective(summaries, &records, ceiling))?
+                    let entries: Vec<_> = records
+                        .iter()
+                        .map(|child| list_entry(child, ceiling))
+                        .collect();
+                    output(&entries)?
                 }
                 CoordinatedCall::Result(args) => {
                     let blobs = coordination.blobs.clone();
@@ -1003,21 +1003,21 @@ fn workspace_limit(cap: AgentPermissions, research: bool) -> AgentPermissions {
     }
 }
 
-/// Adds `effective_permissions` to each `agent_list` entry whose child the
-/// settings narrow below its cap: what that child can use now. With the
-/// settings at full access, as almost always, nothing is added.
-fn with_effective(
-    mut entries: Vec<serde_json::Value>,
-    records: &[AgentRecord],
-    ceiling: AgentPermissions,
-) -> Vec<serde_json::Value> {
-    for (entry, record) in entries.iter_mut().zip(records) {
-        let effective = record.permissions.intersect(ceiling);
-        if effective != record.permissions {
-            entry["effective_permissions"] = serde_json::json!(effective);
-        }
+/// Include the selected effort when known and effective permissions only
+/// when settings narrow this child's cap.
+fn list_entry(child: &quip_store::AgentListEntry, ceiling: AgentPermissions) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "id": child.id, "model": child.model, "state": child.state,
+        "objective": child.objective, "workspace": child.workspace,
+    });
+    if let Some(effort) = &child.effort {
+        entry["effort"] = serde_json::json!(effort);
     }
-    entries
+    let effective = child.permissions.intersect(ceiling);
+    if effective != child.permissions {
+        entry["effective_permissions"] = serde_json::json!(effective);
+    }
+    entry
 }
 
 /// A sent message's result: what its delivery decided, then its identity

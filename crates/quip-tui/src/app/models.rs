@@ -881,7 +881,11 @@ impl App {
     /// steering receipt can still be pending when the next model is chosen.
     /// Serialize preference saves and keep them pinned to the attached chat.
     pub(super) fn chat_change_pending(&self) -> bool {
-        self.models.saving || self.models.requested.is_some() || self.switching
+        self.model_changes_pending() || self.switching
+    }
+
+    pub(super) fn model_changes_pending(&self) -> bool {
+        self.models.saving || self.models.requested.is_some()
     }
 
     /// Sets the chat's level or effort, `change`, without a status of its

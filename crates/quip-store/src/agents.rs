@@ -247,7 +247,7 @@ mod surfaces;
 pub use external::{external_mail_id, external_reply_node_id};
 pub use jobs::{JobEnding, JobLimits, NewJob};
 pub use obligations::FinalReply;
-pub use surfaces::{InboxQuery, MailView};
+pub use surfaces::{AgentListEntry, InboxQuery, MailView};
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 

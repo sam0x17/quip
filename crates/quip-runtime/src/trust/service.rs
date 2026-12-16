@@ -2,9 +2,9 @@
 //! baseline a new chat records, and the scans and checks that decide which
 //! project resources a chat's turns may start.
 //!
-//! Scans can hash executables, and the store's lock and files are read and
-//! written with blocking calls, so both run on the service's own resource
-//! workers, never on a connection's or the supervisor's task. A check before
+//! The service's resource workers hash executables and take the store lock.
+//! Only the journal can publish a prepared first-turn grant with its chat.
+//! Neither blocks a connection's or the supervisor's task. A check before
 //! a spawn or a dispatch only re-evaluates a chat's last scan against the
 //! saved decisions as they are now, which costs a status read of the store
 //! and of the settings file.
@@ -39,6 +39,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
+
+mod first_turn;
+pub(crate) use first_turn::FirstTurnAdmission;
 
 /// How long an evaluation of a new chat waits for its baseline.
 const BASELINE_WAIT: Duration = Duration::from_secs(10);
@@ -87,6 +90,9 @@ pub(crate) struct ProjectTrust {
     /// settings file cannot be read.
     policy: Mutex<Option<DefaultProjectTrust>>,
     workers: Arc<Semaphore>,
+    /// Orphaned grants which could not be removed on disk. Never lend
+    /// one to a competing creation with the same ID.
+    orphaned: Mutex<HashMap<SessionId, u64>>,
     /// Baselines still running, by chat.
     baselines: Mutex<HashMap<SessionId, watch::Receiver<bool>>>,
     /// How long an evaluation waits for its chat's baseline.
@@ -108,6 +114,7 @@ impl ProjectTrust {
             paths,
             policy: Mutex::new(None),
             workers: Arc::new(Semaphore::new(WORKERS)),
+            orphaned: Mutex::default(),
             baselines: Mutex::default(),
             baseline_wait: BASELINE_WAIT,
             failures: Mutex::default(),
@@ -161,7 +168,7 @@ impl ProjectTrust {
     fn grant(&self, context: &TrustContext, snapshot: &super::Snapshot) -> Option<Grant> {
         match &context.ephemeral {
             Some(cell) => lock(cell).clone(),
-            None => snapshot.grant(context.session_id).cloned(),
+            None => self.saved_grant(context.session_id, snapshot),
         }
     }
 
@@ -253,7 +260,7 @@ impl ProjectTrust {
         let snapshot = self.store.snapshot();
         let grant = match ephemeral {
             Some(cell) => lock(cell).clone(),
-            None => snapshot.grant(id).cloned(),
+            None => self.saved_grant(id, &snapshot),
         };
         Some(folder_decision(
             root.to_str()?,
@@ -546,7 +553,15 @@ impl ProjectTrust {
         let durable = durable.clone();
         let result = tokio::task::spawn_blocking(move || {
             let presence = trust.presence(&durable);
-            trust.store.collect_garbage(&presence)
+            let result = trust.store.collect_garbage(&presence);
+            if result.is_err() {
+                for (id, grant) in &trust.store.snapshot().file.sessions {
+                    if presence(*id) == ChatPresence::Missing {
+                        lock(&trust.orphaned).insert(*id, grant.revision);
+                    }
+                }
+            }
+            result
         })
         .await;
         if let Ok(Err(error)) = result {

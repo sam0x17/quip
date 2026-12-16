@@ -27,6 +27,22 @@ pub(super) fn matches_held_turn(request: &CommandRequest, reply: &ServerResult) 
             if run.id == *id && run.session_id == *session_id && run.branch_id == *branch_id))
 }
 
+/// Queue receipts do not specify the promoted slot. Never bind a
+/// deferred pause to a different goal that has since taken that slot.
+pub(super) fn promoted(
+    request: &GoalRequest,
+    card: Option<&quip_types::GoalCard>,
+) -> Option<GoalId> {
+    card.filter(|card| {
+        matches!(
+            card.status,
+            quip_types::GoalStatusKind::Running | quip_types::GoalStatusKind::Waiting
+        )
+    })
+    .and_then(|card| card.id)
+    .filter(|id| *id == GoalId(request.id.0))
+}
+
 impl Worker {
     /// Clear provisional routing before Accepted unlocks Enter and Ctrl+C.
     /// A slow history refresh must not leave the goal looking active.

@@ -279,10 +279,12 @@ pub(super) async fn list_ephemeral(
 impl Worker {
     pub(super) async fn picker(&mut self) -> Result<(), TuiError> {
         let result = Box::pin(self.read_picker()).await;
-        // The initial SSH picker has no attached chat whose polling would
-        // otherwise retry it. It also uses its own connection.
-        if self.paths.is_remote() {
-            self.link.retry_picker = result.as_ref().is_err_and(|error| self.is_outage(error));
+        // The initial SSH picker and a picker opened after losing an
+        // accepted draft have no attached chat to poll on reconnect.
+        if self.paths.is_remote() || self.link.retry_picker {
+            self.link.retry_picker = result.as_ref().is_err_and(|error| {
+                self.is_outage(error) || (!self.paths.is_remote() && !refused(error))
+            });
             if result.is_ok() {
                 self.answered().await;
             }

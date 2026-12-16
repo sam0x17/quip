@@ -34,13 +34,25 @@ pub(crate) struct EphemeralChat {
     /// and gone with the chat.
     pub trust_grant: crate::trust::GrantCell,
     creation: CommandId,
+    /// Serialize first sends before the project scan. Bound mutations
+    /// share access until their result, so the snapshot stays current.
+    pub(crate) promotion: Arc<tokio::sync::RwLock<()>>,
+    /// The serialized supervisor may promote this lifetime only once.
+    pub(crate) promoted: std::sync::atomic::AtomicBool,
     active: AtomicUsize,
+    /// Only the serialized supervisor may cancel or launch a shell.
+    /// Keep late retries fenced for the lifetime of the unsaved draft.
+    cancelled_shells: std::sync::Mutex<std::collections::HashSet<CommandId>>,
     // Only an anonymous chat belongs to one connection. A running turn
     // can retain its journal while the cancellation settles, never its owner.
     disconnect: Option<Cancellation>,
 }
 
 impl EphemeralChat {
+    pub fn promoted(&self) -> bool {
+        self.promoted.load(Ordering::Acquire)
+    }
+
     pub fn is_anonymous(&self) -> bool {
         self.disconnect.is_some()
     }
@@ -59,7 +71,21 @@ impl EphemeralChat {
         }
     }
 
-    fn active(&self) -> bool {
+    pub fn cancel_first_shell(&self, id: CommandId) {
+        self.cancelled_shells
+            .lock()
+            .expect("draft shell cancellations")
+            .insert(id);
+    }
+
+    pub fn shell_cancelled(&self, id: CommandId) -> bool {
+        self.cancelled_shells
+            .lock()
+            .expect("draft shell cancellations")
+            .contains(&id)
+    }
+
+    pub fn active(&self) -> bool {
         self.disconnect.is_none() && self.active.load(Ordering::Acquire) != 0
     }
 
@@ -77,7 +103,10 @@ impl EphemeralChat {
             environment,
             trust_grant: Default::default(),
             active: AtomicUsize::new(0),
+            cancelled_shells: Default::default(),
             creation: CommandId::new(),
+            promotion: Default::default(),
+            promoted: Default::default(),
             disconnect: None,
         })
     }
@@ -209,7 +238,11 @@ impl EphemeralChats {
         if let Some(chat) = chats.get(&id).and_then(Weak::upgrade) {
             // An anonymous open is never an attach or a replay. In
             // particular a normal ephemeral open cannot claim its ID.
-            if anonymous || chat.disconnect.is_some() || chat.environment != environment {
+            if anonymous
+                || chat.disconnect.is_some()
+                || chat.promoted()
+                || chat.environment != environment
+            {
                 return Err(protocol(
                     ErrorCode::Conflict,
                     "ephemeral creation parameters changed",
@@ -295,7 +328,10 @@ impl EphemeralChats {
             environment,
             trust_grant: Default::default(),
             active: AtomicUsize::new(0),
+            cancelled_shells: Default::default(),
             creation,
+            promotion: Default::default(),
+            promoted: Default::default(),
             disconnect: anonymous.then(Cancellation::new),
         });
         chats.insert(id, Arc::downgrade(&chat));
@@ -340,7 +376,7 @@ impl EphemeralChats {
             .await
             .get(&id)
             .and_then(Weak::upgrade)
-            .filter(|chat| !chat.is_anonymous() && chat.creation == creation)
+            .filter(|chat| !chat.is_anonymous() && !chat.promoted() && chat.creation == creation)
     }
 
     pub async fn active(&self, id: SessionId) -> Option<Arc<EphemeralChat>> {

@@ -524,7 +524,7 @@ impl GoalTransaction<'_> {
             execute_command(
                 self.connection,
                 self.path,
-                request,
+                CommandIntent::Ordinary(request),
                 &hash,
                 self.now,
                 self.process_exited,
@@ -546,6 +546,44 @@ impl GoalTransaction<'_> {
             self.unclaimed.push(run.lease());
         }
         Ok(execution)
+    }
+
+    /// Publish the first goal and its new root in this operation. The
+    /// controller validates the objective before any optional schema step.
+    pub fn create_first_goal(
+        &mut self,
+        first: &FirstTurnRequest<GoalRequest>,
+        checkpoint: impl FnOnce(GoalId, &Session, GoalSlot, &GoalSpec) -> Result<GoalCheckpoint>,
+    ) -> Result<GoalRecord> {
+        let request = &first.turn;
+        let result = first_turn::create_root(
+            self.connection,
+            self.path,
+            first,
+            self.now,
+            request.session_id,
+            None,
+        )
+        .and_then(|settings| {
+            let (slot, spec) = match &request.command {
+                GoalUserCommand::Create { spec } => (GoalSlot::Active, spec),
+                GoalUserCommand::Queue { spec } => (GoalSlot::Queued, spec),
+                _ => {
+                    return Err(StoreError::Invalid(
+                        "expected a new goal for this chat".into(),
+                    ));
+                }
+            };
+            let id = GoalId(request.id.0);
+            let session = self.get_session(request.session_id)?;
+            let initial = checkpoint(id, &session, slot, spec)?;
+            // Take the highest required schema step first. A second
+            // backup could only see the pre-transaction schema on disk.
+            settings.save(self.connection, self.path, self.now)?;
+            self.create(id, session.id, slot, initial)
+        });
+        self.failed |= result.is_err();
+        result
     }
 
     /// Create revision one in a session's active slot or explicit queue.

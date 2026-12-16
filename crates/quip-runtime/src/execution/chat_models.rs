@@ -1691,6 +1691,50 @@ impl ChatInference {
         Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
+    /// These preferences were already accepted in the draft. Recheck the
+    /// choices against the destination view. A disappeared model must not
+    /// silently turn a first send into a request to the default provider.
+    pub(super) fn validate_first(
+        &self,
+        preferences: &ChatModelPreferences,
+    ) -> std::result::Result<(), ProtocolError> {
+        if preferences == &ChatModelPreferences::default() {
+            return Ok(());
+        }
+        let mut changes = vec![
+            ChatModelChange::Scope(preferences.scoped_models.clone()),
+            ChatModelChange::ScopedThinking(preferences.scoped_thinking.clone()),
+        ];
+        if let Some(model) = &preferences.model {
+            changes.push(ChatModelChange::Model(model.clone()));
+        }
+        if let Some(level) = preferences.thinking {
+            changes.push(ChatModelChange::Thinking(level));
+        }
+        if let Some(effort) = &preferences.effort {
+            changes.push(ChatModelChange::Effort(Some(effort.clone())));
+        }
+        let view = self.view();
+        let (selected, _) = self.selection(&view, preferences);
+        if view.external(&selected.id).is_none() {
+            changes.push(ChatModelChange::Context(preferences.context_tokens));
+        }
+        for (model, tokens) in &preferences.context_by_model {
+            if !view.external(model).is_some_and(|row| {
+                row.row()
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.choices.contains(tokens))
+            }) {
+                return Err(protocol(
+                    ErrorCode::Conflict,
+                    "Review the model context before sending this draft.",
+                ));
+            }
+        }
+        self.apply(&mut preferences.clone(), ChatModelChange::Batch(changes))
+    }
+
     /// Applies one change, or one batch, as a single revision. Scoped
     /// thinking levels are checked against the scope that results from the
     /// whole change; without a new map, the levels of models no longer in

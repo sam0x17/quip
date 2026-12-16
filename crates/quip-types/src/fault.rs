@@ -128,12 +128,14 @@ const RESTORE_STEPS: &[&str] = &[
 /// Every fault point: its name, the actions its call site can perform and the
 /// qualifiers it passes.
 #[rustfmt::skip]
-const CATALOG: [(&str, u8, Qualifiers); 16] = {
+const CATALOG: [(&str, u8, Qualifiers); 18] = {
     use Qualifiers::{Any, None, OneOf};
     [
         ("journal.commit.before", PAUSE | EXIT | ERROR | DELAY, Any),
         ("journal.commit.after", PAUSE | EXIT | ERROR | DELAY, Any),
         ("journal.max_page_count", PARAM, None),
+        ("first_turn.prepare", DELAY, None),
+        ("first_turn.resolve", ERROR, None),
         ("blob.write.data", ERROR | DELAY, None),
         ("blob.write.before_publish", PAUSE | EXIT | ERROR | DELAY, None),
         ("environment.save.before_rename", PAUSE | ERROR | DELAY, None),

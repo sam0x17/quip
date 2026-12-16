@@ -5149,12 +5149,20 @@ A plain local `quip` launch and `/new` in a saved chat start with an unsaved,
 in-memory chat so you can choose a model and inspect resources without adding
 an empty picker row. The opening client can use its background connections
 for extensions, MCP, provider checks and statistics while this chat is idle.
-You can name the draft with `/rename` or `/name`. The name stays in memory
-and carries over when the chat is saved. The first message, goal, shell
-command, move or environment refresh creates the saved chat.
-Creation precedes submission, so an interruption
-between them can leave an empty chat. A launch prompt, requested name or
-reserved ID creates a saved chat immediately.
+A name supplied at launch or with `/rename` or `/name` stays in memory and
+carries over when the chat is saved. Use `/move` to change the folder without
+saving. Quip checks project trust in the new folder. A launch approval for
+the original folder does not carry over. Quip captures the environment
+when it saves the draft, so `/env refresh` leaves it in memory.
+If you dismiss the project trust question with Escape, new and changed
+resources stay disabled. Press Enter again to send a message you typed
+before the question appeared. Saving the chat keeps the same decision.
+Quip saves the chat, its settings and the first message, goal or shell
+command in one transaction. A refusal leaves the draft open. After a lost
+connection the terminal checks the original receipt to avoid sending the
+message twice or starting another process. Escape during a first shell
+command cancels that specific command, even while the terminal is reconnecting.
+A launch prompt or reserved ID creates a saved chat immediately.
 
 `/anon` opens a separate in-memory chat on the current connection. If the
 chat already has history, you can start empty or copy the active context.
@@ -7613,6 +7621,9 @@ remain available in **Agent history** under `/agents`. The resume picker
 folds groups containing only finished assignments. Use Right to expand a
 group or search for the child. A working or paused descendant keeps its
 group visible. Only live assignments count toward active agents.
+The model's `agent_list` also includes ended assignments, labelled with their
+state. The list and the live panel show each child's current model and effort.
+Changing the model leaves the original assignment receipt intact.
 While the picker is open, Quip refreshes one page of unfinished agents
 each second. Search text, selection and manual folds survive a refresh.
 Progress, acknowledgments, ordinary answers and status notices stay in

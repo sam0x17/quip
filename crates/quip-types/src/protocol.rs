@@ -662,6 +662,16 @@ pub enum ClientAction {
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
+    /// A distinct action so an older daemon cannot accept half a submission.
+    /// On success the command receipt covers creation and the first turn.
+    StartFirstTurn(Box<crate::FirstTurnRequest>),
+    /// Save an empty local draft with its first goal.
+    StartFirstGoal(Box<crate::FirstTurnRequest<GoalRequest>>),
+    /// Save an empty local draft with its first shell command.
+    StartFirstShell(Box<crate::FirstTurnRequest<UserShellRequest>>),
+    /// Cancel a first command even if its launch receipt was lost. Returns
+    /// UserShell(None) when no command was accepted. Never starts work.
+    CancelFirstShell(Box<crate::FirstTurnRequest<UserShellRequest>>),
     /// An ordinary prompt after a refused attempt to steer this exact
     /// goal. The target is an admission check. Replays of a committed
     /// prompt return the existing receipt without testing the goal again.

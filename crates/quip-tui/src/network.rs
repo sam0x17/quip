@@ -57,6 +57,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const GOAL_RESUME: &str =
@@ -79,10 +80,25 @@ enum PromptOrigin {
     Editor { literal: bool },
 }
 
+/// The editor releases only the single, already parsed first submission.
+pub(crate) enum FirstInput {
+    Prompt {
+        prompt: UserPrompt,
+        literal: bool,
+    },
+    Create(GoalSpec),
+    Queue(GoalSpec),
+    Shell {
+        request: UserShellRequest,
+        cancel: CancellationToken,
+    },
+}
+
 pub(crate) enum Action {
-    SaveFirst {
+    PrepareFirstTurn {
         draft: SessionId,
         target: SessionId,
+        revision: Option<Revision>,
     },
     Anonymous {
         cwd: PathBuf,
@@ -347,7 +363,23 @@ pub(crate) enum Update {
         id: SessionId,
         ready: bool,
     },
-    FirstReady(SessionId),
+    /// Only the editor that staged this turn can release the original input.
+    ConfirmFirstTurn {
+        target: SessionId,
+        trust: Box<FirstTurnTrust>,
+        revision: Revision,
+        branch: BranchId,
+        reply: tokio::sync::oneshot::Sender<FirstInput>,
+    },
+    FirstTurnRefused {
+        target: SessionId,
+        message: String,
+    },
+    /// Another client archived the saved chat before we could show it.
+    FirstTurnDeleted {
+        target: SessionId,
+        message: String,
+    },
     AnonymousOpened(SessionId),
     AnonymousLost,
     Attached {
@@ -664,6 +696,10 @@ struct Pending {
 }
 
 enum After {
+    FirstTurn {
+        uncertain: bool,
+        shell_cancel: Option<CancellationToken>,
+    },
     Create {
         draft: bool,
         uncertain: bool,
@@ -1813,7 +1849,7 @@ impl Worker {
             && matches!(
                 &action,
                 Action::Anonymous { .. }
-                    | Action::SaveFirst { .. }
+                    | Action::PrepareFirstTurn { .. }
                     | Action::New { .. }
                     | Action::Move { .. }
                     | Action::RefreshEnvironment(_)
@@ -1844,7 +1880,7 @@ impl Worker {
             && matches!(
                 action,
                 Action::Anonymous { .. }
-                    | Action::SaveFirst { .. }
+                    | Action::PrepareFirstTurn { .. }
                     | Action::New { .. }
                     | Action::Picker
                     | Action::Attach(_)
@@ -2074,7 +2110,18 @@ impl Worker {
             Action::Anonymous { cwd, source } => {
                 self.open_anonymous(cwd, source).await?;
             }
-            Action::SaveFirst { draft, target } => self.save_first(draft, target).await?,
+            Action::PrepareFirstTurn {
+                draft,
+                target,
+                revision,
+            } => match Box::pin(self.prepare_first_turn(draft, target, revision)).await {
+                Ok(Some((client, request, shell_cancel))) => {
+                    Box::pin(self.finish_first_turn(Some(client), request, false, shell_cancel))
+                        .await?;
+                }
+                Ok(None) => {}
+                Err(error) => self.refuse_first_turn(target, error).await,
+            },
             Action::New { cwd, prompt } => {
                 self.chat_flags.user_opens();
                 // A chat made before the launch flags applied, the launch chat,
@@ -2742,6 +2789,15 @@ impl Worker {
         let Some(mut pending) = self.pending.take() else {
             return Ok(false);
         };
+        if let After::FirstTurn {
+            uncertain,
+            shell_cancel,
+        } = pending.after
+        {
+            self.finish_first_turn(None, pending.action, uncertain, shell_cancel)
+                .await?;
+            return Ok(false);
+        }
         let reply = match self.send_pending(&pending).await {
             Ok(reply) => reply,
             // An active goal owns this turn until it ends. Retrying the same
@@ -3022,17 +3078,7 @@ impl Worker {
                         // exact ID can turn a pending keypress into a pause.
                         self.goal_card = None;
                         self.refresh_goal_card(request.session_id).await;
-                        self.goal_card
-                            .as_ref()
-                            .and_then(Option::as_ref)
-                            .filter(|card| {
-                                matches!(
-                                    card.status,
-                                    GoalStatusKind::Running | GoalStatusKind::Waiting
-                                )
-                            })
-                            .and_then(|card| card.id)
-                            .filter(|id| *id == GoalId(request.id.0))
+                        goals::promoted(request, self.goal_card.as_ref().and_then(Option::as_ref))
                     }
                     _ => None,
                 };
@@ -3302,6 +3348,12 @@ impl Worker {
     }
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
+        // Keep the full bind and setup future out of each command and retry frame.
+        let result = Box::pin(self.bind_chat(id)).await;
+        self.finish_switch(result).await
+    }
+
+    async fn bind_chat(&mut self, id: SessionId) -> Result<(), TuiError> {
         if self.anonymous.is_some_and(|owner| owner != id) {
             return Err(TuiError::Message(
                 "Anonymous chats cannot change bindings.".into(),
@@ -3324,8 +3376,9 @@ impl Worker {
         };
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
         let (mut session, ephemeral) = match response {
-            Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
-                drop(owner);
+            Ok(ServerResult::BoundSession { session, ephemeral })
+                if session.id == id && !(ephemeral && self.fresh.accepted == Some(id)) =>
+            {
                 (session, ephemeral)
             }
             Ok(_) => {
@@ -3336,9 +3389,29 @@ impl Worker {
                 if error.code == ErrorCode::NotFound =>
             {
                 self.client = owner;
+                let deleted = error.message.starts_with("This chat was deleted.");
+                if self.fresh.accepted == Some(id) && !deleted {
+                    return Err(error.into());
+                }
                 self.pending_attach = None;
+                if self.fresh.accepted == Some(id) {
+                    // The opening draft was consumed at acceptance. A
+                    // confirmed deletion ends only the pending bind.
+                    self.fresh = Default::default();
+                    if let Some(draft) = self.forget_attached() {
+                        self.forget_trust(draft).await;
+                    }
+                    self.forget_trust(id).await;
+                    self.emit(Update::FirstTurnDeleted {
+                        target: id,
+                        message: error.message,
+                    })
+                    .await;
+                    self.link.retry_picker = true;
+                    return self.picker().await;
+                }
                 // A deleted chat's refusal is advice for the user, not a code.
-                return Err(if error.message.starts_with("This chat was deleted.") {
+                return Err(if deleted {
                     TuiError::Message(error.message)
                 } else {
                     error.into()
@@ -3361,7 +3434,11 @@ impl Worker {
             self.pending_attach = None;
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
-        if !ephemeral && !leaving_private && !self.directory_ready(&mut session).await {
+        if !ephemeral
+            && !leaving_private
+            && self.fresh.accepted != Some(id)
+            && !self.directory_ready(&mut session).await
+        {
             self.pending_attach = None;
             return Ok(());
         }
@@ -3372,7 +3449,11 @@ impl Worker {
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        let flags_error = match self.chat_flags.application(&session) {
+        let flags_error = match self
+            .chat_flags
+            .application(&session)
+            .filter(|_| self.fresh.accepted != Some(id))
+        {
             Some(application) => match self.apply_chat_flags(id, application).await {
                 Ok(()) => None,
                 // Shown without the flags' tool selection, the chat could
@@ -3389,7 +3470,13 @@ impl Worker {
         };
         // `--approve` and `--no-approve` apply once to each chat the client
         // opens, before its trust is read.
+        let mut verified = None;
         let setup_error = match self.trust.approve_for(id) {
+            Some(false) if ephemeral && self.fresh.previous.is_some() => {
+                verified = Some(self.disable_moved_project(id).await?);
+                self.trust.flags_applied(id);
+                None
+            }
             Some(trusted) => {
                 let applied = self.apply_trust_flags(id, trusted).await;
                 if applied.is_ok() {
@@ -3405,7 +3492,7 @@ impl Worker {
             flags_error,
             setup_error,
         };
-        let Some((held, view)) = self.trust_gate(held).await else {
+        let Some((held, view)) = self.trust_gate(held, verified).await else {
             return Ok(());
         };
         self.finish_attach(held, view, None).await
@@ -3428,10 +3515,31 @@ impl Worker {
             setup_error,
         } = held;
         let id = session.id;
-        self.leave_extension_command(Some(id));
-        self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
+        let unfinished = self.active_run(id).await?;
+        // A lost card read must retry the bind with the same accepted
+        // objective. The queue receipt alone cannot identify the live slot.
+        let queued_card = if self.fresh.goal.as_ref().is_some_and(|goal| {
+            goal.session_id == id && matches!(goal.command, GoalUserCommand::Queue { .. })
+        }) {
+            match self
+                .ask(ClientAction::GetGoalCard { session_id: id })
+                .await?
+            {
+                ServerResult::GoalCard(card) => Some(card),
+                _ => {
+                    return Err(TuiError::Message(
+                        "Waiting for the saved goal status.".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        self.fresh.previous = None;
+        self.leave_extension_command(Some(id));
+        self.leave_mcp(Some(id));
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
         self.shell = None;
@@ -3441,7 +3549,8 @@ impl Worker {
         self.mailbox = None;
         self.preview = None;
         self.viewing_older = false;
-        let unfinished = self.refresh_runs().await?;
+        self.show_run(unfinished.as_ref(), session.active_branch)
+            .await;
         let summaries = self.summaries_for(id, &nodes).await;
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
@@ -3462,7 +3571,16 @@ impl Worker {
         self.totals = totals::Totals::default();
         self.update_totals(&branch, &nodes).await;
         let shown = window::Shown::new(branch.id, nodes.clone());
-        let first = self.fresh.target == Some(id);
+        let first_shell = self
+            .fresh
+            .shell
+            .take()
+            .filter(|shell| shell.record.request.session_id == id);
+        let first_goal = self
+            .fresh
+            .goal
+            .take()
+            .filter(|request| request.session_id == id);
         let ready = flags_error.is_none()
             && setup_error.is_none()
             && unfinished.is_none()
@@ -3471,7 +3589,7 @@ impl Worker {
         if self.fresh.id == Some(id) && ephemeral {
             let ready = ready && view.as_ref().is_some_and(trust::checked_for_send);
             self.emit(Update::Fresh { id, ready }).await;
-        } else if !first {
+        } else {
             self.fresh = Default::default();
         }
         self.emit(Update::Attached {
@@ -3485,6 +3603,31 @@ impl Worker {
         })
         .await;
         self.window.keep(window::Change::Replace(shown));
+        if let Some(first_shell) = first_shell {
+            self.accept_first_shell(first_shell).await?;
+        }
+        if let Some(request) = first_goal {
+            let started = if let Some(goal) = queued_card {
+                let started = goals::promoted(&request, goal.as_ref());
+                self.goal_card = Some(goal.clone());
+                self.emit(Update::GoalCard {
+                    session_id: id,
+                    goal,
+                })
+                .await;
+                started
+            } else {
+                Some(GoalId(request.id.0))
+            };
+            if let Some(goal_id) = started {
+                self.emit(Update::GoalStarted(id, goal_id)).await;
+            }
+            self.emit(Update::GoalNotice(goals::goal_receipt(
+                &request,
+                started.is_some(),
+            )))
+            .await;
+        }
         // Read the owner of an unfinished turn before slower resource
         // discovery and before advising how to resume a launch prompt.
         if unfinished.is_some() {
@@ -3548,22 +3691,13 @@ impl Worker {
             .refresh_input_queue(session.id, session.active_branch)
             .await
         {
-            // The chat is shown. A first send still waits for FirstReady,
-            // so even a quiet connection loss must release the editor.
-            if first {
-                self.fresh = Default::default();
-                self.error(error, None).await;
-                return Ok(());
-            }
             let Some(prompt) = prompt else {
                 return Err(error);
             };
             self.return_launch_prompt(id, prompt, error).await;
             return Ok(());
         }
-        if first {
-            self.finish_first(id, ready && !ephemeral).await?;
-        } else if offer_draft {
+        if offer_draft {
             self.restore_queued_draft(&session).await;
         }
         self.refresh_agent_card(&session).await;
@@ -3613,11 +3747,15 @@ impl Worker {
         let id = session.id;
         let branch_id = session.active_branch;
         let run = self.active_run(id).await?;
-        if run.as_ref().is_some_and(|run| run.branch_id != branch_id) {
+        self.show_run(run.as_ref(), branch_id).await;
+        Ok(run)
+    }
+
+    async fn show_run(&mut self, run: Option<&Run>, branch_id: BranchId) {
+        if run.is_some_and(|run| run.branch_id != branch_id) {
             self.emit(Update::Status(OTHER_BRANCH_RUN.into())).await;
         }
-        self.run = run.clone().filter(|run| run.branch_id == branch_id);
-        Ok(run)
+        self.run = run.filter(|run| run.branch_id == branch_id).cloned();
     }
 
     /// Refresh the run and collect any final notices before publishing

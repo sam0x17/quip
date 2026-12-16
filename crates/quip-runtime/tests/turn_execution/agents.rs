@@ -1968,6 +1968,62 @@ async fn user_reply(
     *envelope
 }
 
+#[tokio::test]
+async fn agent_list_shows_the_selected_model_and_effort_for_a_completed_child() {
+    use super::chat_models::{change, state};
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint,
+            model: "primary".into(),
+            additional_models: vec!["alternate".into()],
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    let config = settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap()
+        .unwrap();
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let parent = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, parent.id, "Check the fixture.").await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, RESULT).await;
+    let (mut call, _) = request(&listener).await;
+    let run = active_run(&mut client, parent.id).await;
+    let completed = child_at(&mut client, child.id, AgentState::Complete).await;
+    let before = state(&mut client, child.id).await;
+    let selected = change(
+        &mut client,
+        &before,
+        ChatModelChange::Model("alternate".into()),
+    )
+    .await;
+    change(
+        &mut client,
+        &selected,
+        ChatModelChange::Thinking(ReasoningLevel::Low),
+    )
+    .await;
+
+    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    let (call, body) = request(&listener).await;
+    let results = super::child_permissions::call_results(&body);
+    let entries: Vec<Value> = serde_json::from_str(results.last().unwrap()).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], json!(child.id));
+    assert_eq!(entries[0]["model"], "alternate");
+    assert_eq!(entries[0]["effort"], "low");
+    assert_eq!(entries[0]["state"], "complete");
+    assert_eq!(completed.model, "primary");
+    assert_eq!(list(&mut client, parent.id).await, [completed]);
+    acknowledge(&mut client, call, &run).await;
+    root_is_idle(&mut client, &listener, parent.id).await;
+    daemon.stop().await;
+}
+
 /// A running child takes its newest assignment at the next request,
 /// even if a previous task is already in the journal's system text.
 #[tokio::test]

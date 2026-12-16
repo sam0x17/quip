@@ -561,6 +561,11 @@ async fn run_client(
             frames.resumed();
         }
     }
+    // The worker checks this before a first submission can commit. Closing
+    // the editor must take effect before preference writes finish.
+    if app.fresh.has_first_turn() {
+        update_rx.close();
+    }
     app.hide_terminal_notice();
     if app.anonymous.active() || app.anonymous.lost {
         // Drop the owning socket before any new client can start.
@@ -1628,7 +1633,35 @@ impl App {
     fn update(&mut self, update: Update) {
         match update {
             Update::Fresh { id, .. } => self.fresh.id = Some(id),
-            Update::FirstReady(_) => {} // handled by worker_update with the action channel
+            Update::ConfirmFirstTurn {
+                target,
+                trust,
+                revision,
+                branch,
+                reply,
+            } => self.confirm_first_turn(target, &trust, revision, branch, reply),
+            Update::FirstTurnRefused { target, message } => {
+                if self.fresh.saving(target) {
+                    self.fresh.submitting = false;
+                    self.update(Update::Error {
+                        message,
+                        draft: None,
+                    });
+                }
+            }
+            Update::FirstTurnDeleted { target, message } => {
+                if self.fresh.submitting
+                    && self.fresh.saving(target)
+                    && let Some(draft) = self.session.clone()
+                {
+                    // The daemon accepted this input. Discard the preview
+                    // without returning a prompt or command to the editor.
+                    self.fresh = Default::default();
+                    self.trust = Default::default();
+                    self.submitted_queue_source = None;
+                    self.forget_deleted_chat(&draft, &safe_text(&message));
+                }
+            }
             Update::AnonymousOpened(id) => self.anonymous_opened(id),
             Update::AnonymousLost => {
                 self.input.goal_commands = Default::default();
@@ -1645,7 +1678,11 @@ impl App {
                 summaries,
                 names,
             } => {
+                // The new goal's receipt and notice follow this attach.
+                // Keep a pending Ctrl+C until its exact ID is known.
+                let awaiting_goal = !ephemeral && self.fresh.attaching_goal(session.id);
                 let first = self.bind_first(session.id, ephemeral);
+                let awaiting_action = first && self.fresh.saving(session.id);
                 if !first
                     && (self.ephemeral || ephemeral)
                     && self
@@ -1733,7 +1770,7 @@ impl App {
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
                 self.older = false;
-                self.pending = first;
+                self.pending = awaiting_action || awaiting_goal;
                 self.permissions_attached();
                 if self.anonymous.active() {
                     self.status.clear();
@@ -1742,7 +1779,7 @@ impl App {
                     self.status = "Attached. /quit detaches. /pause pauses active work.".into();
                 }
                 self.show_startup_error();
-                self.switching = first;
+                self.switching = awaiting_action;
                 self.directory_attached();
             }
             Update::History {
@@ -2126,7 +2163,10 @@ impl App {
                 );
             }
             Update::TreeApplied { .. } => {}
-            Update::Shell(record) => self.update_shell(*record),
+            Update::Shell(record) => {
+                self.accept_first_shell(&record.request);
+                self.update_shell(*record);
+            }
             Update::ShellProblem { request, message } => self.shell_problem(request, message),
             Update::Clipboard { message, copied } => {
                 self.pending = false;
@@ -2293,6 +2333,11 @@ impl App {
                 {
                     self.mailbox = summary;
                 }
+            }
+            Update::Error { message, .. } if self.fresh.submitting => {
+                // An unrelated background failure must never release an
+                // unresolved turn for resubmission under a different ID.
+                self.status = safe_text(&message);
             }
             Update::Error { message, draft } => {
                 let draft = self.reject_first().or(draft);

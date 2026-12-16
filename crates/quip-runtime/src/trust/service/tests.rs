@@ -41,6 +41,7 @@ impl Fixture {
         )
         .unwrap();
         fs::write(root.join("server.sh"), "exit 0\n").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
         let trust = ProjectTrust::new(&RuntimePaths::new(&state, &config).unwrap());
         trust
             .store
@@ -815,4 +816,529 @@ async fn private_extension_commands_wait_for_the_public_chats_baseline() {
     assert!(listed.diagnostics.is_empty(), "{:?}", listed.diagnostics);
     assert_eq!(done.receiver_count(), 1);
     extensions.shutdown().await.unwrap();
+}
+
+/// Open a draft under the trusted parent and optionally override its
+/// baseline with a session-only choice, as the launch flags do.
+async fn first_draft(
+    fixture: &Fixture,
+    choice: Option<ProjectTrustChoice>,
+) -> (Arc<EphemeralChat>, ProjectTrustView) {
+    let durable = worker(Store::in_memory().unwrap());
+    let (chat, receipt) = EphemeralChats::default()
+        .open(fixture.create(), InlineEnvironment(String::new()), &durable)
+        .await
+        .unwrap();
+    let trust = &fixture.trust;
+    trust.begin_opened(&chat, &receipt, &durable, Default::default());
+    let mut reviewed = view(
+        trust
+            .view(&chat.journal, Some(&chat), chat.id, Default::default())
+            .await,
+    );
+    assert!(notes(&reviewed).admitted);
+    if let Some(choice) = choice {
+        reviewed = view(
+            trust
+                .choose(
+                    &durable,
+                    &chat.journal,
+                    Some(&chat),
+                    Default::default(),
+                    ProjectTrustUpdate {
+                        session_id: chat.id,
+                        choice,
+                        root: reviewed.root,
+                        expected_manifest_digest: reviewed.manifest_digest,
+                    },
+                )
+                .await,
+        );
+    }
+    (chat, reviewed)
+}
+
+fn first_target(fixture: &Fixture) -> (CommandRequest, Session) {
+    let create = fixture.create();
+    let mut store = Store::in_memory().unwrap();
+    let CommandResult::Session(session) = store.execute(&create, 1).unwrap().result else {
+        panic!("expected a chat");
+    };
+    (create, session)
+}
+
+#[tokio::test]
+async fn first_turn_keeps_the_draft_decision_across_a_lost_reply_and_restart() {
+    for choice in [
+        None,
+        Some(ProjectTrustChoice::TrustSession),
+        Some(ProjectTrustChoice::UntrustSession),
+    ] {
+        let fixture = Fixture::new();
+        let (draft, reviewed) = first_draft(&fixture, choice).await;
+        let (create, session) = first_target(&fixture);
+        let id = session.id;
+        let guard = fixture
+            .trust
+            .prepare_first_turn(draft, session, Default::default(), (&reviewed).into())
+            .await
+            .unwrap();
+        let mut store = Store::in_memory().unwrap();
+        assert!(fixture.trust.store.snapshot().grant(id).is_none());
+        let error = guard
+            .commit(&mut store, |store| {
+                assert_eq!(
+                    fixture.trust.store.snapshot().grant(id).map(|g| g.trusted),
+                    reviewed.session_grant
+                );
+                // Stand in for the release inside the real first-turn
+                // transaction. This test exercises the trust file only.
+                store.release_first_id(id)?;
+                store.execute(&create, 1)?;
+                Err::<(), _>(StoreError::Io(std::io::Error::other("reply lost")))
+            })
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)));
+        let restarted = Arc::new(ProjectTrust::new(&fixture.trust.paths));
+        let journal = worker(store);
+        restarted.collect_garbage(&journal).await;
+        let saved = view(restarted.view(&journal, None, id, Default::default()).await);
+        assert_eq!(saved.session_grant, reviewed.session_grant);
+        assert_eq!(saved.folder, reviewed.folder);
+        assert_eq!(notes(&saved), notes(&reviewed));
+    }
+}
+
+#[tokio::test]
+async fn first_turn_never_lends_a_grant_to_a_competing_creation() {
+    let fixture = Fixture::new();
+    let (draft, reviewed) = first_draft(&fixture, Some(ProjectTrustChoice::TrustSession)).await;
+    let (create, target) = first_target(&fixture);
+    let mut store = Store::in_memory().unwrap();
+    for collision in [false, true] {
+        let guard = fixture
+            .trust
+            .prepare_first_turn(
+                draft.clone(),
+                target.clone(),
+                Default::default(),
+                (&reviewed).into(),
+            )
+            .await
+            .unwrap();
+        if collision {
+            store.execute(&create, 1).unwrap();
+        }
+        let error = guard
+            .commit(&mut store, |_| {
+                assert!(!collision);
+                assert!(fixture.trust.store.snapshot().grant(target.id).is_some());
+                Err::<(), _>(StoreError::Invalid("invalid prompt".into()))
+            })
+            .unwrap_err();
+        assert_eq!(matches!(error, StoreError::Conflict(_)), collision);
+        assert!(fixture.trust.store.snapshot().grant(target.id).is_none());
+    }
+}
+
+#[tokio::test]
+async fn first_turn_rechecks_the_manifest_root_and_actual_grant() {
+    let fixture = Fixture::new();
+    let (draft, reviewed) = first_draft(&fixture, Some(ProjectTrustChoice::UntrustSession)).await;
+    let (_, target) = first_target(&fixture);
+    let prepare = |target, review| {
+        fixture
+            .trust
+            .prepare_first_turn(draft.clone(), target, Default::default(), review)
+    };
+    let mut forged = quip_types::FirstTurnTrust::from(&reviewed);
+    forged.session_grant = Some(true);
+    assert!(prepare(target.clone(), forged).await.is_err());
+    let mut moved = target.clone();
+    moved.cwd = fixture.top.to_str().unwrap().into();
+    assert!(prepare(moved, (&reviewed).into()).await.is_err());
+    let guard = prepare(target.clone(), (&reviewed).into()).await.unwrap();
+    let grant = lock(&draft.trust_grant).take();
+    let mut store = Store::in_memory().unwrap();
+    assert!(matches!(
+        guard.commit::<()>(&mut store, |_| panic!("a choice changed")),
+        Err(StoreError::Conflict(_))
+    ));
+    *lock(&draft.trust_grant) = grant;
+    fs::write(fixture.root.join("server.sh"), "exit 4\n").unwrap();
+    assert!(prepare(target, (&reviewed).into()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_full_trust_store_returns_an_actionable_first_submission_refusal() {
+    for choice in [
+        ProjectTrustChoice::TrustSession,
+        ProjectTrustChoice::UntrustSession,
+    ] {
+        let fixture = Fixture::new();
+        let (draft, reviewed) = first_draft(&fixture, Some(choice)).await;
+        let trust = &fixture.trust;
+        let elsewhere = fixture.top.join("elsewhere");
+        trust
+            .store
+            .update(&|_| ChatPresence::Unknown, Eviction::KeepGrants, |change| {
+                for _ in 0..MAX_GRANTS {
+                    change.set_grant(SessionId::new(), elsewhere.to_str().unwrap(), false, None);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let before = trust.store.snapshot();
+        let (_, target) = first_target(&fixture);
+        let Err(error) = trust
+            .prepare_first_turn(draft, target, Default::default(), (&reviewed).into())
+            .await
+        else {
+            panic!("a new grant would displace another chat's decision")
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{error:?}");
+        assert_eq!(error.message, TrustError::StoreFull.to_string());
+        assert_eq!(trust.store.snapshot().file, before.file);
+    }
+}
+
+#[tokio::test]
+async fn first_turn_cannot_reinstate_a_superseded_grant() {
+    for (choice, trusted) in [
+        (ProjectTrustChoice::TrustSession, true),
+        (ProjectTrustChoice::UntrustSession, false),
+    ] {
+        let fixture = Fixture::new();
+        let (draft, reviewed) = first_draft(&fixture, Some(choice)).await;
+        let (_, target) = first_target(&fixture);
+        let guard = fixture
+            .trust
+            .prepare_first_turn(
+                draft.clone(),
+                target.clone(),
+                Default::default(),
+                (&reviewed).into(),
+            )
+            .await
+            .unwrap();
+        fixture
+            .trust
+            .store
+            .update(&|_| ChatPresence::Unknown, Eviction::KeepGrants, |change| {
+                change.set_record(
+                    fixture.root.to_str().unwrap(),
+                    !trusted,
+                    DecidedBy::Cli,
+                    None,
+                );
+                Ok(())
+            })
+            .unwrap();
+        let mut store = Store::in_memory().unwrap();
+        assert!(matches!(
+            guard.commit::<()>(&mut store, |_| panic!(
+                "a later folder decision already won"
+            )),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(fixture.trust.store.snapshot().grant(target.id).is_none());
+        let latest = view(
+            fixture
+                .trust
+                .view(&draft.journal, Some(&draft), draft.id, Default::default())
+                .await,
+        );
+        assert_eq!(latest.session_grant, Some(trusted));
+        assert_eq!(latest.folder.trusted, !trusted);
+        if trusted {
+            assert!(!latest.effective_trusted);
+        }
+        assert!(
+            fixture
+                .trust
+                .prepare_first_turn(draft, target, Default::default(), (&latest).into())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_turn_keeps_a_refusal_after_the_last_resource_is_removed() {
+    let fixture = Fixture::new();
+    let (draft, _) = first_draft(&fixture, Some(ProjectTrustChoice::UntrustSession)).await;
+    let trust = &fixture.trust;
+    let manifest = fixture.root.join(".quip/mcp.json");
+    let bytes = fs::read(&manifest).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    let reviewed = view(
+        trust
+            .view(&draft.journal, Some(&draft), draft.id, Default::default())
+            .await,
+    );
+    assert!(reviewed.resources.is_empty());
+    let mut store = Store::in_memory().unwrap();
+    let (create, session) = first_target(&fixture);
+    let id = session.id;
+    let guard = trust
+        .prepare_first_turn(draft, session, Default::default(), (&reviewed).into())
+        .await
+        .unwrap();
+    guard
+        .commit(&mut store, |store| {
+            store.release_first_id(id)?;
+            store.execute(&create, 1)
+        })
+        .unwrap();
+    SettingsStore::open(&trust.paths.config)
+        .unwrap()
+        .initialize(Settings {
+            default_project_trust: DefaultProjectTrust::Always,
+            ..Settings::default()
+        })
+        .unwrap();
+    fs::write(&manifest, bytes).unwrap();
+    let restart = Arc::new(ProjectTrust::new(&fixture.trust.paths));
+    let journal = worker(store);
+    let saved = view(restart.view(&journal, None, id, Default::default()).await);
+    assert_eq!(saved.policy, DefaultProjectTrust::Always);
+    assert_eq!(saved.session_grant, Some(false));
+    assert!(!saved.effective_trusted && !notes(&saved).admitted);
+}
+
+// Dismissing a question only lets the user proceed with the resources
+// already admitted. It must not change any saved approvals.
+async fn check_dismissed_first_turn(
+    fixture: &Fixture,
+    draft: Arc<EphemeralChat>,
+    reviewed: &ProjectTrustView,
+) {
+    let trust = &fixture.trust;
+    let before = trust.store.snapshot();
+    let grant = lock(&draft.trust_grant).clone();
+    let (create, target) = first_target(fixture);
+    let id = target.id;
+    assert_eq!(reviewed.policy, DefaultProjectTrust::Ask);
+    assert!(!notes(reviewed).admitted);
+
+    // Sending the same review without its pending question is stale.
+    let mut wrong = reviewed.clone();
+    wrong.prompt = None;
+    assert!(matches!(
+        trust
+            .prepare_first_turn(
+                draft.clone(),
+                target.clone(),
+                Default::default(),
+                (&wrong).into()
+            )
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    let guard = trust
+        .prepare_first_turn(draft, target.clone(), Default::default(), reviewed.into())
+        .await
+        .unwrap();
+    let mut store = Store::in_memory().unwrap();
+    guard
+        .commit(&mut store, |store| {
+            store.release_first_id(id)?;
+            store.execute(&create, 1)?;
+            begin_turn(store, &target);
+            Ok(())
+        })
+        .unwrap();
+
+    let restarted = Arc::new(ProjectTrust::new(&trust.paths));
+    let journal = worker(store);
+    restarted.collect_garbage(&journal).await;
+    let after = restarted.store.snapshot();
+    assert_eq!(after.file.records, before.file.records);
+    assert_eq!(after.grant(id), grant.as_ref());
+    let saved = view(restarted.view(&journal, None, id, Default::default()).await);
+    assert_eq!(saved.prompt, reviewed.prompt);
+    assert_eq!(saved.folder, reviewed.folder);
+    assert_eq!(saved.resources, reviewed.resources);
+}
+
+#[tokio::test]
+async fn first_turn_after_dismissing_first_seen_keeps_the_folder_undecided() {
+    let fixture = Fixture::new();
+    let trust = &fixture.trust;
+    trust
+        .store
+        .update(&|_| ChatPresence::Unknown, Eviction::KeepGrants, |change| {
+            change.remove_record(fixture.top.to_str().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    let durable = worker(Store::in_memory().unwrap());
+    let (draft, receipt) = EphemeralChats::default()
+        .open(fixture.create(), InlineEnvironment(String::new()), &durable)
+        .await
+        .unwrap();
+    trust.begin_opened(&draft, &receipt, &durable, Default::default());
+    let reviewed = view(
+        trust
+            .view(&draft.journal, Some(&draft), draft.id, Default::default())
+            .await,
+    );
+    assert_eq!(
+        reviewed.prompt,
+        Some(quip_types::TrustPromptReason::FirstSeen)
+    );
+    assert_eq!(reviewed.folder.source, DecisionSource::Undecided);
+    assert_eq!(reviewed.session_grant, None);
+    check_dismissed_first_turn(&fixture, draft, &reviewed).await;
+}
+
+#[tokio::test]
+async fn first_turn_after_dismissing_changed_keeps_only_unchanged_resources_approved() {
+    for choice in [None, Some(ProjectTrustChoice::TrustSession)] {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.root.join(".quip/mcp.json"),
+            r#"{"mcpServers":{
+                "notes":{"command":"/bin/sh","args":["server.sh"]},
+                "other":{"command":"/bin/sh","args":["other.sh"]}
+            }}"#,
+        )
+        .unwrap();
+        fs::write(fixture.root.join("other.sh"), "exit 0\n").unwrap();
+        let (draft, approved) = first_draft(&fixture, choice).await;
+        assert_eq!(approved.resources.len(), 2);
+        assert!(approved.resources.iter().all(|resource| resource.admitted));
+        if choice.is_some() {
+            assert_eq!(approved.session_grant, Some(true));
+            assert_eq!(approved.folder.source, DecisionSource::Grant);
+        }
+        fs::write(fixture.root.join("server.sh"), "exit 12\n").unwrap();
+        let reviewed = view(
+            fixture
+                .trust
+                .view(&draft.journal, Some(&draft), draft.id, Default::default())
+                .await,
+        );
+        assert_eq!(
+            reviewed.prompt,
+            Some(quip_types::TrustPromptReason::Changed)
+        );
+        assert!(matches!(
+            notes(&reviewed).state,
+            ResourceTrustState::Changed { .. }
+        ));
+        assert!(
+            reviewed
+                .resources
+                .iter()
+                .any(|resource| resource.name == "other" && resource.admitted)
+        );
+        check_dismissed_first_turn(&fixture, draft, &reviewed).await;
+    }
+}
+
+#[tokio::test]
+async fn first_turn_rejects_a_second_resource_change_after_dismissal() {
+    let fixture = Fixture::new();
+    let (draft, _) = first_draft(&fixture, Some(ProjectTrustChoice::TrustSession)).await;
+    let trust = &fixture.trust;
+    let path = fixture.root.join("server.sh");
+    fs::write(&path, "exit 12\n").unwrap();
+    let reviewed = view(
+        trust
+            .view(&draft.journal, Some(&draft), draft.id, Default::default())
+            .await,
+    );
+    assert_eq!(
+        reviewed.prompt,
+        Some(quip_types::TrustPromptReason::Changed)
+    );
+    let before = trust.store.snapshot();
+    fs::write(&path, "exit 123\n").unwrap();
+    let latest = view(
+        trust
+            .view(&draft.journal, Some(&draft), draft.id, Default::default())
+            .await,
+    );
+    assert_eq!(latest.prompt, reviewed.prompt);
+    assert_ne!(latest.manifest_digest, reviewed.manifest_digest);
+    let (_, target) = first_target(&fixture);
+    assert!(matches!(
+        trust
+            .prepare_first_turn(draft, target, Default::default(), (&reviewed).into())
+            .await,
+        Err(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(trust.store.snapshot().file, before.file);
+}
+
+#[tokio::test]
+async fn first_turn_refuses_a_policy_change_or_an_expanded_approval() {
+    let fixture = Fixture::new();
+    let trust = &fixture.trust;
+    let (draft, reviewed) = first_draft(&fixture, Some(ProjectTrustChoice::TrustSession)).await;
+    let (_, target) = first_target(&fixture);
+    let guard = trust
+        .prepare_first_turn(
+            draft.clone(),
+            target.clone(),
+            Default::default(),
+            (&reviewed).into(),
+        )
+        .await
+        .unwrap();
+    SettingsStore::open(&trust.paths.config)
+        .unwrap()
+        .initialize(Settings {
+            default_project_trust: DefaultProjectTrust::Always,
+            ..Settings::default()
+        })
+        .unwrap();
+    let mut store = Store::in_memory().unwrap();
+    assert!(matches!(
+        guard.commit::<()>(&mut store, |_| panic!("the policy changed")),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(trust.store.snapshot().grant(target.id).is_none());
+
+    fs::write(fixture.root.join("server.sh"), "exit 5\n").unwrap();
+    let latest = view(
+        trust
+            .view(&draft.journal, Some(&draft), draft.id, Default::default())
+            .await,
+    );
+    assert!(latest.prompt.is_none() && notes(&latest).admitted);
+    assert_ne!(latest.manifest_digest, reviewed.manifest_digest);
+    assert!(
+        trust
+            .prepare_first_turn(draft, target, Default::default(), (&latest).into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn first_turn_removes_a_grant_left_by_a_crash_before_commit() {
+    let fixture = Fixture::new();
+    let (draft, _) = first_draft(&fixture, Some(ProjectTrustChoice::TrustSession)).await;
+    let grant = lock(&draft.trust_grant).clone().unwrap();
+    let trust = &fixture.trust.store;
+    let id = SessionId::new();
+    trust
+        .first_grant(id, &grant, &trust.snapshot())
+        .unwrap()
+        .publish()
+        .unwrap();
+    let restarted = Arc::new(ProjectTrust::new(&fixture.trust.paths));
+    assert!(restarted.store.snapshot().grant(id).is_some());
+    restarted
+        .collect_garbage(&worker(Store::in_memory().unwrap()))
+        .await;
+    assert!(restarted.store.snapshot().grant(id).is_none());
 }

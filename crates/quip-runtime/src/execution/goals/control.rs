@@ -1,6 +1,36 @@
 //! Explicit user goal commands and queue ownership.
 
 use super::*;
+use quip_store::GoalOperationExecution;
+
+fn first_intent(first: &FirstTurnRequest<GoalRequest>) -> impl Serialize {
+    ("first_goal_v1", first)
+}
+
+pub(crate) fn replay_first(
+    store: &Store,
+    first: &FirstTurnRequest<GoalRequest>,
+) -> StoreResult<Option<GoalOperationOutcome>> {
+    store.replay_goal_operation(first.turn.id, &first_intent(first))
+}
+
+pub(crate) fn apply_first(
+    store: &mut Store,
+    blobs: &BlobStore,
+    first: &FirstTurnRequest<GoalRequest>,
+    now: TimestampMs,
+) -> StoreResult<GoalOperationExecution> {
+    store.execute_goal_operation(blobs, first.turn.id, &first_intent(first), now, |tx| {
+        // A newly created root cannot have an earlier run or tool effect.
+        let goal = tx.create_first_goal(first, |id, session, slot, spec| {
+            initial_checkpoint(blobs, id, session, slot, spec, now)
+        })?;
+        if goal.slot == GoalSlot::Queued {
+            promote(tx, goal.session_id, now)?;
+        }
+        Ok(())
+    })
+}
 
 pub(super) fn apply(
     store: &mut Store,
@@ -223,6 +253,19 @@ fn create(
     spec: &GoalSpec,
     now: TimestampMs,
 ) -> StoreResult<()> {
+    let initial = initial_checkpoint(blobs, id, session, slot, spec, now)?;
+    tx.create_goal(id, session.id, slot, initial)?;
+    Ok(())
+}
+
+fn initial_checkpoint(
+    blobs: &BlobStore,
+    id: GoalId,
+    session: &Session,
+    slot: GoalSlot,
+    spec: &GoalSpec,
+    now: TimestampMs,
+) -> StoreResult<GoalCheckpoint> {
     let owner = match session.parent_id {
         Some(parent) => GoalOwner::Delegated {
             session: session.id,
@@ -249,8 +292,7 @@ fn create(
         first_item,
     )
     .map_err(goal_error)?;
-    tx.create_goal(id, session.id, slot, checkpoint(blobs, &goal, slot, now)?)?;
-    Ok(())
+    checkpoint(blobs, &goal, slot, now)
 }
 
 fn criteria(spec: &GoalSpec, revision: Revision) -> GoalCriteria {
@@ -469,3 +511,6 @@ pub(super) fn promote(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod first_tests;

@@ -265,7 +265,17 @@ impl App {
                         .is_some_and(|shown| shown.id == session)
                         && self.displayed_goal_id() == Some(id) =>
                 {
-                    self.pause_goal(actions);
+                    // A bind can fill the channel with background reads.
+                    // Keep both IDs until the next draw tick can retry.
+                    if actions.capacity() == 0 && !actions.is_closed() {
+                        self.input.goal_pause = Some(GoalPause::AfterReceipt(session, id));
+                        self.status = "Waiting to send the goal pause…".into();
+                    } else {
+                        self.pause_goal(actions);
+                        if self.input.goal_pause.is_none() {
+                            self.input.disarm_close();
+                        }
+                    }
                 }
                 Some(GoalPause::BeforeCard(lease))
                     if self.run.as_ref().is_some_and(|run| run.lease() == lease) =>

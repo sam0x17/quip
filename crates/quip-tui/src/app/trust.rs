@@ -59,7 +59,7 @@ const LISTED: usize = 8;
 pub(super) struct Trust {
     dialog: Option<Dialog>,
     /// The attached chat's latest view, for the listing.
-    view: Option<ProjectTrustView>,
+    pub(super) view: Option<ProjectTrustView>,
     /// The manifest digest the attached chat's warning lines last looked at.
     warned: Option<String>,
     /// A read the worker owes the attached chat: after a run ended, or
@@ -549,8 +549,12 @@ impl App {
         };
         // As for the other questions: the picker closes, a chat shown keeps
         // its draft, and the menu and other dialogs make way.
-        self.pending = false;
-        self.switching = false;
+        // An accepted submission still needs its saved binding before
+        // the editor releases its draft or a deferred stop.
+        if !self.fresh.submitting || !self.fresh.saving(view.session_id) {
+            self.pending = false;
+            self.switching = false;
+        }
         self.input.menu.close();
         self.focus = None;
         self.search = None;

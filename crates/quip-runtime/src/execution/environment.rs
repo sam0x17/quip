@@ -505,7 +505,7 @@ pub(crate) fn missing_directory(session: &Session) -> ProtocolError {
     })
 }
 
-fn canonical_directory(cwd: &str) -> bool {
+pub(super) fn canonical_directory(cwd: &str) -> bool {
     std::fs::canonicalize(cwd).is_ok_and(|path| path == Path::new(cwd) && path.is_dir())
 }
 

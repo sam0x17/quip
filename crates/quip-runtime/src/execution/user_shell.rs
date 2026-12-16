@@ -311,6 +311,22 @@ impl Supervisor {
                 return Ok(response(Some(record)));
             }
         }
+        Ok(self.dispatch_shell(prepared, request, ephemeral))
+    }
+
+    /// The caller must own the freshly committed shell intent.
+    pub(super) fn dispatch_shell(
+        &mut self,
+        prepared: PreparedExecution,
+        request: UserShellRequest,
+        ephemeral: Option<Arc<EphemeralChat>>,
+    ) -> ServerResult {
+        let scope = request.scope();
+        let id = request.id;
+        let journal = ephemeral
+            .as_ref()
+            .map_or(&self.journal, |chat| &chat.journal)
+            .clone();
         let secrets = Arc::clone(&prepared.secrets);
         let mut context = prepared.tool_context;
         let observer = Arc::new(ShellObserver {
@@ -347,7 +363,7 @@ impl Supervisor {
         };
         let snapshot = active.snapshot();
         self.user_shells.active.insert(scope.session_id, active);
-        Ok(response(Some(snapshot)))
+        response(Some(snapshot))
     }
 
     pub(super) async fn finish_user_shell(&mut self, completion: Completion) -> Result<()> {

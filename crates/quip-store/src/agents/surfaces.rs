@@ -82,7 +82,73 @@ const SENT_WINDOW_MS: u64 = 5 * 60 * 1_000;
 /// The most unread messages whose state one read classifies by waking rule.
 const UNREAD_SCAN: u32 = 512;
 
+/// The child model selected now, including the level for its current route.
+/// Older agents may have only the model recorded at spawn. Keep the live
+/// panel's display bound separate from the full ID returned by agent_list.
+macro_rules! model_fields {
+    ($width:literal) => {
+        concat!(
+            "'model', substr(coalesce(json_extract(p.record, '$.model'),
+                                      json_extract(a.record, '$.model')), 1, ",
+            $width,
+            "),
+             'effort', substr(CASE json_extract(p.record, '$.agent_route.kind')
+                 WHEN 'external' THEN json_extract(p.record, '$.effort')
+                 WHEN 'local' THEN json_extract(p.record, '$.thinking')
+                 ELSE coalesce(json_extract(p.record, '$.effort'),
+                               json_extract(p.record, '$.thinking'))
+             END, 1, 32)"
+        )
+    };
+}
+
+/// A direct assignment as listed to its parent, including closed assignments.
+#[derive(Debug, serde::Deserialize)]
+pub struct AgentListEntry {
+    pub id: AgentId,
+    pub state: AgentState,
+    pub objective: String,
+    pub workspace: AgentWorkspace,
+    pub permissions: AgentPermissions,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 impl Store {
+    /// Read the assignment and model preferences together. Keep the original
+    /// selection on the records returned by `list_agents` and command replay.
+    pub fn agent_list_page(
+        &self,
+        parent: SessionId,
+        after: Option<AgentId>,
+        limit: u32,
+    ) -> Result<Vec<AgentListEntry>> {
+        query_limit(limit)?;
+        session(&self.connection, parent)?;
+        if !schema_available(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        page_records(
+            &self.connection,
+            concat!(
+                "SELECT json_object(
+                    'id', a.id, 'state', a.state,
+                    'objective', substr(json_extract(a.record, '$.objective'), 1, 512),
+                    'workspace', json_extract(a.record, '$.workspace'),
+                    'permissions', json_extract(a.record, '$.permissions'), ",
+                model_fields!(1024),
+                ")
+                 FROM agents a LEFT JOIN chat_model_preferences p ON p.session_id=a.id
+                 WHERE a.parent_id=?1 AND a.id>?2 ORDER BY a.id LIMIT ?3"
+            ),
+            params![
+                parent.to_string(),
+                after.map(|id| id.to_string()).unwrap_or_default(),
+                limit
+            ],
+        )
+    }
+
     /// A page of the mailbox with each message's acceptance time and state.
     pub fn agent_inbox_page(
         &self,
@@ -152,7 +218,6 @@ impl Store {
         now: TimestampMs,
     ) -> Result<MailboxSummary> {
         let snapshot = self.connection.unchecked_transaction()?;
-        session(&snapshot, id)?;
         let cursor = mailbox(&snapshot, id)?;
         if !schema_available(&snapshot)? {
             return Ok(MailboxSummary {
@@ -161,6 +226,63 @@ impl Store {
             });
         }
         let c = &snapshot;
+        let lines = MailboxSummary::LINES as u32;
+        let mut sent = Vec::new();
+        for mail in ids(
+            c,
+            SENT_LINES,
+            params![
+                id.to_string(),
+                sql_integer(now.saturating_sub(SENT_WINDOW_MS))?,
+                lines
+            ],
+        )? {
+            sent.extend(line(c, mail)?);
+        }
+        let jobs = jobs::running_jobs(c, Some(id))?;
+        let mut summary = MailboxSummary {
+            // A terminal assignment stays in history even during a one-off
+            // reply. An explicit new objective returns it to pending.
+            active_agents: page_records(
+                c,
+                concat!(
+                    "SELECT json_object(
+                    'agent_id', a.id, 'name', substr(json_extract(s.record, '$.name'), 1, 80), ",
+                    model_fields!(128),
+                    ",
+                    'state', coalesce(r.state, a.state), 'run_id', r.id,
+                    'started_at_ms', coalesce(json_extract(r.record, '$.attempt_started_at'),
+                                              json_extract(a.record, '$.updated_at')))
+                 FROM agents a JOIN sessions s ON s.id=a.id
+                 LEFT JOIN chat_model_preferences p ON p.session_id=a.id
+                 LEFT JOIN runs r ON r.session_id=a.id AND r.branch_id=a.branch_id
+                    AND r.state NOT IN ('completed','cancelled') AND r.state IN ('running','waiting')
+                 WHERE a.parent_id=?1 AND a.state NOT IN ('complete','cancelled','failed')
+                    AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))
+                 ORDER BY r.id IS NULL, a.id LIMIT ?2"
+                ),
+                params![id.to_string(), AgentSettings::MAX_FAN_OUT],
+            )?,
+            cursor,
+            sent,
+            running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
+            jobs: jobs
+                .into_iter()
+                .take(MailboxSummary::LINES)
+                .map(|job| BackgroundJob {
+                    id: job.id,
+                    label: preview(&job.command, 48),
+                    started_at: job.started_at,
+                })
+                .collect(),
+            ..MailboxSummary::default()
+        };
+        // An empty inbox does not imply an idle chat. The user may
+        // have sent mail, spawned agents or started background jobs.
+        // Read those above in the same snapshot as the cursor.
+        if summary.cursor.accepted == 0 {
+            return Ok(summary);
+        }
         let owed = owed(c, id)?;
         let mut questions = Vec::new();
         for question in owed.iter().take(MailboxSummary::LINES) {
@@ -170,11 +292,10 @@ impl Store {
             }
         }
         let mut unread = Vec::new();
-        let lines = MailboxSummary::LINES as u32;
         for mail in ids(
             c,
             UNREAD_LINES,
-            params![id.to_string(), sql_integer(cursor.read)?, lines],
+            params![id.to_string(), sql_integer(summary.cursor.read)?, lines],
         )? {
             unread.extend(line(c, mail)?);
         }
@@ -195,7 +316,7 @@ impl Store {
         }
         let read_but_owed = owed_replies
             .iter()
-            .filter(|owed| owed.sequence <= cursor.read)
+            .filter(|owed| owed.sequence <= summary.cursor.read)
             .count();
         let unread_count: u32 = c.query_row(
             concat!(
@@ -203,72 +324,19 @@ impl Store {
                  WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
                 not_a_quiet_note!()
             ),
-            params![id.to_string(), sql_integer(cursor.read)?],
+            params![id.to_string(), sql_integer(summary.cursor.read)?],
             |row| row.get(0),
         )?;
         let unread_count =
             unread_count.saturating_add(u32::try_from(read_but_owed).unwrap_or(u32::MAX));
         let state = Unread::new(c, id, view, &self.limits, now)?;
-        let mut sent = Vec::new();
-        for mail in ids(
-            c,
-            SENT_LINES,
-            params![
-                id.to_string(),
-                sql_integer(now.saturating_sub(SENT_WINDOW_MS))?,
-                lines
-            ],
-        )? {
-            sent.extend(line(c, mail)?);
-        }
-        let jobs = jobs::running_jobs(c, Some(id))?;
-        Ok(MailboxSummary {
-            // A terminal assignment stays in history even during a one-off
-            // reply. An explicit new objective returns it to pending.
-            active_agents: page_records(
-                c,
-                "SELECT json_object(
-                    'agent_id', a.id, 'name', substr(json_extract(s.record, '$.name'), 1, 80),
-                    'model', substr(coalesce(json_extract(p.record, '$.model'),
-                                             json_extract(a.record, '$.model')), 1, 128),
-                    'effort', substr(CASE json_extract(p.record, '$.agent_route.kind')
-                        WHEN 'external' THEN json_extract(p.record, '$.effort')
-                        WHEN 'local' THEN json_extract(p.record, '$.thinking')
-                        ELSE coalesce(json_extract(p.record, '$.effort'),
-                                      json_extract(p.record, '$.thinking'))
-                    END, 1, 32),
-                    'state', coalesce(r.state, a.state), 'run_id', r.id,
-                    'started_at_ms', coalesce(json_extract(r.record, '$.attempt_started_at'),
-                                              json_extract(a.record, '$.updated_at')))
-                 FROM agents a JOIN sessions s ON s.id=a.id
-                 LEFT JOIN chat_model_preferences p ON p.session_id=a.id
-                 LEFT JOIN runs r ON r.session_id=a.id AND r.branch_id=a.branch_id
-                    AND r.state NOT IN ('completed','cancelled') AND r.state IN ('running','waiting')
-                 WHERE a.parent_id=?1 AND a.state NOT IN ('complete','cancelled','failed')
-                    AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))
-                 ORDER BY r.id IS NULL, a.id LIMIT ?2",
-                params![id.to_string(), AgentSettings::MAX_FAN_OUT],
-            )?,
-            child_model_review: None,
-            cursor,
-            questions,
-            open_questions: u32::try_from(owed.len()).unwrap_or(u32::MAX),
-            unread,
-            unread_count,
-            held: state.hold(c, id)?,
-            deferred: state.deferral(c, id)?,
-            sent,
-            running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
-            jobs: jobs
-                .into_iter()
-                .take(MailboxSummary::LINES)
-                .map(|job| BackgroundJob {
-                    id: job.id,
-                    label: preview(&job.command, 48),
-                    started_at: job.started_at,
-                })
-                .collect(),
-        })
+        summary.questions = questions;
+        summary.open_questions = u32::try_from(owed.len()).unwrap_or(u32::MAX);
+        summary.unread = unread;
+        summary.unread_count = unread_count;
+        summary.held = state.hold(c, id)?;
+        summary.deferred = state.deferral(c, id)?;
+        Ok(summary)
     }
 
     /// What `quip resume` shows beside `id` about its agent mail, if
@@ -416,7 +484,7 @@ const WAKING_MAIL: &str = concat!(
 );
 
 fn ids(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<MailId>> {
-    let mut statement = c.prepare(sql)?;
+    let mut statement = c.prepare_cached(sql)?;
     let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
     rows.map(|row| {
         row?.parse()

@@ -275,6 +275,63 @@ fn external_work_mail_and_interrupted_answers_use_the_persisted_selection() {
     assert_eq!(resumed.run.id, answering.run.id);
     assert!(resumed.answer.is_some());
     assert_eq!(resumed.agent.unwrap().model, FABLE);
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    assert_eq!(page[0].state, AgentState::Complete);
+    assert_eq!(page[0].effort.as_deref(), Some("max"));
+    assert!(
+        f.store
+            .mailbox_summary(f.root, view, 13)
+            .unwrap()
+            .active_agents
+            .is_empty()
+    );
+}
+
+#[test]
+fn agent_list_follows_model_changes_without_rewriting_the_spawn_receipt() {
+    let mut f = Fixture::new();
+    f.policy.child_model = Some(fable_choice(true));
+    let request = request(f.root);
+    let receipt = f.operation(AgentActor::User, &request).unwrap().outcome;
+    let AgentCommandResult::Agent(child) = &receipt.result else {
+        unreachable!()
+    };
+    let mut prefs = f.store.chat_model_preferences(child.id).unwrap();
+    prefs.model = Some("codex/local".into());
+    prefs.agent_route = Some(Box::new(AgentModelRoute::Local {
+        provider: "fixture".into(),
+    }));
+    // The provider's old effort must not override the new local level.
+    assert_eq!(prefs.effort.as_deref(), Some("max"));
+    prefs.thinking = Some(ReasoningLevel::Low);
+    f.store
+        .set_chat_model_preferences(child.id, prefs, 5)
+        .unwrap();
+    f.reopen();
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    let [entry] = page.as_slice() else {
+        panic!("expected one child")
+    };
+    assert_eq!(entry.id, child.id);
+    assert_eq!(entry.model, "codex/local");
+    assert_eq!(entry.effort.as_deref(), Some("low"));
+    assert_eq!(entry.state, AgentState::Pending);
+    assert_eq!(entry.permissions, child.permissions);
+    assert_eq!(entry.workspace, child.workspace);
+    assert!(
+        f.store
+            .agent_list_page(f.root, Some(entry.id), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(child.model, FABLE);
+    assert_eq!(f.store.list_agents(f.root, None, 1).unwrap()[0], **child);
+    assert_eq!(
+        f.store
+            .replay_agent(request.id, &request.command, AgentActor::User)
+            .unwrap(),
+        Some(receipt)
+    );
 }
 
 #[test]
@@ -340,6 +397,9 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     assert_eq!(row.effort.as_deref(), Some("high"));
     let (card, _) = f.store.picker_card(child.id, view, 6).unwrap();
     assert_eq!(Some(card.agent.unwrap().model), row.model);
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    assert_eq!(Some(page[0].model.as_str()), row.model.as_deref());
+    assert_eq!(page[0].effort, row.effort);
     assert_eq!(f.store.get_agent(child.id).unwrap().model, FABLE);
 }
 
@@ -355,6 +415,9 @@ fn a_missing_child_selection_never_falls_back_to_the_daemon() {
         )
         .unwrap();
     assert_eq!(f.store.agent_card(child.id).unwrap().unwrap().model, FABLE);
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    assert_eq!(page[0].model, FABLE);
+    assert_eq!(page[0].effort, None);
     assert!(matches!(
         f.store.claim_agent_turn(child.id, &f.policy.model, 3),
         Err(StoreError::Conflict(_))

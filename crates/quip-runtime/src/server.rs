@@ -576,7 +576,8 @@ async fn serve_inner(
             ino: meta.ino(),
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
-        let ephemeral_chats = EphemeralChats::default();
+        let ephemeral_chats = supervisor.as_ref()
+            .map(|supervisor| supervisor.ephemeral_chats.clone()).unwrap_or_default();
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -918,7 +919,7 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = controls.recv(), if supervisor.is_some() => {
-                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::CancelScheduledRetry { .. } | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
+                    let may_drain = matches!(control.action, ClientAction::CancelTurn(_) | ClientAction::CancelFirstShell(_) | ClientAction::CancelScheduledRetry { .. } | ClientAction::GetMcpStatus | ClientAction::GetExtensionStatus | ClientAction::GetChatModels { .. } | ClientAction::ListChatModels)
                         || matches!(&control.action, ClientAction::BranchSummary(action)
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -929,7 +930,10 @@ async fn serve_inner(
                             if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, SHUTDOWN_ADMISSION_CLOSED)));
-                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(|| supervisor.handle(control)).await; }
+                    } else if let Some(supervisor) = &mut supervisor
+                        && let Err(error) = control.caller.clone().scope(|| supervisor.handle(control)).await {
+                        break Err(error);
+                    }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -1372,6 +1376,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ReconcileEphemeralEffect { .. }
                 | ClientAction::Execute(_)
                 | ClientAction::StartTurn(_)
+                | ClientAction::StartFirstTurn(_)
+                | ClientAction::StartFirstGoal(_)
+                | ClientAction::StartFirstShell(_)
                 | ClientAction::StartHeldTurn { .. }
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::SteerTurn(_)
@@ -1419,10 +1426,36 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             },
             _ => None,
         };
+        // A bound writer either finishes before a first send takes its
+        // snapshot, or observes a retired draft. Keep long polls, reads
+        // and interrupts independent of the project scan.
+        let _writing_draft = if let Some(chat) = bound
+            && !chat.is_anonymous()
+            && (matches!(activity, Ok(Some(_)))
+                || matches!(
+                    request.action,
+                    ClientAction::SetProjectTrust(_) | ClientAction::ReloadSessionResources { .. }
+                )) {
+            Some(chat.promotion.clone().read_owned().await)
+        } else {
+            None
+        };
         let result = if request.version != PROTOCOL_VERSION && !accepts_lifecycle {
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if bound.as_ref().is_some_and(|chat| chat.promoted())
+            && !matches!(
+                request.action,
+                ClientAction::BindSession { .. }
+                    | ClientAction::BindEphemeral { .. }
+                    | ClientAction::OpenEphemeral { .. }
+            )
+        {
+            Err(protocol(
+                ErrorCode::Conflict,
+                "This draft has already been saved.",
+            ))
         } else if (matches!(&request.action, ClientAction::AgentCommand(command)
                 if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
             || matches!(&request.action, ClientAction::SetChatModels(_)))
@@ -1557,7 +1590,12 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ClientAction::BindEphemeral { creation, .. } => {
                     ephemeral_chats.owned(session_id, creation).await
                 }
-                _ if bound.as_ref().is_some_and(|chat| chat.id == session_id) => bound.clone(),
+                _ if bound
+                    .as_ref()
+                    .is_some_and(|chat| !chat.promoted() && chat.id == session_id) =>
+                {
+                    bound.clone()
+                }
                 _ => ephemeral_chats.active(session_id).await,
             };
             let journal = match &chat {
@@ -1999,6 +2037,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             if matches!(
                 &request.action,
                 ClientAction::StartTurn(_)
+                    | ClientAction::StartFirstTurn(_)
+                    | ClientAction::StartFirstGoal(_)
+                    | ClientAction::StartFirstShell(_)
+                    | ClientAction::CancelFirstShell(_)
                     | ClientAction::StartHeldTurn { .. }
                     | ClientAction::ResumeTurn(_)
                     | ClientAction::CancelTurn(_)
@@ -2027,8 +2069,59 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     if matches!(request.command, Command::ArchiveSession { .. }))))
             {
                 if let Some(control) = &control {
+                    // Client timeouts can leave the first connection in
+                    // preparation. A second connection must see its commit
+                    // or refusal before doing its own checks. This lock is
+                    // never awaited by the supervisor.
+                    let draft = match &request.action {
+                        ClientAction::StartFirstTurn(request) => {
+                            ephemeral_chats.owned(request.draft, request.creation).await
+                        }
+                        ClientAction::StartFirstGoal(request) => {
+                            ephemeral_chats.owned(request.draft, request.creation).await
+                        }
+                        ClientAction::StartFirstShell(request) => {
+                            ephemeral_chats.owned(request.draft, request.creation).await
+                        }
+                        _ => None,
+                    };
+                    let _promotion = match &draft {
+                        Some(chat) => Some(chat.promotion.write().await),
+                        None => None,
+                    };
+                    let first = match &request.action {
+                        ClientAction::StartFirstTurn(request) => Some(
+                            Box::pin(crate::execution::first_turn::prepare(
+                                &resources,
+                                draft.as_ref(),
+                                journal,
+                                request,
+                            ))
+                            .await,
+                        ),
+                        ClientAction::StartFirstGoal(request) => Some(
+                            Box::pin(crate::execution::first_turn::prepare(
+                                &resources,
+                                draft.as_ref(),
+                                journal,
+                                request,
+                            ))
+                            .await,
+                        ),
+                        ClientAction::StartFirstShell(request) => Some(
+                            Box::pin(crate::execution::first_turn::prepare(
+                                &resources,
+                                draft.as_ref(),
+                                journal,
+                                request,
+                            ))
+                            .await,
+                        ),
+                        _ => None,
+                    };
                     match control.try_send(Control {
                         action: request.action,
+                        first,
                         launch: resources.paths().launch.clone(),
                         ephemeral: bound.clone(),
                         reply,
@@ -2048,6 +2141,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                             Err(protocol(ErrorCode::Busy, "daemon is shutting down"))
                         }
                     }
+                } else if let ClientAction::StartFirstTurn(first) = request.action {
+                    crate::execution::first_turn::journal_only(journal, first).await
+                } else if let ClientAction::StartFirstGoal(first) = request.action {
+                    crate::execution::first_turn::journal_only(journal, first).await
+                } else if let ClientAction::CancelFirstShell(first) = request.action {
+                    crate::execution::first_turn::shell_receipt(journal, first).await
+                } else if let ClientAction::StartFirstShell(first) = request.action {
+                    crate::execution::first_turn::journal_only(journal, first).await
                 } else if matches!(request.action, ClientAction::ListExtensionCommands { .. }) {
                     // Extensions belong to the executor, so this daemon has none.
                     Ok(ServerResult::ExtensionCommands(
@@ -2289,7 +2390,11 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
 
 fn unsupported_ephemeral(action: &ClientAction) -> bool {
     match action {
-        ClientAction::GoalCommand(_)
+        ClientAction::StartFirstTurn(_)
+        | ClientAction::StartFirstGoal(_)
+        | ClientAction::StartFirstShell(_)
+        | ClientAction::CancelFirstShell(_)
+        | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
         | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
@@ -2427,6 +2532,10 @@ fn dispatch(
         | ClientAction::Capacity(_)
         | ClientAction::Models(_)
         | ClientAction::StartTurn(_)
+        | ClientAction::StartFirstTurn(_)
+        | ClientAction::StartFirstGoal(_)
+        | ClientAction::StartFirstShell(_)
+        | ClientAction::CancelFirstShell(_)
         | ClientAction::StartHeldTurn { .. }
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)

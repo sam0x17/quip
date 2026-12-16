@@ -32,7 +32,18 @@ use tokio::{
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// The tests, run one after another, each on its own runtime.
-const TESTS: [(&str, Test); 4] = [
+const TESTS: [(&str, Test); 7] = [
+    (
+        "cancelling_a_first_shell_during_preparation_prevents_late_execution",
+        || Box::pin(cancelling_a_first_shell_during_preparation_prevents_late_execution()),
+    ),
+    ("first_shell_replay_cannot_repeat_a_process", || {
+        Box::pin(first_shell_replay_cannot_repeat_a_process())
+    }),
+    (
+        "a_draft_running_a_shell_keeps_its_cancellation_route",
+        || Box::pin(a_draft_running_a_shell_keeps_its_cancellation_route()),
+    ),
     ("root_continues_after_a_bash_timeout", || {
         Box::pin(root_continues_after_a_bash_timeout())
     }),
@@ -200,6 +211,10 @@ impl Daemon {
 /// Starts a daemon whose shell helpers are this binary, with a fake model
 /// endpoint and one chat.
 async fn start() -> (Daemon, TcpListener, Client, Session) {
+    start_with_limit(1).await
+}
+
+async fn start_with_limit(limit: usize) -> (Daemon, TcpListener, Client, Session) {
     let directory = tempfile::Builder::new()
         .prefix("quip-real-shell-")
         .tempdir_in("/tmp")
@@ -227,7 +242,7 @@ async fn start() -> (Daemon, TcpListener, Client, Session) {
         4096,
     )
     .unwrap();
-    config.max_active_runs = 1;
+    config.max_active_runs = limit;
     let (shutdown, receiver) = oneshot::channel();
     let server = tokio::spawn(serve_with_executor(paths.clone(), config, async {
         let _ = receiver.await;
@@ -400,6 +415,283 @@ async fn inspect_until(
         }
     })
     .await
+}
+
+async fn draft_shell(
+    owner: &mut Client,
+    session: &Session,
+) -> (BranchId, FirstTurnRequest<UserShellRequest>) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let draft = SessionId::new();
+    let branch = BranchId::new();
+    let create = CommandRequest::new(Command::CreateSession {
+        id: draft,
+        branch_id: branch,
+        parent_id: None,
+        cwd: session.cwd.clone(),
+        name: String::new(),
+        environment: None,
+        tools: None,
+    });
+    let creation = create.id;
+    ask(
+        owner,
+        ClientAction::OpenEphemeral {
+            request: Box::new(create),
+            environment: InlineEnvironment(STANDARD.encode(b"SHELL=/bin/sh\0PATH=/usr/bin:/bin\0")),
+        },
+    )
+    .await;
+    let ServerResult::ProjectTrust(view) =
+        ask(owner, ClientAction::GetProjectTrust { session_id: draft }).await
+    else {
+        panic!("draft trust")
+    };
+    let ServerResult::ChatModels(models) =
+        ask(owner, ClientAction::GetChatModels { session_id: draft }).await
+    else {
+        panic!("draft preferences")
+    };
+    let turn = UserShellRequest {
+        id: CommandId::new(),
+        session_id: SessionId::new(),
+        branch_id: BranchId::new(),
+        command: "printf x >> launches; echo started; sleep 30".into(),
+        exclude_from_context: true,
+    };
+    (
+        branch,
+        FirstTurnRequest {
+            draft,
+            creation,
+            trust: FirstTurnTrust::from(view.as_ref()),
+            preferences: models.preferences,
+            create: Command::CreateSession {
+                id: turn.session_id,
+                branch_id: turn.branch_id,
+                parent_id: None,
+                cwd: session.cwd.clone(),
+                name: String::new(),
+                environment: session.environment,
+                tools: None,
+            },
+            turn,
+        },
+    )
+}
+
+async fn stop_shell(client: &mut Client, request: &UserShellRequest) -> UserShellRecord {
+    let (scope, id) = (request.scope(), request.id);
+    let running = inspect_until(client, scope, id, |r| {
+        r.status != UserShellStatus::Running || r.output.contains("started")
+    })
+    .await;
+    assert_eq!(running.status, UserShellStatus::Running, "{running:?}");
+    user_shell(client, UserShellAction::Cancel { scope, id }).await;
+    let ended = inspect_until(client, scope, id, |r| r.status != UserShellStatus::Running).await;
+    assert_eq!(ended.status, UserShellStatus::Cancelled, "{ended:?}");
+    ended
+}
+
+async fn cancelling_a_first_shell_during_preparation_prevents_late_execution() {
+    let (daemon, _listener, mut owner, session) = start_with_limit(2).await;
+    let (_, mut first) = draft_shell(&mut owner, &session).await;
+    let mut sender = Client::connect(&daemon.paths).await.unwrap();
+    let mut canceller = Client::connect(&daemon.paths).await.unwrap();
+    let slow = fault::FaultPlan::new()
+        .at(
+            "first_turn.prepare",
+            fault::Action::Delay(Duration::from_millis(750)),
+        )
+        .scoped(daemon.paths.state.clone())
+        .install();
+    let start = || ClientAction::StartFirstShell(Box::new(first.clone()));
+    let cancel = || ClientAction::CancelFirstShell(Box::new(first.clone()));
+    let (delayed, ()) = tokio::join!(bounded(sender.request(start())), async {
+        bounded(async {
+            while slow.hits("first_turn.prepare") == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(matches!(
+            ask(&mut canceller, cancel()).await,
+            ServerResult::UserShell(None)
+        ));
+    });
+    drop(slow);
+    for result in [delayed, bounded(sender.request(start())).await] {
+        assert!(
+            matches!(result,Err(RuntimeError::Remote(ProtocolError{code:ErrorCode::Conflict,ref message,..})) if message.contains("cancelled")),
+            "{result:?}"
+        );
+    }
+    assert!(matches!(
+        ask(&mut canceller, cancel()).await,
+        ServerResult::UserShell(None)
+    ));
+    assert!(matches!(
+        bounded(sender.request(ClientAction::GetSession {
+            session_id: first.turn.session_id
+        }))
+        .await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::NotFound,
+            ..
+        }))
+    ));
+    assert!(!daemon.cwd.join("launches").exists());
+    // A different command can still save the same draft.
+    first.turn.id = CommandId::new();
+    first.turn.command = "echo new".into();
+    first.turn.exclude_from_context = false;
+    ask(
+        &mut sender,
+        ClientAction::StartFirstShell(Box::new(first.clone())),
+    )
+    .await;
+    let ended = inspect_until(&mut sender, first.turn.scope(), first.turn.id, |r| {
+        r.status != UserShellStatus::Running
+    })
+    .await;
+    assert_eq!(ended.status, UserShellStatus::Completed { exit_code: 0 });
+    assert_eq!(ended.output.trim(), "new");
+    assert!(!daemon.cwd.join("launches").exists());
+    drop((owner, canceller, sender));
+    daemon.stop().await;
+}
+
+async fn first_shell_replay_cannot_repeat_a_process() {
+    let (daemon, listener, mut owner, session) = start_with_limit(2).await;
+    let (_, first) = draft_shell(&mut owner, &session).await;
+    let mut one = Client::connect(&daemon.paths).await.unwrap();
+    let mut two = Client::connect(&daemon.paths).await.unwrap();
+    let start = || ClientAction::StartFirstShell(Box::new(first.clone()));
+    let (a, b) = tokio::join!(ask(&mut one, start()), ask(&mut two, start()));
+    for reply in [a, b] {
+        let ServerResult::UserShell(Some(record)) = reply else {
+            panic!("expected a shell record")
+        };
+        assert_eq!(record.request, first.turn);
+        assert_eq!(record.status, UserShellStatus::Running);
+    }
+    drop((one, owner));
+    let (scope, id) = (first.turn.scope(), first.turn.id);
+    let running = inspect_until(&mut two, scope, id, |r| {
+        r.status != UserShellStatus::Running || r.output.contains("started")
+    })
+    .await;
+    assert_eq!(running.status, UserShellStatus::Running, "{running:?}");
+    let cancel = || ClientAction::CancelFirstShell(Box::new(first.clone()));
+    let ServerResult::UserShell(Some(cancelling)) = ask(&mut two, cancel()).await else {
+        panic!("expected a shell receipt")
+    };
+    assert_eq!(cancelling.request, first.turn);
+    let ended = inspect_until(&mut two, scope, id, |r| {
+        r.status != UserShellStatus::Running
+    })
+    .await;
+    assert_eq!(ended.status, UserShellStatus::Cancelled);
+    let ServerResult::UserShell(Some(cancelled)) = ask(&mut two, cancel()).await else {
+        panic!("expected the stopped shell")
+    };
+    assert_eq!(*cancelled, ended);
+    let ServerResult::UserShell(Some(replayed)) = ask(&mut two, start()).await else {
+        panic!("expected the original receipt")
+    };
+    assert_eq!(*replayed, ended);
+    let mut changed = first.clone();
+    changed.turn.exclude_from_context = false;
+    assert!(matches!(
+        bounded(two.request(ClientAction::StartFirstShell(Box::new(changed)))).await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::Conflict,
+            ..
+        }))
+    ));
+    assert_eq!(fs::read(daemon.cwd.join("launches")).unwrap(), b"x");
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(two);
+    daemon.stop().await;
+}
+
+async fn a_draft_running_a_shell_keeps_its_cancellation_route() {
+    let (daemon, _listener, mut owner, session) = start_with_limit(2).await;
+    let (branch, first) = draft_shell(&mut owner, &session).await;
+    let shell = UserShellRequest {
+        session_id: first.draft,
+        branch_id: branch,
+        ..first.turn.clone()
+    };
+    user_shell(&mut owner, UserShellAction::Start(shell.clone())).await;
+    let session_id = first.turn.session_id;
+    let mut sender = Client::connect(&daemon.paths).await.unwrap();
+    let prompt = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id,
+        branch_id: first.turn.branch_id,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Hello"),
+        from_queue: None,
+        supersede: None,
+    });
+    let goal = GoalRequest {
+        id: CommandId::new(),
+        session_id,
+        command: GoalUserCommand::Create {
+            spec: GoalSpec {
+                objective: "Review the fixture".into(),
+                criteria: vec!["Report results".into()],
+            },
+        },
+    };
+    for action in [
+        ClientAction::StartFirstGoal(Box::new(FirstTurnRequest {
+            draft: first.draft,
+            creation: first.creation,
+            create: first.create.clone(),
+            trust: first.trust.clone(),
+            preferences: first.preferences.clone(),
+            turn: goal,
+        })),
+        ClientAction::StartFirstTurn(Box::new(FirstTurnRequest {
+            draft: first.draft,
+            creation: first.creation,
+            create: first.create.clone(),
+            trust: first.trust.clone(),
+            preferences: first.preferences.clone(),
+            turn: prompt,
+        })),
+        ClientAction::StartFirstShell(Box::new(first)),
+    ] {
+        let result = bounded(sender.request(action)).await;
+        assert!(
+            matches!(
+                result,
+                Err(RuntimeError::Remote(ProtocolError {
+                    code: ErrorCode::Busy,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+    }
+    assert!(matches!(
+        bounded(sender.request(ClientAction::GetSession { session_id })).await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::NotFound,
+            ..
+        }))
+    ));
+    stop_shell(&mut owner, &shell).await;
+    assert_eq!(fs::read(daemon.cwd.join("launches")).unwrap(), b"x");
+    drop((owner, sender));
+    daemon.stop().await;
 }
 
 /// A `!` command holds its chat until it ends.
