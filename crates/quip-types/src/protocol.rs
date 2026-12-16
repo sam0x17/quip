@@ -592,6 +592,13 @@ pub enum ClientAction {
     BindSession {
         session_id: SessionId,
     },
+    /// Join the existing memory-only journal on a second connection of
+    /// the client that created it. Never opens or revives a chat. Anonymous
+    /// chats cannot be joined, even by their creator.
+    BindEphemeral {
+        session_id: SessionId,
+        creation: CommandId,
+    },
     ListEphemeral,
     ListUncertainEphemeralEffects {
         after: Option<ToolInvocationId>,

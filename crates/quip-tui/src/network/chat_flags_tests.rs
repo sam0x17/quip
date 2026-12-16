@@ -117,7 +117,10 @@ fn flag_requests(seen: &[ClientAction], id: SessionId) -> Vec<String> {
             ClientAction::SetChatModels(update) if update.session_id == id => {
                 Some(format!("SetChatModels {:?}", update.change))
             }
-            ClientAction::Execute(command) => match &command.command {
+            ClientAction::OpenEphemeral {
+                request: command, ..
+            }
+            | ClientAction::Execute(command) => match &command.command {
                 Command::SetChatTools {
                     session_id, flags, ..
                 } if *session_id == id => Some(format!("SetChatTools {}", flags.describe())),
@@ -135,7 +138,10 @@ fn flag_requests(seen: &[ClientAction], id: SessionId) -> Vec<String> {
 fn made(seen: &[ClientAction]) -> SessionId {
     seen.iter()
         .find_map(|action| match action {
-            ClientAction::Execute(command) => match &command.command {
+            ClientAction::OpenEphemeral {
+                request: command, ..
+            }
+            | ClientAction::Execute(command) => match &command.command {
                 Command::CreateSession { id, .. } | Command::ForkSession { id, .. } => Some(*id),
                 _ => None,
             },
@@ -243,9 +249,9 @@ async fn a_new_chat_is_created_with_the_tool_flags_and_gets_the_model_flags() {
         let id = made(&seen);
         assert!(seen.iter().any(|action| matches!(
             action,
-            ClientAction::Execute(command) if matches!(
+            ClientAction::OpenEphemeral { request: command, .. } if matches!(
                 &command.command,
-                Command::CreateSession { tools: Some(tools), .. } if *tools == no_tools()
+                Command::CreateSession { tools: Some(tools), environment: None, .. } if *tools == no_tools()
             )
         )));
         assert_eq!(flag_requests(&seen, id), [model_write()]);
@@ -261,7 +267,10 @@ async fn a_new_chat_is_created_with_the_tool_flags_and_gets_the_model_flags() {
 fn created_name(seen: &[ClientAction]) -> String {
     seen.iter()
         .find_map(|action| match action {
-            ClientAction::Execute(command) => match &command.command {
+            ClientAction::OpenEphemeral {
+                request: command, ..
+            }
+            | ClientAction::Execute(command) => match &command.command {
                 Command::CreateSession { name, .. } => Some(name.clone()),
                 _ => None,
             },

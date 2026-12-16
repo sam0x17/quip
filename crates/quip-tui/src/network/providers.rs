@@ -20,12 +20,7 @@ impl Worker {
         provider: ExternalProviderId,
     ) {
         while self.provider_checks.0.try_join_next().is_some() {}
-        let Some(private) = self
-            .attached
-            .as_ref()
-            .filter(|session| session.id == session_id && self.anonymous.is_none())
-            .map(|_| self.private_scope == Some(session_id))
-        else {
+        let Some(binding) = self.side_target(session_id) else {
             self.emit(Update::ProviderCheck {
                 session_id,
                 provider,
@@ -40,7 +35,7 @@ impl Worker {
             let result = match extensions::own_connection(
                 &paths,
                 session_id,
-                private,
+                binding,
                 ClientAction::CheckProvider {
                     session_id,
                     provider,

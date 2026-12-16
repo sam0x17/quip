@@ -69,6 +69,7 @@ impl Worker {
         self.pending = Some(Pending {
             action,
             after: After::Create {
+                draft: false,
                 prompt: None,
                 uncertain: false,
             },

@@ -48,7 +48,7 @@ impl State {
 
 pub(super) fn owner(action: &Action) -> Option<SessionId> {
     match action {
-        Action::Submit { session, .. } | Action::Rename { session, .. } => Some(session.id),
+        Action::Submit { session, .. } => Some(session.id),
         Action::Goal {
             session_id,
             action: goal::Action::Create(_) | goal::Action::Queue(_),
@@ -256,7 +256,6 @@ impl App {
                 };
                 Some(format!("{prefix}{}", request.command))
             }
-            Action::Rename { name, .. } => Some(format!("/rename {name}")),
             Action::RefreshEnvironment(_) => Some("/env refresh".into()),
             _ => None,
         }
@@ -327,14 +326,6 @@ impl App {
                     card.request = request.clone();
                 }
                 self.pending = false;
-            }
-            Action::Rename {
-                session: saved,
-                ephemeral,
-                ..
-            } => {
-                *saved = session.clone();
-                *ephemeral = false;
             }
             Action::Move {
                 session_id,
@@ -1020,6 +1011,40 @@ mod tests {
         app.worker_update(Update::FirstReady(id), &tx);
         assert!(rx.try_recv().is_err());
         assert!(app.running_shell().is_none() && !app.pending && !app.switching);
+    }
+
+    #[test]
+    fn naming_a_blank_chat_keeps_it_in_memory_until_the_first_prompt() {
+        for command in ["/rename Notes", "/name Notes", "/rename"] {
+            let mut app = blank();
+            let id = app.fresh.id.unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            enter(&mut app, command, &tx);
+            if command == "/rename" {
+                assert!(rx.try_recv().is_err());
+                app.event(Event::Paste("Notes".into()), &tx);
+                app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            }
+            let Ok(Action::Rename {
+                mut session,
+                name,
+                ephemeral: true,
+            }) = rx.try_recv()
+            else {
+                panic!("expected a rename in memory");
+            };
+            assert_eq!(session.id, id);
+            assert_eq!(name, "Notes");
+            session.name = name;
+            session.metadata_revision += 1;
+            app.update(Update::Renamed(session));
+            app.update(Update::Accepted);
+            assert_eq!(app.fresh.id, Some(id));
+            assert!(app.fresh.first.is_none() && rx.try_recv().is_err());
+            assert_eq!(app.session.as_ref().unwrap().name, "Notes");
+            enter(&mut app, "First prompt", &tx);
+            saving(&app, &mut rx);
+        }
     }
 
     #[test]

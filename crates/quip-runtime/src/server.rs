@@ -1548,19 +1548,31 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
                 Err(error) => Err(error),
             }
-        } else if let ClientAction::BindSession { session_id } = request.action {
+        } else if let ClientAction::BindSession { session_id }
+        | ClientAction::BindEphemeral { session_id, .. } = request.action
+        {
             // An attached observer can consume the final event after the chat has
-            // disappeared from the picker. Other clients can attach only while active.
-            let chat = if bound.as_ref().is_some_and(|chat| chat.id == session_id) {
-                bound.clone()
-            } else {
-                ephemeral_chats.active(session_id).await
+            // disappeared from the picker. Only the opener can join an idle chat.
+            let chat = match request.action {
+                ClientAction::BindEphemeral { creation, .. } => {
+                    ephemeral_chats.owned(session_id, creation).await
+                }
+                _ if bound.as_ref().is_some_and(|chat| chat.id == session_id) => bound.clone(),
+                _ => ephemeral_chats.active(session_id).await,
             };
-            let target_journal = chat.as_ref().map_or(&durable, |chat| &chat.journal);
-            match target_journal
-                .call(move |store| store.get_session(session_id))
-                .await
-            {
+            let journal = match &chat {
+                Some(chat) => Some(&chat.journal),
+                None if matches!(request.action, ClientAction::BindEphemeral { .. }) => None,
+                None => Some(&durable),
+            };
+            let session = match journal {
+                Some(journal) => journal
+                    .call(move |store| store.get_session(session_id))
+                    .await
+                    .map_err(store_error),
+                None => Err(protocol(ErrorCode::NotFound, "Ephemeral chat unavailable.")),
+            };
+            match session {
                 Ok(session) if session.archived => Err(protocol(
                     ErrorCode::NotFound,
                     if chat.is_some() {
@@ -1579,7 +1591,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     binding.bind(chat);
                     Ok(ServerResult::BoundSession { session, ephemeral })
                 }
-                Err(error) => Err(store_error(error)),
+                Err(error) => Err(error),
             }
         } else if matches!(request.action, ClientAction::ListEphemeral) {
             ephemeral_chats.list().await
@@ -2408,6 +2420,7 @@ fn dispatch(
         ClientAction::OpenEphemeral { .. }
         | ClientAction::OpenAnonymous { .. }
         | ClientAction::BindSession { .. }
+        | ClientAction::BindEphemeral { .. }
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
         | ClientAction::Engine(_)

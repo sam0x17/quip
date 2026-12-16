@@ -85,9 +85,15 @@ macro_rules! answerable {
 /// `agent_wait {kind: answer}` stays strict.
 macro_rules! awaited {
     () => {
+        concat!(agent_question!(), " AND ", reply_outstanding!())
+    };
+}
+
+/// Conditions shared by a waiting agent and a direct parent follow-up.
+/// The caller checks the question kind and who sent it.
+macro_rules! reply_outstanding {
+    () => {
         concat!(
-            agent_question!(),
-            " AND ",
             answerable!(),
             " AND ",
             unanswered!(),
@@ -742,9 +748,12 @@ impl Store {
         let result = self
             .connection
             .prepare_cached(
-                "SELECT substr(json_extract(record, '$.objective'), 1, 512), state,
-                        substr(json_extract(record, '$.model'), 1, 256), json_extract(record, '$.updated_at')
-                 FROM agents WHERE id = ?1",
+                "SELECT substr(json_extract(a.record, '$.objective'), 1, 512), a.state,
+                        substr(coalesce(json_extract(p.record, '$.model'),
+                                        json_extract(a.record, '$.model')), 1, 256),
+                        json_extract(a.record, '$.updated_at')
+                 FROM agents a LEFT JOIN chat_model_preferences p ON p.session_id = a.id
+                 WHERE a.id = ?1",
             )?
             .query_row([id.to_string()], |row| {
                 Ok((

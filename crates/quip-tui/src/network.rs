@@ -665,6 +665,7 @@ struct Pending {
 
 enum After {
     Create {
+        draft: bool,
         uncertain: bool,
         prompt: Option<UserPrompt>,
     },
@@ -871,6 +872,7 @@ async fn run_worker(
         ),
         fresh,
         private_scope: None,
+        opened: None,
         anonymous: None,
         client: None,
         updates,
@@ -1008,6 +1010,9 @@ struct Worker {
     ephemeral_launch: bool,
     fresh: fresh::State,
     private_scope: Option<SessionId>,
+    /// Only the opener can issue background requests while the chat is idle.
+    /// Keep the command ID, never another copy of the inline environment.
+    opened: Option<(SessionId, CommandId)>,
     /// An anonymous binding is valid only on its original socket.
     anonymous: Option<SessionId>,
     client: Option<Client>,
@@ -1162,15 +1167,60 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
     )
 }
 
+/// Background requests never replay a create. An observer can only join a
+/// running chat, while an opener can also inspect an idle one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideBinding {
+    Saved,
+    Observer,
+    Opener(CommandId),
+}
+
+impl SideBinding {
+    fn action(self, session_id: SessionId) -> Option<ClientAction> {
+        match self {
+            Self::Saved => None,
+            Self::Observer => Some(ClientAction::BindSession { session_id }),
+            Self::Opener(creation) => Some(ClientAction::BindEphemeral {
+                session_id,
+                creation,
+            }),
+        }
+    }
+}
+
+impl Worker {
+    fn side_binding(&self, session_id: SessionId) -> SideBinding {
+        if self.private_scope != Some(session_id) {
+            SideBinding::Saved
+        } else if let Some((owner, creation)) = self.opened
+            && owner == session_id
+        {
+            SideBinding::Opener(creation)
+        } else {
+            SideBinding::Observer
+        }
+    }
+}
+
 /// A connection for a background read, bound to it when it is ephemeral.
 async fn open_chat_reader(
     paths: &RuntimePaths,
     session_id: SessionId,
-    private: bool,
+    binding: SideBinding,
 ) -> Result<Client, TuiError> {
     let mut client = connect(paths).await?;
-    if private {
-        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+    if let Some(action) = binding.action(session_id) {
+        let bound = exchange(&mut client, action)
+            .await
+            .map_err(|error| match error {
+                TuiError::Runtime(RuntimeError::Remote(ref error))
+                    if quip_runtime::refused_unread(error) =>
+                {
+                    TuiError::Message(refusal(error))
+                }
+                error => error,
+            })?;
         if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
         {
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
@@ -1278,6 +1328,7 @@ impl Worker {
             action,
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
+        let mut action = action;
         if self.client.is_none() {
             // While the daemon is away, connections are tried with a
             // growing delay rather than on every refresh.
@@ -1307,13 +1358,22 @@ impl Worker {
                         "The selected remote chat is unavailable.".into(),
                     ));
                 }
-            } else if let Some(session_id) = self.private_scope
-                && !scope_change
-            {
-                let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
-                if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
+            } else if let Some(session_id) = self.private_scope {
+                // A background reader may still hold this exact chat. Never
+                // retry an opener refusal against a reused public session ID.
+                let bind = self
+                    .side_binding(session_id)
+                    .action(session_id)
+                    .expect("private scope");
+                if matches!(action, ClientAction::BindSession { session_id: id } if id == session_id)
                 {
-                    return Err(TuiError::Message("ephemeral session is unavailable".into()));
+                    action = bind;
+                } else if !scope_change {
+                    let bound = exchange(&mut client, bind).await?;
+                    if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
+                    {
+                        return Err(TuiError::Message("ephemeral session is unavailable".into()));
+                    }
                 }
             }
             self.client = Some(client);
@@ -2029,11 +2089,17 @@ impl Worker {
                         .initial_id
                         .filter(|_| self.chat_flags.opens_launch_chat()),
                 };
-                let ephemeral = self.ephemeral_launch
+                // A blank /new after launch has no reserved identity. Keep it
+                // in memory too, unless this is a deliberately ephemeral chat.
+                let temporary = self.ephemeral_launch
                     || self
                         .private_scope
-                        .is_some_and(|id| self.fresh.id != Some(id))
-                    || creation.id.is_some_and(|id| self.fresh.id == Some(id));
+                        .is_some_and(|id| self.fresh.id != Some(id));
+                let draft = !temporary
+                    && prompt.is_none()
+                    && (!self.chat_flags.opens_launch_chat()
+                        || creation.id.is_some_and(|id| self.fresh.id == Some(id)));
+                let ephemeral = temporary || draft;
                 let action = EnvironmentStore::create_session_with(
                     &self.paths.state,
                     &cwd,
@@ -2043,6 +2109,7 @@ impl Worker {
                 self.pending = Some(Pending {
                     action,
                     after: After::Create {
+                        draft,
                         prompt,
                         uncertain: false,
                     },
@@ -2223,11 +2290,8 @@ impl Worker {
                 if self.anonymous == Some(session_id) {
                     self.anonymous_report(session_id).await;
                 } else if self.attached.as_ref().is_some_and(|s| s.id == session_id) {
-                    self.report.begin(
-                        &self.paths,
-                        session_id,
-                        self.private_scope == Some(session_id),
-                    );
+                    self.report
+                        .begin(&self.paths, session_id, self.side_binding(session_id));
                 }
             }
             Action::CopyLastAssistant(session_id) => {
@@ -3063,9 +3127,18 @@ impl Worker {
             ));
         };
         match (pending.after, receipt.result) {
-            (After::Create { prompt, .. }, CommandResult::Session(session)) => {
-                if matches!(pending.action, ClientAction::OpenEphemeral { .. }) {
+            (After::Create { prompt, draft, .. }, CommandResult::Session(session)) => {
+                if draft {
+                    // Only a confirmed create replaces the previous draft and
+                    // its pending model choices.
+                    self.fresh = fresh::State {
+                        id: Some(session.id),
+                        ..Default::default()
+                    };
+                }
+                if let ClientAction::OpenEphemeral { request, .. } = pending.action {
                     self.private_scope = Some(session.id);
+                    self.opened = Some((session.id, request.id));
                 }
                 self.deferred_prompt = prompt.map(|text| (session.id, text));
                 self.chat_flags.created(session.id);
@@ -3241,18 +3314,28 @@ impl Worker {
             self.pending_attach = None;
             return Ok(());
         }
+        // A failed switch must not cost an idle draft its only connection.
+        // Try the new binding on a fresh socket and release the owner only
+        // when the daemon confirms the requested chat.
+        let owner = if leaving_private {
+            self.client.take()
+        } else {
+            None
+        };
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
         let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
+                drop(owner);
                 (session, ephemeral)
             }
             Ok(_) => {
-                self.client = None;
+                self.client = owner;
                 return Err(TuiError::Message("unexpected session binding".into()));
             }
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if error.code == ErrorCode::NotFound =>
             {
+                self.client = owner;
                 self.pending_attach = None;
                 // A deleted chat's refusal is advice for the user, not a code.
                 return Err(if error.message.starts_with("This chat was deleted.") {
@@ -3261,7 +3344,10 @@ impl Worker {
                     error.into()
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.client = owner;
+                return Err(error);
+            }
         };
         if self.paths.is_remote() && ephemeral {
             self.client = None;
@@ -3280,6 +3366,9 @@ impl Worker {
             return Ok(());
         }
         self.private_scope = ephemeral.then_some(id);
+        self.opened = self
+            .opened
+            .filter(|(owner, _)| Some(*owner) == self.private_scope);
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
@@ -3634,6 +3723,7 @@ impl Worker {
         }
         if self.private_scope == Some(id) {
             self.private_scope = None;
+            self.opened = None;
             self.client = None;
         }
         Some(id)

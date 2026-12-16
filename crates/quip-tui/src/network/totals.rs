@@ -30,12 +30,17 @@ const RETRY_DELAY: Duration = Duration::from_secs(30);
 pub(super) struct Report(Option<Pin<Box<dyn Future<Output = Update> + Send + Sync>>>);
 
 impl Report {
-    pub(super) fn begin(&mut self, paths: &RuntimePaths, session_id: SessionId, private: bool) {
+    pub(super) fn begin(
+        &mut self,
+        paths: &RuntimePaths,
+        session_id: SessionId,
+        binding: super::SideBinding,
+    ) {
         self.0.get_or_insert_with(|| {
             let paths = paths.clone();
             Box::pin(async move {
                 let response = async {
-                    let mut client = open_chat_reader(&paths, session_id, private).await?;
+                    let mut client = open_chat_reader(&paths, session_id, binding).await?;
                     statistics(&mut client, session_id).await
                 }
                 .await;
@@ -163,11 +168,11 @@ fn activity(
 async fn snapshot(
     paths: RuntimePaths,
     session_id: SessionId,
-    private: bool,
+    binding: super::SideBinding,
     branch_id: BranchId,
     mut head: Option<NodeId>,
 ) -> Count {
-    let mut client = open_chat_reader(&paths, session_id, private).await?;
+    let mut client = open_chat_reader(&paths, session_id, binding).await?;
     let request = |after| ClientAction::GetSessionActivity {
         session_id,
         branch_id,
@@ -256,7 +261,7 @@ impl Worker {
         let read = snapshot(
             self.paths.clone(),
             session,
-            self.private_scope == Some(session),
+            self.side_binding(session),
             branch,
             head,
         );

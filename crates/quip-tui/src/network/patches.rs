@@ -41,7 +41,7 @@ pub(crate) const MAX_ATTEMPTS: u32 = 5;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A chat and whether its connections must bind to it (ephemeral chats).
-type Scope = (SessionId, bool);
+type Scope = (SessionId, super::SideBinding);
 
 #[derive(Clone, Default)]
 struct Wanted {
@@ -103,7 +103,7 @@ impl Worker {
         {
             return;
         }
-        let scope = (session_id, self.private_scope == Some(session_id));
+        let scope = (session_id, self.side_binding(session_id));
         let (paths, updates) = (&self.paths, &self.updates);
         let patches = &mut self.patches;
         let wanted = patches.wanted.get_or_insert_with(|| {
@@ -279,12 +279,12 @@ async fn fetch(
 async fn request(
     paths: &RuntimePaths,
     client: Option<Client>,
-    (session_id, private): Scope,
+    (session_id, binding): Scope,
     tool_id: ToolInvocationId,
 ) -> (Option<Client>, Result<ServerResult, TuiError>) {
     let mut client = match client {
         Some(client) => client,
-        None => match open_chat_reader(paths, session_id, private).await {
+        None => match open_chat_reader(paths, session_id, binding).await {
             Ok(client) => client,
             Err(error) => return (None, Err(error)),
         },

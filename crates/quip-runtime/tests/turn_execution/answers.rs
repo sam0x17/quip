@@ -514,6 +514,49 @@ async fn finished_child_answers_and_keeps_its_result_byte_identical() {
     daemon.stop().await;
 }
 
+#[tokio::test]
+async fn a_direct_parent_question_gets_one_prose_answer_and_leaves_the_child_closed() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let asked = user_mail(
+        &mut client,
+        (root.id, child.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut answer, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    say(&mut answer, ANSWER).await;
+
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    assert_captured(&mut client, (root.id, child.id), asked.item.mail.id).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    let after = agent(&mut client, child.id).await;
+    assert_eq!(after.state, AgentState::Complete);
+    assert_eq!(after.result, child.result);
+    for session_id in [root.id, child.id] {
+        let ServerResult::MailboxSummary(view) =
+            ask(&mut client, ClientAction::GetMailboxSummary { session_id }).await
+        else {
+            panic!("expected a mailbox summary");
+        };
+        assert!(view.active_agents.is_empty());
+        assert_eq!(view.open_questions, 0);
+    }
+    quiet(&listener).await;
+    daemon.stop().await;
+}
+
 /// The parent explicitly asks for one answer, then ends its turn without
 /// registering a wait. A prose-only response still reaches it once.
 #[tokio::test]

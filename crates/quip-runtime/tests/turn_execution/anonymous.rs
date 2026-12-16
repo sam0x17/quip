@@ -89,6 +89,14 @@ async fn check_hidden(observer: &mut Client, chat: &Session, action: ClientActio
     };
     denied(
         observer,
+        ClientAction::BindEphemeral {
+            session_id,
+            creation: request.id,
+        },
+    )
+    .await;
+    denied(
+        observer,
         ClientAction::OpenEphemeral {
             request,
             environment,

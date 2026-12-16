@@ -33,6 +33,7 @@ pub(crate) struct EphemeralChat {
     /// The chat's project trust grant, "this session only": kept in memory
     /// and gone with the chat.
     pub trust_grant: crate::trust::GrantCell,
+    creation: CommandId,
     active: AtomicUsize,
     // Only an anonymous chat belongs to one connection. A running turn
     // can retain its journal while the cancellation settles, never its owner.
@@ -76,6 +77,7 @@ impl EphemeralChat {
             environment,
             trust_grant: Default::default(),
             active: AtomicUsize::new(0),
+            creation: CommandId::new(),
             disconnect: None,
         })
     }
@@ -186,6 +188,7 @@ impl EphemeralChats {
         durable: &JournalHandle,
         opening: Opening,
     ) -> Reply<(Arc<EphemeralChat>, ServerResult)> {
+        let creation = request.id;
         let anonymous = matches!(opening, Opening::Anonymous(_));
         let Command::CreateSession {
             id,
@@ -292,6 +295,7 @@ impl EphemeralChats {
             environment,
             trust_grant: Default::default(),
             active: AtomicUsize::new(0),
+            creation,
             disconnect: anonymous.then(Cancellation::new),
         });
         chats.insert(id, Arc::downgrade(&chat));
@@ -326,6 +330,17 @@ impl EphemeralChats {
             .get(&id)
             .and_then(Weak::upgrade)
             .is_some()
+    }
+
+    /// A side connection proves it belongs to the opener without sending
+    /// the captured environment again or replaying a create after expiry.
+    pub async fn owned(&self, id: SessionId, creation: CommandId) -> Option<Arc<EphemeralChat>> {
+        self.0
+            .lock()
+            .await
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .filter(|chat| !chat.is_anonymous() && chat.creation == creation)
     }
 
     pub async fn active(&self, id: SessionId) -> Option<Arc<EphemeralChat>> {

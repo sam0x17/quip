@@ -537,7 +537,8 @@ impl FinalReply {
     }
 }
 
-/// A parent can request a reply from a completed child without waiting.
+/// The parent or a user asking on its behalf can request one reply
+/// from a completed child without registering a wait.
 /// Match only the exact question that started this one-turn answer. The
 /// ordinary question rules still exclude an earlier assignment, a reply
 /// the parent read another way and a timed-out wait.
@@ -552,8 +553,10 @@ fn requested_reply(c: &Connection, run: RunId, question: MailId) -> Result<bool>
                AND child.state = 'complete'
                AND json_extract(t.cause, '$.kind') = 'mailbox'
                AND json_extract(t.cause, '$.mail') = q.id AND q.id = ?2
+               AND json_extract(q.record, '$.mail.kind') = 'question'
+               AND json_extract(qa.record, '$.origin') IN ('agent', 'user')
                AND ",
-            awaited!(),
+            reply_outstanding!(),
             ")"
         ),
         params![run.to_string(), question.to_string()],

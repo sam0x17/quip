@@ -5145,12 +5145,16 @@ run `quip session refresh-env SESSION_ID --cwd DIR` once it runs.
 
 ### Chat history
 
-A plain local `quip` launch starts with an unsaved, in-memory chat so you can
-choose a model and inspect resources without adding an empty picker row.
-The first message, goal, shell command, rename, move or environment refresh
-creates the saved chat. Creation precedes submission, so an interruption
-between them can leave an empty chat. A launch prompt, requested name,
-reserved ID and explicit `/new` keep their usual creation behavior.
+A plain local `quip` launch and `/new` in a saved chat start with an unsaved,
+in-memory chat so you can choose a model and inspect resources without adding
+an empty picker row. The opening client can use its background connections
+for extensions, MCP, provider checks and statistics while this chat is idle.
+You can name the draft with `/rename` or `/name`. The name stays in memory
+and carries over when the chat is saved. The first message, goal, shell
+command, move or environment refresh creates the saved chat.
+Creation precedes submission, so an interruption
+between them can leave an empty chat. A launch prompt, requested name or
+reserved ID creates a saved chat immediately.
 
 `/anon` opens a separate in-memory chat on the current connection. If the
 chat already has history, you can start empty or copy the active context.

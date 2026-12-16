@@ -524,6 +524,105 @@ async fn stale_ephemeral_start_cannot_repeat_a_previous_daemons_external_effect(
 }
 
 #[tokio::test]
+async fn idle_ephemeral_side_connections_require_the_original_creation() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut owner) = fixture.start(&endpoint).await;
+    let mut side = Client::connect(&fixture.paths).await.unwrap();
+    let saved = fixture.session(&mut side).await;
+    let create = fixture.ephemeral_create();
+    let ClientAction::OpenEphemeral { request, .. } = &create else {
+        unreachable!()
+    };
+    let creation = request.id;
+    let CommandResult::Session(chat) = command(ask(&mut owner, create).await).result else {
+        panic!("expected a temporary chat");
+    };
+    let session_id = chat.id;
+    let join = ClientAction::BindEphemeral {
+        session_id,
+        creation,
+    };
+    for refused in [
+        ClientAction::BindSession { session_id },
+        ClientAction::BindEphemeral {
+            session_id,
+            creation: CommandId::new(),
+        },
+        ClientAction::BindEphemeral {
+            session_id: saved.id,
+            creation,
+        },
+    ] {
+        assert!(matches!(
+            bounded(side.request(refused)).await,
+            Err(RuntimeError::Remote(ProtocolError {
+                code: ErrorCode::NotFound,
+                ..
+            }))
+        ));
+    }
+    assert!(matches!(ask(&mut side, ClientAction::ListEphemeral).await,
+        ServerResult::Sessions(rows) if rows.is_empty()));
+    assert!(matches!(ask(&mut side, join.clone()).await,
+        ServerResult::BoundSession { session, ephemeral: true } if session == chat));
+    assert!(matches!(
+        ask(&mut side, ClientAction::GetSessionStats { session_id }).await,
+        ServerResult::SessionStats(_)
+    ));
+    assert!(matches!(
+        ask(
+            &mut side,
+            ClientAction::ListExtensionCommands {
+                session_id,
+                reload: false
+            }
+        )
+        .await,
+        ServerResult::ExtensionCommands(_)
+    ));
+    for client in [&mut owner, &mut side] {
+        ask(
+            client,
+            ClientAction::BindSession {
+                session_id: saved.id,
+            },
+        )
+        .await;
+    }
+    assert!(matches!(
+        bounded(side.request(join)).await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::NotFound,
+            ..
+        }))
+    ));
+    // Reusing a public session ID cannot redirect delayed reads to a new chat.
+    let mut replacement = fixture.ephemeral_create();
+    let ClientAction::OpenEphemeral { request, .. } = &mut replacement else {
+        unreachable!()
+    };
+    let Command::CreateSession { id, .. } = &mut request.command else {
+        unreachable!()
+    };
+    *id = session_id;
+    ask(&mut owner, replacement).await;
+    assert!(matches!(
+        bounded(side.request(ClientAction::BindEphemeral {
+            session_id,
+            creation
+        }))
+        .await,
+        Err(RuntimeError::Remote(ProtocolError {
+            code: ErrorCode::NotFound,
+            ..
+        }))
+    ));
+    drop((owner, side));
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn ephemeral_turn_detaches_replays_only_its_receipt_and_disappears_on_completion() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();

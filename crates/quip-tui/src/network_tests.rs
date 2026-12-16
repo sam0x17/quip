@@ -46,6 +46,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         ephemeral_launch: false,
         fresh: Default::default(),
         private_scope: None,
+        opened: None,
         anonymous: None,
         client: None,
         updates,
@@ -510,6 +511,77 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
             if shown == branch_id && items.len() == 1 && items[0].preview == text)
         );
         server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_resume_keeps_the_idle_draft_and_saves_its_model_once() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_dir, paths, listener) = fixture();
+        let (draft, branch) = session();
+        let id = draft.id;
+        let target = SessionId::new();
+        let model = ChatModelChange::Model("qwen4-standard".into());
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.attached = Some(draft.clone());
+        worker.branch = Some(branch);
+        worker.private_scope = Some(id);
+        worker.fresh.id = Some(id);
+        worker.fresh.changes.push(model.clone());
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+
+        // Only this socket knows the draft. The saved journal starts empty.
+        let mut owner = BufReader::new(listener.accept().await.unwrap().0);
+        let daemon = SharedDaemon::default();
+        let mut seen = serve_directory(listener, daemon.clone());
+        let serve_owner = async {
+            let read = read_request(&mut owner).await;
+            assert!(matches!(
+                read.action,
+                ClientAction::GetSession { session_id } if session_id == id
+            ));
+            reply(&mut owner, &read, ServerResult::Session(draft.clone())).await;
+            // The successful switch releases the old journal.
+            assert_eq!(owner.read_line(&mut String::new()).await.unwrap(), 0);
+        };
+        let switch = async {
+            let error = worker
+                .handle(Action::Attach(SessionId::new()))
+                .await
+                .unwrap_err();
+            worker.error(error, None).await;
+            assert!(matches!(
+                drain(&mut rx).as_slice(),
+                [Update::Error { draft: None, .. }]
+            ));
+            assert!(worker.pending_attach.is_none());
+            assert_eq!(worker.session(id).await.unwrap(), draft);
+            worker
+                .handle(Action::SaveFirst { draft: id, target })
+                .await
+                .unwrap();
+            assert!(worker.private_scope.is_none());
+            assert!(matches!(worker.attached.as_ref(), Some(chat) if chat.id == target));
+            assert!(
+                drain(&mut rx)
+                    .iter()
+                    .any(|update| matches!(update, Update::FirstReady(saved) if *saved == target))
+            );
+        };
+        tokio::join!(serve_owner, switch);
+        let creates = drain_seen(&mut seen)
+            .into_iter()
+            .filter(|action| {
+                matches!(action, ClientAction::Execute(command)
+                    if matches!(command.command, Command::CreateSession { .. }))
+            })
+            .count();
+        assert_eq!(creates, 1);
+        assert_eq!(daemon.lock().unwrap().model_changes, [(target, model)]);
     })
     .await
     .unwrap();
@@ -2145,7 +2217,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
         worker.updates = updates;
         worker.pending = Some(Pending {
             action: ClientAction::Execute(Box::new(command)),
-            after: After::Create { prompt: Some(prompt.clone()), uncertain: false },
+            after: After::Create { prompt: Some(prompt.clone()), draft: false, uncertain: false },
         });
         assert!(worker.finish_pending().await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
@@ -9984,7 +10056,10 @@ impl DirectoryDaemon {
             | ClientAction::RunExtensionCommand(_) => {
                 Err(self.refusals.pop_front().unwrap_or_else(missing))
             }
-            ClientAction::Execute(command) => {
+            ClientAction::OpenEphemeral {
+                request: command, ..
+            }
+            | ClientAction::Execute(command) => {
                 if let Some(refusal) = self.refusals.pop_front() {
                     return Err(refusal);
                 }
@@ -10062,6 +10137,10 @@ impl DirectoryDaemon {
                 };
                 let (mut session, branch) = new_chat(id, branch_id, &cwd, &name);
                 session.environment = environment;
+                if matches!(action, ClientAction::OpenEphemeral { .. }) {
+                    assert!(environment.is_none());
+                    self.ephemeral.push(id);
+                }
                 self.chats.push((session.clone(), branch));
                 if let Some(tools) = tools {
                     self.tools.push((id, tools));
@@ -12621,6 +12700,7 @@ async fn fresh_launch_opens_in_memory_and_first_save_uses_a_different_connection
         let mut app=worker(paths);
         let (mut preview,mut branch)=session();
         preview.id=id;
+        preview.name="Draft title".into();
         preview.root_id=id;
         branch.session_id=id;
         app.fresh.id=Some(id);
@@ -12635,7 +12715,8 @@ async fn fresh_launch_opens_in_memory_and_first_save_uses_a_different_connection
             let mut durable=BufReader::new(listener.accept().await.unwrap().0);
             let save=read_request(&mut durable).await;
             assert!(matches!(save.action,ClientAction::Execute(command)
-                if matches!(command.command,Command::CreateSession{id,environment:Some(_),..} if id==target)));
+                if matches!(command.command,Command::CreateSession{id,ref name,environment:Some(_),..}
+                    if id==target && name=="Draft title")));
         };
         tokio::select! {
             () = read => {}
@@ -12671,4 +12752,245 @@ async fn fresh_first_ready_waits_for_model_settings_on_the_saved_revision() {
         assert!(app.finish_first(id,false).await.is_err());
         assert!(rx.try_recv().is_err());
     }).await.unwrap();
+}
+
+/// The fixture accepts only the opening client's connection. A public bind,
+/// an unbound read and a replayed create all fail this check.
+async fn draft_socket(
+    listener: &UnixListener,
+    id: SessionId,
+    creation: CommandId,
+) -> (BufReader<tokio::net::UnixStream>, ClientRequest) {
+    let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+    let bind = read_request(&mut socket).await;
+    assert!(
+        matches!(bind.action, ClientAction::BindEphemeral {session_id, creation: actual} if session_id==id && actual==creation)
+    );
+    (socket, bind)
+}
+
+async fn draft_request(
+    listener: &UnixListener,
+    session: &Session,
+    creation: CommandId,
+) -> (BufReader<tokio::net::UnixStream>, ClientRequest) {
+    let (mut socket, bind) = draft_socket(listener, session.id, creation).await;
+    reply(
+        &mut socket,
+        &bind,
+        ServerResult::BoundSession {
+            session: session.clone(),
+            ephemeral: true,
+        },
+    )
+    .await;
+    let request = read_request(&mut socket).await;
+    (socket, request)
+}
+
+#[tokio::test]
+async fn idle_draft_lookup_and_reconnect_use_the_opening_id_without_replaying_creation() {
+    let run = async {
+        let (_dir, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let creation = CommandId::new();
+        let mut app = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        app.updates = updates;
+        app.attached = Some(session.clone());
+        app.private_scope = Some(id);
+        app.opened = Some((id, creation));
+        app.fresh.id = Some(id);
+
+        app.list_extension_commands(id, false);
+        let (mut listing, request) = draft_request(&listener, &session, creation).await;
+        assert!(
+            matches!(request.action,ClientAction::ListExtensionCommands {session_id, reload:false} if session_id==id)
+        );
+
+        // While the list is still pending the foreground can reconnect.
+        let serve = async {
+            let (mut socket, request) = draft_request(&listener, &session, creation).await;
+            assert!(
+                matches!(request.action,ClientAction::GetSession {session_id} if session_id==id)
+            );
+            reply(
+                &mut socket,
+                &request,
+                ServerResult::Session(session.clone()),
+            )
+            .await;
+            socket
+        };
+        let (result, mut owner) = tokio::join!(app.session(id), serve);
+        assert_eq!(result.unwrap(), session);
+
+        app.read_resources(id).await;
+        let (mut resources, request) = draft_request(&listener, &session, creation).await;
+        assert!(
+            matches!(request.action,ClientAction::GetSessionResources {session_id} if session_id==id)
+        );
+        let read = async {
+            let request = read_request(&mut owner).await;
+            assert!(
+                matches!(request.action,ClientAction::GetSession {session_id} if session_id==id)
+            );
+            reply(&mut owner, &request, ServerResult::Session(session.clone())).await;
+        };
+        let (result, ()) = tokio::join!(app.session(id), read);
+        assert_eq!(result.unwrap(), session);
+        reply(
+            &mut resources,
+            &request,
+            ServerResult::SessionResources(Default::default()),
+        )
+        .await;
+        assert!(
+            matches!(rx.recv().await,Some(Update::Resources{inventory,..}) if inventory.diagnostics.is_empty())
+        );
+
+        app.handle(Action::SessionStats(id)).await.unwrap();
+        let serve = async {
+            let (mut socket, request) = draft_request(&listener, &session, creation).await;
+            assert!(
+                matches!(request.action,ClientAction::GetSessionStats {session_id} if session_id==id)
+            );
+            reply(
+                &mut socket,
+                &request,
+                ServerResult::SessionStats(Default::default()),
+            )
+            .await;
+        };
+        let (report, ()) = tokio::join!(app.report.reading(), serve);
+        assert!(
+            matches!(report,Update::SessionStats{session_id,stats} if session_id==id && stats.total_messages==0)
+        );
+
+        app.client = None;
+        // No public-ID fallback or upload on a rejected private reconnect.
+        let reject = async {
+            let (mut socket, request) = draft_socket(&listener, id, creation).await;
+            reply_result(
+                &mut socket,
+                &request,
+                Err(ProtocolError::new(ErrorCode::NotFound, "expired")),
+            )
+            .await;
+            assert_eq!(socket.read_line(&mut String::new()).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::join!(
+            app.ask(ClientAction::StoreTextBlob {
+                base64: "ZGF0YQ==".into()
+            }),
+            reject
+        );
+        assert!(
+            matches!(result, Err(TuiError::Runtime(RuntimeError::Remote(error))) if error.code==ErrorCode::NotFound)
+        );
+        app.forget_attached();
+        assert_eq!(listing.read_line(&mut String::new()).await.unwrap(), 0);
+        assert!(rx.try_recv().is_err());
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unread_draft_binding_stops_mcp_polling_and_answers_commands() {
+    let run = async {
+        let (_dir, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let creation = CommandId::new();
+        let mut app = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        app.updates = updates;
+        app.attached = Some(session);
+        app.private_scope = Some(id);
+        app.opened = Some((id, creation));
+        app.mcp.set_cadence(mcp::Cadence {
+            connecting: Duration::from_millis(10),
+            keepalive: Duration::from_millis(20),
+            ..Default::default()
+        });
+        app.mcp_attached(id);
+        app.mcp_command(id, McpCommand::Login(None));
+        // A queued command may arrive just after the startup reply, in which
+        // case its own explicit request receives the same refusal.
+        let answer = async {
+            loop {
+                let (mut socket, request) = draft_socket(&listener, id, creation).await;
+                reply_result(&mut socket,&request,Err(ProtocolError::new(ErrorCode::InvalidRequest,
+                    "the daemon cannot read this request; if Quip was updated, run `quip restart`"))).await;
+            }
+        };
+        let command = async {
+            loop {
+                if let McpUpdate::Command { view, .. } = mcp_next(&mut rx, id).await {
+                    assert!(view.unwrap_err().contains("quip restart"));
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = answer => unreachable!(),
+            () = command => {}
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), listener.accept())
+                .await
+                .is_err()
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn new_replaces_a_blank_draft_in_memory_and_forgets_its_model_changes() {
+    let run = async {
+        let (dir, paths, listener) = fixture();
+        let mut app = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        app.updates = updates;
+        let daemon = SharedDaemon::default();
+        let mut seen = serve_directory(listener, daemon);
+        let mut prior = None;
+        for _ in 0..2 {
+            app.handle(Action::New {
+                cwd: dir.path().to_owned(),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+            let id = app.attached.as_ref().unwrap().id;
+            assert_ne!(prior, Some(id));
+            assert_eq!(app.fresh.id, Some(id));
+            assert!(app.fresh.changes.is_empty());
+            assert!(
+                drain(&mut rx)
+                    .iter()
+                    .any(|update| matches!(update,Update::Fresh{id:created,..} if *created==id))
+            );
+            let sent = drain_seen(&mut seen);
+            let creation=sent.iter().find_map(|action|match action {
+                ClientAction::OpenEphemeral{request,..} if matches!(request.command,Command::CreateSession{id:created,environment:None,..} if created==id)=>Some(request.id),
+                _=>None,
+            }).unwrap();
+            assert!(!sent.iter().any(|action|matches!(action,ClientAction::Execute(request) if matches!(request.command,Command::CreateSession{..}))));
+            assert_eq!(app.opened, Some((id, creation)));
+            app.fresh
+                .changes
+                .push(ChatModelChange::Context(Some(262_144)));
+            prior = Some(id);
+        }
+        assert!(!dir.path().join("environments").exists());
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
 }

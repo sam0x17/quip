@@ -175,14 +175,7 @@ enum Command {
 impl Worker {
     /// The task for `session_id`, started when the chat is attached.
     fn mcp_task(&mut self, session_id: SessionId) -> Option<&mut Task> {
-        if self.anonymous.is_some() {
-            return None;
-        }
-        let private = self
-            .attached
-            .as_ref()
-            .filter(|session| session.id == session_id)
-            .map(|_| self.private_scope == Some(session_id))?;
+        let binding = self.side_target(session_id)?;
         if self
             .mcp
             .task
@@ -193,7 +186,7 @@ impl Worker {
             let handle = tokio::spawn(watch(
                 self.paths.clone(),
                 session_id,
-                private,
+                binding,
                 self.mcp.cadence,
                 receiver,
                 self.updates.clone(),
@@ -330,6 +323,8 @@ enum Failure {
     Lost,
     /// The daemon refused the request, or answered something else.
     Said(String),
+    /// Another poll cannot add support for an unreadable request.
+    Unsupported(String),
 }
 
 impl Failure {
@@ -337,7 +332,7 @@ impl Failure {
     fn polled(&self) -> String {
         match self {
             Self::Lost => LOST.into(),
-            Self::Said(message) => message.clone(),
+            Self::Said(message) | Self::Unsupported(message) => message.clone(),
         }
     }
 
@@ -345,7 +340,7 @@ impl Failure {
     fn answered(&self) -> String {
         match self {
             Self::Lost => UNREACHABLE.into(),
-            Self::Said(message) => message.clone(),
+            Self::Said(message) | Self::Unsupported(message) => message.clone(),
         }
     }
 }
@@ -427,6 +422,14 @@ impl State {
                 .iter()
                 .any(|row| row.state == McpConnectionState::Connecting)
         });
+        let unsupported = matches!(result, Err(Failure::Unsupported(_)));
+        if unsupported {
+            // End all polling. Explicit commands may try again, for example
+            // after an update, without holding up queued commands now.
+            self.settling = None;
+            self.open = None;
+            self.attached = false;
+        }
         let answered = || result.clone().map_err(|failure| failure.answered());
         let mut updates = vec![McpUpdate::View(
             result.clone().map_err(|failure| failure.polled()),
@@ -454,7 +457,7 @@ impl State {
                     .find(|row| row.server == waiting.server)
                     .is_none_or(|row| row.state != McpConnectionState::Connecting)
             });
-            if settled || now >= waiting.until {
+            if unsupported || settled || now >= waiting.until {
                 updates.push(McpUpdate::Reconnected {
                     name: waiting.name,
                     server: waiting.server,
@@ -486,7 +489,7 @@ impl State {
 async fn watch(
     paths: RuntimePaths,
     session_id: SessionId,
-    private: bool,
+    binding: SideBinding,
     cadence: Cadence,
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: mpsc::Sender<Update>,
@@ -550,7 +553,7 @@ async fn watch(
             () = until(next) => state.poll(),
         };
         let connect = action == CONNECT;
-        let result = view(&paths, &mut client, session_id, private, action).await;
+        let result = view(&paths, &mut client, session_id, binding, action).await;
         for update in state.answer(connect, &result, reconnect) {
             if updates
                 .send(Update::McpSession { session_id, update })
@@ -587,18 +590,18 @@ async fn view(
     paths: &RuntimePaths,
     client: &mut Option<Client>,
     session_id: SessionId,
-    private: bool,
+    binding: SideBinding,
     action: McpSessionAction,
 ) -> Viewed {
     let request = ClientAction::Mcp(Box::new(McpSessionRequest { session_id, action }));
     let result = async {
         if client.is_none() {
-            let mut fresh = connect(paths).await.map_err(|_| None)?;
-            if private {
-                let bound = reply(&mut fresh, ClientAction::BindSession { session_id }).await?;
+            let mut fresh = connect(paths).await.map_err(|_| Failure::Lost)?;
+            if let Some(action) = binding.action(session_id) {
+                let bound = reply(&mut fresh, action).await?;
                 if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
                 {
-                    return Err(Some("This ephemeral chat is no longer available.".to_owned()));
+                    return Err(Failure::Said("This ephemeral chat is no longer available.".to_owned()));
                 }
             }
             *client = Some(fresh);
@@ -614,23 +617,28 @@ async fn view(
                 "Unexpected MCP response from the Quip daemon.".into(),
             ))
         }
-        Err(Some(message)) => Err(Failure::Said(message)),
-        Err(None) => {
-            *client = None;
-            Err(Failure::Lost)
+        Err(failure) => {
+            if !matches!(failure, Failure::Said(_)) {
+                *client = None;
+            }
+            Err(failure)
         }
     }
 }
 
-/// A reply, the daemon's refusal as its sentence, or `None` when the
+/// A reply, the daemon's refusal as its sentence, or `Lost` when the
 /// connection failed or the daemon took too long. A daemon that drains to
 /// stop, as for an update, is going away like a lost connection.
-async fn reply(client: &mut Client, action: ClientAction) -> Result<ServerResult, Option<String>> {
+async fn reply(client: &mut Client, action: ClientAction) -> Result<ServerResult, Failure> {
     match tokio::time::timeout(REPLY_TIMEOUT, client.request(action)).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(RuntimeError::Remote(error))) if !is_shutdown_refusal(&error) => {
-            Err(Some(refusal(&error)))
+            if quip_runtime::refused_unread(&error) {
+                Err(Failure::Unsupported(refusal(&error)))
+            } else {
+                Err(Failure::Said(refusal(&error)))
+            }
         }
-        Ok(Err(_)) | Err(_) => Err(None),
+        Ok(Err(_)) | Err(_) => Err(Failure::Lost),
     }
 }

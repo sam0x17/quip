@@ -338,6 +338,8 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     assert_eq!(row.agent_id, child.id);
     assert_eq!(row.model.as_deref(), Some("codex/fixture"));
     assert_eq!(row.effort.as_deref(), Some("high"));
+    let (card, _) = f.store.picker_card(child.id, view, 6).unwrap();
+    assert_eq!(Some(card.agent.unwrap().model), row.model);
     assert_eq!(f.store.get_agent(child.id).unwrap().model, FABLE);
 }
 
@@ -352,6 +354,7 @@ fn a_missing_child_selection_never_falls_back_to_the_daemon() {
             [child.id.to_string()],
         )
         .unwrap();
+    assert_eq!(f.store.agent_card(child.id).unwrap().unwrap().model, FABLE);
     assert!(matches!(
         f.store.claim_agent_turn(child.id, &f.policy.model, 3),
         Err(StoreError::Conflict(_))

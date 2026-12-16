@@ -87,6 +87,7 @@ impl Worker {
         }
         self.anonymous = Some(id);
         self.private_scope = Some(id);
+        self.opened = None;
         let _ = self.forget_attached();
         self.unread_images = Default::default();
         self.patches = Default::default();

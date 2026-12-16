@@ -4,14 +4,10 @@
 //! connection drops that connection, and with it an ephemeral chat that no
 //! running work holds.
 //!
-//! For a persistent chat both run on daemon connections of their own, as
-//! extension commands and MCP views do, so the worker keeps answering
-//! meanwhile and neither waits for a pending chat command. The daemon lets a
-//! connection other than the one that opened an ephemeral chat bind it only
-//! while the chat runs a turn. An ephemeral chat's therefore run on a
-//! connection of their own, bound to the chat, while the worker sees a turn
-//! running there and the daemon accepts the binding, and otherwise on the
-//! worker's own connection, which waits as long as a side connection would.
+//! Saved chats and the opener of a regular ephemeral chat use independent
+//! connections so slow reads do not stall the worker. Observers can bind a
+//! second connection only while a turn runs. They fall back to the worker
+//! otherwise. Anonymous chats always use their original connection.
 //!
 //! The newest read replaces an older one, and the newest reload an older
 //! reload. A reload leaves a read in flight running, since the reload may
@@ -134,10 +130,9 @@ impl Delivery {
 enum Route {
     /// The worker's own connection, which holds an idle ephemeral chat.
     Worker,
-    /// A connection of its own: a new one for a persistent chat, which needs
-    /// no binding, or one already bound to an ephemeral chat that runs a
-    /// turn.
-    Side(Option<Client>),
+    /// An observer binds before leaving the worker, so an idle chat
+    /// can still fall back to the original socket.
+    Side(SideBinding, Option<Client>),
 }
 
 impl Worker {
@@ -150,8 +145,9 @@ impl Worker {
         if self.anonymous == Some(session_id) {
             return Some(Route::Worker);
         }
-        if self.private_scope != Some(session_id) {
-            return Some(Route::Side(None));
+        let binding = self.side_binding(session_id);
+        if binding != SideBinding::Observer {
+            return Some(Route::Side(binding, None));
         }
         let running = self.run.as_ref().is_some_and(|run| {
             run.session_id == session_id
@@ -159,10 +155,8 @@ impl Worker {
         });
         // The turn may have ended since the worker last looked, so the
         // daemon has the last word.
-        if running
-            && let Ok(client) = extensions::side_connection(&self.paths, session_id, true).await
-        {
-            return Some(Route::Side(Some(client)));
+        if running && let Ok(client) = open_chat_reader(&self.paths, session_id, binding).await {
+            return Some(Route::Side(binding, Some(client)));
         }
         Some(Route::Worker)
     }
@@ -179,7 +173,7 @@ impl Worker {
         let timeout = self.resources.timeout;
         let delivery = self.resources.order.next();
         let action = ClientAction::GetSessionResources { session_id };
-        let Route::Side(client) = route else {
+        let Route::Side(binding, client) = route else {
             let inventory = inventory(self.ask_worker(action, timeout).await);
             delivery
                 .inventory(&self.updates, session_id, inventory)
@@ -189,7 +183,8 @@ impl Worker {
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         self.resources.reads.spawn(async move {
-            let inventory = inventory(side_request(&paths, client, action, timeout).await);
+            let inventory =
+                inventory(side_request(&paths, session_id, binding, client, action, timeout).await);
             delivery.inventory(&updates, session_id, inventory).await;
         });
     }
@@ -215,7 +210,7 @@ impl Worker {
         let timeout = self.resources.timeout;
         let delivery = self.resources.order.next();
         let action = ClientAction::ReloadSessionResources { session_id };
-        let Route::Side(client) = route else {
+        let Route::Side(binding, client) = route else {
             let result = reloaded(self.ask_worker(action, timeout).await);
             delivery.reload(&self.updates, session_id, result).await;
             return;
@@ -223,7 +218,8 @@ impl Worker {
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         self.resources.reloads.spawn(async move {
-            let result = reloaded(side_request(&paths, client, action, timeout).await);
+            let result =
+                reloaded(side_request(&paths, session_id, binding, client, action, timeout).await);
             delivery.reload(&updates, session_id, result).await;
         });
     }
@@ -290,15 +286,19 @@ enum Failure {
 /// connection.
 async fn side_request(
     paths: &RuntimePaths,
+    session_id: SessionId,
+    binding: SideBinding,
     client: Option<Client>,
     action: ClientAction,
     timeout: Duration,
 ) -> Result<ServerResult, Failure> {
     let mut client = match client {
         Some(client) => client,
-        None => connect(paths).await.map_err(|error| {
-            Failure::Said(away_from_tui(paths, &error).unwrap_or_else(|| error.to_string()))
-        })?,
+        None => open_chat_reader(paths, session_id, binding)
+            .await
+            .map_err(|error| {
+                Failure::Said(away_from_tui(paths, &error).unwrap_or_else(|| error.to_string()))
+            })?,
     };
     match tokio::time::timeout(timeout, client.request(action)).await {
         Ok(Ok(result)) => Ok(result),

@@ -42,14 +42,14 @@ impl Tasks {
 }
 
 impl Worker {
-    fn extension_target(&self, session_id: SessionId) -> Option<bool> {
+    pub(super) fn side_target(&self, session_id: SessionId) -> Option<SideBinding> {
         if self.anonymous.is_some() {
             return None;
         }
         self.attached
             .as_ref()
             .filter(|session| session.id == session_id)
-            .map(|_| self.private_scope == Some(session_id))
+            .map(|_| self.side_binding(session_id))
     }
 
     /// Replaces any listing still in flight for an earlier chat or reload.
@@ -76,7 +76,7 @@ impl Worker {
     }
 
     fn list(&mut self, session_id: SessionId, listing: Listing) {
-        let Some(private) = self.extension_target(session_id) else {
+        let Some(binding) = self.side_target(session_id) else {
             return;
         };
         self.extensions.reap();
@@ -89,7 +89,7 @@ impl Worker {
             let result = match request(
                 &paths,
                 session_id,
-                private,
+                binding,
                 ClientAction::ListExtensionCommands { session_id, reload },
             )
             .await
@@ -113,12 +113,12 @@ impl Worker {
         self.extensions.reap();
         let session_id = request.session_id;
         let command = request.command.clone();
-        let refusal = match self.extension_target(session_id) {
+        let refusal = match self.side_target(session_id) {
             None => "The active chat changed before the command started.",
             Some(_) if !self.extensions.runs.is_empty() => {
                 "An extension command is still running. Press Escape to cancel it."
             }
-            Some(private) => {
+            Some(binding) => {
                 let paths = self.paths.clone();
                 let updates = self.updates.clone();
                 self.extensions.running = Some((session_id, command.clone()));
@@ -127,7 +127,7 @@ impl Worker {
                     let reply = self::request(
                         &paths,
                         session_id,
-                        private,
+                        binding,
                         ClientAction::RunExtensionCommand(Box::new(request)),
                     )
                     .await;
@@ -144,7 +144,7 @@ impl Worker {
                         Err(TuiError::Runtime(RuntimeError::Remote(error))) => {
                             match super::directory::refused_question(
                                 &error,
-                                private || paths.is_remote(),
+                                binding != SideBinding::Saved || paths.is_remote(),
                                 refused,
                             ) {
                                 Some(question) => {
@@ -186,6 +186,14 @@ impl Worker {
     pub(super) fn leave_extension_command(&mut self, next: Option<SessionId>) {
         if self
             .extensions
+            .listing
+            .is_some_and(|(owner, _)| Some(owner) != next)
+        {
+            self.extensions.lists = JoinSet::new();
+            self.extensions.listing = None;
+        }
+        if self
+            .extensions
             .running
             .as_ref()
             .is_some_and(|(owner, _)| Some(*owner) != next)
@@ -216,34 +224,16 @@ impl Worker {
     }
 }
 
-/// A new connection for one of a chat's own requests. An ephemeral chat's
-/// content is reachable only on a connection bound to it.
-pub(super) async fn side_connection(
-    paths: &RuntimePaths,
-    session_id: SessionId,
-    private: bool,
-) -> Result<Client, TuiError> {
-    let mut client = connect(paths).await?;
-    if private {
-        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
-        if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
-        {
-            return Err(TuiError::Message("ephemeral session is unavailable".into()));
-        }
-    }
-    Ok(client)
-}
-
 async fn request(
     paths: &RuntimePaths,
     session_id: SessionId,
-    private: bool,
+    binding: SideBinding,
     action: ClientAction,
 ) -> Result<ServerResult, TuiError> {
     own_connection(
         paths,
         session_id,
-        private,
+        binding,
         action,
         REPLY_TIMEOUT,
         "the daemon did not answer the extension command",
@@ -252,16 +242,16 @@ async fn request(
 }
 
 /// Sends `action` for `session_id` on a new connection, bound to the chat
-/// when it is private, and waits up to `limit` for the reply.
+/// for ephemeral chats, and waits up to `limit` for the reply.
 pub(super) async fn own_connection(
     paths: &RuntimePaths,
     session_id: SessionId,
-    private: bool,
+    binding: SideBinding,
     action: ClientAction,
     limit: Duration,
     late: &'static str,
 ) -> Result<ServerResult, TuiError> {
-    let mut client = side_connection(paths, session_id, private).await?;
+    let mut client = open_chat_reader(paths, session_id, binding).await?;
     tokio::time::timeout(limit, client.request(action))
         .await
         .map_err(|_| TuiError::Message(late.into()))?

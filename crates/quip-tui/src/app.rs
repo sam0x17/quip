@@ -1866,7 +1866,7 @@ impl App {
                 {
                     self.transcript.add_notice(
                         format!("Chat renamed to {}", safe_text(&session.name)),
-                        true,
+                        false,
                     );
                 }
                 self.update_session_metadata(session);
@@ -3271,7 +3271,9 @@ impl App {
                 return false;
             }
         }
-        self.editor.record_history(text);
+        if remember_command(command, argument) {
+            self.editor.record_history(text);
+        }
         self.editor.take();
         false
     }
@@ -3284,6 +3286,24 @@ impl App {
         self.editor.record_history(text);
         self.editor.take();
         false
+    }
+}
+
+/// The reference agent handles its editor commands before recording input.
+/// Keep extension calls (including /mcp) and Quip's own commands in history.
+/// A command error that clears the draft records it separately for correction.
+fn remember_command(command: &str, argument: &str) -> bool {
+    match command {
+        "/model" => {
+            argument == "install"
+                || argument.starts_with("install ")
+                || argument.split_whitespace().next() == Some("remove")
+        }
+        "/thinking" | "/export" | "/import" | "/bug" | "/name" | "/login" | "/compact" => false,
+        "/settings" | "/scoped-models" | "/share" | "/copy" | "/session" | "/changelog"
+        | "/hotkeys" | "/fork" | "/clone" | "/tree" | "/trust" | "/logout" | "/new" | "/reload"
+        | "/resume" => !argument.is_empty(),
+        _ => true,
     }
 }
 
@@ -5406,6 +5426,109 @@ mod tests {
             .map(|line| line.to_string().trim_end().to_owned())
             .collect();
         assert!(rows.contains(&format!(" {message}")), "{rows:#?}");
+    }
+
+    #[tokio::test]
+    async fn up_after_name_resume_and_settings_recalls_the_prompt() {
+        let mut app = attached();
+        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+        app.settings_source = Some(settings::test_source());
+        let (tx, mut rx) = mpsc::channel(4);
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        let escape = key(KeyCode::Esc, KeyModifiers::NONE);
+        let prompt = "Read note.txt then reply.";
+        app.editor.set_text(prompt).unwrap();
+        app.key(enter, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Submit { text, .. }) if text == prompt));
+        app.update(Update::Accepted);
+
+        // A rename is a separate confirmation between transient status lines.
+        app.transcript
+            .add_notice("Thinking blocks: hidden".into(), true);
+        app.editor.set_text("/name Notes").unwrap();
+        app.key(enter, &tx);
+        let Ok(Action::Rename {
+            mut session, name, ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected rename");
+        };
+        session.name = name;
+        session.metadata_revision += 1;
+        app.update(Update::Renamed(session));
+        app.update(Update::Accepted);
+        app.transcript
+            .add_notice("Thinking blocks: visible".into(), true);
+        let rows: Vec<_> = app
+            .inline_document(100, 40)
+            .iter()
+            .map(|row| row.to_string().trim().to_owned())
+            .filter(|row| row.starts_with("Thinking blocks:") || row.starts_with("Chat renamed"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "Thinking blocks: hidden",
+                "Chat renamed to Notes",
+                "Thinking blocks: visible",
+            ]
+        );
+
+        app.editor.set_text("/resume ").unwrap();
+        app.key(enter, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+        app.update(Update::Picker(Vec::new()));
+        app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        app.insert("notes");
+        app.key(escape, &tx);
+        assert!(app.editor.is_empty());
+        app.editor.set_text("/settings").unwrap();
+        app.key(enter, &tx);
+        assert!(app.settings.is_some());
+        app.key(escape, &tx);
+        assert!(app.settings.is_none() && app.editor.is_empty());
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), prompt);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn command_history_keeps_extension_calls_corrections_and_direct_resume() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        app.command("/mcp reconnect notes", &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::McpCommand { .. })));
+        app.command("/import", &tx);
+        app.command("/import saved.jsonl", &tx);
+        assert!(app.import_prompt.is_some());
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        let id = SessionId::new();
+        let direct = format!("/resume {id}");
+        app.editor.set_text(&direct).unwrap();
+        app.command(&direct, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+        for expected in [direct.as_str(), "/import", "/mcp reconnect notes"] {
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), expected);
+        }
+    }
+
+    #[test]
+    fn running_a_command_preserves_an_identical_literal_message_in_history() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        app.editor
+            .record_prompt("/hotkeys", Some(QueuedText::Literal));
+        app.editor.set_text("/hotkeys").unwrap();
+        app.key(enter, &tx);
+        assert!(app.editor.is_empty());
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        app.key(enter, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. }) if text == "/hotkeys"
+        ));
     }
 
     #[test]
