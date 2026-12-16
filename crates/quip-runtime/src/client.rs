@@ -174,6 +174,19 @@ impl Client {
     }
 
     pub async fn exchange(&mut self, request: ClientRequest) -> Result<ServerResponse> {
+        if matches!(&request.action, ClientAction::AgentCommand(command)
+                if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
+            && std::env::var_os(TOOL_PROCESS_VARIABLE).is_some()
+        {
+            return Ok(ServerResponse {
+                version: PROTOCOL_VERSION,
+                request_id: request.request_id,
+                result: Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "Start or approve an agent from your own terminal",
+                )),
+            });
+        }
         if self.paths.is_remote()
             && matches!(
                 &request.action,

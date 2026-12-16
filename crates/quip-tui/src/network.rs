@@ -1206,10 +1206,15 @@ impl Worker {
 
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
         let limit = if self.paths.is_remote()
-            && matches!(
+            && (matches!(
                 action,
-                ClientAction::StoreImageBlob { .. } | ClientAction::StoreTextBlob { .. }
-            ) {
+                ClientAction::StoreImageBlob { .. }
+                    | ClientAction::StoreTextBlob { .. }
+                    | ClientAction::GetQueuedDraft { .. }
+            ) || matches!(&action, ClientAction::Execute(request)
+                if matches!(request.command, Command::TakeQueuedInput { .. }
+                    | Command::TakeQueuedInputs { .. } | Command::TakePausedInputs { .. })))
+        {
             Duration::from_secs(120)
         } else {
             REQUEST_TIMEOUT
@@ -1473,7 +1478,7 @@ impl Worker {
     ) -> Result<Option<String>, TuiError> {
         if let Some(QueuedText::Borrowed(draft)) = from_queue {
             let saved = self.read_queued_draft(session_id, branch_id, draft).await?;
-            if saved.text == prompt.text {
+            if saved.text.complete() == Some(prompt.text.as_str()) {
                 if prompt
                     .attachments
                     .iter()
@@ -1484,14 +1489,18 @@ impl Worker {
                     ));
                 }
                 *prompt = UserPrompt::new(
-                    saved.text,
+                    std::mem::take(&mut prompt.text),
                     saved
                         .attachments
                         .into_iter()
                         .map(Attachment::stored)
                         .collect(),
                 );
-                return Ok(saved.expanded);
+                return Ok(saved
+                    .expanded
+                    .as_ref()
+                    .and_then(QueuedBody::complete)
+                    .map(str::to_owned));
             }
             if saved.expanded.is_none() {
                 return Ok(None);
@@ -2322,24 +2331,12 @@ impl Worker {
                         return Ok(());
                     }
                 };
-                let files = UserPrompt::new(String::new(), prompt.attachments);
-                let uploads = match files.prepare() {
-                    Ok((_, uploads)) => uploads,
+                let (input, uploads) = match prompt.prepare_queued(kind, expanded.as_deref()) {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         self.error(error.into(), Some(prompt.text)).await;
                         return Ok(());
                     }
-                };
-                let input = QueuedInput {
-                    id: NodeId::new(),
-                    kind,
-                    text: prompt.text.clone(),
-                    expanded,
-                    attachments: files
-                        .attachments
-                        .into_iter()
-                        .map(|file| file.item)
-                        .collect(),
                 };
                 let command = match target {
                     QueueTarget::Run(lease) => Command::QueueInput {
@@ -3048,11 +3045,15 @@ impl Worker {
                 .await;
                 self.refresh().await?;
             }
-            (After::TakeQueuedInputs, CommandResult::TakenInputs(items)) => {
+            (After::TakeQueuedInputs, CommandResult::TakenInputs(items))
+                if items.iter().all(QueuedInput::complete) =>
+            {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
-            (After::TakeAfterPause { branch_id }, CommandResult::TakenInputs(items)) => {
+            (After::TakeAfterPause { branch_id }, CommandResult::TakenInputs(items))
+                if items.iter().all(QueuedInput::complete) =>
+            {
                 self.emit(Update::RestoredAfterPause { branch_id, items })
                     .await;
                 self.refresh().await?;
@@ -3805,7 +3806,11 @@ impl Worker {
             })
             .await?
         {
-            ServerResult::QueuedDraft(Some(input)) if input.id == draft.input_id => Ok(input),
+            ServerResult::QueuedDraft(Some(input))
+                if input.id == draft.input_id && input.complete() =>
+            {
+                Ok(input)
+            }
             _ => Err(stale()),
         }
     }

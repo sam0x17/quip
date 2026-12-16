@@ -764,20 +764,58 @@ fn stale_goal_guidance_neither_spills_into_another_turn_nor_makes_a_backup() {
 
 #[test]
 fn queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
+    check_queued_draft(false);
+}
+
+#[test]
+fn a_large_queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
+    check_queued_draft(true);
+}
+
+fn check_queued_draft(large: bool) {
     let mut fixture = Fixture::new();
+    let bind = |f: &mut Fixture| {
+        let blobs = BlobStore::open(f._directory.path().join("blobs")).unwrap();
+        f.store.set_queue_blobs(std::sync::Arc::new(blobs));
+    };
+    bind(&mut fixture);
     let session_id = fixture.session;
     let branch_id = fixture.branch;
     let goal = fixture.create_goal(GoalSlot::Active, 2);
     let attempt = fixture.claim(goal.clone(), 3);
-    let text = "Add a chart.";
+    let text = if large {
+        "λ".repeat(1 << 20)
+    } else {
+        "Add a chart.".to_owned()
+    };
+    let body = if large {
+        let source = fixture
+            .blobs
+            .put(text.as_bytes(), "text/plain", MAX_STORED_TEXT_BYTES as u64)
+            .unwrap();
+        QueuedBody::Stored {
+            source: Box::new(source),
+            preview: QueuedBody::preview(&text),
+        }
+    } else {
+        text.as_str().into()
+    };
     let queued = QueuedInput {
         id: NodeId::new(),
         kind: QueuedInputKind::Steering,
-        text: text.into(),
+        text: body,
         expanded: None,
         attachments: Vec::new(),
     };
     let enqueue = |input| {
+        if large {
+            return CommandRequest::new(Command::QueueGoalInput {
+                session_id,
+                branch_id,
+                goal_id: goal.id,
+                input,
+            });
+        }
         CommandRequest::new(Command::QueueInput {
             session_id,
             branch_id,
@@ -800,14 +838,20 @@ fn queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
         })
         .unwrap();
     fixture.reopen();
+    bind(&mut fixture);
     let draft = QueuedDraftId {
         goal_id: goal.id,
         input_id: queued.id,
     };
+    let mut restored = queued.clone();
+    if large {
+        restored.text = QueuedBody::Restored { text_base64: text };
+    }
     let read = |store: &Store| store.queued_draft(session_id, branch_id, draft).unwrap();
-    assert_eq!(read(&fixture.store), Some(queued.clone()));
+    assert_eq!(read(&fixture.store), Some(restored.clone()));
     fixture.reopen();
-    assert_eq!(read(&fixture.store), Some(queued.clone()));
+    bind(&mut fixture);
+    assert_eq!(read(&fixture.store), Some(restored.clone()));
     let prompt = Message::text(Role::User, "Add a progress bar instead.");
     let supersede = Some(fixture.store.get_run(attempt.lease.run_id).unwrap().lease());
     let request = |expected_revision| {
@@ -831,6 +875,7 @@ fn queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
     let accepted = request(1);
     let receipt = fixture.store.execute(&accepted, 7).unwrap();
     fixture.reopen();
+    bind(&mut fixture);
     assert_eq!(fixture.store.execute(&accepted, 8).unwrap(), receipt);
     assert!(pending(&fixture.store).is_empty());
     assert_eq!(read(&fixture.store), None);
@@ -979,7 +1024,7 @@ fn retyping_steering_preserves_other_drafts_and_intentional_repeats() {
     };
     let inputs = [
         QueuedInput {
-            text: format!("{text} "),
+            text: format!("{text} ").into(),
             ..plain()
         },
         QueuedInput {

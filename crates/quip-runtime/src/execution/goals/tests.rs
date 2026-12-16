@@ -952,6 +952,8 @@ impl Fixture {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
                         context: None,
+                        effort: None,
+                        reason: None,
                         id: child,
                         parent_id: self.session,
                         branch_id: BranchId::new(),

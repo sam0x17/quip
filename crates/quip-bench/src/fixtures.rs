@@ -345,7 +345,8 @@ impl FixtureCache {
         let profile: Profile = summary.profile.parse()?;
         let (built, commands) = {
             let mut store = Store::open(staging.join(JOURNAL))?;
-            let blobs = BlobStore::open(staging.join("blobs"))?;
+            let blobs = std::sync::Arc::new(BlobStore::open(staging.join("blobs"))?);
+            store.set_queue_blobs(blobs.clone());
             let environments = EnvironmentStore::open(staging)?;
             let mut sink = StoreSink::new(&mut store, &blobs, &environments, locations.clone());
             sink.activate_schema()?;

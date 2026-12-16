@@ -5,6 +5,25 @@
 
 use quip_types::*;
 
+/// Model decisions are shown separately from the clipped mailbox
+/// previews. Keep the decision and both commands visible on narrow screens.
+pub(crate) fn model_review(request: &ChildModelReview) -> [String; 6] {
+    let code = crate::agents::short(request.id);
+    let field = |text: &str| crate::transcript::safe_text(text).replace('\n', " ");
+    [
+        format!(
+            "Allow one agent on {} ({})?",
+            field(&request.model),
+            field(&request.effort)
+        ),
+        format!("Task preview · {}", field(&request.task)),
+        format!("Endpoint · {}", field(&request.endpoint)),
+        format!("Cost · {}", field(&request.cost)),
+        format!("↳ /agents allow {code}"),
+        format!("↳ /agents deny {code}"),
+    ]
+}
+
 /// The pending area's agent lines, drawn below the upstream queued-input lines and
 /// their `Alt+Up` hint, in the same dim style.
 pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String> {
@@ -625,6 +644,7 @@ mod tests {
         let id = SessionId::new();
         let mut agent = AgentRecord {
             context: None,
+            model_approval_required: false,
             id,
             parent_id: SessionId::new(),
             root_id: SessionId::new(),

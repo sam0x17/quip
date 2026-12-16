@@ -799,7 +799,12 @@ pub(in crate::agents) fn notify_held(
         return Ok(());
     }
     let id = crate::run(c, run)?.session_id;
-    let Some(reason) = hold_reason(c, id, engine_available, paused_root)? else {
+    let view = MailView {
+        engine_available,
+        provider_wakes: true,
+        paused_root,
+    };
+    let Some(reason) = hold_reason(c, id, view.admits(c, id)?, paused_root)? else {
         return Ok(());
     };
     let rows: Vec<(String, String)> = {

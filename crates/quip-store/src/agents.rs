@@ -198,6 +198,7 @@ macro_rules! answer_wanted {
 }
 
 mod answers;
+mod child_model;
 pub(super) mod delivery;
 mod environment;
 mod external;
@@ -320,8 +321,23 @@ impl ContextGrantTable {
     }
 }
 
+/// A single resolved spawn request from the runtime's model catalog. This
+/// never comes from the caller and is absent from the command replay hash.
+#[derive(Clone, Debug)]
+pub struct ChildModelSelection {
+    pub parent_revision: u64,
+    pub parent_model: String,
+    pub preferences: ChatModelPreferences,
+    pub external: bool,
+    /// Authorization for this spawn from a trusted user decision.
+    pub approved: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentPolicy {
+    /// Pick a display name only after matching any existing spawn receipt.
+    pub automatic_name: bool,
+    pub child_model: Option<ChildModelSelection>,
     /// For a child using the daemon's current default model.
     pub context_grants: Option<ContextGrantTable>,
     /// An inherited selection can point to a different local model or
@@ -340,9 +356,10 @@ pub struct AgentPolicy {
     /// under a root chat, so a later widening reaches it.
     pub root_permissions: AgentPermissions,
     pub model: String,
-    /// Whether the engine admits new turns. Mail to an idle recipient is
-    /// held while it does not.
+    /// The local engine can admit new turns.
     pub engine_available: bool,
+    /// The daemon has an executor for chats that use an external provider.
+    pub provider_wakes: bool,
     /// What child mail does to a root chat the user paused.
     pub paused_root: PausedRootMail,
 }
@@ -350,6 +367,8 @@ pub struct AgentPolicy {
 impl AgentPolicy {
     pub fn new(model: String) -> Self {
         Self {
+            automatic_name: false,
+            child_model: None,
             context_grants: None,
             context_by_model: Default::default(),
             max_fan_out: NonZeroU16::new(4).unwrap(),
@@ -360,7 +379,16 @@ impl AgentPolicy {
             root_permissions: AgentPermissions::FULL,
             model,
             engine_available: true,
+            provider_wakes: false,
             paused_root: PausedRootMail::Hold,
+        }
+    }
+
+    pub fn mail_view(&self) -> MailView {
+        MailView {
+            engine_available: self.engine_available,
+            provider_wakes: self.provider_wakes,
+            paused_root: self.paused_root,
         }
     }
 
@@ -842,6 +870,65 @@ fn has_pending_children(connection: &Connection, id: AgentId) -> Result<bool> {
     )?)
 }
 
+/// Registration is serialized with session creation. Keep names unique
+/// within a family even when two branches start children concurrently.
+fn philosopher(tx: &Connection, root: SessionId, active_schema: bool) -> Result<String> {
+    const NAMES: &[&str] = &[
+        "Socrates",
+        "Plato",
+        "Kant",
+        "Hume",
+        "Chalmers",
+        "Dennett",
+        "Hypatia",
+        "Aristotle",
+        "Arendt",
+        "Spinoza",
+        "Locke",
+        "Descartes",
+        "Weil",
+        "Wittgenstein",
+        "Confucius",
+        "Laozi",
+        "Nietzsche",
+        "Beauvoir",
+        "Aquinas",
+        "Russell",
+        "Diogenes",
+        "Seneca",
+        "Mill",
+        "Du Bois",
+        "Rawls",
+        "Sartre",
+        "Kierkegaard",
+        "Leibniz",
+        "Wollstonecraft",
+        "Popper",
+        "Rousseau",
+        "Camus",
+    ];
+    let mut used = std::collections::HashSet::new();
+    if active_schema {
+        let mut query = tx.prepare_cached(
+            "SELECT json_extract(s.record, '$.name') FROM agents a
+             JOIN sessions s ON a.id=s.id WHERE a.root_id=?1",
+        )?;
+        for name in query.query_map([root.to_string()], |row| row.get::<_, String>(0))? {
+            used.insert(name?.to_lowercase());
+        }
+    }
+    for index in 0..=used.len() {
+        let mut name = NAMES[index % NAMES.len()].to_owned();
+        if index >= NAMES.len() {
+            name.push_str(&format!(" {}", 1 + index / NAMES.len()));
+        }
+        if !used.contains(&name.to_lowercase()) {
+            return Ok(name);
+        }
+    }
+    unreachable!("more candidates than names")
+}
+
 fn spawn(
     tx: &rusqlite::Transaction<'_>,
     path: Option<&Path>,
@@ -851,11 +938,10 @@ fn spawn(
     now: TimestampMs,
 ) -> Result<AgentRecord> {
     let SpawnAdmission {
-        context,
         parent,
         parent_goal,
         depth,
-        model,
+        route,
         active_schema,
     } = check_spawn(tx, actor, policy, spec)?;
     let cwd = workspace(&parent, spec)?;
@@ -866,7 +952,11 @@ fn spawn(
             branch_id: spec.branch_id,
             parent_id: Some(parent.id),
             cwd,
-            name: spec.name.clone(),
+            name: if policy.automatic_name {
+                philosopher(tx, parent.root_id, active_schema)?
+            } else {
+                spec.name.clone()
+            },
             environment: parent.environment,
             tools: None,
         },
@@ -877,12 +967,7 @@ fn spawn(
     if !active_schema {
         schema::activate_agents(tx, path)?;
     }
-    chat_models::for_child(
-        tx,
-        spec.model.is_none().then_some(parent.id),
-        spec.id,
-        context.map(|(_, preference)| preference),
-    )?;
+    chat_models::for_child(tx, spec.id, &route.preferences)?;
     // A child working in its parent's directory also runs where the parent
     // does; a worktree child has a directory of its own.
     if matches!(
@@ -896,7 +981,7 @@ fn spawn(
         environment_binding::inherit_override(tx, path, spec.id, parent.id, cwd_override, now)?;
     }
     let agent = AgentRecord {
-        context: context.map(|(grant, _)| grant),
+        context: route.context,
         id: spec.id,
         parent_id: parent.id,
         root_id: parent.root_id,
@@ -904,7 +989,8 @@ fn spawn(
         parent_goal,
         depth,
         objective: spec.objective.clone(),
-        model,
+        model: route.model,
+        model_approval_required: route.approval_required,
         permissions: spec.permissions,
         workspace: spec.workspace.clone(),
         state: AgentState::Pending,
@@ -935,11 +1021,10 @@ fn spawn(
 }
 
 struct SpawnAdmission {
-    context: Option<(ContextGrant, Option<u64>)>,
     parent: Session,
     parent_goal: Option<GoalId>,
     depth: u16,
-    model: String,
+    route: child_model::SpawnModel,
     active_schema: bool,
 }
 
@@ -968,16 +1053,15 @@ fn check_spawn(
         require_parent_goal(tx, parent.id, goal)?;
     }
     let registered_parent = find_agent(tx, parent.id)?;
-    let (depth, inherited, model) = match registered_parent.as_ref() {
+    let (depth, inherited) = match registered_parent.as_ref() {
         Some(agent) => (
             agent
                 .depth
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Invalid("agent depth exhausted".into()))?,
             agent.permissions,
-            agent.model.as_str(),
         ),
-        None if parent.parent_id.is_none() => (1, AgentPermissions::FULL, policy.model.as_str()),
+        None if parent.parent_id.is_none() => (1, AgentPermissions::FULL),
         None => {
             return Err(StoreError::Invalid(
                 "delegation requires a registered parent or a root chat".into(),
@@ -1009,13 +1093,7 @@ fn check_spawn(
         ));
     }
     require_admission(tx, parent.id)?;
-    let model = spec.model.as_deref().unwrap_or(model);
-    validate_text(model, 1_024, "agent model")?;
-    if model != policy.model {
-        return Err(StoreError::Invalid(
-            "agent model must be served by this daemon".into(),
-        ));
-    }
+    let route = child_model::resolve(tx, policy, spec, registered_parent.as_ref())?;
     let active_schema = schema_available(tx)?;
     if active_schema && let Some(reason) = policy.child_limit(tx, parent.id, parent.root_id)? {
         return Err(StoreError::Busy(format!("Not started: {reason}.")));
@@ -1025,35 +1103,11 @@ fn check_spawn(
             "agent identity is already used by a session".into(),
         ));
     }
-    let inherited = if spec.model.is_none() && !policy.context_by_model.is_empty() {
-        chat_models::load(tx, parent.id)?.model
-    } else {
-        None
-    };
-    let grants = match inherited {
-        Some(id) => policy.context_by_model.get(&id),
-        None => policy.context_grants.as_ref(),
-    };
-    let context = match grants {
-        Some(table) => Some(table.resolve(spec.context.unwrap_or_default())?),
-        None if spec
-            .context
-            .is_none_or(|request| request == ContextRequest::Default) =>
-        {
-            None
-        }
-        None => {
-            return Err(StoreError::Invalid(
-                "this model has no child context choices".into(),
-            ));
-        }
-    };
     Ok(SpawnAdmission {
-        context,
         parent,
         parent_goal,
         depth,
-        model: model.to_owned(),
+        route,
         active_schema,
     })
 }

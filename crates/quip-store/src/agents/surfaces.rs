@@ -22,6 +22,7 @@ macro_rules! not_a_quiet_note {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MailView {
     pub engine_available: bool,
+    pub provider_wakes: bool,
     pub paused_root: PausedRootMail,
 }
 
@@ -29,8 +30,39 @@ impl MailView {
     /// A daemon with no executor starts no turns, so idle mail waits.
     pub const STOPPED: Self = Self {
         engine_available: false,
+        provider_wakes: false,
         paused_root: PausedRootMail::Hold,
     };
+
+    pub const fn running(paused_root: PausedRootMail) -> Self {
+        Self {
+            engine_available: true,
+            provider_wakes: true,
+            paused_root,
+        }
+    }
+
+    pub(super) fn admits(self, c: &Connection, id: SessionId) -> Result<bool> {
+        if self.engine_available || !self.provider_wakes {
+            return Ok(self.engine_available);
+        }
+        // No model selected means a local default. For new children the
+        // route is authoritative, even if a local id has a provider prefix.
+        // Root chats and older children have just the saved model id.
+        let preferences = chat_models::load(c, id)?;
+        let Some(provider) = preferences
+            .model
+            .as_deref()
+            .and_then(ExternalProviderId::of_model)
+        else {
+            return Ok(false);
+        };
+        Ok(match preferences.agent_route.as_deref() {
+            Some(AgentModelRoute::Local { .. }) => false,
+            Some(AgentModelRoute::External { provider_id, .. }) => *provider_id == provider,
+            None => true,
+        })
+    }
 }
 
 /// A page of one mailbox: mail after `after` and before `before`.
@@ -191,6 +223,27 @@ impl Store {
         }
         let jobs = jobs::running_jobs(c, Some(id))?;
         Ok(MailboxSummary {
+            // A one-turn reply leaves the assignment paused or finished.
+            // Show the live run first, even at the fan-out limit. A model
+            // switch likewise changes the chat, not the original assignment.
+            active_agents: page_records(
+                c,
+                "SELECT json_object(
+                    'agent_id', a.id, 'name', substr(json_extract(s.record, '$.name'), 1, 80),
+                    'model', substr(coalesce(json_extract(p.record, '$.model'),
+                                             json_extract(a.record, '$.model')), 1, 128),
+                    'state', coalesce(r.state, a.state), 'run_id', r.id,
+                    'started_at_ms', coalesce(json_extract(r.record, '$.attempt_started_at'),
+                                              json_extract(a.record, '$.updated_at')))
+                 FROM agents a JOIN sessions s ON s.id=a.id
+                 LEFT JOIN chat_model_preferences p ON p.session_id=a.id
+                 LEFT JOIN runs r ON r.session_id=a.id AND r.branch_id=a.branch_id
+                    AND r.state NOT IN ('completed','cancelled') AND r.state IN ('running','waiting')
+                 WHERE a.parent_id=?1 AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))
+                 ORDER BY r.id IS NULL, a.id LIMIT ?2",
+                params![id.to_string(), AgentSettings::MAX_FAN_OUT],
+            )?,
+            child_model_review: None,
             cursor,
             questions,
             open_questions: u32::try_from(owed.len()).unwrap_or(u32::MAX),
@@ -527,7 +580,7 @@ impl Unread {
         let hold = if live {
             None
         } else {
-            answers::hold_reason(c, id, view.engine_available, view.paused_root)?
+            answers::hold_reason(c, id, view.admits(c, id)?, view.paused_root)?
         };
         let external_hold = if live || hold.is_some() {
             None

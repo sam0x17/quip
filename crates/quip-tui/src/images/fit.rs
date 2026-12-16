@@ -11,12 +11,16 @@ use std::io::Cursor;
 pub(crate) const SOURCE_BYTES: usize = MAX_PIXELS as usize * 4;
 const TOO_LARGE: &str = "Image exceeds the safe decoding budget (40 megapixels).";
 
-pub(crate) fn prepare(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+pub(crate) fn prepare(bytes: Vec<u8>, room: usize) -> Result<Vec<u8>, String> {
+    let limit = room.min(MAX_UPLOAD_IMAGE_BYTES);
+    if limit == 0 {
+        return Err("No space left for this image. Remove an attachment first.".into());
+    }
     if bytes.len() > SOURCE_BYTES {
         return Err(TOO_LARGE.into());
     }
     let supported = image_media_type(&bytes).is_some();
-    if supported && bytes.len() <= MAX_UPLOAD_IMAGE_BYTES {
+    if supported && bytes.len() <= limit {
         return Ok(bytes);
     }
     let format = image::guess_format(&bytes).map_err(|_| "Unsupported clipboard image.")?;
@@ -46,7 +50,7 @@ pub(crate) fn prepare(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut pixels = DynamicImage::from_decoder(decoder).map_err(|_| "Cannot decode the image.")?;
     drop(bytes);
     pixels.apply_orientation(orientation);
-    encode(pixels, MAX_UPLOAD_IMAGE_BYTES)
+    encode(pixels, limit)
 }
 
 fn encode(mut pixels: DynamicImage, limit: usize) -> Result<Vec<u8>, String> {
@@ -85,9 +89,9 @@ mod tests {
             image::Rgb([(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8])
         });
         let source = DynamicImage::ImageRgb8(source);
-        let original = encode(source.clone(), 128 * 1024).unwrap();
-        assert_eq!(prepare(original.clone()).unwrap(), original);
-        let fitted = encode(source, 24 * 1024).unwrap();
+        let original = encode(source, 128 * 1024).unwrap();
+        assert_eq!(prepare(original.clone(), original.len()).unwrap(), original);
+        let fitted = prepare(original, 24 * 1024).unwrap();
         assert!(fitted.len() <= 24 * 1024);
         let (w, h) = image::load_from_memory(&fitted).unwrap().dimensions();
         assert!(w < 240 && w > 0 && w.abs_diff(h * 2) <= 2);
@@ -96,6 +100,6 @@ mod tests {
     fn oversized_corrupt_image_is_an_error() {
         let mut invalid = b"\x89PNG\r\n\x1a\n".to_vec();
         invalid.resize(MAX_UPLOAD_IMAGE_BYTES + 1, 0);
-        assert!(prepare(invalid).is_err());
+        assert!(prepare(invalid, usize::MAX).is_err());
     }
 }

@@ -4,10 +4,7 @@
 use super::*;
 use quip_store::{JobEnding, JobLimits, MailView, NewJob};
 
-const VIEW: MailView = MailView {
-    engine_available: true,
-    paused_root: PausedRootMail::Hold,
-};
+const VIEW: MailView = MailView::running(PausedRootMail::Hold);
 
 fn started_bash(fixture: &mut Fixture, lease: RunLease, call: &str) -> ToolInvocationId {
     let id = ToolInvocationId::new();

@@ -248,6 +248,10 @@ fn check_dump(dirs: &RuntimeDirs, chat: &Session, private: &Canary, kind: &str) 
         ("QUIP_CONFIG_HOME".into(), dirs.config.clone().into()),
         ("PWD".into(), cwd.into()),
     ]);
+    // Tool launches are distinguished from a shell the user ran directly.
+    if kind != "user" {
+        expected.insert("QUIP_TOOL_PROCESS".into(), "1".into());
+    }
     if kind == "mcp" {
         expected.insert("QUIP_MCP_SCOPE".into(), "chat".into());
     } else {

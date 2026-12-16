@@ -39,9 +39,11 @@ impl Supervisor {
     /// could start it, or when the next agent notice is due. Notices are
     /// sent whether or not a turn could start.
     pub fn agent_deadline(&self) -> Option<TimestampMs> {
+        // Only eligible recipients can arm this timer. Provider mail
+        // still wakes after its rate limit with the local engine stopped.
         let deferred = self
             .agent_wake_at
-            .filter(|_| self.engine_available() && !self.at_active_work_limit());
+            .filter(|_| !self.dispatch_closed() && !self.at_active_work_limit());
         match (deferred, self.agent_notice_at) {
             (Some(deferred), Some(notice)) => Some(deferred.min(notice)),
             (deferred, notice) => deferred.or(notice),
@@ -110,7 +112,7 @@ impl Supervisor {
             .await
             .map_err(runtime_error)?;
         self.stop_ineligible_children().await?;
-        if !self.engine_available() || self.dispatch_closed() {
+        if self.dispatch_closed() {
             return Ok(());
         }
         // The turns it would start wait until the settings read again.
@@ -119,16 +121,30 @@ impl Supervisor {
         }
         let mut after = None;
         loop {
-            let page = self
+            let view = self.mail_views().view();
+            let (next, page) = self
                 .journal
-                .call(move |store| store.agent_candidates(after, PAGE))
+                .call(move |store| {
+                    let mut page = store.agent_candidates(after, PAGE)?;
+                    // Advance past local-only pages without preparing a
+                    // workspace or touching any wait on a held chat.
+                    let next = page.last().copied();
+                    if !view.engine_available {
+                        let mut ready = Vec::new();
+                        for id in page {
+                            if store.agent_can_dispatch(id, view)? {
+                                ready.push(id);
+                            }
+                        }
+                        page = ready;
+                    }
+                    Ok((next, page))
+                })
                 .await
                 .map_err(runtime_error)?;
-            if page.is_empty() {
-                break;
-            }
+            let Some(next) = next else { break };
+            after = Some(next);
             for id in page {
-                after = Some(id);
                 if self.branch_summaries.owns_session(id) || self.wake_agent_goal(id).await? {
                     continue;
                 }
@@ -200,16 +216,17 @@ impl Supervisor {
                 // start a turn there starts one; other work waits.
                 let answers_only = self.workspace_busy(&prepared);
                 let model = self.coordination.model.clone();
-                let paused_root = self.coordination.settings().mail.paused_root;
+                let view = self.mail_views().view();
                 match self
                     .journal
                     .call(move |store| {
-                        let now = crate::now_ms();
-                        if answers_only {
-                            store.try_claim_answer_run(id, &model, paused_root, now)
-                        } else {
-                            store.try_claim_agent_turn_with(id, &model, paused_root, now)
-                        }
+                        store.try_claim_scheduled_turn(
+                            id,
+                            &model,
+                            view,
+                            answers_only,
+                            crate::now_ms(),
+                        )
                     })
                     .await
                 {
@@ -699,6 +716,15 @@ fn child_update(
     }
 }
 
+#[derive(Clone)]
+struct Report {
+    node: NodeId,
+    summary: String,
+}
+
+mod pages;
+pub(super) use pages::result_page;
+
 /// The longest summary a child result records, in characters.
 const SUMMARY_CHARS: usize = 8 * 1024;
 /// Branch nodes the result scan reads before it settles for the newest final
@@ -716,7 +742,7 @@ fn child_result(
     let summary = match store.latest_result_mail(child.id, child.assignment_event)? {
         Some(mail) => mail.body.chars().take(SUMMARY_CHARS).collect(),
         None => match work_report(store, child)? {
-            Some(report) => report,
+            Some(report) => report.summary,
             None => return Ok(None),
         },
     };
@@ -982,7 +1008,16 @@ fn note(reply: &mut FinalReply, payload: &NodePayload) {
 /// the branch's first node or beyond the scan counts as asked during work.
 /// Every other segment, including the first on the branch, is work. `None`
 /// when the branch does not end in a final response.
-fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<String>> {
+fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<Report>> {
+    // An answer borrows the branch without changing the completed
+    // assignment. Its current tail can be mail or a partial tool group.
+    // Start the report scan at the immutable head saved when it began.
+    let mut answer_head = match store.active_run(child.id)? {
+        Some(run) if child.result.is_some() => {
+            store.answer_run(run.id)?.and_then(|answer| answer.after)
+        }
+        _ => None,
+    };
     let mut scan = Scan::default();
     let mut before = None;
     let mut read = 0;
@@ -997,6 +1032,12 @@ fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<
             if read > RESULT_SCAN_NODES {
                 return Ok(scan.newest);
             }
+            if let Some(head) = answer_head {
+                if node.id != head {
+                    continue;
+                }
+                answer_head = None;
+            }
             let step = Segment::step(store, &node.payload, child)?;
             if let Some(report) = scan.read(node.id, step) {
                 return Ok(report);
@@ -1009,12 +1050,12 @@ fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<
 #[derive(Default)]
 struct Scan {
     /// The newest final response.
-    newest: Option<String>,
+    newest: Option<Report>,
     /// The segment being read and the final response that ends it.
-    current: Option<(String, Segment)>,
+    current: Option<(Report, Segment)>,
     /// Segments read so far that are work or may be, newest first, with the
     /// final responses that end them.
-    open: Vec<(String, Status)>,
+    open: Vec<(Report, Status)>,
 }
 
 /// What a finished segment turned out to be, short of a reply.
@@ -1027,10 +1068,14 @@ enum Status {
 
 impl Scan {
     /// Read the next node back. `Some` once the report is known.
-    fn read(&mut self, node: NodeId, step: Step) -> Option<Option<String>> {
+    fn read(&mut self, node: NodeId, step: Step) -> Option<Option<Report>> {
         let Some((_, segment)) = &mut self.current else {
             return match step {
                 Step::Final(text) => {
+                    let text = Report {
+                        node,
+                        summary: text,
+                    };
                     self.newest = Some(text.clone());
                     self.current = Some((text, Segment::default()));
                     None
@@ -1046,7 +1091,13 @@ impl Scan {
         };
         let (ending, segment) = self
             .current
-            .replace((text, Segment::default()))
+            .replace((
+                Report {
+                    node,
+                    summary: text,
+                },
+                Segment::default(),
+            ))
             .expect("a segment is being read");
         let status = segment.status();
         self.close(ending, &segment.nodes, status);
@@ -1058,7 +1109,7 @@ impl Scan {
 
     /// The branch's first node has been read. Its first segment is work, and
     /// a segment still waiting on a question asked before it counts as work.
-    fn finish(mut self) -> Option<String> {
+    fn finish(mut self) -> Option<Report> {
         let (ending, segment) = self.current.take()?;
         self.close(ending, &segment.nodes, Some(Status::Work));
         self.open.first().map(|(report, _)| report.clone())
@@ -1066,7 +1117,7 @@ impl Scan {
 
     /// Record a finished segment, `None` for a reply, and settle the later
     /// segments that wait on the questions it sent.
-    fn close(&mut self, ending: String, nodes: &[NodeId], status: Option<Status>) {
+    fn close(&mut self, ending: Report, nodes: &[NodeId], status: Option<Status>) {
         for (_, later) in &mut self.open {
             let Status::Pending(waits) = later else {
                 continue;

@@ -16,6 +16,7 @@ impl Store {
         Ok(Self {
             connection,
             path: None,
+            queue_blobs: None,
             process_exited: None,
             limits: Default::default(),
         })

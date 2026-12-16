@@ -63,6 +63,8 @@ async fn restart_reports_a_reused_pid_for_a_bound_workspace_and_never_signals_it
     let id = ToolInvocationId::new();
     let args = AgentSpawnArgs {
         context: None,
+        effort: None,
+        reason: None,
         name: None,
         objective: "create a branch".into(),
         model: None,

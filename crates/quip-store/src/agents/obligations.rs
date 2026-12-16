@@ -636,6 +636,7 @@ pub(super) fn capture(
         .map_err(|_| StoreError::Corrupt("invalid mail correlation".into()))?;
     let mut context = AgentMailContext::new(id, correlation, AgentMailOrigin::Agent);
     context.captured = true;
+    context.captured_node = Some(reply.node);
     if let Some(record) = answer_record(c, run)? {
         context.sent_from = Some(SentFrom {
             answer_run: run,

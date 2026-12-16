@@ -13,6 +13,7 @@ mod shell;
 mod shell_guard;
 use quip_types::spawning;
 mod spool;
+mod tool_process;
 
 pub(crate) use common::*;
 pub use files::{real_path, write_target};
@@ -22,6 +23,7 @@ pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult}
 pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob};
 pub use shell_guard::run_shell_guard;
 pub use spool::{JOB_SPOOL_COMMAND, Spool, SpooledOutput, run_job_spool};
+pub use tool_process::{is_tool_process, track_tool_job};
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};

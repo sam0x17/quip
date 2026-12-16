@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("chat_tools.sql"),
     include_str!("system_blobs.sql"),
     include_str!("goal_inputs.sql"),
+    include_str!("queued_bodies.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -55,6 +56,7 @@ pub(super) const CHAT_TOOLS_SCHEMA_VERSION: u32 = 18;
 /// reference.
 pub(super) const SYSTEM_BLOBS_SCHEMA_VERSION: u32 = 19;
 pub(super) const GOAL_INPUTS_SCHEMA_VERSION: u32 = 20;
+pub(super) const QUEUED_BODIES_SCHEMA_VERSION: u32 = 21;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -271,8 +273,16 @@ impl<'a> Steps<'a> {
         )
     }
 
-    pub(super) fn input_queue(self, goal: bool) -> Result<()> {
-        if goal {
+    pub(super) fn input_queue(self, goal: bool, stored: bool) -> Result<()> {
+        if stored {
+            apply_steps(
+                self.tx,
+                self.path,
+                validate(self.tx, SCHEMA_VERSION)?,
+                QUEUED_BODIES_SCHEMA_VERSION,
+                MIGRATIONS,
+            )
+        } else if goal {
             activate_goal_inputs(self.tx, self.path)
         } else {
             activate_input_queue(self.tx, self.path)
@@ -596,6 +606,7 @@ mod tests {
         let legacy_count = (USER_SHELL_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, None, &MIGRATIONS[..legacy_count]).unwrap();
         let mut store = Store {
+            queue_blobs: None,
             process_exited: None,
             connection,
             path: None,
@@ -682,6 +693,7 @@ mod tests {
             LEGACY_RECONVERSION_SCHEMA_VERSION
         );
         let mut store = Store {
+            queue_blobs: None,
             process_exited: None,
             connection,
             path: Some(path.clone()),
@@ -808,6 +820,7 @@ mod tests {
             initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released])
                 .unwrap();
             let mut store = Store {
+                queue_blobs: None,
                 process_exited: None,
                 connection,
                 path: Some(path.clone()),
@@ -862,6 +875,7 @@ mod tests {
                 .unwrap();
             if agents {
                 let agent = AgentRecord {
+                    model_approval_required: false,
                     context: None,
                     id: child.id,
                     parent_id: root.id,
@@ -995,6 +1009,7 @@ mod tests {
         let released = (AGENT_COMMS_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            queue_blobs: None,
             process_exited: None,
             connection,
             path: Some(path.clone()),
@@ -1024,6 +1039,7 @@ mod tests {
         let root = create(None);
         let child = create(Some(root.id));
         let agent = AgentRecord {
+            model_approval_required: false,
             context: None,
             id: child.id,
             parent_id: root.id,
@@ -1151,6 +1167,7 @@ mod tests {
         let released = (INTERCHANGE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            queue_blobs: None,
             process_exited: None,
             connection,
             path: Some(path.clone()),
@@ -1215,6 +1232,7 @@ mod tests {
         };
         let agent = |store: &mut Store, child: &Session, reason: Option<&str>| {
             let record = AgentRecord {
+                model_approval_required: false,
                 context: None,
                 id: child.id,
                 parent_id: child.parent_id.unwrap(),
@@ -1309,6 +1327,7 @@ mod tests {
         let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            queue_blobs: None,
             process_exited: None,
             connection,
             path: Some(path.clone()),
@@ -1494,6 +1513,7 @@ mod tests {
         let released = (LEGACY_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
+            queue_blobs: None,
             process_exited: None,
             connection,
             path: Some(path),
@@ -1536,6 +1556,30 @@ mod tests {
             .filter(|name| name.to_string_lossy().contains(".pre-v"))
             .collect();
         assert!(backups.is_empty(), "{backups:?}");
+    }
+
+    #[test]
+    fn queued_bodies_back_up_the_previous_release_before_fencing_its_readers() {
+        let earlier = GOAL_INPUTS_SCHEMA_VERSION;
+        let released = Released::at(earlier);
+        let mut store = Store::open(&released.path).unwrap();
+        assert!(released.backups().is_empty());
+        let tx = store.connection.transaction().unwrap();
+        Steps::new(&tx, Some(&released.path))
+            .input_queue(false, true)
+            .unwrap();
+        tx.commit().unwrap();
+        let backups = released.backups();
+        assert_eq!(backups.len(), 1);
+        let backup = read_only(&released.directory.path().join(&backups[0])).unwrap();
+        assert_eq!(validate(&backup, earlier).unwrap(), earlier);
+        assert!(matches!(
+            validate(&store.connection, earlier),
+            Err(StoreError::UnsupportedSchema {
+                found: QUEUED_BODIES_SCHEMA_VERSION,
+                ..
+            })
+        ));
     }
 
     #[test]

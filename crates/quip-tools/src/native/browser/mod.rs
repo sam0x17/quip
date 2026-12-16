@@ -12,7 +12,7 @@ use std::{
     collections::HashSet,
     future::Future,
     io,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -228,7 +228,7 @@ impl Connection {
             .prefix("quip-lightpanda-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let child = super::spawning::exclusive(|| {
+        let mut process = OwnedProcess::start_tool(
             Command::new(executable)
                 .args([
                     "mcp",
@@ -247,11 +247,8 @@ impl Connection {
                 .env("LIGHTPANDA_DISABLE_CORE_DUMP", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-        })?;
-        let mut process = OwnedProcess::new(child)?;
+                .stderr(Stdio::null()),
+        )?;
         let (stdin, stdout) = process.take_pipes()?;
         let mut rpc = StdioRpc::new(stdin, BufReader::new(stdout));
         let hello: InitializeResult = rpc

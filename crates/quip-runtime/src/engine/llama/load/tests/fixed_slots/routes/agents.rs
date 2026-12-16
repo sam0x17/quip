@@ -111,6 +111,8 @@ async fn spawn_sibling(client: &mut Client, parent: SessionId) -> Box<AgentRecor
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             name: None,
             model: None,
             permissions: None,

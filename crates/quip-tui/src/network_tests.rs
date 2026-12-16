@@ -130,8 +130,8 @@ async fn template_queue_retries_frozen_expansion_and_restores_original_draft_on_
             let retry = read_request(&mut stream).await;
             assert!(matches!(&retry.action, ClientAction::Execute(command) if command == &first));
             let Command::QueueInput { input, .. } = &first.command else { panic!("expected queued input") };
-            assert_eq!(input.text, restored);
-            assert_eq!(input.expanded, Some(format!("{prefix}{body}")));
+            assert_eq!(input.text.complete(), Some(restored.as_str()));
+            assert_eq!(input.expanded, Some(format!("{prefix}{body}").into()));
             assert_eq!(input.attachments, [item]);
             assert_eq!(input.kind, QueuedInputKind::FollowUp);
             reply_result(&mut stream, &retry, Err(ProtocolError::new(ErrorCode::Conflict, "branch changed"))).await;
@@ -233,7 +233,7 @@ async fn a_goal_between_attempts_refreshes_its_empty_queue_after_a_retried_follo
             };
             assert_eq!(*recipient, goal_id);
             assert_eq!(input.kind, QueuedInputKind::FollowUp);
-            assert_eq!(input.text, text);
+            assert_eq!(input.text.complete(), Some(text));
             drop(stream);
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
             for attempt in 1..=2 {
@@ -5331,7 +5331,12 @@ fn queued(sent: Option<ClientAction>) -> (String, Option<String>) {
     let Command::QueueInput { input, .. } = request.command else {
         panic!("expected queued input");
     };
-    (input.text, input.expanded)
+    (
+        input.text.complete().unwrap().to_owned(),
+        input
+            .expanded
+            .map(|body| body.complete().unwrap().to_owned()),
+    )
 }
 
 #[tokio::test]
@@ -6295,6 +6300,7 @@ async fn chat_jobs_list_and_stop_only_running_commands_in_the_attached_session()
 fn child_record(parent: SessionId, state: AgentState) -> AgentRecord {
     AgentRecord {
         context: None,
+        model_approval_required: false,
         id: SessionId::new(),
         parent_id: parent,
         root_id: parent,

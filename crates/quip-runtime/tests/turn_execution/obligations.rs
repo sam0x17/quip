@@ -291,7 +291,7 @@ async fn settlement_cycle_notifies_the_owner_then_escalates() {
     assert!(!from_child(&body));
     let text = texts(&body);
     assert!(
-        text.contains("Agent has not answered question") && text.contains("after two notices"),
+        text.contains("Socrates has not answered question") && text.contains("after two notices"),
         "{text}"
     );
     let told = newest_mail(&mut client, root.id).await;
@@ -670,9 +670,9 @@ async fn reply_capture_answers_with_the_final_text() {
         text.contains(&format!(
             "answer {} from {}, replying to {}, captured from {}'s final message",
             &answer.item.mail.id.to_string()[28..],
-            "Agent (your child agent)",
+            "Socrates (your child agent)",
             &question.to_string()[28..],
-            "Agent"
+            "Socrates"
         )),
         "{text}"
     );
@@ -700,7 +700,20 @@ async fn reply_capture_answers_with_the_final_text() {
 async fn finished_child_answers(prose: &str) -> AgentInboxItem {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    // Leave room for both the incoming mail and the extra agent_result
+    // requests so a handoff summary does not replace the result under test.
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        262_144,
+        4096,
+    )
+    .unwrap();
+    config.max_active_runs = 64;
+    config.inference_slots = 4;
+    config.mail_limits.spacing_ms = 0;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let root = fixture.session(&mut client).await;
     let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
     let (mut call, _) = request(&listener).await;
@@ -724,16 +737,131 @@ async fn finished_child_answers(prose: &str) -> AgentInboxItem {
         RunState::Completed
     );
     say(&mut child_call, prose).await;
-    let (call, body) = request(&listener).await;
+    let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     let answer = newest_mail(&mut client, root.id).await;
     assert_eq!(answer.item.mail.reply_to, Some(question));
     assert!(answer.context.as_ref().unwrap().captured);
+    if prose.len() < 32 * 1024 {
+        reply(
+            &mut call,
+            &tool(
+                "latest",
+                "agent_result",
+                json!({"agent_id":child.id,"latest_answer":true}),
+            ),
+        )
+        .await;
+        let (mut ask, body) = request(&listener).await;
+        let result: Value =
+            serde_json::from_str(&super::super::child_permissions::last_result(&body)).unwrap();
+        assert!(prose.starts_with(result["latest_answer"].as_str().unwrap()));
+        assert!(result["next_offset"].is_number());
+        reply(
+            &mut ask,
+            &tool("original", "agent_result", json!({"agent_id":child.id})),
+        )
+        .await;
+        let (last, body) = request(&listener).await;
+        let result: Value =
+            serde_json::from_str(&super::super::child_permissions::last_result(&body)).unwrap();
+        assert_eq!(result[3]["summary"], RESULT);
+        call = last;
+    }
     // A long answer may make the root compact its context before it replies.
     drop(client);
     daemon.stop().await;
     drop(call);
     answer
+}
+
+/// Long work reports can be read to the last byte, without repeating
+/// tool calls, looking up transcript paths or reading an unrelated answer.
+#[tokio::test]
+async fn recover_a_long_child_report_in_pages() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(wide_config(&endpoint))).await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Give a long report.").await;
+    let (mut call, _) = request(&listener).await;
+    let ServerResult::MailboxSummary(active) = ask(
+        &mut client,
+        ClientAction::GetMailboxSummary {
+            session_id: root.id,
+        },
+    )
+    .await
+    else {
+        panic!("mailbox")
+    };
+    let [row] = active.active_agents.as_slice() else {
+        panic!("expected one child")
+    };
+    assert_eq!(row.agent_id, child.id);
+    assert_eq!(row.name, "Socrates");
+    assert_eq!(row.state, AgentState::Running);
+    assert!(row.run_id.is_some() && row.started_at_ms > 0);
+    let report = format!("{}🦀 last finding", "Finding. ".repeat(1560));
+    say(&mut call, &report).await;
+    let (mut call, _) = request(&listener).await;
+    let child = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert!(
+        !child
+            .result
+            .as_ref()
+            .unwrap()
+            .summary
+            .contains("last finding")
+    );
+    reply(
+        &mut call,
+        &tool("first", "agent_result", json!({"agent_id":child.id})),
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    let first: Value =
+        serde_json::from_str(&super::super::child_permissions::last_result(&body)).unwrap();
+    let source = first[3]["source"].as_str().unwrap();
+    let offset = first[3]["next_offset"].as_u64().unwrap();
+    reply(
+        &mut call,
+        &tool(
+            "stale",
+            "agent_result",
+            json!({"agent_id":child.id,"source":"wrong","offset":offset}),
+        ),
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(super::super::child_permissions::last_result(&body).contains("current agent_result"));
+    // Keep the answer open between pages. Its incoming mail has advanced
+    // the branch head but must leave the settled report's cursor valid.
+    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
+    let (answer, _) = turns.next().unwrap();
+    let (mut call, _) = turns.next().unwrap();
+    reply(
+        &mut call,
+        &tool(
+            "rest",
+            "agent_result",
+            json!({"agent_id":child.id,"source":source,"offset":offset}),
+        ),
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    let last: Value =
+        serde_json::from_str(&super::super::child_permissions::last_result(&body)).unwrap();
+    assert_eq!(
+        first[3]["summary"].as_str().unwrap().to_owned() + last[3]["summary"].as_str().unwrap(),
+        report
+    );
+    assert!(last[3].get("next_offset").is_none());
+    say(&mut call, "Read to the end.").await;
+    daemon.stop().await;
+    drop(answer);
 }
 
 /// A long prose answer, which the journal keeps as a blob, is sent whole,
@@ -762,7 +890,7 @@ async fn reply_capture_marks_an_answer_it_cut() {
     assert_eq!(
         marker,
         format!(
-            "[Quip cut this answer after {} of its {} bytes, the most one message carries. Ask Agent for the rest.]",
+            "[Quip cut this answer after {} of its {} bytes, the most one message carries. Ask Socrates for the rest.]",
             kept.len(),
             prose.len()
         )

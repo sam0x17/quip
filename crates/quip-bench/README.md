@@ -188,8 +188,9 @@ communication steps. It then clears the chat's directory override, which
 takes the environment binding step that only a refresh or an override takes
 and binds the chat to the directory it records. Tool flags and a system
 section stored as a blob activate the next two steps. Before archiving the
-chat, the builder creates a goal, queues and retrieves one message and
-cancels the goal. This activates input ownership. Archiving cancels the
+chat, the builder creates a goal, queues and retrieves a message stored
+in a blob and cancels the goal. This activates input ownership and
+support for stored bodies. Archiving cancels the
 child before any turn. A later step that none of these commands
 activates fails the build until `activate_schema` covers it.
 `manifest.journal_user_version` records the step. In a release build on an

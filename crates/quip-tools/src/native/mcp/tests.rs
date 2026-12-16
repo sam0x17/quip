@@ -71,6 +71,7 @@ fn tool_context() -> ToolContext {
 async fn stdio_tracks_notifications_results_and_policy() {
     let root = tempfile::tempdir().unwrap();
     let fixture = r#"
+test "$QUIP_TOOL_PROCESS" = 1 || exit 1
 test "$QUIP_FIXTURE_ENV" = "value with spaces" || exit 1
 test "$1" = "argument with spaces" || exit 1
 printf '%s\n' "$$" > pid
@@ -130,6 +131,8 @@ done
     let defs = session.definitions(&token).await.unwrap();
     assert_eq!(defs.len(), 2);
     assert_eq!(defs[0].name, "mcp__fixture__echo");
+    let pid = std::fs::read_to_string(root.path().join("pid")).unwrap();
+    assert!(crate::is_tool_process(Some(pid.trim().parse().unwrap())));
     // Discovery order is the server's; the offered list is in model-name order.
     assert_eq!(
         session.offered_tools().collect::<Vec<_>>(),

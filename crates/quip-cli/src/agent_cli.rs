@@ -20,8 +20,15 @@ enum AgentAction {
         objective: String,
         #[arg(long)]
         name: Option<String>,
+        /// Child model ID or alias. Omit to inherit the acting chat's model.
         #[arg(long)]
         model: Option<String>,
+        /// Reasoning level for the child. Use max for the model's highest level.
+        #[arg(long)]
+        effort: Option<String>,
+        /// Briefly explain the choice of model or effort.
+        #[arg(long)]
+        reason: Option<String>,
         /// Child window (default, full, or a decimal token count).
         #[arg(long)]
         context: Option<ContextRequest>,
@@ -218,21 +225,26 @@ pub(crate) async fn run(paths: RuntimePaths, args: AgentArgs) -> Result<()> {
             objective,
             name,
             model,
+            effort,
+            reason,
             context,
             workspace,
             permissions,
             request,
-        } => (
-            AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+        } => {
+            validate_agent_model_options(effort.as_deref(), reason.as_deref())?;
+            let args = AgentSpawnArgs {
                 context,
+                effort,
+                reason,
                 objective,
                 name,
                 model,
                 workspace: workspace.map(Into::into),
                 permissions,
-            })),
-            request,
-        ),
+            };
+            (AgentUserCommand::Spawn(Box::new(args)), request)
+        }
         AgentAction::List { after, page } => {
             let ServerResult::Agents(agents) = read(
                 &paths,
@@ -586,6 +598,33 @@ mod tests {
             parse(&["--workspace", "research"]),
             Some(AgentWorkspaceChoice::Research)
         );
+    }
+
+    #[test]
+    fn agent_spawn_keeps_max_effort_independent_of_the_context_window() {
+        let AgentAction::Spawn {
+            model,
+            effort,
+            reason,
+            context,
+            ..
+        } = parse_agent_command(&[
+            "spawn",
+            "Review the plan",
+            "--model",
+            "fable",
+            "--effort",
+            "max",
+            "--reason",
+            "A second opinion",
+        ])
+        else {
+            panic!("expected spawn");
+        };
+        assert_eq!(model.as_deref(), Some("fable"));
+        assert_eq!(effort.as_deref(), Some("max"));
+        assert_eq!(reason.as_deref(), Some("A second opinion"));
+        assert_eq!(context, None);
     }
 
     #[test]

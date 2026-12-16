@@ -1185,6 +1185,7 @@ async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
         .unwrap();
     let identity = job.identity().clone();
     assert_ne!(identity.process_group, Some(identity.pid));
+    assert!(quip_tools::is_tool_process(Some(identity.pid as i32)));
     let release = Cancellation::new();
     let watched = tokio::spawn(job.finish(Cancellation::new(), release.clone()));
     release.cancel();
@@ -1278,6 +1279,7 @@ async fn a_long_call_detaches_and_its_job_reports_the_exit() {
 
     let job = jobs.take();
     assert_eq!(job.identity().pid, pid);
+    assert!(quip_tools::is_tool_process(Some(pid as i32)));
     assert_eq!(job.command(), command);
     assert_eq!(job.timeout(), None);
     assert_eq!(job.remaining(), None);
@@ -1389,4 +1391,48 @@ async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
         rustix::process::WaitIdOptions::EXITED,
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn only_model_commands_are_marked_and_registered_before_the_gate_opens() {
+    struct Check(bool);
+    impl ProcessObserver for Check {
+        fn spawned(&self, process: ProcessIdentity) -> ObserverFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(
+                    quip_tools::is_tool_process(Some(process.pid as i32)),
+                    self.0
+                );
+                Ok(())
+            })
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let command = r#"printf '%s' "${QUIP_TOOL_PROCESS-unset}""#;
+    fixture.context.process_observer = Arc::new(Check(false));
+    let user = fixture
+        .tools
+        .user_shell(command.into(), &fixture.context, Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(text(&user), "unset");
+
+    fixture.context.process_observer = Arc::new(Check(true));
+    fixture
+        .context
+        .environment
+        .push(("QUIP_TOOL_PROCESS".into(), "forged".into()));
+    for tools in [NativeTools::new(), NativeTools::new().with_shell_guard()] {
+        let result = tools
+            .execute(
+                "bash",
+                json!({"command": command}),
+                &fixture.context,
+                Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&result), "1");
+    }
 }

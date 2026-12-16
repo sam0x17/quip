@@ -302,7 +302,7 @@ async fn queued_draft_reuses_frozen_body_and_blobs_and_retries_the_exact_turn() 
                 id: draft.input_id,
                 kind: QueuedInputKind::Steering,
                 text: original.into(),
-                expanded: frozen.map(str::to_owned),
+                expanded: frozen.map(Into::into),
                 attachments: vec![item.clone()],
             };
             reply(&mut stream, &read, ServerResult::QueuedDraft(Some(saved))).await;

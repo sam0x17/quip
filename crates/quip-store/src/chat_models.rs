@@ -77,37 +77,14 @@ pub(super) fn copy(c: &Connection, source: SessionId, target: SessionId) -> Resu
     Ok(())
 }
 
-/// Initialize the child in its registration transaction. A child naming
-/// the daemon model inherits no selection. A grant overrides only the
-/// local ceiling, including clearing a parent pin for automatic sizing.
+/// Initialize a child's selected route in its registration transaction.
 pub(super) fn for_child(
     c: &Connection,
-    inherit: Option<SessionId>,
     child: SessionId,
-    grant: Option<Option<u64>>,
+    preferences: &ChatModelPreferences,
 ) -> Result<()> {
-    let parent = inherit
-        .map(|id| load(c, id))
-        .transpose()?
-        .unwrap_or_default();
-    let context_by_model = parent
-        .model
-        .as_ref()
-        .and_then(|model| Some((model.clone(), *parent.context_by_model.get(model)?)))
-        .into_iter()
-        .collect();
-    let preferences = ChatModelPreferences {
-        revision: 0,
-        model: parent.model,
-        thinking: parent.thinking,
-        context_tokens: grant.unwrap_or(parent.context_tokens),
-        scoped_models: Vec::new(),
-        scoped_thinking: Default::default(),
-        effort: parent.effort,
-        context_by_model,
-    };
-    if preferences != ChatModelPreferences::default() {
-        write(c, child, &preferences)?;
+    if *preferences != ChatModelPreferences::default() {
+        write(c, child, preferences)?;
     }
     Ok(())
 }

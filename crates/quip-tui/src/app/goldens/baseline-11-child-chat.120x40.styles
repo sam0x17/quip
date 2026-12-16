@@ -33,6 +33,7 @@ cursor hidden
 15 6..15 fg=#e45be2 bg=#1b3119
 15 15..120 bg=#1b3119
 16 0..120 bg=#1b3119
+34 0..120 fg=#7f7f7f
 35 0..120 fg=#d51dd4
 36 0..1 reversed
 37 0..120 fg=#d51dd4

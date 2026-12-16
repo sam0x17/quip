@@ -4,10 +4,7 @@
 use super::*;
 use quip_store::{InboxQuery, MailView};
 
-const ENGINE: MailView = MailView {
-    engine_available: true,
-    paused_root: PausedRootMail::Hold,
-};
+const ENGINE: MailView = MailView::running(PausedRootMail::Hold);
 
 /// A running child and its executor's actor.
 fn running_child(fixture: &mut Fixture) -> (AgentRecord, AgentActor) {
@@ -475,10 +472,7 @@ fn a_root_stopped_during_a_command_holds_mail_until_it_is_reconciled() {
         )]
     );
     // With one-turn answers on, the paused root answers instead of holding.
-    let one_turn = MailView {
-        engine_available: true,
-        paused_root: PausedRootMail::OneTurn,
-    };
+    let one_turn = MailView::running(PausedRootMail::OneTurn);
     assert_eq!(
         fixture
             .store

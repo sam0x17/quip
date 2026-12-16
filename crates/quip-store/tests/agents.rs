@@ -7,6 +7,8 @@ use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::
 
 #[path = "agents/answers.rs"]
 mod answers;
+#[path = "agents/child_model.rs"]
+mod child_model;
 #[path = "agents/comms.rs"]
 mod comms;
 #[path = "agents/context.rs"]
@@ -135,6 +137,8 @@ fn child_request(parent: SessionId) -> AgentRequest {
     AgentRequest {
         id: CommandId::new(),
         command: AgentCommand::Spawn(Box::new(SpawnAgent {
+            effort: None,
+            reason: None,
             context: None,
             id: SessionId::new(),
             parent_id: parent,
@@ -299,6 +303,7 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
             ChatModelPreferences {
                 revision: 0,
                 model: Some(opus.into()),
+                agent_route: None,
                 thinking: Some(ReasoningLevel::Low),
                 context_tokens: Some(32_768),
                 scoped_models: vec![opus.into(), "fixture-qwen".into()],
@@ -317,6 +322,7 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
     let inherited = ChatModelPreferences {
         revision: 0,
         model: Some(opus.into()),
+        agent_route: None,
         thinking: Some(ReasoningLevel::Low),
         context_tokens: Some(32_768),
         scoped_models: Vec::new(),
@@ -328,7 +334,7 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
         fixture.store.chat_model_preferences(child.id).unwrap(),
         inherited
     );
-    // The scheduler's claim check still reads the daemon's model (CM 3.5).
+    // Legacy callers have no resolved catalog. Their records retain the daemon alias.
     assert_eq!(child.model, fixture.policy.model);
     // A grandchild inherits through its parent, and a replayed spawn writes
     // nothing new.
@@ -337,18 +343,19 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
         fixture.store.chat_model_preferences(grandchild.id).unwrap(),
         inherited
     );
-    // A child that names the daemon's model runs on it.
+    // Naming the daemon model would switch providers here. A caller
+    // without a resolved selection cannot authorize this change.
     let mut named = child_request(fixture.root);
     let AgentCommand::Spawn(spec) = &mut named.command else {
         unreachable!()
     };
     spec.model = Some(fixture.policy.model.clone());
     let named_id = spec.id;
-    fixture.operation(AgentActor::User, &named).unwrap();
-    assert_eq!(
-        fixture.store.chat_model_preferences(named_id).unwrap(),
-        ChatModelPreferences::default()
-    );
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &named),
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(fixture.store.get_session(named_id).is_err());
     // The parent's later change does not move a running child.
     let parent = fixture.store.chat_model_preferences(fixture.root).unwrap();
     fixture
@@ -488,6 +495,8 @@ fn restart_recovers_a_spawn_that_named_only_some_permissions() {
                 &AgentRequest {
                     id: CommandId(id.0),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        effort: None,
+                        reason: None,
                         context: None,
                         id: SessionId(id.0),
                         parent_id: root,
@@ -1625,6 +1634,8 @@ fn restart_recovers_committed_coordinated_calls_without_redispatch() {
             &AgentRequest {
                 id: CommandId(spawn.0),
                 command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    effort: None,
+                    reason: None,
                     context: None,
                     id: child,
                     parent_id: root,
@@ -1794,6 +1805,8 @@ fn restart_requires_a_matching_executor_and_intent_even_when_the_receipt_id_matc
             &AgentRequest {
                 id: CommandId(spawn.0),
                 command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                    effort: None,
+                    reason: None,
                     context: None,
                     id: SessionId(spawn.0),
                     parent_id: root,

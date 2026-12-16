@@ -191,6 +191,61 @@ impl UserPrompt {
         Ok(format!("{prefix}{expanded}"))
     }
 
+    /// Freeze both forms separately so an edit recovers the invocation and
+    /// delivery never runs a changed template. Upload before queueing.
+    pub fn prepare_queued(
+        &self,
+        kind: QueuedInputKind,
+        expanded: Option<&str>,
+    ) -> Result<(QueuedInput, Vec<PromptUpload>)> {
+        self.validate_limits()?;
+        let mut uploads: Vec<_> = self
+            .attachments
+            .iter()
+            .filter_map(|file| {
+                Some(PromptUpload {
+                    reference: file.item.source.clone(),
+                    bytes: Arc::clone(file.bytes.as_ref()?),
+                })
+            })
+            .collect();
+        let mut body = |text: &str| -> Result<QueuedBody> {
+            if text.len() > MAX_STORED_TEXT_BYTES {
+                return Err(RuntimeError::State(
+                    "queued text exceeds the input limit".into(),
+                ));
+            }
+            // Reserve room in the ordinary 1 MiB queue record for both
+            // forms, escaped labels and metadata. Bound serialization too.
+            if text.len() <= 256 * 1024 && serde_json::to_vec(text)?.len() <= 256 * 1024 {
+                return Ok(text.into());
+            }
+            let source = reference(text.as_bytes(), "text/plain");
+            if !uploads.iter().any(|upload| upload.reference == source) {
+                uploads.push(PromptUpload {
+                    reference: source.clone(),
+                    bytes: Arc::from(text.as_bytes()),
+                });
+            }
+            Ok(QueuedBody::Stored {
+                source: Box::new(source),
+                preview: QueuedBody::preview(text),
+            })
+        };
+        let input = QueuedInput {
+            id: NodeId::new(),
+            kind,
+            text: body(&self.text)?,
+            expanded: expanded.map(body).transpose()?,
+            attachments: self
+                .attachments
+                .iter()
+                .map(|file| file.item.clone())
+                .collect(),
+        };
+        Ok((input, uploads))
+    }
+
     pub fn prepare(&self) -> Result<(Message, Vec<PromptUpload>)> {
         self.prepare_with_text(None)
     }
@@ -293,5 +348,34 @@ mod tests {
             .collect();
         let prompt = UserPrompt::new("inspect".into(), attachments);
         assert!(prompt.prepare().is_err());
+    }
+}
+
+#[cfg(test)]
+mod queued_text_tests {
+    use super::*;
+
+    #[test]
+    fn old_inline_queue_json_stays_identical_and_large_bodies_are_uploaded_once() {
+        let (small, uploads) = UserPrompt::from("hello")
+            .prepare_queued(QueuedInputKind::Steering, None)
+            .unwrap();
+        assert!(uploads.is_empty());
+        let previous = serde_json::json!({"id":small.id,"kind":small.kind,"text":"hello"});
+        assert_eq!(serde_json::to_value(&small).unwrap(), previous);
+        assert_eq!(
+            serde_json::from_value::<QueuedInput>(previous).unwrap(),
+            small
+        );
+        let escaped = "\u{0001}".repeat(200_000);
+        let prompt = UserPrompt::from(escaped.as_str());
+        let (large, uploads) = prompt
+            .prepare_queued(QueuedInputKind::Steering, Some(&escaped))
+            .unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(large.text.byte_length(), escaped.len() as u64);
+        assert!(large.text.complete().is_none());
+        assert_eq!(large.expanded.as_ref(), Some(&large.text));
+        assert!(serde_json::to_vec(&large).unwrap().len() < 4096);
     }
 }

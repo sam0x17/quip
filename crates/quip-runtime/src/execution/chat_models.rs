@@ -1,3 +1,5 @@
+pub(super) mod choice;
+
 use super::external::{
     CLAUDE_PREFIX, ChatEnvironment, ClaudeModel, ClaudeResolution, ExternalProviders,
     codex::{CODEX_PREFIX, CodexModel, CodexResolution},
@@ -1744,13 +1746,17 @@ impl ChatInference {
     ) -> std::result::Result<(), ProtocolError> {
         match change {
             ChatModelChange::Model(id) => {
-                if !view.contains(&id) {
+                let Some(model) = view.models.iter().find(|model| model.id == id) else {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
                         "model is unavailable on this inference backend",
                     ));
                 };
-                if !level && let Some(model) = view.models.iter().find(|model| model.id == id) {
+                // Only an explicit selection changes a child's destination.
+                if let Some(route) = &mut preferences.agent_route {
+                    **route = AgentModelRoute::from(model);
+                }
+                if !level {
                     preferences.thinking =
                         self.level_after_switch(view, preferences.thinking, model);
                 }
@@ -1901,6 +1907,19 @@ impl InferenceRouter for ChatInference {
             };
             // A local row never waits for a provider, whatever its id.
             let local = view.is_local(model);
+            // A local id can become a provider id after a settings change.
+            // Do not consult that provider's login for a local agent.
+            if !local
+                && matches!(
+                    preferences.agent_route.as_deref(),
+                    Some(AgentModelRoute::Local { .. })
+                )
+            {
+                return Ok(Routing::Blocked(
+                    "The agent's local model is unavailable. Check /model before continuing."
+                        .into(),
+                ));
+            }
             if model.starts_with(CODEX_PREFIX) && !local {
                 self.prepare().await;
                 view = self.view();
@@ -1916,6 +1935,9 @@ impl InferenceRouter for ChatInference {
                 return Ok(Routing::Blocked(reason));
             }
             let (model, reasoning) = self.selection(&view, &preferences);
+            if let Some(why) = choice::child_route_error(&preferences, model) {
+                return Ok(Routing::Blocked(why.into()));
+            }
             // A restart can drop a worker whose weights no longer verify.
             // Keep routing and the removal claim on the same model for the
             // whole turn, even across tool calls and private summaries.
@@ -2513,7 +2535,7 @@ mod tests {
     }
 
     /// Models with different levels, which one external endpoint cannot have.
-    fn inference(models: Vec<ChatModel>) -> ChatInference {
+    pub(super) fn inference(models: Vec<ChatModel>) -> ChatInference {
         let config = ExecutionConfig::qwen(
             "http://127.0.0.1:1/v1/chat/completions",
             "fixture",
@@ -3189,7 +3211,7 @@ mod tests {
 
     /// A journal over an in-memory store with one chat, which `route`
     /// reads its preferences from.
-    async fn journal_with_chat() -> (JournalHandle, SessionId) {
+    pub(super) async fn journal_with_chat() -> (JournalHandle, SessionId) {
         let (sender, mut jobs) = tokio::sync::mpsc::channel::<crate::journal::Job>(8);
         std::thread::spawn(move || {
             let mut store = quip_store::Store::in_memory().unwrap();
@@ -3219,15 +3241,8 @@ mod tests {
         (journal, session)
     }
 
-    /// Listing a chat's models and routing its local model never connect
-    /// to the user's Codex daemon; only a request for a Codex model reads
-    /// the login through it (CP §3.1, §3.4). The daemon's socket looks
-    /// present, but under the temporary home nothing answers, so a read
-    /// fails before any connect and says so.
-    #[tokio::test]
-    async fn only_a_request_for_a_codex_model_reads_the_login_through_the_daemon() {
+    pub(super) async fn pending_codex_chat(root: &tempfile::TempDir) -> (ChatInference, SessionId) {
         use quip_models::wire::codex_pipe::DaemonPresence;
-        let root = tempfile::tempdir().unwrap();
         let home = root.path().join("codex");
         std::fs::create_dir_all(&home).unwrap();
         let catalog = root.path().join("catalog.json");
@@ -3263,10 +3278,23 @@ mod tests {
         };
         let (journal, session) = journal_with_chat().await;
         let inference = ChatInference {
-            journal: journal.clone(),
+            journal,
             ..inference(vec![chat_model("qwen", "oMLX", true)])
         }
-        .with_external(Some(external.clone()));
+        .with_external(Some(external));
+        (inference, session)
+    }
+
+    /// Listing a chat's models and routing its local model never connect
+    /// to the user's Codex daemon; only a request for a Codex model reads
+    /// the login through it (CP §3.1, §3.4). The daemon's socket looks
+    /// present, but under the temporary home nothing answers, so a read
+    /// fails before any connect and says so.
+    #[tokio::test]
+    async fn only_a_request_for_a_codex_model_reads_the_login_through_the_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let (inference, session) = pending_codex_chat(&root).await;
+        let external = inference.external.as_ref().unwrap();
         let login = || {
             let status = external.codex().status();
             (
@@ -3292,7 +3320,8 @@ mod tests {
         assert_eq!(login(), waiting);
 
         // A request for the Codex model reads the login first.
-        journal
+        inference
+            .journal
             .call(move |store| {
                 store.set_chat_model_preferences(
                     session,
@@ -3375,6 +3404,25 @@ mod tests {
         );
         assert!(ids.contains(&"codex/gpt-5.5"), "{ids:?}");
         assert_eq!(state.display.model, "qwen");
+
+        let view = inference.view();
+        for name in ["codex", "gpt-5.5", "codex/gpt-5.5"] {
+            let args = serde_json::from_value(serde_json::json!({
+                "objective": "Review the plan",
+                "model": name,
+                "context": "full"
+            }))
+            .unwrap();
+            let child = inference
+                .select_child(&view, &state.preferences, "qwen", &args)
+                .unwrap();
+            assert_eq!(child.model, "codex/gpt-5.5");
+            assert_eq!(
+                child.preferences.context_by_model[&child.model],
+                view.codex_model(&child.model).unwrap().row.context_tokens
+            );
+            assert!(child.external);
+        }
 
         // A detected provider's prefix never hides the only local model,
         // which stays the chat's default.

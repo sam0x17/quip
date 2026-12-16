@@ -4,14 +4,8 @@
 use super::*;
 use quip_store::{AgentClaim, MailView, external_mail_id};
 
-const ENGINE: MailView = MailView {
-    engine_available: true,
-    paused_root: PausedRootMail::Hold,
-};
-const ENGINE_ONE_TURN: MailView = MailView {
-    engine_available: true,
-    paused_root: PausedRootMail::OneTurn,
-};
+const ENGINE: MailView = MailView::running(PausedRootMail::Hold);
+const ENGINE_ONE_TURN: MailView = MailView::running(PausedRootMail::OneTurn);
 const LABEL: &str = "gent:alice@anza";
 
 fn request(session_id: SessionId, message_id: uuid::Uuid, body: &str) -> ExternalMailRequest {

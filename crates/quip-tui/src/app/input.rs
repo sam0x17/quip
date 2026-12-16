@@ -128,6 +128,9 @@ impl App {
             self.anonymous_key(key, actions);
             return false;
         }
+        if self.agent_key(key, actions) {
+            return false;
+        }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
             return false;
@@ -308,6 +311,7 @@ impl App {
                 _ if self.restoring_inputs => action == AppClear,
                 AppExit => self.editor.is_empty(),
                 _ if self.switching => matches!(action, AppInterrupt | AppClear),
+                AppAgentsFocus => self.can_focus_agents(),
                 AppEditQueued => {
                     !menu_active && self.editor.is_empty() && self.last_queued_id().is_some()
                 }
@@ -402,6 +406,7 @@ impl App {
                     true,
                 );
             }
+            AppAgentsFocus => self.toggle_agents(),
             AppItemsInspect => {
                 self.start_focus();
                 return false;

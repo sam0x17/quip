@@ -1653,10 +1653,6 @@ impl Supervisor {
             .as_ref()
             .is_some_and(|child| child.workspace == AgentWorkspace::Research);
         let coordination = self.coordination.clone();
-        // A coordinated child's durable mailbox and worktree belong to a persistent chat.
-        let coordinated = ephemeral
-            .is_none()
-            .then(|| self.agent_tools(run.session_id, &tool_context));
         let (journal, blobs, previews, provider) = match &ephemeral {
             Some(chat) => {
                 chat.set_active(true);
@@ -1682,6 +1678,10 @@ impl Supervisor {
         let mut inference = self
             .chat_inference_for(journal, &turn)
             .with_external(external);
+        // Agent selection must see the same providers and settings as /model.
+        let coordinated = ephemeral
+            .is_none()
+            .then(|| self.agent_tools_for(run.session_id, &tool_context, inference.clone()));
         let turn_models = inference.bind_turn_models();
         let mut executor = Executor {
             journal: journal.shared(),

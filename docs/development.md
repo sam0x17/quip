@@ -3808,9 +3808,9 @@ permissions, as a global one does.
   folder's current resources for the chat it opens: a new one, or with
   `--session`, `resume` or `continue` an existing chat, its own included,
   since `continue` takes the folder's most recent chat. `quip trust` and
-  `quip rpc` refuse trust changes where `QUIP_TOOL_PROCESS` is set, and
-  nothing sets it until tool processes are marked; even then `--approve` is
-  not refused, until the daemon refuses trust choices from tool processes. No
+  `quip rpc` refuse trust changes where `QUIP_TOOL_PROCESS` is set.
+  Model tools set this marker. The separate `--approve` launch option
+  still needs its own check. No
   model tool saves a decision, a turn that agent mail starts never asks, and
   a baseline is recorded only before a new chat's agent prepares its first
   tool call, so under `"ask"` or `"never"` a resource an agent writes into
@@ -5357,10 +5357,11 @@ Current limits:
   (`ListSessionCards`) and of the chat `quip continue` opens
   (`LatestSessionAt`) use protocol 11. Protocol 12 treats the largest local
   context choice as automatic. Protocol 13 preserves an explicit 1M pin
-  even when the default is also 1M. This build uses protocol 14 for
-  acknowledged attachment uploads, inspection of the system prompt and
-  anonymous chats tied to one connection. Older daemons still accept
-  lifecycle requests such as `quip restart`. A protocol 3 to 13 daemon
+  even when the default is also 1M. Protocol 14 added acknowledged
+  attachment uploads, inspection of the system prompt and anonymous chats
+  tied to one connection. This build uses protocol 15 for large queued
+  messages and their full text when editing. Older daemons still accept
+  lifecycle requests such as `quip restart`. A protocol 3 to 14 daemon
   answers every other request from this client, new
   actions included, with a version mismatch, which the client reports with
   a hint to run `quip restart`. So a daemon from before the providers answers a
@@ -6299,12 +6300,12 @@ max_concurrent_requests = 4
   `<redacted:ant>`) after the command has printed a newer one. Full raw
   output saved as a blob is kept as captured; reading it back goes through
   the same redaction.
-- **Children.** A child that `agent_spawn` starts without naming a model
-  runs on its parent's selected model, with the parent's thinking, effort
-  and ceiling for it, written as the child's own model settings when it is
-  registered. Naming the daemon's model runs the child on that model. The
-  agent record's `model` stays the daemon's model string, which the
-  scheduler checks at claim; the child-models design replaces both.
+- **Children.** A child inherits the parent's model and effort unless
+  the caller selects a different model or effort. The child gets its own
+  context window. Its record identifies the selected model. Quip checks
+  the saved route and effort again before using them. If the provider
+  disappears, Quip refuses the request. See [Coordinated agents and agent
+  mail](#coordinated-agents-and-agent-mail) for model selection and approvals.
 - **Goals.** `quip goal create`, `queue`, `replace` and `status` print
   "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
   when the chat's model is a metered or gateway-billed external model.
@@ -7509,10 +7510,30 @@ a verified backup of the previous schema. Queuing input for a goal or
 starting a separate chat turn while a goal is held takes schema 20,
 also with a verified backup. The migration records the goal that
 owned older queued input. Only follow-ups use that assignment to
-restrict delivery. Once the journal
-takes this step, use a build supporting schema 20 or later for recovery.
+restrict delivery. The first queued message that stores a draft or
+template expansion as a blob takes schema 21 after a verified backup.
+Older inline entries keep their original format. For recovery, use a
+build that supports the latest schema the journal reached.
 
 ### Coordinated agents and agent mail
+
+Agent selection uses the current chat’s model catalog. The model can request
+the public IDs, effort levels and window limits with `agent_list` and
+`models=true`. The model, effort and context of a spawn are independent.
+`max` chooses the highest supported effort. `full` chooses the largest
+available window. Omission of the model inherits the parent’s selection.
+A nested agent uses the same rules within its existing permission cap.
+Agent instructions require explicit user direction before changing families.
+Full access skips interactive confirmation. In other modes a model change or
+delegation by an agent with an approval requirement needs a fresh decision
+from an attached root terminal. A disconnected or expired request cannot
+authorize a new operation. Model tools cannot answer their own prompt.
+
+`agent_result` reads a direct child’s public report. Request
+`latest_answer=true` to read the last answer to the parent separately.
+To read a subsequent page, return the same `source` and pass `next_offset`
+as `offset`. The offset counts UTF-8 bytes. Changing the source invalidates
+the cursor. A later answer does not overwrite the work report.
 
 A persistent chat delegates work through the model tools `agent_spawn`,
 `agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`,
@@ -8995,6 +9016,14 @@ in place. Alt+Up retrieves all queued messages above the draft, steering
 first, then follow-ups. Persistent chats keep pending input across
 terminal closure and daemon restart. Ephemeral chats keep it in memory.
 
+Quip stores a queued draft and its template expansion separately. A body
+over 256 KiB in UTF-8 or JSON goes into the chat's blob store. All such
+bodies together can occupy 4 MiB per branch, counting both forms. Queue
+previews show at most 256 characters. Quip verifies the full text before
+accepting, delivering or returning a message to the editor. A missing or
+damaged blob leaves the message queued. A repeated request to retrieve
+a message returns the same full text, even after a lost reply.
+
 By default, steering messages arrive together and follow-ups arrive
 one at a time when the turn would otherwise finish. The top-level
 `steering_mode` and `follow_up_mode` each take `all` or `one-at-a-time`.
@@ -10127,8 +10156,10 @@ can also delete the next character in a draft. A printable character bound
 to an action is unavailable for typing while that action applies.
 The global Shift-Ctrl-D shortcut runs `/debug` before a focused component
 gets the key. This writes the transcript of a persistent chat to a local
-log. Quip warns about bindings it overrides. The reserved actions `app.agents.focus` and
-`app.agents.approval` have no panel in this client and take no keys.
+log. Quip warns about bindings it overrides. With an empty draft, `app.agents.focus`
+selects the live agent panel. The reserved action `app.agents.approval` takes
+no keys. Decide a pending model request with `/agents allow CODE` or
+`/agents deny CODE` from the terminal that displayed the code.
 
 Use `tui.select.up`, `tui.select.down`, `tui.select.pageUp`,
 `tui.select.pageDown`, `tui.select.confirm` and `tui.select.cancel` for
@@ -10434,8 +10465,11 @@ working, the open reply ended `aborted`, `turn_end` with the results so far,
 rest) and `agent_settled`, unless a scheduled retry or an active goal goes on,
 which `agent_end` says with `willRetry` or `goalContinues`; `agent_settled`
 has `aborted: true` for a run that stopped short of completing after a pause
-was asked for, whether it paused or a tool it cut short left it blocked. A
-reply streams from the live run's previews: `message_start` when its stream begins, then
+was asked for, whether it paused or a tool it cut short left it blocked.
+When Quip verifies that a cancelled shell's process group stopped and
+finishes reading its output, the turn can resume directly. The model sees a
+warning about partial changes. An unverified effect still blocks the turn.
+A reply streams from the live run's previews: `message_start` when its stream begins, then
 deltas taken exactly from the previews' byte offsets, with `resync {reason:
 "stream_gap"}` where bytes fell between two previews. Its journal node ends
 each block with the stored content, giving a block no preview streamed its
@@ -11282,8 +11316,8 @@ looks for a committed command. That refusal deletes the snapshot only
 on the first attempt. After an unanswered attempt, as when the daemon restarted
 into another build, the command keeps the snapshot and exits 1 with the
 daemon's message, which says when `quip restart` helps. The command refuses to
-run where `QUIP_TOOL_PROCESS` is set; nothing sets that variable yet, and it
-will mark the processes a chat's tools start.
+run where `QUIP_TOOL_PROCESS` is set. A chat's model tools set this variable
+on processes they start. A user shell keeps the regular chat environment.
 
 In the terminal client, `/env` shows the environment of the chat shown: the
 environment revision and how the chat got its snapshot (captured when the chat

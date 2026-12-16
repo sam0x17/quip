@@ -427,6 +427,15 @@ fn redirect_to_a_paused_child_starts_an_answer_run_without_resuming() {
     assert_eq!(ret.pause_reason.as_deref(), Some("parent"));
     assert_eq!(answer.run.id, child_lease.run_id);
     assert_eq!(answer.run.state, RunState::Running);
+    let view = fixture.policy.mail_view();
+    let summary = fixture.store.mailbox_summary(root, view, 9).unwrap();
+    let [row] = summary.active_agents.as_slice() else {
+        panic!("a paused child is answering");
+    };
+    assert_eq!(row.agent_id, child.id);
+    assert_eq!(row.run_id, Some(child_lease.run_id));
+    assert_eq!(row.state, AgentState::Running);
+    assert_eq!(row.started_at_ms, 9);
     // The terminal labels the run from the cause its framing states.
     assert_eq!(
         framed(&fixture, answer.run.id),
@@ -551,6 +560,15 @@ fn question_to_a_finished_child_starts_an_answer_run() {
         finished,
         "the claim leaves the agent as it was"
     );
+    let view = fixture.policy.mail_view();
+    let summary = fixture.store.mailbox_summary(root, view, 9).unwrap();
+    let [row] = summary.active_agents.as_slice() else {
+        panic!("a finished child is answering");
+    };
+    assert_eq!(row.agent_id, child.id);
+    assert_eq!(row.run_id, Some(answer.run.id));
+    assert_eq!(row.state, AgentState::Running);
+    assert_eq!(row.started_at_ms, 9);
     let receipt = fixture
         .store
         .execute(
@@ -566,6 +584,14 @@ fn question_to_a_finished_child_starts_an_answer_run() {
     assert_eq!(ended.state, RunState::Completed);
     fixture.store.settle_agent_turn(ended.id, 10).unwrap();
     assert_eq!(fixture.store.get_agent(child.id).unwrap(), finished);
+    assert!(
+        fixture
+            .store
+            .mailbox_summary(root, view, 10)
+            .unwrap()
+            .active_agents
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1660,10 +1686,7 @@ fn held_counts_follow_a_late_pause_and_each_consumed_message() {
     let (root, branch) = (fixture.root, fixture.branch);
     let (child, _, actor) = running(&mut fixture);
     let lease = fixture.run(root, branch);
-    let view = quip_store::MailView {
-        engine_available: true,
-        paused_root: PausedRootMail::Hold,
-    };
+    let view = quip_store::MailView::running(PausedRootMail::Hold);
     let mut sequences = Vec::new();
     for body in ["First result.", "Second result."] {
         let envelope = accepted(
@@ -2060,7 +2083,7 @@ fn escape_preserves_a_borrowed_turns_queue_through_answer_settlement() {
         };
         let receipt = fixture.store.execute(&request, 20).unwrap();
         assert!(matches!(receipt.result, CommandResult::TakenInputs(items)
-            if items.len() == 1 && items[0].text == "Also check the tests."));
+            if items.len() == 1 && items[0].text.complete() == Some("Also check the tests.")));
     }
 }
 
@@ -2712,10 +2735,7 @@ fn an_asker_keeps_waiting_through_a_busy_answer_run() {
         no_spacing(&mut fixture);
         let root = fixture.root;
         let (child, _) = child_awaiting_answer(&mut fixture);
-        let view = MailView {
-            engine_available: true,
-            paused_root: PausedRootMail::Hold,
-        };
+        let view = MailView::running(PausedRootMail::Hold);
         let waited = |fixture: &Fixture| {
             fixture
                 .store

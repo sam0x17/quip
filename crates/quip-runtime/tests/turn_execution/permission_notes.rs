@@ -259,6 +259,8 @@ async fn a_childs_final_answer_written_during_a_widening_is_its_result() {
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             objective: "Check the fixture.".into(),
             model: None,
             name: None,

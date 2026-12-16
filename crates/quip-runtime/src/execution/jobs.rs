@@ -446,11 +446,13 @@ impl JobMonitor {
         let (id, session) = (job.id, job.session_id);
         let path = self.spool_path(id);
         let (artifacts, limit) = (self.artifacts.clone(), self.output_limit);
+        let group = quip_tools::track_tool_job(&job.process);
         self.track(
             id,
             session,
             Some(place),
             move |kill, release, by_user, monitor| async move {
+                let _group = group;
                 let spool = Spool::open(&path).ok();
                 let spooled = |spool: &Option<Spool>| {
                     spool

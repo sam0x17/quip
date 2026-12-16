@@ -345,6 +345,8 @@ fn spawn_worktree(
     execute(
         quip_types::AgentCommand::Spawn(Box::new(quip_types::SpawnAgent {
             context: None,
+            effort: None,
+            reason: None,
             id,
             parent_id: parent,
             branch_id: quip_types::BranchId::new(),

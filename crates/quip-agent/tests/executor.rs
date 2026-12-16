@@ -1664,8 +1664,119 @@ async fn wait_for_file(path: &std::path::Path) {
 }
 
 #[tokio::test]
+async fn durable_pause_during_native_shell_settles_and_resumes_without_redispatch() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "shell-1",
+            "bash",
+            json!({"command":"test sentinel command"}),
+        ),
+        answer("Checked the partial changes."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    let helper = fixture.root.path().join("test-exec-helper");
+    // Finish the gate handshake, leave a visible partial effect and wait
+    // in the same process so the pause cannot race a normal shell exit.
+    write_executable(
+        &helper,
+        "#!/bin/sh\n/bin/cat >/dev/null\nprintf x >> effects\nprintf 'early output\\n'\nprintf started > started\nexec /bin/sleep 60\n",
+    );
+    fixture.executor.tool_context.exec_helper = helper;
+    let lease = fixture.run.lease();
+    let cancellation = Cancellation::new();
+    let mut execution = Box::pin(fixture.executor.execute(lease, cancellation.clone()));
+    let started = fixture.root.path().join("started");
+    tokio::select! {
+        result = &mut execution => panic!("execution ended before the command started: {result:?}"),
+        () = wait_for_file(&started) => {}
+    }
+    let running = fixture.tools();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].state, ToolState::Started);
+    assert!(running[0].process.is_some());
+
+    // The daemon commits the pause for this lease before signalling it.
+    fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            &CommandRequest::new(Command::RequestRunPause { lease }),
+            1_001,
+        )
+        .unwrap();
+    cancellation.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }), "{outcome:?}");
+
+    // A new client can resume directly from the durable result.
+    let database = fixture.root.path().join("sessions.sqlite3");
+    *fixture.journal.store.lock().unwrap() = Store::open(database).unwrap();
+    let paused = fixture.saved_run();
+    assert_eq!(paused.state, RunState::Paused);
+    assert_eq!(paused.epoch, lease.epoch + 1);
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].id, running[0].id);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    assert!(tools[0].result_node_id.is_some());
+    let result = tools[0].outcome.as_ref().unwrap();
+    assert!(result.is_error);
+    for field in ["cancelled", "cancelled_group_stopped", "output_complete"] {
+        assert_eq!(result.structured_content[field], true, "{field}");
+    }
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    let resumed = fixture
+        .journal
+        .store
+        .lock()
+        .unwrap()
+        .execute(
+            &CommandRequest::new(Command::ResumeRun {
+                run_id: paused.id,
+                expected_epoch: paused.epoch,
+            }),
+            1_002,
+        )
+        .unwrap();
+    let CommandResult::Run(run) = resumed.result else {
+        panic!("resume must return a fresh lease")
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.executor.execute(run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(fixture.journal.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read(fixture.root.path().join("effects")).unwrap(),
+        b"x"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    let results = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    let content = results[0]["content"].as_str().unwrap();
+    assert!(content.contains("early output"));
+    assert!(content.contains("partial changes"));
+}
+
+#[tokio::test]
 async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertainty_evidence() {
-    for drop_executor in [false, true] {
+    for (drop_executor, boundary) in [(false, false), (true, false), (true, true)] {
         let server = FakeServer::start(vec![
             tool_reply(
                 "shell-1",
@@ -1696,8 +1807,26 @@ async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertain
             () = wait_for_file(&started) => {}
         }
         assert!(!fixture.root.path().join("forbidden.txt").exists());
+        if boundary {
+            // A boundary pause should let the active command finish. It
+            // cannot turn a dropped worker into an explicit user stop.
+            fixture
+                .journal
+                .store
+                .lock()
+                .unwrap()
+                .execute(
+                    &CommandRequest::new(Command::RequestRunBoundaryPause {
+                        lease: fixture.run.lease(),
+                        cause: PauseCause::System,
+                    }),
+                    1_000,
+                )
+                .unwrap();
+        }
         if drop_executor {
             drop(execution);
+            assert!(!cancellation.is_cancelled());
         } else {
             cancellation.cancel();
             let outcome = tokio::time::timeout(Duration::from_secs(5), execution)

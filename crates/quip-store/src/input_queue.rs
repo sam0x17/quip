@@ -1,5 +1,7 @@
 use crate::*;
 
+pub(super) mod bodies;
+
 const MAX_QUEUED_INPUTS: u32 = 128;
 // The queue and command receipt both have to fit a journal record.
 const QUEUE_RECORD_BUDGET: usize = MAX_RECORD_BYTES - 4096;
@@ -40,7 +42,9 @@ impl Store {
         draft: QueuedDraftId,
     ) -> Result<Option<QueuedInput>> {
         let tx = self.connection.unchecked_transaction()?;
-        editable(&tx, session_id, branch, draft)
+        let mut item = editable(&tx, session_id, branch, draft)?;
+        bodies::restore(item.as_mut_slice(), self.queue_blobs.as_deref())?;
+        Ok(item)
     }
 
     pub fn queued_inputs(
@@ -58,7 +62,7 @@ impl Store {
             "NULL"
         };
         let mut statement = self.connection.prepare(&format!(
-            "SELECT priority, substr(json_extract(record, '$.text'), 1, 256), id, {goal}
+            "SELECT priority, substr(COALESCE(json_extract(record, '$.text.preview'), json_extract(record, '$.text')), 1, 256), id, {goal}
              FROM queued_inputs WHERE branch_id = ?1 ORDER BY priority, ordinal"
         ))?;
         let mut rows = statement.query([branch.to_string()])?;
@@ -163,27 +167,22 @@ impl Store {
         let outcome = if !queued.is_empty() {
             for input in queued {
                 let branch = branch(&tx, run.branch_id)?;
-                let mut message = Message::text(Role::User, input.expanded.unwrap_or(input.text));
-                message
-                    .content
-                    .extend(input.attachments.iter().map(InputAttachment::block));
+                let id = input.id;
+                let message = bodies::message(input, self.queue_blobs.as_deref())?;
                 commands::apply(
                     &tx,
                     &Command::AppendNode {
                         session_id: run.session_id,
                         branch_id: run.branch_id,
                         expected_revision: branch.context_revision,
-                        id: input.id,
+                        id,
                         payload: NodePayload::Message(message),
                         lease: Some(lease),
                         consume_mail: None,
                     },
                     now,
                 )?;
-                tx.execute(
-                    "DELETE FROM queued_inputs WHERE id = ?1",
-                    [input.id.to_string()],
-                )?;
+                tx.execute("DELETE FROM queued_inputs WHERE id = ?1", [id.to_string()])?;
             }
             changed(&tx, run.session_id, run.branch_id, now)?;
             InputAdvance::Appended
@@ -312,18 +311,13 @@ fn insert(
             "send user guidance to a coordinated child through its mailbox".into(),
         ));
     }
-    if std::iter::once(&input.text)
-        .chain(&input.expanded)
-        .any(|text| text.trim().is_empty() || text.contains('\0'))
-    {
-        return Err(StoreError::Invalid("queued input must contain text".into()));
-    }
+    // validate_command checked the full bodies and label selection before
+    // command dispatch. A preview need not contain the attachment names.
     if input.attachments.len() > MAX_PROMPT_IMAGES
         || input.attachments.iter().any(|item| {
             item.label.is_empty()
                 || item.label.len() > 4096
                 || item.label.chars().any(char::is_control)
-                || !item.selected_by(&input.text)
                 || !matches!(
                     item.source.media_type.as_str(),
                     "text/plain" | "image/png" | "image/jpeg" | "image/webp" | "image/gif"
@@ -361,12 +355,14 @@ fn insert(
     } else {
         (0, 0)
     };
+    let stored = bodies::stored_bytes(input);
     if count >= MAX_QUEUED_INPUTS
+        || !bodies::fits(c, branch_id, stored)?
         || bytes.saturating_add(record.len() as i64) > QUEUE_RECORD_BUDGET as i64
     {
         return Err(StoreError::Busy("the pending input queue is full".into()));
     }
-    steps.input_queue(target.is_some())?;
+    steps.input_queue(target.is_some(), stored != 0)?;
     let priority = match input.kind {
         QueuedInputKind::Steering => 0,
         QueuedInputKind::FollowUp => 1,
@@ -424,7 +420,7 @@ pub(super) fn editable(
     let [item] = inputs.as_slice() else {
         return Ok(None);
     };
-    if item.id != draft.input_id || item.text.is_empty() {
+    if item.id != draft.input_id || item.text.byte_length() == 0 {
         return Ok(None);
     }
     // Follow-ups explicitly reserved for a goal wait for that goal.
@@ -482,7 +478,7 @@ pub(super) fn consume_retyped_steering(
     };
     if let Some(input) = inputs.iter().find(|input| {
         input.kind == QueuedInputKind::Steering
-            && input.text == *text
+            && input.text.complete() == Some(text.as_str())
             && input.expanded.is_none()
             && input.attachments.is_empty()
     }) {
@@ -517,7 +513,7 @@ pub(super) fn take_one(
     if input.id != id {
         return Err(StoreError::Corrupt("queued message ID mismatch".into()));
     }
-    if input.text.len() > max_bytes {
+    if input.text.byte_length() > max_bytes as u64 {
         return Err(StoreError::Invalid(QUEUED_INPUTS_TOO_LARGE.into()));
     }
     c.execute(
@@ -575,9 +571,11 @@ pub(super) fn take(
 ) -> Result<CommandResult> {
     commands::own_branch(c, session, branch)?;
     let inputs = read(c, branch)?;
-    let bytes = inputs.iter().map(|input| input.text.len()).sum::<usize>()
-        + inputs.len().saturating_sub(1) * 2;
-    if bytes > max_bytes {
+    let bytes = inputs.iter().map(|input| input.text.byte_length()).fold(
+        inputs.len().saturating_sub(1) as u64 * 2,
+        u64::saturating_add,
+    );
+    if bytes > max_bytes as u64 {
         return Err(StoreError::Invalid(QUEUED_INPUTS_TOO_LARGE.into()));
     }
     if !inputs.is_empty() {
@@ -703,7 +701,7 @@ fn text_bytes(input: &QueuedInput) -> u64 {
         .filter(|attachment| !is_image(attachment))
         .map(|attachment| attachment.source.byte_length)
         .fold(
-            input.expanded.as_deref().unwrap_or(&input.text).len() as u64,
+            input.expanded.as_ref().unwrap_or(&input.text).byte_length(),
             u64::saturating_add,
         )
 }
@@ -746,6 +744,8 @@ fn changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod stored_tests;
 
     #[test]
     fn queue_advance_and_retrieval_share_the_run_and_command_transactions() {
@@ -850,7 +850,7 @@ mod tests {
         let retrieval = take(100);
         let receipt = store.execute(&retrieval, 11).unwrap();
         assert!(
-            matches!(&receipt.result, CommandResult::TakenInputs(items) if items.len() == 1 && items[0].text == "follow up")
+            matches!(&receipt.result, CommandResult::TakenInputs(items) if items.len() == 1 && items[0].text.complete() == Some("follow up"))
         );
         assert_eq!(store.execute(&retrieval, 12).unwrap(), receipt);
         assert!(

@@ -38,6 +38,58 @@ async fn automatic_root_limits_use_all_external_inference_slots() {
     }
 }
 
+#[tokio::test]
+async fn stopped_engine_admits_only_external_children_and_their_mail_deadline() {
+    let mut fixture = Fixture::with(|_, config| {
+        config.skill_settings.enabled = false;
+        config.engine_routes = Some(Arc::new(crate::engine::EngineRoutes::unpublished(config)));
+    })
+    .await;
+    let run = fixture.begin().await;
+    let local = coordinated_child(&fixture, &run).await;
+    // An older child inherits its parent's chat selection but records
+    // the local daemon's id. Eligibility follows the saved selection.
+    let parent = run.session_id;
+    fixture
+        .journal
+        .call(move |store| {
+            store.set_chat_model_preferences(
+                parent,
+                ChatModelPreferences {
+                    model: Some("claude/fixture".into()),
+                    ..Default::default()
+                },
+                crate::now_ms(),
+            )
+        })
+        .await
+        .unwrap();
+    let remote = coordinated_child(&fixture, &run).await;
+    let supervisor = &mut fixture.supervisor;
+    assert!(!supervisor.engine_available());
+    supervisor.agent_wake_at = Some(5);
+    assert_eq!(supervisor.agent_deadline(), Some(5));
+    supervisor.config.max_active_runs = 1;
+    supervisor.schedule_agents().await.unwrap();
+    assert_eq!(supervisor.active.len(), 1);
+    assert_eq!(
+        supervisor.active.values().next().unwrap().session_id,
+        remote
+    );
+    assert!(supervisor.agent_wake_at.is_none());
+    supervisor.agent_wake_at = Some(10);
+    assert!(supervisor.agent_deadline().is_none());
+    assert_eq!(
+        fixture
+            .journal
+            .call(move |store| store.get_agent(local))
+            .await
+            .unwrap()
+            .state,
+        AgentState::Pending
+    );
+}
+
 /// A measured Mac serves multiple sequences on a single instance. A
 /// pressure cap changes the limits for new children at the next decision.
 #[tokio::test]
@@ -1411,6 +1463,8 @@ async fn coordinated_child(fixture: &Fixture, run: &Run) -> AgentId {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
                         context: None,
+                        effort: None,
+                        reason: None,
                         id: SessionId::new(),
                         parent_id: parent,
                         branch_id: BranchId::new(),
@@ -1516,7 +1570,12 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
             (
                 "result",
                 ToolInvocationId::new(),
-                CoordinatedCall::Result(AgentTargetArgs { agent_id: stranger }),
+                CoordinatedCall::Result(AgentTargetArgs {
+                    source: None,
+                    agent_id: stranger,
+                    offset: 0,
+                    latest_answer: false,
+                }),
             ),
             (
                 "child wait",
@@ -1533,6 +1592,8 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
                 ToolInvocationId::new(),
                 CoordinatedCall::Spawn(AgentSpawnArgs {
                     context: None,
+                    effort: None,
+                    reason: None,
                     name: None,
                     objective: String::new(),
                     model: None,
@@ -1576,7 +1637,12 @@ async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
         for (verb, call) in [
             (
                 "Not read",
-                CoordinatedCall::Result(AgentTargetArgs { agent_id: child }),
+                CoordinatedCall::Result(AgentTargetArgs {
+                    source: None,
+                    agent_id: child,
+                    offset: 0,
+                    latest_answer: false,
+                }),
             ),
             (
                 "Not paused",
@@ -1762,6 +1828,8 @@ async fn coordination_calls_stopped_before_they_run_are_not_run() {
         let stopping = Cancellation::new();
         let spawn = CoordinatedCall::Spawn(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             name: None,
             objective: "Read the other fixture.".into(),
             model: None,

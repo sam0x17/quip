@@ -4,6 +4,18 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Agents can delegate across configured model providers and ask for a
+specific effort. The terminal shows elapsed activity and can open each
+child’s timeline. Parents can page through a long report and read a later
+answer separately. An explicit stop can settle a cancelled shell after
+verified process cleanup, preserving partial changes. A lost worker still
+requires an effect check.
+
+Protocol 15 includes child selection, live activity and larger queued
+messages. The journal advances to schema 21 when a queued body first
+needs blob storage. Attachment sizing accounts for documents and leaves
+space for prompt text.
+
 Saved chats continue in the daemon after a terminal closes. Multiple
 terminals share the timeline and keep separate drafts. `quip connect`
 keeps terminal input local, transfers attachments over SSH and reconnects

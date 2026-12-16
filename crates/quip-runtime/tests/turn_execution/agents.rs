@@ -618,6 +618,8 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
         session_id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             objective: "Inspect the fixture".into(),
             model: None,
             name: None,
@@ -710,6 +712,8 @@ async fn paused_child_keeps_answer_across_restart_and_consumes_a_replayed_comman
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             name: None,
             objective: "Ask the parent for the fixture value.".into(),
             model: None,
@@ -881,6 +885,8 @@ async fn cancelling_a_running_child_cancels_its_queued_descendant_before_restart
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             name: None,
             objective: "Delegate the local fixture inspection.".into(),
             model: None,
@@ -1071,7 +1077,7 @@ async fn full_mailbox_refusal_reaches_the_model_as_text() {
     let refusal = known_refusal(&mut client, run.id).await;
     assert_eq!(
         refusal,
-        "Not sent: Agent has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them."
+        "Not sent: Socrates has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them."
     );
     assert!(body["messages"].to_string().contains(&refusal));
     assert_eq!(mailbox(&mut client, child.id).await.accepted, 256);
@@ -1375,6 +1381,8 @@ async fn spawn_research_child(
         session_id: parent,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             name: None,
             objective: objective.into(),
             model: None,
@@ -1639,7 +1647,7 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
             assert_eq!(
                 refusal.unwrap(),
                 format!(
-                    "Not waiting: answer question {short} from Agent first. Agent is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
+                    "Not waiting: answer question {short} from Socrates first. Socrates is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
                     child.id
                 )
             );
@@ -1874,7 +1882,7 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
     let short = &question.to_string()[28..];
     assert!(
         body["messages"].to_string().contains(&format!(
-            "Question {short} from Agent is still unanswered. Agent is waiting for your answer, and you are waiting for Agent, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."
+            "Question {short} from Socrates is still unanswered. Socrates is waiting for your answer, and you are waiting for Socrates, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."
         )),
         "{configuration:?}: {body}"
     );

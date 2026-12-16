@@ -161,6 +161,8 @@ impl Journal {
             AgentActor::User,
             AgentCommand::Spawn(Box::new(SpawnAgent {
                 context: None,
+                effort: None,
+                reason: None,
                 id: SessionId::new(),
                 parent_id: self.root,
                 branch_id: BranchId::new(),

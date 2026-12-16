@@ -554,7 +554,8 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// (`ListSessionCards`) and the chat `quip continue` opens
 /// (`LatestSessionAt`). Protocol 13 keeps an explicit local 1M window
 /// distinct from automatic sizing. Protocol 14 introduces anonymous
-/// chats owned by one connection. A client of any earlier protocol
+/// chats owned by one connection. Protocol 15 adds stored queued text.
+/// A client of any earlier protocol
 /// from 3 onward is refused with a mismatch, even for a
 /// request every version knows, and a current client reads the catalog,
 /// which is empty without an inference backend. The range and the message
@@ -563,7 +564,7 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    assert_eq!(PROTOCOL_VERSION, 14);
+    assert_eq!(PROTOCOL_VERSION, 15);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     // Protocol 12 uses the same wire form for both choices, but understands
@@ -1488,5 +1489,82 @@ async fn a_chats_tool_selection_is_read_from_the_journal_it_lives_in() {
     assert_eq!(error.message, "invalid operation: chat is archived");
     assert_eq!(chat_tools(&mut client, child.id).await.record, saved);
     drop((client, bound));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_large_queued_template_recovers_both_texts_across_restart_and_lost_take_reply() {
+    use quip_runtime::prompt::UserPrompt;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let session_id = chat.id;
+    let branch_id = chat.active_branch;
+    let lease = run(&execute(
+        &mut client,
+        &CommandRequest::new(Command::BeginRun {
+            id: RunId::new(),
+            session_id,
+            branch_id,
+        }),
+    )
+    .await)
+    .lease();
+    let text = format!("/review {}", "λ".repeat((1 << 20) - 4));
+    let expanded = "\u{0001}".repeat(2 * 1024 * 1024);
+    assert_eq!(text.len(), expanded.len());
+    let prompt = UserPrompt::from(text.as_str());
+    let (input, uploads) = prompt
+        .prepare_queued(QueuedInputKind::FollowUp, Some(&expanded))
+        .unwrap();
+    assert_eq!(uploads.len(), 2);
+    for upload in &uploads {
+        upload
+            .check(&ask(&mut client, upload.action()).await)
+            .unwrap();
+    }
+    let id = input.id;
+    let queue = CommandRequest::new(Command::QueueInput {
+        session_id,
+        branch_id,
+        lease,
+        input,
+    });
+    assert!(serde_json::to_vec(&queue).unwrap().len() < 4096);
+    let queued = execute(&mut client, &queue).await;
+    assert_eq!(queued.result, CommandResult::QueuedInput(id));
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start().await;
+    assert_eq!(execute(&mut client, &queue).await, queued);
+    let take = |max_bytes| {
+        CommandRequest::new(Command::TakeQueuedInput {
+            session_id,
+            branch_id,
+            id,
+            max_bytes,
+        })
+    };
+    assert!(
+        client
+            .request(ClientAction::Execute(Box::new(take(text.len() - 1))))
+            .await
+            .is_err()
+    );
+    let request = take(text.len());
+    let first = execute(&mut client, &request).await;
+    let CommandResult::TakenInputs(items) = &first.result else {
+        unreachable!()
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text.complete(), Some(text.as_str()));
+    assert_eq!(
+        items[0].expanded.as_ref().and_then(QueuedBody::complete),
+        Some(expanded.as_str())
+    );
+    drop(client);
+    let mut again = Client::connect(&fixture.paths).await.unwrap();
+    assert!(execute(&mut again, &request).await == first);
+    drop(again);
     daemon.stop().await;
 }

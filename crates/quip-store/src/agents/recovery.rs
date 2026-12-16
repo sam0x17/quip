@@ -220,10 +220,6 @@ fn original_command(
                 || child.revision != 1
                 || child.objective != args.objective
                 || args
-                    .model
-                    .as_ref()
-                    .is_some_and(|model| model != &child.model)
-                || args
                     .permissions
                     .is_some_and(|permissions| !permissions.admits(child.permissions))
                 || args
@@ -232,8 +228,13 @@ fn original_command(
             {
                 return None;
             }
+            // The receipt has the canonical model, which may differ
+            // from the alias in the invocation. Check the raw model
+            // and effort against the original command hash above.
             Some(AgentCommand::Spawn(Box::new(SpawnAgent {
                 context: args.context,
+                effort: args.effort,
+                reason: args.reason,
                 id,
                 parent_id: run.session_id,
                 branch_id,

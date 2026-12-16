@@ -527,20 +527,7 @@ impl ClaudeReport {
             .first()
             .zip(default_source)
             .map(|(model, source)| (model.row.id.clone(), source));
-        self.aliases = ["default", "opus", "opusplan", "sonnet", "haiku", "fable"]
-            .into_iter()
-            .filter_map(|alias| {
-                let (wire, _, one_m) = models::resolve_alias(alias, &config.env);
-                let mut same = listed
-                    .iter()
-                    .filter(|model| model.external().wire_model == wire);
-                let found = same
-                    .clone()
-                    .find(|model| model.row.id.ends_with(models::ONE_M_SUFFIX) == one_m)
-                    .or_else(|| same.next())?;
-                Some((alias.to_owned(), found.row.id.clone()))
-            })
-            .collect();
+        self.aliases = super::claude_aliases(config, &listed);
         self.models = listed
             .iter()
             .map(|model| ReportedModel {

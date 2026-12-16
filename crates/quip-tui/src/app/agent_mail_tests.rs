@@ -81,6 +81,41 @@ fn queue_block(screen: &[String]) -> Vec<String> {
 }
 
 #[test]
+fn model_decision_wraps_the_destination_and_cost_before_both_commands() {
+    let (mut app, mut terminal) = super::tests::fullscreen_chat(0, 34, 40);
+    let id = CommandId::new();
+    let code = crate::agents::short(id);
+    let endpoint = "provider-with-a-very-long-endpoint-name.example.invalid";
+    let model = "claude/fixture-with-a-very-long-model-name";
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            unread: vec![line(MailKind::Update, "Tester", "A chat", "Tests pass.")],
+            child_model_review: Some(ChildModelReview {
+                id,
+                model: model.into(),
+                effort: "max".into(),
+                endpoint: endpoint.into(),
+                cost: "metered".into(),
+                task: "Review the plan for scope, correctness and \u{1b}[31mcoverage.".into(),
+            }),
+            ..Default::default()
+        },
+    );
+    super::tests::redraw(&mut app, &mut terminal);
+    let rows = super::tests::screen(&terminal);
+    let text = rows.iter().map(|line| line.trim()).collect::<String>();
+    for detail in [model, "(max)", "coverage.", endpoint, "metered"] {
+        assert!(text.contains(detail), "missing {detail} in {text}");
+    }
+    assert!(!text.contains("[31m"));
+    let allow = row(&rows, &format!("/agents allow {code}"));
+    let deny = row(&rows, &format!("/agents deny {code}"));
+    assert!(row(&rows, "Agent update") < row(&rows, "Allow one agent"));
+    assert!(row(&rows, "metered") < allow && allow < deny);
+}
+
+#[test]
 fn pending_area_shows_an_agent_question_below_the_input_queue() {
     let mut app = super::tests::attached();
     queue(&mut app);

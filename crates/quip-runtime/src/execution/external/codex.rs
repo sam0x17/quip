@@ -155,6 +155,8 @@ pub(crate) struct ReadyCodex {
     /// The `[auth]` command its bearer runs, on the daemon's cache.
     commands: Vec<CommandCredential>,
     pub(crate) models: Vec<CodexModel>,
+    /// The provider default can differ from the first row in the picker.
+    pub(crate) default_model: Option<String>,
     /// The header it fills and where its value comes from, as labels.
     credentials: Vec<CredentialSlot>,
     /// The endpoint's host.
@@ -1068,6 +1070,7 @@ impl ExternalProviders {
         CodexState::Ready(Box::new(ReadyCodex {
             transport: CodexTransport::Direct(provider.with_memory(memory)),
             commands,
+            default_model: listed.default.map(|slug| format!("{CODEX_PREFIX}{slug}")),
             models,
             credentials: slots,
             host,
@@ -1177,10 +1180,24 @@ impl ExternalProviders {
                 codex_path: view.get_os("PATH").map(ToOwned::to_owned),
             }),
             commands: Vec::new(),
+            default_model: listed.default.map(|slug| format!("{CODEX_PREFIX}{slug}")),
             models,
             credentials: Vec::new(),
             host: PIPE_LABEL.into(),
         }))
+    }
+
+    /// Resolve only the static catalog for an explicit agent model search.
+    /// Looking for an alias must never start a Codex login query.
+    pub(in crate::execution) fn prepare_codex_catalog(
+        &self,
+        environment: &ChatEnvironment,
+        settings: &ProvidersSettings,
+        generation: u64,
+    ) {
+        if self.codex(environment, settings, generation).pending {
+            self.codex_within(environment, settings, generation, None);
+        }
     }
 
     /// Reads the Codex login through the pipe when the chat's resolution

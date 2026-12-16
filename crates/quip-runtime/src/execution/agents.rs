@@ -1,5 +1,6 @@
 //! Daemon admission and control for coordinated local agents.
 
+mod approval;
 mod external;
 mod schedule;
 pub(super) mod workspace;
@@ -25,11 +26,7 @@ pub(crate) struct MailViews(Arc<Coordination>);
 
 impl MailViews {
     pub(crate) fn view(&self) -> quip_store::MailView {
-        let policy = self.0.policy(self.0.settings());
-        quip_store::MailView {
-            engine_available: policy.engine_available,
-            paused_root: policy.paused_root,
-        }
+        self.0.policy(self.0.settings()).mail_view()
     }
 }
 
@@ -48,6 +45,7 @@ pub(super) struct Coordination {
     blobs: Arc<BlobStore>,
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
+    approvals: approval::Pending,
     spawn_lock: Mutex<()>,
     engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
 }
@@ -80,6 +78,7 @@ impl Coordination {
             saved_settings: config.agents_from_settings.then(|| settings.clone()),
             blobs,
             signal: Arc::new(Notify::new()),
+            approvals: approval::Pending::default(),
             spawn_lock: Mutex::new(()),
             engine_routes: config.engine_routes.clone(),
         }
@@ -179,6 +178,7 @@ impl Coordination {
         policy.max_depth = settings.max_depth;
         policy.root_permissions = settings.permissions;
         policy.paused_root = settings.mail.paused_root;
+        policy.provider_wakes = true;
         policy.engine_available = self
             .engine_routes
             .as_ref()
@@ -326,15 +326,6 @@ impl Coordination {
             .await
             .map_err(|error| refused(Act::Start, &error))?;
         let settings = self.settings();
-        let workspace_choice = args.workspace.unwrap_or_else(|| {
-            current
-                .as_ref()
-                .map_or(settings.default_workspace, |agent| match agent.workspace {
-                    AgentWorkspace::Research => AgentWorkspaceChoice::Research,
-                    AgentWorkspace::Shared => AgentWorkspaceChoice::Shared,
-                    AgentWorkspace::Worktree { .. } => AgentWorkspaceChoice::Worktree,
-                })
-        });
         // The parent's stored cap, which is full access under a root chat.
         // The settings stay out of the child's record: they apply to every
         // agent live, so a later widening reaches the child too.
@@ -343,6 +334,24 @@ impl Coordination {
             .await
             .map_err(|error| refused(Act::Start, &error))?
             .map_or(AgentPermissions::FULL, |record| record.permissions);
+        let workspace_choice = args.workspace.unwrap_or_else(|| {
+            // A research agent may delegate but cannot create a Git
+            // checkout. Keep its implicit children read-only too. Explicit
+            // worktree requests still go through the normal permission check.
+            if current.is_none()
+                && settings.default_workspace == AgentWorkspaceChoice::Worktree
+                && (!cap.shell || !AgentCapability::FileWrite.allowed_by(cap))
+            {
+                return AgentWorkspaceChoice::Research;
+            }
+            current
+                .as_ref()
+                .map_or(settings.default_workspace, |agent| match agent.workspace {
+                    AgentWorkspace::Research => AgentWorkspaceChoice::Research,
+                    AgentWorkspace::Shared => AgentWorkspaceChoice::Shared,
+                    AgentWorkspace::Worktree { .. } => AgentWorkspaceChoice::Worktree,
+                })
+        });
         let limit = workspace_limit(cap, workspace_choice == AgentWorkspaceChoice::Research);
         // A request is a deliberate cap, even above the settings, which
         // limit the child live. A field it leaves out keeps the parent's,
@@ -374,6 +383,8 @@ impl Coordination {
                 .map_or(AgentWorkspace::Shared, |agent| agent.workspace.clone()),
         };
         let mut spec = SpawnAgent {
+            effort: args.effort.clone(),
+            reason: args.reason.clone(),
             context: args.context,
             id,
             parent_id: parent,
@@ -402,6 +413,38 @@ impl Coordination {
         if let Some(denied) = spawn_refusal(user, cap, settings.permissions, limit, permissions) {
             return Err(SpawnError::Denied(denied));
         }
+        // The daemon must stay available while the user is deciding. Keep
+        // registration serialized, never the time spent awaiting an answer.
+        drop(_serial);
+        let selection = self
+            .select_child(parent, actor, &args, &checkout, settings.permissions)
+            .await?;
+        let _serial = tokio::select! {
+            biased;
+            _ = checkout.cancellation.cancelled() => return Err(ToolError::Refused(NOT_RUN.into()).into()),
+            lock = self.spawn_lock.lock() => lock,
+        };
+        // Another caller with this operation id may have completed while
+        // the prompt was open. Replay before touching a workspace.
+        let replay = AgentCommand::Spawn(Box::new(spec.clone()));
+        if let Some(outcome) = self
+            .journal
+            .call(move |store| store.replay_agent(operation, &replay, actor))
+            .await
+            .map_err(|error| refused(Act::Start, &error))?
+        {
+            return Ok(Spawned {
+                outcome,
+                limit,
+                settings: self.settings().permissions,
+            });
+        }
+        if settings != self.settings() {
+            return Err(approval::rejected(
+                "The agent permissions changed before the child started",
+            )
+            .into());
+        }
         let check = spec.clone();
         let mut policy = self.policy(settings);
         if let Some(routes) = &self.engine_routes {
@@ -411,7 +454,11 @@ impl Coordination {
                 hot.as_ref()
                     .and_then(|settings| settings.default_model.as_deref()),
             );
+        } else if !selection.external && args.context.is_some() {
+            policy.context_grants = Some(checkout.inference.endpoint_grants());
         }
+        policy.automatic_name = args.name.is_none();
+        policy.child_model = Some(selection);
         let preflight_policy = policy.clone();
         self.journal
             .call(move |store| store.preflight_agent_spawn(actor, &preflight_policy, &check))
@@ -693,12 +740,14 @@ fn update_request(
 
 struct SpawnCheckout<'a> {
     context: &'a ToolContext,
+    inference: &'a chat_models::ChatInference,
     model_tool: Option<(RunLease, ToolInvocationId)>,
     cancellation: Cancellation,
 }
 
 #[derive(Clone)]
 struct ModelCoordination {
+    inference: chat_models::ChatInference,
     coordination: Arc<Coordination>,
     session: SessionId,
     tool_context: ToolContext,
@@ -731,6 +780,7 @@ impl CoordinatedTools for ModelCoordination {
                             args,
                             SpawnCheckout {
                                 context: &self.tool_context,
+                                inference: &self.inference,
                                 model_tool: Some((lease, invocation)),
                                 cancellation,
                             },
@@ -788,6 +838,9 @@ impl CoordinatedTools for ModelCoordination {
                         )),
                     }
                 }
+                CoordinatedCall::List(args) if args.models => {
+                    output(&self.inference.child_models())?
+                }
                 CoordinatedCall::List(args) => {
                     let records = coordination
                         .journal
@@ -801,19 +854,29 @@ impl CoordinatedTools for ModelCoordination {
                         .await
                         .map_err(|error| refused(Act::Read, &error))?;
                     let summaries = records.iter().map(|child| serde_json::json!({
-                        "id": child.id, "state": child.state, "objective": child.objective.chars().take(512).collect::<String>(),
+                        "id": child.id, "model": child.model, "state": child.state, "objective": child.objective.chars().take(512).collect::<String>(),
                         "workspace": child.workspace,
                     })).collect::<Vec<_>>();
                     let ceiling = coordination.settings().permissions;
                     output(&with_effective(summaries, &records, ceiling))?
                 }
                 CoordinatedCall::Result(args) => {
-                    let result = coordination
+                    let blobs = coordination.blobs.clone();
+                    let report = coordination
                         .journal
-                        .call(move |store| direct_child(store, session, args.agent_id))
+                        .call(move |store| {
+                            let child = direct_child(store, session, args.agent_id)?;
+                            schedule::result_page(store, child, args.latest_answer)
+                        })
                         .await
                         .map_err(|error| refused(Act::Read, &error))?;
-                    output(&(result.id, result.state, result.reason, result.result))?
+                    let report = tokio::task::spawn_blocking(move || {
+                        report.read(&blobs, args.offset, args.source)
+                    })
+                    .await
+                    .map_err(|_| ToolError::Refused("Could not retrieve child text".into()))?
+                    .map_err(|error| refused(Act::Read, &error))?;
+                    output(&report)?
                 }
                 CoordinatedCall::MailRead(args) => {
                     let items = coordination
@@ -1048,12 +1111,27 @@ fn refused(act: Act, error: &StoreError) -> ToolError {
 }
 
 impl Supervisor {
+    #[cfg(test)]
     pub(super) fn agent_tools(
         &self,
         session: SessionId,
         context: &ToolContext,
     ) -> Arc<dyn CoordinatedTools> {
+        self.agent_tools_for(
+            session,
+            context,
+            self.chat_inference_for(&self.journal, &self.turn_settings()),
+        )
+    }
+
+    pub(super) fn agent_tools_for(
+        &self,
+        session: SessionId,
+        context: &ToolContext,
+        inference: chat_models::ChatInference,
+    ) -> Arc<dyn CoordinatedTools> {
         Arc::new(ModelCoordination {
+            inference,
             coordination: self.coordination.clone(),
             session,
             tool_context: context.clone(),
@@ -1109,6 +1187,12 @@ impl Supervisor {
         let parent = request.session_id;
         let actor = AgentActor::User;
         let result = match request.command {
+            User::DecideModel { .. } => {
+                return Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "Expected an attached terminal for this decision",
+                ));
+            }
             User::Spawn(args) => {
                 let session = self
                     .journal
@@ -1116,6 +1200,10 @@ impl Supervisor {
                     .await
                     .map_err(store_error)?;
                 let prepared = self.prepare_execution(session)?;
+                let external = self.external_chat(&self.journal, parent, None).await;
+                let inference = self
+                    .chat_inference_for(&self.journal, &self.turn_settings())
+                    .with_external(external);
                 return self
                     .coordination
                     .spawn(
@@ -1125,6 +1213,7 @@ impl Supervisor {
                         *args,
                         SpawnCheckout {
                             context: &prepared.tool_context,
+                            inference: &inference,
                             model_tool: None,
                             cancellation: Cancellation::new(),
                         },

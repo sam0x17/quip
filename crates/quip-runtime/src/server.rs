@@ -442,6 +442,11 @@ async fn serve_inner(
         .map(|baseline| Arc::new(LiveSettings::new(baseline)));
     lifecycle.settings = live_settings.clone();
     let database = guard.paths.database();
+    let blobs = Arc::new(
+        BlobStore::open(guard.paths.state.join("blobs"))
+            .map_err(|error| RuntimeError::State(error.to_string()))?,
+    );
+    let queue_blobs = blobs.clone();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
     let journal = JournalHandle::new(sender);
@@ -455,6 +460,7 @@ async fn serve_inner(
             let _guard = worker_guard;
             worker_start();
             let store = Store::open(&database).and_then(|mut store| {
+                store.set_queue_blobs(queue_blobs);
                 store.recover_interrupted(now_ms())?;
                 Ok(store)
             });
@@ -539,7 +545,6 @@ async fn serve_inner(
         }
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
         let tool_signal = supervisor.as_ref().map(Supervisor::tool_signal);
-        let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         // Imported histories can retain a large mapping across journal jobs.
         let stats_admission = Arc::new(tokio::sync::Semaphore::new(2));
@@ -1152,7 +1157,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         state,
         models,
     } = services;
-    if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
+    let peer = stream.peer_cred()?;
+    let pid = peer.pid();
+    let tool_connection = quip_tools::is_tool_process(pid);
+    let mut offered = None;
+    if peer.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
     let mut binding = Binding::default();
@@ -1259,10 +1268,47 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         let accepts_lifecycle = request.version == LIFECYCLE_PROTOCOL_VERSION
             && matches!(request.action, ClientAction::Lifecycle(_));
         let may_set_launch = std::mem::take(&mut first_request);
+        let poll = match &request.action {
+            ClientAction::GetMailboxSummary { session_id } if bound.is_none() => Some(*session_id),
+            _ => None,
+        };
+        let decision = match &request.action {
+            ClientAction::AgentCommand(command) => match command.command {
+                AgentUserCommand::DecideModel { review, allow } => {
+                    Some((command.session_id, review, allow))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let result = if request.version != PROTOCOL_VERSION && !accepts_lifecycle {
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if (matches!(&request.action, ClientAction::AgentCommand(command)
+                if matches!(command.command, AgentUserCommand::Spawn(_) | AgentUserCommand::DecideModel { .. }))
+            || matches!(&request.action, ClientAction::SetChatModels(_)))
+            && (tool_connection || quip_tools::is_tool_process(pid))
+        {
+            Err(protocol(
+                ErrorCode::InvalidRequest,
+                "Only a user terminal can change chat models, start or approve a child through this interface",
+            ))
+        } else if let Some((session, id, allow)) = decision {
+            if bound.is_none()
+                && offered == Some((session, id))
+                && mail_views
+                    .as_ref()
+                    .is_some_and(|views| views.decide(session, id, allow))
+            {
+                offered = None;
+                Ok(ServerResult::ChildModelDecisionRecorded)
+            } else {
+                Err(protocol(
+                    ErrorCode::Conflict,
+                    "This terminal has no matching agent request. Check the current chat.",
+                ))
+            }
         } else if matches!(request.action, ClientAction::GetToolSummaries { .. })
             && !tool_summaries.admit(Instant::now(), TOOL_SUMMARY_REQUESTS_PER_SECOND)
         {
@@ -1913,6 +1959,20 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 &durable,
                 resources.paths().launch.extensions.clone(),
             );
+        }
+        let mut result = result;
+        if let (Some(session), Ok(ServerResult::MailboxSummary(summary)), Some(views)) =
+            (poll, &mut result, &mail_views)
+            && !tool_connection
+            && !quip_tools::is_tool_process(pid)
+        {
+            for child in &mut summary.active_agents {
+                child.phase = child
+                    .run_id
+                    .and_then(|id| durable_previews.as_ref()?.phase(id));
+            }
+            summary.child_model_review = views.poll_review(session);
+            offered = summary.child_model_review.as_ref().map(|r| (session, r.id));
         }
         let result = match (result, &settings_hold) {
             (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {

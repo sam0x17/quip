@@ -379,3 +379,85 @@ async fn a_codex_auth_command_gives_the_bearer_and_its_token_is_redacted() {
     assert!(!body.contains(COMMAND_TOKEN));
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn opus_medium_can_delegate_to_astra_max_without_changing_its_own_effort() {
+    use super::claude::fake_providers::{FakeAnthropic, anthropic};
+    let (_local, endpoint) = listener().await;
+    let codex = FakeResponses::start().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.codex.enabled = ProviderEnabled::On;
+    config.providers.claude.enabled = ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let base = format!("{}/backend-api/codex", codex.origin());
+    let home = codex_home(&fixture, "fixture codex", &base);
+    let mut catalog = catalog();
+    let model = &mut catalog["models"][0];
+    model["slug"] = "gpt-fixture-astra".into();
+    model["display_name"] = "GPT fixture Astra".into();
+    model["supported_reasoning_levels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"effort":"max","description":"Maximum"}));
+    fs::write(home.join("catalog.json"), catalog.to_string()).unwrap();
+    let mut env = codex_environment(&fixture, &home);
+    env.extend([
+        ("ANTHROPIC_BASE_URL".into(), claude.base_url().into()),
+        (
+            "ANTHROPIC_AUTH_TOKEN".into(),
+            "quip-sentinel-anthropic".into(),
+        ),
+    ]);
+    let chat = fixture.session_with_environment(&mut client, env).await;
+    let initial = state(&mut client, chat.id).await;
+    let before = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("claude/claude-opus-5-5".into()),
+            ChatModelChange::Effort(Some("medium".into())),
+        ]),
+    )
+    .await
+    .unwrap();
+    claude.push(anthropic::tool_use("claude-opus-5-5","toolu_astra","agent_spawn",json!({
+        "model":"astra","effort":"max","objective":"Review from a different model.","workspace":"research",
+    })));
+    for _ in 0..4 {
+        claude.push(anthropic::text("claude-opus-5-5", "Received."));
+    }
+    codex.push(responses::text("gpt-fixture-astra", "Independent result."));
+    let run = turn(&mut client, &chat, "Please ask Astra Max to review.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let children = super::agents::list(&mut client, chat.id).await;
+    let [child] = children.as_slice() else {
+        panic!("expected one independent review")
+    };
+    assert_eq!(child.model, "codex/gpt-fixture-astra");
+    let done = super::agents::child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(done.result.unwrap().summary, "Independent result.");
+    let requests = codex.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = requests[0].json();
+    assert_eq!(sent["model"], "gpt-fixture-astra");
+    assert_eq!(sent["reasoning"]["effort"], "max");
+    assert_eq!(
+        state(&mut client, chat.id).await.preferences,
+        before.preferences
+    );
+    assert_eq!(
+        claude
+            .requests()
+            .into_iter()
+            .find(|req| req.path() == "/v1/messages")
+            .unwrap()
+            .json()["output_config"]["effort"],
+        "medium"
+    );
+    daemon.stop().await;
+}

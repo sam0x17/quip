@@ -424,7 +424,7 @@ pub(in crate::agents) fn decide(
             format!("Sent. {subject} sees it before its next model request."),
         ));
     }
-    if !policy.engine_available {
+    if !policy.mail_view().admits(c, mail.to)? {
         return Ok(held(
             HoldReason::EngineStopped,
             format!("the engine is stopped. {subject} reads it when the engine runs again."),

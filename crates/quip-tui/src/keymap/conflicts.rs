@@ -183,6 +183,9 @@ pub(crate) const SURFACES: &[Surface] = &[
 pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (TuiEditorCursorUp, TuiSelectUp),
     (TuiEditorCursorDown, TuiSelectDown),
+    // Down at the empty draft when no completion menu is open.
+    (TuiEditorCursorDown, AppAgentsFocus),
+    (TuiSelectDown, AppAgentsFocus),
     (TuiEditorCursorLineStart, AppTreeFilterAll),
     (TuiEditorCursorWordLeft, AppTreeFoldOrUp),
     (TuiEditorCursorWordRight, AppTreeUnfoldOrDown),
@@ -295,9 +298,9 @@ pub(crate) fn conflicts(keymap: &Keymap) -> Vec<String> {
         {
             continue;
         }
-        if matches!(action, AppAgentsFocus | AppAgentsApproval) {
+        if action == AppAgentsApproval {
             lines.push(format!(
-                "{}: the agents panel is unavailable in this client",
+                "{}: the agent approval shortcut is unavailable in this client",
                 action.id()
             ));
         } else if debug_active
@@ -413,9 +416,7 @@ mod tests {
             .filter(|action| !covered.contains(action))
             .map(|action| action.id())
             .collect();
-        // These IDs are reserved for the future agents panel. Neither
-        // intercepts a key in the current client.
-        assert_eq!(missing, ["app.agents.focus", "app.agents.approval"]);
+        assert_eq!(missing, ["app.agents.approval"]);
     }
 
     #[test]
@@ -478,7 +479,9 @@ mod tests {
                 Platform::default(),
                 &[(AppAgentsFocus, &["ctrl+o"])]
             )),
-            ["app.agents.focus: the agents panel is unavailable in this client"]
+            [
+                "ctrl+o: app.agents.focus and app.tools.expand both apply in the chat editor; app.tools.expand runs first"
+            ]
         );
     }
 

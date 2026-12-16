@@ -424,17 +424,78 @@ pub struct QueuedDraftId {
     pub input_id: NodeId,
 }
 
+/// A queue record keeps short strings as written by earlier builds.
+/// Stored text uses a bounded preview for display. Only replies to an
+/// editor carry restored text, encoded to bound JSON escaping.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum QueuedBody {
+    Inline(String),
+    Stored {
+        source: Box<BlobRef>,
+        preview: String,
+    },
+    Restored {
+        #[serde(with = "crate::protocol::prompt_text")]
+        text_base64: String,
+    },
+}
+
+impl From<String> for QueuedBody {
+    fn from(value: String) -> Self {
+        Self::Inline(value)
+    }
+}
+
+impl From<&str> for QueuedBody {
+    fn from(value: &str) -> Self {
+        Self::Inline(value.to_owned())
+    }
+}
+
+impl QueuedBody {
+    pub fn preview(text: &str) -> String {
+        text.chars().take(256).collect()
+    }
+
+    /// Never let a preview stand in for editable text.
+    pub fn complete(&self) -> Option<&str> {
+        match self {
+            Self::Inline(text) | Self::Restored { text_base64: text } => Some(text),
+            Self::Stored { .. } => None,
+        }
+    }
+
+    pub fn byte_length(&self) -> u64 {
+        match self {
+            Self::Inline(text) | Self::Restored { text_base64: text } => text.len() as u64,
+            Self::Stored { source, .. } => source.byte_length,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedInput {
     pub id: NodeId,
     pub kind: QueuedInputKind,
     /// Editable draft including the original template invocation and file labels.
-    pub text: String,
+    pub text: QueuedBody,
     /// Body frozen when the template was accepted into the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expanded: Option<String>,
+    pub expanded: Option<QueuedBody>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<InputAttachment>,
+}
+
+impl QueuedInput {
+    /// True only when an editor can use the full original and frozen text.
+    pub fn complete(&self) -> bool {
+        self.text.complete().is_some()
+            && self
+                .expanded
+                .as_ref()
+                .is_none_or(|body| body.complete().is_some())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

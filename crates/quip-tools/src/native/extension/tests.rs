@@ -10,7 +10,7 @@ fn script(mode: &str) -> String {
     format!(
         r#"
 printf '%s\n' "$$" >> pids
-printf '%s|%s|%s\n' "$PWD" "$CHAT_VALUE" "${{HOME-unset}}" > environment
+printf '%s|%s|%s|%s\n' "$PWD" "$CHAT_VALUE" "${{HOME-unset}}" "$QUIP_TOOL_PROCESS" > environment
 mode={mode}
 while IFS= read -r line; do
     field=${{line#*\"id\":}}
@@ -61,6 +61,7 @@ fn session(directory: &Path, mode: &str, timeout: Duration) -> ExtensionSession 
                 ("PATH".into(), "/usr/bin:/bin".into()),
                 ("PWD".into(), directory.into()),
                 ("CHAT_VALUE".into(), "from-chat".into()),
+                ("QUIP_TOOL_PROCESS".into(), "ignored".into()),
             ],
             call_timeout: timeout,
             verify: Vec::new(),
@@ -101,8 +102,9 @@ async fn starts_lazily_dispatches_and_shuts_down_with_a_clean_environment() {
     assert_eq!(description.definitions[0].name, "ext__fake__echo");
     assert_eq!(
         fs::read_to_string(directory.path().join("environment")).unwrap(),
-        format!("{}|from-chat|unset\n", directory.path().display())
+        format!("{}|from-chat|unset|1\n", directory.path().display())
     );
+    assert!(crate::is_tool_process(Some(pids(directory.path())[0])));
 
     let result = session
         .call_tool(

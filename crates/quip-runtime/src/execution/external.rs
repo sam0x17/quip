@@ -154,6 +154,25 @@ impl ChatEnvironment {
     }
 }
 
+/// Keep CLI and agent aliases on the same configured wire ids. An
+/// override excluded from this chat's list must not select another model.
+fn claude_aliases(config: &ClaudeConfig, listed: &[ClaudeModel]) -> Vec<(String, String)> {
+    ["default", "opus", "opusplan", "sonnet", "haiku", "fable"]
+        .into_iter()
+        .filter_map(|alias| {
+            let (wire, _, one_m) = models::resolve_alias(alias, &config.env);
+            let mut same = listed
+                .iter()
+                .filter(|model| model.external().wire_model == wire);
+            let found = same
+                .clone()
+                .find(|model| model.row.id.ends_with(models::ONE_M_SUFFIX) == one_m)
+                .or_else(|| same.next())?;
+            Some((alias.to_owned(), found.row.id.clone()))
+        })
+        .collect()
+}
+
 /// One Claude model a chat can select.
 pub(crate) struct ClaudeModel {
     pub(crate) row: ChatModel,
@@ -271,6 +290,7 @@ pub(crate) struct ReadyClaude {
     /// The credential commands its slots run, on the daemon's cache.
     commands: Vec<CommandCredential>,
     pub(crate) models: Vec<ClaudeModel>,
+    pub(crate) aliases: Vec<(String, String)>,
     /// The headers it fills and where their values come from, as labels.
     credentials: Vec<CredentialSlot>,
     /// The endpoint's host.
@@ -1053,6 +1073,7 @@ impl ExternalProviders {
         ClaudeState::Ready(Box::new(ReadyClaude {
             transport: ClaudeTransport::Direct(provider.with_memory(memory)),
             commands,
+            aliases: claude_aliases(config, &models),
             models,
             credentials: slots,
             host,

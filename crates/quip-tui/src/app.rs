@@ -30,6 +30,7 @@ mod interrupt;
 #[cfg(test)]
 mod links_tests;
 pub(crate) mod listing;
+mod live_agents;
 mod login;
 mod mcp;
 mod models;
@@ -344,8 +345,15 @@ async fn run_client(
                 app.attachments.reading = false;
                 dirty = true;
             }
-            _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
-                let _ = actions.try_send(Action::CheckEphemeral);
+            _ = expiry.tick(), if app.refresh_agent_clock()
+                || (app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral)) => {
+                if app.screen == Screen::Picker {
+                    let _ = actions.try_send(Action::CheckEphemeral);
+                } else {
+                    // An idle parent's clock needs only one redraw per second.
+                    frames.receive(Cause::Tick, dirty);
+                    dirty = true;
+                }
             }
             changed = app.git_watch.refresh(&mut git_tick, &mut app.git_branch),
                 if app.screen == Screen::Chat && app.session.is_some() && !app.switching
@@ -491,6 +499,7 @@ async fn run_client(
                 session.id,
                 paste,
                 remote,
+                &app.editor,
                 &mut app.attachments,
             ));
             dirty = true;
@@ -703,6 +712,7 @@ struct App {
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
+    agent_panel: live_agents::Panel,
     preview: Option<TurnPreview>,
     /// For older daemons, keep the first observed model's accounting.
     preview_cache_apart: Option<bool>,
@@ -909,6 +919,7 @@ impl Default for App {
             started_goal: None,
             agent: None,
             mailbox: None,
+            agent_panel: Default::default(),
             preview: None,
             preview_cache_apart: None,
             preview_head: None,
@@ -1379,6 +1390,7 @@ impl App {
                 // A paste is input other than a focus key, so it leaves
                 // Alt+O's item focus, as a typed character does.
                 self.focus = None;
+                self.agent_panel.focus = None;
                 let had_hint = self.input.close_hint_until.is_some();
                 self.input.disarm_close();
                 if self.restoring_inputs {
@@ -1524,16 +1536,21 @@ impl App {
             self.scroll.scroll_to_end();
             return true;
         }
+        let focused_agent = self.agent_panel.focus.is_some();
+        if self.agent_click(mouse, actions) {
+            return true;
+        }
+        let closed_panel = focused_agent && self.agent_panel.focus.is_none();
         if let Some(redraw) = self.composer_mouse(mouse, actions) {
-            return redraw;
+            return redraw || closed_panel;
         }
         if let Some(redraw) = self.select_mouse(mouse, actions) {
-            return redraw;
+            return redraw || closed_panel;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
             MouseEventKind::ScrollDown => self.scroll.scroll_by(WHEEL_ROWS),
-            _ => return false,
+            _ => return closed_panel,
         }
         true
     }
@@ -1663,6 +1680,7 @@ impl App {
                     self.git_branch = self.git_watch.reset(Path::new(session.effective_cwd()));
                 }
                 self.observe_messages(&nodes);
+                self.agent_panel.attached(&session);
                 self.session = Some(*session);
                 self.branch = Some(branch);
                 self.observe_run(run);
@@ -2147,7 +2165,10 @@ impl App {
                         });
                     }
                     let count = items.len();
-                    let mut parts: Vec<_> = items.iter().map(|input| input.text.as_str()).collect();
+                    let mut parts: Vec<_> = items
+                        .iter()
+                        .map(|input| input.text.complete().expect("verified queue reply"))
+                        .collect();
                     if !self.editor.is_empty() {
                         parts.push(self.editor.text());
                     }
@@ -2387,6 +2408,7 @@ impl App {
             self.input.goal_pause = None;
             self.agent = None;
             self.mailbox = None;
+            self.agent_panel = Default::default();
             self.preview = None;
             self.input_queue = None;
             self.restoring_inputs = false;
@@ -2545,6 +2567,7 @@ impl App {
             self.status = "Search query exceeds 1024 bytes; paste was not inserted.".into();
             return;
         }
+        self.agent_panel.focus = None;
         self.input.menu.close();
         if let Err(error) = self.editor.insert(text) {
             self.status = error.to_string();

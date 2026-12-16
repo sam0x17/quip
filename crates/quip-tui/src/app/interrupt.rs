@@ -352,7 +352,7 @@ impl App {
         }
         let queued = items
             .iter()
-            .map(|input| input.text.as_str())
+            .map(|input| input.text.complete().expect("verified queue reply"))
             .collect::<Vec<_>>()
             .join("\n\n");
         let text = [queued.as_str(), self.editor.text()]

@@ -131,7 +131,7 @@ Use `/anon` to keep a conversation in memory. In an existing conversation you ca
 
 Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In the terminal, drop files into the editor or press Ctrl-V to paste. Quip captures the contents when you paste, including when you queue the message for later. In a remote chat, transfer starts before you press Enter.
 
-Quip accepts PNG, JPEG, GIF and WebP images. It can shrink large pasted images to fit 16 MiB each, within a 40 megapixel decoding budget. You can attach up to 16 files totaling 32 MiB. Drop a PDF or DOCX to attach its text. Extracted text must fit in 4 MiB. Scanned PDFs need a text layer. On Linux, PDF extraction uses `pdftotext` from poppler-utils and DOCX extraction uses Python 3.
+Quip accepts PNG, JPEG, GIF and WebP images. You can attach up to 16 files totaling 32 MiB. Quip keeps images that fit and shrinks larger pastes locally to fit both the 16 MiB per-image limit and the space left in the draft. It reserves space for documents first, then shares the rest among the new images. Resizing is limited to 40 megapixels. Drop a PDF or DOCX to attach its text. Extracted text must fit in 4 MiB. Scanned PDFs need a text layer. On Linux, PDF extraction uses `pdftotext` from poppler-utils and DOCX extraction uses Python 3.
 
 `quip resume` shows chats from all projects immediately. Tab switches to the current folder. Inside a chat, `/resume` starts in the current folder.
 
@@ -163,7 +163,11 @@ If Quip lost a tool result, send a message with **Enter** or use `/goal resume`.
 
 Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal clear` (also `/goal cancel`) to control the goal, and `/goal queue <objective>` to line up another one. A new objective entered with `/goal` while a goal runs also joins the queue. Expand a **Goal report** row to inspect the model's checks and limitations. Use `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
 
-Use `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.
+Use `/agents` to see delegated tasks or send a reply. Quip gives unnamed agents a philosopher’s name. Coding agents use separate Git worktrees by default.
+
+The activity line shows the number of active children, what they’re doing and how long they’ve been working. Press **Down** with an empty draft or click **[+]** in fullscreen to expand it. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
+
+To request an independent review, try “Ask Fable Max for a cold read of the plan.” The model must be available in `/model`. Agents are instructed to use a different model family only when you explicitly ask. With full access Quip skips the extra confirmation. With restricted access, use `/agents allow CODE` or `/agents deny CODE` in the parent chat when prompted. A decision applies to one request. If the selected model is unavailable, Quip won’t silently replace it.
 
 Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell, and **Agent permissions and coordination** in `/settings` sets file, shell, browser, and subagent access one by one. A change needs no restart. It reaches running chats, goals and subagents at their next tool call and their next model request, which offers only the tools the permissions allow; a tool that has already started is not stopped. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 

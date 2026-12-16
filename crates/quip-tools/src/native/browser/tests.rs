@@ -60,6 +60,7 @@ set -eu
 [ "$3" = '{}' ]
 [ "$4" = --v8-max-heap-mb ] && [ "$5" = 512 ]
 [ "$6" = --http-max-response-size ] && [ "$7" = 33554432 ]
+[ "$QUIP_TOOL_PROCESS" = 1 ]
 [ "$LIGHTPANDA_DISABLE_TELEMETRY" = true ]
 [ "$LIGHTPANDA_DISABLE_CORE_DUMP" = 1 ]
 [ -z "${{KEENABLE_API_KEY+x}}${{BRAVE_API_KEY+x}}${{LP_BROWSER_FIXTURE_SECRET+x}}" ]
@@ -140,6 +141,8 @@ async fn browser_sessions_discover_the_tools_and_own_distinct_profiles() {
         ._profile
         .path()
         .to_owned();
+    let pid = fs::read_to_string(first_profile.join("browser.pid")).unwrap();
+    assert!(crate::is_tool_process(Some(pid.trim().parse().unwrap())));
     let mut isolated = LightpandaSession::new(&executable).unwrap();
     isolated.definitions(&cancellation).await.unwrap();
     assert_ne!(

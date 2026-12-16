@@ -183,6 +183,9 @@ pub struct Sampling {
 pub struct ChatModelPreferences {
     pub revision: Revision,
     pub model: Option<String>,
+    /// The route selected with a child model. Absent for older chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_route: Option<Box<crate::AgentModelRoute>>,
     pub thinking: Option<ReasoningLevel>,
     /// Requested per-chat context ceiling. `None` follows the effective
     /// ceiling of the backend generation that serves the chat. A value above

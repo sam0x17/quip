@@ -2,7 +2,10 @@ use super::{
     Cancellation, GitWorktree, ToolContext, ToolError, ToolResult, check_cancelled, entry_exists,
     invalid, validate_oid,
 };
-use crate::native::spawning;
+use crate::native::{
+    spawning,
+    tool_process::{MARKER, ToolGroup},
+};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -92,7 +95,11 @@ impl Git {
             .collect()
     }
 
-    fn command(&self, cwd: &Path, args: &[&str]) -> Command {
+    fn start_query(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> io::Result<(tokio::process::Child, ToolGroup)> {
         let mut command = Command::new(&self.program);
         command
             .args(self.argv(args))
@@ -105,11 +112,21 @@ impl Git {
                     .map(|(key, value)| (key, value)),
             )
             .env("PWD", cwd)
+            .env(MARKER, "1")
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        command
+        spawning::exclusive(|| {
+            let child = command.spawn()?;
+            let group = ToolGroup::register(
+                child
+                    .id()
+                    .ok_or_else(|| io::Error::other("Git returned no process ID"))?,
+            );
+            Ok((child, group))
+        })
     }
 
     async fn query(&self, cwd: &Path, args: &[&str]) -> Result<(ExitStatus, Vec<u8>), ToolError> {
@@ -126,7 +143,7 @@ impl Git {
         limit: u64,
     ) -> Result<Option<(ExitStatus, Vec<u8>)>, ToolError> {
         self.within_deadline(async {
-            let mut process = spawning::exclusive(|| self.command(cwd, args).spawn())?;
+            let (mut process, _group) = self.start_query(cwd, args)?;
             let stdout = process.stdout.take().expect("piped git stdout");
             let mut data = Vec::new();
             stdout
@@ -373,8 +390,7 @@ impl Git {
 
     async fn check_index_visibility(&self, cwd: &Path) -> Result<(), ToolError> {
         self.within_deadline(async {
-            let mut process =
-                spawning::exclusive(|| self.command(cwd, &["ls-files", "-v", "-z"]).spawn())?;
+            let (mut process, _group) = self.start_query(cwd, &["ls-files", "-v", "-z"])?;
             let mut output = process.stdout.take().expect("piped git stdout");
             let mut first = true;
             let mut chunk = [0u8; 8192];
@@ -419,7 +435,7 @@ impl Git {
             self.cancellation.clone(),
             Some(timeout),
             true,
-            None,
+            super::super::shell::GateSource::Git,
         )
         .await
     }

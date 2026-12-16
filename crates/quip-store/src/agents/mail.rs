@@ -31,6 +31,87 @@ impl Store {
         }
     }
 
+    /// Read the exact public response identified by the agent report scan.
+    pub fn agent_response(&self, child: &AgentRecord, id: NodeId) -> Result<Message> {
+        let item = crate::node(&self.connection, id)?;
+        if item.session_id == child.id
+            && item.branch_id == child.branch_id
+            && let NodePayload::Message(message) = item.payload
+            && message.role == Role::Assistant
+            && !message
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
+        {
+            return Ok(message);
+        }
+        Err(StoreError::Invalid(
+            "The child response is no longer available".into(),
+        ))
+    }
+
+    /// Only an answer sent by this direct child to this parent on its
+    /// current assignment. An external message must never supply it.
+    pub fn latest_agent_answer(
+        &self,
+        child: &AgentRecord,
+    ) -> Result<Option<(AgentMail, Option<Message>)>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        let value: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT json_extract(m.record, '$.mail'), a.record FROM mail m
+             JOIN agent_mail a ON a.id = m.id
+             WHERE m.sender = ?1 AND m.recipient = ?2 AND a.first_event > ?3
+               AND json_extract(m.record, '$.mail.kind') = 'answer'
+               AND json_extract(a.record, '$.origin') = 'agent'
+             ORDER BY a.first_event DESC LIMIT 1",
+                params![
+                    child.id.to_string(),
+                    child.parent_id.to_string(),
+                    sql_integer(child.assignment_event)?
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((mail, context)) = value else {
+            return Ok(None);
+        };
+        check_record(&mail)?;
+        check_record(&context)?;
+        let mail: AgentMail = serde_json::from_str(&mail)?;
+        let context: AgentMailContext = serde_json::from_str(&context)?;
+        if !context.captured {
+            return Ok(Some((mail, None)));
+        }
+        let matches = |id: NodeId| {
+            notices::derived_id(child.id, child.parent_id, &format!("captured:{id}")) == mail.id
+        };
+        let id = if let Some(id) = context.captured_node {
+            matches(id).then_some(id)
+        } else {
+            // Old journals have no node pointer. Only a matching capture
+            // receipt can identify the original answer, never its wording.
+            let mut query = self.connection.prepare_cached(
+                "SELECT id FROM nodes WHERE session_id=?1 ORDER BY ordinal DESC LIMIT 512",
+            )?;
+            let mut found = None;
+            for row in query.query_map([child.id.to_string()], |row| row.get::<_, String>(0))? {
+                if let Ok(id) = row?.parse::<NodeId>()
+                    && matches(id)
+                {
+                    found = Some(id);
+                    break;
+                }
+            }
+            found
+        };
+        let response = id.map(|id| self.agent_response(child, id)).transpose()?;
+        Ok(Some((mail, response)))
+    }
+
     /// The latest `result` mail `child` sent after event `after`, which is
     /// where its current assignment began.
     pub fn latest_result_mail(

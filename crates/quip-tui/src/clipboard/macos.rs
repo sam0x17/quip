@@ -181,7 +181,7 @@ mod tests {
         let Clipboard::Image(bytes) = read_board(&board).unwrap() else {
             panic!("expected PNG")
         };
-        let bytes = prepare(bytes).unwrap();
+        let bytes = prepare(bytes, MAX_UPLOAD_IMAGE_BYTES).unwrap();
         let decoded = ::image::load_from_memory_with_format(&bytes, ImageFormat::Png).unwrap();
         assert_eq!(decoded.to_rgb8(), rgb);
         set("public.png", &vec![0; MAX_UPLOAD_IMAGE_BYTES + 1]);

@@ -450,6 +450,7 @@ impl ExternalProviders {
                 usage: Arc::clone(&self.sessions.usage),
             }),
             commands: Vec::new(),
+            aliases: claude_aliases(config, &models),
             models,
             credentials: Vec::new(),
             host: SESSION_LABEL.into(),

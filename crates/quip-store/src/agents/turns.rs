@@ -79,6 +79,12 @@ impl Store {
         )
     }
 
+    /// A stopped local engine holds back local candidates only. Reading
+    /// the saved selection here neither starts a provider nor claims work.
+    pub fn agent_can_dispatch(&self, id: SessionId, view: MailView) -> Result<bool> {
+        view.admits(&self.connection, id)
+    }
+
     /// Recheck the wake and record ownership in the same transaction that
     /// authorizes the run. A resolved wait is removed only when a claim commits.
     pub fn claim_agent_turn(
@@ -113,14 +119,13 @@ impl Store {
         paused_root: PausedRootMail,
         now: TimestampMs,
     ) -> Result<AgentClaim> {
-        sql_integer(now)?;
-        let limits = self.limits;
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = claim(&tx, &limits, paused_root, false, session_id, model, now)?;
-        crate::txn::commit(tx, "agent.claim_turn", self.path.as_deref())?;
-        Ok(result)
+        self.try_claim_scheduled_turn(
+            session_id,
+            model,
+            MailView::running(paused_root),
+            false,
+            now,
+        )
     }
 
     /// Like `try_claim_agent_turn_with`, for a session whose shared directory
@@ -138,17 +143,47 @@ impl Store {
         paused_root: PausedRootMail,
         now: TimestampMs,
     ) -> Result<AgentClaim> {
+        self.try_claim_scheduled_turn(session_id, model, MailView::running(paused_root), true, now)
+    }
+
+    /// Recheck the recipient's current selection in the claim transaction,
+    /// including interrupted turns and one-turn answers. Ineligible mail
+    /// retains its wake and never arms a rate-limit timer.
+    pub fn try_claim_scheduled_turn(
+        &mut self,
+        session_id: SessionId,
+        model: &str,
+        view: MailView,
+        answers_only: bool,
+        now: TimestampMs,
+    ) -> Result<AgentClaim> {
         sql_integer(now)?;
         let limits = self.limits;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = claim(&tx, &limits, paused_root, true, session_id, model, now)?;
-        if matches!(&result, AgentClaim::Started(claim) if claim.answer.is_none()) {
+        if !view.admits(&tx, session_id)? {
+            return Ok(AgentClaim::Idle);
+        }
+        let result = claim(
+            &tx,
+            &limits,
+            view.paused_root,
+            answers_only,
+            session_id,
+            model,
+            now,
+        )?;
+        if answers_only && matches!(&result, AgentClaim::Started(claim) if claim.answer.is_none()) {
             // Dropping the transaction undoes the claim.
             return Ok(AgentClaim::Idle);
         }
-        crate::txn::commit(tx, "agent.claim_answer_run", self.path.as_deref())?;
+        let operation = if answers_only {
+            "agent.claim_answer_run"
+        } else {
+            "agent.claim_turn"
+        };
+        crate::txn::commit(tx, operation, self.path.as_deref())?;
         Ok(result)
     }
 
@@ -456,7 +491,7 @@ fn claim(
                     && run.state == RunState::Interrupted
                     && run.branch_id == chat.active_branch =>
             {
-                require_model(agent.as_ref(), model)?;
+                require_model(c, agent.as_ref(), model)?;
                 let run = answers::resume_stopped(c, run, now)?;
                 // The restart may have cut a model request short: it counts.
                 answers::count_answer_request(c, run.lease())?;
@@ -552,11 +587,20 @@ fn busy_answers(
     }
 }
 
-fn require_model(agent: Option<&AgentRecord>, model: &str) -> Result<()> {
-    if agent.is_some_and(|agent| agent.model != model) {
-        return Err(StoreError::Conflict(
-            "the child's recorded model is unavailable".into(),
-        ));
+fn require_model(c: &Connection, agent: Option<&AgentRecord>, model: &str) -> Result<()> {
+    // Legacy children name the daemon even when they inherited a chat
+    // selection. A resolved child must retain its choice. A subsequent
+    // explicit /model switch supplies its own destination and revision.
+    if let Some(child) = agent
+        && (child.model != model || child.model_approval_required)
+    {
+        let saved = chat_models::load(c, child.id)?;
+        let switched = saved.revision > 0 && saved.agent_route.is_some() && saved.model.is_some();
+        if !switched && saved.model.as_ref() != Some(&child.model) {
+            return Err(StoreError::Conflict(
+                "the child's recorded model is unavailable".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -616,7 +660,7 @@ fn answer(
     if unsettled.is_some_and(|run| resumable.as_ref().is_none_or(|live| live.id != run)) {
         return Ok(AgentClaim::Idle);
     }
-    require_model(agent.as_ref(), model)?;
+    require_model(c, agent.as_ref(), model)?;
     let resumed = resumable.as_ref().map(|run| RunReturn {
         state: run.state,
         reason: run.reason.clone(),
@@ -690,11 +734,7 @@ fn work(
         {
             return Ok(AgentClaim::Idle);
         }
-        if child.model != model {
-            return Err(StoreError::Conflict(
-                "the child's recorded model is unavailable".into(),
-            ));
-        }
+        require_model(c, Some(child), model)?;
         if let Err(error) = require_agent_parent(c, child) {
             return match error {
                 StoreError::Busy(_) | StoreError::Conflict(_) => Ok(AgentClaim::Idle),
@@ -959,6 +999,8 @@ mod tests {
                 &AgentRequest {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        effort: None,
+                        reason: None,
                         context: None,
                         id: SessionId::new(),
                         parent_id: root,

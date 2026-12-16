@@ -77,6 +77,8 @@ impl Fixture {
                 &AgentRequest {
                     id: CommandId::new(),
                     command: AgentCommand::Spawn(Box::new(SpawnAgent {
+                        effort: None,
+                        reason: None,
                         context: None,
                         id,
                         parent_id: parent,

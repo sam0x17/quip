@@ -364,10 +364,48 @@ pub struct AgentResult {
     pub unresolved: Vec<String>,
 }
 
+/// The destination selected for an agent, alongside the canonical id and
+/// effort in its chat preferences. Only public catalog labels are stored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentModelRoute {
+    Local {
+        provider: String,
+    },
+    External {
+        provider_id: ExternalProviderId,
+        wire_model: String,
+        endpoint_label: String,
+        billing: Billing,
+        via: Option<String>,
+    },
+}
+
+impl From<&ChatModel> for AgentModelRoute {
+    fn from(row: &ChatModel) -> Self {
+        match &row.external {
+            None => Self::Local {
+                provider: row.provider.clone(),
+            },
+            Some(info) => Self::External {
+                provider_id: info.provider_id,
+                wire_model: info.wire_model.clone(),
+                endpoint_label: info.endpoint_label.clone(),
+                billing: info.billing,
+                via: info.via.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextGrant>,
+    /// Descendants need their own model approval, even if they inherit
+    /// this agent's model. A grant for one child cannot authorize a tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_approval_required: bool,
     pub id: AgentId,
     pub parent_id: SessionId,
     pub root_id: SessionId,
@@ -416,6 +454,12 @@ pub struct AgentCard {
 pub struct SpawnAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextRequest>,
+    /// Requested reasoning effort. `max` means the chosen model's highest level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The caller's explanation for this choice. It grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub id: AgentId,
     pub parent_id: SessionId,
     pub branch_id: BranchId,
@@ -464,6 +508,10 @@ pub struct AgentMailContext {
     /// An answer Quip took from its sender's final message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
+    /// Source of an automatic answer, if recorded. Only the sender's own
+    /// public text can be returned to the recipient of this exact mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_node: Option<NodeId>,
     /// For external mail: the sender outside Quip, its message id and
     /// whether it expects a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +545,7 @@ impl AgentMailContext {
             sent_from: None,
             quiet: false,
             captured: false,
+            captured_node: None,
             external: None,
         }
     }
@@ -1052,10 +1101,39 @@ pub enum UndeliveredCause {
     Unknown,
 }
 
-/// What a chat's pending area shows about its agent mail. It is bounded to
-/// about 2 KiB, so the terminal can poll it on every tick.
+/// A single pending child model decision. It exists only while the
+/// corresponding tool is waiting and is never added to the model prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildModelReview {
+    pub id: CommandId,
+    pub model: String,
+    pub effort: String,
+    pub endpoint: String,
+    pub cost: String,
+    pub task: String,
+}
+
+/// A direct child's current activity. Excludes messages, objectives and
+/// tool arguments, which belong in the child's timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveAgent {
+    pub agent_id: AgentId,
+    pub name: String,
+    pub model: Option<String>,
+    pub run_id: Option<RunId>,
+    pub started_at_ms: TimestampMs,
+    pub phase: Option<TurnPhase>,
+    pub state: AgentState,
+}
+
+/// Bounded summaries for the pending area. At most one activity entry
+/// per direct child, up to the maximum permitted fan-out.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_agents: Vec<ActiveAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_model_review: Option<ChildModelReview>,
     pub cursor: MailboxCursor,
     /// Unanswered questions this chat was asked, oldest first, at most
     /// [`MailboxSummary::LINES`].
@@ -1489,6 +1567,12 @@ impl AgentSettings {
 pub struct AgentSpawnArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextRequest>,
+    /// Requested reasoning effort. `max` means the chosen model's highest level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The caller's explanation for this choice. It grants no authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub name: Option<String>,
     pub objective: String,
     pub model: Option<String>,
@@ -1496,6 +1580,35 @@ pub struct AgentSpawnArgs {
     /// Left out, the child gets the spawner's own permissions within its
     /// workspace, and the settings limit it live like any agent.
     pub permissions: Option<AgentPermissionRequest>,
+}
+
+impl AgentSpawnArgs {
+    pub const MAX_EFFORT_CHARS: usize = 32;
+    pub const MAX_REASON_CHARS: usize = 500;
+}
+
+/// Check new spawn arguments before asking for approval or starting work.
+/// These limits count Unicode characters, like JSON Schema's maxLength.
+/// The selected model determines which effort levels are available.
+pub fn validate_agent_model_options(
+    effort: Option<&str>,
+    reason: Option<&str>,
+) -> Result<(), &'static str> {
+    if effort.is_some_and(|value| {
+        value.is_empty()
+            || value.chars().count() > AgentSpawnArgs::MAX_EFFORT_CHARS
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    }) {
+        return Err("Use one effort level of 1–32 characters, such as max.");
+    }
+    if reason.is_some_and(|value| {
+        value.trim().is_empty()
+            || value.chars().count() > AgentSpawnArgs::MAX_REASON_CHARS
+            || value.chars().any(char::is_control)
+    }) {
+        return Err("Give a brief reason on one line of 1–500 characters.");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1569,6 +1682,11 @@ pub struct AgentWorkspaceChange {
     deny_unknown_fields
 )]
 pub enum AgentUserCommand {
+    /// One terminal decision, valid only on a connection that displayed it.
+    DecideModel {
+        review: CommandId,
+        allow: bool,
+    },
     Spawn(Box<AgentSpawnArgs>),
     Send(Box<AgentSendArgs>),
     /// Pause at the agent's next boundary; `stop` aborts its turn now, as

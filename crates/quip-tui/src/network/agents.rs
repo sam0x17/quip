@@ -177,6 +177,37 @@ impl Worker {
         ceiling: Option<AgentPermissions>,
     ) -> Result<(), TuiError> {
         match action {
+            agents::Action::DecideModel { code, allow } => {
+                let review = self
+                    .mailbox
+                    .as_ref()
+                    .and_then(|summary| summary.child_model_review.as_ref())
+                    .filter(|review| agents::short(review.id) == code)
+                    .ok_or_else(|| {
+                        TuiError::Message("No matching agent request in this chat.".into())
+                    })?
+                    .id;
+                let result = self
+                    .ask(ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                        id: CommandId::new(),
+                        session_id: session.id,
+                        command: AgentUserCommand::DecideModel { review, allow },
+                    })))
+                    .await?;
+                if !matches!(result, ServerResult::ChildModelDecisionRecorded) {
+                    return Err(TuiError::Message("Unexpected agent approval reply.".into()));
+                }
+                self.refresh_mailbox(session.id).await;
+                self.emit(Update::AgentNotice(
+                    if allow {
+                        "Approved one agent."
+                    } else {
+                        "Agent request declined."
+                    }
+                    .into(),
+                ))
+                .await;
+            }
             agents::Action::Help => self.emit(Update::AgentNotice(agents::HELP.into())).await,
             agents::Action::List(after) => self.agent_list(&session, after, ceiling).await?,
             agents::Action::Inbox { all, before } => {

@@ -418,7 +418,7 @@ fn deliver(
         });
         let run_id = started_run(c, id, mail_id)?;
         let mut receipt = receipt(request, mail_id, &delivery, run_id, accepted_at, true);
-        receipt.state = surfaces::mail_state(c, id, mail_id, view(policy), limits, now)?;
+        receipt.state = surfaces::mail_state(c, id, mail_id, policy.mail_view(), limits, now)?;
         return Ok(ExternalMailOutcome::Accepted(receipt));
     }
     if c.query_row(
@@ -518,16 +518,8 @@ fn deliver(
         _ => None,
     };
     let mut receipt = receipt(request, mail_id, &delivery, run_id, now, false);
-    receipt.state = surfaces::mail_state(c, id, mail_id, view(policy), limits, now)?;
+    receipt.state = surfaces::mail_state(c, id, mail_id, policy.mail_view(), limits, now)?;
     Ok(ExternalMailOutcome::Accepted(receipt))
-}
-
-/// How the inbox reads mail under `policy`.
-fn view(policy: &AgentPolicy) -> MailView {
-    MailView {
-        engine_available: policy.engine_available,
-        paused_root: policy.paused_root,
-    }
 }
 
 fn receipt(

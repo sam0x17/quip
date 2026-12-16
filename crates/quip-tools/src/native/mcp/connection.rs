@@ -21,7 +21,6 @@ use std::{
     error::Error,
     ffi::OsString,
     io,
-    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -140,7 +139,7 @@ impl ServerTarget {
                         .await
                         .map_err(|_| McpError::Spawn(io::ErrorKind::Other))??;
                 }
-                let child = crate::native::spawning::exclusive(|| {
+                let mut process = OwnedProcess::start_tool(
                     Command::new(executable)
                         .args(args)
                         .current_dir(cwd)
@@ -148,13 +147,9 @@ impl ServerTarget {
                         .envs(environment.iter().map(|(name, value)| (name, value)))
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
-                        .process_group(0)
-                        .spawn()
-                })
+                        .stderr(Stdio::null()),
+                )
                 .map_err(|error| McpError::Spawn(error.kind()))?;
-                let mut process =
-                    OwnedProcess::new(child).map_err(|error| McpError::Spawn(error.kind()))?;
                 let (stdin, stdout) = process
                     .take_pipes()
                     .map_err(|error| McpError::Spawn(error.kind()))?;

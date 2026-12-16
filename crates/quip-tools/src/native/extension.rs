@@ -24,7 +24,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
@@ -453,7 +452,7 @@ impl ExtensionSession {
                     .map_err(|_| ExtensionHostError::Spawn(std::io::ErrorKind::Other))??,
             }
         }
-        let child = super::spawning::exclusive(|| {
+        let mut process = OwnedProcess::start_tool(
             Command::new(&self.launch.executable)
                 .args(&self.launch.args)
                 .current_dir(&self.launch.cwd)
@@ -466,13 +465,9 @@ impl ExtensionSession {
                 )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-        })
+                .stderr(Stdio::null()),
+        )
         .map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
-        let mut process =
-            OwnedProcess::new(child).map_err(|error| ExtensionHostError::Spawn(error.kind()))?;
         let (stdin, stdout) = process
             .take_pipes()
             .map_err(|error| ExtensionHostError::Spawn(error.kind()))?;

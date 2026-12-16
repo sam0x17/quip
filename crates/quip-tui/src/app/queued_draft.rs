@@ -38,6 +38,12 @@ impl App {
         draft: QueuedDraftId,
         input: QueuedInput,
     ) {
+        if !input.complete() {
+            return;
+        }
+        let Some(text) = input.text.complete() else {
+            return;
+        };
         if self.pending
             || self.switching
             || self.restoring_inputs
@@ -52,7 +58,7 @@ impl App {
             || !self.can_send_draft(branch_id, draft)
             || self
                 .editor
-                .set_draft(&input.text, Some(QueuedText::Borrowed(draft)))
+                .set_draft(text, Some(QueuedText::Borrowed(draft)))
                 .is_err()
         {
             return;
@@ -108,7 +114,7 @@ mod tests {
             input: Box::new(QueuedInput {
                 id: draft.input_id,
                 kind: QueuedInputKind::Steering,
-                text: text.clone(),
+                text: text.clone().into(),
                 expanded: None,
                 attachments: Vec::new(),
             }),
@@ -166,7 +172,7 @@ mod tests {
             input: Box::new(QueuedInput {
                 id: draft.input_id,
                 kind: QueuedInputKind::Steering,
-                text: text.clone(),
+                text: text.clone().into(),
                 expanded: None,
                 attachments: Vec::new(),
             }),
@@ -175,6 +181,46 @@ mod tests {
         app.update(offer());
         assert_eq!(app.editing_queued(), Some(draft));
         (app, draft)
+    }
+
+    #[test]
+    fn a_large_queued_draft_waits_for_both_original_and_expansion_before_editing() {
+        use quip_types::{BlobRef, QueuedBody};
+        let (mut app, draft) = offered("old draft");
+        app.editor.clear();
+        let session_id = app.session.as_ref().unwrap().id;
+        let branch_id = app.branch.as_ref().unwrap().id;
+        let text = "λ".repeat(1 << 20);
+        let stored = QueuedBody::Stored {
+            source: Box::new(BlobRef {
+                media_type: "text/plain".to_owned(),
+                sha256: "a".repeat(64),
+                byte_length: text.len() as u64,
+            }),
+            preview: QueuedBody::preview(&text),
+        };
+        let restored = QueuedBody::Restored {
+            text_base64: text.clone(),
+        };
+        let offer = |text, expanded| Update::QueuedDraft {
+            session_id,
+            branch_id,
+            draft,
+            input: Box::new(QueuedInput {
+                id: draft.input_id,
+                kind: QueuedInputKind::Steering,
+                text,
+                expanded: Some(expanded),
+                attachments: vec![],
+            }),
+        };
+        app.update(offer(stored.clone(), restored.clone()));
+        assert!(app.editor.is_empty());
+        app.update(offer(restored.clone(), stored));
+        assert!(app.editor.is_empty());
+        app.update(offer(restored, "expansion".into()));
+        assert_eq!(app.editing_queued(), Some(draft));
+        assert_eq!(app.editor.text(), text);
     }
 
     #[test]

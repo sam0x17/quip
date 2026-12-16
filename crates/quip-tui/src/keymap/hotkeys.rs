@@ -133,6 +133,7 @@ impl Keymap {
         )
         .unwrap();
         for action in [
+            AppAgentsFocus,
             AppEditQueued,
             AppSessionNew,
             AppSessionTree,

@@ -434,7 +434,9 @@ impl GoalTransaction<'_> {
     }
 
     pub fn replay_command(&self, request: &CommandRequest) -> Result<Option<CommandOutcome>> {
-        command_receipt(self.connection, request.id, &request_hash(request)?)
+        command_receipt(self.connection, request.id, &request_hash(request)?)?
+            .map(|outcome| input_queue::bodies::restore_outcome(outcome, Some(self.blobs)))
+            .transpose()
     }
 
     /// Confirm that this receipt names the exact reconciliation of the
@@ -502,6 +504,7 @@ impl GoalTransaction<'_> {
                 &hash,
                 self.now,
                 self.process_exited,
+                Some(self.blobs),
             )
         });
         self.failed |= result.is_err();

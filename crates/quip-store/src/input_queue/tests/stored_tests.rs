@@ -1,0 +1,180 @@
+use super::*;
+use std::sync::Arc;
+
+fn stored(blobs: &BlobStore, text: &str) -> QueuedBody {
+    let source = blobs
+        .put(text.as_bytes(), "text/plain", MAX_STORED_TEXT_BYTES as u64)
+        .unwrap();
+    QueuedBody::Stored {
+        source: Box::new(source),
+        preview: QueuedBody::preview(text),
+    }
+}
+
+fn command(chat: &Running, text: QueuedBody, expanded: Option<QueuedBody>) -> CommandRequest {
+    CommandRequest::new(Command::QueueInput {
+        session_id: chat.session_id,
+        branch_id: chat.branch_id,
+        lease: chat.lease,
+        input: QueuedInput {
+            id: NodeId::new(),
+            kind: QueuedInputKind::Steering,
+            text,
+            expanded,
+            attachments: Vec::new(),
+        },
+    })
+}
+
+#[test]
+fn a_stored_input_checks_the_whole_body_and_refuses_forged_metadata_before_migration() {
+    let mut chat = Running::new();
+    let blobs = Arc::new(BlobStore::in_memory());
+    chat.store.set_queue_blobs(blobs.clone());
+    let text = format!("{} label.txt", "λ".repeat(512));
+    let valid = stored(&blobs, &text);
+    let before = schema::version(&chat.store.connection).unwrap();
+    for field in ["preview", "length", "digest", "media", "zero", "huge"] {
+        let mut body = valid.clone();
+        let QueuedBody::Stored { source, preview } = &mut body else {
+            unreachable!()
+        };
+        match field {
+            "preview" => {
+                let _ = preview.pop();
+            }
+            "length" => source.byte_length -= 1,
+            "digest" => source.sha256 = "f".repeat(64),
+            "media" => source.media_type = "image/png".into(),
+            "zero" => source.byte_length = 0,
+            "huge" => source.byte_length = u64::MAX,
+            _ => unreachable!(),
+        }
+        let request = command(&chat, body, None);
+        assert!(chat.store.execute(&request, 3).is_err(), "{field}");
+    }
+    for invalid in [
+        stored(&blobs, " \n  "),
+        stored(&blobs, "draft\0body"),
+        QueuedBody::Restored {
+            text_base64: "not a submitted draft".into(),
+        },
+    ] {
+        let request = command(&chat, valid.clone(), Some(invalid));
+        assert!(chat.store.execute(&request, 3).is_err());
+    }
+    assert_eq!(schema::version(&chat.store.connection).unwrap(), before);
+    assert!(chat.queued().is_empty());
+    let mut request = command(&chat, valid, None);
+    let Command::QueueInput { input, .. } = &mut request.command else {
+        unreachable!()
+    };
+    input.attachments.push(InputAttachment {
+        label: "label.txt".into(),
+        source: blobs.put(&b"contents"[..], "text/plain", 8).unwrap(),
+    });
+    chat.store.execute(&request, 3).unwrap();
+    assert_eq!(chat.queued(), [QueuedBody::preview(&text)]);
+    assert!(matches!(
+        schema::validate(&chat.store.connection, schema::GOAL_INPUTS_SCHEMA_VERSION),
+        Err(StoreError::UnsupportedSchema {
+            found: schema::QUEUED_BODIES_SCHEMA_VERSION,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_missing_blob_rolls_back_both_take_and_delivery_then_delivers_the_frozen_body_once() {
+    let mut chat = Running::new();
+    let blobs = Arc::new(BlobStore::in_memory());
+    chat.store.set_queue_blobs(blobs.clone());
+    let draft = "/review large file";
+    let expanded = stored(&blobs, &"λ".repeat(1 << 20));
+    let request = command(&chat, draft.into(), Some(expanded.clone()));
+    chat.store.execute(&request, 3).unwrap();
+    let take = CommandRequest::new(Command::TakeQueuedInputs {
+        session_id: chat.session_id,
+        branch_id: chat.branch_id,
+        max_bytes: draft.len(),
+    });
+    chat.store.set_queue_blobs(Arc::new(BlobStore::in_memory()));
+    assert!(chat.store.execute(&take, 4).is_err());
+    assert!(chat.store.replay_command(&take).unwrap().is_none());
+    assert!(chat.store.advance_input(chat.lease, false, 5).is_err());
+    assert_eq!(chat.queued(), [draft]);
+    chat.store.set_queue_blobs(blobs);
+    chat.queue(QueuedInputKind::Steering, "later");
+    assert!(matches!(
+        chat.advance(InputBoundary::Request, all(1024)),
+        InputAdvance::Appended
+    ));
+    assert_eq!(chat.queued(), ["later"]);
+    let messages = chat.delivered_messages();
+    assert_eq!(messages.len(), 1);
+    let QueuedBody::Stored { source, preview } = expanded else {
+        unreachable!()
+    };
+    assert!(matches!(messages[0].1.content.as_slice(),
+        [ContentBlock::TextBlob {source: actual, preview: visible, kind: TextBlobKind::Text, ..}]
+        if *source == *actual && *visible == preview));
+    chat.store.execute(&request, 11).unwrap();
+    assert_eq!(chat.queued(), ["later"]);
+}
+
+#[test]
+fn restoration_counts_real_bytes_and_separators_and_keeps_the_receipt_compact() {
+    let mut chat = Running::new();
+    let blobs = Arc::new(BlobStore::in_memory());
+    chat.store.set_queue_blobs(blobs.clone());
+    let text = "λ".repeat(1 << 20);
+    let body = stored(&blobs, &text);
+    let request = command(&chat, body.clone(), None);
+    chat.store.execute(&request, 3).unwrap();
+    let extra = command(&chat, body.clone(), Some(stored(&blobs, "z")));
+    assert!(matches!(
+        chat.store.execute(&extra, 4),
+        Err(StoreError::Busy(_))
+    ));
+    chat.queue(QueuedInputKind::FollowUp, "next");
+    let take = |max_bytes| {
+        CommandRequest::new(Command::TakeQueuedInputs {
+            session_id: chat.session_id,
+            branch_id: chat.branch_id,
+            max_bytes,
+        })
+    };
+    let required = text.len() + 2 + 4;
+    assert!(chat.store.execute(&take(required - 1), 5).is_err());
+    assert_eq!(chat.queued().len(), 2);
+    let request = take(required);
+    let outcome = chat.store.execute(&request, 6).unwrap();
+    let CommandResult::TakenInputs(items) = &outcome.result else {
+        unreachable!()
+    };
+    assert_eq!(items[0].text.complete(), Some(text.as_str()));
+    assert_eq!(items[1].text.complete(), Some("next"));
+    let bytes: u32 = chat
+        .store
+        .connection
+        .query_row(
+            "SELECT length(CAST(outcome AS BLOB)) FROM commands WHERE id = ?1",
+            [request.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(bytes < 4096);
+    assert!(chat.store.replay_command(&request).unwrap().unwrap() == outcome);
+    // Goal transactions consult the same receipt path before deciding
+    // whether to apply an operation. Inspect it, then abort the inspection.
+    let inspected =
+        chat.store
+            .execute_goal_operation(&blobs, CommandId::new(), &"check", 7, |tx| {
+                assert!(tx.replay_command(&request)?.unwrap() == outcome);
+                Err(StoreError::Conflict("inspection".into()))
+            });
+    assert!(matches!(inspected, Err(StoreError::Conflict(reason)) if reason == "inspection"));
+    chat.queue(QueuedInputKind::Steering, "new");
+    assert!(chat.store.execute(&request, 7).unwrap() == outcome);
+    assert_eq!(chat.queued(), ["new"]);
+}

@@ -27,11 +27,11 @@ fn decode<E: de::Error>(text: &str) -> Result<String, E> {
     String::from_utf8(bytes).map_err(|_| E::custom("prompt text is not valid UTF-8"))
 }
 
-pub(super) fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize<S: Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&encode::<S::Error>(text)?)
 }
 
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     decode(&String::deserialize(deserializer)?)
 }
 

@@ -152,7 +152,7 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
     assert_eq!(
         items
             .iter()
-            .map(|item| item.text.as_str())
+            .map(|item| item.text.complete().unwrap())
             .collect::<Vec<_>>(),
         ["queued thought"]
     );

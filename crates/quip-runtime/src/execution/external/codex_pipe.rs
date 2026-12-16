@@ -130,6 +130,15 @@ pub(crate) struct Pipes {
 pub(crate) struct Fake {
     pub(crate) presence: Option<DaemonPresence>,
     pub(crate) login: Option<Login>,
+    login_reply: Option<AccountSummary>,
+}
+
+#[cfg(test)]
+impl ExternalProviders {
+    /// Answer account/read without changing what a listing sees before that read.
+    pub(crate) fn fake_codex_login_reply(&self, account: AccountSummary) {
+        lock(&self.pipes.fake).login_reply = Some(account);
+    }
 }
 
 impl Pipes {
@@ -220,6 +229,11 @@ impl Pipes {
     /// failure stands for [`LOGIN_RETRY`].
     pub(crate) async fn read_login(&self, pipe: &CodexPipe, home_label: &str) {
         let home = pipe.codex_home().to_owned();
+        #[cfg(test)]
+        if let Some(answer) = lock(&self.fake).login_reply.clone() {
+            lock(&self.logins).insert(home, Some(answer));
+            return;
+        }
         let failure = match tokio::time::timeout(LOGIN_WAIT, pipe.account()).await {
             Ok(Ok(answer)) => {
                 lock(&self.failures).remove(&home);

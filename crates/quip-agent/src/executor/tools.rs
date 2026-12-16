@@ -180,6 +180,7 @@ impl Executor {
         });
         let owner = self.clone();
         let mut worker_branch = branch.clone();
+        let run_cancellation = cancellation.clone();
         let worker_cancellation = cancellation.child_token();
         let guard = ToolDropGuard(worker_cancellation.clone());
         let handle = tokio::runtime::Handle::current();
@@ -250,6 +251,7 @@ impl Executor {
                         tool,
                         result,
                         started.elapsed().as_millis() as u64,
+                        run_cancellation.is_cancelled(),
                     )
                     .await;
                 settle_span.end(outcome.is_ok());
@@ -290,7 +292,26 @@ impl Executor {
         tool: ToolInvocation,
         result: Result<ToolResult, ToolError>,
         step_ms: u64,
+        run_cancelled: bool,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        let mut result = result;
+        // An explicit pause with a verified group stop is a completed,
+        // unsuccessful call. Losing an executor or its transport never
+        // authorizes this transition, even if its cleanup code ran.
+        if run_cancelled
+            && tool.name == "bash"
+            && let Ok(shell) = &mut result
+            && shell.is_error
+            && shell.structured_content["cancelled_group_stopped"] == true
+            && shell.structured_content["cancelled"] == true
+            && let run = self.journal.get_run(lease.run_id).await?
+            && run.lease() == lease
+            && run.state == RunState::Running
+            && run.pause_requested
+        {
+            shell.structured_content["outcome_unknown"] = false.into();
+            shell.structured_content["user_stopped"] = true.into();
+        }
         let outcome = match result {
             Ok(result)
                 if result

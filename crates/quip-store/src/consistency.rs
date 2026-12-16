@@ -43,6 +43,7 @@ impl Store {
         Self {
             connection,
             path: None,
+            queue_blobs: None,
             process_exited: None,
             limits: crate::MailLimits::default(),
         }

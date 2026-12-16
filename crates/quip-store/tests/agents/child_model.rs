@@ -1,0 +1,400 @@
+use super::*;
+use quip_store::{ChildModelSelection, ContextGrantTable};
+
+const FABLE: &str = "claude/fixture-fable";
+
+fn fable_choice(approved: bool) -> ChildModelSelection {
+    ChildModelSelection {
+        parent_revision: 0,
+        parent_model: "fixture-qwen".into(),
+        preferences: ChatModelPreferences {
+            model: Some(FABLE.into()),
+            agent_route: Some(Box::new(AgentModelRoute::External {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "fixture-fable".into(),
+                endpoint_label: "fixture.invalid".into(),
+                billing: Billing::Unknown,
+                via: None,
+            })),
+            effort: Some("max".into()),
+            context_by_model: [(FABLE.into(), 1_000_000)].into(),
+            ..Default::default()
+        },
+        external: true,
+        approved,
+    }
+}
+
+fn request(parent: SessionId) -> AgentRequest {
+    let mut request = child_request(parent);
+    let AgentCommand::Spawn(spec) = &mut request.command else {
+        unreachable!()
+    };
+    spec.context = Some(ContextRequest::Full);
+    spec.model = Some("fable".into());
+    spec.effort = Some("max".into());
+    spec.reason = Some("The user approved it".into());
+    request
+}
+
+fn start(fixture: &mut Fixture) -> AgentRecord {
+    fixture.policy.child_model = Some(fable_choice(true));
+    let request = request(fixture.root);
+    let outcome = fixture
+        .operation(AgentActor::User, &request)
+        .unwrap()
+        .outcome;
+    let AgentCommandResult::Agent(agent) = outcome.result else {
+        unreachable!()
+    };
+    *agent
+}
+
+#[test]
+fn registration_rechecks_model_approval_and_parent_preferences_before_writing() {
+    let mut f = Fixture::new();
+    let request = request(f.root);
+    let AgentCommand::Spawn(spec) = &request.command else {
+        unreachable!()
+    };
+    for selection in [None, Some(fable_choice(false))] {
+        f.policy.child_model = selection;
+        assert!(matches!(
+            f.store
+                .preflight_agent_spawn(AgentActor::User, &f.policy, spec),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            f.operation(AgentActor::User, &request),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(f.store.get_session(spec.id).is_err());
+    }
+    f.policy.child_model = Some(fable_choice(true));
+    f.store
+        .preflight_agent_spawn(AgentActor::User, &f.policy, spec)
+        .unwrap();
+    f.store
+        .set_chat_model_preferences(
+            f.root,
+            ChatModelPreferences {
+                thinking: Some(ReasoningLevel::Low),
+                ..Default::default()
+            },
+            3,
+        )
+        .unwrap();
+    assert!(matches!(
+        f.operation(AgentActor::User, &request),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(f.store.get_agent(spec.id).is_err());
+    assert!(f.store.get_session(spec.id).is_err());
+    assert!(
+        f.store
+            .replay_agent(request.id, &request.command, AgentActor::User)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn same_model_effort_uses_the_selected_local_grant_without_approving_a_provider_change() {
+    let mut f = Fixture::new();
+    let mut request = child_request(f.root);
+    let AgentCommand::Spawn(spec) = &mut request.command else {
+        unreachable!()
+    };
+    spec.effort = Some("max".into());
+    spec.context = Some(ContextRequest::Full);
+    assert!(matches!(
+        f.operation(AgentActor::User, &request),
+        Err(StoreError::Invalid(_))
+    ));
+    f.policy.context_grants = Some(ContextGrantTable::Stopped {
+        model_limit: 65_536,
+    });
+    f.policy.context_by_model.insert(
+        "local".into(),
+        ContextGrantTable::Ready {
+            offered: vec![32_768, 131_072],
+            default: 32_768,
+            minimum: 32_768,
+            full: 131_072,
+            model_limit: 131_072,
+        },
+    );
+    f.policy.child_model = Some(ChildModelSelection {
+        parent_revision: 0,
+        parent_model: "local".into(),
+        preferences: ChatModelPreferences {
+            model: Some("local".into()),
+            agent_route: Some(Box::new(AgentModelRoute::Local {
+                provider: "fixture".into(),
+            })),
+            thinking: Some(ReasoningLevel::Xhigh),
+            ..Default::default()
+        },
+        approved: false,
+        external: false,
+    });
+    let result = f
+        .operation(AgentActor::User, &request)
+        .unwrap()
+        .outcome
+        .result;
+    let AgentCommandResult::Agent(child) = result else {
+        unreachable!()
+    };
+    assert_eq!(child.model, "local");
+    assert!(!child.model_approval_required);
+    assert_eq!(child.context.unwrap().window_tokens, Some(131_072));
+    let preferences = f.store.chat_model_preferences(child.id).unwrap();
+    assert_eq!(preferences.model.as_deref(), Some("local"));
+    assert!(matches!(
+        preferences.agent_route.as_deref(),
+        Some(AgentModelRoute::Local { provider }) if provider == "fixture"
+    ));
+    assert_eq!(preferences.thinking, Some(ReasoningLevel::Xhigh));
+    assert_eq!(preferences.context_tokens, Some(131_072));
+    assert_eq!(preferences.effort, None);
+}
+
+#[test]
+fn a_cross_model_child_cannot_pass_its_approval_to_a_grandchild() {
+    let mut f = Fixture::new();
+    let child = start(&mut f);
+    f.reopen();
+    let claimed = f
+        .store
+        .claim_agent_turn(child.id, &f.policy.model, 3)
+        .unwrap()
+        .unwrap();
+    let actor = AgentActor::Session {
+        id: child.id,
+        lease: claimed.run.lease(),
+    };
+    let request = child_request(child.id);
+    let mut nested = fable_choice(false);
+    nested.parent_model = FABLE.into();
+    for selection in [None, Some(nested.clone())] {
+        f.policy.child_model = selection;
+        assert!(matches!(
+            f.operation(actor, &request),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    nested.approved = true;
+    f.policy.child_model = Some(nested);
+    let AgentCommandResult::Agent(grandchild) =
+        f.operation(actor, &request).unwrap().outcome.result
+    else {
+        unreachable!()
+    };
+    assert!(grandchild.model_approval_required);
+    assert_eq!(grandchild.model, FABLE);
+}
+
+#[test]
+fn external_work_mail_and_interrupted_answers_use_the_persisted_selection() {
+    let mut f = Fixture::new();
+    f.policy.engine_available = false;
+    f.policy.provider_wakes = true;
+    let view = f.policy.mail_view();
+    f.policy.context_grants = Some(ContextGrantTable::Stopped {
+        model_limit: 65_536,
+    });
+    let child = start(&mut f);
+    assert!(child.model_approval_required);
+    assert_eq!(child.model, FABLE);
+    assert_eq!(
+        child.context,
+        Some(ContextGrant {
+            requested: ContextRequest::Full,
+            window_tokens: Some(1_000_000),
+        })
+    );
+    f.policy.child_model = None;
+    f.reopen();
+    assert_eq!(
+        f.store.chat_model_preferences(child.id).unwrap(),
+        fable_choice(true).preferences
+    );
+    assert!(!f.store.agent_can_dispatch(f.root, view).unwrap());
+    assert!(f.store.agent_can_dispatch(child.id, view).unwrap());
+    assert!(
+        !f.store
+            .agent_can_dispatch(child.id, quip_store::MailView::STOPPED)
+            .unwrap()
+    );
+    let work = f
+        .store
+        .claim_agent_turn(child.id, &f.policy.model, 3)
+        .unwrap()
+        .unwrap();
+    run_state(&mut f, work.run.lease(), RunState::Completed);
+    let running = f.store.get_agent(child.id).unwrap();
+    f.operation(
+        AgentActor::Controller,
+        &change(&running, AgentState::Complete),
+    )
+    .unwrap();
+    f.store.settle_agent_turn(work.run.id, 10).unwrap();
+    let envelope = accepted(
+        f.operation(
+            AgentActor::User,
+            &send(f.root, child.id, MailKind::Question, None, "Which?"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(envelope.delivery.unwrap().decision, DeliveryDecision::Wake);
+    assert!(
+        f.store
+            .mailbox_summary(child.id, view, 10)
+            .unwrap()
+            .held
+            .is_none()
+    );
+    let answering = f
+        .store
+        .claim_agent_turn(child.id, &f.policy.model, 11)
+        .unwrap()
+        .unwrap();
+    assert!(answering.answer.is_some());
+    f.reopen();
+    f.store.recover_interrupted(12).unwrap();
+    assert!(f.store.agent_can_dispatch(child.id, view).unwrap());
+    let resumed = f
+        .store
+        .claim_agent_turn(child.id, &f.policy.model, 13)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.run.id, answering.run.id);
+    assert!(resumed.answer.is_some());
+    assert_eq!(resumed.agent.unwrap().model, FABLE);
+}
+
+#[test]
+fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
+    use quip_store::AgentClaim;
+    let mut f = Fixture::new();
+    let child = start(&mut f);
+    f.policy.engine_available = false;
+    f.policy.provider_wakes = true;
+    let view = f.policy.mail_view();
+    assert!(f.store.agent_can_dispatch(child.id, view).unwrap());
+
+    // A switch made after the scheduler listed this child must prevent
+    // the claim. A local route wins over an external-looking spelling.
+    let mut preferences = f.store.chat_model_preferences(child.id).unwrap();
+    preferences.model = Some("codex/local".into());
+    preferences.agent_route = Some(Box::new(AgentModelRoute::Local {
+        provider: "fixture".into(),
+    }));
+    let mut preferences = f
+        .store
+        .set_chat_model_preferences(child.id, preferences, 3)
+        .unwrap();
+    for busy in [false, true] {
+        assert_eq!(
+            f.store
+                .try_claim_scheduled_turn(child.id, &f.policy.model, view, busy, 4)
+                .unwrap(),
+            AgentClaim::Idle
+        );
+    }
+    assert_eq!(f.store.get_agent(child.id).unwrap(), child);
+    assert!(f.store.active_run(child.id).unwrap().is_none());
+
+    preferences.model = Some("codex/fixture".into());
+    preferences.agent_route = Some(Box::new(AgentModelRoute::External {
+        provider_id: ExternalProviderId::Codex,
+        wire_model: "fixture".into(),
+        endpoint_label: "fixture.invalid".into(),
+        billing: Billing::Unknown,
+        via: None,
+    }));
+    f.store
+        .set_chat_model_preferences(child.id, preferences, 5)
+        .unwrap();
+    f.reopen();
+    assert!(
+        matches!(f.store.try_claim_scheduled_turn(child.id, &f.policy.model, view, false, 6).unwrap(),
+        AgentClaim::Started(claim) if claim.run.session_id == child.id)
+    );
+    let summary = f.store.mailbox_summary(f.root, view, 6).unwrap();
+    let [row] = summary.active_agents.as_slice() else {
+        panic!("expected the switched child");
+    };
+    assert_eq!(row.agent_id, child.id);
+    assert_eq!(row.model.as_deref(), Some("codex/fixture"));
+    assert_eq!(f.store.get_agent(child.id).unwrap().model, FABLE);
+}
+
+#[test]
+fn a_missing_child_selection_never_falls_back_to_the_daemon() {
+    let mut f = Fixture::new();
+    let child = start(&mut f);
+    rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute(
+            "DELETE FROM chat_model_preferences WHERE session_id = ?1",
+            [child.id.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        f.store.claim_agent_turn(child.id, &f.policy.model, 3),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(f.store.active_run(child.id).unwrap().is_none());
+    assert_eq!(f.store.get_agent(child.id).unwrap(), child);
+}
+
+#[test]
+fn recovery_matches_the_raw_alias_and_effort_even_after_resolution() {
+    let mut f = Fixture::new();
+    let lease = f.run(f.root, f.branch);
+    let actor = AgentActor::Session { id: f.root, lease };
+    f.policy.child_model = Some(fable_choice(true));
+    let mut calls = Vec::new();
+    for (alias, effort) in [("fable", "max"), (FABLE, "max"), ("fable", "low")] {
+        let mut request = request(f.root);
+        let AgentCommand::Spawn(spec) = &mut request.command else {
+            unreachable!()
+        };
+        let call = tool_call(
+            &mut f,
+            lease,
+            "agent_spawn",
+            serde_json::json!({
+                "objective": spec.objective, "name": spec.name, "workspace": "research",
+                "model": alias, "effort": effort, "reason": spec.reason, "context": "full"
+            }),
+            EffectKind::Mutating,
+        );
+        request.id = CommandId(call.0);
+        spec.id = SessionId(call.0);
+        spec.branch_id = BranchId(call.0);
+        let outcome = f.operation(actor, &request).unwrap().outcome;
+        calls.push((call, request, outcome));
+    }
+    f.reopen();
+    f.policy.child_model = None;
+    f.store.recover_interrupted(13).unwrap();
+    let (call, request, outcome) = &calls[0];
+    let recovered = f.store.get_tool(*call).unwrap();
+    assert_eq!(recovered.state, ToolState::Settled);
+    assert_eq!(
+        recovered.outcome.unwrap().structured_content,
+        serde_json::to_value(outcome).unwrap()
+    );
+    let replay = f.operation(actor, request).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(&replay.outcome, outcome);
+    for (call, _, _) in &calls[1..] {
+        assert_eq!(
+            f.store.get_tool(*call).unwrap().state,
+            ToolState::OutcomeUnknown
+        );
+    }
+}

@@ -1,4 +1,3 @@
-
  agent_send main · update
 
  Started: reading notes.txt now.
@@ -17,6 +16,7 @@
 
  Tool output: expanded
 
+   ↰ Parent chat (down to view) · /agents parent
 ────────────────────────────────────────────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────

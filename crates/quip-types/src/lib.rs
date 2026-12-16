@@ -130,7 +130,10 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// Version 14 adds acknowledged attachment parts, prompt inspection and
 /// anonymous chats owned by one connection. Earlier daemons cannot provide
 /// the same privacy or cancellation guarantees.
-pub const PROTOCOL_VERSION: u32 = 14;
+///
+/// Version 15 carries large queued messages as text references and
+/// restores their complete verified bodies on edit.
+pub const PROTOCOL_VERSION: u32 = 15;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

@@ -117,7 +117,8 @@ impl<'a> StoreSink<'a> {
     /// first non-default tool flags take the chat tools step, and given a
     /// system section stored as a blob, since only such a record takes the
     /// system-blobs step. Queue a message between attempts of a synthetic
-    /// goal to activate input ownership, then clear it and cancel the goal.
+    /// goal using a stored draft to activate input ownership and queued
+    /// body support. Then clear it and cancel the goal.
     /// Archiving the chat cancels the child before any turn, so nothing is
     /// left to run. The fixture builder checks that the journal reached
     /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
@@ -151,6 +152,8 @@ impl<'a> StoreSink<'a> {
         }
         let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
             context: None,
+            effort: None,
+            reason: None,
             id: SessionId(clock.uuid()),
             parent_id: id,
             branch_id: BranchId(clock.uuid()),
@@ -231,7 +234,7 @@ impl<'a> StoreSink<'a> {
         branch_id: BranchId,
     ) -> Result<(), Error> {
         use quip_types::{
-            GoalId, GoalRequest, GoalSpec, GoalTarget, GoalUserCommand, QueuedInput,
+            GoalId, GoalRequest, GoalSpec, GoalTarget, GoalUserCommand, QueuedBody, QueuedInput,
             QueuedInputKind,
         };
         let now = clock.tick();
@@ -248,6 +251,8 @@ impl<'a> StoreSink<'a> {
         let goal_id = GoalId(create.id.0);
         quip_runtime::bench::goal_command(self.store, self.blobs, &create, now)?;
         self.commands += 1;
+        let guidance = "Synthetic guidance.";
+        let source = self.blobs.put(guidance.as_bytes(), "text/plain", 1024)?;
         self.execute(
             Command::QueueGoalInput {
                 session_id,
@@ -256,7 +261,10 @@ impl<'a> StoreSink<'a> {
                 input: QueuedInput {
                     id: NodeId(clock.uuid()),
                     kind: QueuedInputKind::Steering,
-                    text: "Synthetic guidance.".into(),
+                    text: QueuedBody::Stored {
+                        source: Box::new(source),
+                        preview: QueuedBody::preview(guidance),
+                    },
                     expanded: None,
                     attachments: Vec::new(),
                 },
@@ -761,9 +769,11 @@ mod tests {
     #[test]
     fn schema_activation_reaches_the_current_schema_and_leaves_nothing_to_run() {
         let mut journal = journal();
+        let blobs = std::sync::Arc::new(journal.blobs);
+        journal.store.set_queue_blobs(blobs.clone());
         let mut sink = StoreSink::new(
             &mut journal.store,
-            &journal.blobs,
+            &blobs,
             &journal.environments,
             journal.locations.clone(),
         );

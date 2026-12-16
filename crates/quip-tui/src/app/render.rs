@@ -279,6 +279,7 @@ impl App {
                     cell.modifier.insert(cursor);
                 }
             }
+            self.agent_panel.place(area.x, dock_y, from);
             self.place_composer(frame.buffer_mut(), dock_y, from as u16);
         } else {
             self.view.composer = None;
@@ -383,6 +384,7 @@ impl App {
     fn surface(&mut self, width: u16, height: u16) -> Surface {
         self.view.composer = None;
         self.view.composer_dock = None;
+        self.agent_panel.clear_hits();
         self.view.editor_keys = false;
         self.view.focus = None;
         // Before any chat is shown, the trust question is the whole screen.
@@ -709,6 +711,7 @@ impl App {
             dock.extend(super::probe::banner_rows(banner, width, &self.keymap));
             dock.push(Line::raw(""));
         }
+        self.push_agents(&mut dock, width, height, lines_count);
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(
@@ -724,7 +727,7 @@ impl App {
         );
 
         // Keys go to the focused item, not the editor, and so do clicks.
-        let cursor = self.focus.is_none().then_some((
+        let cursor = (self.focus.is_none() && self.agent_panel.focus.is_none()).then_some((
             view.cursor.0.saturating_add(columns.padding),
             view.cursor.1.saturating_add(editor_row),
         ));
@@ -923,6 +926,14 @@ impl App {
                         usize::from(width),
                     )
                 }));
+            }
+            // Put the decision after routine notices so the commands stay
+            // next to the editor. Never clip the destination or billing.
+            if let Some(request) = &summary.child_model_review {
+                lines.push(Line::raw(""));
+                for text in crate::agent_lines::model_review(request) {
+                    lines.extend(crate::transcript::text_rows(&text, width, role("accent")));
+                }
             }
         }
         self.live_drawn = drawn;

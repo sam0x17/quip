@@ -676,11 +676,14 @@ async fn queued_messages_name_their_images_and_clear_queue_takes_them_back() {
         queued[0].id.to_string()
     );
     assert_eq!(queued[0].kind, QueuedInputKind::Steering);
-    assert_eq!(queued[0].text, "look [image 1]");
-    assert_eq!(queued[0].expanded.as_deref(), Some("look"));
-    assert!(queued[0].attachments[0].selected_by(&queued[0].text));
+    assert_eq!(queued[0].text.complete(), Some("look [image 1]"));
+    assert_eq!(
+        queued[0].expanded.as_ref().and_then(|body| body.complete()),
+        Some("look")
+    );
+    assert!(queued[0].attachments[0].selected_by(queued[0].text.complete().unwrap()));
     assert_eq!(queued[1].kind, QueuedInputKind::FollowUp);
-    assert_eq!(queued[1].text, "[image 1]");
+    assert_eq!(queued[1].text.complete(), Some("[image 1]"));
     assert_eq!(queued[1].expanded, None);
     let uploads = rpc.daemon.uploads.lock().unwrap().clone();
     assert_eq!(uploads[0], queued[0].attachments[0].source);

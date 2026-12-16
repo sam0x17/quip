@@ -1,4 +1,5 @@
 use super::shell_guard::ShellGuard;
+use super::tool_process::{MARKER, ToolGroup};
 use super::{
     Cancellation, DisplayMode, JobFuture, OutputCapture, ProcessObserver, ToolContext,
     check_cancelled,
@@ -41,6 +42,8 @@ pub(super) struct OwnedProcess {
     // EOF grants execution, so Drop must kill/reap while this stays open.
     gate: Option<ChildStdin>,
     guard: Option<ShellGuard>,
+    // Keep this last so group cleanup also runs under registration.
+    _tool_group: Option<ToolGroup>,
 }
 
 #[derive(Default)]
@@ -62,7 +65,26 @@ impl OwnedProcess {
             reaped: false,
             gate: None,
             guard: None,
+            _tool_group: None,
         })
+    }
+
+    /// Launch a model tool with its own stdio connection and process
+    /// group. The caller has already applied any captured environment.
+    pub(super) fn start_tool(command: &mut Command) -> io::Result<Self> {
+        let (child, group) = super::spawning::exclusive(|| {
+            command
+                .env(MARKER, "1")
+                .process_group(0)
+                .spawn()
+                .map(|child| {
+                    let group = ToolGroup::register(child.id());
+                    (child, group)
+                })
+        })?;
+        let mut process = Self::new(child)?;
+        process._tool_group = Some(group);
+        Ok(process)
     }
 
     pub(super) fn take_pipes(&mut self) -> io::Result<(ChildStdin, ChildStdout)> {
@@ -294,25 +316,35 @@ pub(super) async fn bash(
             "shell must be an existing absolute executable path".into(),
         ));
     }
-    let (guarded, detachable) = match shell {
-        Shell::User => (true, None),
-        Shell::Agent { guarded } => (guarded, Some(args.command.as_str())),
+    let (guarded, source) = match shell {
+        Shell::User => (true, GateSource::User),
+        Shell::Agent { guarded } => (guarded, GateSource::Agent(&args.command)),
     };
     let frame =
         super::encode_exec_gate(&context.shell, &args.command, guarded).map_err(preflight_error)?;
-    execute_gated(frame, context, cancellation, timeout, guarded, detachable).await
+    execute_gated(frame, context, cancellation, timeout, guarded, source).await
 }
 
-/// Run a gated command. With `detachable`, the command's text, a call that
-/// runs long may detach into a background job of `context.jobs`.
+pub(super) enum GateSource<'a> {
+    User,
+    Agent(&'a str),
+    Git,
+}
+
+/// Only model shell commands can detach into a background job.
 pub(super) async fn execute_gated(
     gate_payload: Vec<u8>,
     context: &ToolContext,
     cancellation: Cancellation,
     timeout: Option<Duration>,
     guarded: bool,
-    detachable: Option<&str>,
+    source: GateSource<'_>,
 ) -> Result<ToolResult, ToolError> {
+    let model_tool = !matches!(source, GateSource::User);
+    let detachable = match source {
+        GateSource::Agent(command) => Some(command),
+        GateSource::User | GateSource::Git => None,
+    };
     // Until the gate receives a frame the helper has no command to execute.
     // A cancelled model invocation here is a known refusal. User shells
     // and Git retain their existing cancellation result.
@@ -382,8 +414,9 @@ pub(super) async fn execute_gated(
     };
     // The command takes the only ends it writes to: those the parent held
     // close with the `Command`, or the pipes would never end.
-    let child = super::spawning::shared(|| {
-        Command::new(&context.exec_helper)
+    let (child, tool_group) = super::spawning::shared(|| {
+        let mut command = Command::new(&context.exec_helper);
+        command
             .arg("__exec-gate")
             .env_clear()
             .envs(context.environment.iter().map(|(key, value)| (key, value)))
@@ -392,14 +425,23 @@ pub(super) async fn execute_gated(
             .stdin(Stdio::from(gate_reader))
             .stdout(Stdio::from(stdout_writer))
             .stderr(Stdio::from(stderr_writer))
-            .process_group(group)
-            .spawn()
+            .process_group(group);
+        if model_tool {
+            command.env(MARKER, "1");
+        }
+        command.spawn().map(|child| {
+            // A guarded command joins the placeholder's group. That
+            // leader, not the shell, reserves its group number.
+            let group = if group == 0 { child.id() } else { group as u32 };
+            (child, model_tool.then(|| ToolGroup::register(group)))
+        })
     })
     .map_err(startup_io)?;
     // Install ownership before converting stdio to async handles: registration
     // can fail after spawn, and std::process::Child does not kill on drop.
     let mut process = OwnedProcess::new(child).map_err(startup_io)?;
     process.guard = guard;
+    process._tool_group = tool_group;
     process.gate = Some(
         ChildStdin::from_std(std::process::ChildStdin::from(OwnedFd::from(gate)))
             .map_err(|_| refusal("could not register execution gate stdin".into()))?,
@@ -547,6 +589,11 @@ pub(super) async fn execute_gated(
     // it does for a command that finished with such a process left behind.
     let verified_stop =
         matches!(stop, Stop::TimedOut | Stop::OutputLimit) && !cleanup_failed && drained;
+    // Transient inspection errors before the verified final snapshots do
+    // not change the eventual stop. Only the executor can establish that
+    // this was a user's durable pause of the same attempt.
+    let cancelled_group_stopped =
+        stop == Stop::Cancelled && !running_setup && !cleanup_failed && drained && output_complete;
     let cancelled_before_launch = running_setup
         && stop == Stop::Cancelled
         && !cleanup_failed
@@ -565,6 +612,7 @@ pub(super) async fn execute_gated(
         "timed_out": !running_setup && stop == Stop::TimedOut,
         "setup_timed_out": running_setup && stop == Stop::TimedOut,
         "cancelled": stop == Stop::Cancelled,
+        "cancelled_group_stopped": cancelled_group_stopped,
         "binding_failed": stop == Stop::BindFailed,
         "capture_failed": stop == Stop::CaptureFailed,
         "cleanup_failed": cleanup_failed,
@@ -596,7 +644,8 @@ pub(super) async fn execute_gated(
     let note = match stop {
         Stop::Finished => None,
         Stop::Cancelled if cancelled_before_launch => Some("Cancelled before the command started.".to_owned()),
-        Stop::Cancelled => Some("Command cancelled; partial external effects may require reconciliation.".to_owned()),
+        Stop::Cancelled if cancelled_group_stopped => Some("Command cancelled. The process group was stopped. Check for partial changes and any processes that left the group before retrying.".to_owned()),
+        Stop::Cancelled => Some("Command cancelled. Check for partial effects before continuing.".to_owned()),
         Stop::TimedOut if running_setup && verified_stop => Some(format!("Shell startup timed out after {} seconds. No command was started.", setup_limit.as_secs_f64())),
         Stop::TimedOut if running_setup => Some("Shell startup timed out. Check the helper process before retrying.".to_owned()),
         Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.", timeout.as_secs_f64())),
@@ -615,7 +664,7 @@ pub(super) async fn execute_gated(
     if background_interrupted {
         result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped; inspect partial effects before continuing."));
     }
-    if group_inspection_failed && !verified_stop {
+    if group_inspection_failed && !verified_stop && !cancelled_group_stopped {
         result.content.push(ContentBlock::text("The shell exited, but remaining process-group activity could not be verified. Inspect the recorded process identity before continuing."));
     }
     if !output_complete && stop != Stop::OutputLimit {

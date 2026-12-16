@@ -1534,3 +1534,281 @@ async fn a_claude_chat_compacts_with_a_prompt_the_local_context_cannot_hold() {
     assert!(requests[2].text().contains("older-answer-padding|"));
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn local_chat_delegates_to_fable_max_on_the_selected_route() {
+    delegate_to_fable(None).await;
+}
+
+#[tokio::test]
+async fn restricted_fable_delegation_requires_the_attached_users_decision() {
+    delegate_to_fable(Some(true)).await;
+    delegate_to_fable(Some(false)).await;
+}
+
+async fn delegate_to_fable(decision: Option<bool>) {
+    use super::agents::{child_at, list, say};
+    let (local, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    if decision.is_some() {
+        config.agents.permissions.shell = false;
+    }
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let parent = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "parent home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                    ("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-1"),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, parent.id).await;
+    let before = turn(&mut client, &parent, "Keep this chat on the local model.").await;
+    let (mut first, _) = request(&local).await;
+    say(&mut first, "OK.").await;
+    assert_eq!(
+        finished_run(&mut client, before.id).await.state,
+        RunState::Completed
+    );
+    let poll = || ClientAction::GetMailboxSummary {
+        session_id: parent.id,
+    };
+    if decision.is_some() {
+        assert!(
+            matches!(ask(&mut client,poll()).await,ServerResult::MailboxSummary(m) if m.child_model_review.is_none())
+        );
+    }
+    let run = turn(
+        &mut client,
+        &parent,
+        "Ask Fable Max to review this independently.",
+    )
+    .await;
+    let (mut call, body) = request(&local).await;
+    assert_eq!(body["model"], "fixture-qwen");
+    let spawn = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "agent_spawn")
+        .unwrap();
+    assert!(
+        spawn["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("explicitly")
+    );
+    assert!(spawn["function"]["parameters"]["properties"]["effort"].is_object());
+    claude.push(anthropic::text(
+        "claude-fable-5-1",
+        "Independent review complete.",
+    ));
+    reply(
+        &mut call,
+        &tool(
+            "choose",
+            "agent_spawn",
+            json!({
+                "objective":"Independent fixture review",
+                "workspace":"research", "model":"fable", "effort":"max", "context":"full",
+            }),
+        ),
+    )
+    .await;
+    if let Some(allow) = decision {
+        let review = bounded(async {
+            loop {
+                let ServerResult::MailboxSummary(view) = ask(&mut client, poll()).await else {
+                    panic!("mailbox")
+                };
+                if let Some(pending) = view.child_model_review {
+                    break pending;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(review.model, "claude/claude-fable-5-1");
+        assert_eq!(review.effort, "max");
+        assert!(list(&mut client, parent.id).await.is_empty());
+        assert!(
+            claude
+                .requests()
+                .iter()
+                .all(|req| req.path() != "/v1/messages")
+        );
+        let approve = || {
+            ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                id: CommandId::new(),
+                session_id: parent.id,
+                command: AgentUserCommand::DecideModel {
+                    review: review.id,
+                    allow,
+                },
+            }))
+        };
+        let mut other = Client::connect(&fixture.paths).await.unwrap();
+        assert!(other.request(approve()).await.is_err());
+        assert!(matches!(
+            ask(&mut client, approve()).await,
+            ServerResult::ChildModelDecisionRecorded
+        ));
+        assert!(client.request(approve()).await.is_err());
+        assert!(
+            matches!(ask(&mut client,poll()).await,ServerResult::MailboxSummary(m) if m.child_model_review.is_none())
+        );
+    }
+    let (mut next, body) = request(&local).await;
+    assert_eq!(body["model"], "fixture-qwen");
+    let result = super::child_permissions::last_result(&body);
+    if decision == Some(false) {
+        assert!(result.contains("declined"), "{result}");
+        assert!(list(&mut client, parent.id).await.is_empty());
+        assert!(
+            claude
+                .requests()
+                .iter()
+                .all(|req| req.path() != "/v1/messages")
+        );
+    } else {
+        let children = list(&mut client, parent.id).await;
+        assert_eq!(children.len(), 1, "{result}");
+        let child = &children[0];
+        assert_eq!(child.model, "claude/claude-fable-5-1");
+        let complete = child_at(&mut client, child.id, AgentState::Complete).await;
+        assert_eq!(
+            complete.result.unwrap().summary,
+            "Independent review complete."
+        );
+        let delegated = claude
+            .requests()
+            .into_iter()
+            .filter(|r| r.path() == "/v1/messages")
+            .map(|r| r.json())
+            .collect::<Vec<_>>();
+        assert_eq!(delegated.len(), 1);
+        assert_eq!(delegated[0]["model"], "claude-fable-5-1");
+        assert_eq!(delegated[0]["output_config"]["effort"], "max");
+        assert!(
+            !delegated[0]
+                .to_string()
+                .contains("Keep this chat on the local model.")
+        );
+    }
+    assert_eq!(
+        initial.preferences,
+        state(&mut client, parent.id).await.preferences
+    );
+    say(&mut next, "Finished.").await;
+    // A child may finish during the second parent request and enqueue a wake.
+    if let Some((mut wake, _)) = request_within(&local, Duration::from_millis(200)).await {
+        say(&mut wake, "Read the review.").await;
+    }
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+/// A child that was explicitly sent to an external model may delegate
+/// back to the user's chosen local model within its own permission cap.
+#[tokio::test]
+async fn fable_child_can_delegate_to_the_local_model() {
+    let (local, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.agents.max_depth = std::num::NonZeroU16::new(3).unwrap();
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "chat"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                    ("ANTHROPIC_DEFAULT_FABLE_MODEL", "claude-fable-5-1"),
+                ],
+            ),
+        )
+        .await;
+    claude.push(anthropic::tool_use(
+        "claude-fable-5-1",
+        "toolu_back",
+        "agent_spawn",
+        json!({
+            "model":"fixture-qwen","context":"full","objective":"Check the local fixture.",
+        }),
+    ));
+    for _ in 0..4 {
+        claude.push(anthropic::text("claude-fable-5-1", "Review sent."));
+    }
+    let request_child = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            effort: Some("max".into()),
+            model: Some("fable".into()),
+            name: Some("Reviewer".into()),
+            objective: "Delegate checking the local fixture to fixture-qwen.".into(),
+            context: None,
+            reason: None,
+            permissions: None,
+            workspace: Some(AgentWorkspaceChoice::Research),
+        })),
+    };
+    let ServerResult::AgentCommand(receipt) = ask(
+        &mut client,
+        ClientAction::AgentCommand(Box::new(request_child)),
+    )
+    .await
+    else {
+        panic!("spawn receipt")
+    };
+    let AgentCommandResult::Agent(child) = receipt.result else {
+        panic!("expected a child")
+    };
+    let (mut call, body) = bounded(async {
+        loop {
+            let (mut call, body) = request(&local).await;
+            if super::child_permissions::delegated(&body).is_some() {
+                break (call, body);
+            }
+            super::agents::say(&mut call, "Received.").await;
+        }
+    })
+    .await;
+    assert_eq!(body["model"], "fixture-qwen");
+    assert_eq!(
+        super::child_permissions::delegated(&body).as_deref(),
+        Some("Check the local fixture.")
+    );
+    let children = super::agents::list(&mut client, child.id).await;
+    let [grandchild] = children.as_slice() else {
+        panic!("expected one grandchild")
+    };
+    assert_eq!(grandchild.parent_id, child.id);
+    assert_eq!(grandchild.root_id, root.id);
+    assert_eq!(grandchild.model, "fixture-qwen");
+    assert_eq!(grandchild.workspace, AgentWorkspace::Research);
+    assert_eq!(
+        grandchild.context.as_ref().unwrap().window_tokens,
+        Some(65_536)
+    );
+    assert_eq!(grandchild.permissions, AgentPermissions::RESEARCH);
+    assert_eq!(child.model, "claude/claude-fable-5-1");
+    super::agents::say(&mut call, "Verified.").await;
+    super::agents::child_at(&mut client, grandchild.id, AgentState::Complete).await;
+    daemon.stop().await;
+}

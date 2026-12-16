@@ -257,6 +257,8 @@ impl EphemeralChats {
                 };
                 match opened {
                     Ok((mut store, blobs, outcome)) => {
+                        let blobs = Arc::new(blobs);
+                        store.set_queue_blobs(blobs.clone());
                         worker_commits.publish(&store);
                         let _ = ready.send(Ok((blobs, outcome)));
                         run_jobs(&mut store, &mut receiver, &worker_commits);
@@ -280,7 +282,7 @@ impl EphemeralChats {
                 commits,
                 Default::default(),
             ),
-            blobs: Arc::new(blobs),
+            blobs,
             previews: LivePreviews::default(),
             summaries: Default::default(),
             environment,

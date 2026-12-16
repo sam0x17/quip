@@ -1,18 +1,22 @@
 mod document;
 use super::App;
 use crate::clipboard::{self, Clipboard};
+use crate::editor::Editor;
+use crate::images::fit;
 use crate::keymap::{Action::*, Keymap};
 use crossterm::event::Event;
 use quip_runtime::prompt::{Attachment, UserPrompt};
 use quip_runtime::{Client, RuntimePaths};
-use quip_types::{ClientAction, ServerResult};
-use quip_types::{MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, SessionId};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
+use quip_types::{
+    ClientAction, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, ServerResult, SessionId,
 };
-use std::{collections::VecDeque, future::Future, pin::Pin};
 use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    future::Future,
+    io::Read as _,
+    path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -106,39 +110,79 @@ impl Attachments {
         }
     }
 
-    fn stage(&mut self, id: SessionId, files: &[Attachment], draft: &str) -> Result<(), String> {
-        let mut current = self.selected(id, draft);
-        for file in files {
-            // Inserting the same displayed path twice after it changed would
-            // give one label two meanings. Keep the original snapshot.
-            if let Some(previous) = current.iter().find(|f| f.item.label == file.item.label) {
-                if previous.item != file.item {
-                    return Err(
-                        "The draft already contains an earlier version of this file.".into(),
-                    );
-                }
-            } else {
-                current.push(file.clone());
-            }
-        }
-        let bytes: u64 = current.iter().map(|f| f.item.source.byte_length).sum();
-        let total: u64 = self
+    // Keep attachments still named on either side of the insertion. Pasting
+    // labels adds whitespace around them and replaces any editor selection.
+    fn draft(&self, id: SessionId, editor: &Editor) -> Draft {
+        let text = editor.text();
+        let cursor = editor.cursor();
+        let range = editor.selection().unwrap_or(cursor..cursor);
+        let mut files = self.selected(id, text);
+        files.retain(|file| {
+            file.item.selected_by(&text[..range.start]) || file.item.selected_by(&text[range.end..])
+        });
+        let elsewhere = self
             .drafts
             .iter()
             .filter(|(session, _)| **session != id)
             .flat_map(|(_, files)| files)
-            .map(|file| file.item.source.byte_length)
-            .sum();
-        if current.len() > MAX_PROMPT_IMAGES
-            || bytes > MAX_PROMPT_IMAGE_BYTES as u64
-            || bytes + total > 64 * 1024 * 1024
-        {
-            return Err(
-                "Attachments exceed the draft limit (16 files, 32 MiB per chat, 64 MiB total)."
-                    .into(),
-            );
+            .fold(0u64, |n, file| {
+                n.saturating_add(file.item.source.byte_length)
+            });
+        let limit = (64u64 * 1024 * 1024)
+            .saturating_sub(elsewhere)
+            .min(MAX_PROMPT_IMAGE_BYTES as u64);
+        let remaining = files.iter().fold(limit, |n, file| {
+            n.saturating_sub(file.item.source.byte_length)
+        });
+        Draft {
+            files,
+            remaining: remaining as usize,
         }
-        self.drafts.insert(id, current);
+    }
+
+    fn stage(
+        &mut self,
+        id: SessionId,
+        files: Vec<Attachment>,
+        editor: &Editor,
+    ) -> Result<(), String> {
+        // Recheck after the asynchronous read before changing the live draft.
+        let mut draft = self.draft(id, editor);
+        for file in files {
+            draft.add(file)?;
+        }
+        self.drafts.insert(id, draft.files);
+        Ok(())
+    }
+}
+
+const LIMIT: &str = "Attachments exceed the draft limit (16 files, 32 MiB per chat, 64 MiB total).";
+
+struct Draft {
+    files: Vec<Attachment>,
+    remaining: usize,
+}
+
+impl Draft {
+    fn previous(&self, label: &str) -> Option<&Attachment> {
+        self.files.iter().find(|file| file.item.label == label)
+    }
+
+    fn add(&mut self, file: Attachment) -> Result<(), String> {
+        // One label must never name two different snapshots.
+        if let Some(previous) = self.previous(&file.item.label) {
+            if previous.item != file.item {
+                return Err("The draft already contains an earlier version of this file.".into());
+            }
+            return Ok(());
+        }
+        if self.files.len() >= MAX_PROMPT_IMAGES
+            || file.item.source.byte_length > self.remaining as u64
+        {
+            return Err(LIMIT.into());
+        }
+        self.remaining -= file.item.source.byte_length as usize;
+        self.files.push(file);
         Ok(())
     }
 }
@@ -168,84 +212,111 @@ pub(super) fn dropped_paths(text: &str) -> Option<Vec<PathBuf>> {
     .then_some(paths)
 }
 
-// An oversized file can only be accepted after a bounded local decode.
-// Avoid following a replacement FIFO or device while opening a dropped file.
-fn larger_image(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    use crate::images::fit::{SOURCE_BYTES, prepare};
-    use rustix::fs::{Mode, OFlags, open};
-    use std::io::{Read, Seek};
-    if std::fs::metadata(path).map_err(|e| e.to_string())?.len()
-        <= quip_types::MAX_UPLOAD_IMAGE_BYTES as u64
-    {
-        return Ok(None);
-    }
-    let mut file = std::fs::File::from(
-        open(
-            path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| e.to_string())?,
-    );
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > SOURCE_BYTES as u64 {
-        return Err("File exceeds the local image decoder’s budget.".into());
-    }
-    let mut header = [0; 16];
-    file.read_exact(&mut header).map_err(|e| e.to_string())?;
-    if quip_types::image_media_type(&header).is_none() {
-        return Err("Expected an image or a text document up to 4 MiB.".into());
-    }
-    file.rewind().map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(SOURCE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    prepare(bytes).map(Some)
+// Hold an open descriptor for each image until all document sizes are
+// known. Read and decode at most one source at a time, even on a large drop.
+struct ImageFile {
+    file: File,
+    len: usize,
 }
 
-async fn capture(paths: Vec<PathBuf>) -> Result<(String, Vec<Attachment>), String> {
-    tokio::task::spawn_blocking(move || {
-        if paths.len() > MAX_PROMPT_IMAGES {
-            return Err("A draft can attach at most 16 files.".into());
+impl ImageFile {
+    fn open(path: &Path) -> Result<Option<Self>, String> {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::io::Seek;
+        if !std::fs::metadata(path)
+            .map_err(|e| e.to_string())?
+            .is_file()
+        {
+            return Err("Expected a regular attachment file.".into());
         }
-        let mut labels = Vec::new();
-        let mut files = Vec::new();
-        let mut bytes = 0;
-        for path in paths {
-            let label = path
-                .to_str()
-                .filter(|p| !p.chars().any(char::is_control) && p.len() <= 4096)
-                .ok_or("Attachment paths must be UTF-8 and fit in 4096 bytes.")?
-                .to_owned();
-            if !path.is_absolute() {
-                return Err("Expected an absolute attachment path.".into());
-            }
-            let file = if let Some(text) = document::extract(&path)? {
-                Some(Attachment::text(label.clone(), text))
-            } else if let Some(image) = larger_image(&path)? {
-                Some(Attachment::image(label.clone(), image).map_err(|e| e.to_string())?)
-            } else {
-                let mut prompt =
-                    UserPrompt::with_files(&[path], Path::new("/")).map_err(|e| e.to_string())?;
-                prompt.attachments.pop().or_else(|| {
-                    (!prompt.text.is_empty()).then(|| Attachment::text(label.clone(), prompt.text))
-                })
-            };
-            if let Some(mut file) = file {
-                file.item.label.clone_from(&label);
-                bytes += file.item.source.byte_length;
-                files.push(file);
-            }
-            if bytes > MAX_PROMPT_IMAGE_BYTES as u64 {
-                return Err("Combined attachments exceed 32 MiB.".into());
-            }
-            labels.push(label);
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+        let mut file = File::from(open(path, flags, Mode::empty()).map_err(|e| e.to_string())?);
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() > fit::SOURCE_BYTES as u64 {
+            return Err("Expected a regular file within the local image decoder’s budget.".into());
         }
-        Ok((labels.join("\n"), files))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let len = metadata.len() as usize;
+        let mut header = [0; 16];
+        let header = &mut header[..len.min(16)];
+        file.read_exact(header).map_err(|e| e.to_string())?;
+        if quip_types::image_media_type(header).is_none() {
+            if len > quip_types::MAX_STORED_TEXT_BYTES {
+                return Err("Expected an image or a text document up to 4 MiB.".into());
+            }
+            return Ok(None);
+        }
+        file.rewind().map_err(|e| e.to_string())?;
+        Ok(Some(Self { file, len }))
+    }
+
+    fn fit(self, label: String, room: usize) -> Result<Attachment, String> {
+        let mut bytes = Vec::with_capacity(self.len + 1);
+        self.file
+            .take(self.len as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() != self.len || quip_types::image_media_type(&bytes).is_none() {
+            return Err("Image changed while reading. Paste it again.".into());
+        }
+        Attachment::image(label, fit::prepare(bytes, room)?).map_err(|e| e.to_string())
+    }
+}
+
+fn capture(paths: Vec<PathBuf>, mut draft: Draft) -> Result<(String, Vec<Attachment>), String> {
+    if paths.len() > MAX_PROMPT_IMAGES {
+        return Err("A draft can attach at most 16 files.".into());
+    }
+    let start = draft.files.len();
+    let mut labels = Vec::new();
+    let mut images = Vec::new();
+    for path in paths {
+        let label = path
+            .to_str()
+            .filter(|p| !p.chars().any(char::is_control) && p.len() <= 4096)
+            .ok_or("Attachment paths must be UTF-8 and fit in 4096 bytes.")?
+            .to_owned();
+        if !path.is_absolute() {
+            return Err("Expected an absolute attachment path.".into());
+        }
+        let repeated = labels.contains(&label);
+        labels.push(label.clone());
+        if repeated {
+            continue;
+        }
+        if let Some(text) = document::extract(&path)? {
+            draft.add(Attachment::text(label, text))?;
+        } else if let Some(image) = ImageFile::open(&path)? {
+            images.push((label, image));
+        } else {
+            let prompt =
+                UserPrompt::with_files(&[path], Path::new("/")).map_err(|e| e.to_string())?;
+            if !prompt.attachments.is_empty() {
+                return Err("File changed while reading. Paste it again.".into());
+            }
+            if !prompt.text.is_empty() {
+                draft.add(Attachment::text(label, prompt.text))?;
+            }
+        }
+    }
+    // Recheck duplicates at their saved size. Then keep smaller originals
+    // intact and redistribute unused space among the remaining images.
+    images.sort_by_key(|(label, image)| (draft.previous(label).is_none(), image.len));
+    let mut pending = images.into_iter();
+    while let Some((label, image)) = pending.next() {
+        let room = if let Some(previous) = draft.previous(&label) {
+            previous.item.source.byte_length as usize
+        } else {
+            let count = 1 + pending.len();
+            if draft.files.len() + count > MAX_PROMPT_IMAGES || draft.remaining < count {
+                return Err(LIMIT.into());
+            }
+            draft.remaining / count
+        };
+        draft.add(image.fit(label, room)?)?;
+    }
+    let mut files = draft.files.split_off(start);
+    files.sort_by_key(|file| labels.iter().position(|label| *label == file.item.label));
+    Ok((labels.join("\n"), files))
 }
 
 #[derive(Clone, Default)]
@@ -319,6 +390,36 @@ async fn upload(
     Ok(())
 }
 
+// The prompt and attachment byte limits are independent. Only the labels
+// and their separator spaces have to fit beside the existing editor text.
+struct LabelSpace {
+    leading: &'static str,
+    trailing: &'static str,
+    available: usize,
+}
+
+impl LabelSpace {
+    fn new(editor: &Editor) -> Self {
+        let text = editor.text();
+        let cursor = editor.cursor();
+        let replaced = editor.selection().unwrap_or(cursor..cursor);
+        let (before, after) = (&text[..replaced.start], &text[replaced.end..]);
+        let leading = before.chars().last().is_some_and(|ch| !ch.is_whitespace());
+        let trailing = after.chars().next().is_some_and(|ch| !ch.is_whitespace());
+        Self {
+            leading: if leading { " " } else { "" },
+            trailing: if trailing { " " } else { "" },
+            available: crate::editor::MAX_INPUT_BYTES - (text.len() - replaced.len()),
+        }
+    }
+
+    fn fits(&self, label: &str) -> bool {
+        self.leading.len() + label.len() + self.trailing.len() <= self.available
+    }
+}
+
+const LABEL_LIMIT: &str = "Attachments exceed available editor space.";
+
 pub(super) struct Read {
     pub(super) target: SessionId,
     pub(super) dropped_text: Option<String>,
@@ -330,20 +431,26 @@ impl Read {
         target: SessionId,
         paste: Paste,
         remote: Option<RuntimePaths>,
+        editor: &Editor,
         attachments: &mut Attachments,
     ) -> Self {
+        let draft = attachments.draft(target, editor);
+        let space = LabelSpace::new(editor);
         let progress = Progress::default();
         attachments.progress = progress.clone();
         let dropped_text = match &paste {
-            Paste::Drop { text, .. } => Some(text.clone()),
-            Paste::Clipboard => None,
+            Paste::Drop { text, .. } if editor.selection().is_none() => Some(text.clone()),
+            _ => None,
         };
         Self {
             target,
             dropped_text,
             future: Box::pin(async move {
-                let mut pasted = paste.read().await?;
-                if let (Some(paths), Pasted::Files(_, files)) = (remote, &mut pasted) {
+                let mut pasted = paste.read(draft).await?;
+                if let (Some(paths), Pasted::Files(label, files)) = (remote, &mut pasted) {
+                    if !space.fits(label) {
+                        return Err(LABEL_LIMIT.into());
+                    }
                     tokio::time::timeout(
                         Duration::from_secs(300),
                         upload(&paths, target, files, &progress),
@@ -364,23 +471,31 @@ pub(super) enum Pasted {
 }
 
 impl Paste {
-    pub(super) async fn read(self) -> Result<Pasted, String> {
-        let (label, files) = match self {
-            Self::Drop { paths, .. } => capture(paths).await?,
-            Self::Clipboard => match clipboard::read().await? {
-                Clipboard::Image(bytes) => {
-                    let bytes =
-                        tokio::task::spawn_blocking(move || crate::images::fit::prepare(bytes))
-                            .await
-                            .map_err(|e| e.to_string())??;
-                    let label = format!("[Image {}]", quip_types::NodeId::new());
-                    let image =
-                        Attachment::image(label.clone(), bytes).map_err(|e| e.to_string())?;
-                    (label, vec![image])
+    async fn read(self, draft: Draft) -> Result<Pasted, String> {
+        let input = match self {
+            Self::Drop { paths, .. } => Clipboard::Files(paths),
+            Self::Clipboard => clipboard::read().await?,
+        };
+        tokio::task::spawn_blocking(move || draft.read(input))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
+impl Draft {
+    fn read(self, input: Clipboard) -> Result<Pasted, String> {
+        let (label, files) = match input {
+            Clipboard::Files(paths) => capture(paths, self)?,
+            Clipboard::Image(bytes) => {
+                if self.files.len() >= MAX_PROMPT_IMAGES || self.remaining == 0 {
+                    return Err(LIMIT.into());
                 }
-                Clipboard::Files(paths) => capture(paths).await?,
-                Clipboard::Text(text) => return Ok(Pasted::Text(text)),
-            },
+                let bytes = fit::prepare(bytes, self.remaining)?;
+                let label = format!("[Image {}]", quip_types::NodeId::new());
+                let image = Attachment::image(label.clone(), bytes).map_err(|e| e.to_string())?;
+                (label, vec![image])
+            }
+            Clipboard::Text(text) => return Ok(Pasted::Text(text)),
         };
         Ok(Pasted::Files(label, files))
     }
@@ -403,25 +518,13 @@ impl App {
             }
             Pasted::Files(label, files) => (label, files),
         };
-        let editor = self.editor.text();
-        // The labels replace any selection, so the text around it decides their spaces.
-        let cursor = self.editor.cursor();
-        let replaced = self.editor.selection().unwrap_or(cursor..cursor);
-        let (before, after) = (&editor[..replaced.start], &editor[replaced.end..]);
-        let leading = before.chars().last().is_some_and(|ch| !ch.is_whitespace());
-        let trailing = after.chars().next().is_some_and(|ch| !ch.is_whitespace());
-        let insert = format!(
-            "{}{label}{}",
-            if leading { " " } else { "" },
-            if trailing { " " } else { "" }
-        );
-        if (editor.len() - replaced.len()).saturating_add(insert.len())
-            > crate::editor::MAX_INPUT_BYTES
-        {
-            self.status = "Attachments exceed available editor space.".into();
+        let space = LabelSpace::new(&self.editor);
+        if !space.fits(&label) {
+            self.status = LABEL_LIMIT.into();
             return false;
         }
-        if let Err(error) = self.attachments.stage(id, &files, editor) {
+        let insert = format!("{}{label}{}", space.leading, space.trailing);
+        if let Err(error) = self.attachments.stage(id, files, &self.editor) {
             self.status = error;
             return false;
         }
@@ -431,42 +534,4 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[tokio::test]
-    async fn marked_paths_carry_captured_contents_without_rereading_an_edit() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("λ screenshot.txt");
-        fs::write(&path, "original body").unwrap();
-        let escaped = shell_words::quote(path.to_str().unwrap()).into_owned();
-        assert_eq!(dropped_paths(&escaped), Some(vec![path.clone()]));
-        let (label, files) = capture(vec![path.clone()]).await.unwrap();
-        fs::write(path, "changed body").unwrap();
-        let id = SessionId::new();
-        let mut registry = Attachments::default();
-        registry.stage(id, &files, "").unwrap();
-        assert!(registry.selected(SessionId::new(), &label).is_empty());
-        assert!(registry.selected(id, &format!("{label}.backup")).is_empty());
-        let draft = format!("inspect {label}");
-        let files = registry.selected(id, &draft);
-        let prompt = UserPrompt::new(draft, files);
-        let (message, uploads) = prompt.prepare().unwrap();
-        assert!(
-            matches!(&message.content[1], quip_types::ContentBlock::TextBlob { preview, .. } if preview == &label)
-        );
-        let quip_types::ClientAction::StoreTextBlob { base64 } = uploads[0].action() else {
-            panic!()
-        };
-        use base64::Engine;
-        let body = String::from_utf8(
-            base64::engine::general_purpose::STANDARD
-                .decode(base64)
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(body.contains("original body"));
-        assert!(!body.contains("changed body"));
-    }
-}
+mod tests;

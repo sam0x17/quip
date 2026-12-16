@@ -192,17 +192,46 @@ fn suggestions(cwd: &Path, prefix: &str, cancel: &CancellationToken) -> Vec<Sugg
 }
 
 fn fuzzy_paths(dir: &Path, query: &str, cancel: &CancellationToken) -> Vec<(String, bool)> {
+    fuzzy_in(dir, query, cancel, std::env::home_dir().as_deref())
+}
+
+fn fuzzy_in(
+    dir: &Path,
+    query: &str,
+    cancel: &CancellationToken,
+    home: Option<&Path>,
+) -> Vec<(String, bool)> {
+    // An unqualified mention is not permission to search an entire home
+    // directory or volume. Listing only immediate entries also avoids
+    // opening ignore files inside protected children on macOS.
+    let Some(root) = dir.canonicalize().ok() else {
+        return Vec::new();
+    };
+    let home = home.and_then(|h| h.canonicalize().ok());
+    let shallow = root.parent().is_none() || home.as_deref().is_some_and(|h| h.starts_with(&root));
     let query = query.to_lowercase();
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
     // Upstream gives immediate children a separate result allowance before searching descendants.
     for depth in [Some(1), None] {
+        if shallow && depth.is_none() {
+            break;
+        }
         let walk = WalkBuilder::new(dir)
+            .follow_links(false)
+            .standard_filters(!shallow)
             .hidden(false)
-            .follow_links(true)
             .add_custom_ignore_filename(".fdignore")
             .max_depth(depth)
-            .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git")
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
+                let name = entry.file_name();
+                // Searching descendants never enters hidden directories.
+                // An explicit path, e.g. @.config/app/, starts there instead.
+                name != ".git" && (depth.is_some() || !name.as_encoded_bytes().starts_with(b"."))
+            })
             .build();
         let mut found = 0;
         for entry in walk {
@@ -326,6 +355,33 @@ mod tests {
         assert_eq!(
             resolve(cwd, "~/docs"),
             std::env::home_dir().map(|dir| dir.join("docs"))
+        );
+    }
+
+    #[test]
+    fn mentions_do_not_walk_homes_hidden_directories_or_link_targets() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let project = home.join("project");
+        for path in ["Pictures", "project/.private", "project/src"] {
+            let path = home.join(path);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("needle"), []).unwrap();
+        }
+        symlink(home.join("Pictures"), project.join("alias")).unwrap();
+        let search = |path: &Path| fuzzy_in(path, "needle", &CancellationToken::new(), Some(&home));
+        assert!(search(&home).is_empty());
+        assert!(search(&project.join("..")).is_empty());
+        assert!(search(temp.path()).is_empty());
+        assert_eq!(search(&project), [("src/needle".to_owned(), false)]);
+        assert_eq!(
+            search(&project.join(".private")),
+            [("needle".to_owned(), false)]
+        );
+        assert_eq!(
+            search(&home.join("Pictures")),
+            [("needle".to_owned(), false)]
         );
     }
 

@@ -1,7 +1,7 @@
 //! Real shell commands through the daemon: a model's `bash` call, a user's
 //! `!` command, the session RPC's `bash` and `abort_bash`, and its `abort`
-//! during a model's `bash` call, after which the turn goes on once the
-//! call's effect is recorded. The shell's process gate and guard re-execute the
+//! during a model's `bash` call. After verified cleanup the turn can
+//! resume directly. The shell's process gate and guard re-execute the
 //! current binary, so this target has no test harness: its `main` serves
 //! those helper roles before running the tests. A target with a harness
 //! cannot serve them; its shells fail before their commands start.
@@ -44,8 +44,8 @@ const TESTS: [(&str, Test); 4] = [
         || Box::pin(rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it()),
     ),
     (
-        "rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_recorded",
-        || Box::pin(rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_recorded()),
+        "rpc_abort_during_bash_pauses_then_resumes_with_a_partial_effect_warning",
+        || Box::pin(rpc_abort_during_bash_pauses_then_resumes_with_a_partial_effect_warning()),
     ),
 ];
 
@@ -629,12 +629,9 @@ async fn rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it() {
     daemon.stop().await;
 }
 
-/// `abort` during a model's `bash` call stops the turn and answers once its
-/// stop is written, and the model is sent nothing more. The stop cuts the
-/// command short, so its effect is uncertain and the turn is blocked until
-/// that is recorded, aborted all the same. A prompt and `resume_run` then
-/// say how to record it, and once it is recorded, `resume_run` goes on.
-async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_recorded() {
+/// A deliberate stop with verified process group cleanup leaves a paused
+/// turn. Resume reports the interruption without repeating the command.
+async fn rpc_abort_during_bash_pauses_then_resumes_with_a_partial_effect_warning() {
     let (daemon, listener, mut client, session) = start().await;
     let (stdin, rpc_stdin) = tokio::io::duplex(64 * 1024);
     let (rpc_stdout, stdout) = tokio::io::duplex(1024 * 1024);
@@ -679,7 +676,7 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
         }
     }
     // The start event can precede the shell's exec gate. Cancelling
-    // there can safely pause the turn. Exercise the uncertain case by
+    // there can safely pause the turn. Exercise a partial effect by
     // waiting for the command itself to have changed the project.
     bounded(async {
         while fs::read(&marker).unwrap_or_default().is_empty() {
@@ -697,7 +694,7 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
         records.push(record);
     };
     assert_eq!(aborted["success"], true, "{aborted}");
-    assert_eq!(aborted["data"]["state"], "blocked", "{aborted}");
+    assert_eq!(aborted["data"]["state"], "paused", "{aborted}");
     assert_eq!(aborted["data"]["runId"], run_id, "{aborted}");
     let settled = records
         .iter()
@@ -711,49 +708,15 @@ async fn rpc_abort_during_a_tool_blocks_the_turn_until_the_call_s_effect_is_reco
         "the model is sent nothing more"
     );
 
-    // A prompt cannot start over, nor can the turn resume, until the call's
-    // effect is recorded, and both answers say how.
     let unknown = bounded(client.unknown_tools(session.id)).await.unwrap();
-    let [call] = unknown.as_slice() else {
-        panic!("one call's effect is unknown: {unknown:?}");
-    };
-    let how = format!(
-        "The turn is blocked on a tool call whose effect is unknown (bash {}). Check what it did, record it with `quip run reconcile-effect {} {} succeeded|failed`, then send resume_run.",
-        call.id,
-        run_id.as_str().unwrap(),
-        call.id
-    );
-    host.send(json!({"id": "again", "type": "prompt", "message": "Go on."}))
-        .await;
-    host.send(json!({"id": "resume", "type": "resume_run"}))
-        .await;
-    for (id, reason) in [
-        (
-            "again",
-            "The unfinished turn is blocked: tool reported an uncertain external effect",
-        ),
-        (
-            "resume",
-            "conflict: unknown tool outcomes require reconciliation before resume",
-        ),
-    ] {
-        let answer = host.next().await;
-        assert_eq!(answer["id"], id, "{answer}");
-        assert_eq!(answer["code"], "conflict", "{answer}");
-        assert_eq!(answer["error"], format!("{reason}\n{how}"), "{answer}");
-    }
-
-    // Once it is recorded, the turn resumes and the model reads the record.
-    bounded(client.reconcile_tool(call.id, false))
-        .await
-        .unwrap();
+    assert!(unknown.is_empty(), "unexpected unknown calls: {unknown:?}");
     host.send(json!({"id": "resume", "type": "resume_run"}))
         .await;
     let (mut call, body) = request(&listener).await;
     assert!(
-        body["messages"]
-            .to_string()
-            .contains("The user checked this call and recorded that it failed."),
+        body["messages"].to_string().contains(
+            "Command cancelled. The process group was stopped. Check for partial changes"
+        ),
         "{body}"
     );
     reply(

@@ -2,7 +2,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 
 mod mcp;
-mod prompt_text;
+pub(crate) mod prompt_text;
 mod resources;
 
 pub use mcp::*;
@@ -973,6 +973,7 @@ pub struct ServerResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServerResult {
+    ChildModelDecisionRecorded,
     LaunchResourcesSet,
     /// Whether the current generation was notified. The journal records delivery.
     SteeringRequested(bool),

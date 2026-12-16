@@ -535,6 +535,8 @@ async fn child_turns_wait_to_start_until_the_settings_read() {
         session_id: parent.id,
         command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
             context: None,
+            effort: None,
+            reason: None,
             objective: CHILD.into(),
             model: None,
             name: None,

@@ -66,9 +66,8 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::{
     Branch, BranchId, ClientAction, Command, CommandOutcome, CommandRequest, CommandResult,
-    EXECUTOR_FINISHING, EventSequence, GoalCard, MAX_STORED_TEXT_BYTES, NodeId, QueuedInput,
-    QueuedInputKind, Run, RunId, RunLease, RunState, ServerResult, Session, ToolInvocationId,
-    ToolState,
+    EXECUTOR_FINISHING, EventSequence, GoalCard, NodeId, QueuedInputKind, Run, RunId, RunLease,
+    RunState, ServerResult, Session, ToolInvocationId, ToolState,
     rpc::{NoticeLevel, RpcError, RpcErrorCode, RpcEvent},
 };
 use serde::Deserialize;
@@ -645,35 +644,26 @@ impl Sending<'_> {
             .map(|text| self.prompt.expand_body(text))
             .transpose()
             .map_err(invalid)?;
-        let files = UserPrompt::new(String::new(), self.prompt.attachments.clone());
-        let (_, uploads) = files.prepare().map_err(invalid)?;
-        self.upload(&uploads).await?;
-        let mut text = self.prompt.text.clone();
-        if !files.attachments.is_empty() {
-            let labels = files
+        let mut prompt = self.prompt.clone();
+        if !prompt.attachments.is_empty() {
+            let labels = prompt
                 .attachments
                 .iter()
                 .map(|file| file.item.label.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            if text.trim().is_empty() {
-                text = labels;
+            if prompt.text.trim().is_empty() {
+                prompt.text = labels;
             } else {
-                expanded.get_or_insert_with(|| text.clone());
-                text = format!("{text} {labels}");
+                expanded.get_or_insert_with(|| prompt.text.clone());
+                prompt.text.push(' ');
+                prompt.text.push_str(&labels);
             }
         }
-        let input = QueuedInput {
-            id: NodeId::new(),
-            kind,
-            text,
-            expanded,
-            attachments: files
-                .attachments
-                .into_iter()
-                .map(|file| file.item)
-                .collect(),
-        };
+        let (input, uploads) = prompt
+            .prepare_queued(kind, expanded.as_deref())
+            .map_err(invalid)?;
+        self.upload(&uploads).await?;
         let queued = input.id;
         let action = ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueInput {
             session_id: chat.session.id,
@@ -784,11 +774,11 @@ pub(super) async fn clear_queue(shared: &Arc<Shared>, ticket: &Ticket) -> Result
     let pool = shared.pool();
     let session_id = pool.binding.session_id;
     let (_, branch) = chat(&mut pool.general().await?, session_id).await?;
-    // The queue's budget is smaller than this, so one take empties it.
+    // This RPC has no draft. A whole queue of originals plus separators fits one frame.
     let take = Command::TakeQueuedInputs {
         session_id,
         branch_id: branch.id,
-        max_bytes: MAX_STORED_TEXT_BYTES,
+        max_bytes: quip_types::MAX_FRAME_BYTES,
     };
     let action = ClientAction::Execute(Box::new(CommandRequest::new(take)));
     ticket.submit()?;
@@ -804,7 +794,12 @@ pub(super) async fn clear_queue(shared: &Arc<Shared>, ticket: &Ticket) -> Result
     for input in inputs {
         // The text the turn would have taken: a template's frozen
         // expansion, or the message without the names of its images.
-        let text = input.expanded.as_ref().unwrap_or(&input.text).clone();
+        let text = input
+            .expanded
+            .as_ref()
+            .unwrap_or(&input.text)
+            .complete()
+            .ok_or_else(|| unexpected("queue text"))?;
         match input.kind {
             QueuedInputKind::Steering => steering.push(text),
             QueuedInputKind::FollowUp => follow_up.push(text),

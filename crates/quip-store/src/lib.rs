@@ -38,9 +38,9 @@ mod user_shell;
 pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{
-    AgentActor, AgentExecution, AgentPolicy, BindingProblem, ContextGrantTable, FinalReply,
-    InboxQuery, JobEnding, JobLimits, MailView, NewJob, RunFence, external_mail_id,
-    external_reply_node_id,
+    AgentActor, AgentExecution, AgentPolicy, BindingProblem, ChildModelSelection,
+    ContextGrantTable, FinalReply, InboxQuery, JobEnding, JobLimits, MailView, NewJob, RunFence,
+    external_mail_id, external_reply_node_id,
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
@@ -97,6 +97,7 @@ pub use quip_types::MAX_PAGE_BYTES;
 type ExitCheck = dyn Fn(&ProcessIdentity) -> bool + Send + Sync;
 
 pub struct Store {
+    queue_blobs: Option<std::sync::Arc<BlobStore>>,
     process_exited: Option<Box<ExitCheck>>,
     connection: Connection,
     path: Option<PathBuf>,
@@ -117,6 +118,12 @@ pub struct CommandExecution {
 }
 
 impl Store {
+    /// Bind this journal to its own content store. Private chats use their
+    /// in-memory store and never open the persistent blob directory.
+    pub fn set_queue_blobs(&mut self, blobs: std::sync::Arc<BlobStore>) {
+        self.queue_blobs = Some(blobs);
+    }
+
     /// Install the daemon's read-only process identity check. A stopped
     /// tool with a recorded process cannot be retired automatically without
     /// positive evidence that the recorded process has exited.
@@ -197,6 +204,7 @@ impl Store {
             connection,
             path: Some(path),
             limits: MailLimits::default(),
+            queue_blobs: None,
             process_exited: None,
         })
     }
@@ -210,6 +218,7 @@ impl Store {
             connection,
             path: None,
             limits: MailLimits::default(),
+            queue_blobs: None,
             process_exited: None,
         })
     }
@@ -217,7 +226,11 @@ impl Store {
     /// Read an existing success before admission checks. This is historical
     /// acknowledgement only; execution still decides disposition transactionally.
     pub fn replay_command(&self, request: &CommandRequest) -> Result<Option<CommandOutcome>> {
-        command_receipt(&self.connection, request.id, &request_hash(request)?)
+        command_receipt(&self.connection, request.id, &request_hash(request)?)?
+            .map(|outcome| {
+                input_queue::bodies::restore_outcome(outcome, self.queue_blobs.as_deref())
+            })
+            .transpose()
     }
 
     /// Replayed success receipts precede CAS/lease validation. A receipt is an
@@ -249,6 +262,7 @@ impl Store {
             &hash,
             now,
             self.process_exited.as_deref(),
+            self.queue_blobs.as_deref(),
         )?;
         // Only an accepted ordinary prompt alongside a goal can create
         // two recipients. A stale request or replay needs no backup.
@@ -938,15 +952,17 @@ fn execute_command(
     hash: &str,
     now: TimestampMs,
     process_exited: Option<&ExitCheck>,
+    queue_blobs: Option<&BlobStore>,
 ) -> Result<CommandExecution> {
     if let Some(outcome) = command_receipt(connection, request.id, hash)? {
         return Ok(CommandExecution {
-            outcome,
+            outcome: input_queue::bodies::restore_outcome(outcome, queue_blobs)?,
             disposition: CommandDisposition::Replayed,
         });
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
+    input_queue::bodies::validate_command(connection, &request.command, queue_blobs)?;
     let result = commands::apply_request(
         connection,
         path,
@@ -978,7 +994,7 @@ fn execute_command(
     }
     let outcome = record_command_receipt(connection, request.id, hash, before, after, result)?;
     Ok(CommandExecution {
-        outcome,
+        outcome: input_queue::bodies::restore_outcome(outcome, queue_blobs)?,
         disposition: CommandDisposition::Applied,
     })
 }

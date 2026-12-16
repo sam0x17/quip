@@ -2,14 +2,8 @@
 use super::*;
 
 impl App {
-    pub(super) fn working_label(&self, width: u16) -> String {
-        let since = self
-            .run
-            .as_ref()
-            .and_then(|run| run.attempt_started_at)
-            .or(self.run_seen_at);
-        let seconds = since.map_or(0, |start| self.clock.now_ms().saturating_sub(start) / 1000);
-        let elapsed = match seconds {
+    pub(in crate::app) fn elapsed_label(seconds: u64) -> String {
+        match seconds {
             0..60 => format!("{seconds}s"),
             60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
             _ => format!(
@@ -18,7 +12,17 @@ impl App {
                 seconds / 60 % 60,
                 seconds % 60
             ),
-        };
+        }
+    }
+
+    pub(super) fn working_label(&self, width: u16) -> String {
+        let since = self
+            .run
+            .as_ref()
+            .and_then(|run| run.attempt_started_at)
+            .or(self.run_seen_at);
+        let seconds = since.map_or(0, |start| self.clock.now_ms().saturating_sub(start) / 1000);
+        let elapsed = Self::elapsed_label(seconds);
         let key = match self.keymap.text(AppInterrupt) {
             "escape" => "esc",
             other => other,
