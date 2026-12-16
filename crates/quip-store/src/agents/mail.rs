@@ -387,17 +387,17 @@ pub(super) fn send(
         mail
     };
     let correlation_id = correlation(c, mail)?;
-    let completed = recipient
+    let finished = recipient
         .as_ref()
-        .filter(|child| child.state == AgentState::Complete);
+        .filter(|child| matches!(child.state, AgentState::Complete | AgentState::Failed));
     // A human asking directly on the parent’s behalf is also an explicit
     // request. Only a work turn can use the model's follow-up command.
-    let reopened_assignment = if let Some(child) = completed
+    let reopened_assignment = if let Some(child) = finished
         && mail.kind == MailKind::Question
     {
         if !parent_to_child || !(follow_up_question || origin == AgentMailOrigin::User) {
             return Err(StoreError::Conflict(format!(
-                "Not sent: {} has completed its assignment. Only its parent can explicitly reopen it with agent_follow_up and question.",
+                "Not sent: {} has finished its assignment. Only its parent can explicitly reopen it with agent_follow_up and question.",
                 session_label(c, mail.to)?
             )));
         }
@@ -409,7 +409,7 @@ pub(super) fn send(
     let limit = policy.max_pending_mail.get();
     // Reserve a single slot to reopen a finished assignment even when
     // accumulated notes or a final status filled its ordinary mailbox.
-    let reopening = completed.is_some()
+    let reopening = finished.is_some()
         && parent_to_child
         && (mail.kind == MailKind::Redirect || reopened_assignment.is_some());
     if unread >= u64::from(limit) && (!reopening || turns::wake_pending(c, limits, mail.to)?) {

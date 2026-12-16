@@ -566,7 +566,9 @@ pub(in crate::agents) fn decide(
             {
                 answers = Some(format!("{subject} is paused and answers in one turn."));
             }
-            AgentState::Complete if context.reopened_assignment != Some(agent.assignment_event) => {
+            AgentState::Complete | AgentState::Failed
+                if context.reopened_assignment != Some(agent.assignment_event) =>
+            {
                 return Ok(queued(format!(
                     "{subject} finished. This message starts no turn. Only its parent can reopen it with agent_follow_up."
                 )));

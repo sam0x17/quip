@@ -55,10 +55,10 @@ macro_rules! wait_timed_out {
 }
 
 /// The question's recipient can still answer: its chat is not deleted and it
-/// is not cancelled. A completed assignment can only answer a question
+/// is not cancelled. A finished assignment can only answer a question
 /// explicitly opened against that same assignment. A redirect cannot
-/// bring back a question retired by a previous completion. Check for a
-/// completion between the question and the current assignment, since
+/// bring back a question retired by an earlier assignment. Check for a
+/// terminal state between the question and the current assignment, since
 /// fresh questions can arrive before the child reads the redirect.
 /// Use the committed state change even if a full mailbox dropped its notice.
 macro_rules! answerable {
@@ -66,7 +66,7 @@ macro_rules! answerable {
         "NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.recipient AND qs.archived = 1)
          AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.recipient
                         AND (qr.state = 'cancelled' OR
-                            (qr.state = 'complete' AND json_extract(qa.record, '$.reopened_assignment')
+                            (qr.state IN ('complete','failed') AND json_extract(qa.record, '$.reopened_assignment')
                              IS NOT coalesce(json_extract(qr.record, '$.assignment_event'), 0))
                          OR (qa.first_event <= json_extract(qr.record, '$.assignment_event')
                              AND EXISTS(SELECT 1 FROM events done
@@ -75,7 +75,7 @@ macro_rules! answerable {
                                            AND done.sequence <= json_extract(qr.record, '$.assignment_event')
                                            AND json_extract(done.event, '$.type') = 'agent_changed'
                                            AND json_extract(done.event, '$.data.id') = qr.id
-                                           AND json_extract(done.event, '$.data.state') = 'complete'))))"
+                                           AND json_extract(done.event, '$.data.state') IN ('complete','failed')))))"
     };
 }
 
@@ -172,7 +172,7 @@ macro_rules! chatter_mail {
 /// itself: any kind that is not quiet, except mail that counts toward
 /// update-only exchanges on an edge whose exchanges reached the limit given
 /// by the SQL parameter `$limit`. Such mail waits for the next turn that
-/// starts for another reason. Once a child completes, ordinary updates
+/// starts for another reason. Once a child finishes, ordinary updates
 /// and status notices no longer wake it, even if the final report reset
 /// the edge counter. A reminder still belongs to an open question.
 ///
@@ -185,7 +185,7 @@ macro_rules! wakes {
         concat!(
             "coalesce(json_extract(a.record, '$.quiet'), 0) = 0
              AND NOT EXISTS(SELECT 1 FROM agents done
-                  WHERE done.id = m.recipient AND done.state = 'complete'
+                  WHERE done.id = m.recipient AND done.state IN ('complete','failed')
                     AND json_extract(a.record, '$.reopened_assignment') IS NOT coalesce(json_extract(done.record, '$.assignment_event'), 0)
                     AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'reminder'
                       AND EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
@@ -247,7 +247,7 @@ mod surfaces;
 pub use external::{external_mail_id, external_reply_node_id};
 pub use jobs::{JobEnding, JobLimits, NewJob};
 pub use obligations::FinalReply;
-pub use surfaces::{InboxQuery, MailView};
+pub use surfaces::{AgentListEntry, InboxQuery, MailView};
 pub(super) mod turns;
 pub(super) use mail::{consumed as mail_consumed, validate_context as validate_mail_context};
 

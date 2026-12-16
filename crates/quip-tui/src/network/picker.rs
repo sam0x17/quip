@@ -99,6 +99,16 @@ impl PickerRow {
         self.coordination.mail = card.mail;
     }
 
+    pub(crate) fn matches_card(&self, card: &SessionCard) -> bool {
+        self.run == card.active_run
+            && self.goal == card.goal
+            && self.shell == card.shell
+            && self.first_prompt == card.first_prompt
+            && self.message_count == card.message_count
+            && self.coordination.agent == card.agent
+            && self.coordination.mail == card.mail
+    }
+
     pub(crate) fn rank(&self) -> u8 {
         self.session_rank()
             .min(self.coordination.descendant_rank.unwrap_or(4))
@@ -153,15 +163,22 @@ impl PickerRow {
     }
 }
 
-type CardPage = (Client, Vec<SessionCardEntry>, Vec<SessionId>);
-type Reading = Pin<Box<dyn Future<Output = Result<CardPage, TuiError>> + Send + Sync>>;
+enum WatchPage {
+    Cards(Vec<SessionCardEntry>, Vec<SessionId>),
+    Recent(Vec<Session>),
+}
 
-/// Follow the unfinished assignments in this snapshot. Keep one private
-/// socket, at most one page per second, and drop the whole read when the
-/// picker closes. Never rescan thousands of idle chats on a slow link.
+type Reading = Pin<Box<dyn Future<Output = Result<(Client, WatchPage), TuiError>> + Send + Sync>>;
+
+/// Follow unfinished work in this snapshot. Refresh one page of cards
+/// per second and periodically check just the newest session metadata
+/// for chats that started work elsewhere. Never walk idle histories.
+/// Closing the picker drops the socket and any request in flight.
 #[derive(Default)]
 pub(crate) struct PickerWatch {
     ids: VecDeque<SessionId>,
+    observed: HashMap<SessionId, TimestampMs>,
+    pages: u8,
     client: Option<Client>,
     reading: Option<Reading>,
     retry: bool,
@@ -169,76 +186,131 @@ pub(crate) struct PickerWatch {
 
 impl PickerWatch {
     pub(crate) fn new(rows: &[PickerRow]) -> Self {
-        let ids = rows
-            .iter()
-            .filter(|r| !r.ephemeral && r.coordination.agent.is_some() && !r.assignment_closed())
-            .map(|r| r.session.id)
-            .collect();
+        let saved = rows.iter().filter(|row| !row.ephemeral);
         Self {
-            ids,
+            ids: saved
+                .clone()
+                .filter(|row| row.session_rank() < 4)
+                .map(|row| row.session.id)
+                .collect(),
+            observed: saved
+                .map(|row| (row.session.id, row.session.updated_at))
+                .collect(),
             ..Self::default()
+        }
+    }
+
+    /// Watch the changed rows already in the picker. A newly created
+    /// session joins the next listing, like changes outside the newest page.
+    fn observe(&mut self, recent: Vec<Session>) {
+        for session in recent {
+            if let Some(seen) = self.observed.get_mut(&session.id)
+                && session.updated_at > *seen
+            {
+                *seen = session.updated_at;
+                if !self.ids.contains(&session.id) {
+                    self.ids.push_back(session.id);
+                }
+            }
         }
     }
 
     /// A key or frame may interrupt this poll even after sending the request.
     pub(crate) async fn next(&mut self, paths: &RuntimePaths) -> Vec<SessionCardEntry> {
-        if self.ids.is_empty() {
+        if self.observed.is_empty() {
             return std::future::pending().await;
         }
         if self.reading.is_none() {
-            let ids = self.ids.iter().take(MAX_SESSION_CARDS).copied().collect();
+            let discover = self.ids.is_empty() || self.pages >= 5;
+            let action = if discover {
+                ClientAction::ListSessionPage {
+                    before: None,
+                    limit: 100,
+                }
+            } else {
+                ClientAction::ListSessionCards {
+                    ids: self.ids.iter().take(MAX_SESSION_CARDS).copied().collect(),
+                }
+            };
             let client = self.client.take();
             let paths = paths.clone();
-            let delay = if self.retry { 5 } else { 1 };
+            let delay = if self.retry || self.ids.is_empty() {
+                5
+            } else {
+                1
+            };
             self.reading = Some(Box::pin(async move {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 let mut client = match client {
                     Some(client) => client,
                     None => connect(&paths).await?,
                 };
-                match exchange(&mut client, ClientAction::ListSessionCards { ids }).await? {
-                    ServerResult::SessionCards { cards, more } => Ok((client, cards, more)),
-                    _ => Err(TuiError::Message(
-                        "Unexpected session cards response.".into(),
-                    )),
-                }
+                let page = match exchange(&mut client, action).await? {
+                    ServerResult::SessionCards { cards, more } if !discover => {
+                        WatchPage::Cards(cards, more)
+                    }
+                    ServerResult::Sessions(recent) if discover => WatchPage::Recent(recent),
+                    _ => return Err(TuiError::Message("Unexpected picker response.".into())),
+                };
+                Ok((client, page))
             }));
         }
-        let result = self.reading.as_mut().expect("pending card read").await;
+        let result = self.reading.as_mut().expect("pending picker read").await;
         self.reading = None;
-        let Ok((client, cards, more)) = result else {
+        let Ok((client, page)) = result else {
             self.retry = true;
+            self.pages = 0;
             return Vec::new();
         };
         self.retry = false;
-        let page: HashSet<_> = self
+        self.client = Some(client);
+        let (cards, more) = match page {
+            WatchPage::Recent(recent) => {
+                self.pages = 0;
+                self.observe(recent);
+                return Vec::new();
+            }
+            WatchPage::Cards(cards, more) => (cards, more),
+        };
+        self.pages += 1;
+        let mut page: HashSet<_> = self
             .ids
             .drain(..self.ids.len().min(MAX_SESSION_CARDS))
             .collect();
         self.ids
-            .extend(more.into_iter().filter(|id| page.contains(id)));
+            .extend(more.into_iter().filter(|id| page.remove(id)));
         let mut fresh = Vec::new();
         for entry in cards {
-            if !page.contains(&entry.session_id) {
+            if !page.remove(&entry.session_id) {
                 continue;
             }
-            if let Some(agent) = &entry.card.agent {
-                if !agent.state.is_terminal() {
-                    self.ids.push_back(entry.session_id);
+            let card = &entry.card;
+            // A closed agent's answer to mail does not reopen its assignment.
+            let unfinished = match &card.agent {
+                Some(agent) => !agent.state.is_terminal(),
+                None => {
+                    card.active_run
+                        .as_ref()
+                        .is_some_and(|run| !run.state.is_terminal())
+                        || card
+                            .goal
+                            .as_ref()
+                            .is_some_and(|goal| !goal.status.is_terminal())
+                        || card.shell == Some(SessionShellActivity::Running)
                 }
-                fresh.push(entry);
+            };
+            if unfinished {
+                self.ids.push_back(entry.session_id);
             }
-        }
-        if !self.ids.is_empty() {
-            self.client = Some(client);
+            fresh.push(entry);
         }
         fresh
     }
 }
 
 impl PickerRow {
-    /// Recompute ancestor counts and ranks only when an assignment changes.
-    pub(crate) fn refresh_agents(
+    /// Recompute ancestor counts and ranks only when a displayed card changes.
+    pub(crate) fn refresh_cards(
         rows: &mut Vec<Self>,
         mut updates: HashMap<SessionId, SessionCard>,
     ) {
@@ -279,10 +351,12 @@ pub(super) async fn list_ephemeral(
 impl Worker {
     pub(super) async fn picker(&mut self) -> Result<(), TuiError> {
         let result = Box::pin(self.read_picker()).await;
-        // The initial SSH picker has no attached chat whose polling would
-        // otherwise retry it. It also uses its own connection.
-        if self.paths.is_remote() {
-            self.link.retry_picker = result.as_ref().is_err_and(|error| self.is_outage(error));
+        // The initial SSH picker and a picker opened after losing an
+        // accepted draft have no attached chat to poll on reconnect.
+        if self.paths.is_remote() || self.link.retry_picker {
+            self.link.retry_picker = result.as_ref().is_err_and(|error| {
+                self.is_outage(error) || (!self.paths.is_remote() && !refused(error))
+            });
             if result.is_ok() {
                 self.answered().await;
             }
@@ -529,8 +603,28 @@ mod tests {
         })
     }
 
+    #[test]
+    fn picker_detects_new_activity_in_known_idle_chats_from_recent_metadata() {
+        let root = SessionId::new();
+        let private = SessionId::new();
+        let mut ephemeral = row(private, private, None, "/project");
+        ephemeral.ephemeral = true;
+        ephemeral.shell = Some(SessionShellActivity::Running);
+        let mut watch = PickerWatch::new(&[row(root, root, None, "/project"), ephemeral]);
+        assert!(watch.ids.is_empty());
+        let mut changed = row(root, root, None, "/project").session;
+        watch.observe(vec![changed.clone()]);
+        assert!(watch.ids.is_empty());
+        changed.updated_at += 1;
+        watch.observe(vec![changed.clone(), changed.clone()]);
+        assert_eq!(watch.ids, [root]);
+        watch.ids.clear();
+        watch.observe(vec![changed]);
+        assert!(watch.ids.is_empty());
+    }
+
     #[tokio::test]
-    async fn picker_follows_only_open_assignments_until_their_last_reply() {
+    async fn picker_follows_open_assignments_and_running_chats_until_their_last_reply() {
         use crate::network::tests::{fixture, read_request, reply};
         use tokio::io::BufReader;
         let (_directory, paths, listener) = fixture();
@@ -546,14 +640,17 @@ mod tests {
         working.coordination.agent = Some(agent(AgentState::Waiting));
         let mut done = row(SessionId::new(), root, Some(root), "/done");
         done.coordination.agent = Some(agent(AgentState::Complete));
-        let mut watch = PickerWatch::new(&[working, done, row(root, root, None, "/project")]);
-        assert_eq!(watch.ids, [child]);
+        let ordinary = SessionId::new();
+        let mut chat = row(ordinary, ordinary, None, "/elsewhere");
+        chat.shell = Some(SessionShellActivity::Running);
+        let mut watch = PickerWatch::new(&[working, done, chat, row(root, root, None, "/project")]);
+        assert_eq!(watch.ids, [child, ordinary]);
         let receive = async {
             let (socket, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(socket);
             let request = read_request(&mut stream).await;
             assert!(
-                matches!(&request.action, ClientAction::ListSessionCards { ids } if ids == &[child])
+                matches!(&request.action, ClientAction::ListSessionCards { ids } if ids == &[child, ordinary])
             );
             (stream, request)
         };
@@ -579,11 +676,19 @@ mod tests {
                 agent: Some(agent(AgentState::Complete)),
             },
         };
+        let stopped = SessionCardEntry {
+            session_id: ordinary,
+            card: SessionCard {
+                shell: Some(SessionShellActivity::Finished),
+                agent: None,
+                ..entry.card.clone()
+            },
+        };
         reply(
             &mut stream,
             &request,
             ServerResult::SessionCards {
-                cards: vec![entry.clone()],
+                cards: vec![entry.clone(), stopped.clone()],
                 more: vec![],
             },
         )
@@ -591,8 +696,8 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(2), watch.next(&paths))
             .await
             .unwrap();
-        assert_eq!(result, vec![entry]);
-        assert!(watch.ids.is_empty() && watch.client.is_none() && watch.reading.is_none());
+        assert_eq!(result, vec![entry, stopped]);
+        assert!(watch.ids.is_empty() && watch.client.is_some() && watch.reading.is_none());
     }
 
     #[test]

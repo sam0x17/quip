@@ -96,8 +96,15 @@ impl StoreGate {
         self.ledger.activity().orphaned > 0
     }
 
-    pub(super) fn activity(&self, include_orphans: bool) -> (u64, u64) {
-        let activity = self.ledger.activity();
+    pub(super) fn activity(
+        &self,
+        include_orphans: bool,
+        slots: Option<&mut Vec<(SessionId, usize)>>,
+    ) -> (u64, u64) {
+        let activity = match slots {
+            Some(rows) => self.ledger.snapshot(rows),
+            None => self.ledger.activity(),
+        };
         let orphans = if include_orphans {
             activity.orphaned
         } else {

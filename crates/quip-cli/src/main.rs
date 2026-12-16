@@ -17,6 +17,7 @@ mod chat_flags;
 mod companion;
 mod connect_cli;
 mod daemon_cli;
+mod dashboard;
 mod deliver_cli;
 mod diagnostics;
 mod doctor_cli;
@@ -392,8 +393,12 @@ enum Action {
         #[command(subcommand)]
         command: model_cli::ModelAction,
     },
-    /// Show the running daemon and its durable event cursor.
-    Status,
+    /// Watch GPU use, running chats and agents. Redirect output for a JSON snapshot.
+    Status {
+        /// Print the daemon status once, even in a terminal.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect the external model providers: Claude Code's configuration as Quip uses it.
     Provider {
         #[command(subcommand)]
@@ -1063,7 +1068,12 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Session {
             command: SessionAction::Export(args),
         } => export_cli::run(&paths, args).await?,
-        Action::Status => {
+        Action::Status { json: false }
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() =>
+        {
+            dashboard::run(&paths).await?
+        }
+        Action::Status { json } => {
             let mut client = exit::connect(&paths).await?;
             let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
             // Read jobs and live capacity before the engine. Its status
@@ -1093,7 +1103,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&status)?);
             // The JSON stays parseable; a person at a terminal also sees
             // the lines.
-            if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            if !json && std::io::stderr().is_terminal() {
                 if let Some(line) = capacity {
                     eprintln!("{line}");
                 }
@@ -1137,7 +1147,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 Action::Connect(_)
                 | Action::ConnectEndpoint
                 | Action::Daemon { .. }
-                | Action::Status
+                | Action::Status { .. }
                 | Action::Start
                 | Action::Stop { .. }
                 | Action::Restart { .. }

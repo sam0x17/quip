@@ -1094,6 +1094,12 @@ fn an_answer_to_a_registered_wait_is_not_reported_as_deferred() {
 /// that was held before completion must not turn into another model call.
 #[test]
 fn a_finished_assignment_does_not_reopen_for_chatter_or_acknowledgments() {
+    for state in [AgentState::Complete, AgentState::Failed] {
+        check_quiet_assignment(state);
+    }
+}
+
+fn check_quiet_assignment(state: AgentState) {
     let mut fixture = Fixture::new();
     fixture.store.set_mail_limits(MailLimits {
         spacing_ms: 0,
@@ -1119,10 +1125,7 @@ fn a_finished_assignment_does_not_reopen_for_chatter_or_acknowledgments() {
     run_state(&mut fixture, lease, RunState::Completed);
     let running = fixture.store.get_agent(child.id).unwrap();
     fixture
-        .operation(
-            AgentActor::Controller,
-            &change(&running, AgentState::Complete),
-        )
+        .operation(AgentActor::Controller, &change(&running, state))
         .unwrap();
     fixture.store.settle_agent_turn(lease.run_id, 55).unwrap();
     assert_eq!(chatter(&fixture, child.id), 0);
@@ -1146,7 +1149,7 @@ fn a_finished_assignment_does_not_reopen_for_chatter_or_acknowledgments() {
             .is_none()
     );
     let finished = fixture.store.get_agent(child.id).unwrap();
-    assert_eq!(finished.state, AgentState::Complete);
+    assert_eq!(finished.state, state);
     let plain = send(root, child.id, MailKind::Question, None, "Which check?");
     let refused = fixture.operation(parent, &plain).unwrap_err();
     assert!(refused.to_string().contains("agent_follow_up"));

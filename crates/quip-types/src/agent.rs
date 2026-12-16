@@ -508,8 +508,8 @@ pub struct AgentMailContext {
     /// An answer Quip took from its sender's final message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
-    /// The assignment event of a completed child whose parent explicitly
-    /// requested a reply. Moving its worktree changes the record revision
+    /// The assignment event of a completed or failed child whose parent
+    /// explicitly requested a reply. Moving its worktree changes the record revision
     /// but leaves this assignment intact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopened_assignment: Option<EventSequence>,

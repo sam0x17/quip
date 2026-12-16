@@ -538,7 +538,7 @@ impl FinalReply {
 }
 
 /// The parent or a user asking on its behalf can request one reply
-/// from a completed child without registering a wait.
+/// from a finished child without registering a wait.
 /// Match only the exact question that started this one-turn answer. The
 /// ordinary question rules still exclude an earlier assignment, a reply
 /// the parent read another way and a timed-out wait.
@@ -550,7 +550,7 @@ fn requested_reply(c: &Connection, run: RunId, question: MailId) -> Result<bool>
              JOIN mail q ON q.recipient = child.id AND q.sender = child.parent_id
              JOIN agent_mail qa ON qa.id = q.id
              WHERE t.run_id = ?1 AND t.kind = 'answer' AND t.settled = 0
-               AND child.state = 'complete'
+               AND child.state IN ('complete','failed')
                AND json_extract(t.cause, '$.kind') = 'mailbox'
                AND json_extract(t.cause, '$.mail') = q.id AND q.id = ?2
                AND json_extract(q.record, '$.mail.kind') = 'question'

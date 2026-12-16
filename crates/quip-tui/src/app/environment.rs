@@ -79,8 +79,12 @@ impl App {
                 self.pending = self.send(actions, Action::ShowEnvironment(id));
                 return self.pending;
             }
-            "refresh" if self.ephemeral && self.fresh.id.is_none() => {
-                self.status = EPHEMERAL_REFRESH.into()
+            "refresh" if self.ephemeral => {
+                self.status = if self.fresh.id == Some(id) {
+                    "Quip will capture this terminal's environment when you save the chat.".into()
+                } else {
+                    EPHEMERAL_REFRESH.into()
+                };
             }
             "refresh" => {
                 if !self.send(actions, Action::RefreshEnvironment(id)) {

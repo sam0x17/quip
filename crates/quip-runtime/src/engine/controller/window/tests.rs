@@ -531,7 +531,7 @@ async fn pending_window_requests_count_for_status_and_stop_but_do_not_prevent_a_
     bounded(fixture.routes.wanted()).await;
     let next = fixture.request(false);
     bounded(async {
-        while fixture.routes.requested_activity() != (0, 2) {
+        while fixture.routes.requested_activity().0 != (0, 2) {
             tokio::task::yield_now().await;
         }
     })
@@ -550,11 +550,11 @@ async fn pending_window_requests_count_for_status_and_stop_but_do_not_prevent_a_
     assert_eq!(error.code, ErrorCode::Busy);
     next.abort();
     assert!(next.await.is_err());
-    assert_eq!(fixture.routes.requested_activity(), (0, 1));
+    assert_eq!(fixture.routes.requested_activity().0, (0, 1));
     fixture.swap().await.unwrap();
     drop(ready(full, FULL_CONTEXT_TOKENS).await);
     fixture.swap().await.unwrap();
-    assert_eq!(fixture.routes.requested_activity(), (0, 0));
+    assert_eq!(fixture.routes.requested_activity().0, (0, 0));
     fixture.stop().await;
 }
 
@@ -566,7 +566,7 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
     bounded(routes.wanted()).await;
     let normal = fixture.request(false);
     bounded(async {
-        while routes.requested_activity() != (0, 2) {
+        while routes.requested_activity().0 != (0, 2) {
             tokio::task::yield_now().await;
         }
     })
@@ -599,7 +599,7 @@ async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
         }
     }
     drop(ready(normal, SINGLE_CONTEXT).await);
-    assert_eq!(routes.requested_activity(), (0, 0));
+    assert_eq!(routes.requested_activity().0, (0, 0));
     fixture.stop().await;
 }
 
@@ -962,7 +962,7 @@ async fn unassigned_requests_keep_their_order_through_a_gpu_reroute_and_cancella
         waiting(late.as_mut()).await;
         assert!(matches!(bounded(last).await, Routing::Ready(_)));
         assert!(matches!(bounded(late).await, Routing::Ready(_)));
-        assert_eq!(routes.requested_activity(), (0, 0));
+        assert_eq!(routes.requested_activity().0, (0, 0));
         fixture.stop().await;
     }
 }
@@ -1311,7 +1311,7 @@ async fn a_gpu_waiter_releases_its_assignment_and_keeps_priority_over_the_window
     fixture.swap().await.unwrap();
     assert!(matches!(bounded(next).await.unwrap(), Routing::Blocked(_)));
     fixture.routes.set_owners(0);
-    assert_eq!(fixture.routes.requested_activity(), (0, 0));
+    assert_eq!(fixture.routes.requested_activity().0, (0, 0));
     fixture.stop().await;
 }
 

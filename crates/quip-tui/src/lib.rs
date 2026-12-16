@@ -8,6 +8,7 @@ mod app;
 #[doc(hidden)]
 pub use app::bench;
 mod clipboard;
+pub mod dashboard;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use clipboard::macos::write_macos_clipboard;

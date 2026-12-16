@@ -275,6 +275,63 @@ fn external_work_mail_and_interrupted_answers_use_the_persisted_selection() {
     assert_eq!(resumed.run.id, answering.run.id);
     assert!(resumed.answer.is_some());
     assert_eq!(resumed.agent.unwrap().model, FABLE);
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    assert_eq!(page[0].state, AgentState::Complete);
+    assert_eq!(page[0].effort.as_deref(), Some("max"));
+    assert!(
+        f.store
+            .mailbox_summary(f.root, view, 13)
+            .unwrap()
+            .active_agents
+            .is_empty()
+    );
+}
+
+#[test]
+fn agent_list_follows_model_changes_without_rewriting_the_spawn_receipt() {
+    let mut f = Fixture::new();
+    f.policy.child_model = Some(fable_choice(true));
+    let request = request(f.root);
+    let receipt = f.operation(AgentActor::User, &request).unwrap().outcome;
+    let AgentCommandResult::Agent(child) = &receipt.result else {
+        unreachable!()
+    };
+    let mut prefs = f.store.chat_model_preferences(child.id).unwrap();
+    prefs.model = Some("codex/local".into());
+    prefs.agent_route = Some(Box::new(AgentModelRoute::Local {
+        provider: "fixture".into(),
+    }));
+    // The provider's old effort must not override the new local level.
+    assert_eq!(prefs.effort.as_deref(), Some("max"));
+    prefs.thinking = Some(ReasoningLevel::Low);
+    f.store
+        .set_chat_model_preferences(child.id, prefs, 5)
+        .unwrap();
+    f.reopen();
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    let [entry] = page.as_slice() else {
+        panic!("expected one child")
+    };
+    assert_eq!(entry.id, child.id);
+    assert_eq!(entry.model, "codex/local");
+    assert_eq!(entry.effort.as_deref(), Some("low"));
+    assert_eq!(entry.state, AgentState::Pending);
+    assert_eq!(entry.permissions, child.permissions);
+    assert_eq!(entry.workspace, child.workspace);
+    assert!(
+        f.store
+            .agent_list_page(f.root, Some(entry.id), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(child.model, FABLE);
+    assert_eq!(f.store.list_agents(f.root, None, 1).unwrap()[0], **child);
+    assert_eq!(
+        f.store
+            .replay_agent(request.id, &request.command, AgentActor::User)
+            .unwrap(),
+        Some(receipt)
+    );
 }
 
 #[test]
@@ -340,6 +397,9 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     assert_eq!(row.effort.as_deref(), Some("high"));
     let (card, _) = f.store.picker_card(child.id, view, 6).unwrap();
     assert_eq!(Some(card.agent.unwrap().model), row.model);
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    assert_eq!(Some(page[0].model.as_str()), row.model.as_deref());
+    assert_eq!(page[0].effort, row.effort);
     assert_eq!(f.store.get_agent(child.id).unwrap().model, FABLE);
 }
 
@@ -355,6 +415,9 @@ fn a_missing_child_selection_never_falls_back_to_the_daemon() {
         )
         .unwrap();
     assert_eq!(f.store.agent_card(child.id).unwrap().unwrap().model, FABLE);
+    let page = f.store.agent_list_page(f.root, None, 1).unwrap();
+    assert_eq!(page[0].model, FABLE);
+    assert_eq!(page[0].effort, None);
     assert!(matches!(
         f.store.claim_agent_turn(child.id, &f.policy.model, 3),
         Err(StoreError::Conflict(_))
@@ -492,8 +555,8 @@ fn a_follow_up_approval_cannot_cover_a_different_request_assignment_or_route() {
 }
 
 #[test]
-fn a_new_question_or_update_to_a_failed_external_child_needs_review() {
-    for kind in [MailKind::Question, MailKind::Update] {
+fn only_explicit_reopening_can_start_a_failed_external_child_and_needs_review() {
+    for kind in [MailKind::Question, MailKind::Redirect] {
         let mut f = Fixture::new();
         let child = start(&mut f);
         f.policy.child_model = None;
@@ -503,19 +566,55 @@ fn a_new_question_or_update_to_a_failed_external_child_needs_review() {
             id: parent,
             lease: f.run(parent, f.branch),
         };
-        let work = send(parent, child.id, kind, None, "Can you report the result?");
-        assert!(f.store.child_follow_up(actor, &work).unwrap().is_none());
         f.operation(AgentActor::Controller, &change(&child, AgentState::Failed))
             .unwrap();
+        let failed = f.store.get_agent(child.id).unwrap();
+        let note = send(parent, child.id, MailKind::Update, None, "Thanks.");
+        assert!(f.store.child_follow_up(actor, &note).unwrap().is_none());
+        let sent = accepted(f.operation(actor, &note).unwrap());
+        assert_eq!(sent.delivery.unwrap().decision, DeliveryDecision::Queued);
+        let question = send(parent, child.id, MailKind::Question, None, "Why?");
+        assert!(f.store.child_follow_up(actor, &question).unwrap().is_none());
+        let error = f.operation(actor, &question).unwrap_err();
+        assert!(error.to_string().contains("agent_follow_up"));
+        assert!(!f.store.agent_wake_pending(child.id).unwrap());
+
+        let work = if kind == MailKind::Question {
+            let AgentCommand::SendMail(mail) = question.command else {
+                unreachable!()
+            };
+            AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::FollowUp {
+                    id: child.id,
+                    mail: Some(mail),
+                },
+            }
+        } else {
+            send(parent, child.id, kind, None, "Try a different fixture")
+        };
         assert!(matches!(
             f.operation(actor, &work),
             Err(StoreError::Conflict(_))
         ));
-        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 0);
+        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 1);
         let target = f.store.child_follow_up(actor, &work).unwrap().unwrap();
         assert!(target.inherited_approval);
         f.policy.follow_up = Some(Box::new(target));
-        f.operation(actor, &work).unwrap();
-        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 1);
+        let granted = f.operation(actor, &work).unwrap();
+        f.policy.follow_up = None;
+        f.reopen();
+        let replay = f.operation(actor, &work).unwrap();
+        assert_eq!(replay.disposition, CommandDisposition::Replayed);
+        assert_eq!(replay.outcome, granted.outcome);
+        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 2);
+        let after = f.store.get_agent(child.id).unwrap();
+        if kind == MailKind::Question {
+            assert_eq!(after, failed);
+            assert!(f.store.agent_wake_pending(child.id).unwrap());
+        } else {
+            assert_eq!(after.state, AgentState::Pending);
+            assert_ne!(after.assignment_event, failed.assignment_event);
+        }
     }
 }

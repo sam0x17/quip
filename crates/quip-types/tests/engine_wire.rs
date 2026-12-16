@@ -53,6 +53,7 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        assignments: Vec::new(),
         gpu_wait: Some(message.into()),
         probe: None,
     };

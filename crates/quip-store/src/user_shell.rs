@@ -22,55 +22,60 @@ impl Store {
             same_request(&stored, request)?;
             return Ok(false);
         }
-        sql_integer(now)?;
-        if request.command.trim().is_empty() || request.command.contains('\0') {
-            return Err(StoreError::Invalid(
-                "shell command must be nonempty text without NUL".into(),
-            ));
-        }
-        let session = commands::writable_session(&tx, request.session_id)?;
-        if session.parent_id.is_some() {
-            return Err(StoreError::Invalid(
-                "shell commands require a root chat".into(),
-            ));
-        }
-        let branch = commands::own_branch(&tx, session.id, request.branch_id)?;
-        if session.active_branch != branch.id {
-            return Err(StoreError::Conflict(
-                "the selected shell branch changed".into(),
-            ));
-        }
-        legacy_import::require_executable(&tx, &session, &branch)?;
-        schema::activate_user_shell(&tx, self.path.as_deref())?;
-        commands::unused(&tx, "nodes", &request.id.to_string())?;
-        commands::unused(&tx, "queued_inputs", &request.id.to_string())?;
-        if running_in_session(&tx, session.id)? {
-            return Err(StoreError::Busy(
-                "a shell command is already running in this chat".into(),
-            ));
-        }
-        let record = UserShellRecord {
-            request: request.clone(),
-            status: UserShellStatus::Running,
-            output: String::new(),
-            truncated: false,
-            artifact: None,
-            output_offset: 0,
-            printed_bytes: None,
-            output_raw_end: None,
-        };
-        let encoded = json(&record)?;
-        if encoded.len() > MAX_ENCODED_INTENT_BYTES {
-            return Err(StoreError::Invalid(
-                "encoded shell command exceeds the 512 KiB journal intent limit".into(),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO user_shells(id, session_id, branch_id, state, record) VALUES (?1, ?2, ?3, 'running', ?4)",
-            params![request.id.to_string(), session.id.to_string(), branch.id.to_string(), encoded],
-        )?;
+        insert(&tx, self.path.as_deref(), request, now)?;
         crate::txn::commit(tx, "user_shell.start", self.path.as_deref())?;
         Ok(true)
+    }
+
+    /// Match the original creation parameters as well as the command.
+    /// The shell's own journal supplies its most recent status.
+    pub fn replay_first_shell(
+        &self,
+        first: &FirstTurnRequest<UserShellRequest>,
+    ) -> Result<Option<UserShellRecord>> {
+        first_receipt(
+            &self.connection,
+            first,
+            &intent_hash(&("first_shell_v1", first))?,
+        )
+    }
+
+    /// Accept a shell intent and the draft it belongs to in one write.
+    /// Only an applied, newly accepted intent can release the process gate.
+    pub fn start_first_shell(
+        &mut self,
+        first: &FirstTurnRequest<UserShellRequest>,
+        now: TimestampMs,
+    ) -> Result<(UserShellRecord, CommandDisposition)> {
+        let hash = intent_hash(&("first_shell_v1", first))?;
+        let request = &first.turn;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(previous) = first_receipt(&tx, first, &hash)? {
+            return Ok((previous, CommandDisposition::Replayed));
+        }
+        if available(&tx)? && lookup(&tx, request.id)?.is_some() {
+            return Err(StoreError::Conflict(
+                "shell command ID is already in use".into(),
+            ));
+        }
+        let before = last_sequence(&tx)?;
+        let path = self.path.as_deref();
+        first_turn::create_root(
+            &tx,
+            path,
+            first,
+            now,
+            request.session_id,
+            Some(request.branch_id),
+        )?
+        .save(&tx, path, now)?;
+        let record = insert(&tx, path, request, now)?;
+        let result = CommandResult::Session(session(&tx, request.session_id)?);
+        record_command_receipt(&tx, request.id, &hash, before, last_sequence(&tx)?, result)?;
+        crate::txn::commit(tx, "first_shell", path)?;
+        Ok((record, CommandDisposition::Applied))
     }
 
     pub fn inspect_user_shell(
@@ -182,6 +187,82 @@ pub(super) fn running_in_session(c: &Connection, id: SessionId) -> Result<bool> 
         "SELECT EXISTS(SELECT 1 FROM user_shells WHERE session_id = ?1 AND state = 'running')",
     )?
     .query_row([id.to_string()], |row| row.get(0))?)
+}
+
+fn first_receipt(
+    c: &Connection,
+    first: &FirstTurnRequest<UserShellRequest>,
+    hash: &str,
+) -> Result<Option<UserShellRecord>> {
+    let request = &first.turn;
+    let Some(outcome) = command_receipt(c, request.id, hash)? else {
+        return Ok(None);
+    };
+    if !matches!(outcome.result,CommandResult::Session(ref session) if session.id==request.session_id && session.active_branch==request.branch_id)
+    {
+        return Err(StoreError::Conflict(
+            "first shell receipt has a different chat".into(),
+        ));
+    }
+    let record = lookup(c, request.id)?.ok_or_else(|| missing(request.id))?;
+    same_request(&record, request)?;
+    Ok(Some(record))
+}
+
+fn insert(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&std::path::Path>,
+    request: &UserShellRequest,
+    now: TimestampMs,
+) -> Result<UserShellRecord> {
+    sql_integer(now)?;
+    if request.command.trim().is_empty() || request.command.contains('\0') {
+        return Err(StoreError::Invalid(
+            "shell command must be nonempty text without NUL".into(),
+        ));
+    }
+    let session = commands::writable_session(tx, request.session_id)?;
+    if session.parent_id.is_some() {
+        return Err(StoreError::Invalid(
+            "shell commands require a root chat".into(),
+        ));
+    }
+    let branch = commands::own_branch(tx, session.id, request.branch_id)?;
+    if session.active_branch != branch.id {
+        return Err(StoreError::Conflict(
+            "the selected shell branch changed".into(),
+        ));
+    }
+    legacy_import::require_executable(tx, &session, &branch)?;
+    schema::activate_user_shell(tx, path)?;
+    commands::unused(tx, "nodes", &request.id.to_string())?;
+    commands::unused(tx, "queued_inputs", &request.id.to_string())?;
+    if running_in_session(tx, session.id)? {
+        return Err(StoreError::Busy(
+            "a shell command is already running in this chat".into(),
+        ));
+    }
+    let record = UserShellRecord {
+        request: request.clone(),
+        status: UserShellStatus::Running,
+        output: String::new(),
+        truncated: false,
+        artifact: None,
+        output_offset: 0,
+        printed_bytes: None,
+        output_raw_end: None,
+    };
+    let encoded = json(&record)?;
+    if encoded.len() > MAX_ENCODED_INTENT_BYTES {
+        return Err(StoreError::Invalid(
+            "encoded shell command exceeds the 512 KiB journal intent limit".into(),
+        ));
+    }
+    tx.execute(
+            "INSERT INTO user_shells(id, session_id, branch_id, state, record) VALUES (?1, ?2, ?3, 'running', ?4)",
+            params![request.id.to_string(), session.id.to_string(), branch.id.to_string(), encoded],
+        )?;
+    Ok(record)
 }
 
 fn available(c: &Connection) -> Result<bool> {

@@ -1560,15 +1560,10 @@ impl App {
             lines.extend(self.footer(width));
             return (lines, (view.cursor.0 + 2, 5));
         }
-        let rows = self.filtered_rows();
-        let footer_height = if self.session.is_some() { 2 } else { 0 };
-        let available = usize::from(height)
-            .saturating_sub(10 + footer_height)
-            .clamp(1, 10);
-        let start = self
-            .selected
-            .saturating_sub(available / 2)
-            .min(rows.len().saturating_sub(available));
+        let listing = self.picker_rows();
+        let rows = &listing.items;
+        let standalone = self.session.is_none();
+        let compact = standalone && height < 20;
         let cwd_scope = !self.picker_all;
         let title = if cwd_scope {
             "Resume Session (Current Folder)"
@@ -1655,21 +1650,45 @@ impl App {
             ));
             (Line::from(help), Line::from(key_spans))
         };
-        let mut lines = vec![
-            Line::raw(""),
-            rule(width, role("accent")),
-            Line::raw(""),
-            pair(
-                Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
-                right,
-                usize::from(width),
-            ),
-            first_hint,
-            second_hint,
-            Line::raw(""),
-            input,
-            Line::raw(""),
-        ];
+        let title = pair(
+            Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
+            right,
+            usize::from(width),
+        );
+        let mut lines = Vec::new();
+        if !compact {
+            lines.extend([Line::raw(""), rule(width, role("accent")), Line::raw("")]);
+        }
+        if !compact || height >= 8 {
+            lines.push(title);
+        }
+        if !compact || height >= 12 || confirming.is_some() || self.live_flash().is_some() {
+            lines.extend([first_hint, second_hint]);
+        }
+        if !compact {
+            lines.push(Line::raw(""));
+        }
+        let input_row = lines.len() as u16;
+        lines.push(input);
+        if !compact {
+            lines.push(Line::raw(""));
+        }
+
+        let show_status = !compact && visible_status(&self.status);
+        let show_count = !compact || height >= 8;
+        let available = if standalone {
+            // One trailing terminal row in regular mode, then any status,
+            // scroll counter and bottom border. Keep the choice visible.
+            let reserved = lines.len()
+                + 1
+                + usize::from(show_count)
+                + usize::from(show_status)
+                + if compact { 0 } else { 2 };
+            usize::from(height).saturating_sub(reserved).max(1)
+        } else {
+            usize::from(height).saturating_sub(12).clamp(1, 10)
+        };
+        let window = listing.window(self.selected, available);
         if rows.is_empty() {
             let mut empty = match (self.picker_named, cwd_scope) {
                 (true, true) => "  No named sessions in current folder.",
@@ -1693,7 +1712,16 @@ impl App {
             }
             lines.push(Line::styled(empty, role("dim")));
         }
-        for (index, row) in rows.iter().enumerate().skip(start).take(available) {
+        for index in window.clone() {
+            if available > 1
+                && let Some(title) = listing.heading(index, window.start)
+            {
+                lines.push(Line::styled(
+                    format!(" {title}"),
+                    role("accent").add_modifier(Modifier::BOLD),
+                ));
+            }
+            let row = rows[index];
             let selected = index == self.selected;
             let cwd = short_path(&row.session.cwd);
             let agent = row.coordination.agent.as_ref();
@@ -1876,20 +1904,22 @@ impl App {
                 row
             });
         }
-        if start != 0 || start + available < rows.len() {
+        if show_count && window.len() < rows.len() {
             lines.push(Line::styled(
                 format!("  ({}/{})", self.selected + 1, rows.len()),
                 role("dim"),
             ));
         }
-        if visible_status(&self.status) {
+        if show_status {
             lines.push(Line::styled(safe_text(&self.status), role("dim")));
         }
-        lines.extend([Line::raw(""), rule(width, role("accent"))]);
+        if !compact {
+            lines.extend([Line::raw(""), rule(width, role("accent"))]);
+        }
         if self.session.is_some() {
             lines.extend(self.footer(width));
         }
-        (lines, (view.cursor.0 + 2, 7))
+        (lines, (view.cursor.0 + 2, input_row))
     }
 }
 

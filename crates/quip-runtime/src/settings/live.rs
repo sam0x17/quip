@@ -177,6 +177,15 @@ impl LiveSettings {
         Arc::clone(&self.refresh().current)
     }
 
+    /// The last settings a turn or control request observed. Monitoring
+    /// skips a busy refresh and never initiates a settings read.
+    pub(crate) fn observed(&self) -> Option<Arc<HotSettings>> {
+        self.state
+            .try_lock()
+            .ok()
+            .map(|state| state.current.clone())
+    }
+
     /// Read queue modes and retry state from a single valid revision.
     pub(crate) fn turn_preferences(&self) -> quip_types::ChatTurnPreferences {
         let state = self.refresh();

@@ -94,6 +94,14 @@ impl State {
         self.approve.filter(|_| !self.flagged.contains(&session_id))
     }
 
+    /// The launch approval was for the original folder only. The negative
+    /// flag still applies to the new folder.
+    pub(super) fn moved_draft(&mut self, id: SessionId) {
+        if self.approve == Some(true) {
+            self.flags_applied(id);
+        }
+    }
+
     /// Notes that the flags applied to a chat, or that it was shown after
     /// they were tried, so they are not applied to it again.
     pub(super) fn flags_applied(&mut self, session_id: SessionId) {
@@ -107,6 +115,31 @@ impl State {
         self.question
             .as_ref()
             .is_some_and(|question| question.attach.is_some())
+    }
+
+    /// A deliberate Enter may proceed after Escape on this exact manifest.
+    /// The early startup shortcut still requires an uninterrupted check.
+    pub(super) fn ready_for_first_input(&self, view: &ProjectTrustView) -> bool {
+        view.store_problem.is_none() && view.child_of.is_none() && !self.asks(view)
+    }
+
+    /// A first submission changes the chat ID. Keep Escape local to this
+    /// client and this manifest across the bind, including after a retry.
+    pub(super) fn saved_draft(
+        &mut self,
+        draft: SessionId,
+        target: SessionId,
+        trust: &FirstTurnTrust,
+    ) {
+        if trust.prompt.is_some()
+            && self
+                .dismissed
+                .remove(&(draft, trust.manifest_digest.clone()))
+        {
+            self.dismissed
+                .insert((target, trust.manifest_digest.clone()));
+        }
+        self.flags_applied(target);
     }
 
     fn asks(&self, view: &ProjectTrustView) -> bool {
@@ -172,7 +205,10 @@ fn decided(view: &ProjectTrustView) -> String {
 }
 
 impl Worker {
-    async fn read_trust(&mut self, session_id: SessionId) -> Result<ProjectTrustView, TuiError> {
+    pub(super) async fn read_trust(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ProjectTrustView, TuiError> {
         match self
             .ask_within(ClientAction::GetProjectTrust { session_id }, READ_TIMEOUT)
             .await?
@@ -184,6 +220,62 @@ impl Worker {
         }
     }
 
+    /// A move with `--no-approve` must leave the destination disabled.
+    /// Normal launch setup skips a grant for an empty project under Ask
+    /// or Never. Inherited folder trust can still be active in that case.
+    pub(super) async fn disable_moved_project(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ProjectTrustView, TuiError> {
+        let unconfirmed = || {
+            TuiError::Message(
+                "Could not confirm that project resources are disabled. Try again.".into(),
+            )
+        };
+        self.apply_trust_flags(session_id, false)
+            .await
+            .map_err(|_| unconfirmed())?;
+        let mut view = self.read_trust(session_id).await?;
+        if view.folder.trusted {
+            if view.child_of.is_some() || view.store_problem.is_some() {
+                return Err(unconfirmed());
+            }
+            let root = view.root;
+            let update = ProjectTrustUpdate {
+                session_id,
+                root: root.clone(),
+                expected_manifest_digest: view.manifest_digest,
+                choice: ProjectTrustChoice::UntrustSession,
+            };
+            let result = self
+                .ask_within(
+                    ClientAction::SetProjectTrust(Box::new(update)),
+                    READ_TIMEOUT,
+                )
+                .await?;
+            if !matches!(result, ServerResult::ProjectTrust(receipt)
+                if receipt.session_id == session_id && receipt.root == root && receipt.session_grant == Some(false))
+            {
+                return Err(unconfirmed());
+            }
+            view = self.read_trust(session_id).await?;
+            if view.root != root
+                || view.session_grant != Some(false)
+                || view.folder.source != DecisionSource::Grant
+                || view.effective_trusted
+            {
+                return Err(unconfirmed());
+            }
+        }
+        if !checked_for_send(&view)
+            || view.folder.trusted
+            || view.resources.iter().any(|resource| resource.admitted)
+        {
+            return Err(unconfirmed());
+        }
+        Ok(view)
+    }
+
     /// The attach's trust step, after the chat is bound and before it is
     /// shown. Returns the chat with its view, or `None` when the folder's
     /// resources wait for the user and the attach waits with them. A daemon
@@ -192,13 +284,18 @@ impl Worker {
     pub(super) async fn trust_gate(
         &mut self,
         held: Held,
+        verified: Option<ProjectTrustView>,
     ) -> Option<(Held, Option<ProjectTrustView>)> {
         if let Some(question) = self.trust.question.take() {
             // Another chat opened while a question waited; it is gone.
             self.emit(Update::TrustAnswered(question.view.session_id))
                 .await;
         }
-        let view = self.read_trust(held.session.id).await.ok();
+        // A moved draft's strict readback is also the view the editor sees.
+        let view = match verified {
+            Some(view) => Some(view),
+            None => self.read_trust(held.session.id).await.ok(),
+        };
         match view {
             Some(view) if self.trust.asks(&view) => {
                 self.trust.question = Some(Question {
@@ -282,7 +379,10 @@ impl Worker {
         let session_id = question.view.session_id;
         self.emit(Update::TrustAnswered(session_id)).await;
         match question.attach {
-            Some(held) => self.finish_attach(held, view, status).await,
+            Some(held) => {
+                let result = Box::pin(self.finish_attach(held, view, status)).await;
+                self.finish_switch(result).await
+            }
             None => {
                 if let Some(view) = view {
                     self.trust_saved(view, Read::Saved).await;
@@ -528,6 +628,41 @@ impl Worker {
         {
             self.trust.question = None;
             self.emit(Update::TrustAnswered(session_id)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_follows_only_the_reviewed_draft_into_its_saved_binding() {
+        for reason in [TrustPromptReason::FirstSeen, TrustPromptReason::Changed] {
+            let mut state = State::default();
+            let draft = SessionId::new();
+            let target = SessionId::new();
+            let ServerResult::ProjectTrust(mut view) = super::super::tests::quiet_trust(draft)
+            else {
+                unreachable!()
+            };
+            view.prompt = Some(reason);
+            assert!(!state.ready_for_first_input(&view));
+            state
+                .dismissed
+                .insert((draft, view.manifest_digest.clone()));
+            assert!(state.ready_for_first_input(&view));
+            assert!(!checked_for_send(&view));
+
+            let reviewed = FirstTurnTrust::from(view.as_ref());
+            state.saved_draft(draft, target, &reviewed);
+            assert!(!state.ready_for_first_input(&view));
+            view.session_id = target;
+            assert!(!state.asks(&view));
+            assert!(State::default().asks(&view));
+            view.manifest_digest.push('1');
+            assert!(state.asks(&view));
+            assert!(!state.ready_for_first_input(&view));
         }
     }
 }

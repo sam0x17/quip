@@ -58,6 +58,7 @@ pub(super) fn create_session(
         copied_from,
     } = creation;
     unused(c, "sessions", &id.to_string())?;
+    crate::first_turn::check_destination(c, id)?;
     unused(c, "branches", &branch_id.to_string())?;
     check_cwd(cwd)?;
     validate_name(name, true)?;

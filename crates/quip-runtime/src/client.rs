@@ -192,6 +192,10 @@ impl Client {
                 &request.action,
                 ClientAction::OpenAnonymous { .. }
                     | ClientAction::OpenEphemeral { .. }
+                    | ClientAction::StartFirstTurn(_)
+                    | ClientAction::StartFirstGoal(_)
+                    | ClientAction::StartFirstShell(_)
+                    | ClientAction::CancelFirstShell(_)
                     | ClientAction::SessionEnvironment(_)
             )
         {

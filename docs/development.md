@@ -2176,7 +2176,24 @@ with weights in memory and `sleeping_models` counts a resident model process
 without weights. Both are zero when the model process has exited, as it does
 after an idle unload. While a turn waits for the GPU, `gpu_wait` holds the
 reason. External endpoints support inspection through this command. `quip
-daemon status` reports the service registration and lifecycle. `quip status`
+daemon status` reports the service registration and lifecycle.
+
+In a terminal, `quip status` watches the running daemon. It refreshes about
+once a second and groups working agents under their chat. The list shows up
+to 128 rows, including idle parents. A finished assignment stays in history
+during a one-off reply. Anonymous conversations stay out of this list.
+Scroll with the arrows, Page Up, Page Down or the mouse. Press R to refresh
+and Q, Escape or Ctrl+C to leave. Closing the view leaves all work running.
+
+On Linux the load bar covers the entire GPU. The VRAM bar shows total use,
+including Quip's share when the NVIDIA driver reports the worker's memory.
+The model shares those bytes across its slots. A placement such as
+`GPU 0+1 · S2` means the second slot on a worker spanning both cards.
+A request waiting for a slot shows `Queued`. Missing readings stay
+unavailable. On macOS the view shows unified memory and the oMLX process
+footprint when available.
+
+Use `quip status --json` or redirect output for one snapshot. The JSON
 reports the daemon and its durable event cursor, with the engine's `gpu_wait`
 while a turn waits for the GPU. The terminal chat shows that reason in
 its footer. Status reports capacity in `data.capacity`. Look for
@@ -5149,12 +5166,20 @@ A plain local `quip` launch and `/new` in a saved chat start with an unsaved,
 in-memory chat so you can choose a model and inspect resources without adding
 an empty picker row. The opening client can use its background connections
 for extensions, MCP, provider checks and statistics while this chat is idle.
-You can name the draft with `/rename` or `/name`. The name stays in memory
-and carries over when the chat is saved. The first message, goal, shell
-command, move or environment refresh creates the saved chat.
-Creation precedes submission, so an interruption
-between them can leave an empty chat. A launch prompt, requested name or
-reserved ID creates a saved chat immediately.
+A name supplied at launch or with `/rename` or `/name` stays in memory and
+carries over when the chat is saved. Use `/move` to change the folder without
+saving. Quip checks project trust in the new folder. A launch approval for
+the original folder does not carry over. Quip captures the environment
+when it saves the draft, so `/env refresh` leaves it in memory.
+If you dismiss the project trust question with Escape, new and changed
+resources stay disabled. Press Enter again to send a message you typed
+before the question appeared. Saving the chat keeps the same decision.
+Quip saves the chat, its settings and the first message, goal or shell
+command in one transaction. A refusal leaves the draft open. After a lost
+connection the terminal checks the original receipt to avoid sending the
+message twice or starting another process. Escape during a first shell
+command cancels that specific command, even while the terminal is reconnecting.
+A launch prompt or reserved ID creates a saved chat immediately.
 
 `/anon` opens a separate in-memory chat on the current connection. If the
 chat already has history, you can start empty or copy the active context.
@@ -7574,8 +7599,7 @@ Agent instructions require explicit user direction before changing families.
 Full access skips interactive confirmation. In other modes a model change or
 delegation by an agent with an approval requirement needs a fresh decision
 from an attached root terminal. This includes a new objective, a one-turn
-question for a completed child and mail that can start a reply from a
-failed child. Approval covers the exact request, assignment and model
+question for a completed or failed child. Approval covers the exact request, assignment and model
 choices. A disconnected or expired request cannot
 authorize a new operation. Model tools cannot answer their own prompt.
 
@@ -7608,20 +7632,23 @@ when the recipient's chat is paused by the user, blocked or interrupted, or the
 engine is stopped. Mail to a paused child or to a child below a paused
 chat starts one answering turn, and the result says so.
 
-A completed child stays closed after its report. Its result and timeline
+A completed or failed child stays closed. Its result and timeline
 remain available in **Agent history** under `/agents`. The resume picker
 folds groups containing only finished assignments. Use Right to expand a
 group or search for the child. A working or paused descendant keeps its
 group visible. Only live assignments count toward active agents.
-While the picker is open, Quip refreshes one page of unfinished agents
-each second. Search text, selection and manual folds survive a refresh.
+The model's `agent_list` also includes ended assignments, labelled with their
+state. The list and the live panel show each child's current model and effort.
+Changing the model leaves the original assignment receipt intact.
+While the picker is open, Quip refreshes cards for ongoing work in
+batches and checks recent chat updates for new activity. Search text, selection and manual folds survive a refresh.
 Progress, acknowledgments, ordinary answers and status notices stay in
 the finished child's inbox without waking it.
-Quip refuses an ordinary model question to a completed child before
+Quip refuses an ordinary model question to a completed or failed child before
 acceptance, so the sender can decide whether to reopen it.
 
-Only the direct parent can explicitly reopen a completed child. For a
-reply that preserves the original report, call `agent_follow_up` with
+Only the direct parent can reopen a completed or failed child. To get one
+reply while preserving the original outcome, call `agent_follow_up` with
 `agent_id` and `question`. A human asking a question directly as the
 parent also requests a reply. Quip binds the request to that
 assignment so a directory move preserves the question. A reminder can
@@ -7822,8 +7849,8 @@ Local models often answer in prose. When an answering turn, or a child's reply
 to its parent, ends with a final message while its session owes exactly one
 open question to an asker that waits for it, has read that question or a
 notice about it, and sent the asker nothing, Quip sends that final message as
-the answer. A parent's `agent_follow_up` question to a completed child
-can also receive a prose answer without an explicit wait. The question
+the answer. A parent's `agent_follow_up` question to a completed or
+failed child can also receive a prose answer without an explicit wait. The question
 must be the only one open, start that answering turn and be the only
 mail the turn read. The turn must have made no `agent_send` calls.
 The asker sees the answer as "captured from Builder's final message".
@@ -9214,8 +9241,10 @@ chat, every row and the messages read `<omitted: ephemeral chat>`, and only
 the row widths remain. The rows are left out the same way while the resume
 picker names an ephemeral chat, in a row, a row's rename or delete prompt, or
 the note that it was deleted; a persistent chat's messages are still written.
-`/debug` works while a turn runs, is not in the slash menu or the
-input history, and only the exact text counts: `/debug` with arguments is
+Up recalls slash commands, including `/settings` and `/debug`. Quip keeps
+literal messages separate from commands with identical text.
+`/debug` works during a turn and stays out of the slash menu.
+Only the exact command opens the log. `/debug` with arguments is
 ordinary input, so a prompt template named `debug` still runs. Alt+Enter
 during a turn queues `/debug` as a follow-up message instead. A
 write that fails shows `Debug log failed:` and the error in the
@@ -9881,7 +9910,10 @@ the chat on the main terminal screen. The flag wins over the setting.
 A change to rows that have scrolled into scrollback, such as Ctrl+O
 or Ctrl+T on a long chat, and a terminal resize clear the screen and
 scrollback and print the whole chat again. The resume picker opens on that screen
-before entering the default fullscreen chat. `quip resume` opens All immediately.
+before entering the default fullscreen chat. `quip resume` shows all results
+immediately. **Current Folder** comes first. **Active** shows ongoing chats
+elsewhere, including groups with working agents. **All** contains the rest.
+A chat appears in just one section. Empty sections disappear.
 Inside a chat, `/resume` opens Current Folder. Tab switches scopes.
 
 Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager

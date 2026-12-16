@@ -125,6 +125,10 @@ fn an_answers_only_claim_leaves_work_turns_for_later() {
         panic!("expected an answer run");
     };
     assert!(answer.answer.is_some());
+    assert!(
+        fixture.store.list_activity().unwrap().is_empty(),
+        "an explicit answer doesn't reopen the finished assignment"
+    );
 }
 
 /// Mail that would start a work turn while the session's shared directory is
@@ -520,15 +524,18 @@ fn a_parents_reason_for_its_pause_opens_the_childs_answer_run() {
 
 #[test]
 fn question_to_a_finished_child_starts_an_answer_run() {
+    for state in [AgentState::Complete, AgentState::Failed] {
+        check_finished_answer(state);
+    }
+}
+
+fn check_finished_answer(state: AgentState) {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let (child, child_lease, _) = running(&mut fixture);
     run_state(&mut fixture, child_lease, RunState::Completed);
     fixture
-        .operation(
-            AgentActor::Controller,
-            &change(&child, AgentState::Complete),
-        )
+        .operation(AgentActor::Controller, &change(&child, state))
         .unwrap();
     fixture
         .store
@@ -553,7 +560,9 @@ fn question_to_a_finished_child_starts_an_answer_run() {
     assert_ne!(answer.run.id, child_lease.run_id);
     assert_eq!(
         framed(&fixture, answer.run.id),
-        Some(AnswerCause::Finished { failed: false })
+        Some(AnswerCause::Finished {
+            failed: state == AgentState::Failed
+        })
     );
     assert_eq!(
         fixture.store.get_agent(child.id).unwrap(),
@@ -591,18 +600,14 @@ fn question_to_a_finished_child_starts_an_answer_run() {
     );
 }
 
-/// A completed child used to start the same answer run for an update
-/// that a failed child starts today. Temporarily admit that claim in the
-/// fixture. Keep the actual completion event and original mail intact.
-fn legacy_update_answer() -> (Fixture, AgentRecord, Run) {
+/// Simulate a previous daemon's response to ordinary mail by admitting
+/// the claim as a paused child. Keep the real terminal event and mail.
+fn legacy_update_answer(state: AgentState) -> (Fixture, AgentRecord, Run) {
     let mut f = Fixture::new();
     let (child, lease, _) = running(&mut f);
     run_state(&mut f, lease, RunState::Completed);
-    f.operation(
-        AgentActor::Controller,
-        &change(&child, AgentState::Complete),
-    )
-    .unwrap();
+    f.operation(AgentActor::Controller, &change(&child, state))
+        .unwrap();
     f.store.settle_agent_turn(lease.run_id, 4).unwrap();
     let child = f.store.get_agent(child.id).unwrap();
     let db = rusqlite::Connection::open(&f.path).unwrap();
@@ -613,21 +618,31 @@ fn legacy_update_answer() -> (Fixture, AgentRecord, Run) {
             .unwrap();
         assert_eq!(changed, 1);
     };
-    simulate_state("failed");
+    simulate_state("paused");
     let sender = parent(&mut f);
     let update = send(f.root, child.id, MailKind::Update, None, "Thanks.");
     f.operation(sender, &update).unwrap();
     let answer = claim(&mut f, child.id, 10).unwrap();
     assert!(answer.answer.is_some());
-    simulate_state("complete");
+    simulate_state(if state == AgentState::Failed {
+        "failed"
+    } else {
+        "complete"
+    });
     assert_eq!(f.store.get_agent(child.id).unwrap(), child);
     (f, child, answer.run)
 }
 
 #[test]
 fn restart_retires_an_obsolete_update_answer_without_losing_the_note() {
+    for state in [AgentState::Complete, AgentState::Failed] {
+        check_obsolete_update(state);
+    }
+}
+
+fn check_obsolete_update(state: AgentState) {
     for staged in [false, true] {
-        let (mut f, child, run) = legacy_update_answer();
+        let (mut f, child, run) = legacy_update_answer(state);
         if staged {
             comms::stage(&mut f, child.id, child.branch_id, run.lease());
             run_state(&mut f, run.lease(), RunState::Interrupted);
@@ -661,7 +676,7 @@ fn restart_retires_an_obsolete_update_answer_without_losing_the_note() {
 #[test]
 fn restart_preserves_a_partial_answer_or_a_later_question_or_unknown_effect() {
     for case in ["partial", "question", "unknown"] {
-        let (mut f, child, run) = legacy_update_answer();
+        let (mut f, child, run) = legacy_update_answer(AgentState::Complete);
         match case {
             "partial" => {
                 comms::stage(&mut f, child.id, child.branch_id, run.lease());
@@ -2362,13 +2377,13 @@ fn answer_run_chains_stop_at_three() {
     let (child, child_lease, _) = running(&mut fixture);
     run_state(&mut fixture, child_lease, RunState::Completed);
     fixture
-        .operation(AgentActor::Controller, &change(&child, AgentState::Failed))
+        .operation(AgentActor::User, &change(&child, AgentState::Paused))
         .unwrap();
     fixture
         .store
         .settle_agent_turn(child_lease.run_id, 4)
         .unwrap();
-    // A failed child can answer without resuming work. Pause its root.
+    // Both paused participants can answer mail without resuming work.
     let root_lease = fixture.run(root, branch);
     let completion = fixture.store.mailbox_cursor(root).unwrap().accepted;
     consume(&mut fixture, root, branch, root_lease, completion);
@@ -2380,7 +2395,7 @@ fn answer_run_chains_stop_at_three() {
         )
         .unwrap();
     run_state(&mut fixture, root_lease, RunState::Paused);
-    let finished = fixture.store.get_agent(child.id).unwrap();
+    let paused = fixture.store.get_agent(child.id).unwrap();
     // The user's question starts a chain of one.
     let mut last = accepted(
         fixture
@@ -2407,7 +2422,7 @@ fn answer_run_chains_stop_at_three() {
         if from == root {
             consume(&mut fixture, root, branch, lease, last.item.sequence);
         } else {
-            stage(&mut fixture, &finished, lease);
+            stage(&mut fixture, &paused, lease);
         }
         last = accepted(
             fixture

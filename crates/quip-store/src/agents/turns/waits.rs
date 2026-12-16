@@ -600,7 +600,7 @@ fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> 
     match *condition {
         AgentWait::Child { .. } => Ok(agent.is_some_and(|agent| agent.state.is_terminal())),
         // Never leave an old registration waiting for a question that
-        // cannot wake the completed assignment. Use the same predicate as
+        // cannot wake the finished assignment. Use the same predicate as
         // reminders and implicit waits, including on a journal from before
         // explicit follow-ups.
         AgentWait::Answer { correlation_id, .. } => Ok(c.query_row(

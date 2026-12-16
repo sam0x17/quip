@@ -580,6 +580,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_first_submission_after_switching_to_fable_keeps_the_local_thinking_level() {
+        let home = tempfile::tempdir().unwrap();
+        let (chat, _) = fable_chat(home.path()).await;
+        let id = "claude/claude-fable-5-1";
+        let mut preferences = ChatModelPreferences::default();
+        for change in [
+            ChatModelChange::Thinking(ReasoningLevel::High),
+            ChatModelChange::Model(id.into()),
+            ChatModelChange::Effort(Some("max".into())),
+            ChatModelChange::Context(Some(200_000)),
+        ] {
+            chat.apply(&mut preferences, change).unwrap();
+        }
+        assert_eq!(preferences.thinking, Some(ReasoningLevel::High));
+        assert_eq!(preferences.effort.as_deref(), Some("max"));
+        assert_eq!(preferences.context_by_model[id], 200_000);
+        chat.validate_first(&preferences).unwrap();
+
+        let mut invalid = preferences.clone();
+        invalid.effort = Some("unsupported".into());
+        assert!(chat.validate_first(&invalid).is_err());
+        let mut invalid = preferences.clone();
+        invalid.context_by_model.insert(id.into(), 1);
+        assert!(chat.validate_first(&invalid).is_err());
+
+        chat.apply(&mut preferences, ChatModelChange::Model("qwen".into()))
+            .unwrap();
+        assert_eq!(preferences.thinking, Some(ReasoningLevel::High));
+        assert_eq!(preferences.effort, None);
+        assert_eq!(preferences.context_by_model[id], 200_000);
+        // Removing the inactive provider must leave the new selection usable.
+        let local = inference(vec![chat_model("qwen", "oMLX", true)]);
+        local.validate_first(&preferences).unwrap();
+    }
+
+    #[tokio::test]
     async fn fable_max_resolves_the_configured_alias_without_growing_its_context() {
         let home = tempfile::tempdir().unwrap();
         let (chat, session) = fable_chat(home.path()).await;

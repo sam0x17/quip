@@ -390,6 +390,7 @@ impl Visitor for Importer<'_> {
             archived: false,
             binding: None,
         };
+        crate::first_turn::check_destination(self.c, self.session_id)?;
         self.c.execute(
             "INSERT INTO sessions(id, root_id, parent_id, active_branch, metadata_revision, updated_at, archived, record)
              VALUES (?1, ?1, NULL, ?2, 0, ?3, 0, ?4)",

@@ -37,7 +37,9 @@ pub use store::{
 };
 
 pub use service::tool_environment;
-pub(crate) use service::{GrantCell, ProjectTrust, TrustContext, TurnScan, creates_chat};
+pub(crate) use service::{
+    FirstTurnAdmission, GrantCell, ProjectTrust, TrustContext, TurnScan, creates_chat,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};

@@ -30,6 +30,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        assignments: Vec::new(),
         gpu_wait: None,
         probe: None,
     };
@@ -42,6 +43,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        assignments: Vec::new(),
         gpu_wait: None,
         probe: None,
     };
@@ -155,6 +157,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
             blocked: None,
         }),
         gpu_switch_error: None,
+        assignments: Vec::new(),
         gpu_wait: Some(message.into()),
         probe: None,
     };

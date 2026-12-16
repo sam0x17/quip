@@ -1,7 +1,8 @@
-//! Keep the already parsed first action in the editor process until the
-//! worker confirms a saved session with its model settings applied. Never
-//! reparse a file name, a literal slash prompt or a shell command.
+//! Hold the parsed first action in the editor until the worker checks
+//! the draft. Never reparse a file name, a literal slash prompt or a
+//! shell command after reconnecting.
 use super::*;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -10,11 +11,13 @@ pub(super) struct State {
     entered: Option<String>,
     early_save: Option<EarlySave>,
     first: Option<(SessionId, Box<Action>)>,
-    shell_cancelled: bool,
+    first_branch: Option<BranchId>,
+    pub(super) submitting: bool,
+    shell: Option<(String, CancellationToken)>,
 }
 
-/// The saved chat has a separate trust check. A question during the
-/// handoff permanently cancels this send, even if answered elsewhere.
+/// A question during the draft's trust check permanently cancels an
+/// early Enter, even if answered elsewhere.
 enum EarlySave {
     Waiting,
     Checked,
@@ -29,16 +32,23 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_shell(&mut self) -> bool {
-        if self
-            .first
-            .as_ref()
-            .is_some_and(|(_, action)| matches!(action.as_ref(), Action::RunShell(_)))
-        {
-            self.shell_cancelled = true;
-            return true;
-        }
-        false
+    pub(super) fn has_first_turn(&self) -> bool {
+        self.first.is_some()
+    }
+
+    fn clear_first(&mut self) {
+        self.submitting = false;
+        self.first = None;
+        self.first_branch = None;
+        self.early_save = None;
+        self.shell = None;
+    }
+
+    pub(super) fn attaching_goal(&self, id: SessionId) -> bool {
+        self.submitting
+            && self.first.as_ref().is_some_and(|(target, action)| {
+                *target == id && matches!(action.as_ref(), Action::Goal { .. })
+            })
     }
 
     pub(super) fn saving(&self, id: SessionId) -> bool {
@@ -53,9 +63,7 @@ pub(super) fn owner(action: &Action) -> Option<SessionId> {
             session_id,
             action: goal::Action::Create(_) | goal::Action::Queue(_),
             ..
-        }
-        | Action::Move { session_id, .. }
-        | Action::RefreshEnvironment(session_id) => Some(*session_id),
+        } => Some(*session_id),
         Action::RunShell(request) => Some(request.session_id),
         _ => None,
     }
@@ -126,7 +134,7 @@ impl App {
                 Update::Trust {
                     view,
                     read: network::trust::Read::Attached,
-                } if self.fresh.saving(view.session_id)
+                } if self.fresh.id == Some(view.session_id)
                     && self
                         .session
                         .as_ref()
@@ -174,7 +182,11 @@ impl App {
     /// carries over only acknowledged changes, and an anonymous chat can
     /// open with the previous permissions if a revocation is still saving.
     pub(super) fn chat_settings_pending(&self) -> bool {
-        self.chat_change_pending()
+        self.switching || self.unsaved_chat_settings()
+    }
+
+    fn unsaved_chat_settings(&self) -> bool {
+        self.model_changes_pending()
             || self.saving_permissions()
             || self.preference_writes.saving_chat_level()
     }
@@ -205,15 +217,19 @@ impl App {
             return false;
         }
         let target = SessionId::new();
-        if actions
-            .try_send(Action::SaveFirst { draft, target })
-            .is_err()
-        {
+        let prepare = Action::PrepareFirstTurn {
+            draft,
+            target,
+            revision: self.models.state().map(|state| state.preferences.revision),
+        };
+        if actions.try_send(prepare).is_err() {
             self.status = "Client queue is busy; try again shortly.".into();
             return false;
         }
+        self.fresh.first_branch = self.branch.as_ref().map(|branch| branch.id);
+        self.fresh.shell = matches!(action, Action::RunShell(_))
+            .then(|| (self.editor.text().to_owned(), CancellationToken::new()));
         self.fresh.first = Some((target, Box::new(action)));
-        self.fresh.shell_cancelled = false;
         self.pending = true;
         self.switching = true;
         true
@@ -233,117 +249,177 @@ impl App {
                 *submitted = id;
             }
         }
-        if !first {
-            self.fresh.first = None;
-            self.fresh.early_save = None;
+        if first && self.fresh.submitting {
+            self.attachments.submitted = None;
+            self.submitted_queue_source = None;
+        }
+        // Keep the provisional shell card and its Escape handle until the
+        // worker reports the accepted request immediately after this bind.
+        if !first || (self.fresh.submitting && self.fresh.shell.is_none()) {
+            self.fresh.clear_first();
         }
         first
     }
 
     pub(super) fn reject_first(&mut self) -> Option<String> {
         let (_, action) = self.fresh.first.take()?;
-        self.fresh.early_save = None;
+        let shell = self.fresh.shell.take();
+        self.fresh.clear_first();
         self.input.goal_pause = None;
         match *action {
             Action::Submit { text, .. } => Some(text),
-            Action::Goal { draft, .. } | Action::Move { draft, .. } => Some(draft),
+            Action::Goal { draft, .. } => Some(draft),
             Action::RunShell(request) => {
                 self.shells.retain(|shell| shell.request.id != request.id);
-                let prefix = if request.exclude_from_context {
-                    "!!"
-                } else {
-                    "!"
-                };
-                Some(format!("{prefix}{}", request.command))
+                shell.map(|(draft, _)| draft)
             }
-            Action::RefreshEnvironment(_) => Some("/env refresh".into()),
             _ => None,
         }
     }
 
-    pub(super) fn send_first(&mut self, id: SessionId, actions: &mpsc::Sender<Action>) {
-        if !self.fresh.saving(id) {
-            return;
-        }
-        let (Some(session), Some(branch)) = (&self.session, &self.branch) else {
+    /// A single reply releases the original input. The worker still holds
+    /// the opener, and cannot save anything if the editor has gone away.
+    pub(super) fn confirm_first_turn(
+        &mut self,
+        target: SessionId,
+        trust: &FirstTurnTrust,
+        revision: Revision,
+        branch_id: BranchId,
+        reply: tokio::sync::oneshot::Sender<network::FirstInput>,
+    ) {
+        let Some((id, action)) = &self.fresh.first else {
             return;
         };
-        if self.ephemeral
-            || session.id != id
-            || session.active_branch != branch.id
-            || branch.session_id != id
-            || branch.head.is_some()
+        if target != *id || self.fresh.submitting {
+            return;
+        }
+        let Some(draft) = owner(action) else {
+            return;
+        };
+        let checked = self.trust.view.as_ref().is_some_and(|view| {
+            view.session_id == draft
+                && view.child_of.is_none()
+                && view.store_problem.is_none()
+                && (view.prompt.is_none() || self.fresh.early_save.is_none())
+                && &FirstTurnTrust::from(view) == trust
+        });
+        let message = if !checked
+            || matches!(
+                self.fresh.early_save,
+                Some(EarlySave::Waiting | EarlySave::Interrupted)
+            ) {
+            "Project trust needs review. Check /trust before sending your draft."
+        } else if !self.pending
+            || !self.switching
+            || !self.ephemeral
+            || self.fresh.id != Some(draft)
+            || self.fresh.first_branch != Some(branch_id)
+            || self.session.as_ref().is_none_or(|session| {
+                session.id != draft
+                    || session.root_id != draft
+                    || session.parent_id.is_some()
+                    || session.active_branch != branch_id
+                    || session.archived
+            })
+            || self.branch.as_ref().is_none_or(|branch| {
+                branch.id != branch_id || branch.session_id != draft || branch.head.is_some()
+            })
             || self.run.is_some()
+            || !self.nodes.is_empty()
+            || self.unsaved_chat_settings()
+            || self.models.state().is_none_or(|state| {
+                state.session_id != draft || state.preferences.revision != revision
+            })
         {
-            self.update(Update::Error {
-                message: "The chat changed. Review your draft before sending.".into(),
-                draft: None,
-            });
-            return;
+            "Chat settings changed. Review your draft before sending."
+        } else {
+            use network::FirstInput;
+            let input = match action.as_ref() {
+                Action::Submit {
+                    session,
+                    branch,
+                    text,
+                    attachments,
+                    from_queue,
+                    supersede: None,
+                } if self.session.as_ref() == Some(session)
+                    && self.branch.as_ref() == Some(branch)
+                    && from_queue.and_then(QueuedText::id).is_none() =>
+                {
+                    Some(FirstInput::Prompt {
+                        prompt: UserPrompt::new(text.clone(), attachments.clone()),
+                        literal: *from_queue == Some(QueuedText::Literal),
+                    })
+                }
+                Action::Goal {
+                    action: goal::Action::Create(spec),
+                    ..
+                } => Some(FirstInput::Create(spec.clone())),
+                Action::Goal {
+                    action: goal::Action::Queue(spec),
+                    ..
+                } => Some(FirstInput::Queue(spec.clone())),
+                Action::RunShell(request) if request.branch_id == branch_id => self
+                    .fresh
+                    .shell
+                    .as_ref()
+                    .map(|(_, cancel)| FirstInput::Shell {
+                        request: request.clone(),
+                        cancel: cancel.clone(),
+                    }),
+                _ => None,
+            };
+            if input.is_some_and(|input| reply.send(input).is_ok()) {
+                self.fresh.submitting = true;
+                self.fresh.early_save = None;
+                return;
+            }
+            "Could not send the request. Your draft is preserved."
+        };
+        self.update(Update::Error {
+            message: message.into(),
+            draft: None,
+        });
+    }
+
+    pub(super) fn cancel_first_shell(&mut self) -> bool {
+        let Some((_, cancel)) = &self.fresh.shell else {
+            return false;
+        };
+        if self.fresh.submitting {
+            // The request might already have committed. Let the worker
+            // resolve the receipt and cancel only the accepted shell.
+            cancel.cancel();
+            self.status = "Cancelling shell command…".into();
+        } else {
+            // Dropping the staged action also denies a late confirmation.
+            self.reject_first();
+            self.pending = false;
+            self.switching = false;
+            self.status = "Shell command cancelled.".into();
         }
-        if matches!(
-            self.fresh.early_save.take(),
-            Some(EarlySave::Waiting | EarlySave::Interrupted)
-        ) {
-            self.update(Update::Error {
-                message: "Project trust needs review. Press Enter again to send your draft.".into(),
-                draft: None,
-            });
-            return;
-        }
-        let Some((target, action)) = self.fresh.first.take() else {
+        true
+    }
+
+    pub(super) fn accept_first_shell(&mut self, request: &UserShellRequest) {
+        let Some((target, action)) = &self.fresh.first else {
             return;
         };
-        let mut action = *action;
-        self.pending = true;
-        self.switching = false;
-        match &mut action {
-            Action::Submit {
-                session: saved,
-                branch: active,
-                ..
-            } => {
-                *saved = session.clone();
-                *active = branch.clone();
-            }
-            Action::Goal { session_id, .. } | Action::RefreshEnvironment(session_id) => {
-                *session_id = id
-            }
-            Action::RunShell(request) => {
-                if self.fresh.shell_cancelled {
-                    self.shells.retain(|shell| shell.request.id != request.id);
-                    self.pending = false;
-                    self.status = "Shell command cancelled.".into();
-                    return;
-                }
-                request.session_id = id;
-                request.branch_id = branch.id;
-                if let Some(card) = self
-                    .shells
-                    .iter_mut()
-                    .find(|card| card.request.id == request.id)
-                {
-                    card.request = request.clone();
-                }
-                self.pending = false;
-            }
-            Action::Move {
-                session_id,
-                revision,
-                ..
-            } => {
-                *session_id = id;
-                *revision = session.metadata_revision;
-                self.switching = true;
-            }
-            _ => unreachable!("only first actions can be staged"),
-        }
-        if let Err(error) = actions.try_send(action) {
-            self.fresh.first = Some((target, Box::new(error.into_inner())));
-            self.update(Update::Error {
-                message: "Client queue is busy; try again shortly.".into(),
-                draft: None,
-            });
+        if self.fresh.submitting
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == *target)
+            && request.session_id == *target
+            && let Action::RunShell(original) = action.as_ref()
+            && request.id == original.id
+            && request.command == original.command
+            && request.exclude_from_context == original.exclude_from_context
+        {
+            self.shells.retain(|shell| shell.request.id != request.id);
+            self.fresh.clear_first();
+            self.pending = false;
+            self.switching = false;
         }
     }
 }
@@ -394,9 +470,12 @@ mod tests {
     }
 
     fn saving(app: &App, rx: &mut mpsc::Receiver<Action>) -> SessionId {
-        let Action::SaveFirst { draft, target } = rx.try_recv().unwrap() else {
-            panic!("expected first save")
+        let Action::PrepareFirstTurn { draft, target, .. } = rx.try_recv().unwrap() else {
+            panic!("expected the matching first action")
         };
+        let (staged, action) = app.fresh.first.as_ref().unwrap();
+        assert_eq!(*staged, target);
+        assert_eq!(owner(action), Some(draft));
         assert_eq!(Some(draft), app.fresh.id);
         assert_ne!(target, draft);
         assert!(app.pending && app.switching && app.editor.is_empty());
@@ -439,6 +518,39 @@ mod tests {
             view: project(id, None),
             read: crate::network::trust::Read::Attached,
         }
+    }
+
+    fn confirm_input(
+        app: &mut App,
+        target: SessionId,
+        revision: Revision,
+    ) -> Option<network::FirstInput> {
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        app.update(Update::ConfirmFirstTurn {
+            target,
+            trust: Box::new(FirstTurnTrust::from(
+                project(app.session.as_ref().unwrap().id, None).as_ref(),
+            )),
+            revision,
+            branch: app.branch.as_ref().unwrap().id,
+            reply,
+        });
+        rx.try_recv().ok()
+    }
+
+    fn confirm(app: &mut App, target: SessionId) -> Option<(UserPrompt, bool)> {
+        let network::FirstInput::Prompt { prompt, literal } = confirm_input(app, target, 5)? else {
+            panic!("expected a prompt")
+        };
+        Some((prompt, literal))
+    }
+
+    fn checked_blank() -> App {
+        let mut app = blank();
+        app.update(checked_project(app.fresh.id.unwrap()));
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        app
     }
 
     fn next_action(rx: &mut mpsc::Receiver<Action>) -> Option<Action> {
@@ -484,33 +596,38 @@ mod tests {
                 }
                 app.worker_update(binding(id, true), &tx);
             }
-            let Some(Action::SaveFirst { draft, target }) = next_action(&mut rx) else {
+            let Some(Action::PrepareFirstTurn { draft, target, .. }) = next_action(&mut rx) else {
                 panic!("expected first save")
             };
             assert_eq!(draft, id);
             assert_ne!(target, id);
             assert!(app.pending && app.switching && app.editor.is_empty());
             assert!(next_action(&mut rx).is_none());
+            app.worker_update(checked_project(id), &tx);
+            let state = model_state(&app);
+            chat_model_update(&mut app, &state, None);
+            let (prompt, literal) = confirm(&mut app, target).unwrap();
+            assert_eq!(prompt.text, message);
+            assert!(!literal && prompt.attachments.is_empty());
+            assert!(confirm(&mut app, target).is_none());
+            assert!(app.pending && app.switching);
             app.worker_update(binding(target, false), &tx);
-            app.worker_update(checked_project(target), &tx);
-            app.worker_update(Update::FirstReady(target), &tx);
-            app.worker_update(Update::FirstReady(target), &tx);
-            assert!(matches!(next_action(&mut rx), Some(Action::Submit {
-                session, branch, text, attachments, from_queue: None, supersede: None,
-            }) if session.id == target && branch.session_id == target
-                && session.active_branch == branch.id && text == message && attachments.is_empty()));
+            assert!(!app.pending && !app.switching && app.fresh.first.is_none());
+            assert!(confirm(&mut app, target).is_none());
             assert!(next_action(&mut rx).is_none());
         }
     }
 
     #[test]
-    fn early_enter_requires_uninterrupted_project_checks_on_the_saved_chat() {
+    fn early_enter_requires_uninterrupted_project_checks_on_the_draft() {
         for case in [
             "question",
             "unavailable",
             "wrong chat",
             "prompt",
             "read error",
+            "changed manifest",
+            "changed model",
         ] {
             let id = SessionId::new();
             let mut app = opening(id);
@@ -519,13 +636,13 @@ mod tests {
             enter(&mut app, draft, &tx);
             app.worker_update(Update::Fresh { id, ready: true }, &tx);
             app.worker_update(binding(id, true), &tx);
-            let Some(Action::SaveFirst { target, .. }) = next_action(&mut rx) else {
+            let Some(Action::PrepareFirstTurn { target, .. }) = next_action(&mut rx) else {
                 panic!("expected first save")
             };
             if case == "question" {
                 app.worker_update(
                     Update::TrustQuestion {
-                        view: project(target, Some(TrustPromptReason::FirstSeen)),
+                        view: project(id, Some(TrustPromptReason::FirstSeen)),
                         status: None,
                     },
                     &tx,
@@ -533,13 +650,17 @@ mod tests {
                 assert!(app.trust_open());
                 assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
                 assert!(
-                    matches!(next_action(&mut rx),Some(Action::TrustCancel { session_id, .. }) if session_id == target)
+                    matches!(next_action(&mut rx),Some(Action::TrustCancel { session_id, .. }) if session_id == id)
                 );
-                app.worker_update(Update::TrustAnswered(target), &tx);
+                app.worker_update(Update::TrustAnswered(id), &tx);
             }
-            app.worker_update(binding(target, false), &tx);
+            let mut state = model_state(&app);
+            if case == "changed model" {
+                state.preferences.revision += 1;
+            }
+            chat_model_update(&mut app, &state, None);
             if case != "unavailable" {
-                let mut update = checked_project(if case == "wrong chat" { id } else { target });
+                let mut update = checked_project(if case == "wrong chat" { target } else { id });
                 let Update::Trust { view, .. } = &mut update else {
                     unreachable!()
                 };
@@ -549,19 +670,81 @@ mod tests {
                 if case == "read error" {
                     view.store_problem = Some("unavailable".into());
                 }
+                if case == "changed manifest" {
+                    view.manifest_digest = "changed".into();
+                }
                 app.worker_update(update, &tx);
             }
-            app.worker_update(Update::FirstReady(target), &tx);
-            app.worker_update(Update::FirstReady(target), &tx);
+            assert!(confirm(&mut app, target).is_none(), "{case}");
+            assert!(confirm(&mut app, target).is_none());
             assert!(next_action(&mut rx).is_none(), "{case}");
             assert_eq!(app.editor.text(), draft, "{case}");
             assert!(!app.pending && !app.switching && app.fresh.first.is_none());
             app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
             assert!(
-                matches!(next_action(&mut rx),Some(Action::Submit { text, .. }) if text == draft)
+                matches!(next_action(&mut rx),Some(Action::PrepareFirstTurn { draft, target: new, .. }) if draft == id && new != target)
             );
             assert!(next_action(&mut rx).is_none());
         }
+    }
+
+    #[test]
+    fn only_a_new_enter_can_send_after_escaping_the_first_trust_question() {
+        let id = SessionId::new();
+        let mut app = opening(id);
+        let (tx, mut rx) = mpsc::channel(16);
+        let draft = "keep this message";
+        enter(&mut app, draft, &tx);
+        app.worker_update(Update::Fresh { id, ready: true }, &tx);
+        app.worker_update(binding(id, true), &tx);
+        let Some(Action::PrepareFirstTurn { target, .. }) = next_action(&mut rx) else {
+            panic!("expected first save")
+        };
+        let view = project(id, Some(TrustPromptReason::FirstSeen));
+        app.worker_update(
+            Update::TrustQuestion {
+                view: view.clone(),
+                status: None,
+            },
+            &tx,
+        );
+        assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
+        assert!(
+            matches!(next_action(&mut rx), Some(Action::TrustCancel { session_id, .. }) if session_id == id)
+        );
+        app.worker_update(Update::TrustAnswered(id), &tx);
+        app.worker_update(
+            Update::Trust {
+                view: view.clone(),
+                read: network::trust::Read::Attached,
+            },
+            &tx,
+        );
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let confirm = |app: &mut App, target| {
+            let (reply, mut received) = tokio::sync::oneshot::channel();
+            app.update(Update::ConfirmFirstTurn {
+                target,
+                trust: Box::new(FirstTurnTrust::from(view.as_ref())),
+                revision: state.preferences.revision,
+                branch: app.branch.as_ref().unwrap().id,
+                reply,
+            });
+            received.try_recv().ok()
+        };
+        assert!(confirm(&mut app, target).is_none());
+        assert_eq!(app.editor.text(), draft);
+        assert!(next_action(&mut rx).is_none());
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let Some(Action::PrepareFirstTurn { target: next, .. }) = next_action(&mut rx) else {
+            panic!("expected explicit retry")
+        };
+        assert_ne!(target, next);
+        assert!(
+            matches!(confirm(&mut app, next), Some(network::FirstInput::Prompt { prompt, .. }) if prompt.text == draft)
+        );
+        assert!(confirm(&mut app, next).is_none());
     }
 
     #[test]
@@ -766,45 +949,161 @@ mod tests {
     }
 
     #[test]
-    fn fresh_first_message_preserves_attachment_and_is_sent_once_to_the_saved_branch() {
+    fn fresh_first_message_preserves_attachment_and_is_released_once() {
         let mut app = blank();
         let (tx, mut rx) = mpsc::channel(4);
         let draft = app.fresh.id.unwrap();
+        app.update(checked_project(draft));
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
         let file = Attachment::text("/new".into(), "contents".into());
         app.attachments.restore(draft, vec![file.clone()]);
         enter(&mut app, "/new", &tx);
         let id = saving(&app, &mut rx);
-        bind(&mut app, id, false);
-        assert!(app.pending && app.switching);
-        app.worker_update(Update::FirstReady(SessionId::new()), &tx);
-        assert!(rx.try_recv().is_err());
-        app.worker_update(Update::FirstReady(id), &tx);
-        let Action::Submit {
-            session,
-            branch,
-            text,
-            attachments,
-            ..
-        } = rx.try_recv().unwrap()
-        else {
-            panic!("expected prompt")
-        };
-        assert_eq!(session.id, id);
-        assert_eq!(branch, app.branch.clone().unwrap());
-        assert_eq!(text, "/new");
-        assert!(attachments == vec![file.clone()]);
-        app.worker_update(Update::FirstReady(id), &tx);
+        assert!(confirm(&mut app, SessionId::new()).is_none());
+        let (input, literal) = confirm(&mut app, id).unwrap();
+        // The attachment label must remain literal when recalled without the file.
+        assert!(literal);
+        assert_eq!(input.text, "/new");
+        assert!(input.attachments == vec![file.clone()]);
+        assert!(confirm(&mut app, id).is_none());
         assert!(rx.try_recv().is_err());
         app.update(Update::Error {
+            message: "unrelated error".into(),
+            draft: None,
+        });
+        app.update(Update::FirstTurnRefused {
+            target: SessionId::new(),
+            message: "late refusal".into(),
+        });
+        assert!(app.pending && app.switching && app.editor.is_empty());
+        app.update(Update::FirstTurnRefused {
+            target: id,
             message: "refused".into(),
-            draft: Some(text),
         });
         assert_eq!(app.editor.text(), "/new");
-        assert!(app.attachments.selected(id, "/new") == vec![file]);
+        assert!(app.attachments.selected(draft, "/new") == vec![file]);
+        assert!(!app.pending && !app.switching);
+    }
+
+    #[test]
+    fn deletion_before_the_first_bind_consumes_the_input_and_allows_another_choice() {
+        for text in [
+            "first prompt",
+            "/goal first",
+            "/goal queue first",
+            "!echo first",
+        ] {
+            let mut app = checked_blank();
+            let (tx, mut rx) = mpsc::channel(8);
+            if text == "first prompt" {
+                app.attachments.restore(
+                    app.fresh.id.unwrap(),
+                    vec![Attachment::text(text.into(), "contents".into())],
+                );
+            }
+            enter(&mut app, text, &tx);
+            let target = saving(&app, &mut rx);
+            assert!(confirm_input(&mut app, target, 5).is_some());
+            assert_eq!(app.attachments.submitted.is_some(), text == "first prompt");
+            app.update(Update::FirstTurnDeleted {
+                target: SessionId::new(),
+                message: "Stale deletion".into(),
+            });
+            assert!(app.fresh.saving(target) && app.pending && app.switching);
+            let message =
+                format!("This chat was deleted. Restore it with quip session unarchive {target}.");
+            assert!(!app.worker_update(
+                Update::FirstTurnDeleted {
+                    target,
+                    message: message.clone()
+                },
+                &tx
+            ));
+            assert!(!app.fresh.has_first_turn() && !app.pending && !app.switching);
+            assert!(app.editor.is_empty() && app.session.is_none() && app.branch.is_none());
+            assert!(app.input.goal_pause.is_none() && app.shells.is_empty());
+            assert!(app.attachments.is_empty() && app.submitted_queue_source.is_none());
+            let session = attached().session.unwrap();
+            let id = session.id;
+            app.update(Update::Picker(vec![PickerRow {
+                ephemeral: false,
+                shell: None,
+                session,
+                run: None,
+                goal: None,
+                first_prompt: None,
+                message_count: 1,
+                coordination: Default::default(),
+            }]));
+            assert!(app.picker_all && app.screen == Screen::Picker);
+            assert_eq!(app.status, message);
+            assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            assert!(matches!(next_action(&mut rx), Some(Action::Attach(chosen)) if chosen == id));
+            assert!(!app.worker_update(binding(id, false), &tx));
+            assert!(app.editor.is_empty() && next_action(&mut rx).is_none());
+        }
+    }
+
+    #[test]
+    fn close_is_local_while_the_first_submission_waits_for_the_daemon() {
+        for text in [
+            "First prompt",
+            "/goal first",
+            "/goal queue first",
+            "!echo first",
+            "!!echo first",
+        ] {
+            for released in [false, true] {
+                let mut app = checked_blank();
+                let (tx, mut rx) = mpsc::channel(4);
+                enter(&mut app, text, &tx);
+                let target = saving(&app, &mut rx);
+                if released {
+                    assert!(confirm_input(&mut app, target, 5).is_some());
+                }
+                for ch in "/close".chars() {
+                    assert!(!app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx));
+                }
+                assert!(app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn first_literal_refusal_and_full_queue_preserve_the_editor() {
+        let mut app = blank();
+        let draft = app.fresh.id.unwrap();
+        app.update(checked_project(draft));
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (tx, mut rx) = mpsc::channel(1);
+        let text = "/new";
+        app.editor
+            .set_draft(text, Some(QueuedText::Literal))
+            .unwrap();
+        tx.try_send(Action::Picker).unwrap();
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert_eq!(app.editor.text(), text);
+        assert!(!app.pending && !app.switching && app.fresh.first.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+        app.submit(&tx, QueuedInputKind::Steering);
+        let target = saving(&app, &mut rx);
+        let (prompt, literal) = confirm(&mut app, target).unwrap();
+        assert_eq!(prompt.text, text);
+        assert!(literal);
+        app.update(Update::FirstTurnRefused {
+            target,
+            message: "refused".into(),
+        });
+        assert_eq!(app.editor.text(), text);
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(rx.try_recv().is_err());
     }
 
     fn queued_first(tx: &mpsc::Sender<Action>, rx: &mut mpsc::Receiver<Action>) -> App {
-        let mut app = blank();
+        let mut app = checked_blank();
         crate::app::tests::prime_patch_subscription(&mut app);
         enter(&mut app, "/goal list", tx);
         assert!(matches!(
@@ -825,14 +1124,24 @@ mod tests {
         rx: &mut mpsc::Receiver<Action>,
         draft: &str,
     ) {
-        let Action::SaveFirst { target, .. } = rx.try_recv().unwrap() else {
-            panic!("first save")
+        let Action::PrepareFirstTurn {
+            target,
+            revision: Some(revision),
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a first submission")
         };
-        bind(app, target, false);
-        app.worker_update(Update::FirstReady(target), tx);
-        assert!(
-            matches!(rx.try_recv(), Ok(Action::Goal { session_id, action: goal::Action::Create(spec), .. }) if session_id == target && spec.objective == "first")
-        );
+        app.update(checked_project(app.fresh.id.unwrap()));
+        assert!(matches!(confirm_input(app, target, revision),
+            Some(network::FirstInput::Create(spec)) if spec.objective == "first"));
+        assert!(confirm_input(app, target, revision).is_none());
+        app.worker_update(binding(target, false), tx);
+        assert!(app.pending);
+        app.worker_update(Update::GoalStarted(target, GoalId::new()), tx);
+        app.worker_update(Update::GoalNotice("Started".into()), tx);
+        assert!(!app.pending && !app.switching);
+        assert!(next_action(rx).is_none());
         assert_eq!(app.editor.text(), draft);
         assert!(app.queued_goal_previews().next().is_none());
         assert!(rx.try_recv().is_err());
@@ -960,26 +1269,194 @@ mod tests {
         finish_queued_first(&mut app, &tx, &mut rx, second);
     }
 
-    #[test]
-    fn fresh_first_goal_preserves_a_pause_requested_while_saving() {
-        let mut app = blank();
-        let (tx, mut rx) = mpsc::channel(4);
-        enter(&mut app, "/goal check this repository", &tx);
-        let id = saving(&app, &mut rx);
-        assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
-        bind(&mut app, id, false);
-        app.worker_update(Update::FirstReady(id), &tx);
-        assert!(
-            matches!(rx.try_recv(),Ok(Action::Goal{session_id,action:goal::Action::Create(_),..}) if session_id==id)
-        );
-        assert!(matches!(
-            app.input.goal_pause,
-            Some(interrupt::GoalPause::Starting { pause: true })
-        ));
+    fn running_card(session_id: SessionId, id: GoalId) -> Update {
+        Update::GoalCard {
+            session_id,
+            goal: Some(GoalCard {
+                id: Some(id),
+                objective: "check this repository".into(),
+                status: GoalStatusKind::Running,
+                blocked_on: None,
+            }),
+        }
     }
 
     #[test]
-    fn fresh_first_refusal_restores_input_and_stale_ready_cannot_send() {
+    fn fresh_first_goal_preserves_a_pause_requested_while_saving() {
+        for queued in [false, true] {
+            for double in [false, true] {
+                let mut app = checked_blank();
+                let (tx, mut rx) = mpsc::channel(4);
+                let prefix = if queued { "/goal queue" } else { "/goal" };
+                enter(
+                    &mut app,
+                    &format!("{prefix} check this repository\n- tests pass"),
+                    &tx,
+                );
+                let target = saving(&app, &mut rx);
+                let clear = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                if !double {
+                    assert!(!app.key(clear, &tx));
+                }
+                let input = confirm_input(&mut app, target, 5).unwrap();
+                let spec = match (queued, input) {
+                    (false, network::FirstInput::Create(spec))
+                    | (true, network::FirstInput::Queue(spec)) => spec,
+                    _ => panic!("wrong goal submission"),
+                };
+                assert_eq!(spec.objective, "check this repository");
+                assert_eq!(spec.criteria, ["tests pass"]);
+                if double {
+                    assert!(!app.key(clear, &tx));
+                    assert!(!app.key(clear, &tx));
+                    assert!(app.input.closing);
+                }
+                assert!(!app.worker_update(Update::Status("Retrying saved chat".into()), &tx));
+                if !double {
+                    app.worker_update(
+                        Update::TrustQuestion {
+                            view: project(target, Some(TrustPromptReason::FirstSeen)),
+                            status: None,
+                        },
+                        &tx,
+                    );
+                    app.worker_update(Update::TrustAnswered(target), &tx);
+                }
+                assert!(app.pending && app.switching);
+                assert!(next_action(&mut rx).is_none());
+                assert!(!app.worker_update(binding(target, false), &tx));
+                assert!(app.pending && !app.switching);
+                assert!(matches!(
+                    app.input.goal_pause,
+                    Some(interrupt::GoalPause::Starting { pause: true })
+                ));
+                let id = GoalId::new();
+                if queued {
+                    assert!(!app.worker_update(running_card(target, id), &tx));
+                }
+                assert!(!app.worker_update(Update::GoalStarted(target, id), &tx));
+                assert!(next_action(&mut rx).is_none());
+                if queued {
+                    while tx.capacity() > 0 {
+                        assert!(tx.try_send(Action::CapacityCheck).is_ok());
+                    }
+                }
+                assert!(!app.worker_update(Update::GoalNotice("Started".into()), &tx));
+                if queued {
+                    assert!(!app.retry_goal_commands(&tx));
+                    while let Ok(action) = rx.try_recv() {
+                        assert!(matches!(action, Action::CapacityCheck));
+                    }
+                    assert!(app.retry_goal_commands(&tx));
+                }
+                assert!(
+                    matches!(next_action(&mut rx), Some(Action::Goal {session_id, action: goal::Action::Change(Some(requested), goal::Change::Pause), ..}) if session_id == target && requested == id)
+                );
+                assert_eq!(
+                    app.worker_update(Update::GoalNotice("Paused".into()), &tx),
+                    double
+                );
+                assert!(next_action(&mut rx).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_deferred_pause_never_targets_the_replacement_for_a_queued_first_goal() {
+        let mut app = checked_blank();
+        let (tx, mut rx) = mpsc::channel(4);
+        enter(&mut app, "/goal queue first", &tx);
+        let target = saving(&app, &mut rx);
+        assert!(confirm_input(&mut app, target, 5).is_some());
+        assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+        app.worker_update(binding(target, false), &tx);
+        app.worker_update(running_card(target, GoalId::new()), &tx);
+        app.worker_update(Update::GoalNotice("Queued".into()), &tx);
+        assert!(!app.pending && app.input.goal_pause.is_none());
+        assert!(next_action(&mut rx).is_none());
+    }
+
+    #[test]
+    fn first_goal_requires_the_original_empty_branch_trust_and_settings() {
+        for case in ["branch", "head", "trust", "settings"] {
+            let mut app = checked_blank();
+            let (tx, mut rx) = mpsc::channel(1);
+            let text = "/goal queue first";
+            assert!(tx.try_send(Action::CapacityCheck).is_ok());
+            enter(&mut app, text, &tx);
+            assert_eq!(app.editor.text(), text);
+            assert!(!app.pending && !app.switching && app.input.goal_pause.is_none());
+            assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+            enter(&mut app, text, &tx);
+            let target = saving(&app, &mut rx);
+            match case {
+                "branch" => {
+                    let branch = BranchId::new();
+                    app.session.as_mut().unwrap().active_branch = branch;
+                    app.branch.as_mut().unwrap().id = branch;
+                }
+                "head" => app.branch.as_mut().unwrap().head = Some(NodeId::new()),
+                "trust" => app.trust.view.as_mut().unwrap().manifest_digest = "changed".into(),
+                _ => {}
+            }
+            let revision = if case == "settings" { 6 } else { 5 };
+            assert!(
+                confirm_input(&mut app, target, revision).is_none(),
+                "{case}"
+            );
+            assert_eq!(app.editor.text(), text);
+            assert!(!app.pending && !app.switching);
+            assert!(app.fresh.first.is_none() && app.input.goal_pause.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn first_goal_or_shell_refusal_preserves_the_editor_and_stale_confirmation_cannot_send() {
+        for text in [
+            "/goal first",
+            "/goal queue first",
+            "  ! echo first  ",
+            "!!  echo first  ",
+        ] {
+            for newer in ["", "still editing"] {
+                let mut app = checked_blank();
+                let draft = app.fresh.id;
+                let (tx, mut rx) = mpsc::channel(4);
+                enter(&mut app, text, &tx);
+                let target = saving(&app, &mut rx);
+                assert!(confirm_input(&mut app, target, 5).is_some());
+                app.editor.set_text(newer).unwrap();
+                assert!(confirm_input(&mut app, target, 5).is_none());
+                app.worker_update(
+                    Update::FirstTurnRefused {
+                        target,
+                        message: "Refused".into(),
+                    },
+                    &tx,
+                );
+                assert!(confirm_input(&mut app, target, 5).is_none());
+                assert_eq!(
+                    app.editor.text(),
+                    if newer.is_empty() { text } else { newer }
+                );
+                if !newer.is_empty() {
+                    app.editor.history_previous();
+                    assert_eq!(app.editor.text(), text);
+                    app.editor.history_next();
+                    assert_eq!(app.editor.text(), newer);
+                }
+                assert_eq!(app.fresh.id, draft);
+                assert!(app.running_shell().is_none());
+                assert!(app.fresh.first.is_none() && app.input.goal_pause.is_none());
+                assert!(!app.pending && !app.switching);
+                assert!(next_action(&mut rx).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_first_refusal_restores_input_and_stale_confirmation_cannot_send() {
         for saved in [true, false] {
             let mut app = blank();
             let (tx, mut rx) = mpsc::channel(4);
@@ -995,22 +1472,122 @@ mod tests {
             });
             assert_eq!(app.editor.text(), original);
             assert!(!app.pending && !app.switching);
-            app.worker_update(Update::FirstReady(id), &tx);
+            assert!(confirm_input(&mut app, id, 5).is_none());
             assert!(rx.try_recv().is_err());
         }
     }
 
     #[test]
     fn fresh_first_shell_can_be_cancelled_before_the_save_finishes() {
+        for text in ["!echo example", "!!echo example"] {
+            let mut app = checked_blank();
+            let draft = app.fresh.id;
+            let (tx, mut rx) = mpsc::channel(4);
+            enter(&mut app, text, &tx);
+            let target = saving(&app, &mut rx);
+            assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
+            assert!(confirm_input(&mut app, target, 5).is_none());
+            assert_eq!(app.fresh.id, draft);
+            assert!(app.ephemeral && app.fresh.first.is_none());
+            assert!(rx.try_recv().is_err());
+            assert!(app.running_shell().is_none() && !app.pending && !app.switching);
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), text);
+        }
+    }
+
+    #[test]
+    fn first_shell_escape_uses_the_original_request_across_a_failed_binding() {
+        for excluded in [false, true] {
+            for phase in ["receipt", "bind", "attached"] {
+                let mut app = checked_blank();
+                let (tx, mut rx) = mpsc::channel(4);
+                let text = if excluded {
+                    "!!  echo example"
+                } else {
+                    "! echo example"
+                };
+                enter(&mut app, text, &tx);
+                let target = saving(&app, &mut rx);
+                let original = app.running_shell().unwrap().clone();
+                let network::FirstInput::Shell { request, cancel } =
+                    confirm_input(&mut app, target, 5).unwrap()
+                else {
+                    panic!("expected a first shell command")
+                };
+                assert_eq!(request, original.request);
+                assert_eq!(request.exclude_from_context, excluded);
+                assert_eq!(request.command, "echo example");
+                assert!(confirm_input(&mut app, target, 5).is_none());
+                app.editor.set_text("still editing").unwrap();
+                let escape = key(KeyCode::Esc, KeyModifiers::NONE);
+                if phase == "receipt" {
+                    assert!(!app.key(escape, &tx));
+                }
+                app.worker_update(Update::Status("Reconnecting".into()), &tx);
+                assert!(app.pending && app.switching);
+                app.worker_update(binding(target, false), &tx);
+                if phase == "bind" {
+                    assert!(!app.key(escape, &tx));
+                }
+                assert_eq!(cancel.is_cancelled(), phase != "attached");
+                assert!(app.pending && app.switching);
+                let mut accepted = original;
+                accepted.request.session_id = target;
+                accepted.request.branch_id = app.branch.as_ref().unwrap().id;
+                app.worker_update(Update::Shell(Box::new(accepted.clone())), &tx);
+                assert_eq!(app.running_shell(), Some(&accepted));
+                assert_eq!(app.shells.len(), 1);
+                assert!(!app.pending && !app.switching && app.fresh.first.is_none());
+                assert_eq!(app.editor.text(), "still editing");
+                assert!(next_action(&mut rx).is_none());
+                if phase == "attached" {
+                    assert!(!app.key(escape, &tx));
+                    assert!(
+                        matches!(next_action(&mut rx), Some(Action::CancelShell { scope, id })
+                        if scope == accepted.request.scope() && id == request.id)
+                    );
+                }
+                accepted.status = UserShellStatus::Cancelled;
+                app.worker_update(Update::Shell(Box::new(accepted)), &tx);
+                assert!(app.running_shell().is_none());
+                assert_eq!(app.editor.text(), "still editing");
+                assert!(next_action(&mut rx).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_checks_the_destination_before_any_first_save() {
+        for command in ["/move", "/move 'new folder'", "/move ~/project"] {
+            let mut app = blank();
+            let id = app.fresh.id.unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            enter(&mut app, command, &tx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Move { session_id, draft, .. }) if session_id==id && draft==command)
+            );
+            assert!(app.pending && app.switching && app.fresh.first.is_none());
+            app.update(Update::MoveUnchanged("Already here.".into()));
+            assert!(!app.pending && !app.switching && rx.try_recv().is_err());
+            assert_eq!(app.fresh.id, Some(id));
+            enter(&mut app, "First prompt", &tx);
+            saving(&app, &mut rx);
+        }
+    }
+
+    #[test]
+    fn refreshing_a_draft_does_not_create_a_saved_session() {
         let mut app = blank();
+        let id = app.fresh.id;
         let (tx, mut rx) = mpsc::channel(4);
-        enter(&mut app, "!echo example", &tx);
-        let id = saving(&app, &mut rx);
-        assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
-        bind(&mut app, id, false);
-        app.worker_update(Update::FirstReady(id), &tx);
-        assert!(rx.try_recv().is_err());
-        assert!(app.running_shell().is_none() && !app.pending && !app.switching);
+        enter(&mut app, "/env refresh", &tx);
+        assert!(app.editor.is_empty());
+        assert!(app.status.contains("when you save the chat"));
+        assert_eq!(app.fresh.id, id);
+        assert!(!app.pending && !app.switching && rx.try_recv().is_err());
+        enter(&mut app, "First prompt", &tx);
+        saving(&app, &mut rx);
     }
 
     #[test]

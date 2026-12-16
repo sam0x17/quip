@@ -39,7 +39,7 @@ pub(super) struct Prompt {
 impl App {
     pub(super) fn anonymous_command(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if self.anonymous.active() {
-            return self.command_error("/anon", "This chat is already anonymous.");
+            return self.command_error("This chat is already anonymous.");
         }
         if self.defer_chat_switch() {
             return false;
@@ -267,6 +267,8 @@ mod tests {
                 assert_eq!(actual, if option == 1 { source } else { None });
             } else {
                 assert!(!app.switching && !app.pending);
+                assert!(!press(&mut app, KeyCode::Up, &tx));
+                assert_eq!(app.editor.text().trim_end(), "/anon");
             }
             assert!(rx.try_recv().is_err());
         }

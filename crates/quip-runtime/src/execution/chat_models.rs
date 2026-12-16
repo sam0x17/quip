@@ -603,18 +603,22 @@ impl NextTurnContext {
     /// The row of `id`, saved as the default model, when the engine lists
     /// it. When it does not, the installed models are to be read again.
     fn saved_default(&self, id: &str) -> Option<SavedDefault> {
+        let saved = self.listed_default(id);
+        if saved.is_none()
+            && let Some(routes) = &self.routes
+        {
+            routes.request_reread();
+        }
+        saved
+    }
+
+    fn listed_default(&self, id: &str) -> Option<SavedDefault> {
         let routes = self.routes.as_ref()?;
-        let Some(row) = routes
+        let row = routes
             .local_models()
             .iter()
             .find(|model| model.id == id)
-            .cloned()
-        else {
-            // One installed since the engine last read its models is read,
-            // as for a turn.
-            routes.request_reread();
-            return None;
-        };
+            .cloned()?;
         let current = routes.capacity();
         Some(SavedDefault {
             configured: current.serves(id) && current.is_configured(id),
@@ -688,21 +692,34 @@ impl DaemonDisplay {
         )
     }
 
-    fn now(&self) -> DisplayProfile {
-        let TurnStart {
-            policy,
-            fixed,
-            counted,
-            thinking,
-            saved,
-            ..
-        } = self.next_turn.current();
+    /// Fill missing activity labels from the published generation. This
+    /// path must never wake the inventory watcher or prepare a turn.
+    pub(crate) fn activity(&self) -> Option<(String, &'static str)> {
+        let next = &self.next_turn;
+        let hot = match &next.live {
+            Some(live) => Some(live.observed()?),
+            None => None,
+        };
+        let saved = hot
+            .as_ref()
+            .and_then(|hot| hot.default_model.as_deref())
+            .and_then(|id| next.listed_default(id));
+        let thinking = hot.as_ref().map_or(&next.thinking, |hot| &hot.thinking);
+        let (profile, level) = self.defaults(saved, thinking);
+        Some((profile.model, level.map_or("off", ReasoningLevel::as_str)))
+    }
+
+    fn defaults(
+        &self,
+        saved: Option<SavedDefault>,
+        thinking: &ThinkingPreferences,
+    ) -> (DisplayProfile, Option<ReasoningLevel>) {
         let level = saved
             .as_ref()
             .map(|saved| &saved.row)
             .or(self.default_model.as_ref())
             .map_or(self.backend_thinking, |model| {
-                default_level(model, &thinking, self.backend_thinking)
+                default_level(model, thinking, self.backend_thinking)
             });
         // A managed engine's profile follows its current generation.
         let mut profile = self.next_turn.routes.as_ref().map_or_else(
@@ -718,6 +735,19 @@ impl DaemonDisplay {
         {
             profile.model = row.id;
         }
+        (profile, level)
+    }
+
+    fn now(&self) -> DisplayProfile {
+        let TurnStart {
+            policy,
+            fixed,
+            counted,
+            thinking,
+            saved,
+            ..
+        } = self.next_turn.current();
+        let (profile, level) = self.defaults(saved, &thinking);
         DisplayProfile {
             context_tokens: policy.context_window,
             thinking: level.map_or("off", ReasoningLevel::as_str).into(),
@@ -1691,6 +1721,55 @@ impl ChatInference {
         Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
+    /// These preferences were already accepted in the draft. Recheck the
+    /// choices against the destination view. A disappeared model must not
+    /// silently turn a first send into a request to the default provider.
+    pub(super) fn validate_first(
+        &self,
+        preferences: &ChatModelPreferences,
+    ) -> std::result::Result<(), ProtocolError> {
+        if preferences == &ChatModelPreferences::default() {
+            return Ok(());
+        }
+        let mut changes = vec![
+            ChatModelChange::Scope(preferences.scoped_models.clone()),
+            ChatModelChange::ScopedThinking(preferences.scoped_thinking.clone()),
+        ];
+        if let Some(model) = &preferences.model {
+            changes.push(ChatModelChange::Model(model.clone()));
+        }
+        if let Some(effort) = &preferences.effort {
+            changes.push(ChatModelChange::Effort(Some(effort.clone())));
+        }
+        let view = self.view();
+        let (selected, _) = self.selection(&view, preferences);
+        // A switch keeps the local thinking level for a later switch back.
+        // Only the active model's settings need to work on the first turn.
+        if view.is_local(&selected.id) {
+            if let Some(level) = preferences.thinking
+                && !(level == ReasoningLevel::Off && selected.thinking_levels.is_empty())
+            {
+                changes.push(ChatModelChange::Thinking(level));
+            }
+            changes.push(ChatModelChange::Context(preferences.context_tokens));
+        } else if let Some(tokens) = preferences.context_by_model.get(&selected.id)
+            && !selected
+                .context
+                .as_ref()
+                .is_some_and(|context| context.choices.contains(tokens))
+        {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "Review the model context before sending this draft.",
+            ));
+        }
+        self.apply_in_view(
+            &view,
+            &mut preferences.clone(),
+            ChatModelChange::Batch(changes),
+        )
+    }
+
     /// Applies one change, or one batch, as a single revision. Scoped
     /// thinking levels are checked against the scope that results from the
     /// whole change; without a new map, the levels of models no longer in
@@ -1703,7 +1782,15 @@ impl ChatInference {
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
     ) -> std::result::Result<(), ProtocolError> {
-        let view = self.view();
+        self.apply_in_view(&self.view(), preferences, change)
+    }
+
+    fn apply_in_view(
+        &self,
+        view: &ChatView,
+        preferences: &mut ChatModelPreferences,
+        change: ChatModelChange,
+    ) -> std::result::Result<(), ProtocolError> {
         let mut scoped_thinking = false;
         match change {
             ChatModelChange::Batch(changes) => {
@@ -1714,10 +1801,10 @@ impl ChatInference {
                     .iter()
                     .any(|change| matches!(change, ChatModelChange::Thinking(_)));
                 for change in changes {
-                    self.apply_one(&view, preferences, change, level, &mut scoped_thinking)?;
+                    self.apply_one(view, preferences, change, level, &mut scoped_thinking)?;
                 }
             }
-            change => self.apply_one(&view, preferences, change, false, &mut scoped_thinking)?,
+            change => self.apply_one(view, preferences, change, false, &mut scoped_thinking)?,
         }
         let ChatModelPreferences {
             scoped_models,
@@ -2559,6 +2646,30 @@ mod tests {
             default_model: None,
             turn_models: None,
         }
+    }
+
+    #[test]
+    fn first_submission_accepts_a_switch_to_a_model_without_thinking_levels() {
+        let chat = inference(vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("plain", "fixture", false),
+        ]);
+        let mut preferences = ChatModelPreferences::default();
+        chat.apply(
+            &mut preferences,
+            ChatModelChange::Thinking(ReasoningLevel::High),
+        )
+        .unwrap();
+        chat.apply(&mut preferences, ChatModelChange::Model("plain".into()))
+            .unwrap();
+        assert_eq!(preferences.thinking, Some(ReasoningLevel::Off));
+        chat.validate_first(&preferences).unwrap();
+
+        preferences.thinking = Some(ReasoningLevel::High);
+        assert!(chat.validate_first(&preferences).is_err());
+        preferences.thinking = None;
+        preferences.model = Some("gone".into());
+        assert!(chat.validate_first(&preferences).is_err());
     }
 
     #[test]
@@ -4382,6 +4493,37 @@ mod tests {
             assert_eq!(new_bound.protected(&switched), Some(next));
         }
 
+        #[test]
+        fn activity_does_not_request_an_inventory_refresh_for_an_unlisted_default() {
+            use crate::settings::{
+                ExecutionSettings, LiveSettings, Settings, SettingsBaseline, SettingsStore,
+            };
+
+            let root = tempfile::tempdir().unwrap();
+            let store = SettingsStore::open(root.path().join("config")).unwrap();
+            let mut settings = ManagedOmlxSettings::new("/fixture/python".into());
+            settings.model = "qwen4-standard".into();
+            let initial = Settings {
+                execution: ExecutionSettings::ManagedOmlx(settings),
+                ..Settings::default()
+            };
+            let live = Arc::new(LiveSettings::new(SettingsBaseline::new(
+                store, None, initial,
+            )));
+            let (backend, capacity) = generation(None);
+            let routes = Arc::new(EngineRoutes::launched(backend, capacity));
+            let mut config = config();
+            config.engine_routes = Some(routes.clone());
+            let display = config.daemon_display(Some(live));
+
+            assert_eq!(display.activity().unwrap().0, "qwen4-abliterated");
+            assert!(!routes.take_reread());
+            let profile = display.now();
+            assert!(routes.take_reread());
+            assert_eq!(display.activity().unwrap().1, profile.thinking);
+            assert!(!routes.take_reread());
+        }
+
         #[tokio::test]
         async fn a_linux_default_switch_keeps_full_window_evidence_on_its_own_model() {
             use crate::settings::{
@@ -4459,6 +4601,7 @@ mod tests {
                 .set(&first.stamp, "execution.model", Some(other))
                 .unwrap();
             let next = next_turn();
+            assert_eq!(display.activity().unwrap().0, other);
             assert_eq!(display.now().model, other);
             assert_eq!(display.now().context_tokens, 524_288);
             for id in [existing, session(&journal).await] {

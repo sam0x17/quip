@@ -1,0 +1,600 @@
+//! Live, read-only overview for `quip status`.
+
+/// One card sampled on the same host as the monitored daemon.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Card {
+    pub index: Option<u32>,
+    pub name: String,
+    pub total_mib: Option<u64>,
+    pub free_mib: Option<u64>,
+    pub utilization: Option<u8>,
+    /// Memory charged to the daemon's own worker. Shared by every
+    /// request in the model, including the model's resident weights.
+    pub worker_mib: Option<u64>,
+    /// The worker is on this device even when its memory is unknown.
+    pub worker: bool,
+}
+
+use crate::{TerminalMode, TuiError, app::render::truncate, terminal::TerminalGuard};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use futures_util::StreamExt;
+use quip_types::{ChatActivity, EngineBackend, EngineStatus, EventSequence, MAX_ACTIVITY_ROWS};
+use ratatui::{
+    style::{Color, Stylize},
+    text::{Line, Span},
+    widgets::Paragraph,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::{Instant, MissedTickBehavior, interval},
+};
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub daemon_pid: u32,
+    pub cursor: EventSequence,
+    /// None if the daemon predates the activity query.
+    pub chats: Option<Vec<ChatActivity>>,
+    pub engine: Option<EngineStatus>,
+    pub cards: Vec<Card>,
+    pub unified: Option<String>,
+}
+
+#[derive(Default)]
+struct View {
+    sample: Option<Snapshot>,
+    received: Option<Instant>,
+    disconnected: bool,
+    offset: usize,
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
+fn column(value: &str, width: usize) -> String {
+    let clipped = truncate(&clean(value), width, "…");
+    let padding = width.saturating_sub(clipped.width());
+    clipped + &" ".repeat(padding)
+}
+
+fn gib(n: u64) -> String {
+    format!("{:.1}", n as f64 / 1024.0)
+}
+
+fn gauge(width: usize, value: u64, total: u64, worker: Option<u64>) -> Vec<Span<'static>> {
+    let cells = |n: u64| {
+        ((n.min(total) as u128 * width as u128 + u128::from(total / 2)) / u128::from(total.max(1)))
+            as usize
+    };
+    let used = cells(value);
+    let own = cells(worker.unwrap_or_default()).min(used);
+    vec![
+        "█".repeat(own).cyan(),
+        "█".repeat(used - own).fg(if worker.is_some() {
+            Color::Yellow
+        } else {
+            Color::Green
+        }),
+        "░".repeat(width - used).dark_gray(),
+    ]
+}
+
+impl Card {
+    fn label(&self) -> String {
+        self.index.map_or_else(|| "?".into(), |i| i.to_string())
+    }
+
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let mut title = vec![
+            format!(" GPU {}  ", self.label()).cyan().bold(),
+            column(&self.name, width.saturating_sub(44).clamp(10, 32)).bold(),
+        ];
+        if let Some(p) = self.utilization {
+            title.push(format!("   load {p:3}% ").into());
+            title.extend(gauge(
+                width.saturating_sub(44).clamp(6, 20),
+                p.into(),
+                100,
+                None,
+            ));
+        } else {
+            title.push("   load unavailable".dark_gray());
+        }
+        let mut memory = vec!["   VRAM  ".into()];
+        let mut split = Vec::new();
+        if let Some((total, free)) = self
+            .total_mib
+            .zip(self.free_mib)
+            .filter(|(t, f)| *t > 0 && f <= t)
+        {
+            let used = total - free;
+            let worker = self.worker_mib.filter(|&n| n <= used);
+            memory.extend(gauge(
+                width.saturating_sub(58).clamp(6, 30),
+                used,
+                total,
+                worker,
+            ));
+            memory.push(format!("  {}/{} GiB", gib(used), gib(total)).into());
+            if let Some(mib) = worker {
+                let line = if width < 60 { &mut split } else { &mut memory };
+                line.push(format!("  Quip {}", gib(mib)).cyan());
+                line.push(format!("  other {}", gib(used - mib)).yellow());
+            }
+        } else {
+            memory.push("unavailable".dark_gray());
+        }
+        if self.worker && self.worker_mib.is_none() {
+            memory.push("  Quip shared".cyan());
+        }
+        let mut lines = vec![Line::from(title), Line::from(memory)];
+        if !split.is_empty() {
+            lines.push(Line::from(split));
+        }
+        lines
+    }
+}
+
+fn elapsed(now: u64, start: Option<u64>) -> String {
+    let Some(start) = start else {
+        return "—".into();
+    };
+    let seconds = now.saturating_sub(start) / 1000;
+    if seconds >= 3600 {
+        format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60)
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    }
+}
+
+impl Snapshot {
+    fn backend(&self) -> &'static str {
+        match self.engine.as_ref().map(|e| e.backend) {
+            Some(EngineBackend::LlamaCpp) => "llama.cpp",
+            Some(EngineBackend::Omlx) => "oMLX",
+            Some(EngineBackend::External) => "External",
+            Some(EngineBackend::None) => "No model engine",
+            None => "Engine unavailable",
+        }
+    }
+
+    fn placement(&self, chat: &ChatActivity) -> String {
+        let Some(engine) = &self.engine else {
+            return "—".into();
+        };
+        let Some(row) = engine
+            .assignments
+            .iter()
+            .find(|r| Some(r.run) == chat.run_id)
+        else {
+            return if chat.state == "Queued" {
+                "Queued"
+            } else {
+                "—"
+            }
+            .into();
+        };
+        if !row.admitted {
+            return "Queued".into();
+        }
+        let cards = self
+            .cards
+            .iter()
+            .filter(|c| c.worker)
+            .map(Card::label)
+            .collect::<Vec<_>>();
+        let mut place = match engine.backend {
+            EngineBackend::LlamaCpp if !cards.is_empty() => format!("GPU {}", cards.join("+")),
+            EngineBackend::Omlx => "Unified".into(),
+            _ => "Managed".into(),
+        };
+        if let Some(slot) = row.slot {
+            place.push_str(&format!(" · S{}", slot + 1));
+        }
+        place
+    }
+
+    fn lines(&self, width: usize, now: u64) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        let mut info = vec![format!(" {}", self.backend()).bold()];
+        if let Some(engine) = &self.engine {
+            if engine.inhibited {
+                info.push("  Stopped".yellow());
+            }
+            if let Some(load) = engine.activity {
+                info.push(
+                    format!(
+                        "  {} loaded  {} loading  ",
+                        load.loaded_models, load.loading_models
+                    )
+                    .into(),
+                );
+                info.push(format!("{} active", load.active_requests).green());
+                info.push(format!("  {} queued", load.queued_requests).yellow());
+            }
+            if engine.activity.is_none() && !engine.assignments.is_empty() {
+                let serving = engine.assignments.iter().filter(|r| r.admitted).count();
+                let waiting = engine.assignments.len() - serving;
+                info.push(format!("  {serving} active").green());
+                info.push(format!("  {waiting} queued").yellow());
+            }
+            if engine.probe.is_some() {
+                info.push("  Probing".cyan());
+            }
+        }
+        lines.push(Line::from(info));
+        if let Some(reason) = self.engine.as_ref().and_then(|e| e.gpu_wait.as_deref()) {
+            lines.push(Line::from(format!(" {}", clean(reason)).yellow()));
+        }
+        lines.push(Line::default());
+        if let Some(text) = &self.unified {
+            lines.push(Line::from(format!(" {}", clean(text)).cyan()));
+        } else if self.cards.is_empty() {
+            lines.push(Line::from(" GPU readings unavailable".dark_gray()));
+        }
+        for card in &self.cards {
+            lines.extend(card.lines(width));
+        }
+        if self.cards.iter().any(|c| c.worker) {
+            lines.push(Line::from(
+                " VRAM is shared across the worker’s slots.".dark_gray(),
+            ));
+        }
+        lines.push(Line::default());
+        let Some(rows) = &self.chats else {
+            lines.push(Line::from(" Update the daemon to see live chats.".yellow()));
+            return lines;
+        };
+        let agents = rows.iter().filter(|r| r.id != r.root_id).count();
+        let roots = rows.len() - agents;
+        let mut heading = vec![
+            " ACTIVE CHATS  ".bold().cyan(),
+            format!(
+                "{roots} {}  ·  {agents} {}",
+                if roots == 1 { "chat" } else { "chats" },
+                if agents == 1 { "agent" } else { "agents" }
+            )
+            .into(),
+        ];
+        if rows.len() >= MAX_ACTIVITY_ROWS {
+            heading.push(format!("  first {MAX_ACTIVITY_ROWS} rows").yellow());
+        }
+        lines.push(Line::from(heading));
+        if rows.is_empty() {
+            lines.push(Line::from(" No chats running".dark_gray()));
+            return lines;
+        }
+        let compact = width < 52;
+        let wide = width >= 74;
+        let large = width >= 96;
+        let placement = if large { 20 } else { 15 };
+        let task_width = if large { 23 } else { 17 };
+        let name_width = if compact {
+            width.saturating_sub(task_width + 2)
+        } else if wide {
+            (width / 4).clamp(17, 36)
+        } else {
+            width.saturating_sub(placement + task_width + 4).max(8)
+        };
+        let model_width = width.saturating_sub(name_width + task_width + placement + 14);
+        let head = |s: &str, n: usize| column(s, n).dark_gray();
+        let mut columns = vec![
+            " ".into(),
+            head("CHAT / AGENT", name_width),
+            " ".into(),
+            head("ACTIVITY", task_width),
+            " ".into(),
+            head("PLACEMENT", placement),
+        ];
+        if wide {
+            columns.extend([
+                " ".into(),
+                head("ELAPSED", 9),
+                " ".into(),
+                head("MODEL", model_width),
+            ]);
+        }
+        if compact {
+            columns.truncate(4);
+        }
+        lines.push(Line::from(columns));
+        for chat in rows {
+            let child = chat.id != chat.root_id;
+            let name = if chat.name.is_empty() {
+                // Sessions created together share the leading timestamp.
+                let id = chat.id.to_string();
+                let room = name_width.saturating_sub(if child { 4 } else { 0 });
+                if room >= 18 {
+                    id.chars().take(room).collect()
+                } else {
+                    format!("…{}", &id[id.len() - 8..])
+                }
+            } else {
+                chat.name.clone()
+            };
+            let title = if child { format!("  ↳ {name}") } else { name };
+            let place = self.placement(chat);
+            let state = column(&chat.state, task_width);
+            let state = if chat.state == "Idle" {
+                state.dark_gray()
+            } else if chat.state.starts_with("Wait") || chat.state == "Queued" {
+                state.yellow()
+            } else {
+                state.green()
+            };
+            let mut line = vec![
+                " ".into(),
+                column(&title, name_width).bold(),
+                " ".into(),
+                state,
+                " ".into(),
+                column(&place, placement).cyan(),
+            ];
+            let model = match chat.effort.as_deref() {
+                Some(effort) => format!("{} {effort}", chat.model),
+                None => chat.model.clone(),
+            };
+            let age = elapsed(now, chat.started_at);
+            if wide {
+                line.extend([
+                    " ".into(),
+                    column(&age, 9).into(),
+                    " ".into(),
+                    column(&model, model_width).into(),
+                ]);
+            }
+            if compact {
+                line.truncate(4);
+            }
+            lines.push(Line::from(line));
+            if compact {
+                lines.push(Line::from(vec![
+                    "   ".into(),
+                    column(&place, placement).cyan(),
+                    format!(" {age}  {}", clean(&model)).dark_gray(),
+                ]));
+            } else if !wide {
+                lines.push(Line::from(
+                    format!("    {age}  {}", clean(&model)).dark_gray(),
+                ));
+            }
+        }
+        lines
+    }
+}
+
+impl View {
+    fn draw(&mut self, term: &mut TerminalGuard) -> Result<usize, TuiError> {
+        let size = term.terminal.size()?;
+        let height = usize::from(size.height).saturating_sub(2);
+        let width = usize::from(size.width);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let mut lines = self
+            .sample
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.lines(width, now.as_millis() as u64));
+        let total = lines.len();
+        self.offset = self.offset.min(total.saturating_sub(height));
+        let age = self.received.map_or(0, |t| t.elapsed().as_secs());
+        let status = if self.disconnected {
+            format!("● Reconnecting  ·  sample age {age}s").yellow()
+        } else if self.sample.is_none() {
+            "Connecting…".to_string().yellow()
+        } else if age >= 3 {
+            format!("● Refreshing  ·  sample age {age}s").yellow()
+        } else {
+            "● Live".to_string().green()
+        };
+        let mut title = vec![" QUIP STATUS  ".cyan().bold(), status];
+        if let Some(sample) = &self.sample {
+            title.push(
+                format!(
+                    "   daemon {}  ·  event {}",
+                    sample.daemon_pid, sample.cursor
+                )
+                .dark_gray(),
+            );
+        }
+        let mut frame = vec![Line::from(title)];
+        frame.extend(lines.drain(..).skip(self.offset).take(height));
+        frame.resize(1 + height, Line::default());
+        let scroll = if total > height {
+            format!(
+                "   ↑↓ scroll  {}–{} of {}",
+                self.offset + 1,
+                self.offset + height,
+                total
+            )
+        } else {
+            String::new()
+        };
+        frame.push(Line::from(
+            format!(" q quit   r refresh{scroll}").dark_gray(),
+        ));
+        term.draw_synchronized(|t| {
+            t.draw(|f| f.render_widget(Paragraph::new(frame), f.area()))
+                .map(|_| ())
+        })?;
+        Ok(height)
+    }
+}
+
+/// Run at most one read at a time. Input and resize remain live during
+/// a slow driver read, and dropping the view cancels the outstanding read.
+pub async fn watch(mut sample: impl AsyncFnMut() -> Option<Snapshot>) -> Result<(), TuiError> {
+    let mut terminal = TerminalGuard::enter(TerminalMode::Fullscreen)?;
+    let mut events = EventStream::new();
+    let mut interrupts = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut clock = interval(Duration::from_secs(1));
+    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut view = View::default();
+    let mut next = Instant::now();
+    'refresh: loop {
+        let deadline = next;
+        let read = async {
+            tokio::time::sleep_until(deadline).await;
+            sample().await
+        };
+        tokio::pin!(read);
+        loop {
+            let page = view.draw(&mut terminal)?.max(1);
+
+            tokio::select! {
+                _=interrupts.recv()=>break 'refresh,
+                _=terminate.recv()=>break 'refresh,
+                _=hangup.recv()=>break 'refresh,
+                _=clock.tick()=>{},
+                data=&mut read=>{
+                    view.disconnected=data.is_none();
+                    if let Some(data)=data {view.sample=Some(data);view.received=Some(Instant::now());}
+                    next=Instant::now()+Duration::from_secs(1);
+                    continue 'refresh;
+                }
+                event=events.next()=>match event.transpose()?{
+                    None=>break 'refresh,
+                    Some(Event::Key(key)) if key.kind!=KeyEventKind::Release=>{
+                        match key.code {
+                            KeyCode::Char('q' | 'Q')|KeyCode::Esc=>break 'refresh,
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL)=>break 'refresh,
+                            KeyCode::Char('r' | 'R')=>{next=Instant::now(); continue 'refresh;},
+                            KeyCode::Up=>view.offset=view.offset.saturating_sub(1),
+                            KeyCode::Down=>view.offset=view.offset.saturating_add(1),
+                            KeyCode::PageUp=>view.offset=view.offset.saturating_sub(page),
+                            KeyCode::PageDown=>view.offset=view.offset.saturating_add(page),
+                            KeyCode::Home=>view.offset=0,
+                            KeyCode::End=>view.offset=usize::MAX,
+                            _=>continue,
+                        }
+                    }
+                    Some(Event::Mouse(mouse))=>match mouse.kind{
+                        MouseEventKind::ScrollUp=>view.offset=view.offset.saturating_sub(3),
+                        MouseEventKind::ScrollDown=>view.offset=view.offset.saturating_add(3),
+                        _=>continue,
+                    },
+                    _=>{}
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{EngineAssignment, RunId, SessionId};
+
+    fn activity(name: &str) -> ChatActivity {
+        let id = SessionId::new();
+        ChatActivity {
+            id,
+            root_id: id,
+            parent_id: None,
+            name: name.into(),
+            model: "Qwen".into(),
+            effort: Some("High".into()),
+            state: "Thinking".into(),
+            started_at: Some(1_000),
+            run_id: Some(RunId::new()),
+        }
+    }
+
+    #[test]
+    fn a_split_worker_and_queued_child_share_no_fictitious_memory_totals() {
+        let chat = activity("Build");
+        let mut child = activity("Hinton");
+        child.parent_id = Some(chat.id);
+        child.root_id = chat.id;
+        child.state = "Queued".into();
+        let engine = EngineStatus {
+            backend: EngineBackend::LlamaCpp,
+            process_id: Some(1),
+            activity: None,
+            affected_runs: vec![],
+            gpu_wait: None,
+            probe: None,
+            gpus: vec![],
+            next_gpus: None,
+            gpu_switch_error: None,
+            inhibited: false,
+            assignments: vec![
+                EngineAssignment {
+                    run: chat.run_id.unwrap(),
+                    admitted: true,
+                    slot: Some(1),
+                },
+                EngineAssignment {
+                    run: child.run_id.unwrap(),
+                    admitted: false,
+                    slot: None,
+                },
+            ],
+        };
+        let snapshot = Snapshot {
+            engine: Some(engine),
+            cards: (0..2)
+                .map(|index| Card {
+                    index: Some(index),
+                    name: "RTX".into(),
+                    total_mib: Some(24576),
+                    free_mib: Some(2048),
+                    worker_mib: Some(20480),
+                    utilization: Some(73),
+                    worker: true,
+                })
+                .collect(),
+            chats: Some(vec![chat.clone(), child.clone()]),
+            ..Default::default()
+        };
+        assert_eq!(snapshot.placement(&chat), "GPU 0+1 · S2");
+        assert_eq!(snapshot.placement(&child), "Queued");
+        for width in [40, 80, 120] {
+            let lines = snapshot.lines(width, 153_000);
+            let text = lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("73%") && text.contains("Quip 20.0") && text.contains("other 2.0"),
+                "{text}"
+            );
+            assert!(
+                text.contains("↳ Hinton")
+                    && text.contains("2m 32s")
+                    && text.contains("GPU 0+1 · S2"),
+                "{text}"
+            );
+            assert!(!text.contains("10.0 GiB"));
+        }
+    }
+
+    #[test]
+    fn unavailable_data_and_empty_activity_are_distinct_and_names_cannot_control_the_terminal() {
+        let mut sample = Snapshot::default();
+        let text = |sample: &Snapshot| {
+            sample
+                .lines(118, 0)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(&sample).contains("Update the daemon"));
+        sample.chats = Some(vec![]);
+        assert!(text(&sample).contains("No chats running"));
+        sample.chats = Some(vec![activity("build\x1b]2;evil\x07\nnext\u{202e}")]);
+        assert!(!text(&sample).contains(['\x1b', '\x07', '\u{202e}']));
+        assert_eq!(column("abc界", 4).width(), 4);
+        assert_eq!(elapsed(9_000, Some(10_000)), "0m 00s");
+    }
+}

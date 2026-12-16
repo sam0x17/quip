@@ -396,6 +396,17 @@ impl SessionResources {
         &self.trust
     }
 
+    /// At a first send, the draft still owns the folder and launch
+    /// environment. The supervisor verifies both against the destination.
+    pub(crate) async fn check_first_launch(
+        &self,
+        chat: &Arc<EphemeralChat>,
+    ) -> Result<(), ProtocolError> {
+        self.run(&chat.journal, Some(chat), chat.id, Request::CheckLaunch)
+            .await?;
+        Ok(())
+    }
+
     /// Resolve the effective root budget on the connection's resource
     /// worker before the supervisor accepts a prompt. Keep command replay
     /// independent of any later changes to the settings or filesystem.

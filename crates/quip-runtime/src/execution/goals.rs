@@ -1,7 +1,7 @@
 //! Daemon admission and user controls for persistent goal loops.
 
 mod archive;
-mod control;
+pub(super) mod control;
 #[cfg(feature = "bench")]
 pub(crate) use control::apply_at;
 mod evidence;

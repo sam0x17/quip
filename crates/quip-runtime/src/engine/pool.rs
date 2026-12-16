@@ -612,13 +612,28 @@ impl Ledger {
     pub fn activity(&self) -> Activity {
         let mut state = self.lock();
         state.expire(Instant::now());
+        Self::summarize(&state, None)
+    }
+
+    /// Sample slots and counters under one lock. Unlike scheduler activity
+    /// checks a display refresh never expires a row or grants a waiter.
+    pub(in crate::engine) fn snapshot(&self, slots: &mut Vec<(SessionId, usize)>) -> Activity {
+        Self::summarize(&self.lock(), Some(slots))
+    }
+
+    fn summarize(state: &State, mut slots: Option<&mut Vec<(SessionId, usize)>>) -> Activity {
         let mut activity = Activity {
             queued: state.waiting.len(),
             ..Default::default()
         };
         for row in state.rows.values() {
             match row.phase {
-                Phase::Reserved | Phase::PendingStore | Phase::Streaming => activity.in_flight += 1,
+                Phase::Reserved | Phase::PendingStore | Phase::Streaming => {
+                    activity.in_flight += 1;
+                    if let Some(slots) = &mut slots {
+                        slots.push((row.order.request.session, row.slot));
+                    }
+                }
                 Phase::Storing(_) | Phase::Writing => activity.storing += 1,
                 Phase::Draining(_) => activity.draining += 1,
                 Phase::Orphaned => activity.orphaned += 1,

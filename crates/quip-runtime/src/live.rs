@@ -210,6 +210,32 @@ impl LivePreviews {
             .map(|preview| preview.phase)
     }
 
+    /// A status poll needs only the phase and queue state. Skip a contended
+    /// or finished slot without reading text or acknowledging any notices.
+    pub fn activity(&self, run: RunId) -> Option<&'static str> {
+        let state = self.0.try_lock().ok()?;
+        let slot = state.slots.get(&run)?;
+        if slot.completed_at.is_some() {
+            return None;
+        }
+        let preview = slot.preview.as_ref()?;
+        Some(match preview.phase {
+            TurnPhase::WaitingForModel => match preview.wait {
+                Some(TurnWait::Queued { .. }) => "Queued",
+                Some(TurnWait::Model) => "Loading model",
+                Some(TurnWait::Engine) => "Waiting for engine",
+                _ => "Waiting for model",
+            },
+            TurnPhase::WaitingForSettings => "Waiting for settings",
+            TurnPhase::CountingTokens => "Counting tokens",
+            TurnPhase::Generating if preview.prefill.is_some() => "Reading input",
+            TurnPhase::Generating => "Thinking",
+            TurnPhase::Compacting => "Compacting",
+            TurnPhase::ExecutingTool => "Running tool",
+            TurnPhase::Completed | TurnPhase::Paused | TurnPhase::Blocked => return None,
+        })
+    }
+
     /// [`Self::fetch`] without the notices' delivery, for tests that only
     /// read.
     #[cfg(test)]
@@ -296,6 +322,28 @@ mod tests {
             prefill: None,
             wait: None,
         }
+    }
+
+    #[test]
+    fn activity_tracks_the_queue_without_delivering_notices_or_reusing_finished_slots() {
+        let previews = LivePreviews::default();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        };
+        let receipt: NoticeReceipt = Arc::new(|_| panic!("a status poll delivered notices"));
+        let observer = previews.begin_with(lease, Some(receipt));
+        observer.observe(&TurnPreview {
+            phase: TurnPhase::WaitingForModel,
+            wait: Some(TurnWait::Queued { ahead: 1 }),
+            notices: vec!["private notice".into()],
+            ..preview(lease, 1)
+        });
+        assert_eq!(previews.activity(lease.run_id), Some("Queued"));
+        observer.observe(&preview(lease, 2));
+        assert_eq!(previews.activity(lease.run_id), Some("Thinking"));
+        previews.finish(lease);
+        assert_eq!(previews.activity(lease.run_id), None);
     }
 
     /// A preview's notices reach its run's receipt each time a client is

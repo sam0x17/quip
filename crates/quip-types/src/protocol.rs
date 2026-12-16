@@ -52,6 +52,25 @@ pub struct PromptInspection {
     pub token_note: String,
 }
 
+/// A live snapshot includes idle roots for context. It never pages through
+/// the journal or includes chat messages, tool arguments or outputs.
+pub const MAX_ACTIVITY_ROWS: usize = 128;
+
+/// One active chat or its root. An idle root has state "Idle" and no
+/// start time. Older journals may omit the start time of a run as well.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatActivity {
+    pub id: SessionId,
+    pub root_id: SessionId,
+    pub parent_id: Option<SessionId>,
+    pub name: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub state: String,
+    pub started_at: Option<TimestampMs>,
+    pub run_id: Option<RunId>,
+}
+
 /// Active inference settings safe to display in terminal clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayProfile {
@@ -151,6 +170,19 @@ pub struct EngineStatus {
     pub next_gpus: Option<NextGpus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_switch_error: Option<String>,
+    /// Managed requests in this generation, excluding private sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<EngineAssignment>,
+}
+
+/// A route can exist before a request gets a slot. The slot index is
+/// zero-based and is present only for a checked pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineAssignment {
+    pub run: RunId,
+    pub admitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
 }
 
 /// A saved GPU choice still waiting to take effect.
@@ -662,6 +694,16 @@ pub enum ClientAction {
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
+    /// A distinct action so an older daemon cannot accept half a submission.
+    /// On success the command receipt covers creation and the first turn.
+    StartFirstTurn(Box<crate::FirstTurnRequest>),
+    /// Save an empty local draft with its first goal.
+    StartFirstGoal(Box<crate::FirstTurnRequest<GoalRequest>>),
+    /// Save an empty local draft with its first shell command.
+    StartFirstShell(Box<crate::FirstTurnRequest<UserShellRequest>>),
+    /// Cancel a first command even if its launch receipt was lost. Returns
+    /// UserShell(None) when no command was accepted. Never starts work.
+    CancelFirstShell(Box<crate::FirstTurnRequest<UserShellRequest>>),
     /// An ordinary prompt after a refused attempt to steer this exact
     /// goal. The target is an admission check. Replays of a committed
     /// prompt return the existing receipt without testing the goal again.
@@ -729,6 +771,10 @@ pub enum ClientAction {
     KillJob {
         job_id: JobId,
     },
+    /// Up to MAX_ACTIVITY_ROWS rows of live work in saved chats, grouped by root.
+    ListActivity,
+    /// Read the published engine and slot owners without contacting a worker.
+    MonitorEngine,
     ListSessions {
         limit: u32,
     },
@@ -1017,6 +1063,7 @@ pub enum ServerResult {
     PromptInspection(PromptInspection),
     ExpandedPrompt(#[serde(with = "prompt_text::optional")] Option<String>),
     Engine(EngineStatus),
+    Activity(Vec<ChatActivity>),
     UncertainEphemeralEffects(Vec<(RunId, ToolInvocationId)>),
     EphemeralEffectReconciled {
         run_id: RunId,

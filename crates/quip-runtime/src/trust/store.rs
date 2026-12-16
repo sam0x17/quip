@@ -22,7 +22,10 @@
 //! decision at all, and every write is refused until the file is moved aside.
 
 use super::{ProjectScan, ResourceKind, scan::MAX_MANIFEST_ENTRIES};
-use crate::settings::{SettingsError, filesystem::Directory};
+use crate::settings::{
+    SettingsError,
+    filesystem::{Directory, Lock},
+};
 use quip_types::{DefaultProjectTrust, SessionId};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -420,6 +423,42 @@ impl fmt::Debug for TrustStore {
     }
 }
 
+/// A grant prepared on a resource worker. Until the journal checks the
+/// destination is unused, the saved decisions stay unchanged. Keep the writer
+/// lock across publication, the SQLite commit and any rollback.
+pub(super) struct FirstGrant {
+    directory: Directory,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+impl FirstGrant {
+    /// Never wait for another writer inside a journal job. Baseline
+    /// writers can themselves be waiting on the journal.
+    pub(super) fn try_lock(&self) -> quip_store::Result<Lock> {
+        self.directory.try_lock(LOCK).map_err(|error| match error {
+            SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                quip_store::StoreError::Busy(
+                    "Project trust is being saved. Try again shortly.".into(),
+                )
+            }
+            _ => quip_store::StoreError::Invalid("Could not lock project trust.".into()),
+        })
+    }
+
+    pub(super) fn publish(&self) -> Result<(), TrustError> {
+        self.directory
+            .write(FILE, &self.after, || Ok(()))
+            .map_err(io_error)
+    }
+
+    pub(super) fn undo(&self) -> Result<(), TrustError> {
+        self.directory
+            .write(FILE, &self.before, || Ok(()))
+            .map_err(io_error)
+    }
+}
+
 impl TrustStore {
     /// The store of the state directory `state`. Nothing is created until a
     /// write.
@@ -483,6 +522,49 @@ impl TrustStore {
         cache.snapshot.clone()
     }
 
+    /// Carry the draft's exact grant. It keeps its original priority and
+    /// approved entries. Never displace another chat's decision on behalf
+    /// of a submission which may still be refused.
+    pub(super) fn first_grant(
+        &self,
+        id: SessionId,
+        grant: &Grant,
+        reviewed: &Snapshot,
+    ) -> Result<FirstGrant, TrustError> {
+        let directory =
+            Directory::create(&self.directory).map_err(|error| self.directory_error(error))?;
+        let snapshot = self.snapshot();
+        if snapshot.problem.is_some()
+            || snapshot.file != reviewed.file
+            || snapshot.grant(id).is_some()
+        {
+            return Err(TrustError::Conflict);
+        }
+        let mut file = (*snapshot.file).clone();
+        file.revision = self.next_revision(file.revision)?;
+        file.sessions.insert(id, grant.clone());
+        let after = encode(&file);
+        if file.sessions.len() > MAX_GRANTS || after.len() > MAX_STORE_BYTES {
+            return Err(TrustError::StoreFull);
+        }
+        validate(&file).map_err(TrustError::Unsavable)?;
+        file.sessions.remove(&id);
+        file.revision = self.next_revision(file.revision)?;
+        Ok(FirstGrant {
+            directory,
+            before: encode(&file),
+            after,
+        })
+    }
+
+    fn next_revision(&self, previous: u64) -> Result<u64, TrustError> {
+        previous
+            .max(self.lock_cache().high_water)
+            .checked_add(1)
+            .map(|revision| revision.max(now_us()))
+            .ok_or_else(|| TrustError::Io("the store revision is exhausted".into()))
+    }
+
     /// Applies `change` to the file under the store lock and writes it with
     /// the next revision, unless nothing changed. Grants of chats that
     /// `chats` reports missing, or whose folder changed, are removed in the
@@ -516,13 +598,7 @@ impl TrustStore {
             Err(_) => return Err(invalid()),
         };
         let before = file.clone();
-        let seen = self.lock_cache().high_water;
-        let revision = file
-            .revision
-            .max(seen)
-            .checked_add(1)
-            .ok_or_else(|| TrustError::Io("the store revision is exhausted".into()))?
-            .max(now_us());
+        let revision = self.next_revision(file.revision)?;
         let mut change_state = Change {
             file: &mut file,
             revision,

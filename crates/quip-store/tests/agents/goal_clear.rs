@@ -25,6 +25,7 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         Answered,
         CancelledQuestion,
         CompletedQuestion,
+        FailedQuestion,
         CancelledAfterRedirect,
         StagedAfterRedirect,
         StagedQuestion,
@@ -41,6 +42,7 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         Case::Answered,
         Case::CancelledQuestion,
         Case::CompletedQuestion,
+        Case::FailedQuestion,
         Case::CancelledAfterRedirect,
         Case::StagedAfterRedirect,
         Case::StagedQuestion,
@@ -71,6 +73,7 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
                 Case::Answered
                     | Case::CancelledQuestion
                     | Case::CompletedQuestion
+                    | Case::FailedQuestion
                     | Case::CancelledAfterRedirect
             );
         let redirected = matches!(
@@ -82,6 +85,7 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
                 case,
                 Case::CancelledQuestion
                     | Case::CompletedQuestion
+                    | Case::FailedQuestion
                     | Case::StagedQuestion
                     | Case::LegacyQuestion
             );
@@ -171,16 +175,12 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         }
         if answered || staged {
             let child = f.store.get_agent(child.id).unwrap();
-            if case == Case::CompletedQuestion {
-                f.operation(
-                    AgentActor::Controller,
-                    &change(&child, AgentState::Complete),
-                )
-                .unwrap();
-            } else {
-                f.operation(AgentActor::User, &change(&child, AgentState::Cancelled))
-                    .unwrap();
-            }
+            let (actor, state) = match case {
+                Case::CompletedQuestion => (AgentActor::Controller, AgentState::Complete),
+                Case::FailedQuestion => (AgentActor::Controller, AgentState::Failed),
+                _ => (AgentActor::User, AgentState::Cancelled),
+            };
+            f.operation(actor, &change(&child, state)).unwrap();
             let answer = f
                 .store
                 .claim_agent_turn(root, "fixture-qwen", 12)

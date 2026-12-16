@@ -11,15 +11,33 @@ pub(super) async fn finished_child(
     listener: &TcpListener,
     root: SessionId,
 ) -> AgentRecord {
+    reported_child(client, listener, root, AgentState::Complete).await
+}
+
+async fn reported_child(
+    client: &mut Client,
+    listener: &TcpListener,
+    root: SessionId,
+    state: AgentState,
+) -> AgentRecord {
     let child = spawn_research_child(client, root, "Report the fixture value.").await;
     let (mut call, body) = request(listener).await;
     assert!(from_child(&body));
-    say(&mut call, RESULT).await;
+    // An empty final message leaves no report and fails the assignment.
+    say(
+        &mut call,
+        if state == AgentState::Failed {
+            ""
+        } else {
+            RESULT
+        },
+    )
+    .await;
     let (call, woken) = request(listener).await;
     assert!(!from_child(&woken));
     let run = active_run(client, root).await;
     acknowledge(client, call, &run).await;
-    child_at(client, child.id, AgentState::Complete).await
+    child_at(client, child.id, state).await
 }
 
 /// Starts a user turn in the root and pauses it as Esc does, while its model
@@ -561,13 +579,22 @@ async fn a_direct_parent_question_gets_one_prose_answer_and_leaves_the_child_clo
 /// registering a wait. A prose-only response still reaches it once.
 #[tokio::test]
 async fn a_parent_gets_a_completed_childs_prose_without_registering_a_wait() {
+    parent_reply_without_wait(AgentState::Complete).await;
+}
+
+#[tokio::test]
+async fn one_explicit_reply_leaves_the_original_failed_assignment_closed() {
+    parent_reply_without_wait(AgentState::Failed).await;
+}
+
+async fn parent_reply_without_wait(state: AgentState) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let (daemon, mut client) = fixture
         .start_config(Some(concurrent_config(&endpoint)))
         .await;
     let root = fixture.session(&mut client).await;
-    let child = finished_child(&mut client, &listener, root.id).await;
+    let child = reported_child(&mut client, &listener, root.id, state).await;
     let run = start_turn(&mut client, &root).await;
     let (mut call, _) = request(&listener).await;
     let follow = json!({"agent_id": child.id, "question": QUESTION});
@@ -585,8 +612,7 @@ async fn a_parent_gets_a_completed_childs_prose_without_registering_a_wait() {
     let run = active_run(&mut client, root.id).await;
     acknowledge(&mut client, call, &run).await;
     let after = agent(&mut client, child.id).await;
-    assert_eq!(after.state, AgentState::Complete);
-    assert_eq!(after.result, child.result);
+    assert_eq!(after, child);
     quiet(&listener).await;
     daemon.stop().await;
 }

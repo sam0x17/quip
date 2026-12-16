@@ -406,7 +406,7 @@ async fn a_permission_save_keeps_first_and_anonymous_drafts_in_the_editor() {
         if text == "/anon" {
             assert!(matches!(rx.try_recv(), Ok(Action::Anonymous { .. })));
         } else {
-            assert!(matches!(rx.try_recv(), Ok(Action::SaveFirst { .. })));
+            assert!(matches!(rx.try_recv(), Ok(Action::PrepareFirstTurn { .. })));
         }
     }
 }

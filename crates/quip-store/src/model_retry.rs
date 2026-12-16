@@ -35,7 +35,7 @@ impl Store {
         let execution = execute_command(
             &tx,
             self.path.as_deref(),
-            &request,
+            CommandIntent::Ordinary(&request),
             &request_hash(&request)?,
             now,
             None,

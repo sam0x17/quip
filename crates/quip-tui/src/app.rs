@@ -364,7 +364,7 @@ async fn run_client(
             cards = app.picker_watch.next(app.paths.as_ref().expect("running terminal paths")),
                 if app.screen == Screen::Picker && !app.switching && !app.pending
                     && app.picker_rename.is_none() && app.picker_delete.is_none() => {
-                if app.refresh_picker_agents(cards) {
+                if app.refresh_picker_cards(cards) {
                     frames.receive(Cause::Update, dirty);
                     dirty = true;
                 }
@@ -560,6 +560,11 @@ async fn run_client(
             dirty = true;
             frames.resumed();
         }
+    }
+    // The worker checks this before a first submission can commit. Closing
+    // the editor must take effect before preference writes finish.
+    if app.fresh.has_first_turn() {
+        update_rx.close();
     }
     app.hide_terminal_notice();
     if app.anonymous.active() || app.anonymous.lost {
@@ -1628,7 +1633,35 @@ impl App {
     fn update(&mut self, update: Update) {
         match update {
             Update::Fresh { id, .. } => self.fresh.id = Some(id),
-            Update::FirstReady(_) => {} // handled by worker_update with the action channel
+            Update::ConfirmFirstTurn {
+                target,
+                trust,
+                revision,
+                branch,
+                reply,
+            } => self.confirm_first_turn(target, &trust, revision, branch, reply),
+            Update::FirstTurnRefused { target, message } => {
+                if self.fresh.saving(target) {
+                    self.fresh.submitting = false;
+                    self.update(Update::Error {
+                        message,
+                        draft: None,
+                    });
+                }
+            }
+            Update::FirstTurnDeleted { target, message } => {
+                if self.fresh.submitting
+                    && self.fresh.saving(target)
+                    && let Some(draft) = self.session.clone()
+                {
+                    // The daemon accepted this input. Discard the preview
+                    // without returning a prompt or command to the editor.
+                    self.fresh = Default::default();
+                    self.trust = Default::default();
+                    self.submitted_queue_source = None;
+                    self.forget_deleted_chat(&draft, &safe_text(&message));
+                }
+            }
             Update::AnonymousOpened(id) => self.anonymous_opened(id),
             Update::AnonymousLost => {
                 self.input.goal_commands = Default::default();
@@ -1645,7 +1678,11 @@ impl App {
                 summaries,
                 names,
             } => {
+                // The new goal's receipt and notice follow this attach.
+                // Keep a pending Ctrl+C until its exact ID is known.
+                let awaiting_goal = !ephemeral && self.fresh.attaching_goal(session.id);
                 let first = self.bind_first(session.id, ephemeral);
+                let awaiting_action = first && self.fresh.saving(session.id);
                 if !first
                     && (self.ephemeral || ephemeral)
                     && self
@@ -1733,7 +1770,7 @@ impl App {
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
                 self.older = false;
-                self.pending = first;
+                self.pending = awaiting_action || awaiting_goal;
                 self.permissions_attached();
                 if self.anonymous.active() {
                     self.status.clear();
@@ -1742,7 +1779,7 @@ impl App {
                     self.status = "Attached. /quit detaches. /pause pauses active work.".into();
                 }
                 self.show_startup_error();
-                self.switching = first;
+                self.switching = awaiting_action;
                 self.directory_attached();
             }
             Update::History {
@@ -2126,7 +2163,10 @@ impl App {
                 );
             }
             Update::TreeApplied { .. } => {}
-            Update::Shell(record) => self.update_shell(*record),
+            Update::Shell(record) => {
+                self.accept_first_shell(&record.request);
+                self.update_shell(*record);
+            }
             Update::ShellProblem { request, message } => self.shell_problem(request, message),
             Update::Clipboard { message, copied } => {
                 self.pending = false;
@@ -2293,6 +2333,11 @@ impl App {
                 {
                     self.mailbox = summary;
                 }
+            }
+            Update::Error { message, .. } if self.fresh.submitting => {
+                // An unrelated background failure must never release an
+                // unresolved turn for resubmission under a different ID.
+                self.status = safe_text(&message);
             }
             Update::Error { message, draft } => {
                 let draft = self.reject_first().or(draft);
@@ -2725,20 +2770,27 @@ impl App {
             && (self.is_working()
                 || self.compaction.is_some()
                 || self.displayed_goal_id().is_some());
-        // Otherwise `/debug` is handled before every other command, template and prompt,
-        // whatever the chat is doing, and leaves it out of the input history.
-        // A queued prompt may contain a literal shell command or slash command.
-        // Restoring it does not authorize a local action.
+        let text = self.editor.text().to_owned();
+        let input = text.trim_start();
+        let files = self
+            .session
+            .as_ref()
+            .map(|session| self.attachments.selected(session.id, &text))
+            .unwrap_or_default();
+        // A queued message or attachment label can look like a command.
+        // Remember that it was literal even after the file leaves the draft.
         let queued = self.editor.queued.or_else(|| {
-            let input = self.editor.text().trim_start();
-            (follow_up && (input.starts_with('!') || debug::is_command(input)))
+            let attachment =
+                input.starts_with(['/', '!']) && UserPrompt::starts_with_attachment(input, &files);
+            (attachment || (follow_up && (input.starts_with('!') || debug::is_command(input))))
                 .then_some(QueuedText::Literal)
         });
         if queued.is_some() && self.pending {
             self.status = "Waiting for the command receipt. Your draft is preserved.".into();
             return false;
         }
-        if queued.is_none() && !follow_up && debug::is_command(self.editor.text()) {
+        if queued.is_none() && !follow_up && debug::is_command(&text) {
+            self.editor.record_history(&text);
             // Upstream always has a session here. Without a chat, the screen may still name one just
             // deleted, which must not reach the file if it was ephemeral.
             if self.session.is_none() {
@@ -2758,15 +2810,8 @@ impl App {
             return false;
         }
         if self.pending {
-            let input = self.editor.text().trim();
-            if !follow_up
-                && self.session.as_ref().is_none_or(|session| {
-                    !UserPrompt::starts_with_attachment(
-                        input,
-                        &self.attachments.selected(session.id, input),
-                    )
-                })
-            {
+            if !follow_up {
+                let input = text.trim();
                 let mut parts = input.split_whitespace();
                 let verb = parts.next();
                 let local = match verb {
@@ -2782,33 +2827,23 @@ impl App {
                     _ => false,
                 };
                 if local {
-                    let input = input.to_owned();
-                    return self.command(&input, actions);
+                    return self.command(&text, actions);
                 }
             }
-            if let Some(quit) = self.reload_while_pending(actions) {
+            if let Some(quit) = self.reload_while_pending(&text, actions) {
                 return quit;
             }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
         self.refresh_security();
-        let text = self.editor.text().to_owned();
-        if text.trim().is_empty() {
+        if input.is_empty() {
             return false;
         }
-        let files = self
-            .session
-            .as_ref()
-            .map(|session| self.attachments.selected(session.id, &text))
-            .unwrap_or_default();
-        let input = text.trim_start();
-        if queued.is_none()
-            && input.starts_with('/')
-            && !UserPrompt::starts_with_attachment(input, &files)
-        {
+        if queued.is_none() && input.starts_with('/') {
             // Built-ins resolve first, then extension commands, then templates.
             if let Some((extension, command, arguments)) = self.extension_command(input) {
+                self.editor.record_history(&text);
                 return self.run_extension_command(extension, command, arguments, actions);
             }
             // The reference agent sends every `/skill:` command for expansion,
@@ -2821,9 +2856,8 @@ impl App {
                         .iter()
                         .any(|template| template.name == name)
             });
-            // `/debug` is not one of Quip's commands, and it queues as text.
-            if !template && !(follow_up && debug::is_command(input)) {
-                return self.command(input, actions);
+            if !template {
+                return self.command(&text, actions);
             }
         }
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
@@ -2927,19 +2961,23 @@ impl App {
     }
 
     fn command(&mut self, text: &str, actions: &mpsc::Sender<Action>) -> bool {
+        // Record the submitted line before a handler opens a dialog, queues
+        // work, or returns early. Keyboard shortcuts bypass this path.
+        self.editor.record_history(text);
+        let text = text.trim_start();
         let (command, argument) = text
             .split_once(char::is_whitespace)
             .map_or((text, ""), |(a, b)| (a, b.trim()));
         match command {
             "/quit" => return true,
             "/close" if argument.is_empty() => return true,
-            "/close" => return self.command_error(text, "Usage: /close"),
-            "/anon" if !argument.is_empty() => return self.command_error(text, "Usage: /anon"),
+            "/close" => return self.command_error("Usage: /close"),
+            "/anon" if !argument.is_empty() => return self.command_error("Usage: /anon"),
             "/anon" => return self.anonymous_command(actions),
             "/clone" | "/fork" | "/move" | "/delete" | "/mcp" | "/login"
                 if self.anonymous.active() =>
             {
-                return self.command_error(text, anonymous::UNAVAILABLE);
+                return self.command_error(anonymous::UNAVAILABLE);
             }
             "/reload" => {
                 if !self.start_reload(actions) {
@@ -3184,13 +3222,11 @@ impl App {
             }
             "/export" => {
                 let Some(session) = &self.session else {
-                    return self.command_error(text, "Open a chat before exporting it.");
+                    return self.command_error("Open a chat before exporting it.");
                 };
                 if self.ephemeral {
-                    return self.command_error(
-                        text,
-                        "Failed to export session: ephemeral chats are not saved",
-                    );
+                    return self
+                        .command_error("Failed to export session: ephemeral chats are not saved");
                 }
                 // `~` and `file://` expand, and relative paths are written here.
                 let path = path_argument(argument).map(|path| quip_runtime::normalize_path(&path));
@@ -3216,12 +3252,10 @@ impl App {
             }
             "/import" => {
                 let Some(path) = path_argument(argument) else {
-                    return self.command_error(text, "Usage: /import <path.jsonl>");
+                    return self.command_error("Usage: /import <path.jsonl>");
                 };
                 if self.ephemeral && self.fresh.id.is_none() {
-                    return self.command_error(
-                        text,
-                        "Failed to import session: start Quip without --ephemeral to import a saved chat",
+                    return self.command_error("Failed to import session: start Quip without --ephemeral to import a saved chat",
                     );
                 }
                 self.confirm_import(path);
@@ -3271,39 +3305,17 @@ impl App {
                 return false;
             }
         }
-        if remember_command(command, argument) {
-            self.editor.record_history(text);
-        }
         self.editor.take();
         false
     }
 
     /// The upstream `showError` for a command it refuses: a red line in the
     /// transcript, and the editor clears.
-    fn command_error(&mut self, text: &str, message: &str) -> bool {
+    fn command_error(&mut self, message: &str) -> bool {
         self.status.clear();
         self.transcript.add_error(format!("Error: {message}"));
-        self.editor.record_history(text);
         self.editor.take();
         false
-    }
-}
-
-/// The reference agent handles its editor commands before recording input.
-/// Keep extension calls (including /mcp) and Quip's own commands in history.
-/// A command error that clears the draft records it separately for correction.
-fn remember_command(command: &str, argument: &str) -> bool {
-    match command {
-        "/model" => {
-            argument == "install"
-                || argument.starts_with("install ")
-                || argument.split_whitespace().next() == Some("remove")
-        }
-        "/thinking" | "/export" | "/import" | "/bug" | "/name" | "/login" | "/compact" => false,
-        "/settings" | "/scoped-models" | "/share" | "/copy" | "/session" | "/changelog"
-        | "/hotkeys" | "/fork" | "/clone" | "/tree" | "/trust" | "/logout" | "/new" | "/reload"
-        | "/resume" => !argument.is_empty(),
-        _ => true,
     }
 }
 
@@ -5287,6 +5299,16 @@ mod tests {
         assert!(attachments == vec![file]);
 
         app.update(Update::Accepted);
+        // History remembers text, never the file bytes or permission to run /new.
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "/new");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit { text, attachments, from_queue: Some(QueuedText::Literal), .. })
+                if text == "/new" && attachments.is_empty()
+        ));
+        app.update(Update::Accepted);
         app.editor.set_text("/new").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(matches!(
@@ -5429,7 +5451,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_after_name_resume_and_settings_recalls_the_prompt() {
+    async fn up_recalls_name_resume_and_settings_before_the_prompt() {
         let mut app = attached();
         app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
         app.settings_source = Some(settings::test_source());
@@ -5487,9 +5509,18 @@ mod tests {
         assert!(app.settings.is_some());
         app.key(escape, &tx);
         assert!(app.settings.is_none() && app.editor.is_empty());
-        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
-        assert_eq!(app.editor.text(), prompt);
+        for expected in ["/settings", "/resume ", "/name Notes", prompt] {
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), expected);
+            assert!(app.settings.is_none() && app.editor.queued.is_none());
+        }
+        for expected in ["/name Notes", "/resume ", "/settings"] {
+            app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), expected);
+        }
         assert!(rx.try_recv().is_err());
+        app.key(enter, &tx);
+        assert!(app.settings.is_some() && app.editor.is_empty());
     }
 
     #[test]
@@ -5507,10 +5538,34 @@ mod tests {
         app.editor.set_text(&direct).unwrap();
         app.command(&direct, &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
-        for expected in [direct.as_str(), "/import", "/mcp reconnect notes"] {
+        for expected in [
+            direct.as_str(),
+            "/import saved.jsonl",
+            "/import",
+            "/mcp reconnect notes",
+        ] {
             app.editor.history_previous();
             assert_eq!(app.editor.text(), expected);
         }
+    }
+
+    #[test]
+    fn command_history_preserves_the_line_even_on_early_return() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        app.editor.set_text("  /name  ").unwrap();
+        app.key(enter, &tx);
+        assert!(app.editor.is_empty());
+        app.editor.set_text("/not-a-command").unwrap();
+        app.key(enter, &tx);
+        assert_eq!(app.editor.text(), "/not-a-command");
+        app.editor.clear();
+        for expected in ["/not-a-command", "  /name  "] {
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), expected);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -5524,6 +5579,10 @@ mod tests {
         app.key(enter, &tx);
         assert!(app.editor.is_empty());
         app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "/hotkeys");
+        assert!(app.editor.queued.is_none());
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
         app.key(enter, &tx);
         assert!(matches!(
             rx.try_recv(),

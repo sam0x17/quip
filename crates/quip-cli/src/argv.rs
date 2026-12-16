@@ -807,7 +807,10 @@ mod tests {
         ));
         assert_eq!(refused, [unknown("--foo"), missing("-t")]);
         let (arguments, refused) = lenient(&["status", "--foo"]).unwrap();
-        assert!(matches!(arguments.command, Some(crate::Action::Status)));
+        assert!(matches!(
+            arguments.command,
+            Some(crate::Action::Status { json: false })
+        ));
         assert_eq!(refused, [unknown("--foo")]);
         let (_, refused) = lenient(&["--model", "a"]).unwrap();
         assert!(refused.is_empty());

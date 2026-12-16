@@ -1,5 +1,27 @@
 use super::*;
 
+/// The model selected now, including the level for its current route.
+/// Older agents may have only the model recorded at spawn. Keep the live
+/// panel's display bound separate from the full ID returned by agent_list.
+macro_rules! model_fields {
+    ($width:literal) => {
+        concat!(
+            "'model', substr(coalesce(json_extract(p.record, '$.model'),
+                                      json_extract(a.record, '$.model'), ''), 1, ",
+            $width,
+            "),
+             'effort', substr(CASE json_extract(p.record, '$.agent_route.kind')
+                 WHEN 'external' THEN json_extract(p.record, '$.effort')
+                 WHEN 'local' THEN json_extract(p.record, '$.thinking')
+                 ELSE coalesce(json_extract(p.record, '$.effort'),
+                               json_extract(p.record, '$.thinking'))
+             END, 1, 32)"
+        )
+    };
+}
+
+pub(crate) use model_fields;
+
 impl Store {
     /// A selected model cannot be removed while a chat is using it,
     /// including queued requests and work between two inference calls.
@@ -35,7 +57,7 @@ impl Store {
     pub fn set_chat_model_preferences(
         &mut self,
         id: SessionId,
-        mut preferences: ChatModelPreferences,
+        preferences: ChatModelPreferences,
         now: TimestampMs,
     ) -> Result<ChatModelPreferences> {
         let tx = self
@@ -52,20 +74,33 @@ impl Store {
         if previous == preferences {
             return Ok(previous);
         }
-        schema::activate_chat_models(&tx, self.path.as_deref())?;
-        preferences.revision = increment(previous.revision)?;
-        write(&tx, id, &preferences)?;
-        emit(
-            &tx,
-            id,
-            Event::ChatModelsChanged {
-                preferences: preferences.clone(),
-            },
-            now,
-        )?;
+        let saved = save(&tx, self.path.as_deref(), id, preferences, now)?;
         crate::txn::commit(tx, "chat_models.set", self.path.as_deref())?;
-        Ok(preferences)
+        Ok(saved)
     }
+}
+
+/// Save an acknowledged change after checking the previous revision or
+/// creating a chat at revision zero.
+pub(super) fn save(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
+    id: SessionId,
+    mut preferences: ChatModelPreferences,
+    now: TimestampMs,
+) -> Result<ChatModelPreferences> {
+    schema::activate_chat_models(tx, path)?;
+    preferences.revision = increment(preferences.revision)?;
+    write(tx, id, &preferences)?;
+    emit(
+        tx,
+        id,
+        Event::ChatModelsChanged {
+            preferences: preferences.clone(),
+        },
+        now,
+    )?;
+    Ok(preferences)
 }
 
 pub(super) fn copy(c: &Connection, source: SessionId, target: SessionId) -> Result<()> {

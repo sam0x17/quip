@@ -155,6 +155,23 @@ fn begin(session: SessionId, branch: BranchId) -> (CommandRequest, RunLease) {
 }
 
 #[test]
+fn activity_shows_one_row_for_an_active_goal_and_its_running_attempt() {
+    let mut fixture = Fixture::new();
+    let goal = fixture.create_goal(GoalSlot::Active, 17);
+    fixture.create_goal(GoalSlot::Queued, 18);
+    let rows = fixture.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, fixture.session);
+    assert_eq!(rows[0].state, "Goal");
+    assert_eq!(rows[0].started_at, Some(17));
+    let attempt = fixture.claim(goal, 19);
+    let rows = fixture.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run_id, Some(attempt.lease.run_id));
+    assert_eq!(rows[0].started_at, Some(19));
+}
+
+#[test]
 fn goal_receipts_replay_without_reexecuting_and_large_state_stays_out_of_events() {
     let mut fixture = Fixture::new();
     let goal = GoalId::new();

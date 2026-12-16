@@ -694,6 +694,7 @@ impl EngineController {
                 gpus: Vec::new(),
                 next_gpus: None,
                 gpu_switch_error: None,
+                assignments: Vec::new(),
                 gpu_wait: None,
                 probe: None,
             },

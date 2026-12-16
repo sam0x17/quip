@@ -5,6 +5,8 @@ use quip_store::{
 use quip_types::*;
 use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::PathBuf};
 
+#[path = "agents/activity.rs"]
+mod activity;
 #[path = "agents/answers.rs"]
 mod answers;
 #[path = "agents/child_model.rs"]
@@ -3581,12 +3583,11 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
     );
 }
 
-/// The parent agent an asker asked fails. A finished agent still answers in
-/// a one-turn answer run, so the question stays open; but the turn that
-/// failed never read it, so mail starts no turn for the parent until another
-/// turn starts. Once the parent is reopened, the asker keeps waiting.
+/// Failure ends the outstanding question. The descendant cannot start
+/// under a terminal parent, but it learns that the wait ended once the
+/// parent has a new assignment.
 #[test]
-fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() {
+fn an_asker_under_a_failed_parent_does_not_revive_an_old_question() {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let middle = fixture.spawn(root);
@@ -3622,21 +3623,25 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
         .unwrap()
         .unwrap()
         .run;
-    fixture
-        .operation(
-            AgentActor::Session {
-                id: grandchild.id,
-                lease: asker_run.lease(),
-            },
-            &send(
-                grandchild.id,
-                middle.id,
-                MailKind::Question,
-                None,
-                "Which fixture?",
-            ),
-        )
-        .unwrap();
+    let question = accepted(
+        fixture
+            .operation(
+                AgentActor::Session {
+                    id: grandchild.id,
+                    lease: asker_run.lease(),
+                },
+                &send(
+                    grandchild.id,
+                    middle.id,
+                    MailKind::Question,
+                    None,
+                    "Which fixture?",
+                ),
+            )
+            .unwrap(),
+    )
+    .context
+    .id;
     await_answer(&mut fixture, grandchild.id, &asker_run);
     // The middle agent's next turn fails.
     let failed_run = fixture
@@ -3655,7 +3660,7 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
         .unwrap();
     fixture.store.settle_agent_turn(failed_run.id, 3).unwrap();
 
-    assert!(fixture.store.agent_awaits_answer(grandchild.id).unwrap());
+    assert!(!fixture.store.agent_awaits_answer(grandchild.id).unwrap());
     assert!(
         fixture
             .store
@@ -3701,7 +3706,7 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
                 middle.id,
                 MailKind::Redirect,
                 None,
-                "Try again and answer your child.",
+                "Try the new fixture.",
             ),
         )
         .unwrap();
@@ -3709,8 +3714,20 @@ fn an_asker_under_a_failed_parent_keeps_its_question_until_the_parent_reopens() 
         fixture.store.get_agent(middle.id).unwrap().state,
         AgentState::Pending
     );
-    assert!(fixture.store.agent_awaits_answer(grandchild.id).unwrap());
-    assert!(!candidates(&fixture).contains(&grandchild.id));
+    assert!(!fixture.store.agent_awaits_answer(grandchild.id).unwrap());
+    fixture.reopen();
+    assert!(candidates(&fixture).contains(&grandchild.id));
+    let continued = fixture
+        .store
+        .claim_agent_turn(grandchild.id, "fixture-qwen", 10)
+        .unwrap()
+        .expect("the old wait ended");
+    assert_eq!(
+        continued.trigger,
+        quip_store::AgentTurnTrigger::AnswerWaitEnded {
+            questions: vec![question],
+        }
+    );
 }
 
 #[test]

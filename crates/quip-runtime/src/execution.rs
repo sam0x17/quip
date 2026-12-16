@@ -6,6 +6,7 @@ mod chat_models;
 pub(crate) mod environment;
 mod extension_commands;
 pub(crate) mod external;
+pub(crate) mod first_turn;
 pub(crate) mod goals;
 mod jobs;
 mod mcp_controls;
@@ -368,6 +369,7 @@ pub(crate) struct Control {
     pub launch: Arc<LaunchResources>,
     pub reply: oneshot::Sender<std::result::Result<ServerResult, ProtocolError>>,
     pub ephemeral: Option<Arc<EphemeralChat>>,
+    pub first: Option<first_turn::Preparation>,
     pub _activity: Option<crate::lifecycle::Activity>,
     /// The traced request this answers (performance trace).
     pub caller: crate::perf_trace::daemon::Caller,
@@ -449,6 +451,7 @@ pub(crate) struct Supervisor {
     builtin_skills: BuiltinSkills,
     config: ExecutionConfig,
     journal: JournalHandle,
+    pub(crate) ephemeral_chats: crate::ephemeral::EphemeralChats,
     environments: EnvironmentStore,
     tools: Arc<NativeTools>,
     blobs: Arc<BlobStore>,
@@ -618,6 +621,7 @@ impl Supervisor {
             tool_signal,
             config,
             journal,
+            ephemeral_chats: Default::default(),
             active: HashMap::new(),
             goal_wake_at: None,
             agent_wake_at: None,
@@ -981,12 +985,23 @@ impl Supervisor {
         Ok(())
     }
 
-    pub async fn handle(&mut self, control: Control) {
+    pub async fn handle(&mut self, control: Control) -> Result<()> {
+        if control
+            .ephemeral
+            .as_ref()
+            .is_some_and(|chat| chat.promoted())
+        {
+            let _ = control.reply.send(Err(protocol(
+                ErrorCode::Conflict,
+                "This draft has already been saved.",
+            )));
+            return Ok(());
+        }
         let Some(control) = self.mcp_control(control).await else {
-            return;
+            return Ok(());
         };
         let Some(control) = self.extension_control(control).await else {
-            return;
+            return Ok(());
         };
         let response = match control.action {
             ClientAction::GetMcpStatus => self
@@ -1022,7 +1037,7 @@ impl Supervisor {
                     tokio::spawn(async move {
                         let _ = reply.send(Ok(check.await));
                     });
-                    return;
+                    return Ok(());
                 }
                 Err(error) => Err(error),
             },
@@ -1034,6 +1049,30 @@ impl Supervisor {
                     control.launch,
                 )
                 .await
+            }
+            ClientAction::StartFirstTurn(request) if control.ephemeral.is_none() => {
+                match Box::pin(self.start_first(request, control.launch, control.first)).await {
+                    Ok(result) => Ok(result),
+                    Err(RuntimeError::Remote(error)) => Err(error),
+                    Err(error) => return Err(error),
+                }
+            }
+            ClientAction::StartFirstGoal(request) if control.ephemeral.is_none() => {
+                match Box::pin(self.start_first(request, control.launch, control.first)).await {
+                    Ok(result) => Ok(result),
+                    Err(RuntimeError::Remote(error)) => Err(error),
+                    Err(error) => return Err(error),
+                }
+            }
+            ClientAction::CancelFirstShell(request) if control.ephemeral.is_none() => {
+                Box::pin(self.cancel_first_shell(request, control.launch)).await
+            }
+            ClientAction::StartFirstShell(request) if control.ephemeral.is_none() => {
+                match Box::pin(self.start_first(request, control.launch, control.first)).await {
+                    Ok(result) => Ok(result),
+                    Err(RuntimeError::Remote(error)) => Err(error),
+                    Err(error) => return Err(error),
+                }
             }
             ClientAction::StartTurn(request) => {
                 self.start(
@@ -1096,6 +1135,7 @@ impl Supervisor {
         };
         // Client disconnect does not cancel the accepted run.
         let _ = control.reply.send(response);
+        Ok(())
     }
 
     /// Delete (archive) a chat only while nothing in its family executes.
@@ -1180,6 +1220,19 @@ impl Supervisor {
         Ok(ServerResult::Command(Box::new(outcome)))
     }
 
+    fn check_turn_capacity(&self) -> std::result::Result<(), ProtocolError> {
+        if self.at_active_work_limit() {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "active-run limit reached; retry the same command ID",
+            ));
+        }
+        if let Some(hold) = self.probe_hold() {
+            return Err(protocol(ErrorCode::Busy, hold));
+        }
+        Ok(())
+    }
+
     async fn start(
         &mut self,
         request: CommandRequest,
@@ -1237,15 +1290,7 @@ impl Supervisor {
                 "a retired ephemeral run already recorded external effects",
             ));
         }
-        if self.at_active_work_limit() {
-            return Err(protocol(
-                ErrorCode::Busy,
-                "active-run limit reached; retry the same command ID",
-            ));
-        }
-        if let Some(hold) = self.probe_hold() {
-            return Err(protocol(ErrorCode::Busy, hold));
-        }
+        self.check_turn_capacity()?;
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)
         {
@@ -1472,6 +1517,16 @@ impl Supervisor {
         ephemeral: Option<Arc<EphemeralChat>>,
         launch: Arc<LaunchResources>,
     ) -> std::result::Result<PreparedExecution, ProtocolError> {
+        self.prepare_bound_execution(session, ephemeral, launch, None)
+    }
+
+    fn prepare_bound_execution(
+        &self,
+        session: Session,
+        ephemeral: Option<Arc<EphemeralChat>>,
+        launch: Arc<LaunchResources>,
+        draft: Option<&EphemeralChat>,
+    ) -> std::result::Result<PreparedExecution, ProtocolError> {
         // A chat runs with its own snapshot or not at all: the daemon's
         // environment is never used in its place.
         let (environment, blobs) = match &ephemeral {
@@ -1488,6 +1543,12 @@ impl Supervisor {
                 )
             }
         };
+        if draft.is_some_and(|chat| chat.environment != environment) {
+            return Err(protocol(
+                ErrorCode::Conflict,
+                "The launch environment changed. Review the draft before sending.",
+            ));
+        }
         let mut turn = self.turn_settings();
         if session.parent_id.is_none() {
             turn.launch = launch;

@@ -152,7 +152,11 @@ impl App {
             return false;
         }
         let interrupt = self.keymap.matches(AppInterrupt, &key);
+        // A first submission can wait for a daemon receipt. Keep local
+        // /close available, while the pending guard blocks a second send.
+        let first_turn = self.fresh.has_first_turn();
         if self.switching
+            && !first_turn
             && !(clear
                 || interrupt
                 || (self.editor.is_empty() && self.keymap.matches(AppExit, &key)))
@@ -311,7 +315,11 @@ impl App {
                 AppSuspend | TuiAltScreenSearch => false,
                 _ if self.restoring_inputs => action == AppClear,
                 AppExit => self.editor.is_empty(),
-                _ if self.switching => matches!(action, AppInterrupt | AppClear),
+                _ if self.switching => {
+                    matches!(action, AppInterrupt | AppClear)
+                        || (first_turn
+                            && matches!(action, TuiInputSubmit | TuiEditorDeleteCharBackward))
+                }
                 AppAgentsFocus => self.can_focus_agents(),
                 AppEditQueued => {
                     !menu_active && self.editor.is_empty() && self.last_queued_id().is_some()

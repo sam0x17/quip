@@ -39,21 +39,11 @@ pub(super) fn follow_up(
         AgentCommand::FollowUp {
             mail: Some(mail), ..
         } => mail,
-        AgentCommand::SendMail(mail) => mail,
+        AgentCommand::SendMail(mail) if mail.kind == MailKind::Redirect => mail,
+        // Ordinary mail cannot reopen a finished assignment.
         _ => return Ok(None),
     };
-    let child = find_agent(tx, mail.to)?;
-    if matches!(request.command, AgentCommand::SendMail(_)) && mail.kind != MailKind::Redirect {
-        // Ordinary mail to a failed child can independently start a paid
-        // answer. Mail back to a parent still belongs to the existing job.
-        if !child
-            .as_ref()
-            .is_some_and(|child| child.parent_id == id && child.state == AgentState::Failed)
-        {
-            return Ok(None);
-        }
-    }
-    let child = child.ok_or_else(|| missing_agent(mail.to))?;
+    let child = find_agent(tx, mail.to)?.ok_or_else(|| missing_agent(mail.to))?;
     if child.parent_id != id || mail.from != id {
         return Err(StoreError::Invalid(
             "Expected a direct child of this chat".into(),
@@ -62,7 +52,7 @@ pub(super) fn follow_up(
     if child.state == AgentState::Cancelled
         || (matches!(request.command, AgentCommand::FollowUp { .. })
             && mail.kind == MailKind::Question
-            && child.state != AgentState::Complete)
+            && !matches!(child.state, AgentState::Complete | AgentState::Failed))
     {
         // The command reports the existing, more specific refusal.
         return Ok(None);

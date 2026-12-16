@@ -152,16 +152,6 @@ impl EngineRoutes {
             .is_some_and(|generation| generation.temporary)
     }
 
-    // Include unassigned requests in status. A profile change must
-    // never wait for its own queue to drain.
-    pub(super) fn requested_activity(&self) -> (u64, u64) {
-        let (active, queued) = self.local_activity();
-        (
-            active,
-            queued.saturating_add(self.windows.waiters.load(Ordering::Relaxed)),
-        )
-    }
-
     /// A non-forced stop must refuse pending work before it interrupts a
     /// swap or tells a probe to leave production inhibited. The later
     /// controller check alone cannot restore a withdrawn route.

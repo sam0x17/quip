@@ -302,12 +302,19 @@ impl App {
 
     pub(super) fn goal_commands_need_tick(&self) -> bool {
         let queue = &self.input.goal_commands;
-        queue.waiting_for_space || (queue.waiting_for_settings && !self.chat_settings_pending())
+        queue.waiting_for_space
+            || (queue.waiting_for_settings && !self.chat_settings_pending())
+            || (!self.pending
+                && !self.switching
+                && matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..))))
     }
 
     pub(super) fn retry_goal_commands(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if !self.goal_commands_need_tick() || (actions.capacity() == 0 && !actions.is_closed()) {
             return false;
+        }
+        if matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..))) {
+            self.follow_pause(actions);
         }
         self.follow_goal_commands(actions);
         true
@@ -316,7 +323,11 @@ impl App {
     pub(super) fn follow_goal_commands(&mut self, actions: &mpsc::Sender<Action>) {
         self.input.goal_commands.waiting_for_space = false;
         self.input.goal_commands.waiting_for_settings = false;
-        if self.pending || self.switching || self.input.closing {
+        if self.pending
+            || self.switching
+            || self.input.closing
+            || matches!(self.input.goal_pause, Some(GoalPause::AfterReceipt(..)))
+        {
             return;
         }
         while let Some(index) = self
@@ -490,6 +501,29 @@ mod tests {
             app.queued_goal_previews().next(),
             Some(("/goal edit revise", true))
         );
+    }
+
+    #[test]
+    fn history_of_goal_controls_queued_while_thinking_does_not_requeue_them() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(8);
+        generating(&mut app, &tx);
+        app.pending = true;
+        let controls = ["/goal pause", "/goal resume", "/goal clear"];
+        for text in controls {
+            app.editor.set_text(text).unwrap();
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(app.editor.is_empty());
+        }
+        let queued = app.queued_goal_previews().count();
+        assert_eq!(queued, 4);
+        for expected in controls.into_iter().rev().chain(["/goal edit revise"]) {
+            app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+            assert_eq!(app.editor.text(), expected);
+            assert!(app.editor.queued.is_none());
+        }
+        assert_eq!(app.queued_goal_previews().count(), queued);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

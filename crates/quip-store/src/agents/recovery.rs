@@ -11,7 +11,7 @@ const RECOVERED_DETAILS_BYTES: usize = 32 * 1024;
 const NOT_APPLIED: &str =
     "Not applied: Quip stopped before this call committed. Repeat it if it is still needed.";
 
-/// An older daemon could start an answer on a completed child for an
+/// An older daemon could start an answer on a finished child for an
 /// ordinary update. Its interrupted claim would bypass the current wake
 /// rules. Retire only a fresh answer for that single unread update. An
 /// assistant message, even a partial one, increments the request counter
@@ -43,7 +43,7 @@ pub(crate) fn retire_update_answer(
            AND json_extract(t.wake, '$.epoch')=1 AND json_extract(t.wake, '$.requests')=0
            AND json_extract(t.wake, '$.resumed') IS NULL
            AND coalesce(json_extract(t.wake, '$.busy'),0)=0
-           AND child.state='complete' AND child.branch_id=?3 AND s.active_branch=?3 AND s.archived=0
+           AND child.state IN ('complete','failed') AND child.branch_id=?3 AND s.active_branch=?3 AND s.archived=0
            AND json_extract(t.cause, '$.kind')='mailbox'
            AND json_extract(t.cause, '$.sequence')=m.sequence
            AND m.recipient=child.id AND m.sender=child.parent_id AND m.reply_to IS NULL
@@ -58,7 +58,7 @@ pub(crate) fn retire_update_answer(
                       AND done.sequence<a.first_event
                       AND json_extract(done.event, '$.type')='agent_changed'
                       AND json_extract(done.event, '$.data.id')=child.id
-                      AND json_extract(done.event, '$.data.state')='complete'))",
+                      AND json_extract(done.event, '$.data.state')=child.state))",
         params![
             run.id.to_string(),
             run.session_id.to_string(),
@@ -75,7 +75,7 @@ pub(crate) fn retire_update_answer(
         c,
         run,
         RunState::Cancelled,
-        Some("Update to a completed assignment required no reply".into()),
+        Some("Update to a finished assignment required no reply".into()),
         now,
     )?;
     turns::settle_cancelled(c, run.id, now)?;

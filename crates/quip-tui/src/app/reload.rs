@@ -292,9 +292,13 @@ impl App {
     /// refusals need no receipt, so they answer at once and clear the editor;
     /// any other `/reload` waits for the receipt with the draft kept, as other
     /// input does, which `None` says.
-    pub(super) fn reload_while_pending(&mut self, actions: &mpsc::Sender<Action>) -> Option<bool> {
-        (self.editor.text().trim() == "/reload" && self.reload_refusal().is_some())
-            .then(|| self.command("/reload", actions))
+    pub(super) fn reload_while_pending(
+        &mut self,
+        text: &str,
+        actions: &mpsc::Sender<Action>,
+    ) -> Option<bool> {
+        (text.trim() == "/reload" && self.reload_refusal().is_some())
+            .then(|| self.command(text, actions))
     }
 
     /// The reference agent's refusal while compaction runs, manual or

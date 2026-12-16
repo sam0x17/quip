@@ -4,6 +4,7 @@
 //! audit events, and successful command receipts share a SQLite transaction.
 //! Callers publish wake notifications only after `execute` returns successfully.
 
+mod activity;
 mod agents;
 mod archive;
 mod blobs;
@@ -18,6 +19,7 @@ mod edit_recovery;
 mod environment_binding;
 mod ephemeral;
 mod error;
+mod first_turn;
 mod foreign_import;
 mod goals;
 mod input_queue;
@@ -38,9 +40,9 @@ mod user_shell;
 pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{
-    AgentActor, AgentExecution, AgentPolicy, BindingProblem, ChildFollowUp, ChildModelSelection,
-    ContextGrantTable, FinalReply, InboxQuery, JobEnding, JobLimits, MailView, NewJob, RunFence,
-    external_mail_id, external_reply_node_id,
+    AgentActor, AgentExecution, AgentListEntry, AgentPolicy, BindingProblem, ChildFollowUp,
+    ChildModelSelection, ContextGrantTable, FinalReply, InboxQuery, JobEnding, JobLimits, MailView,
+    NewJob, RunFence, external_mail_id, external_reply_node_id,
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
@@ -115,6 +117,23 @@ pub enum CommandDisposition {
 pub struct CommandExecution {
     pub outcome: CommandOutcome,
     pub disposition: CommandDisposition,
+}
+
+/// Setup and guards run only for a fresh command, inside its event range.
+#[derive(Clone, Copy)]
+enum CommandIntent<'a> {
+    Ordinary(&'a CommandRequest),
+    HeldTurn(&'a CommandRequest, GoalTarget),
+    FirstTurn(&'a FirstTurnRequest),
+}
+
+impl<'a> CommandIntent<'a> {
+    fn request(self) -> &'a CommandRequest {
+        match self {
+            Self::Ordinary(request) | Self::HeldTurn(request, _) => request,
+            Self::FirstTurn(first) => &first.turn,
+        }
+    }
 }
 
 impl Store {
@@ -251,7 +270,7 @@ impl Store {
         request: &CommandRequest,
         now: TimestampMs,
     ) -> Result<CommandExecution> {
-        self.execute_guarded(request, now, None)
+        self.execute_guarded(CommandIntent::Ordinary(request), now)
     }
 
     /// A steering refusal is only valid while the same goal is still
@@ -262,28 +281,26 @@ impl Store {
         now: TimestampMs,
         target: GoalTarget,
     ) -> Result<CommandExecution> {
-        self.execute_guarded(request, now, Some(target))
+        self.execute_guarded(CommandIntent::HeldTurn(request, target), now)
     }
 
     fn execute_guarded(
         &mut self,
-        request: &CommandRequest,
+        intent: CommandIntent<'_>,
         now: TimestampMs,
-        held: Option<GoalTarget>,
     ) -> Result<CommandExecution> {
-        let hash = request_hash(request)?;
+        let request = intent.request();
+        let (hash, kind) = match intent {
+            CommandIntent::FirstTurn(first) => (first_turn::request_hash(first)?, "first_turn"),
+            _ => (request_hash(request)?, request.command.name()),
+        };
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(target) = held
-            && command_receipt(&tx, request.id, &hash)?.is_none()
-        {
-            input_queue::check_held_turn(&tx, target, &request.command)?;
-        }
         let execution = execute_command(
             &tx,
             self.path.as_deref(),
-            request,
+            intent,
             &hash,
             now,
             self.process_exited.as_deref(),
@@ -297,7 +314,7 @@ impl Store {
         {
             schema::activate_goal_inputs(&tx, self.path.as_deref())?;
         }
-        crate::txn::commit(tx, request.command.name(), self.path.as_deref())?;
+        crate::txn::commit(tx, kind, self.path.as_deref())?;
         Ok(execution)
     }
 
@@ -977,12 +994,13 @@ fn record_size_within<T: Serialize + ?Sized>(value: &T, limit: usize) -> Result<
 fn execute_command(
     connection: &rusqlite::Transaction<'_>,
     path: Option<&Path>,
-    request: &CommandRequest,
+    intent: CommandIntent<'_>,
     hash: &str,
     now: TimestampMs,
     process_exited: Option<&ExitCheck>,
     queue_blobs: Option<&BlobStore>,
 ) -> Result<CommandExecution> {
+    let request = intent.request();
     if let Some(outcome) = command_receipt(connection, request.id, hash)? {
         return Ok(CommandExecution {
             outcome: input_queue::bodies::restore_outcome(outcome, queue_blobs)?,
@@ -991,6 +1009,20 @@ fn execute_command(
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
+    let settings = match intent {
+        CommandIntent::Ordinary(_) => None,
+        CommandIntent::HeldTurn(_, target) => {
+            input_queue::check_held_turn(connection, target, &request.command)?;
+            None
+        }
+        CommandIntent::FirstTurn(first) => Some(first_turn::initialize(
+            connection,
+            path,
+            first,
+            now,
+            queue_blobs,
+        )?),
+    };
     input_queue::bodies::validate_command(connection, &request.command, queue_blobs)?;
     let result = commands::apply_request(
         connection,
@@ -1000,6 +1032,9 @@ fn execute_command(
         process_exited,
         request.step_ms,
     )?;
+    if let Some(settings) = settings {
+        settings.save(connection, path, now)?;
+    }
     let after = last_sequence(connection)?;
     if after < before
         || (after == before

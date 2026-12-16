@@ -135,8 +135,7 @@ impl App {
             arguments: arguments.to_owned(),
         };
         if self.send(actions, Action::RunExtensionCommand(request)) {
-            let text = self.editor.take();
-            self.editor.record_history(&text);
+            self.editor.take();
             self.scroll.scroll_to_end();
             self.status = status;
             self.extension_running = Some(command.to_owned());

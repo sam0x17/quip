@@ -89,6 +89,58 @@ async fn closed(stream: &mut TcpStream) {
 }
 
 #[tokio::test]
+async fn activity_shows_a_live_run_without_preview_text_or_journal_writes() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let (mut stream, _) = request(&listener).await;
+    chunked(
+        &mut stream,
+        &delta(json!({"content":"private reply"}), Value::Null),
+    )
+    .await;
+    preview_matching(&mut client, run.id, None, |p| p.text == "private reply").await;
+    let before = last_event(&mut client).await;
+    let ServerResult::Activity(rows) = ask(&mut client, ClientAction::ListActivity).await else {
+        panic!("expected live activity");
+    };
+    assert_eq!(last_event(&mut client).await, before);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, session.id);
+    assert_eq!(rows[0].run_id, Some(run.id));
+    assert_eq!(rows[0].state, "Thinking");
+    assert_eq!(rows[0].started_at, run.attempt_started_at);
+    assert!(!rows[0].model.is_empty());
+    assert!(
+        !serde_json::to_string(&rows)
+            .unwrap()
+            .contains("private reply")
+    );
+    chunk(
+        &mut stream,
+        &(delta(json!({"content":"."}), json!("stop")) + "data: [DONE]\n\n"),
+    )
+    .await;
+    bounded(stream.write_all(b"0\r\n\r\n")).await.unwrap();
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    assert!(matches!(ask(&mut client, ClientAction::ListActivity).await,
+                     ServerResult::Activity(rows) if rows.is_empty()));
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn steering_a_live_generation_closes_its_stream_and_reuses_its_lease() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();

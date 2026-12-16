@@ -418,6 +418,7 @@ impl EngineRoutes {
                 blocked: None,
             }),
             gpu_switch_error: None,
+            assignments: Vec::new(),
         })
     }
 

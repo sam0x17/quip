@@ -1,9 +1,79 @@
 //! Recover shell receipts by inspecting the original command ID after a lost response.
 use super::*;
 
+use tokio_util::task::AbortOnDropHandle;
+
+/// A running receipt can precede a long or failed bind, even a trust
+/// question. Keep the unbound receipt socket available for Escape until
+/// the shell poller owns the exact accepted request.
+pub(super) struct FirstShell {
+    pub(super) record: Box<UserShellRecord>,
+    cancel: CancellationToken,
+    watch: Option<AbortOnDropHandle<Box<UserShellRecord>>>,
+}
+
+impl FirstShell {
+    pub(super) fn settled(record: Box<UserShellRecord>) -> Self {
+        Self {
+            record,
+            cancel: CancellationToken::new(),
+            watch: None,
+        }
+    }
+
+    pub(super) fn accepted(
+        paths: &RuntimePaths,
+        client: Client,
+        first: Box<FirstTurnRequest<UserShellRequest>>,
+        record: Box<UserShellRecord>,
+        cancel: CancellationToken,
+    ) -> Self {
+        if record.status != UserShellStatus::Running {
+            return Self::settled(record);
+        }
+        let paths = paths.clone();
+        let signal = cancel.clone();
+        let watch = tokio::spawn(async move {
+            signal.cancelled().await;
+            let mut client = Some(client);
+            loop {
+                let connection = match client.take() {
+                    Some(client) => Ok(client),
+                    None => connect(&paths).await,
+                };
+                if let Ok(mut socket) = connection
+                    && let Ok(ServerResult::UserShell(Some(record))) =
+                        exchange(&mut socket, ClientAction::CancelFirstShell(first.clone())).await
+                    && record.request == first.turn
+                {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+        Self {
+            record,
+            cancel,
+            watch: Some(AbortOnDropHandle::new(watch)),
+        }
+    }
+
+    async fn bound(self) -> (Box<UserShellRecord>, CancellationToken) {
+        // A confirmed stop needs only inspection. If the unbound socket
+        // failed, transfer the still-requested stop to the saved poller.
+        if self.cancel.is_cancelled()
+            && let Some(watch) = self.watch
+            && let Ok(Ok(record)) = tokio::time::timeout(REQUEST_TIMEOUT, watch).await
+        {
+            return (record, CancellationToken::new());
+        }
+        (self.record, self.cancel)
+    }
+}
+
 pub(super) struct Job {
     request: UserShellRequest,
-    cancel: bool,
+    cancel: CancellationToken,
     awaiting_start: bool,
     last: Option<Box<UserShellRecord>>,
 }
@@ -47,10 +117,37 @@ impl Worker {
         self.shell = Some(Job {
             request: request.clone(),
             awaiting_start: true,
-            cancel: false,
+            cancel: CancellationToken::new(),
             last: None,
         });
         self.request_shell(UserShellAction::Start(request)).await
+    }
+
+    /// The saved chat and this exact job already have a receipt. In
+    /// particular, a reconnect must never issue a second standalone start.
+    pub(super) async fn accept_first_shell(&mut self, first: FirstShell) -> Result<(), TuiError> {
+        let (record, cancel) = first.bound().await;
+        if Some(record.request.scope()) != self.shell_scope() {
+            // Another client switched branches. Settle the provisional
+            // card without monitoring or cancelling the new branch's job.
+            self.emit(Update::Shell(record)).await;
+            return Ok(());
+        }
+        self.shell = Some(Job {
+            request: record.request.clone(),
+            awaiting_start: false,
+            cancel,
+            last: None,
+        });
+        self.report_shell(record, false).await;
+        if self
+            .shell
+            .as_ref()
+            .is_some_and(|job| job.cancel.is_cancelled())
+        {
+            self.poll_shell().await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn cancel_shell(
@@ -63,7 +160,7 @@ impl Worker {
             && job.request.scope() == scope
             && job.request.id == id
         {
-            job.cancel = true;
+            job.cancel.cancel();
             self.request_shell(UserShellAction::Cancel { scope, id })
                 .await?;
         }
@@ -71,13 +168,21 @@ impl Worker {
     }
 
     pub(super) async fn poll_shell(&mut self) -> Result<(), TuiError> {
+        if self.fresh.shell.is_some()
+            || matches!(
+                self.pending.as_ref().map(|pending| &pending.action),
+                Some(ClientAction::StartFirstShell(_) | ClientAction::CancelFirstShell(_))
+            )
+        {
+            return Ok(());
+        }
         let Some(scope) = self.shell_scope() else {
             return Ok(());
         };
         let action = match &self.shell {
             Some(job) if job.request.scope() == scope => {
                 let id = job.request.id;
-                if job.cancel {
+                if job.cancel.is_cancelled() {
                     UserShellAction::Cancel { scope, id }
                 } else if job.awaiting_start {
                     // Start is idempotent with this exact request, including its command ID.
@@ -97,6 +202,7 @@ impl Worker {
     async fn request_shell(&mut self, action: UserShellAction) -> Result<(), TuiError> {
         let scope = action.scope();
         let discovering = matches!(action, UserShellAction::Active(_));
+        let cancelling = matches!(action, UserShellAction::Cancel { .. });
         let starting = matches!(action, UserShellAction::Start(_));
         let reply = self.ask(ClientAction::UserShell(Box::new(action))).await;
         let record = match reply {
@@ -170,14 +276,22 @@ impl Worker {
                 return Ok(());
             }
         };
+        self.report_shell(record, cancelling).await;
+        Ok(())
+    }
+
+    async fn report_shell(&mut self, record: Box<UserShellRecord>, cancelling: bool) {
         let finished = record.status != UserShellStatus::Running;
         let job = self.shell.get_or_insert_with(|| Job {
             request: record.request.clone(),
             awaiting_start: false,
-            cancel: false,
+            cancel: CancellationToken::new(),
             last: None,
         });
-        job.cancel = false;
+        // An inspect reply must not acknowledge Escape pressed in flight.
+        if cancelling {
+            job.cancel = CancellationToken::new();
+        }
         job.awaiting_start = false;
         if job.last.as_ref() != Some(&record) {
             job.last = Some(record.clone());
@@ -186,7 +300,6 @@ impl Worker {
         if finished {
             self.shell = None;
         }
-        Ok(())
     }
 
     async fn shell_problem(&mut self, message: String) {
@@ -197,5 +310,73 @@ impl Worker {
             })
             .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{fixture, quiet_trust, read_request, reply};
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn first_shell_cancel_survives_an_unavailable_binding_and_a_lost_cancel_reply() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_dir, paths, listener) = fixture();
+            let draft = SessionId::new();
+            let ServerResult::ProjectTrust(view) = quiet_trust(draft) else {
+                unreachable!()
+            };
+            let turn = UserShellRequest {
+                id: CommandId::new(),
+                session_id: SessionId::new(),
+                branch_id: BranchId::new(),
+                command: "echo first".into(),
+                exclude_from_context: true,
+            };
+            let first = Box::new(FirstTurnRequest {
+                draft,
+                creation: CommandId::new(),
+                create: Command::CreateSession {
+                    id: turn.session_id,
+                    branch_id: turn.branch_id,
+                    parent_id: None,
+                    cwd: "/".into(),
+                    name: "chat".into(),
+                    environment: Some(EnvironmentId::new()),
+                    tools: None,
+                },
+                preferences: Default::default(),
+                trust: FirstTurnTrust::from(view.as_ref()),
+                turn: turn.clone(),
+            });
+            let record = Box::new(UserShellRecord {
+                request: turn,
+                status: UserShellStatus::Running,
+                output: String::new(),
+                truncated: false,
+                artifact: None,
+                output_offset: 0,
+                printed_bytes: None,
+                output_raw_end: None,
+            });
+            let client = connect(&paths).await.unwrap();
+            let cancel = CancellationToken::new();
+            let pending = FirstShell::accepted(&paths, client, first.clone(), record.clone(), cancel.clone());
+            // Leave the saved chat unbound until both attempts reach the
+            // daemon. No worker tick or successful read is required.
+            cancel.cancel();
+            for lost in [true, false] {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let request = read_request(&mut stream).await;
+                assert!(matches!(&request.action, ClientAction::CancelFirstShell(actual) if actual == &first));
+                if !lost {
+                    reply(&mut stream, &request, ServerResult::UserShell(Some(record.clone()))).await;
+                }
+            }
+            let (accepted, signal) = pending.bound().await;
+            assert_eq!(accepted, record);
+            assert!(!signal.is_cancelled());
+        }).await.unwrap();
     }
 }

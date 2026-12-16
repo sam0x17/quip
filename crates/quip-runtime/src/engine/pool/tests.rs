@@ -1161,3 +1161,60 @@ async fn a_solo_memory_refusal_restarts_pair_recovery_without_claiming_overlap()
         drop(granted(&mut waiting));
     }
 }
+
+#[tokio::test]
+async fn display_observes_granted_slots_without_granting_the_queue() {
+    let pool = llama(1, 4096);
+    let first = request(2048);
+    let second = request(2048);
+    let row = pool.acquire(first).await.unwrap();
+    let mut next = Box::pin(pool.acquire(second));
+    assert!(poll(&mut next).is_pending());
+    let snapshot = || {
+        let mut rows = Vec::new();
+        pool.snapshot(&mut rows);
+        rows
+    };
+    assert_eq!(snapshot(), vec![(first.session, row.slot())]);
+    assert!(poll(&mut next).is_pending());
+    drop(row);
+    let replacement = granted(&mut next);
+    assert_eq!(snapshot(), vec![(second.session, replacement.slot())]);
+    drop(replacement);
+    assert!(snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 10_000_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let current = request(65_536);
+    let mut first = ledger.acquire(current).await.unwrap();
+    first.dispatched();
+    first.stream_ended(None);
+    let mut slots = Vec::new();
+    assert_eq!(ledger.snapshot(&mut slots).in_flight, 1);
+    assert_eq!(slots, vec![(current.session, first.slot())]);
+    first.writing();
+    slots.clear();
+    assert_eq!(ledger.snapshot(&mut slots).storing, 1);
+    assert!(slots.is_empty());
+    let ticket = first.order.ticket;
+    first.finish(65_536);
+    let mut next = Box::pin(ledger.acquire(Request {
+        exclusive: true,
+        ..current
+    }));
+    assert!(poll(&mut next).is_pending());
+    ledger.lock().rows.get_mut(&ticket).unwrap().phase = Phase::Storing(Instant::now());
+    for _ in 0..2 {
+        let seen = ledger.snapshot(&mut slots);
+        assert_eq!((seen.storing, seen.in_flight, seen.queued), (1, 0, 1));
+        assert!(slots.is_empty());
+    }
+    assert_eq!(ledger.activity().in_flight, 1);
+    drop(granted(&mut next));
+}

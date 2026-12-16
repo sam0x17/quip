@@ -250,6 +250,8 @@ fn action_names_come_from_the_frame_tag() {
         ClientAction::KillJob {
             job_id: JobId::new(),
         },
+        ClientAction::ListActivity,
+        ClientAction::MonitorEngine,
         ClientAction::ListSessions { limit: 3 },
         ClientAction::ListSessionPage {
             before: None,

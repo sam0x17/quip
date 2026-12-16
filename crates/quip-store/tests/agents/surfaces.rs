@@ -93,6 +93,12 @@ fn a_full_parent_inbox_cannot_revive_questions_from_a_completed_assignment() {
 }
 
 fn check_reopened_questions(redirect: bool, full: bool) {
+    for state in [AgentState::Complete, AgentState::Failed] {
+        check_assignment_questions(state, redirect, full);
+    }
+}
+
+fn check_assignment_questions(state: AgentState, redirect: bool, full: bool) {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let (child, actor) = running_child(&mut fixture);
@@ -144,10 +150,7 @@ fn check_reopened_questions(redirect: bool, full: bool) {
     }
     let current = fixture.store.get_agent(child.id).unwrap();
     fixture
-        .operation(
-            AgentActor::Controller,
-            &change(&current, AgentState::Complete),
-        )
+        .operation(AgentActor::Controller, &change(&current, state))
         .unwrap();
     fixture.store.settle_agent_turn(lease.run_id, 13).unwrap();
     if full {
@@ -457,6 +460,45 @@ fn staged_mail_waits_for_the_model_and_quiet_mail_is_queued() {
         page(&fixture, root, all(), ENGINE, 50)[2].1,
         MailState::Queued
     );
+}
+
+#[test]
+fn an_empty_inbox_shows_child_work_and_refreshes_on_the_first_delivery() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    let empty = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(empty.cursor.accepted, 0);
+    assert_eq!(empty.active_agents[0].agent_id, child.id);
+    assert!(empty.sent.is_empty() && empty.unread.is_empty());
+
+    // Sending on behalf of the parent adds a quiet note to its inbox.
+    let sent = mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Update,
+        None,
+        "Check the second file.",
+    );
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(summary.cursor.accepted, 1);
+    assert_eq!(summary.sent[0].id, sent.context.id);
+    assert_eq!(summary.unread_count, 0);
+    assert!(summary.held.is_none() && summary.deferred.is_none());
+
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Which file?",
+    );
+    let next = fixture.store.mailbox_summary(root, ENGINE, 11).unwrap();
+    assert_eq!(next.open_questions, 1);
+    assert_eq!(next.questions[0].preview, "Which file?");
+    assert_eq!(next.sent, summary.sent);
 }
 
 #[test]

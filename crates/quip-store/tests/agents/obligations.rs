@@ -755,6 +755,17 @@ fn relay_does_not_trigger_cycle_notices() {
 
 #[test]
 fn reminders_are_due_twice_then_stop() {
+    check_reminders(None);
+}
+
+#[test]
+fn an_old_reminder_cannot_wake_a_finished_agent() {
+    for state in [AgentState::Complete, AgentState::Failed] {
+        check_reminders(Some(state));
+    }
+}
+
+fn check_reminders(finish: Option<AgentState>) {
     let mut fixture = Fixture::new();
     fixture.store.set_mail_limits(quip_store::MailLimits {
         spacing_ms: 0,
@@ -839,6 +850,28 @@ fn reminders_are_due_twice_then_stop() {
         "{first:?}"
     );
     assert!(candidates(&fixture).contains(&child.id));
+    if let Some(state) = finish {
+        let current = fixture.store.get_agent(child.id).unwrap();
+        fixture
+            .operation(AgentActor::Controller, &change(&current, state))
+            .unwrap();
+        fixture.reopen();
+        assert!(!candidates(&fixture).contains(&child.id));
+        assert!(!fixture.store.agent_wake_pending(child.id).unwrap());
+        assert!(
+            fixture
+                .store
+                .claim_agent_turn(child.id, "fixture-qwen", 700_000)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fixture.store.send_due_agent_notices(700_000).unwrap(), None);
+        assert_eq!(
+            fixture.store.mailbox_cursor(child.id).unwrap().accepted,
+            accepted + 1
+        );
+        return;
+    }
     // While it is unread nothing more is due.
     assert_eq!(fixture.store.send_due_agent_notices(700_000).unwrap(), None);
     assert_eq!(

@@ -725,12 +725,14 @@ impl Editor {
         if text.trim().is_empty() {
             return;
         }
-        if let Some(last) = self.history.back_mut().filter(|last| last.text == text) {
-            last.queued = queued;
+        // A command and a literal message may have the same spelling. Keep
+        // both so recalling one never gives it the other's dispatch rules.
+        let same = |entry: &HistoryEntry| entry.text == text && entry.queued == queued;
+        if self.history.back().is_some_and(same) {
             return;
         }
         self.leave_history();
-        if let Some(index) = self.history.iter().position(|entry| entry.text == text) {
+        if let Some(index) = self.history.iter().position(same) {
             self.history.remove(index);
             self.history_bytes -= text.len();
         }
@@ -1614,6 +1616,29 @@ mod tests {
         assert_eq!(editor.take(), "second edited");
         assert!(editor.is_empty());
         assert_eq!(editor.cursor(), 0);
+    }
+
+    #[test]
+    fn history_deduplicates_only_entries_with_the_same_dispatch_rules() {
+        let mut editor = Editor::new();
+        let text = "/example";
+        editor.record_history(text);
+        editor.record_prompt(text, Some(QueuedText::Literal));
+        editor.record_prompt(text, Some(QueuedText::Template));
+        editor.record_prompt(text, Some(QueuedText::Literal));
+        editor.record_prompt(text, Some(QueuedText::Literal));
+        assert_eq!(editor.history_bytes, 3 * text.len());
+        for source in [Some(QueuedText::Literal), Some(QueuedText::Template), None] {
+            editor.history_previous();
+            assert_eq!(editor.text(), text);
+            assert_eq!(editor.queued, source);
+        }
+        for source in [Some(QueuedText::Template), Some(QueuedText::Literal)] {
+            editor.history_next();
+            assert_eq!(editor.queued, source);
+        }
+        editor.history_next();
+        assert!(editor.is_empty() && editor.queued.is_none());
     }
 
     #[test]

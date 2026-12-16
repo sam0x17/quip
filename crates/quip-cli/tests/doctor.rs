@@ -271,6 +271,7 @@ fn capacity_daemon(
                     gpus: Vec::new(),
                     next_gpus: None,
                     gpu_switch_error: None,
+                    assignments: Vec::new(),
                     gpu_wait: Some(wait.clone()),
                     probe: None,
                 }),

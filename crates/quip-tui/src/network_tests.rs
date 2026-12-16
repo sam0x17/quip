@@ -523,7 +523,8 @@ async fn a_refused_resume_keeps_the_idle_draft_and_saves_its_model_once() {
         let (draft, branch) = session();
         let id = draft.id;
         let target = SessionId::new();
-        let model = ChatModelChange::Model("qwen4-standard".into());
+        let mut state = launch_chat_models(id, 7);
+        state.preferences.model = Some("qwen4-standard".into());
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
@@ -531,7 +532,9 @@ async fn a_refused_resume_keeps_the_idle_draft_and_saves_its_model_once() {
         worker.branch = Some(branch);
         worker.private_scope = Some(id);
         worker.fresh.id = Some(id);
-        worker.fresh.changes.push(model.clone());
+        let creation = CommandId::new();
+        worker.opened = Some((id, creation));
+        worker.chat_model_state = Some(Box::new(state.clone()));
         worker.client = Some(connect(&worker.paths).await.unwrap());
 
         // Only this socket knows the draft. The saved journal starts empty.
@@ -545,6 +548,7 @@ async fn a_refused_resume_keeps_the_idle_draft_and_saves_its_model_once() {
                 ClientAction::GetSession { session_id } if session_id == id
             ));
             reply(&mut owner, &read, ServerResult::Session(draft.clone())).await;
+            answer_trust(&mut owner, id).await;
             // The successful switch releases the old journal.
             assert_eq!(owner.read_line(&mut String::new()).await.unwrap(), 0);
         };
@@ -560,28 +564,21 @@ async fn a_refused_resume_keeps_the_idle_draft_and_saves_its_model_once() {
             ));
             assert!(worker.pending_attach.is_none());
             assert_eq!(worker.session(id).await.unwrap(), draft);
-            worker
-                .handle(Action::SaveFirst { draft: id, target })
-                .await
-                .unwrap();
+            assert_eq!(worker.opened, Some((id, creation)));
+            submit_first_prompt(&mut worker, &mut rx, target).await;
             assert!(worker.private_scope.is_none());
             assert!(matches!(worker.attached.as_ref(), Some(chat) if chat.id == target));
-            assert!(
-                drain(&mut rx)
-                    .iter()
-                    .any(|update| matches!(update, Update::FirstReady(saved) if *saved == target))
-            );
+            assert!(matches!(shown(&drain(&mut rx)), Some(chat) if chat.id == target));
         };
         tokio::join!(serve_owner, switch);
-        let creates = drain_seen(&mut seen)
-            .into_iter()
-            .filter(|action| {
-                matches!(action, ClientAction::Execute(command)
-                    if matches!(command.command, Command::CreateSession { .. }))
-            })
-            .count();
-        assert_eq!(creates, 1);
-        assert_eq!(daemon.lock().unwrap().model_changes, [(target, model)]);
+        let sent = drain_seen(&mut seen);
+        let first = only_first_prompt(&sent);
+        assert_eq!((first.draft, first.creation), (id, creation));
+        assert_eq!(first.preferences, state.preferences);
+        let daemon = daemon.lock().unwrap();
+        assert_eq!(daemon.turns.len(), 1);
+        assert!(daemon.model_changes.is_empty());
+        assert_eq!(daemon.preferences[&target].model, state.preferences.model);
     })
     .await
     .unwrap();
@@ -5858,6 +5855,7 @@ fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerR
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        assignments: Vec::new(),
         gpu_wait: gpu_wait.map(str::to_owned),
         probe: None,
     })
@@ -8405,16 +8403,34 @@ pub(super) async fn answer_shown(
     id: SessionId,
     branch: &Branch,
 ) {
-    for step in 0..5 {
+    answer_history(stream, branch).await;
+    answer_attached_models_and_queue(stream, id).await;
+}
+
+async fn answer_history(stream: &mut BufReader<tokio::net::UnixStream>, branch: &Branch) {
+    for step in 0..3 {
         let request = read_request(stream).await;
         let result = match (&request.action, step) {
             (ClientAction::GetBranch { .. }, 0) => ServerResult::Branch(branch.clone()),
             (ClientAction::ReadBranch { .. }, 1) => ServerResult::Nodes(Vec::new()),
             (ClientAction::GetActiveRun { .. }, 2) => ServerResult::ActiveRun(None),
-            (ClientAction::GetChatModels { .. }, 3) => {
+            _ => panic!("unexpected attach request {request:?}"),
+        };
+        reply(stream, &request, result).await;
+    }
+}
+
+async fn answer_attached_models_and_queue(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    id: SessionId,
+) {
+    for step in 0..2 {
+        let request = read_request(stream).await;
+        let result = match (&request.action, step) {
+            (ClientAction::GetChatModels { .. }, 0) => {
                 ServerResult::ChatModels(launch_chat_models(id, 3))
             }
-            (ClientAction::GetQueuedInputs { .. }, 4) => ServerResult::QueuedInputs(Vec::new()),
+            (ClientAction::GetQueuedInputs { .. }, 1) => ServerResult::QueuedInputs(Vec::new()),
             _ => panic!("unexpected attach request {request:?}"),
         };
         reply(stream, &request, result).await;
@@ -9737,6 +9753,10 @@ mod latest_tests;
 #[derive(Default)]
 struct DirectoryDaemon {
     waiting_trust: Option<ProjectTrustView>,
+    // Simulate an always-trusted folder with a per-chat refusal.
+    trust_by_default: bool,
+    inherited: Option<InheritedFolder>,
+    disconnect: Option<fn(&ClientAction) -> bool>,
     chats: Vec<(Session, Branch)>,
     ephemeral: Vec<SessionId>,
     refusals: VecDeque<ProtocolError>,
@@ -9751,6 +9771,8 @@ struct DirectoryDaemon {
     tools_refusal: Option<ProtocolError>,
     /// Each chat model change, in order.
     model_changes: Vec<(SessionId, ChatModelChange)>,
+    /// A moved preview and the saved first turn carry acknowledged settings.
+    preferences: std::collections::HashMap<SessionId, ChatModelPreferences>,
     /// The refusal the next chat model change gets.
     models_refusal: Option<ProtocolError>,
     /// Each rename, in order.
@@ -9769,6 +9791,65 @@ struct DirectoryDaemon {
     /// Refusals for the next requests of some kinds: the first request a
     /// pattern matches gets its refusal, once, in order.
     failures: Vec<Failure>,
+}
+
+/// A trusted parent governs the empty project until the preview receives
+/// a session-only refusal. A newly added server follows that same grant.
+#[derive(Default)]
+struct InheritedFolder {
+    disabled: Option<SessionId>,
+    has_server: bool,
+    on_readback: Option<fn(&mut ProjectTrustView)>,
+}
+
+impl InheritedFolder {
+    fn view(&self, session: &Session) -> Box<ProjectTrustView> {
+        let ServerResult::ProjectTrust(mut view) = quiet_trust(session.id) else {
+            unreachable!()
+        };
+        let path = std::path::Path::new(&session.cwd)
+            .parent()
+            .unwrap()
+            .display()
+            .to_string();
+        view.root.clone_from(&session.cwd);
+        view.parent = Some(path.clone());
+        view.saved = Some(SavedTrustDecision {
+            path: path.clone(),
+            trusted: true,
+            inherited: true,
+        });
+        view.folder.source = DecisionSource::Inherited { path };
+        if self.disabled == Some(session.id) {
+            view.session_grant = Some(false);
+            view.folder = FolderDecision {
+                trusted: false,
+                source: DecisionSource::Grant,
+            };
+            view.effective_trusted = false;
+        }
+        if self.has_server {
+            view.manifest_digest = "sha256:server".into();
+            view.resources.push(Self::server(view.folder.trusted));
+        }
+        view
+    }
+
+    fn server(admitted: bool) -> ProjectResourceInfo {
+        ProjectResourceInfo {
+            id: "mcp/notes".into(),
+            kind: ProjectResourceKind::McpStdio,
+            name: "notes".into(),
+            source: ".quip/mcp.json".into(),
+            summary: "notes".into(),
+            state: if admitted {
+                ResourceTrustState::Approved
+            } else {
+                ResourceTrustState::Disabled
+            },
+            admitted,
+        }
+    }
 }
 
 /// A pattern of requests, and the refusal the first one it matches gets.
@@ -9852,6 +9933,55 @@ impl DirectoryDaemon {
                     .flatten()
                     .collect(),
             )),
+            ClientAction::GetProjectTrust { session_id } if self.inherited.is_some() => {
+                let (session, _) = chat(&self.chats, *session_id).ok_or_else(missing)?;
+                let folder = self.inherited.as_ref().unwrap();
+                let mut view = folder.view(&session);
+                if folder.disabled == Some(*session_id)
+                    && let Some(change) = folder.on_readback
+                {
+                    change(&mut view);
+                }
+                Ok(ServerResult::ProjectTrust(view))
+            }
+            ClientAction::SetProjectTrust(update) if self.inherited.is_some() => {
+                let (session, _) = chat(&self.chats, update.session_id).ok_or_else(missing)?;
+                let folder = self.inherited.as_mut().unwrap();
+                assert!(self.ephemeral.contains(&session.id));
+                assert_eq!(update.choice, ProjectTrustChoice::UntrustSession);
+                assert_eq!(update.root, session.cwd);
+                assert_eq!(
+                    update.expected_manifest_digest,
+                    folder.view(&session).manifest_digest
+                );
+                folder.disabled = Some(session.id);
+                Ok(ServerResult::ProjectTrust(folder.view(&session)))
+            }
+            ClientAction::SetProjectTrust(update) if self.trust_by_default => {
+                assert_eq!(update.choice, ProjectTrustChoice::UntrustSession);
+                let ServerResult::ProjectTrust(mut view) = quiet_trust(update.session_id) else {
+                    unreachable!()
+                };
+                view.policy = DefaultProjectTrust::Always;
+                view.effective_trusted = false;
+                view.folder.trusted = false;
+                view.session_grant = Some(false);
+                self.waiting_trust = Some(*view.clone());
+                Ok(ServerResult::ProjectTrust(view))
+            }
+            ClientAction::GetProjectTrust { session_id }
+                if self.trust_by_default
+                    && self
+                        .waiting_trust
+                        .as_ref()
+                        .is_none_or(|v| v.session_id != *session_id) =>
+            {
+                let ServerResult::ProjectTrust(mut view) = quiet_trust(*session_id) else {
+                    unreachable!()
+                };
+                view.policy = DefaultProjectTrust::Always;
+                Ok(ServerResult::ProjectTrust(view))
+            }
             ClientAction::GetProjectTrust { session_id } => self
                 .waiting_trust
                 .as_ref()
@@ -9904,7 +10034,11 @@ impl DirectoryDaemon {
             }
             ClientAction::GetChatModels { session_id } => {
                 chat(&self.chats, *session_id).ok_or_else(missing)?;
-                Ok(ServerResult::ChatModels(launch_chat_models(*session_id, 1)))
+                let mut state = launch_chat_models(*session_id, 1);
+                if let Some(preferences) = self.preferences.get(session_id) {
+                    state.preferences = preferences.clone();
+                }
+                Ok(ServerResult::ChatModels(state))
             }
             ClientAction::SetChatModels(update) => {
                 if let Some(refusal) = self.models_refusal.take() {
@@ -9912,10 +10046,21 @@ impl DirectoryDaemon {
                 }
                 self.model_changes
                     .push((update.session_id, update.change.clone()));
-                Ok(ServerResult::ChatModels(launch_chat_models(
-                    update.session_id,
-                    2,
-                )))
+                let mut state = launch_chat_models(update.session_id, 2);
+                if self.ephemeral.contains(&update.session_id) {
+                    match &update.change {
+                        ChatModelChange::Context(tokens) => {
+                            state.preferences.context_tokens = *tokens
+                        }
+                        ChatModelChange::Model(model) => {
+                            state.preferences.model = Some(model.clone())
+                        }
+                        _ => {}
+                    }
+                    self.preferences
+                        .insert(update.session_id, state.preferences.clone());
+                }
+                Ok(ServerResult::ChatModels(state))
             }
             ClientAction::GetChatTools { session_id } => {
                 if let Some(refusal) = self.tools_refusal.take() {
@@ -10007,6 +10152,57 @@ impl DirectoryDaemon {
                         live_run: false,
                     },
                 ))
+            }
+            ClientAction::StartFirstTurn(first) => {
+                if let Some(refusal) = self.refusals.pop_front() {
+                    return Err(refusal);
+                }
+                let Command::CreateSession {
+                    id,
+                    branch_id,
+                    parent_id: None,
+                    environment: Some(snapshot),
+                    cwd,
+                    name,
+                    tools,
+                } = &first.create
+                else {
+                    panic!("expected a captured root chat")
+                };
+                let Command::BeginTurn {
+                    id: run_id,
+                    session_id,
+                    branch_id: branch,
+                    expected_revision: 0,
+                    message,
+                    ..
+                } = &first.turn.command
+                else {
+                    panic!("expected a first prompt")
+                };
+                assert_eq!((session_id, branch), (id, branch_id));
+                assert!(chat(&self.chats, *id).is_none());
+                let (mut saved, branch) = new_chat(*id, *branch_id, cwd, name);
+                saved.environment = Some(*snapshot);
+                let mut run = running_run(&saved);
+                run.id = *run_id;
+                self.chats.push((saved, branch));
+                self.turns.push((*id, message.clone()));
+                if let Some(flags) = tools {
+                    self.tools.push((*id, flags.clone()));
+                }
+                let mut preferences = first.preferences.clone();
+                preferences.revision = 1;
+                self.preferences.insert(*id, preferences);
+                if let Some(view) = self
+                    .waiting_trust
+                    .as_mut()
+                    .filter(|v| v.session_id == first.draft)
+                {
+                    assert_eq!(first.trust, FirstTurnTrust::from(&*view));
+                    view.session_id = *id;
+                }
+                Ok(command_receipt(&first.turn, CommandResult::Run(run)))
             }
             ClientAction::StartTurn(command) if self.accept_turns => {
                 if let Some(refusal) = self.refusals.pop_front() {
@@ -10173,6 +10369,13 @@ fn serve_directory(
                     let _ = seen.send(request.action.clone());
                     let (result, hang_up) = {
                         let mut daemon = daemon.lock().unwrap();
+                        if daemon
+                            .disconnect
+                            .is_some_and(|matches| matches(&request.action))
+                        {
+                            daemon.disconnect = None;
+                            return;
+                        }
                         let result = daemon.answer(&request.action);
                         let command = matches!(
                             request.action,
@@ -12566,6 +12769,23 @@ async fn ssh_reconnect_binds_the_same_chat_and_preserves_uploads_and_receipts() 
 }
 
 #[tokio::test]
+async fn a_stale_private_refresh_cannot_capture_a_snapshot() {
+    let (_directory, paths, _listener) = fixture();
+    let mut worker = worker(paths);
+    let (updates, mut received) = mpsc::channel(8);
+    worker.updates = updates;
+    let (chat, _) = session();
+    worker.private_scope = Some(chat.id);
+    worker.attached = Some(chat.clone());
+    for id in [chat.id, SessionId::new()] {
+        worker.handle(Action::RefreshEnvironment(id)).await.unwrap();
+        assert!(matches!(received.try_recv(), Ok(Update::Error { .. })));
+    }
+    assert!(!worker.paths.state.join("environments").exists());
+    assert!(worker.client.is_none());
+}
+
+#[tokio::test]
 async fn ssh_rejects_local_environment_capture() {
     let (_directory, mut paths, _listener) = fixture();
     paths.remote = true;
@@ -12660,22 +12880,24 @@ fn fresh_only_defers_a_blank_local_launch_without_an_explicit_identity() {
     ] {
         assert!(fresh::State::launch(&other, &setup, false).id.is_none());
     }
-    for explicit in [
-        PreparedSetup {
-            initial_id: Some(SessionId::new()),
-            ..Default::default()
-        },
-        PreparedSetup {
-            name: Some("named".into()),
-            ..Default::default()
-        },
-    ] {
-        assert!(
-            fresh::State::launch(&mode(false, None), &explicit, false)
-                .id
-                .is_none()
-        );
-    }
+    let named = PreparedSetup {
+        name: Some("named".into()),
+        ..Default::default()
+    };
+    assert!(
+        fresh::State::launch(&mode(false, None), &named, false)
+            .id
+            .is_some()
+    );
+    let reserved = PreparedSetup {
+        initial_id: Some(SessionId::new()),
+        ..named
+    };
+    assert!(
+        fresh::State::launch(&mode(false, None), &reserved, false)
+            .id
+            .is_none()
+    );
     assert!(
         fresh::State::launch(&mode(false, None), &setup, true)
             .id
@@ -12690,68 +12912,85 @@ async fn fresh_launch_opens_in_memory_and_first_save_uses_a_different_connection
         let mode=LaunchMode::New{ephemeral:false,cwd:"/".into(),initial_prompt:None};
         let (_actions,receiver)=mpsc::channel(4);
         let (updates,_rx)=mpsc::channel(8);
-        let client=tokio::spawn(work(paths.clone(),Launch{mode,setup:Default::default(),warnings:Vec::new()},receiver,updates));
+        let client=tokio::spawn(work(paths.clone(),Launch{mode,setup:PreparedSetup{name:Some("Initial name".into()),..Default::default()},warnings:Vec::new()},receiver,updates));
         let mut stream=BufReader::new(listener.accept().await.unwrap().0);
         let open=read_request(&mut stream).await;
         let ClientAction::OpenEphemeral{request,..}=open.action else {panic!("expected an in-memory launch")};
-        let Command::CreateSession{id,environment:None,..}=request.command else {panic!("expected no environment file")};
+        let Command::CreateSession{environment:None,name,..}=request.command else {panic!("expected no environment file")};
+        assert_eq!(name,"Initial name");
         client.abort();
         let _=client.await;
-        let mut app=worker(paths);
-        let (mut preview,mut branch)=session();
-        preview.id=id;
-        preview.name="Draft title".into();
-        preview.root_id=id;
-        branch.session_id=id;
-        app.fresh.id=Some(id);
-        app.private_scope=Some(id);
-        app.attached=Some(preview);
-        app.branch=Some(branch);
-        app.client=Some(connect(&app.paths).await.unwrap());
-        let _original=listener.accept().await.unwrap();
-        let target=SessionId::new();
-        let save=app.handle(Action::SaveFirst{draft:id,target});
-        let read=async {
-            let mut durable=BufReader::new(listener.accept().await.unwrap().0);
-            let save=read_request(&mut durable).await;
-            assert!(matches!(save.action,ClientAction::Execute(command)
-                if matches!(command.command,Command::CreateSession{id,ref name,environment:Some(_),..}
-                    if id==target && name=="Draft title")));
+        let (mut app, mut rx, mut original) = first_prompt_fixture(paths, &listener).await;
+        let (draft, creation) = app.opened.unwrap();
+        app.attached.as_mut().unwrap().name = "Draft title".into();
+        let target = SessionId::new();
+        let serve = async {
+            answer_trust(&mut original, draft).await;
+            release_first(&mut rx, target, UserPrompt::from("check"), false).await;
+            let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+            let save = read_request(&mut durable).await;
+            let ClientAction::StartFirstTurn(first) = save.action else {
+                panic!("expected a single request on a separate connection")
+            };
+            assert_eq!((first.draft,first.creation), (draft,creation));
+            assert!(matches!(first.create, Command::CreateSession {id, ref name, environment:Some(_),..}
+                if id==target && name=="Draft title"));
+            assert!(matches!(first.turn.command,Command::BeginTurn{session_id, ..} if session_id==target));
         };
-        tokio::select! {
-            () = read => {}
-            result=save => panic!("first save ended before receipt: {result:?}")
-        }
+        let (result, ()) = tokio::join!(app.handle(prepare_first(draft,target)), serve);
+        result.unwrap();
+        assert!(app.pending.is_some() && app.client.is_some());
+        assert_eq!(app.opened, Some((draft, creation)));
     }).await.unwrap();
 }
 
 #[tokio::test]
-async fn fresh_first_ready_waits_for_model_settings_on_the_saved_revision() {
-    tokio::time::timeout(Duration::from_secs(5),async {
-        let (_dir,paths,listener)=fixture();
-        let mut app=worker(paths);
-        let (updates,mut rx)=mpsc::channel(8);
-        app.updates=updates;
-        let id=SessionId::new();
-        app.fresh.target=Some(id);
-        app.fresh.changes.push(ChatModelChange::Context(Some(262_144)));
-        app.chat_model_state=Some(Box::new(launch_chat_models(id,7)));
-        let server=tokio::spawn(async move{
-            let mut stream=BufReader::new(listener.accept().await.unwrap().0);
-            let change=read_request(&mut stream).await;
-            assert!(matches!(change.action,ClientAction::SetChatModels(ChatModelUpdate{session_id,expected_revision:7,change:ChatModelChange::Context(Some(262_144))}) if session_id==id));
-            reply(&mut stream,&change,ServerResult::ChatModels(launch_chat_models(id,8))).await;
-            let refresh=read_request(&mut stream).await;
-            assert!(matches!(refresh.action,ClientAction::GetChatModels{session_id} if session_id==id));
-            reply(&mut stream,&refresh,ServerResult::ChatModels(launch_chat_models(id,8))).await;
-        });
-        app.finish_first(id,true).await.unwrap();
-        server.await.unwrap();
-        assert!(matches!(rx.try_recv(),Ok(Update::ChatModels{state:Some(state),..}) if state.preferences.revision==8));
-        assert!(matches!(rx.try_recv(),Ok(Update::FirstReady(target)) if target==id));
-        assert!(app.finish_first(id,false).await.is_err());
-        assert!(rx.try_recv().is_err());
-    }).await.unwrap();
+async fn first_prompt_requires_the_acknowledged_model_revision_and_never_reapplies_it() {
+    let (_dir, paths, listener) = fixture();
+    let (mut app, mut rx, mut original) = first_prompt_fixture(paths, &listener).await;
+    let draft = app.fresh.id.unwrap();
+    let target = SessionId::new();
+    let change = ChatModelChange::Context(Some(262_144));
+    let set = ChatModelUpdate {
+        session_id: draft,
+        expected_revision: 7,
+        change: change.clone(),
+    };
+    let acknowledge = async {
+        let request = read_request(&mut original).await;
+        assert!(matches!(&request.action, ClientAction::SetChatModels(update) if update == &set));
+        let mut state = launch_chat_models(draft, 8);
+        state.preferences.context_tokens = Some(262_144);
+        reply(&mut original, &request, ServerResult::ChatModels(state)).await;
+    };
+    tokio::join!(
+        app.chat_models(draft, Some(set.clone()), false),
+        acknowledge
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::ChatModels{state:Some(state),..}) if state.preferences.revision == 8)
+    );
+    assert_eq!(app.fresh.changes, vec![change]);
+    app.handle(prepare_first(draft, target)).await.unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(Update::FirstTurnRefused {target: refused, ..}) if refused == target)
+    );
+    assert!(app.blank_draft(draft) && app.pending.is_none());
+    assert!(!app.paths.state.join("environments").exists());
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon);
+    let ((), ()) = tokio::join!(
+        submit_first_prompt(&mut app, &mut rx, target),
+        answer_trust(&mut original, draft),
+    );
+    let sent = drain_seen(&mut seen);
+    let first = only_first_prompt(&sent);
+    assert_eq!(first.preferences.revision, 8);
+    assert_eq!(first.preferences.context_tokens, Some(262_144));
+    assert!(matches!(shown(&drain(&mut rx)), Some(shown) if shown.id == target));
+    let saved = &app.chat_model_state.as_ref().unwrap().preferences;
+    assert_eq!(saved.revision, 1);
+    assert_eq!(saved.context_tokens, Some(262_144));
 }
 
 /// The fixture accepts only the opening client's connection. A public bind,
@@ -12993,4 +13232,1617 @@ async fn new_replaces_a_blank_draft_in_memory_and_forgets_its_model_changes() {
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn moving_a_draft_checks_paths_replays_models_and_keeps_the_original_on_refusal() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon.clone());
+    let source = dir.path().join("source");
+    let target = dir.path().join("new path");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    app.handle(Action::New {
+        cwd: source,
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    let chat = app.attached.as_ref().unwrap().clone();
+    let opener = app.opened.unwrap();
+    let context = ChatModelChange::Context(Some(262_144));
+    app.fresh.changes.push(context.clone());
+    app.handle(move_action(&chat, alias)).await.unwrap();
+    assert!(app.blank_draft(chat.id));
+    assert_eq!(app.opened, Some(opener));
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::MoveUnchanged(_)))
+    );
+    let mut stale = chat.clone();
+    stale.metadata_revision += 1;
+    for act in [
+        move_action(&chat, file),
+        move_action(&chat, dir.path().join("missing")),
+        move_action(&stale, target.clone()),
+    ] {
+        app.handle(act).await.unwrap();
+        assert!(drain(&mut rx).iter().any(
+            |u| matches!(u, Update::Error{draft:Some(draft),..} if draft=="/move my project")
+        ));
+    }
+    assert!(!drain_seen(&mut seen).iter().any(|a| matches!(
+        a,
+        ClientAction::OpenEphemeral { .. } | ClientAction::Execute(_)
+    )));
+    daemon.lock().unwrap().models_refusal = Some(ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "model unavailable",
+    ));
+    app.handle(move_action(&chat, target.clone()))
+        .await
+        .unwrap();
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::Error{draft:Some(draft),..} if draft=="/move my project"))
+    );
+    assert_eq!(app.opened, Some(opener));
+    assert_eq!(app.session(chat.id).await.unwrap().id, chat.id);
+    assert_eq!(app.fresh.id, Some(chat.id));
+    app.trust = trust::State::new(Some(true));
+    app.attached.as_mut().unwrap().name = "Keep my title".into();
+    app.handle(move_action(&chat, target.clone()))
+        .await
+        .unwrap();
+    let (id, creation) = app.opened.unwrap();
+    assert_ne!(id, chat.id);
+    assert_ne!(creation, opener.1);
+    assert_eq!(app.fresh.id, Some(id));
+    assert_eq!(app.private_scope, Some(id));
+    assert!(app.fresh.previous.is_none());
+    let shown = app.attached.as_ref().unwrap();
+    assert_eq!(shown.name, "Keep my title");
+    assert_eq!(shown.cwd, canonical(&target));
+    assert!(shown.environment.is_none());
+    assert_eq!(
+        daemon.lock().unwrap().model_changes,
+        vec![(id, context.clone())]
+    );
+    assert_eq!(app.fresh.changes, vec![context]);
+    let updates = drain(&mut rx);
+    assert!(
+        updates
+            .iter()
+            .any(|u| matches!(u,Update::Fresh{id:owner,..} if *owner==id))
+    );
+    assert!(
+        refreshed_status(&updates)
+            .unwrap()
+            .contains(&canonical(&target))
+    );
+    let sent = drain_seen(&mut seen);
+    assert_eq!(
+        sent.iter()
+            .filter(|a| matches!(a,ClientAction::GetProjectTrust{session_id} if *session_id==id))
+            .count(),
+        1
+    );
+    assert!(!sent.iter().any(|a| matches!(
+        a,
+        ClientAction::Execute(_) | ClientAction::SetProjectTrust(_)
+    )));
+    assert!(!app.paths.state.join("environments").exists());
+
+    let ServerResult::ProjectTrust(mut view) = quiet_trust(id) else {
+        unreachable!()
+    };
+    view.root = canonical(&target);
+    view.session_grant = Some(false);
+    view.effective_trusted = false;
+    daemon.lock().unwrap().waiting_trust = Some(*view);
+    let saved = SessionId::new();
+    daemon.lock().unwrap().failures.push((
+        |a| matches!(a, ClientAction::StartFirstTurn(_)),
+        ProtocolError::new(ErrorCode::Conflict, "destination changed"),
+    ));
+    submit_first_prompt(&mut app, &mut rx, saved).await;
+    assert_eq!(app.attached.as_ref().unwrap().id, id);
+    assert_eq!(app.opened, Some((id, creation)));
+    let sent = drain_seen(&mut seen);
+    let first = only_first_prompt(&sent);
+    assert!(
+        matches!(&first.create, Command::CreateSession{id,cwd,name,environment:Some(_),..}
+        if *id==saved && name=="Keep my title" && *cwd==canonical(&target))
+    );
+    assert_eq!(first.trust.session_grant, Some(false));
+    assert_eq!(first.trust.root, canonical(&target));
+    assert_eq!(first.preferences.context_tokens, Some(262_144));
+    assert_first_refused(&mut rx, id, saved);
+    assert!(
+        daemon
+            .lock()
+            .unwrap()
+            .chats
+            .iter()
+            .all(|(s, _)| s.environment.is_none())
+    );
+}
+
+#[test]
+fn moved_drafts_never_extend_launch_approval_to_another_folder() {
+    for approval in [None, Some(true), Some(false)] {
+        let mut state = trust::State::new(approval);
+        let preview = SessionId::new();
+        let saved = SessionId::new();
+        state.moved_draft(preview);
+        assert_eq!(
+            state.approve_for(preview),
+            approval.filter(|trusted| !*trusted)
+        );
+        state.moved_draft(saved);
+        assert_eq!(
+            state.approve_for(saved),
+            approval.filter(|trusted| !*trusted)
+        );
+        assert_eq!(state.approve_for(SessionId::new()), approval);
+        state.flags_applied(saved);
+        assert_eq!(state.approve_for(saved), None);
+    }
+}
+
+#[tokio::test]
+async fn a_moved_named_draft_keeps_the_last_accepted_name_tools_and_destination_refusal() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    app.chat_flags.setup.tools = Some(no_tools());
+    let daemon = SharedDaemon::default();
+    daemon.lock().unwrap().trust_by_default = true;
+    let mut seen = serve_directory(listener, daemon.clone());
+    let original = dir.path().join("source");
+    std::fs::create_dir(&original).unwrap();
+    app.handle(Action::New {
+        cwd: original,
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    drain(&mut rx);
+    app.trust = trust::State::new(Some(true));
+    for name in ["First", "Last", "Refused"] {
+        if name == "Refused" {
+            daemon
+                .lock()
+                .unwrap()
+                .refusals
+                .push_back(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "invalid name",
+                ));
+        }
+        app.handle(Action::Rename {
+            session: app.attached.clone().unwrap(),
+            name: name.into(),
+            ephemeral: true,
+        })
+        .await
+        .unwrap();
+        drain(&mut rx);
+    }
+    let original = app.attached.clone().unwrap();
+    assert_eq!(original.name, "Last");
+    let refused = SessionId::new();
+    daemon
+        .lock()
+        .unwrap()
+        .refusals
+        .push_back(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "refused creation",
+        ));
+    submit_first_prompt(&mut app, &mut rx, refused).await;
+    assert!(app.blank_draft(original.id));
+    assert_first_refused(&mut rx, original.id, refused);
+    drain_seen(&mut seen);
+    app.handle(move_action(&original, dir.path().to_owned()))
+        .await
+        .unwrap();
+    let moved = app.attached.clone().unwrap();
+    assert_ne!(moved.id, original.id);
+    assert_eq!(moved.name, "Last");
+    let ServerResult::ProjectTrust(mut view) = quiet_trust(moved.id) else {
+        unreachable!()
+    };
+    view.policy = DefaultProjectTrust::Always;
+    view.session_grant = Some(false);
+    view.effective_trusted = false;
+    daemon.lock().unwrap().waiting_trust = Some(*view);
+    let saved = SessionId::new();
+    drain(&mut rx);
+    submit_first_prompt(&mut app, &mut rx, saved).await;
+    let sent = drain_seen(&mut seen);
+    let first = only_first_prompt(&sent);
+    assert_eq!(first.draft, moved.id);
+    assert_eq!(first.trust.session_grant, Some(false));
+    assert!(!first.trust.effective_trusted);
+    assert!(
+        matches!(&first.create, Command::CreateSession {id, tools: Some(flags), ..} if *id == saved && *flags == no_tools())
+    );
+    assert!(matches!(shown(&drain(&mut rx)), Some(chat) if chat.id == saved));
+    let shown = app.attached.as_ref().unwrap();
+    assert_eq!(shown.cwd, canonical(dir.path()));
+    assert_eq!(shown.name, "Last");
+    let daemon = daemon.lock().unwrap();
+    for id in [original.id, moved.id, saved] {
+        assert!(daemon.tools.contains(&(id, no_tools())));
+    }
+    assert_eq!(
+        daemon
+            .chats
+            .iter()
+            .filter(|(s, _)| s.environment.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        daemon.waiting_trust.as_ref().unwrap().session_grant,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn no_approve_move_overrides_empty_inherited_trust_and_checks_the_negative_grant() {
+    for case in [
+        "disabled",
+        "refused",
+        "trusted",
+        "missing grant",
+        "admitted",
+    ] {
+        let (dir, paths, listener) = fixture();
+        let mut app = worker(paths);
+        let (updates, mut rx) = mpsc::channel(128);
+        app.updates = updates;
+        app.trust = trust::State::new(Some(false));
+        let daemon = SharedDaemon::default();
+        daemon.lock().unwrap().inherited = Some(InheritedFolder::default());
+        let mut seen = serve_directory(listener, daemon.clone());
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        app.handle(Action::New {
+            cwd: source,
+            prompt: None,
+        })
+        .await
+        .unwrap();
+        let original = app.attached.clone().unwrap();
+        let opener = app.opened;
+        drain(&mut rx);
+        // The normal empty-project launch keeps its original optimization.
+        assert!(
+            !drain_seen(&mut seen)
+                .iter()
+                .any(|a| matches!(a, ClientAction::SetProjectTrust(_)))
+        );
+        {
+            let mut state = daemon.lock().unwrap();
+            if case == "refused" {
+                state.failures.push((
+                    |a| matches!(a, ClientAction::SetProjectTrust(_)),
+                    ProtocolError::new(ErrorCode::Conflict, "folder changed"),
+                ));
+            } else {
+                state.inherited.as_mut().unwrap().on_readback = match case {
+                    "trusted" => Some(|view| view.folder.trusted = true),
+                    "missing grant" => Some(|view| view.session_grant = None),
+                    "admitted" => Some(|view| view.resources.push(InheritedFolder::server(true))),
+                    _ => None,
+                };
+            }
+        }
+        app.handle(move_action(&original, destination.clone()))
+            .await
+            .unwrap();
+        let sent = drain_seen(&mut seen);
+        let mut writes = sent.iter().filter_map(|a| match a {
+            ClientAction::SetProjectTrust(update) => Some(update),
+            _ => None,
+        });
+        let update = writes
+            .next()
+            .expect("a moved preview must disable the trusted folder");
+        assert!(writes.next().is_none());
+        assert_ne!(update.session_id, original.id);
+        assert_eq!(update.choice, ProjectTrustChoice::UntrustSession);
+        assert_eq!(update.root, canonical(&destination));
+        assert_eq!(update.expected_manifest_digest, "sha256:empty");
+        let updates = drain(&mut rx);
+        if case != "disabled" {
+            assert!(shown(&updates).is_none(), "{case}");
+            assert!(updates.iter().any(
+                |u| matches!(u, Update::Error {draft:Some(text),..} if text == "/move my project")
+            ));
+            assert_eq!(app.opened, opener);
+            assert!(app.blank_draft(original.id));
+            assert!(app.pending_attach.is_none() && app.fresh.previous.is_none());
+            assert_eq!(app.session(original.id).await.unwrap(), original);
+            assert!(!sent.iter().any(|a| matches!(a,
+                ClientAction::GetActiveRun{session_id}
+                | ClientAction::GetSessionResources{session_id,..}
+                | ClientAction::ListExtensionCommands{session_id,..} if *session_id == update.session_id)));
+            continue;
+        }
+        let moved = shown(&updates).expect("the verified preview opens");
+        assert_eq!(moved.id, update.session_id);
+        assert!(app.blank_draft(moved.id));
+        assert!(
+            updates
+                .iter()
+                .any(|u| matches!(u, Update::Trust { view, .. }
+            if view.session_id == moved.id && view.policy == DefaultProjectTrust::Ask
+            && view.session_grant == Some(false) && !view.folder.trusted))
+        );
+        daemon
+            .lock()
+            .unwrap()
+            .inherited
+            .as_mut()
+            .unwrap()
+            .has_server = true;
+        let view = app.read_trust(moved.id).await.unwrap();
+        assert_eq!(view.session_grant, Some(false));
+        assert!(!view.folder.trusted && !view.effective_trusted);
+        assert_eq!(view.resources.len(), 1);
+        assert!(!view.resources[0].admitted);
+        assert_eq!(view.resources[0].state, ResourceTrustState::Disabled);
+        assert!(
+            view.saved
+                .is_some_and(|saved| saved.inherited && saved.trusted)
+        );
+        assert!(!app.paths.state.join("environments").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_lost_draft_move_binding_keeps_the_original_opener_and_restores_the_command() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon.clone());
+    let folder = dir.path().join("source");
+    std::fs::create_dir(&folder).unwrap();
+    app.handle(Action::New {
+        cwd: folder,
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    let original = app.attached.clone().unwrap();
+    let opener = app.opened;
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    daemon.lock().unwrap().disconnect = Some(|a| matches!(a, ClientAction::BindSession { .. }));
+    app.handle(move_action(&original, dir.path().to_owned()))
+        .await
+        .unwrap();
+    assert!(daemon.lock().unwrap().disconnect.is_none());
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u,Update::Error{draft:Some(text),..} if text=="/move my project"))
+    );
+    assert_eq!(app.opened, opener);
+    assert_eq!(app.private_scope, Some(original.id));
+    assert_eq!(app.attached.as_ref(), Some(&original));
+    assert!(app.blank_draft(original.id));
+    assert!(app.pending_attach.is_none() && app.fresh.previous.is_none());
+    assert_eq!(app.session(original.id).await.unwrap(), original);
+    assert!(
+        !drain_seen(&mut seen)
+            .iter()
+            .any(|a| matches!(a, ClientAction::Execute(_)))
+    );
+}
+
+#[tokio::test]
+async fn preflight_loss_returns_a_draft_before_capturing_a_snapshot() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon.clone());
+    app.handle(Action::New {
+        cwd: dir.path().to_owned(),
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    let id = app.fresh.id.unwrap();
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    daemon.lock().unwrap().disconnect = Some(|a| matches!(a, ClientAction::GetProjectTrust { .. }));
+    let target = SessionId::new();
+    let revision = app.chat_model_state.as_ref().unwrap().preferences.revision;
+    app.handle(Action::PrepareFirstTurn {
+        draft: id,
+        target,
+        revision: Some(revision),
+    })
+    .await
+    .unwrap();
+    assert!(daemon.lock().unwrap().disconnect.is_none());
+    assert!(app.fresh.accepted.is_none() && app.pending.is_none());
+    assert!(drain(&mut rx).iter().any(
+        |u| matches!(u, Update::FirstTurnRefused { target: refused, .. } if *refused == target)
+    ));
+    assert!(!app.paths.state.join("environments").exists());
+    assert!(!drain_seen(&mut seen).iter().any(|a| matches!(
+        a,
+        ClientAction::Execute(_) | ClientAction::StartFirstTurn(_)
+    )));
+}
+
+#[tokio::test]
+async fn a_named_draft_never_opens_project_watchers_on_a_refused_trust_transfer() {
+    for approval in [None, Some(true)] {
+        let (dir, paths, listener) = fixture();
+        let mut app = worker(paths);
+        let (updates, mut rx) = mpsc::channel(128);
+        app.updates = updates;
+        let daemon = SharedDaemon::default();
+        daemon.lock().unwrap().trust_by_default = true;
+        let mut seen = serve_directory(listener, daemon.clone());
+        app.handle(Action::New {
+            cwd: dir.path().to_owned(),
+            prompt: None,
+        })
+        .await
+        .unwrap();
+        let original = app.attached.clone().unwrap();
+        let id = original.id;
+        app.handle(Action::Rename {
+            session: original,
+            name: "Keep".into(),
+            ephemeral: true,
+        })
+        .await
+        .unwrap();
+        app.trust = trust::State::new(approval);
+        let ServerResult::ProjectTrust(mut view) = quiet_trust(id) else {
+            unreachable!()
+        };
+        view.policy = DefaultProjectTrust::Always;
+        view.session_grant = Some(false);
+        view.effective_trusted = false;
+        view.folder.trusted = false;
+        daemon.lock().unwrap().waiting_trust = Some(*view);
+        drain(&mut rx);
+        drain_seen(&mut seen);
+        daemon.lock().unwrap().failures.push((
+            |a| matches!(a, ClientAction::StartFirstTurn(_)),
+            ProtocolError::new(ErrorCode::Conflict, "resources changed"),
+        ));
+        let saved = SessionId::new();
+        submit_first_prompt(&mut app, &mut rx, saved).await;
+        assert!(app.blank_draft(id) && app.pending_attach.is_none());
+        assert_first_refused(&mut rx, id, saved);
+        let sent = drain_seen(&mut seen);
+        let first = only_first_prompt(&sent);
+        assert_eq!(first.trust.session_grant, Some(false));
+        assert!(!first.trust.effective_trusted);
+        assert!(
+            matches!(&first.create, Command::CreateSession {id, name, ..} if *id==saved && name=="Keep")
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|a| matches!(a,ClientAction::GetActiveRun{session_id}
+            |ClientAction::BindSession{session_id}
+            |ClientAction::GetSessionResources{session_id,..}
+            |ClientAction::ListExtensionCommands{session_id,..} if *session_id==saved))
+        );
+        let daemon = daemon.lock().unwrap();
+        assert!(daemon.turns.is_empty());
+        assert!(daemon.chats.iter().all(|(chat, _)| chat.id != saved));
+    }
+}
+
+// Inventory, extension and MCP reads finish independently after a move.
+// Only background replies for the current draft may cross its first Enter.
+fn draft_lookup(update: &Update, draft: SessionId) -> bool {
+    matches!(
+        update,
+        Update::Resources { session_id, .. }
+            | Update::ExtensionCommands { session_id, .. }
+            | Update::McpSession { session_id, .. } if *session_id == draft
+    )
+}
+
+fn assert_first_refused(rx: &mut mpsc::Receiver<Update>, draft: SessionId, target: SessionId) {
+    let updates = drain(rx);
+    let mut replies = updates.iter().filter(|u| !draft_lookup(u, draft));
+    assert!(matches!(
+        replies.next(),
+        Some(Update::FirstTurnRefused { target: id, .. }) if *id == target
+    ));
+    assert!(replies.next().is_none());
+}
+
+/// Drive the same trust and revision handshake as a real first Enter.
+async fn submit_first_prompt(app: &mut Worker, rx: &mut mpsc::Receiver<Update>, target: SessionId) {
+    let draft = app.fresh.id.unwrap();
+    let branch = app.branch.as_ref().unwrap().id;
+    let revision = app.chat_model_state.as_ref().unwrap().preferences.revision;
+    assert!(app.blank_draft(draft));
+    assert_eq!(app.attached.as_ref().unwrap().root_id, draft);
+    assert_eq!(app.chat_model_state.as_ref().unwrap().session_id, draft);
+    let send = app.handle(Action::PrepareFirstTurn {
+        draft,
+        target,
+        revision: Some(revision),
+    });
+    let confirm = async {
+        let update = loop {
+            let update = rx.recv().await.expect("first prompt confirmation");
+            if !draft_lookup(&update, draft) {
+                break update;
+            }
+        };
+        let Update::ConfirmFirstTurn {
+            target: received,
+            revision: checked,
+            branch: owner,
+            reply,
+            ..
+        } = update
+        else {
+            panic!("expected a checked first prompt")
+        };
+        assert_eq!((received, checked, owner), (target, revision, branch));
+        assert!(
+            reply
+                .send(FirstInput::Prompt {
+                    prompt: UserPrompt::from("check"),
+                    literal: false
+                })
+                .is_ok()
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(send, confirm)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}
+
+fn only_first_prompt(sent: &[ClientAction]) -> &FirstTurnRequest {
+    assert!(!sent.iter().any(|a| matches!(
+        a,
+        ClientAction::StartTurn(_)
+            | ClientAction::Execute(_)
+            | ClientAction::SetChatModels(_)
+            | ClientAction::SetProjectTrust(_)
+    )));
+    let mut prompts = sent.iter().filter_map(|a| match a {
+        ClientAction::StartFirstTurn(first) => Some(first.as_ref()),
+        _ => None,
+    });
+    let first = prompts.next().expect("expected a first prompt");
+    assert!(prompts.next().is_none());
+    first
+}
+
+async fn first_prompt_fixture(
+    paths: RuntimePaths,
+    listener: &UnixListener,
+) -> (
+    Worker,
+    mpsc::Receiver<Update>,
+    BufReader<tokio::net::UnixStream>,
+) {
+    let mut app = worker(paths);
+    let (session, branch) = session();
+    let id = session.id;
+    let (updates, rx) = mpsc::channel(32);
+    app.updates = updates;
+    app.fresh.id = Some(id);
+    app.private_scope = Some(id);
+    app.opened = Some((id, CommandId::new()));
+    app.attached = Some(session);
+    app.branch = Some(branch);
+    app.chat_model_state = Some(Box::new(launch_chat_models(id, 7)));
+    app.client = Some(connect(&app.paths).await.unwrap());
+    let preview = BufReader::new(listener.accept().await.unwrap().0);
+    (app, rx, preview)
+}
+
+fn prepare_first(draft: SessionId, target: SessionId) -> Action {
+    Action::PrepareFirstTurn {
+        draft,
+        target,
+        revision: Some(7),
+    }
+}
+
+async fn release_first(
+    rx: &mut mpsc::Receiver<Update>,
+    target: SessionId,
+    prompt: UserPrompt,
+    literal: bool,
+) {
+    release_first_input(rx, target, FirstInput::Prompt { prompt, literal }).await;
+}
+
+async fn release_first_input(
+    rx: &mut mpsc::Receiver<Update>,
+    target: SessionId,
+    input: FirstInput,
+) -> BranchId {
+    let Some(Update::ConfirmFirstTurn {
+        branch,
+        target: destination,
+        revision: 7,
+        reply,
+        ..
+    }) = rx.recv().await
+    else {
+        panic!("expected a checked draft")
+    };
+    assert_eq!(destination, target);
+    assert!(reply.send(input).is_ok());
+    branch
+}
+
+#[tokio::test]
+async fn first_prompt_retries_the_same_turn_over_a_durable_socket_then_only_attaches() {
+    let run = async {
+        let (_dir, paths, listener) = fixture();
+        let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+        let (draft, creation) = app.opened.unwrap();
+        let target = SessionId::new();
+        let prefix = "input prefix\n";
+        app.launch_prefix = Some((draft, prefix.into()));
+        app.attached.as_mut().unwrap().name = "Renamed".into();
+        app.trust = trust::State::new(Some(false));
+        app.chat_flags.setup.tools = Some(ToolFlags {
+            no_tools: Some(NoTools::All),
+            ..Default::default()
+        });
+        let flags = app.chat_flags.creation_tools();
+        let preferences = app.chat_model_state.as_ref().unwrap().preferences.clone();
+        let file = Attachment::text("notes.txt".into(), "example".into());
+        let prompt = UserPrompt::new(format!("{prefix}/review first"), vec![file.clone()]);
+        let mut expanded = UserPrompt::new(prefix.into(), vec![file.clone()]);
+        expanded.append_invocation("expanded");
+        let (expected, _) = expanded.prepare().unwrap();
+        let serve = async {
+            let read = read_request(&mut preview).await;
+            assert!(
+                matches!(read.action, ClientAction::GetProjectTrust { session_id } if session_id == draft)
+            );
+            let ServerResult::ProjectTrust(mut view) = quiet_trust(draft) else {
+                unreachable!()
+            };
+            view.session_grant = Some(false);
+            view.effective_trusted = false;
+            view.folder = FolderDecision {
+                trusted: false,
+                source: DecisionSource::Grant,
+            };
+            reply(&mut preview, &read, ServerResult::ProjectTrust(view)).await;
+            release_first(&mut rx, target, prompt, false).await;
+            let expand = read_request(&mut preview).await;
+            assert!(
+                matches!(&expand.action, ClientAction::ExpandPromptTemplate { session_id, input, .. }
+                if *session_id == draft && input == "/review first")
+            );
+            reply(
+                &mut preview,
+                &expand,
+                ServerResult::ExpandedPrompt(Some("expanded".into())),
+            )
+            .await;
+            let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+            let upload = read_request(&mut durable).await;
+            assert!(matches!(upload.action, ClientAction::StoreTextBlob { .. }));
+            reply(
+                &mut durable,
+                &upload,
+                ServerResult::StoredBlob(file.item.source),
+            )
+            .await;
+            let request = read_request(&mut durable).await;
+            let ClientAction::StartFirstTurn(first) = request.action else {
+                panic!("a standalone creation cannot save the first prompt")
+            };
+            assert_eq!((first.draft, first.creation), (draft, creation));
+            assert_eq!(first.preferences, preferences);
+            assert_eq!(first.trust.session_grant, Some(false));
+            let Command::CreateSession {
+                id,
+                branch_id,
+                name,
+                environment: Some(environment),
+                tools,
+                ..
+            } = &first.create
+            else {
+                panic!("expected a captured environment")
+            };
+            assert_eq!(*id, target);
+            assert_eq!(name, "Renamed");
+            assert_eq!(tools, &flags);
+            let Command::BeginTurn {
+                id: run_id,
+                session_id,
+                branch_id: active,
+                message,
+                expected_revision: 0,
+                from_queue: None,
+                supersede: None,
+                ..
+            } = &first.turn.command
+            else {
+                panic!("expected a new turn")
+            };
+            assert_eq!((*session_id, active), (target, branch_id));
+            assert_eq!(message, &expected);
+            drop(durable);
+            (*run_id, *branch_id, *environment, first)
+        };
+        let (result, (run_id, branch, snapshot, first)) =
+            tokio::join!(app.handle(prepare_first(draft, target)), serve);
+        result.unwrap();
+        let (mut saved, branch) = new_chat(target, branch, "/", "Renamed");
+        saved.environment = Some(snapshot);
+        let mut accepted = running_run(&saved);
+        accepted.id = run_id;
+        for attempt in 0..=4 {
+            assert!(app.pending.is_some() && app.client.is_some());
+            assert_eq!(app.opened, Some((draft, creation)));
+            assert!(!EnvironmentStore::is_missing(&app.paths.state, snapshot));
+            assert!(
+                drain(&mut rx)
+                    .iter()
+                    .all(|update| matches!(update, Update::Status(_)))
+            );
+            let answer = async {
+                let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+                let retry = read_request(&mut durable).await;
+                assert!(
+                    matches!(&retry.action, ClientAction::StartFirstTurn(actual) if actual == &first)
+                );
+                let mut run = accepted.clone();
+                match attempt {
+                    0 => {
+                        reply_result(
+                            &mut durable,
+                            &retry,
+                            Err(ProtocolError::new(ErrorCode::Internal, "fixture")),
+                        )
+                        .await;
+                        return;
+                    }
+                    1 => {
+                        reply_result(
+                            &mut durable,
+                            &retry,
+                            Err(ProtocolError::new(ErrorCode::VersionMismatch, "older")),
+                        )
+                        .await;
+                        return;
+                    }
+                    2 => run.id = RunId::new(),
+                    3 => run.branch_id = BranchId::new(),
+                    _ => {}
+                }
+                reply(
+                    &mut durable,
+                    &retry,
+                    command_receipt(&first.turn, CommandResult::Run(run)),
+                )
+                .await;
+                if attempt == 4 {
+                    assert_eq!(preview.read_line(&mut String::new()).await.unwrap(), 0);
+                    let mut bound = BufReader::new(listener.accept().await.unwrap().0);
+                    let bind = read_request(&mut bound).await;
+                    assert!(
+                        matches!(bind.action, ClientAction::BindSession { session_id } if session_id == target)
+                    );
+                    reply(
+                        &mut bound,
+                        &bind,
+                        ServerResult::BoundSession {
+                            session: saved.clone(),
+                            ephemeral: false,
+                        },
+                    )
+                    .await;
+                    answer_attach(&mut bound, target, &branch).await;
+                }
+            };
+            let (result, ()) = tokio::join!(app.finish_pending(), answer);
+            result.unwrap();
+        }
+        assert_eq!(app.attached, Some(saved));
+        assert!(app.opened.is_none() && app.pending.is_none() && app.fresh.id.is_none());
+        assert_eq!(app.trust.approve_for(target), None);
+        let updates = drain(&mut rx);
+        assert!(updates.iter().any(|u| matches!(u, Update::Attached { session, ephemeral: false, .. } if session.id == target)));
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, Update::FirstTurnRefused { .. }))
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn first_prompt_refusal_or_close_keeps_the_draft_and_never_falls_back_to_creation() {
+    let run = async {
+        for case in ["model", "template", "upload", "close", "old", "conflict"] {
+            let (_dir, paths, listener) = fixture();
+            let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+            let (draft, creation) = app.opened.unwrap();
+            let target = SessionId::new();
+            if case == "model" {
+                app.chat_model_state.as_mut().unwrap().preferences.revision += 1;
+            }
+            let serve = async {
+                if case == "model" {
+                    return;
+                }
+                answer_trust(&mut preview, draft).await;
+                let file = Attachment::text("notes.txt".into(), "example".into());
+                let prompt = UserPrompt::new("/review".into(), vec![file.clone()]);
+                release_first(&mut rx, target, prompt, case != "template").await;
+                if case == "template" {
+                    let expand = read_request(&mut preview).await;
+                    assert!(matches!(
+                        expand.action,
+                        ClientAction::ExpandPromptTemplate { .. }
+                    ));
+                    reply(&mut preview, &expand, ServerResult::ExpandedPrompt(None)).await;
+                    return;
+                }
+                let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+                let upload = read_request(&mut durable).await;
+                assert!(matches!(upload.action, ClientAction::StoreTextBlob { .. }));
+                if case == "upload" {
+                    return;
+                }
+                if case == "close" {
+                    rx.close();
+                }
+                reply(
+                    &mut durable,
+                    &upload,
+                    ServerResult::StoredBlob(file.item.source),
+                )
+                .await;
+                if case == "close" {
+                    assert_eq!(durable.read_line(&mut String::new()).await.unwrap(), 0);
+                    return;
+                }
+                let request = read_request(&mut durable).await;
+                assert!(matches!(request.action, ClientAction::StartFirstTurn(_)));
+                let error = if case == "old" {
+                    ProtocolError::new(
+                        ErrorCode::InvalidRequest,
+                        "the daemon cannot read this request",
+                    )
+                } else {
+                    ProtocolError::new(ErrorCode::Conflict, "changed model")
+                };
+                reply_result(&mut durable, &request, Err(error)).await;
+            };
+            let (result, ()) = tokio::join!(app.handle(prepare_first(draft, target)), serve);
+            result.unwrap();
+            assert_eq!(app.opened, Some((draft, creation)));
+            assert!(app.client.is_some() && app.blank_draft(draft));
+            assert!(app.pending.is_none() && app.pending_attach.is_none());
+            let snapshots = app.paths.state.join("environments");
+            if snapshots.exists() {
+                assert!(
+                    std::fs::read_dir(snapshots).unwrap().next().is_none(),
+                    "{case}"
+                );
+            }
+            if case != "close" {
+                let Some(Update::FirstTurnRefused {
+                    target: rejected,
+                    message,
+                }) = rx.recv().await
+                else {
+                    panic!("missing first turn refusal: {case}")
+                };
+                assert_eq!(rejected, target);
+                if case == "old" {
+                    assert!(message.contains("quip restart"));
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_definitive_trust_refusal_after_a_lost_ack_releases_the_original_draft() {
+    tokio::time::timeout(Duration::from_secs(5),async {
+        let (_dir,paths,listener)=fixture();
+        let (mut app,mut rx,mut preview)=first_prompt_fixture(paths,&listener).await;
+        let opener=app.opened;
+        let draft=opener.unwrap().0;
+        let target=SessionId::new();
+        let serve=async {
+            answer_trust(&mut preview,draft).await;
+            release_first_input(&mut rx,target,FirstInput::Create(GoalSpec{
+                objective:"Review the folder".into(),
+                criteria:vec!["Check the documentation".into()],
+            })).await;
+            let mut socket=BufReader::new(listener.accept().await.unwrap().0);
+            let request=read_request(&mut socket).await;
+            let ClientAction::StartFirstGoal(first)=request.action else{panic!("expected first goal")};
+            first
+        };
+        let (result,first)=tokio::join!(app.handle(prepare_first(draft,target)),serve);
+        result.unwrap();
+        assert!(app.pending.is_some());
+        assert!(drain(&mut rx).iter().all(|update|matches!(update,Update::Status(_))));
+        let deny=async{
+            let mut socket=BufReader::new(listener.accept().await.unwrap().0);
+            let retry=read_request(&mut socket).await;
+            assert!(matches!(&retry.action,ClientAction::StartFirstGoal(request) if request==&first));
+            reply_result(&mut socket,&retry,Err(ProtocolError::new(ErrorCode::InvalidRequest,"trust store is full"))).await;
+        };
+        let (result,())=tokio::join!(app.finish_pending(),deny);
+        result.unwrap();
+        assert!(app.pending.is_none() && app.pending_attach.is_none());
+        assert!(app.blank_draft(draft));
+        assert_eq!(app.opened,opener);
+        assert!(drain(&mut rx).iter().any(|update| matches!(update,Update::FirstTurnRefused{target:id,message} if *id==target && message.contains("trust store is full"))));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn first_goals_retry_only_the_original_request_then_only_the_saved_binding() {
+    let run = async {
+        for case in ["create", "queue", "replacement"] {
+            let (_dir, paths, listener) = fixture();
+            let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+            let (draft, creation) = app.opened.unwrap();
+            let original = app.branch.as_ref().unwrap().id;
+            let preferences = app.chat_model_state.as_ref().unwrap().preferences.clone();
+            let target = SessionId::new();
+            let queued = case != "create";
+            let spec = GoalSpec {
+                objective: "/review this work".into(),
+                criteria: vec!["tests pass".into()],
+            };
+            let serve = async {
+                answer_trust(&mut preview, draft).await;
+                let input = if queued {
+                    FirstInput::Queue(spec.clone())
+                } else {
+                    FirstInput::Create(spec.clone())
+                };
+                assert_eq!(release_first_input(&mut rx, target, input).await, original);
+                let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+                let request = read_request(&mut durable).await;
+                let ClientAction::StartFirstGoal(first) = request.action else {
+                    panic!("expected a single first goal")
+                };
+                assert_eq!((first.draft, first.creation), (draft, creation));
+                assert_eq!(first.preferences, preferences);
+                assert_eq!(first.turn.session_id, target);
+                match (queued, &first.turn.command) {
+                    (false, GoalUserCommand::Create { spec: sent })
+                    | (true, GoalUserCommand::Queue { spec: sent }) => assert_eq!(sent, &spec),
+                    _ => panic!("wrong goal command"),
+                }
+                let Command::CreateSession {
+                    id,
+                    branch_id,
+                    name,
+                    environment: Some(snapshot),
+                    ..
+                } = &first.create
+                else {
+                    panic!("expected a captured environment")
+                };
+                assert_eq!(*id, target);
+                assert_eq!(name, "chat");
+                assert_ne!(*branch_id, original);
+                (*branch_id, *snapshot, first)
+            };
+            let (result, (branch, snapshot, first)) =
+                tokio::join!(app.handle(prepare_first(draft, target)), serve);
+            result.unwrap();
+            let (mut saved, branch) = new_chat(target, branch, "/", "chat");
+            saved.environment = Some(snapshot);
+            let goal_id = GoalId(first.turn.id.0);
+            for accepted in [false, true] {
+                assert!(app.pending.is_some() && app.client.is_some());
+                assert_eq!(app.opened, Some((draft, creation)));
+                assert!(!EnvironmentStore::is_missing(&app.paths.state, snapshot));
+                assert!(
+                    drain(&mut rx)
+                        .iter()
+                        .all(|u| matches!(u, Update::Status(_)))
+                );
+                let retry = async {
+                    let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+                    let request = read_request(&mut durable).await;
+                    assert!(
+                        matches!(&request.action, ClientAction::StartFirstGoal(actual) if actual == &first)
+                    );
+                    reply(
+                        &mut durable,
+                        &request,
+                        ServerResult::GoalCommand(GoalOperationOutcome {
+                            command_id: if accepted {
+                                first.turn.id
+                            } else {
+                                CommandId::new()
+                            },
+                            first_event: 1,
+                            last_event: 3,
+                        }),
+                    )
+                    .await;
+                    if accepted {
+                        assert_eq!(preview.read_line(&mut String::new()).await.unwrap(), 0);
+                        let mut bound = BufReader::new(listener.accept().await.unwrap().0);
+                        let bind = read_request(&mut bound).await;
+                        assert!(
+                            matches!(bind.action, ClientAction::BindSession {session_id} if session_id == target)
+                        );
+                        // Lose this binding before the daemon replies.
+                    }
+                };
+                let (result, ()) = tokio::join!(app.finish_pending(), retry);
+                assert_eq!(result.is_err(), accepted);
+            }
+
+            for lose_card in [true, false] {
+                if lose_card && !queued {
+                    continue;
+                }
+                assert!(app.pending.is_none() && app.opened.is_none());
+                assert_eq!(app.pending_attach, Some(target));
+                assert_eq!(app.fresh.goal.as_deref(), Some(&first.turn));
+                assert!(!drain(&mut rx).iter().any(|u| matches!(
+                    u,
+                    Update::GoalStarted(..)
+                        | Update::GoalNotice(_)
+                        | Update::FirstTurnRefused { .. }
+                )));
+                let bind_only = async {
+                    let mut bound = BufReader::new(listener.accept().await.unwrap().0);
+                    let bind = read_request(&mut bound).await;
+                    assert!(
+                        matches!(bind.action, ClientAction::BindSession {session_id} if session_id == target)
+                    );
+                    reply(
+                        &mut bound,
+                        &bind,
+                        ServerResult::BoundSession {
+                            session: saved.clone(),
+                            ephemeral: false,
+                        },
+                    )
+                    .await;
+                    answer_trust(&mut bound, target).await;
+                    answer_history(&mut bound, &branch).await;
+                    if queued {
+                        let read = read_request(&mut bound).await;
+                        assert!(
+                            matches!(read.action, ClientAction::GetGoalCard {session_id} if session_id == target)
+                        );
+                        if lose_card {
+                            return;
+                        }
+                        reply(
+                            &mut bound,
+                            &read,
+                            ServerResult::GoalCard(Some(GoalCard {
+                                id: Some(if case == "replacement" {
+                                    GoalId::new()
+                                } else {
+                                    goal_id
+                                }),
+                                objective: spec.objective.clone(),
+                                status: GoalStatusKind::Running,
+                                blocked_on: None,
+                            })),
+                        )
+                        .await;
+                    }
+                    answer_attached_models_and_queue(&mut bound, target).await;
+                };
+                let (result, ()) = tokio::join!(Box::pin(app.refresh()), bind_only);
+                assert_eq!(result.is_err(), lose_card);
+            }
+            assert_eq!(app.attached, Some(saved));
+            assert!(
+                app.pending.is_none() && app.pending_attach.is_none() && app.fresh.goal.is_none()
+            );
+            let updates = drain(&mut rx);
+            let mut relevant = updates.iter().filter(|u| {
+                matches!(
+                    u,
+                    Update::Attached { .. }
+                        | Update::GoalCard { .. }
+                        | Update::GoalStarted(..)
+                        | Update::GoalNotice(_)
+                        | Update::FirstTurnRefused { .. }
+                )
+            });
+            assert!(
+                matches!(relevant.next(), Some(Update::Attached { session, ephemeral:false, .. }) if session.id == target)
+            );
+            if queued {
+                assert!(
+                    matches!(relevant.next(), Some(Update::GoalCard {session_id, ..}) if *session_id == target)
+                );
+            }
+            if case != "replacement" {
+                assert!(
+                    matches!(relevant.next(), Some(Update::GoalStarted(session_id, id)) if *session_id == target && *id == goal_id)
+                );
+            }
+            assert!(
+                matches!(relevant.next(), Some(Update::GoalNotice(message)) if message.contains(&goal_id.to_string()))
+            );
+            assert!(relevant.next().is_none());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleted_first_goal_after_a_lost_bind_retries_only_the_picker() {
+    let run = async {
+        let (_dir, paths, listener) = fixture();
+        let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+        let draft = app.opened.unwrap().0;
+        let target = SessionId::new();
+        let accept = async {
+            answer_trust(&mut preview, draft).await;
+            release_first_input(
+                &mut rx,
+                target,
+                FirstInput::Create(GoalSpec {
+                    objective: "accepted once".into(),
+                    criteria: vec![],
+                }),
+            )
+            .await;
+            let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+            let request = read_request(&mut durable).await;
+            let ClientAction::StartFirstGoal(first) = &request.action else {
+                panic!("expected the first goal")
+            };
+            let Command::CreateSession {
+                environment: Some(snapshot),
+                ..
+            } = first.create
+            else {
+                panic!("expected a captured environment")
+            };
+            reply(
+                &mut durable,
+                &request,
+                ServerResult::GoalCommand(GoalOperationOutcome {
+                    command_id: first.turn.id,
+                    first_event: 1,
+                    last_event: 3,
+                }),
+            )
+            .await;
+            assert_eq!(preview.read_line(&mut String::new()).await.unwrap(), 0);
+            let mut bind = BufReader::new(listener.accept().await.unwrap().0);
+            assert!(
+                matches!(read_request(&mut bind).await.action, ClientAction::BindSession { session_id } if session_id == target)
+            );
+            // Lose the bind after the receipt has consumed the draft.
+            snapshot
+        };
+        let (result, snapshot) =
+            tokio::join!(Box::pin(app.handle(prepare_first(draft, target))), accept);
+        assert!(result.is_err());
+        let advice =
+            format!("This chat was deleted. Restore it with quip session unarchive {target}.");
+        for deleted in [false, true] {
+            assert_eq!(app.pending_attach, Some(target));
+            assert_eq!(app.fresh.accepted, Some(target));
+            assert!(app.fresh.goal.is_some() && app.pending.is_none() && app.opened.is_none());
+            let bind = async {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let bind = read_request(&mut socket).await;
+                assert!(
+                    matches!(bind.action, ClientAction::BindSession { session_id } if session_id == target)
+                );
+                let message = if deleted {
+                    advice.as_str()
+                } else {
+                    "Unknown chat"
+                };
+                reply_result(
+                    &mut socket,
+                    &bind,
+                    Err(ProtocolError::new(ErrorCode::NotFound, message)),
+                )
+                .await;
+                if deleted {
+                    // Even a dropped picker read must never reopen the draft.
+                    let mut picker = BufReader::new(listener.accept().await.unwrap().0);
+                    assert!(matches!(
+                        read_request(&mut picker).await.action,
+                        ClientAction::ListSessionPage { .. }
+                    ));
+                }
+            };
+            let (result, ()) = tokio::join!(Box::pin(app.refresh()), bind);
+            assert!(result.is_err());
+        }
+        assert!(app.link.retry_picker && app.pending_attach.is_none());
+        assert!(app.fresh.accepted.is_none() && app.fresh.goal.is_none());
+        assert!(app.attached.is_none() && app.branch.is_none() && app.private_scope.is_none());
+        assert!(!EnvironmentStore::is_missing(&app.paths.state, snapshot));
+        let (result, ()) = tokio::join!(Box::pin(app.refresh()), serve_empty_picker(&listener));
+        result.unwrap();
+        assert!(!app.link.retry_picker);
+        app.refresh().await.unwrap();
+        let updates = drain(&mut rx);
+        let mut relevant = updates
+            .iter()
+            .filter(|update| !matches!(update, Update::ToolPatchSupport(_)));
+        assert!(
+            matches!(relevant.next(), Some(Update::FirstTurnDeleted { target: id, message }) if *id == target && message == &advice)
+        );
+        assert!(matches!(relevant.next(), Some(Update::Picker(rows)) if rows.is_empty()));
+        assert!(relevant.next().is_none());
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_first_goal_keeps_its_draft_and_opener() {
+    let run = async {
+        let (_dir, paths, listener) = fixture();
+        let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+        let (draft, creation) = app.opened.unwrap();
+        let target = SessionId::new();
+        let serve = async {
+            answer_trust(&mut preview, draft).await;
+            release_first_input(
+                &mut rx,
+                target,
+                FirstInput::Create(GoalSpec {
+                    objective: "x".repeat(65 * 1024),
+                    criteria: vec![],
+                }),
+            )
+            .await;
+            let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+            let request = read_request(&mut durable).await;
+            let ClientAction::StartFirstGoal(first) = &request.action else {
+                panic!("expected a single first goal")
+            };
+            let Command::CreateSession {
+                environment: Some(snapshot),
+                ..
+            } = first.create
+            else {
+                panic!("expected a captured environment")
+            };
+            reply_result(
+                &mut durable,
+                &request,
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "objective too long",
+                )),
+            )
+            .await;
+            snapshot
+        };
+        let (result, snapshot) = tokio::join!(app.handle(prepare_first(draft, target)), serve);
+        result.unwrap();
+        assert_eq!(app.opened, Some((draft, creation)));
+        assert!(app.client.is_some() && app.blank_draft(draft));
+        assert!(app.pending.is_none() && app.pending_attach.is_none());
+        assert!(EnvironmentStore::is_missing(&app.paths.state, snapshot));
+        assert!(
+            matches!(drain(&mut rx).as_slice(), [Update::FirstTurnRefused{ target: refused, .. }] if *refused == target)
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn first_shell_retries_start_or_cancel_then_only_inspects_after_a_lost_bind() {
+    let run = async {
+        for cancel_after_send in [false, true] {
+            let (_dir, paths, listener) = fixture();
+            let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+            let (draft, creation) = app.opened.unwrap();
+            let target = SessionId::new();
+            let cancel = CancellationToken::new();
+            let original = UserShellRequest {
+                id: CommandId::new(),
+                session_id: draft,
+                branch_id: app.branch.as_ref().unwrap().id,
+                command: "echo one".into(),
+                exclude_from_context: cancel_after_send,
+            };
+            let lose_receipt = async {
+                answer_trust(&mut preview, draft).await;
+                let input = FirstInput::Shell {
+                    request: original.clone(),
+                    cancel: cancel.clone(),
+                };
+                assert_eq!(
+                    release_first_input(&mut rx, target, input).await,
+                    original.branch_id
+                );
+                let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+                let ClientAction::StartFirstShell(first) = read_request(&mut durable).await.action
+                else {
+                    panic!("the shell must start together with its chat")
+                };
+                assert_eq!((first.draft, first.creation), (draft, creation));
+                let Command::CreateSession {
+                    id,
+                    branch_id,
+                    environment: Some(snapshot),
+                    ..
+                } = first.create
+                else {
+                    panic!("expected a captured environment")
+                };
+                assert_eq!(id, target);
+                assert_ne!(branch_id, original.branch_id);
+                assert_eq!(
+                    first.turn,
+                    UserShellRequest {
+                        session_id: id,
+                        branch_id,
+                        ..original.clone()
+                    }
+                );
+                let (mut saved, branch) = new_chat(id, branch_id, "/", "chat");
+                saved.environment = Some(snapshot);
+                (first, saved, branch)
+            };
+            let (result, (first, saved, branch)) = tokio::join!(
+                Box::pin(app.handle(prepare_first(draft, target))),
+                lose_receipt
+            );
+            result.unwrap();
+            if cancel_after_send {
+                cancel.cancel();
+            }
+            let running = UserShellRecord {
+                request: first.turn.clone(),
+                status: UserShellStatus::Running,
+                output: String::new(),
+                truncated: false,
+                artifact: None,
+                output_offset: 0,
+                printed_bytes: None,
+                output_raw_end: None,
+            };
+            for matching in [false, true] {
+                assert!(app.pending.is_some() && app.shell.is_none());
+                assert_eq!(app.opened, Some((draft, creation)));
+                let retry = async {
+                    let mut durable = BufReader::new(listener.accept().await.unwrap().0);
+                    let request = read_request(&mut durable).await;
+                    match (&request.action, cancel_after_send) {
+                        (ClientAction::StartFirstShell(actual), false)
+                        | (ClientAction::CancelFirstShell(actual), true) => {
+                            assert_eq!(actual, &first)
+                        }
+                        _ => {
+                            panic!("expected the original first shell envelope and current intent")
+                        }
+                    }
+                    let mut reply_record = running.clone();
+                    if !matching {
+                        reply_record.request.command.push('!');
+                    }
+                    reply(
+                        &mut durable,
+                        &request,
+                        ServerResult::UserShell(Some(Box::new(reply_record))),
+                    )
+                    .await;
+                    if matching {
+                        assert_eq!(preview.read_line(&mut String::new()).await.unwrap(), 0);
+                        let mut bound = BufReader::new(listener.accept().await.unwrap().0);
+                        assert!(matches!(read_request(&mut bound).await.action,
+                            ClientAction::BindSession { session_id } if session_id == target));
+                        // The saved binding is the only unresolved operation.
+                    }
+                };
+                let (result, ()) = tokio::join!(Box::pin(app.finish_pending()), retry);
+                assert_eq!(result.is_err(), matching);
+            }
+            assert_eq!(app.pending_attach, Some(target));
+            assert!(app.pending.is_none() && app.opened.is_none() && app.shell.is_none());
+            assert!(!drain(&mut rx).iter().any(|u| matches!(
+                u,
+                Update::Attached { .. } | Update::FirstTurnRefused { .. } | Update::Shell(_)
+            )));
+            let bind_only = async {
+                let mut bound = BufReader::new(listener.accept().await.unwrap().0);
+                let bind = read_request(&mut bound).await;
+                assert!(
+                    matches!(bind.action, ClientAction::BindSession { session_id } if session_id == target)
+                );
+                reply(
+                    &mut bound,
+                    &bind,
+                    ServerResult::BoundSession {
+                        session: saved.clone(),
+                        ephemeral: false,
+                    },
+                )
+                .await;
+                answer_trust(&mut bound, target).await;
+                answer_history(&mut bound, &branch).await;
+                answer_attached_models_and_queue(&mut bound, target).await;
+                let poll = read_request(&mut bound).await;
+                // A cancellation receipt can still be Running. Once
+                // acknowledged, only inspect the command until it settles.
+                let expected = UserShellAction::Inspect {
+                    scope: first.turn.scope(),
+                    id: original.id,
+                };
+                let status = if cancel_after_send {
+                    UserShellStatus::Cancelled
+                } else {
+                    UserShellStatus::Completed { exit_code: 0 }
+                };
+                assert!(
+                    matches!(&poll.action, ClientAction::UserShell(action) if **action == expected)
+                );
+                let finished = UserShellRecord {
+                    status,
+                    ..running.clone()
+                };
+                reply(
+                    &mut bound,
+                    &poll,
+                    ServerResult::UserShell(Some(Box::new(finished.clone()))),
+                )
+                .await;
+                finished
+            };
+            let attach = async {
+                Box::pin(app.refresh()).await.unwrap();
+                app.poll_shell().await.unwrap();
+            };
+            let ((), finished) = tokio::join!(attach, bind_only);
+            let updates = drain(&mut rx);
+            let mut relevant = updates.iter().filter(|u| {
+                matches!(
+                    u,
+                    Update::Attached { .. }
+                        | Update::Shell(_)
+                        | Update::FirstTurnRefused { .. }
+                        | Update::ShellProblem { .. }
+                )
+            });
+            assert!(
+                matches!(relevant.next(), Some(Update::Attached {session, ephemeral:false, ..}) if **session == saved)
+            );
+            assert!(matches!(relevant.next(), Some(Update::Shell(record)) if **record == running));
+            assert!(matches!(relevant.next(), Some(Update::Shell(record)) if **record == finished));
+            assert!(relevant.next().is_none());
+            assert!(app.shell.is_none() && app.pending_attach.is_none());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn escape_during_first_shell_start_cancels_immediately_and_keeps_an_unsaved_draft() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_dir, paths, listener) = fixture();
+        let (mut app, mut rx, mut preview) = first_prompt_fixture(paths, &listener).await;
+        let (draft, creation) = app.opened.unwrap();
+        let target = SessionId::new();
+        let original = UserShellRequest {
+            id: CommandId::new(),
+            session_id: draft,
+            branch_id: app.branch.as_ref().unwrap().id,
+            command: "echo never".into(),
+            exclude_from_context: false,
+        };
+        let serve = async {
+            answer_trust(&mut preview, draft).await;
+            let cancel = CancellationToken::new();
+            let input = FirstInput::Shell {
+                request: original.clone(),
+                cancel: cancel.clone(),
+            };
+            assert_eq!(
+                release_first_input(&mut rx, target, input).await,
+                original.branch_id
+            );
+            let mut start = BufReader::new(listener.accept().await.unwrap().0);
+            let ClientAction::StartFirstShell(first) = read_request(&mut start).await.action else {
+                panic!("expected a first shell submission")
+            };
+            assert_eq!((first.draft, first.creation), (draft, creation));
+            assert_eq!(first.turn.id, original.id);
+            assert_eq!(first.turn.session_id, target);
+            let Command::CreateSession {
+                environment: Some(snapshot),
+                ..
+            } = first.create
+            else {
+                panic!("expected a captured environment")
+            };
+            // Withhold the reply and leave the socket open. Escape must
+            // interrupt the exchange without waiting for a refresh tick.
+            cancel.cancel();
+            assert_eq!(start.read_line(&mut String::new()).await.unwrap(), 0);
+            let mut control = BufReader::new(listener.accept().await.unwrap().0);
+            let cancel = read_request(&mut control).await;
+            assert!(
+                matches!(&cancel.action, ClientAction::CancelFirstShell(actual) if actual == &first)
+            );
+            reply(&mut control, &cancel, ServerResult::UserShell(None)).await;
+            snapshot
+        };
+        let (result, snapshot) =
+            tokio::join!(Box::pin(app.handle(prepare_first(draft, target))), serve);
+        result.unwrap();
+        assert_eq!(app.opened, Some((draft, creation)));
+        assert!(app.client.is_some() && app.blank_draft(draft));
+        assert!(app.shell.is_none() && app.pending.is_none() && app.pending_attach.is_none());
+        assert!(EnvironmentStore::is_missing(&app.paths.state, snapshot));
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::FirstTurnRefused { target: refused, .. }] if *refused == target
+        ));
+    })
+    .await
+    .unwrap();
 }

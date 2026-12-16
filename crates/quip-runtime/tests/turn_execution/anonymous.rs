@@ -74,6 +74,8 @@ async fn check_hidden(observer: &mut Client, chat: &Session, action: ClientActio
     assert!(
         matches!(ask(observer, ClientAction::ListEphemeral).await, ServerResult::Sessions(rows) if rows.is_empty())
     );
+    assert!(matches!(ask(observer, ClientAction::ListActivity).await,
+                 ServerResult::Activity(rows) if rows.is_empty()));
     let session_id = chat.id;
     denied(observer, ClientAction::BindSession { session_id }).await;
     denied(observer, ClientAction::PollAnonymousStats { session_id }).await;

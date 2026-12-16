@@ -1309,22 +1309,30 @@ impl ManagedInference {
             .clone()
     }
 
+    pub(crate) fn snapshot(&self, slots: &mut Vec<(SessionId, usize)>) -> (u64, u64) {
+        self.count_activity(false, Some(slots))
+    }
+
     pub(crate) fn activity(&self) -> (u64, u64) {
-        self.count_activity(false)
+        self.count_activity(false, None)
     }
 
     // A drain may release its waiters on an orphan. A graceful stop must
     // protect the whole interval, including the handoff to the writer.
     pub(crate) fn stop_would_interrupt(&self) -> bool {
-        self.count_activity(true) != (0, 0)
+        self.count_activity(true, None) != (0, 0)
     }
 
-    fn count_activity(&self, include_orphans: bool) -> (u64, u64) {
+    fn count_activity(
+        &self,
+        include_orphans: bool,
+        mut slots: Option<&mut Vec<(SessionId, usize)>>,
+    ) -> (u64, u64) {
         self.slots.iter().fold((0, 0), |(active, queued), slot| {
             let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
             let (active_here, serving) = match (&slot.stores, &slot.fixed) {
-                (Some(gate), _) => gate.activity(include_orphans),
-                (_, Some(pool)) => pool.activity(),
+                (Some(gate), _) => gate.activity(include_orphans, slots.as_deref_mut()),
+                (_, Some(pool)) => pool.activity(slots.as_deref_mut()),
                 (None, None) => {
                     let active = 1 - slot.permit.available_permits() as u64;
                     (active, active)

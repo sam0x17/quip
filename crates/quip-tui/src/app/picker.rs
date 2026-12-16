@@ -16,10 +16,91 @@ use tokio::sync::mpsc;
 /// The same byte limit applies to keys, yanks and pastes in both picker fields.
 pub(super) const INPUT_LIMIT: usize = 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Current,
+    Active,
+    Remaining,
+}
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Current => "Current Folder",
+            Self::Active => "Active",
+            Self::Remaining => "All",
+        }
+    }
+}
+
+/// Navigation uses chat indices only. Headings never become selection,
+/// rename, delete or attach targets.
+#[derive(Default)]
+pub(super) struct PickerRows<'a> {
+    pub(super) items: Vec<&'a PickerRow>,
+    sections: Vec<(usize, Section)>,
+}
+
+impl<'a> PickerRows<'a> {
+    fn push(&mut self, row: &'a PickerRow, section: Option<Section>) {
+        if let Some(section) = section
+            && self
+                .sections
+                .last()
+                .is_none_or(|&(_, last)| last != section)
+        {
+            self.sections.push((self.items.len(), section));
+        }
+        self.items.push(row);
+    }
+
+    fn section(&self, index: usize) -> Option<Section> {
+        self.sections
+            .iter()
+            .rev()
+            .find_map(|&(first, section)| (index >= first).then_some(section))
+    }
+
+    pub(super) fn heading(&self, index: usize, start: usize) -> Option<&'static str> {
+        let section = self.section(index)?;
+        (index == start || self.section(index - 1) != Some(section)).then_some(section.title())
+    }
+
+    /// Grow around the selected row, paying for the heading at the top
+    /// even when the first row of that section has scrolled offscreen.
+    pub(super) fn window(&self, selected: usize, height: usize) -> std::ops::Range<usize> {
+        if self.items.is_empty() {
+            return 0..0;
+        }
+        let selected = selected.min(self.items.len() - 1);
+        let mut visible = selected..selected + 1;
+        let mut left = height.saturating_sub(1 + usize::from(!self.sections.is_empty()));
+        while left > 0 {
+            let cost = |a, b| 1 + usize::from(self.section(a) != self.section(b));
+            let up = (visible.start > 0).then(|| cost(visible.start - 1, visible.start));
+            let down = (visible.end < self.items.len()).then(|| cost(visible.end - 1, visible.end));
+            let above = selected - visible.start;
+            let below = visible.end - selected - 1;
+            if let Some(n) = up.filter(|&n| n <= left)
+                && (above <= below || down.is_none_or(|n| n > left))
+            {
+                visible.start -= 1;
+                left -= n;
+            } else if let Some(n) = down.filter(|&n| n <= left) {
+                visible.end += 1;
+                left -= n;
+            } else {
+                break;
+            }
+        }
+        visible
+    }
+}
+
 impl App {
     /// An activity update can reorder rows. Keep the chat under the
     /// cursor, the search, and the user's expansion choices.
-    pub(super) fn refresh_picker_agents(&mut self, cards: Vec<SessionCardEntry>) -> bool {
+    pub(super) fn refresh_picker_cards(&mut self, cards: Vec<SessionCardEntry>) -> bool {
         let updates = cards
             .into_iter()
             .map(|entry| (entry.session_id, entry.card))
@@ -28,7 +109,7 @@ impl App {
             || !self.rows.iter().any(|row| {
                 updates
                     .get(&row.session.id)
-                    .is_some_and(|card| card.agent != row.coordination.agent)
+                    .is_some_and(|card| !row.matches_card(card))
             })
         {
             return false;
@@ -37,7 +118,7 @@ impl App {
             .filtered_rows()
             .get(self.selected)
             .map(|r| r.session.id);
-        PickerRow::refresh_agents(&mut self.rows, updates);
+        PickerRow::refresh_cards(&mut self.rows, updates);
         let visible = self.filtered_rows();
         self.selected = selected
             .and_then(|id| visible.iter().position(|r| r.session.id == id))
@@ -185,56 +266,88 @@ impl App {
     }
 
     pub(super) fn filtered_rows(&self) -> Vec<&PickerRow> {
+        self.picker_rows().items
+    }
+
+    pub(super) fn picker_rows(&self) -> PickerRows<'_> {
         let query = self
             .picker_rename
             .as_ref()
             .map_or(self.editor.text(), |(_, query)| query);
         let Some(search) = Search::parse(query.trim()) else {
-            return Vec::new();
+            return PickerRows::default();
         };
-        let scoped_roots = if self.picker_all {
-            HashSet::new()
-        } else {
+        let sectioned = self.session.is_none() && self.picker_all;
+        let scoped_roots = if sectioned || !self.picker_all {
             coordinated_roots_in(&self.rows, &self.launch_cwd)
+        } else {
+            HashSet::new()
         };
         let mut rows: Vec<_> = self
             .rows
             .iter()
-            .filter(|row| self.picker_all || in_scope(row, &self.launch_cwd, &scoped_roots))
             .filter(|row| !self.picker_named || !row.session.name.trim().is_empty())
-            .filter_map(|row| search.score(row).map(|score| (row, score)))
+            .filter_map(|row| {
+                let local = || in_scope(row, &self.launch_cwd, &scoped_roots);
+                if !self.picker_all && !local() {
+                    return None;
+                }
+                let score = search.score(row)?;
+                let section = sectioned.then(|| {
+                    if local() {
+                        Section::Current
+                    } else if row.rank() <= 1 && !row.assignment_closed() {
+                        Section::Active
+                    } else {
+                        Section::Remaining
+                    }
+                });
+                Some((row, score, section))
+            })
             .collect();
-        rows.sort_by_key(|(row, score)| {
-            let rank = row.rank();
+        rows.sort_by_key(|(row, score, section)| {
             let score = if self.picker_sort == PickerSort::Recent {
                 0
             } else {
                 *score
             };
-            (rank, score, Reverse(row.last_activity()), row.session.id)
+            (
+                *section,
+                row.rank(),
+                score,
+                Reverse(row.last_activity()),
+                row.session.id,
+            )
         });
+        let mut flat = PickerRows {
+            items: Vec::with_capacity(rows.len()),
+            ..Default::default()
+        };
         if self.picker_sort != PickerSort::Threaded || !query.trim().is_empty() {
-            return rows.into_iter().map(|(row, _)| row).collect();
+            for (row, _, section) in rows {
+                flat.push(row, section);
+            }
+            return flat;
         }
-        let ids: HashSet<_> = rows.iter().map(|(row, _)| row.session.id).collect();
-        let mut children = HashMap::<Option<SessionId>, Vec<&PickerRow>>::new();
-        for (row, _) in rows {
-            let parent = row.session.parent_id.filter(|id| ids.contains(id));
-            children.entry(parent).or_default().push(row);
+        let ids: HashSet<_> = rows.iter().map(|(row, _, _)| row.session.id).collect();
+        let mut children = HashMap::<SessionId, Vec<&PickerRow>>::new();
+        let mut stack = Vec::new();
+        for (row, _, section) in rows {
+            if let Some(parent) = row.session.parent_id.filter(|id| ids.contains(id)) {
+                children.entry(parent).or_default().push(row);
+            } else {
+                stack.push((row, section));
+            }
         }
-        let mut flat = Vec::with_capacity(ids.len());
-        let mut stack: Vec<_> = children
-            .remove(&None)
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-            .collect();
-        while let Some(row) = stack.pop() {
-            flat.push(row);
+        stack.reverse();
+        while let Some((row, section)) = stack.pop() {
+            flat.push(row, section);
             if !self.picker_collapsed.contains(&row.session.id)
-                && let Some(branch) = children.remove(&Some(row.session.id))
+                && let Some(branch) = children.remove(&row.session.id)
             {
-                stack.extend(branch.into_iter().rev());
+                // A thread belongs to its root's section, even when its
+                // children run in other worktrees or have finished.
+                stack.extend(branch.into_iter().rev().map(|child| (child, section)));
             }
         }
         flat
@@ -369,7 +482,11 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_types::{AgentCard, AgentState, BranchId, Session};
+    use crate::app::tests::drawn_screen;
+    use quip_types::{
+        AgentCard, AgentState, BranchId, GoalCard, GoalStatusKind, Session, SessionCard,
+        SessionShellActivity,
+    };
 
     fn row(id: SessionId, parent: Option<SessionId>, cwd: &str) -> PickerRow {
         PickerRow {
@@ -398,6 +515,170 @@ mod tests {
         }
     }
 
+    fn named(name: &str, cwd: &str) -> PickerRow {
+        let mut entry = row(SessionId::new(), None, cwd);
+        entry.session.name = name.into();
+        entry
+    }
+
+    #[test]
+    fn standalone_sections_keep_local_first_and_headers_out_of_navigation() {
+        let mut local = named("Local task", "/home");
+        local.shell = Some(SessionShellActivity::Running);
+        let mut remote = named("Remote task", "/away");
+        let active = remote.session.id;
+        remote.goal = Some(GoalCard {
+            id: None,
+            objective: "Remote task".into(),
+            status: GoalStatusKind::Waiting,
+            blocked_on: None,
+        });
+        let mut paused = named("Paused task", "/away");
+        paused.goal = Some(GoalCard {
+            id: None,
+            objective: "Paused task".into(),
+            status: GoalStatusKind::Paused,
+            blocked_on: None,
+        });
+        let mut app = App {
+            launch_cwd: "/home".into(),
+            ..Default::default()
+        };
+        app.update(super::super::Update::Picker(vec![paused, remote, local]));
+        let screen = drawn_screen(&mut app, 90, 24);
+        let lines: Vec<_> = screen.lines().map(str::trim).collect();
+        for (name, heading) in [
+            ("Local task", "Current Folder"),
+            ("Remote task", "Active"),
+            ("Paused task", "All"),
+        ] {
+            assert_eq!(screen.matches(name).count(), 1, "{screen}");
+            let index = lines.iter().position(|line| line.contains(name)).unwrap();
+            assert_eq!(lines[index - 1], heading, "{screen}");
+        }
+        let (actions, mut commands) = mpsc::channel(1);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.picker_key(press(KeyCode::Down), &actions);
+        assert_eq!(app.selected, 1);
+        app.picker_key(press(KeyCode::Enter), &actions);
+        assert!(matches!(commands.try_recv(), Ok(Action::Attach(id)) if id == active));
+    }
+
+    #[test]
+    fn a_thread_has_one_heading_and_a_closed_child_cannot_promote_it() {
+        let owner = named("Parent", "/away");
+        let root = owner.session.id;
+        let mut closed = row(SessionId::new(), Some(root), "/worktree");
+        closed.session.name = "Old assignment".into();
+        let child = closed.session.id;
+        let agent = |state| AgentCard {
+            objective: "Check".into(),
+            state,
+            model: "fixture".into(),
+            updated_at: 2,
+        };
+        closed.coordination.agent = Some(agent(AgentState::Complete));
+        closed.shell = Some(SessionShellActivity::Running);
+        let mut live = row(SessionId::new(), Some(root), "/worktree");
+        live.session.name = "Live assignment".into();
+        live.coordination.agent = Some(agent(AgentState::Running));
+        let mut rows = vec![owner, closed, live];
+        PickerRow::refresh_cards(&mut rows, HashMap::new());
+        let mut app = App {
+            launch_cwd: "/home".into(),
+            ..Default::default()
+        };
+        app.update(super::super::Update::Picker(rows));
+        let listing = app.picker_rows();
+        assert_eq!(listing.items.len(), 3);
+        assert_eq!(listing.items[0].session.id, root);
+        assert_eq!(listing.sections, [(0, Section::Active)]);
+        app.editor.set_text("Old assignment").unwrap();
+        let listing = app.picker_rows();
+        assert_eq!(listing.items.len(), 1);
+        assert_eq!(listing.items[0].session.id, child);
+        assert_eq!(listing.sections, [(0, Section::Remaining)]);
+        app.editor.clear();
+        app.launch_cwd = "/worktree".into();
+        let listing = app.picker_rows();
+        assert_eq!(listing.items.len(), 3);
+        assert_eq!(listing.sections, [(0, Section::Current)]);
+    }
+
+    #[test]
+    fn scrolling_a_short_picker_repeats_the_current_heading_and_keeps_the_cursor() {
+        let mut app = App {
+            launch_cwd: "/home".into(),
+            ..Default::default()
+        };
+        let entries = (0..24)
+            .map(|index| {
+                let mut item = named(&format!("Task{index:02}"), "/away");
+                item.session.updated_at = 100 - index;
+                item.shell = Some(SessionShellActivity::Running);
+                item
+            })
+            .collect();
+        app.update(super::super::Update::Picker(entries));
+        app.editor.set_text("Task").unwrap();
+        let (actions, _) = mpsc::channel(1);
+        app.picker_key(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            &actions,
+        );
+        assert_eq!(app.selected, 10);
+        for height in [4, 6, 8, 13, 19, 20, 24, 40] {
+            let screen = drawn_screen(&mut app, 34, height);
+            assert!(
+                screen.lines().any(|line| line.trim() == "Active"),
+                "{screen}"
+            );
+            assert!(screen.contains("› Task10"), "{screen}");
+            assert!(screen.contains("> Task"), "{screen}");
+            let lines = app.inline_document(34, height);
+            assert!(lines.len() < usize::from(height), "{screen}");
+        }
+    }
+
+    #[test]
+    fn ordinary_activity_moves_a_row_between_sections_without_losing_selection() {
+        let mut app = App {
+            launch_cwd: "/home".into(),
+            ..Default::default()
+        };
+        let mut first = named("Task one", "/away");
+        first.session.updated_at = 10;
+        let second = named("Task two", "/away");
+        let id = second.session.id;
+        app.update(super::super::Update::Picker(vec![first, second]));
+        app.editor.set_text("Task").unwrap();
+        app.selected = 1;
+        let change = |shell| SessionCardEntry {
+            session_id: id,
+            card: SessionCard {
+                active_run: None,
+                first_prompt: None,
+                message_count: 1,
+                shell: Some(shell),
+                goal: None,
+                agent: None,
+                mail: None,
+            },
+        };
+        assert!(app.refresh_picker_cards(vec![change(SessionShellActivity::Running)]));
+        assert_eq!(app.selected, 0);
+        assert_eq!(
+            app.picker_rows().sections,
+            [(0, Section::Active), (1, Section::Remaining)]
+        );
+        assert!(!app.refresh_picker_cards(vec![change(SessionShellActivity::Running)]));
+        assert!(app.refresh_picker_cards(vec![change(SessionShellActivity::Finished)]));
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.filtered_rows()[app.selected].session.id, id);
+        assert_eq!(app.editor.text(), "Task");
+        assert_eq!(app.picker_rows().sections, [(0, Section::Remaining)]);
+    }
+
     #[test]
     fn finishing_in_an_open_picker_preserves_the_query_selection_and_expansion() {
         let parent = SessionId::new();
@@ -417,6 +698,7 @@ mod tests {
             updated_at: 2,
         };
         working.coordination.agent = Some(info.clone());
+        working.message_count = 1;
         let mut app = App::default();
         app.update(super::super::Update::Picker(vec![
             owner, working, other_row,
@@ -438,9 +720,9 @@ mod tests {
                 mail: None,
             },
         };
-        assert!(!app.refresh_picker_agents(vec![card(AgentState::Running)]));
-        assert!(app.refresh_picker_agents(vec![card(AgentState::Paused)]));
-        assert!(app.refresh_picker_agents(vec![card(AgentState::Complete)]));
+        assert!(!app.refresh_picker_cards(vec![card(AgentState::Running)]));
+        assert!(app.refresh_picker_cards(vec![card(AgentState::Paused)]));
+        assert!(app.refresh_picker_cards(vec![card(AgentState::Complete)]));
         assert_eq!(app.editor.text(), "Review");
         assert_eq!(app.selected, 1);
         assert_eq!(app.filtered_rows()[app.selected].session.id, child);

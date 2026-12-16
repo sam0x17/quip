@@ -901,13 +901,13 @@ pub(in crate::agents) fn follow_up(
         && (mail.from != parent
             || mail.to != id
             || !(mail.kind == MailKind::Redirect
-                || (child.state == AgentState::Complete
+                || (matches!(child.state, AgentState::Complete | AgentState::Failed)
                     && mail.kind == MailKind::Question
                     && mail.reply_to.is_none()
                     && mail.attachments.is_empty())))
     {
         return Err(StoreError::Invalid(
-            "Use question only to reopen a completed direct child. Use objective for new work."
+            "Use question only to reopen a completed or failed direct child. Use objective for new work."
                 .into(),
         ));
     }
@@ -973,7 +973,7 @@ pub(in crate::agents) fn follow_up(
         AgentState::Complete | AgentState::Failed => match mail {
             Some(mail) => send(mail),
             None => Err(StoreError::Conflict(format!(
-                "{name} finished. Use agent_follow_up with a new objective, or with question for a completed child."
+                "{name} finished. Use agent_follow_up with question for one reply or objective for new work."
             ))),
         },
         AgentState::Cancelled => Err(StoreError::Conflict(format!(

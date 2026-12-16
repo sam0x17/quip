@@ -20,7 +20,6 @@ use quip_models::{EndpointConfig, ErrorKind, ModelError};
 use quip_tools::native::Cancellation;
 use quip_types::*;
 use std::{
-    collections::BTreeSet,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -116,6 +115,7 @@ pub(crate) struct EngineControl {
 /// What a client asks of the engine controller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EngineRequest {
+    Monitor,
     Engine(EngineCommand),
     Capacity(CapacityCommand),
     Remove {
@@ -422,7 +422,20 @@ impl InferenceGate for HealthGate {
     fn check_dispatch(
         &self,
     ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
-        self.gate.check_dispatch()
+        Box::pin(async move {
+            self.gate.check_dispatch().await?;
+            if let Some(run) = self.run
+                && let Some(row) = self
+                    .activity
+                    .runs
+                    .lock()
+                    .expect("engine activity mutex")
+                    .get_mut(&run)
+            {
+                row.admitted = true;
+            }
+            Ok(())
+        })
     }
 
     fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
@@ -519,7 +532,14 @@ struct GenerationActivity {
     revoked: Cancellation,
     // Unlike revocation, retirement only redirects unsent work.
     retiring: Cancellation,
-    runs: Mutex<BTreeSet<RunId>>,
+    runs: Mutex<std::collections::BTreeMap<RunId, RouteStatus>>,
+}
+
+#[derive(Clone, Copy)]
+struct RouteStatus {
+    session: Option<SessionId>,
+    pooled: bool,
+    admitted: bool,
 }
 
 impl EngineRoutes {
@@ -712,7 +732,7 @@ impl EngineRoutes {
                     .expect("engine activity mutex");
                 generation.inference.close_fixed();
                 generation.activity.revoked.cancel();
-                runs.iter().copied().collect()
+                runs.keys().copied().collect()
             })
         };
         self.generations.send_modify(|count| *count += 1);
@@ -1107,6 +1127,50 @@ impl EngineRoutes {
             .is_some_and(|generation| generation.inference.retiring_fixed())
     }
 
+    /// Join live requests to slots without touching admission or cache
+    /// affinity. Release the activity lock before inspecting any ledger.
+    fn requested_activity(&self) -> ((u64, u64), Vec<EngineAssignment>) {
+        let current = self.current.lock().expect("engine routes mutex");
+        let waiting = self.windows.waiters();
+        let Some(generation) = current.as_ref() else {
+            return ((0, waiting), Vec::new());
+        };
+        let runs = generation
+            .activity
+            .runs
+            .lock()
+            .expect("engine activity mutex")
+            .clone();
+        let mut slots = Vec::new();
+        let (active, queued) = generation.inference.snapshot(&mut slots);
+        let assignments = runs
+            .into_iter()
+            .filter_map(|(run, row)| {
+                let session = row.session?;
+                let slot = if row.pooled {
+                    let mut matches = slots.iter().filter(|(owner, _)| *owner == session);
+                    let first = matches.next().map(|(_, slot)| *slot);
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    first
+                } else {
+                    None
+                };
+                Some(EngineAssignment {
+                    run,
+                    admitted: if row.pooled {
+                        slot.is_some()
+                    } else {
+                        row.admitted
+                    },
+                    slot,
+                })
+            })
+            .collect();
+        ((active, queued.saturating_add(waiting)), assignments)
+    }
+
     fn local_activity(&self) -> (u64, u64) {
         self.current
             .lock()
@@ -1299,7 +1363,14 @@ impl EngineRoutes {
                 .runs
                 .lock()
                 .expect("engine activity mutex")
-                .insert(run);
+                .insert(
+                    run,
+                    RouteStatus {
+                        session: (!private).then_some(session),
+                        pooled: route.gate.pool().is_some(),
+                        admitted: false,
+                    },
+                );
             RunAdmission {
                 run,
                 activity: generation.activity.clone(),
@@ -1757,6 +1828,39 @@ impl EngineController {
         Ok(SwapEnd::Reverted)
     }
 
+    fn unmanaged_status(&self) -> EngineStatus {
+        EngineStatus {
+            backend: if self.external {
+                EngineBackend::External
+            } else {
+                EngineBackend::None
+            },
+            inhibited: false,
+            process_id: None,
+            activity: None,
+            affected_runs: Vec::new(),
+            gpus: Vec::new(),
+            next_gpus: None,
+            gpu_switch_error: None,
+            assignments: Vec::new(),
+            gpu_wait: None,
+            probe: None,
+        }
+    }
+
+    /// A watching terminal must not wait on the backend, take a
+    /// transition lease, or hold up another terminal's interrupt.
+    pub(crate) fn monitor(&self) -> EngineStatus {
+        let Some(managed) = &self.managed else {
+            return self.unmanaged_status();
+        };
+        let pid = managed.process.as_ref().map(|process| match process {
+            ManagedEngine::Omlx(engine) => engine.pid(),
+            ManagedEngine::Llama(engine) => engine.pid(),
+        });
+        managed.snapshot(pid, None, Vec::new())
+    }
+
     pub async fn command(
         &mut self,
         paths: &RuntimePaths,
@@ -1764,22 +1868,7 @@ impl EngineController {
     ) -> std::result::Result<EngineStatus, ProtocolError> {
         let Some(managed) = &mut self.managed else {
             return if command == EngineCommand::Status {
-                Ok(EngineStatus {
-                    backend: if self.external {
-                        EngineBackend::External
-                    } else {
-                        EngineBackend::None
-                    },
-                    inhibited: false,
-                    process_id: None,
-                    activity: None,
-                    affected_runs: Vec::new(),
-                    gpus: Vec::new(),
-                    next_gpus: None,
-                    gpu_switch_error: None,
-                    gpu_wait: None,
-                    probe: None,
-                })
+                Ok(self.unmanaged_status())
             } else {
                 Err(protocol(
                     ErrorCode::InvalidRequest,
@@ -1981,12 +2070,25 @@ impl Managed {
             Some(process) => process.status().await?,
             None => None,
         };
-        let (active, queued) = self.routes.requested_activity();
+        Ok(self.snapshot(
+            state.map(|(pid, _)| pid),
+            state.map(|(_, activity)| activity),
+            affected_runs,
+        ))
+    }
+
+    fn snapshot(
+        &self,
+        process_id: Option<u32>,
+        activity: Option<EngineActivity>,
+        affected_runs: Vec<RunId>,
+    ) -> EngineStatus {
+        let ((active, queued), assignments) = self.routes.requested_activity();
         let mut status = EngineStatus {
             backend: self.plan.backend(),
             inhibited: self.inhibited,
-            process_id: state.map(|(pid, _)| pid),
-            activity: state.map(|(_, mut activity)| {
+            process_id,
+            activity: activity.map(|mut activity| {
                 activity.active_requests = activity.active_requests.max(active);
                 activity.queued_requests = activity.queued_requests.max(queued);
                 activity
@@ -1997,9 +2099,10 @@ impl Managed {
             gpus: Vec::new(),
             next_gpus: None,
             gpu_switch_error: None,
+            assignments,
         };
         self.routes.gpus.status(&mut status, self.process.as_ref());
-        Ok(status)
+        status
     }
 }
 

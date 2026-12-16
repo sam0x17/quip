@@ -170,12 +170,18 @@ impl FixedPool {
         self.0.slots.retiring.load(Ordering::Acquire)
     }
 
-    pub(in crate::engine) fn activity(&self) -> (u64, u64) {
+    pub(in crate::engine) fn activity(
+        &self,
+        slots: Option<&mut Vec<(quip_types::SessionId, usize)>>,
+    ) -> (u64, u64) {
         let current = self.0.slots.current();
         let Some(worker) = current.as_ref() else {
             return (0, 0);
         };
-        let a = worker.ledger.activity();
+        let a = match slots {
+            Some(rows) => worker.ledger.snapshot(rows),
+            None => worker.ledger.activity(),
+        };
         // An orphan is never reused. Once its drain lease ends a graceful
         // stop still requires an authenticated idle check by the router.
         ((a.in_flight + a.draining) as u64, a.in_flight as u64)

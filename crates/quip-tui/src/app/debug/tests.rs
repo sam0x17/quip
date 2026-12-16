@@ -473,9 +473,11 @@ fn the_debug_command_records_the_screen_and_adds_the_upstream_notice() {
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(rx.try_recv().is_err(), "/debug stays in the client");
     assert_eq!(app.editor.text(), "");
-    // Upstream leaves `/debug` out of the input history.
     app.editor.history_previous();
-    assert_eq!(app.editor.text(), "");
+    assert_eq!(app.editor.text(), "/debug");
+    assert!(app.editor.queued.is_none());
+    app.editor.history_next();
+    assert!(app.editor.is_empty());
 
     let log = read_log(&state);
     assert!(log.starts_with("Debug output at "));

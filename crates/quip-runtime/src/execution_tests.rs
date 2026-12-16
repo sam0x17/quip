@@ -479,9 +479,11 @@ async fn ephemeral_supersede_requires_a_settled_turn() {
                 reply,
                 launch: Arc::default(),
                 _activity: None,
+                first: None,
                 caller: crate::perf_trace::daemon::Caller::current(),
             })
-            .await;
+            .await
+            .unwrap();
         let result = response.await.unwrap();
         if let Some(expected) = tool_state {
             let refusal = result.unwrap_err();
