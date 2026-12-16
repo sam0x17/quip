@@ -641,7 +641,7 @@ async fn a_sub_agent_chat_reads_its_assignment_again_for_the_prompt() {
             let mut client = launch(paths, mode, PreparedSetup::default());
             client
                 .until(|update| {
-                    matches!(update, Update::AgentNotice(_) | Update::Error { .. })
+                    matches!(update, Update::MailDelivery(_) | Update::Error { .. })
                         || started(update)
                 })
                 .await;
@@ -695,9 +695,9 @@ async fn a_sub_agent_chat_gets_the_prompt_as_guidance() {
         };
         let mut client = launch(paths, mode, PreparedSetup::default());
         let notice = client
-            .until(|update| matches!(update, Update::AgentNotice(_)))
+            .until(|update| matches!(update, Update::MailDelivery(_)))
             .await;
-        let Update::AgentNotice(notice) = notice else {
+        let Update::MailDelivery(notice) = notice else {
             unreachable!()
         };
         assert_eq!(notice, "Sent to Builder.");

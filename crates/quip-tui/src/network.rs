@@ -501,6 +501,8 @@ pub(crate) enum Update {
         session_id: SessionId,
         summary: Option<Box<MailboxSummary>>,
     },
+    /// Delivery details can arrive after Accepted released the editor.
+    MailDelivery(String),
     AgentNotice(String),
     BranchSummary {
         id: CommandId,
@@ -3023,7 +3025,7 @@ impl Worker {
                     .delivery
                     .as_ref()
                     .map_or("Sent.", |delivery| delivery.text.as_str());
-                self.emit(Update::AgentNotice(crate::agents::sent_notice(
+                self.emit(Update::MailDelivery(crate::agents::sent_notice(
                     &name, delivery,
                 )))
                 .await;

@@ -175,6 +175,7 @@ fn a_full_worker_queue_retries_chat_model_reads_and_writes_on_a_draw_tick() {
     };
     assert!(tx.try_send(Action::CapacityCheck).is_ok());
     app.command("/effort low", &tx);
+    assert!(app.ticking());
     tick(&mut app);
     assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
     tick(&mut app);
@@ -183,6 +184,7 @@ fn a_full_worker_queue_retries_chat_model_reads_and_writes_on_a_draw_tick() {
     assert!(tx.try_send(Action::CapacityCheck).is_ok());
     chat_model_update(&mut app, &state, None);
     tick(&mut app);
+    assert!(app.ticking());
     state.preferences.revision += 1;
     chat_model_update(&mut app, &state, None);
     assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
@@ -195,6 +197,7 @@ fn a_full_worker_queue_retries_chat_model_reads_and_writes_on_a_draw_tick() {
     );
     tick(&mut app);
     assert!(rx.try_recv().is_err(), "a sent edit is never replayed");
+    assert!(!app.ticking());
 }
 
 #[test]
@@ -208,6 +211,7 @@ fn a_confirmed_panel_edit_waits_for_channel_space_with_its_original_revision() {
     app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(app.models.saving);
+    assert!(app.ticking());
     state.preferences.revision += 1;
     chat_model_update(&mut app, &state, None);
     assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
@@ -219,6 +223,7 @@ fn a_confirmed_panel_edit_waits_for_channel_space_with_its_original_revision() {
         ChatModelChange::Thinking(ReasoningLevel::Low)
     );
     assert!(!app.apply_requested_chat_model(&tx));
+    assert!(!app.ticking());
 }
 
 #[test]

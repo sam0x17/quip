@@ -719,7 +719,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         assert!(worker.pending.is_none());
         assert!(matches!(rx.recv().await, Some(Update::Status(_))));
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
-        assert!(matches!(rx.recv().await, Some(Update::AgentNotice(notice)) if notice == "Sent to Reviewer."));
+        assert!(matches!(rx.recv().await, Some(Update::MailDelivery(notice)) if notice == "Sent to Reviewer."));
         server.await.unwrap();
     })
     .await
@@ -6853,7 +6853,7 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
         assert!(matches!(
             rx.recv().await,
-            Some(Update::AgentNotice(notice))
+            Some(Update::MailDelivery(notice))
                 if notice == "Sent to Builder. Builder sees it before its next model request."
         ));
         server.await.unwrap();
@@ -6906,7 +6906,7 @@ async fn agents_follow_up_reopens_a_finished_child() {
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
         assert!(matches!(
             rx.recv().await,
-            Some(Update::AgentNotice(notice))
+            Some(Update::MailDelivery(notice))
                 if notice == "Sent to Builder."
         ));
         server.await.unwrap();
@@ -6959,7 +6959,7 @@ async fn agents_reply_without_id_answers_the_only_question() {
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
         assert!(matches!(
             rx.recv().await,
-            Some(Update::AgentNotice(notice)) if notice == "Sent to Builder. It starts a turn for Builder."
+            Some(Update::MailDelivery(notice)) if notice == "Sent to Builder. It starts a turn for Builder."
         ));
         server.await.unwrap();
     })
@@ -7765,7 +7765,7 @@ async fn agent_names_of_several_words_end_where_the_message_starts_and_duplicate
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
         assert!(matches!(
             rx.recv().await,
-            Some(Update::AgentNotice(notice)) if notice == "Sent to Parser builder."
+            Some(Update::MailDelivery(notice)) if notice == "Sent to Parser builder."
         ));
         agents_command(&mut worker, chat.clone(), "reply Agent ok").await;
         let error = next_error(&mut rx).await;
@@ -8002,7 +8002,7 @@ async fn agent_commands_reach_a_grandchild_as_its_parent() {
         assert!(matches!(rx.recv().await, Some(Update::Accepted)));
         assert!(matches!(
             rx.recv().await,
-            Some(Update::AgentNotice(notice)) if notice == "Sent to Tester."
+            Some(Update::MailDelivery(notice)) if notice == "Sent to Tester."
         ));
         agents_command(&mut worker, chat, &format!("pause {tester_id}")).await;
         assert!(matches!(

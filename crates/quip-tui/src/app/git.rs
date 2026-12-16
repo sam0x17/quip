@@ -17,6 +17,10 @@ use std::time::Duration;
 /// Two matching reads leave time for the frame throttle inside half a second.
 pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Retry a failed Git lookup at the next tick. After two failures on the
+/// same tables, space further attempts ten ticks (two seconds) apart.
+const RETRY_SKIP_TICKS: u8 = 9;
+
 /// Follow the effective directory of the attached chat. The initial read is
 /// part of attach. Subsequent reads run off the UI thread, even when idle.
 #[derive(Default)]
@@ -60,7 +64,7 @@ impl Watch {
         };
         // A transient missing or truncated HEAD during checkout must not
         // flash a blank or detached label. Unchanged labels need no frame.
-        let changed = self.last.label == next.label && *shown != next.label;
+        let changed = next.confirmed_by(&self.last) && *shown != next.label;
         self.last = next;
         if changed {
             shown.clone_from(&self.last.label);
@@ -73,9 +77,16 @@ impl Watch {
 struct Sample {
     label: Option<String>,
     tables: Option<Tables>,
+    skip_ticks: u8,
 }
 
 impl Sample {
+    fn confirmed_by(&self, previous: &Self) -> bool {
+        // Two matching table snapshots also confirm a label when Git
+        // succeeded on the second tick after a failed lookup on the first.
+        self.label == previous.label || (self.tables.is_some() && self.tables == previous.tables)
+    }
+
     fn read(&self, cwd: &Path, ask_git: impl FnOnce(&Path) -> Option<String>) -> Self {
         // Rediscover .git too. A new repository or a redirected worktree
         // can change the label without touching the previous HEAD.
@@ -83,21 +94,36 @@ impl Sample {
             return Self::default();
         };
         let mut tables = None;
+        let mut skip_ticks = 0;
         let label = read_branch(&paths, |dir| {
             tables = Some(Tables::of(&paths.head));
-            if self.tables == tables {
-                self.label.clone()
-            } else {
-                ask_git(dir)
+            if self.tables != tables {
+                return ask_git(dir);
             }
+            if self.label.is_some() {
+                return self.label.clone();
+            }
+            if self.skip_ticks > 0 {
+                skip_ticks = self.skip_ticks - 1;
+                return None;
+            }
+            let answer = ask_git(dir);
+            if answer.is_none() {
+                skip_ticks = RETRY_SKIP_TICKS;
+            }
+            answer
         });
-        Self { label, tables }
+        Self {
+            label,
+            tables,
+            skip_ticks,
+        }
     }
 }
 
 /// In reftable repositories the HEAD file is a fixed placeholder. Git
 /// replaces tables.list when it writes refs. Watch both a linked worktree's
-/// own stack and the shared one, asking Git only when their identity changes.
+/// own stack and the shared one. Reuse successful lookups until either changes.
 #[derive(Clone, PartialEq, Eq)]
 struct Tables {
     head: PathBuf,
@@ -215,9 +241,8 @@ fn commondir_readable(gitdir: &Path) -> bool {
     }
 }
 
-/// The branch `paths.head` names. `symbolic_ref` answers for a reftable
-/// repository; when it has no answer the head shows as `detached`. An empty
-/// branch name shows nothing.
+/// The branch `paths.head` names. An empty branch name or a failed lookup
+/// in a reftable repository shows nothing.
 fn read_branch(
     paths: &GitPaths,
     symbolic_ref: impl FnOnce(&Path) -> Option<String>,
@@ -225,16 +250,15 @@ fn read_branch(
     let content = read_file(&paths.head)?;
     let content = String::from_utf8_lossy(&content);
     let branch = match trim(&content).strip_prefix("ref: refs/heads/") {
-        Some(".invalid") => symbolic_ref(&paths.repo_dir).unwrap_or_else(|| "detached".to_owned()),
+        Some(".invalid") => return symbolic_ref(&paths.repo_dir),
         Some(branch) => branch.to_owned(),
         None => "detached".to_owned(),
     };
     (!branch.is_empty()).then_some(branch)
 }
 
-/// Git's name for the branch of the repository at `repo_dir`, with no
-/// optional locks taken, or `None` for a detached `HEAD` or when git cannot
-/// run.
+/// Git exits with 1 for a detached HEAD. A failed lookup leaves the label
+/// unknown so that the watcher can retry without waiting for a ref update.
 fn symbolic_ref(repo_dir: &Path) -> Option<String> {
     let output = Command::new("git")
         .args([
@@ -252,6 +276,9 @@ fn symbolic_ref(repo_dir: &Path) -> Option<String> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
+    if output.status.code() == Some(1) {
+        return Some("detached".to_owned());
+    }
     let branch = String::from_utf8_lossy(&output.stdout);
     let branch = trim(&branch);
     (output.status.success() && !branch.is_empty()).then(|| branch.to_owned())
@@ -577,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_reftable_head_asks_git_and_detached_is_the_fallback() {
+    fn only_a_reftable_head_asks_git_and_a_failed_lookup_has_no_label() {
         let root = tempfile::tempdir().unwrap();
         let nested = root.path().join("src");
         repository(root.path(), "ref: refs/heads/.invalid\n");
@@ -589,7 +616,7 @@ mod tests {
         });
         assert_eq!(answer.as_deref(), Some("trunk"));
         assert_eq!(asked.as_deref(), Some(root.path()));
-        assert_eq!(read_branch(&paths, |_| None).as_deref(), Some("detached"));
+        assert_eq!(read_branch(&paths, |_| None), None);
     }
 
     #[test]
@@ -613,7 +640,12 @@ mod tests {
         assert_eq!(branch(&root.path().join("side")).as_deref(), Some("side"));
         assert!(git(&repo, &["checkout", "-q", "--detach"]));
         assert_eq!(branch(&repo).as_deref(), Some("detached"));
+        assert_eq!(symbolic_ref(&repo).as_deref(), Some("detached"));
         assert_eq!(branch(&root.path().join("side")).as_deref(), Some("side"));
+
+        // Even with a detached HEAD, Git can fail before it resolves HEAD.
+        write(&repo.join(".git/config"), "[broken\n");
+        assert_eq!(symbolic_ref(&repo), None);
     }
 
     /// Needs a git that can create a reftable repository (2.45 or later);
@@ -637,6 +669,7 @@ mod tests {
         assert!(git(&repo, &["checkout", "-q", "--detach"]));
         let sample = sample.read(&repo, symbolic_ref);
         assert_eq!(sample.label.as_deref(), Some("detached"));
+        assert_eq!(sample.read(&repo, git_never_runs).label, sample.label);
     }
 
     // Each new interval supplies one immediate tick, without sleeping or
@@ -723,6 +756,44 @@ mod tests {
         assert!(!tick(&mut app).await);
         assert!(tick(&mut app).await);
         assert_eq!(app.git_branch, None);
+    }
+
+    #[test]
+    fn a_reftable_retry_recovers_in_two_ticks_without_another_table_change() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        repository(dir, "ref: refs/heads/.invalid\n");
+        let old = Sample::default().read(dir, |_| Some("main".into()));
+        write(&dir.join(".git/reftable/tables.list"), "one.ref\n");
+        let failed = old.read(dir, |_| None);
+        assert_eq!(failed.label, None);
+        assert!(!failed.confirmed_by(&old));
+        let recovered = failed.read(dir, |_| Some("next".into()));
+        assert_eq!(recovered.label.as_deref(), Some("next"));
+        assert!(recovered.confirmed_by(&failed));
+        assert_eq!(recovered.read(dir, git_never_runs).label, recovered.label);
+    }
+
+    #[test]
+    fn persistent_reftable_errors_back_off_until_a_retry_or_a_new_stack() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        repository(dir, "ref: refs/heads/.invalid\n");
+        let first = Sample::default().read(dir, |_| None);
+        let mut failed = first.read(dir, |_| None);
+        assert_eq!(failed.label, None);
+        assert!(failed.confirmed_by(&first));
+        for _ in 0..RETRY_SKIP_TICKS {
+            failed = failed.read(dir, git_never_runs);
+        }
+        let retry = failed.read(dir, |_| Some("trunk".into()));
+        assert_eq!(retry.label.as_deref(), Some("trunk"));
+        let failed_again = failed.read(dir, |_| None);
+        assert_eq!(failed_again.read(dir, git_never_runs).label, None);
+        write(&dir.join(".git/reftable/tables.list"), "new.ref\n");
+        let recovered = failed_again.read(dir, |_| Some("side".into()));
+        assert_eq!(recovered.label.as_deref(), Some("side"));
+        assert!(!recovered.confirmed_by(&failed_again));
     }
 
     #[test]

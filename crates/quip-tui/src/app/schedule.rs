@@ -21,7 +21,6 @@
 //! after the last of them.
 
 use super::App;
-use crate::palette::Probe;
 use crossterm::event::Event;
 use std::time::{Duration, Instant};
 
@@ -140,15 +139,15 @@ pub(super) async fn until(deadline: Option<Instant>) {
 
 impl App {
     /// Whether the loop ticks without a frame due: while work under way
-    /// animates, or while something is polled. `probe` is the terminal's
-    /// color probe.
-    pub(super) fn ticking(&self, probe: &Probe) -> bool {
+    /// animates, or while something is polled.
+    pub(super) fn ticking(&self) -> bool {
         self.attachments.reading
             || self.is_working()
             || self.running_shell().is_some()
             || self.branch_summary_working()
             || self.compaction.is_some()
-            || probe.needs_tick()
+            || self.goal_commands_need_tick()
+            || self.chat_model_needs_tick()
             || self.settings_pending()
             || self.downloading_in_terminal()
             || self.model_catalog_reading()

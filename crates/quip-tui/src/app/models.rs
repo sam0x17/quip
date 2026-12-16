@@ -1130,6 +1130,21 @@ impl App {
         ));
     }
 
+    /// A worker can free channel space without sending an update. Stop
+    /// polling once the request is in flight or waiting for a dialog.
+    pub(super) fn chat_model_needs_tick(&self) -> bool {
+        !self.switching
+            && !self.input.closing
+            && (self.models.unsent.is_some()
+                || (!self.models.saving
+                    && self.models.modal.is_none()
+                    && self
+                        .models
+                        .requested
+                        .as_ref()
+                        .is_some_and(|q| !q.reading || self.models.state.is_some())))
+    }
+
     /// Drain one step per worker update or draw tick. Some actions consume a
     /// channel slot without producing an update, so a full channel needs the
     /// tick as well. A refresh alone never releases an in-flight save.

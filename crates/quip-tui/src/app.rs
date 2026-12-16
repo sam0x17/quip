@@ -298,7 +298,7 @@ async fn run_client(
         let pointer_deadline = app.pointer_deadline();
         let tick_at = schedule.deadline(
             dirty,
-            app.ticking(&probe),
+            app.ticking() || probe.needs_tick(),
             Instant::now(),
             schedule::input_ready,
         );
@@ -2230,6 +2230,9 @@ impl App {
             Update::RestoredAfterPause { branch_id, items } => {
                 self.restore_after_pause(branch_id, items);
             }
+            // The earlier Accepted already settled this command. A new
+            // one can be waiting for its own receipt by now.
+            Update::MailDelivery(message) => self.notice(safe_text(&message)),
             Update::GoalNotice(message) | Update::AgentNotice(message) => {
                 self.pending = false;
                 self.status.clear();
@@ -2663,6 +2666,15 @@ impl App {
                 | Action::CommitImport
                 | Action::AnswerDirectory { .. }
         );
+        // A navigation shortcut and a typed switch both replace the
+        // model controls when the new chat attaches. Check before saving
+        // or consuming the current draft.
+        if (switching || matches!(action, Action::ApplyTree { .. }))
+            && !self.switching
+            && self.defer_chat_switch()
+        {
+            return false;
+        }
         if switching {
             self.end_opening();
         }

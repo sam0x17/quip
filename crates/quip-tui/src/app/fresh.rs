@@ -173,11 +173,17 @@ impl App {
     /// Attaching a new chat drops the current model queue. A first save
     /// carries over only acknowledged changes, and an anonymous chat can
     /// open with the previous permissions if a revocation is still saving.
-    pub(super) fn defer_chat_switch(&mut self) -> bool {
-        if self.chat_change_pending()
+    pub(super) fn chat_settings_pending(&self) -> bool {
+        self.chat_change_pending()
             || self.saving_permissions()
             || self.preference_writes.saving_chat_level()
-        {
+    }
+
+    pub(super) fn defer_chat_switch(&mut self) -> bool {
+        if self.defer_for_first_goal() {
+            return true;
+        }
+        if self.chat_settings_pending() {
             self.status =
                 "Saving chat settings. Draft preserved. Press Enter again after the save.".into();
             return true;
@@ -804,6 +810,163 @@ mod tests {
         });
         assert_eq!(app.editor.text(), "/new");
         assert!(app.attachments.selected(id, "/new") == vec![file]);
+    }
+
+    fn queued_first(tx: &mpsc::Sender<Action>, rx: &mut mpsc::Receiver<Action>) -> App {
+        let mut app = blank();
+        crate::app::tests::prime_patch_subscription(&mut app);
+        enter(&mut app, "/goal list", tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: goal::Action::List(_),
+                ..
+            })
+        ));
+        enter(&mut app, "/goal first", tx);
+        assert_eq!(app.queued_goal_previews().count(), 1);
+        app
+    }
+
+    fn finish_queued_first(
+        app: &mut App,
+        tx: &mpsc::Sender<Action>,
+        rx: &mut mpsc::Receiver<Action>,
+        draft: &str,
+    ) {
+        let Action::SaveFirst { target, .. } = rx.try_recv().unwrap() else {
+            panic!("first save")
+        };
+        bind(app, target, false);
+        app.worker_update(Update::FirstReady(target), tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Goal { session_id, action: goal::Action::Create(spec), .. }) if session_id == target && spec.objective == "first")
+        );
+        assert_eq!(app.editor.text(), draft);
+        assert!(app.queued_goal_previews().next().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn queued_first_goal_keeps_its_place_when_the_sender_drains() {
+        for draft in ["a new message", "/new", "/anon", "/resume", "!echo hello"] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut app = queued_first(&tx, &mut rx);
+            assert!(tx.try_send(Action::CapacityCheck).is_ok());
+            app.worker_update(Update::GoalNotice("No goals".into()), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+            enter(&mut app, draft, &tx);
+            assert_eq!(app.editor.text(), draft);
+            assert!(rx.try_recv().is_err());
+            assert!(app.retry_goal_commands(&tx));
+            finish_queued_first(&mut app, &tx, &mut rx, draft);
+        }
+    }
+
+    #[test]
+    fn queued_first_goal_waits_for_the_settings_receipt() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = queued_first(&tx, &mut rx);
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        enter(&mut app, "/effort low", &tx);
+        let change = sent_change(&mut rx);
+        let draft = "still editing";
+        app.editor.set_text(draft).unwrap();
+        app.worker_update(Update::GoalNotice("No goals".into()), &tx);
+        assert_eq!(app.queued_goal_previews().count(), 1);
+        assert!(rx.try_recv().is_err());
+        state.preferences.revision += 1;
+        state.display.thinking = "low".into();
+        app.worker_update(
+            Update::ChatModels {
+                session_id: state.session_id,
+                state: Some(Box::new(state)),
+                change: Some(change),
+                error: None,
+            },
+            &tx,
+        );
+        finish_queued_first(&mut app, &tx, &mut rx, draft);
+    }
+
+    #[test]
+    fn queued_model_change_stays_with_its_chat_until_saved() {
+        for shortcut in [true, false] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut state = model_state(&app);
+            chat_model_update(&mut app, &state, None);
+            enter(&mut app, "/model qwen-standard", &tx);
+            let change = sent_change(&mut rx);
+            enter(&mut app, "/effort low", &tx);
+            let id = SessionId::new();
+            if shortcut {
+                app.update(Update::MailboxSummary {
+                    session_id: state.session_id,
+                    summary: Some(Box::new(quip_types::MailboxSummary {
+                        active_agents: vec![quip_types::ActiveAgent {
+                            agent_id: id,
+                            name: "Kant".into(),
+                            model: None,
+                            effort: None,
+                            run_id: None,
+                            started_at_ms: 1,
+                            phase: None,
+                            state: quip_types::AgentState::Running,
+                        }],
+                        ..Default::default()
+                    })),
+                });
+                app.toggle_agents();
+            }
+            let draft = format!("/resume {id}");
+            let switch = |app: &mut App| {
+                if shortcut {
+                    app.editor.set_text("unfinished").unwrap();
+                    assert!(app.agent_key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+                } else {
+                    enter(app, &draft, &tx);
+                }
+            };
+            switch(&mut app);
+            assert!(!app.switching);
+            assert_eq!(
+                app.editor.text(),
+                if shortcut { "unfinished" } else { &draft }
+            );
+            assert!(rx.try_recv().is_err());
+            state.preferences.revision += 1;
+            state.display.model = "qwen-standard".into();
+            chat_model_update(&mut app, &state, Some(change));
+            app.apply_requested_chat_model(&tx);
+            let Action::SetChatModels(level) = rx.try_recv().unwrap() else {
+                panic!("expected the queued effort")
+            };
+            assert_eq!(level.expected_revision, state.preferences.revision);
+            assert_eq!(level.session_id, state.session_id);
+            switch(&mut app);
+            assert!(!app.switching && rx.try_recv().is_err());
+            state.preferences.revision += 1;
+            state.display.thinking = "low".into();
+            chat_model_update(&mut app, &state, Some(level.change));
+            app.apply_requested_chat_model(&tx);
+            switch(&mut app);
+            assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_second_goal_stays_in_the_editor_while_the_first_save_is_queued() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = queued_first(&tx, &mut rx);
+        let second = "/goal queue second";
+        enter(&mut app, second, &tx);
+        assert_eq!(app.editor.text(), second);
+        assert_eq!(app.queued_goal_previews().count(), 1);
+        app.worker_update(Update::GoalNotice("No goals".into()), &tx);
+        finish_queued_first(&mut app, &tx, &mut rx, second);
     }
 
     #[test]

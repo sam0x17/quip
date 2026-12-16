@@ -33,8 +33,7 @@ While the resume picker is open, it tracks the unfinished agents it
 listed. When an agent finishes, it moves to history. Groups you expanded
 stay open until you close the picker. The first page of `/agents` includes
 active children even when earlier pages of history would otherwise hide
-them. Question waits
-retire once the parent acknowledges that the child finished or was
+them. Question waits retire once the parent acknowledges that the child finished or was
 cancelled without an answer. A new assignment replaces the previous task
 in the agent's instructions, including during a running turn. Restricted
 cross-model follow-ups need their own approval.
@@ -62,8 +61,12 @@ in-memory chat. A plain blank launch defers saving until the first use.
 During generation, you can queue goal changes, open model and permission
 controls, and steer work. A goal pause or clear can wait for the first
 tool result even when a response contains several calls. The daemon records
-the stop for that attempt. Ctrl-C still interrupts immediately. Rejected
-verification reports give the model a reason to recheck the current files.
+the stop for that attempt. Ctrl-C still interrupts immediately. The
+terminal preserves the order of pending status requests and stops for
+the running goal. Queued edits survive a full client queue, and a
+redundant resume lets the next command proceed.
+
+Rejected verification reports give the model a reason to recheck the current files.
 Goal reports stay expandable in the transcript. If Enter reaches a goal
 that just paused or blocked, the terminal can start an ordinary turn
 without resuming the goal. It keeps the draft if another terminal
@@ -333,7 +336,7 @@ scope in `/mcp` and extension controls in `/settings` remain separate work.
 
 | Milestone | Evidence so far | Still required |
 | --- | --- | --- |
-| 0: evidence and decisions | [Pinned session projection fixtures](baseline-parity.md), [Linux candidate research](linux-feasibility.md), compiler/dependency choices, initial schemas, [RTX 4090 inference, tool, image and reasoning checks](linux-feasibility.md#rtx-4090-qualification) with both Q3_K_M variants up to 184,320 tokens, Q4_K_M ruled out by size | Detection of llama.cpp CPU offload, the shipped Linux context, Linux catalog qualification; qualified performance baselines on the Mac and Linux, a Linux harness-only run and live runs (an [unqualified Mac full run](performance/reports/2026-12-11-mac-m5max-128g-63e3211.md) is published) |
+| 0: evidence and decisions | [Pinned session projection fixtures](baseline-parity.md), [Linux candidate research](linux-feasibility.md), compiler/dependency choices, initial schemas, [RTX 4090 inference, tool, image and reasoning checks](linux-feasibility.md#rtx-4090-qualification) with both Q3_K_M variants up to 184,320 tokens, Q4_K_M ruled out by size on one card, [qualified Linux performance baseline](performance/reports/2026-12-15-linux-x86_64-13th-gen-i9-13900kf-123g-63e4057.md) | Detection of llama.cpp CPU offload, the shipped Linux context, Linux catalog qualification, a qualified Mac performance baseline and live runs on both systems (an [unqualified Mac full run](performance/reports/2026-12-11-mac-m5max-128g-63e3211.md) is published) |
 | 1: persistent runtime | Journal and IPC on launchd/systemd, restart receipts, reviewed legacy settings and session imports, explicit legacy launchd cutover with interrupted rollback rehearsal, [daemon crash and storage tests](#daemon-crashes-and-storage-errors) | Installed service restart and handoff checks |
 | 2: first useful agent | Provider streaming, native tools, context projection/compaction, skills, TUI/print clients, real Mac coding and skill turns, service-managed tool and environment smoke tests, ephemeral TUI/print sessions, [session RPC v1](rpc.md) through `quip rpc` and `--mode rpc`, one-turn session events through `--mode json`, live settings and retry controls, bounded event replay and paged history | Remaining overflow fixtures |
 | 3: goals and children | Daemon goal loops, single-slot scheduling, durable two-way mail, restart recovery, isolated Git worktrees, explicit integration, child controls and resume picker, real Qwen parent/child question and reply | Live mail and interrupt checks with one inference slot |

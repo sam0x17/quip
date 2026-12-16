@@ -9,7 +9,11 @@ use quip_types::{Branch, BranchId, GoalId, RunLease, SessionId, TurnPhase};
 use tokio::sync::mpsc;
 
 #[derive(Default)]
-pub(super) struct Queue(std::collections::VecDeque<Entry>);
+pub(super) struct Queue {
+    entries: std::collections::VecDeque<Entry>,
+    waiting_for_space: bool,
+    waiting_for_settings: bool,
+}
 
 struct Entry {
     root: SessionId,
@@ -25,6 +29,22 @@ struct Entry {
 }
 
 impl Entry {
+    // Reads and owned stops need not wait for a tool or another edit.
+    // A stop for a held goal can itself be waiting on an ordinary turn.
+    fn priority(&self) -> u8 {
+        match self.command {
+            Command::List(_) | Command::Status(_) => 0,
+            Command::Change(_, Change::Pause | Change::Cancel | Change::StopAfterTool { .. }) => {
+                u8::from(self.wait.is_some())
+            }
+            _ => 2,
+        }
+    }
+
+    fn saves_chat(&self) -> bool {
+        matches!(self.command, Command::Create(_) | Command::Queue(_))
+    }
+
     fn belongs_to(&self, branch: &Branch) -> bool {
         self.session == branch.session_id && self.branch == branch.id
     }
@@ -34,11 +54,13 @@ impl Queue {
     // Keep a single bound across chats. Taking a command from the
     // displayed branch leaves other chats' pending commands intact.
     fn first_for(&self, branch: &Branch) -> Option<usize> {
-        self.0.iter().position(|entry| entry.belongs_to(branch))
+        self.entries
+            .iter()
+            .position(|entry| entry.belongs_to(branch))
     }
 
     pub(super) fn forget(&mut self, session: SessionId) {
-        self.0
+        self.entries
             .retain(|entry| entry.session != session && entry.root != session);
     }
 
@@ -49,7 +71,7 @@ impl Queue {
     }
 
     pub(super) fn advance(&mut self, lease: RunLease, count: Option<u64>) {
-        for entry in &mut self.0 {
+        for entry in &mut self.entries {
             let reached = match (entry.settled_at_entry, count) {
                 (Some(before), Some(now)) => now > before,
                 (None, None) => true,
@@ -62,7 +84,7 @@ impl Queue {
     }
 
     pub(super) fn started(&mut self, branch: &Branch, id: GoalId) {
-        for entry in &mut self.0 {
+        for entry in &mut self.entries {
             if entry.belongs_to(branch)
                 && entry.starting
                 && let Command::Change(target, _) = &mut entry.command
@@ -90,7 +112,7 @@ impl App {
         let shown = self.goal_command_branch();
         self.input
             .goal_commands
-            .0
+            .entries
             .iter()
             .filter(move |entry| shown.is_some_and(|branch| entry.belongs_to(branch)))
             .map(|entry| (entry.draft.as_str(), entry.wait.is_some()))
@@ -114,6 +136,12 @@ impl App {
             self.scroll.scroll_to_end();
             self.notice(crate::goal::HELP.into());
             return true;
+        }
+        let read_only = matches!(command, Command::Status(_) | Command::List(_));
+        // Saving the first goal replaces the temporary chat and branch.
+        // Leave later commands editable until the saved chat is ready.
+        if !read_only && self.defer_for_first_goal() {
+            return false;
         }
         let Some(session) = self.session.as_ref() else {
             self.status = "Open a chat before using /goal.".into();
@@ -170,7 +198,6 @@ impl App {
                 lease: run.lease(),
             };
         }
-        let read_only = matches!(command, Command::Status(_) | Command::List(_));
         let wait = self
             .preview
             .as_ref()
@@ -215,24 +242,27 @@ impl App {
             };
             entry.wait = None;
         }
-        let priority = stop || read_only;
+        // Preserve arrival order within each priority, even when several
+        // commands arrive while the previous one is awaiting its receipt.
+        let queue = &self.input.goal_commands;
+        let index = queue
+            .entries
+            .iter()
+            .position(|other| other.belongs_to(branch) && other.priority() > entry.priority())
+            .unwrap_or(queue.entries.len());
         if !self.pending
-            && (priority || self.input.goal_commands.first_for(branch).is_none())
+            && queue.first_for(branch).is_none_or(|first| index <= first)
             && entry.wait.is_none()
             && !self.wait_for_turn(&entry)
         {
             return self.dispatch_goal(actions, entry);
         }
-        if self.input.goal_commands.0.len() >= 64 {
+        if self.input.goal_commands.entries.len() >= 64 {
             self.status = "The command queue is full. Draft preserved.".into();
             return false;
         }
         self.status.clear();
-        if priority {
-            self.input.goal_commands.0.push_front(entry);
-        } else {
-            self.input.goal_commands.0.push_back(entry);
-        }
+        self.input.goal_commands.entries.insert(index, entry);
         self.follow_goal_commands(actions);
         true
     }
@@ -253,24 +283,56 @@ impl App {
         }
     }
 
+    /// Only one command can own the change from a temporary ID to a
+    /// saved chat. The dispatcher takes that entry out before sending it.
+    pub(super) fn defer_for_first_goal(&mut self) -> bool {
+        if self.fresh.id.is_some_and(|id| {
+            self.input
+                .goal_commands
+                .entries
+                .iter()
+                .any(|entry| entry.session == id && entry.saves_chat())
+        }) {
+            self.status =
+                "Saving the first goal. Draft preserved. Press Enter again when ready.".into();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn goal_commands_need_tick(&self) -> bool {
+        let queue = &self.input.goal_commands;
+        queue.waiting_for_space || (queue.waiting_for_settings && !self.chat_settings_pending())
+    }
+
+    pub(super) fn retry_goal_commands(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if !self.goal_commands_need_tick() || (actions.capacity() == 0 && !actions.is_closed()) {
+            return false;
+        }
+        self.follow_goal_commands(actions);
+        true
+    }
+
     pub(super) fn follow_goal_commands(&mut self, actions: &mpsc::Sender<Action>) {
+        self.input.goal_commands.waiting_for_space = false;
+        self.input.goal_commands.waiting_for_settings = false;
         if self.pending || self.switching || self.input.closing {
             return;
         }
         while let Some(index) = self
             .goal_command_branch()
             .and_then(|branch| self.input.goal_commands.first_for(branch))
-            && let Some(mut entry) = self.input.goal_commands.0.remove(index)
+            && let Some(mut entry) = self.input.goal_commands.entries.remove(index)
         {
             if entry.wait.is_some_and(|lease| {
                 self.is_working() && self.run.as_ref().is_some_and(|run| run.lease() == lease)
             }) {
-                self.input.goal_commands.0.push_front(entry);
+                self.input.goal_commands.entries.insert(index, entry);
                 return;
             }
             if entry.implicit && !self.goal_loaded && self.started_goal.is_none() && !entry.starting
             {
-                self.input.goal_commands.0.push_front(entry);
+                self.input.goal_commands.entries.insert(index, entry);
                 return;
             }
             if entry.starting
@@ -282,6 +344,24 @@ impl App {
                 );
                 continue;
             }
+            // A first save carries over acknowledged preferences only.
+            // Keep the accepted objective separate from any newer draft.
+            if self.fresh.id == Some(entry.session)
+                && entry.saves_chat()
+                && self.chat_settings_pending()
+            {
+                self.input.goal_commands.waiting_for_settings = true;
+                self.input.goal_commands.entries.insert(index, entry);
+                return;
+            }
+            // The app is the only producer. If the worker is busy, leave
+            // the command in its chat and recheck its target on a draw tick.
+            // Once sent, only the worker may resolve the receipt.
+            if actions.capacity() == 0 && !actions.is_closed() {
+                self.input.goal_commands.waiting_for_space = true;
+                self.input.goal_commands.entries.insert(index, entry);
+                return;
+            }
             if self.wait_for_turn(&entry) {
                 if let Command::Change(Some(id), Change::Replace(_)) = &entry.command
                     && !entry.pausing
@@ -291,14 +371,19 @@ impl App {
                     entry.pausing = self.pause_goal(actions);
                 }
                 entry.wait = None;
-                self.input.goal_commands.0.push_front(entry);
+                self.input.goal_commands.entries.insert(index, entry);
                 return;
             }
             let draft = entry.draft.clone();
             if !self.dispatch_goal(actions, entry) {
                 self.notice(format!("Could not send queued command: {draft}"));
+                return;
             }
-            return;
+            // A redundant resume was handled locally. It has no receipt
+            // that could otherwise release the next command.
+            if self.pending {
+                return;
+            }
         }
     }
 
@@ -405,6 +490,160 @@ mod tests {
             app.queued_goal_previews().next(),
             Some(("/goal edit revise", true))
         );
+    }
+
+    #[test]
+    fn priority_commands_pass_a_waiting_edit_in_submission_order() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(8);
+        generating(&mut app, &tx);
+        app.pending = true;
+        for arg in ["status", "clear", "list"] {
+            assert!(app.goal_command(&tx, arg, &format!("/goal {arg}")));
+        }
+        let goal = app.displayed_goal_id();
+        let current = app.run.as_ref().unwrap().lease();
+        assert!(rx.try_recv().is_err());
+        for arg in ["status", "clear", "list"] {
+            app.update(Update::GoalNotice("Accepted".into()));
+            app.follow_goal_commands(&tx);
+            let Ok(Action::Goal { draft, action, .. }) = rx.try_recv() else {
+                panic!("expected {arg}");
+            };
+            assert_eq!(draft, format!("/goal {arg}"));
+            if arg == "clear" {
+                assert!(matches!(action, Command::Change(id, Change::StopAfterTool {
+                    lease, cancel: true
+                }) if id == goal && lease == current));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        assert_eq!(
+            app.queued_goal_previews().collect::<Vec<_>>(),
+            [("/goal edit revise", true)]
+        );
+    }
+
+    #[test]
+    fn a_full_worker_queue_retries_a_released_goal_command_once() {
+        use crate::app::frame_trace::Frames;
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        let tick = |app: &mut App| {
+            app.draw_tick(&tx, &mut Frames::new(None), false, |_, _, _| Ok(()))
+                .unwrap();
+        };
+        generating(&mut app, &tx);
+        app.editor.set_text("draft").unwrap();
+        assert!(tx.try_send(Action::CapacityCheck).is_ok());
+        let mut next = app.preview.clone().unwrap();
+        next.settled_tools = Some(4);
+        next.revision += 1;
+        app.worker_update(Update::Preview(next), &tx);
+        tick(&mut app);
+        assert_eq!(
+            app.queued_goal_previews().next(),
+            Some(("/goal edit revise", false))
+        );
+        assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+        tick(&mut app);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+            action: Command::Change(_, Change::Edit(spec)), ..
+        }) if spec.objective == "revise"));
+        assert!(app.queued_goal_previews().next().is_none());
+        app.update(Update::GoalNotice("Edited".into()));
+        tick(&mut app);
+        assert!(!matches!(rx.try_recv(), Ok(Action::Goal { .. })));
+        assert_eq!(app.editor.text(), "draft");
+    }
+
+    #[test]
+    fn idle_chat_retries_after_a_silent_worker_drain() {
+        use crate::app::{
+            frame_trace::Frames,
+            schedule::{Schedule, WORK_INTERVAL},
+            tests::prime_patch_subscription,
+        };
+        use std::time::Instant;
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        prime_patch_subscription(&mut app);
+        app.pending = true;
+        assert!(app.goal_command(&tx, "list", "/goal list"));
+        assert!(tx.try_send(Action::CapacityCheck).is_ok());
+        app.worker_update(Update::Accepted, &tx);
+        let now = Instant::now();
+        let mut schedule = Schedule::default();
+        schedule.drew(now);
+        assert_eq!(
+            schedule.deadline(false, app.ticking(), now, || false),
+            Some(now + WORK_INTERVAL)
+        );
+        assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
+        app.draw_tick(&tx, &mut Frames::new(None), false, |_, _, _| Ok(()))
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: Command::List(_),
+                ..
+            })
+        ));
+        assert!(!app.ticking());
+    }
+
+    #[test]
+    fn late_agent_delivery_cannot_release_a_new_goals_clear() {
+        use crate::app::tests::prime_patch_subscription;
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(8);
+        prime_patch_subscription(&mut app);
+        let session = app.session.as_ref().unwrap().id;
+        app.pending = true;
+        assert!(app.goal_command(&tx, "first", "/goal first"));
+        app.worker_update(Update::Accepted, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: Command::Create(_),
+                ..
+            })
+        ));
+        assert!(app.goal_command(&tx, "clear", "/goal clear"));
+        let status = app.status.clone();
+        app.worker_update(Update::MailDelivery("Sent to Hume.".into()), &tx);
+        assert!(app.pending);
+        assert_eq!(app.status, status);
+        assert_eq!(
+            app.queued_goal_previews().next(),
+            Some(("/goal clear", false))
+        );
+        let id = GoalId::new();
+        app.worker_update(Update::GoalStarted(session, id), &tx);
+        assert!(rx.try_recv().is_err());
+        app.worker_update(Update::GoalNotice("Started".into()), &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Goal{action: Command::Change(Some(target), Change::Cancel), ..}) if target == id)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_redundant_resume_does_not_strand_the_next_ready_command() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let session = app.session.as_ref().unwrap().id;
+        app.update(card(session, GoalId::new()));
+        app.pending = true;
+        for arg in ["resume", "queue next"] {
+            assert!(app.goal_command(&tx, arg, &format!("/goal {arg}")));
+        }
+        app.update(Update::GoalNotice("Accepted".into()));
+        app.follow_goal_commands(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+            action: Command::Queue(spec), ..
+        }) if spec.objective == "next"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -516,16 +755,16 @@ mod tests {
         session.root_id = root.id;
         app.update(attach(session, child.branch.unwrap(), None));
         generating(&mut app, &tx);
-        assert_eq!(app.input.goal_commands.0.len(), 2);
+        assert_eq!(app.input.goal_commands.entries.len(), 2);
         app.update(Update::Deleted(root));
-        assert!(app.input.goal_commands.0.is_empty());
+        assert!(app.input.goal_commands.entries.is_empty());
 
         let mut private = attached();
         let id = private.session.as_ref().unwrap().id;
         private.update(Update::AnonymousOpened(id));
         generating(&mut private, &tx);
         private.update(Update::AnonymousLost);
-        assert!(private.input.goal_commands.0.is_empty());
+        assert!(private.input.goal_commands.entries.is_empty());
         assert!(rx.try_recv().is_err());
     }
 }

@@ -61,6 +61,7 @@ impl App {
         frames.receive(Cause::Settings, dirty);
         dirty |= self.poll_settings(actions);
         frames.receive(Cause::Settings, dirty);
+        dirty |= self.retry_goal_commands(actions);
         dirty |= self.apply_requested_chat_model(actions);
         dirty |= self.poll_model_catalog();
         dirty |= self.poll_terminal_download();

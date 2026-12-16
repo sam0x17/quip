@@ -7386,6 +7386,19 @@ You can enter goal commands during a step. Pause and clear target the
 displayed goal and allow a running tool to finish before stopping. A command
 waiting in the terminal for a step to finish or another command's receipt
 is local to that terminal. Keep it open until Quip confirms the change.
+Status requests and stops for the running goal can pass an edit that
+is waiting for a tool. Quip sends these requests in the order you entered
+them. If the terminal's connection to its worker is busy, queued commands
+stay in the terminal until the worker has room for them.
+
+When a goal is the first message in a new chat, Quip waits for any pending
+chat settings to save before it creates the chat. If you press Enter on
+another message in the meantime, the text stays in the editor. Press Enter
+again once the chat opens. Finish saving model changes before switching
+chats or opening an agent timeline. If the first
+goal in a blank chat is still waiting to be saved, a second objective
+stays in the editor. Press Enter again once the chat opens.
+
 You can read older messages while waiting. The daemon counts settled tool
 calls across model requests in the same run attempt. The terminal uses
 that count even when the tool result is outside the displayed page.
@@ -13491,10 +13504,12 @@ shows `(NAME)`; any other `HEAD`, a commit ID or a ref outside `refs/heads/`,
 shows `(detached)`. A reftable repository's `HEAD` always names `.invalid`, so
 for it alone the terminal runs
 `git --no-optional-locks symbolic-ref --quiet --short HEAD` in the
-repository's directory, showing `(detached)` when git names no branch.
-The watcher checks the worktree and shared reftable lists before asking
-Git for a fresh label. The
-walk follows the directory as written, so a chat whose directory is gone shows
+repository's directory. Exit code 1 means `(detached)`. On other failures
+Quip retries at the next 200 ms check. After two failures it hides the
+label and retries every two seconds. A change to the worktree or shared
+reftable list triggers a fresh lookup at the next check.
+
+The walk follows the directory as written, so a chat whose directory is gone shows
 the branch of the repository around it. Before this, every attach ran `git
 symbolic-ref` and a detached `HEAD` showed no branch. On the M5 Max,
 `tui/attach_replace/100_nodes` fell from 9.83 ms to 1.65 ms at the median
