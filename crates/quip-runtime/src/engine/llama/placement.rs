@@ -249,17 +249,19 @@ pub(super) struct MemoryReport {
 }
 
 impl MemoryReport {
-    /// For a split with measured cache geometry, prove each CUDA row
-    /// separately. A matching aggregate can hide a different split.
-    pub(super) fn matches_pool(&self, expected: [u64; 2]) -> bool {
-        self.reported_rows == 3
+    /// Check every CUDA row separately, including the single-card case.
+    /// A matching aggregate can hide a different split or host offload.
+    pub(super) fn matches_pool(&self, expected: impl AsRef<[u64]>) -> bool {
+        let expected = expected.as_ref();
+        matches!(expected.len(), 1 | 2)
+            && self.reported_rows == expected.len() + 1
             && self.host.context == Some(0)
-            && self.devices.len() == 2
+            && self.devices.len() == expected.len()
             && self
                 .devices
                 .iter()
                 .zip(expected)
-                .all(|(row, bytes)| row.context == Some(bytes))
+                .all(|(row, &bytes)| row.context == Some(bytes))
     }
 
     /// The weight bytes on every GPU together.

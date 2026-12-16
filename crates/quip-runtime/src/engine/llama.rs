@@ -1242,14 +1242,8 @@ impl Spawned {
             std::net::SocketAddr::V4(address) => address,
             _ => return Err(LlamaError::Invalid("llama.cpp requires an IPv4 listener")),
         };
-        let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
-            .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
-            .with_tokenizer_endpoint(&format!(
-                "http://{address}/v1/chat/completions/input_tokens"
-            ))
-            .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
-            .with_api_key(&api_key);
         let mut control = Control::new(address, api_key)?;
+        let endpoint = control.endpoint()?;
         control.inventory = inventory;
         let control = Arc::new(control);
         command.arg("--port").arg(address.port().to_string());
@@ -1934,6 +1928,19 @@ struct Control {
 }
 
 impl Control {
+    fn endpoint(&self) -> Result<EndpointConfig, LlamaError> {
+        let address = self.address;
+        Ok(
+            EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
+                .map_err(|_| LlamaError::Invalid("invalid llama.cpp endpoint"))?
+                .with_tokenizer_endpoint(&format!(
+                    "http://{address}/v1/chat/completions/input_tokens"
+                ))
+                .map_err(|_| LlamaError::Invalid("invalid llama.cpp tokenizer endpoint"))?
+                .with_api_key(&self.api_key),
+        )
+    }
+
     fn new(address: SocketAddrV4, api_key: String) -> Result<Self, LlamaError> {
         let client = Client::builder()
             .timeout(CONTROL_TIMEOUT)

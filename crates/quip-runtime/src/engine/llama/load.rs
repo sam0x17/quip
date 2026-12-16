@@ -333,10 +333,10 @@ pub(super) struct SplitLoad {
 
 /// Per-device forecast and exact context counters derived together from
 /// one staged model section. The ordinary single-slot path has no pool.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct PoolBudget {
-    pub context_bytes: [u64; 2],
-    pub free_mib: [u64; 2],
+    pub context_bytes: Vec<u64>,
+    pub free_mib: Vec<u64>,
     pub reserve_mib: u64,
 }
 
@@ -345,7 +345,7 @@ impl PoolBudget {
     /// establish that every card still has its reserve after loading.
     /// A short reading alone does not disqualify this worker.
     fn check_reserve(
-        self,
+        &self,
         gpu: Option<&GpuState>,
         worker: Option<Worker>,
     ) -> Result<(), LoadError> {
@@ -375,8 +375,8 @@ impl PoolBudget {
 
     /// Keep the mixed-workload reserve even when a previous cold load
     /// fitted with less free memory. A larger observed load raises the floor.
-    pub(super) fn need(self, context_tokens: u32, previous: Option<&[FullLoad]>) -> LoadNeed {
-        let mut mib = self.free_mib;
+    pub(super) fn need(&self, context_tokens: u32, previous: Option<&[FullLoad]>) -> LoadNeed {
+        let mut mib = self.free_mib.clone();
         if let Some(previous) = previous {
             for (required, last) in mib.iter_mut().zip(previous) {
                 *required = (*required).max(last.worker_mib.saturating_add(self.reserve_mib));
@@ -384,7 +384,7 @@ impl PoolBudget {
         }
         LoadNeed {
             context_tokens,
-            mib: mib.to_vec(),
+            mib,
             source: NeedSource::Estimated,
         }
     }
@@ -448,7 +448,7 @@ pub(super) struct Loader {
     pub(super) approval: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// The router's process ID; its only child is the model's worker.
     router_pid: u32,
-    context_tokens: u32,
+    pub(super) context_tokens: u32,
     /// Only GPU offload is checked; the CPU profile holds everything in host
     /// memory by design.
     offload: Option<Offload>,
@@ -552,7 +552,7 @@ impl Loader {
         worker: Worker,
     ) -> Result<Instant, LlamaError> {
         let activity = &gate.activity;
-        let pool = self.pool.ok_or(LlamaError::InvalidStatus)?;
+        let pool = self.pool.as_ref().ok_or(LlamaError::InvalidStatus)?;
         let _guard = self.fixed_check.lock().await;
         let _waiting = Waiting(&self.fixed_wait);
         let mut dispatch = Dispatch::default();
@@ -602,7 +602,7 @@ impl Loader {
     /// Re-sample after an idle observation. A foreign process, a failed
     /// reading or a host limit is not proof of a permanently short pair.
     pub(super) async fn short_reserve(&self, activity: &Activity, worker: Worker) -> bool {
-        let Some(pool) = self.pool else { return false };
+        let Some(pool) = &self.pool else { return false };
         match self
             .admit(
                 None,
@@ -624,27 +624,52 @@ impl Loader {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn bound_devices(&self) -> Result<Vec<String>, String> {
+        let gpu = self.gpu_state().await.ok_or("Missing GPU inventory.")?;
+        if gpu.devices.is_empty()
+            || gpu
+                .devices
+                .iter()
+                .any(|row| row.unlisted || row.uuid.is_empty())
+        {
+            return Err("A worker device disappeared.".into());
+        }
+        Ok(gpu.devices.into_iter().map(|row| row.uuid).collect())
+    }
+
     fn model(&self) -> String {
         self.router.model_id.clone()
     }
 
     pub(super) fn fixed_count(&self) -> Option<u8> {
-        self.offload.as_ref()?.split.as_ref()?.fixed_slots
+        let offload = self.offload.as_ref()?;
+        match &offload.split {
+            Some(split) => split.fixed_slots,
+            None => self
+                .pool
+                .as_ref()
+                .filter(|pool| pool.context_bytes.len() == 1 && pool.free_mib.len() == 1)
+                .map(|_| 1),
+        }
     }
 
     /// Use the exact worker whose full load was checked. A new server
     /// process, including one with the same PID, has different slots.
     pub(super) async fn fixed_worker(&self) -> Result<super::slots::Identity, LlamaError> {
-        let split = self
+        let offload = self
             .offload
             .as_ref()
-            .and_then(|gpu| gpu.split.as_ref())
-            .filter(|split| split.devices.len() >= 2 && !self.keep_partial)
+            .filter(|_| !self.keep_partial)
             .ok_or(LlamaError::InvalidStatus)?;
-        let count = split
-            .fixed_slots
-            .filter(|n| (2..=16).contains(n))
-            .ok_or(LlamaError::InvalidStatus)?;
+        let count = self.fixed_count().ok_or(LlamaError::InvalidStatus)?;
+        let devices = match &offload.split {
+            None if count == 1 => 1,
+            Some(split) if (2..=16).contains(&count) && split.devices.len() >= 2 => {
+                split.devices.len()
+            }
+            _ => return Err(LlamaError::InvalidStatus),
+        };
         let state = self.state.lock().await;
         let worker = state.worker.ok_or(LlamaError::InvalidStatus)?;
         if state.failure.is_some()
@@ -661,7 +686,7 @@ impl Loader {
             worker,
             count: usize::from(count),
             window: u64::from(self.context_tokens),
-            devices: split.devices.len(),
+            devices,
         })
     }
 
@@ -815,7 +840,7 @@ impl Loader {
         activity: &Activity,
     ) -> Result<Pass, LoadError> {
         let fixed_pool = match self.fixed_count() {
-            Some(_) => Some(self.pool.ok_or_else(|| {
+            Some(_) => Some(self.pool.as_ref().ok_or_else(|| {
                 LoadError::Host("The fixed-slot worker has no staged memory budget.".into())
             })?),
             None => None,
@@ -996,7 +1021,7 @@ impl Loader {
             return None;
         }
         let offload = self.offload.as_ref()?;
-        if let Some(pool) = self.pool {
+        if let Some(pool) = &self.pool {
             return Some(pool.need(self.context_tokens, offload.expected.last().as_deref()));
         }
         let context = u64::from(self.context_tokens);
@@ -1088,7 +1113,10 @@ impl Loader {
                     .map_err(LoadError::ResidentLimit)?;
             }
         } else if gpu.limited() {
-            let reserve = self.pool.map_or(RESERVE_MIB, |pool| pool.reserve_mib);
+            let reserve = self
+                .pool
+                .as_ref()
+                .map_or(RESERVE_MIB, |pool| pool.reserve_mib);
             let unverified = || {
                 LoadError::Host(
                     "This load has no verified VRAM estimate for the selected GPU limits.".into(),
@@ -1253,10 +1281,10 @@ impl Loader {
             Some(mark) => placement.report_after(mark).await,
             None => placement.current_report().await,
         };
-        let error = if self.pool.is_some_and(|pool| {
+        let error = if self.pool.as_ref().is_some_and(|pool| {
             report
                 .as_ref()
-                .is_none_or(|r| !r.matches_pool(pool.context_bytes))
+                .is_none_or(|r| !r.matches_pool(&pool.context_bytes))
         }) {
             Some("The worker did not confirm the expected context allocation on each GPU.")
         } else if !placement.cache_matches(report.as_ref()) {

@@ -23,7 +23,6 @@ struct Domain {
 
 /// Admissions for one verified group of resident Linux workers.
 pub struct Workers {
-    domains: Vec<Domain>,
     queue: Mutex<Queue>,
     changed: Arc<Notify>,
     child_window: u64,
@@ -31,6 +30,8 @@ pub struct Workers {
 
 #[derive(Default)]
 struct Queue {
+    domains: Vec<Domain>,
+    closed: bool,
     waiting: BTreeMap<u64, Order>,
     next: u64,
 }
@@ -130,8 +131,10 @@ impl Workers {
             })
             .collect();
         Ok(Self {
-            domains,
-            queue: Mutex::default(),
+            queue: Mutex::new(Queue {
+                domains,
+                ..Queue::default()
+            }),
             changed,
             child_window: candidate.evaluation().child_window,
         })
@@ -148,10 +151,71 @@ impl Workers {
     /// A closed generation refuses all still-unsent work. Running streams
     /// stay charged until the original worker confirms completion.
     pub fn close(&self) {
-        let _queue = self.queue();
-        for domain in &self.domains {
+        let mut queue = self.queue();
+        queue.closed = true;
+        for domain in &queue.domains {
             domain.worker.ledger.close();
         }
+    }
+
+    /// Switch one failed worker in the same checked layout. The owner
+    /// proves the old router has exited before staging the new one.
+    /// Outstanding grants always stay on the old ledger. A different
+    /// layout or changed device selection needs a new group.
+    #[cfg(test)]
+    pub(in crate::engine) fn replace_idle(
+        &self,
+        index: usize,
+        worker: Worker,
+    ) -> Result<(), Refusal> {
+        let mut queue = self.queue();
+        if queue.closed {
+            return Err(Refusal::Draining);
+        }
+        let prior = &mut queue
+            .domains
+            .get_mut(index)
+            .ok_or(Refusal::UnknownCopy)?
+            .worker;
+        if prior.devices != worker.devices {
+            return Err(Refusal::InvalidPlan);
+        }
+        {
+            let old = prior.ledger.lock();
+            if old.accepting || !old.rows.is_empty() || !old.waiting.is_empty() {
+                return Err(Refusal::Draining);
+            }
+            let mut fresh = worker
+                .ledger
+                .0
+                .try_lock()
+                .map_err(|_| Refusal::InvalidPlan)?;
+            if !fresh.accepting
+                || !fresh.rows.is_empty()
+                || !fresh.waiting.is_empty()
+                || fresh.group.is_some()
+            {
+                return Err(Refusal::InvalidPlan);
+            }
+            match (&old.plan, &fresh.plan) {
+                (
+                    Plan::Llama {
+                        devices, sequences, ..
+                    },
+                    Plan::Llama {
+                        devices: next,
+                        sequences: count,
+                        host_cache: false,
+                        layout: Layout::Fixed,
+                    },
+                ) if devices == next && sequences == count => {}
+                _ => return Err(Refusal::InvalidPlan),
+            }
+            fresh.group = Some(Arc::downgrade(&self.changed));
+        }
+        *prior = worker;
+        self.changed.notify_waiters();
+        Ok(())
     }
 
     /// Return a worker index in validation order and its real reservation.
@@ -202,7 +266,37 @@ impl Workers {
                 self.changed.notify_waiters();
                 return Ok(grant);
             }
-            change.await;
+            // An abandoned stream may be the last event in this group.
+            // A waiter owns its deadline even without a status reader or
+            // a drain monitor. Expiry flags uncertainty, never frees a slot.
+            let deadline = self
+                .queue()
+                .domains
+                .iter()
+                .filter_map(|domain| {
+                    let state = domain.worker.ledger.lock();
+                    state
+                        .rows
+                        .values()
+                        .filter_map(|row| match row.phase {
+                            Phase::Draining(since) => since.checked_add(ORPHAN_AFTER),
+                            _ => None,
+                        })
+                        .min()
+                })
+                .min();
+            if let Some(deadline) = deadline {
+                tokio::select! {
+                    () = change => {},
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        for domain in &self.queue().domains {
+                            domain.worker.ledger.lock().expire(Instant::now());
+                        }
+                    }
+                }
+            } else {
+                change.await;
+            }
         }
     }
 
@@ -210,13 +304,12 @@ impl Workers {
         // All callers lock the queue first, then ledgers in plan order.
         // No ledger ever locks the queue. An idle signal only wakes tasks.
         let mut queue = self.queue();
-        let mut states: Vec<_> = self
-            .domains
-            .iter()
-            .map(|d| d.worker.ledger.lock())
-            .collect();
+        let Queue {
+            waiting, domains, ..
+        } = &mut *queue;
+        let mut states: Vec<_> = domains.iter().map(|d| d.worker.ledger.lock()).collect();
         let allowed = |index: usize, req: Request| {
-            let role = self.domains[index].role;
+            let role = domains[index].role;
             (if req.session == req.root {
                 role != Role::Agents
             } else {
@@ -246,7 +339,7 @@ impl Workers {
             if !state.accepting || !allowed(index, req) || !state.waiting.is_empty() {
                 continue;
             }
-            let eligible = queue.waiting.values().filter(|o| allowed(index, o.request));
+            let eligible = waiting.values().filter(|o| allowed(index, o.request));
             let Some(first) = eligible.clone().next() else {
                 continue;
             };
@@ -267,7 +360,7 @@ impl Workers {
                 choices.push((
                     !same,
                     state.rows.len(),
-                    std::cmp::Reverse(self.domains[index].preference),
+                    std::cmp::Reverse(domains[index].preference),
                     index,
                     slot,
                 ));
@@ -302,11 +395,11 @@ impl Workers {
             ..ticket.order
         };
         state.reserve(order, slot);
-        queue.waiting.remove(&ticket.order.ticket);
+        waiting.remove(&ticket.order.ticket);
         Ok(Some((
             index,
             Reservation {
-                ledger: self.domains[index].worker.ledger.clone(),
+                ledger: domains[index].worker.ledger.clone(),
                 order,
                 slot,
                 summary: SummaryRetry::default(),

@@ -551,3 +551,12 @@ fn two_small_windows_cannot_replace_one_large_window_or_reuse_its_proof() {
     data.aggregate.remove(&2);
     assert_eq!(choose(&data), 0);
 }
+
+impl Candidate {
+    pub(crate) fn two_card_fixture() -> (CapacityProfile, Self) {
+        (
+            profile("llama.cpp"),
+            resident(&[(&[FIRST], 1), (&[SECOND], 1)], 220.),
+        )
+    }
+}

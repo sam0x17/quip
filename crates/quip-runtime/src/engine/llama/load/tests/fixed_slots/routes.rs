@@ -1,4 +1,5 @@
 mod agents;
+mod independent;
 mod queued;
 mod status;
 

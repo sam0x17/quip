@@ -19,6 +19,7 @@ use std::{
 
 struct Route {
     worker: FixedPool,
+    assigned: Option<Mutex<Option<Reservation>>>,
     residency: Arc<Residency>,
     session: SessionId,
     model: String,
@@ -85,8 +86,20 @@ impl FixedPool {
         session: SessionId,
         model: String,
     ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
+        self.assigned_route(provider, residency, session, model, None)
+    }
+
+    pub(super) fn assigned_route(
+        &self,
+        provider: OpenAiProvider,
+        residency: Arc<Residency>,
+        session: SessionId,
+        model: String,
+        assigned: Option<Reservation>,
+    ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
         let gate = Arc::new(Route {
             worker: self.clone(),
+            assigned: assigned.map(|grant| Mutex::new(Some(grant))),
             residency,
             session,
             model,
@@ -193,10 +206,26 @@ impl Route {
             tokens: worker.binding.identity.window,
             exclusive,
         };
-        let reservation = worker
-            .reserve_at(request, position)
-            .await
-            .map_err(|err| err.to_string())?;
+        let reservation = if let Some(assigned) = &self.assigned {
+            let grant = assigned
+                .lock()
+                .expect("assigned slot")
+                .take()
+                .ok_or("This assignment was already used.")?;
+            if position.is_some() || !grant.assigned_to(&worker.binding.ledger, request) {
+                return Err("The selected slot no longer matches this request.".into());
+            }
+            worker
+                .check(grant.slot())
+                .await
+                .map_err(|err| err.to_string())?;
+            grant
+        } else {
+            worker
+                .reserve_at(request, position)
+                .await
+                .map_err(|err| err.to_string())?
+        };
         let mut state = self.state.lock().expect("fixed slot lease");
         if state.dispatch.is_some()
             || !state

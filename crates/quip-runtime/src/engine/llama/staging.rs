@@ -79,11 +79,15 @@ impl Section {
         if !self.per_model && self.worker == LinuxLayout::default() {
             return Ok(model.context_tokens);
         }
+        let single = layout.gpus == 1
+            && self.worker.sequences() == 1
+            && self.worker.layout == Layout::Fixed
+            && self.worker.kv_cache == KvCache::F16;
         // Keep the dedicated partial-offload cache and projector options
         // separate from the ordinary full-offload proposal.
         if compute != Compute::FullOffload
             || model.kv_cache != KvCache::F16
-            || layout.gpus < 2
+            || (layout.gpus < 2 && !single)
             || layout.pipeline != PipelineMode::Off
             || (self.worker.sequences() > 1 && self.worker.layout != Layout::Fixed)
         {
@@ -123,7 +127,36 @@ impl Section {
         let slots = self.worker.sequences();
         let q8 = self.worker.kv_cache == KvCache::Q8;
         if slots == 1 && !q8 {
-            return Ok(None);
+            if self.worker.layout != Layout::Fixed || layout.gpus != 1 {
+                return Ok(None);
+            }
+            let window = u64::from(pool);
+            if model.overhead != Some(QWEN4_B13085_OVERHEAD)
+                || model.placement.gpu_bytes != 17_157_345_792
+                || model.placement.projector_bytes != 899_263_424
+                || window != crate::capacity::elastic::ROOT_WINDOW
+                || device.is_none_or(|set| set.gpus.len() != 1 || !set.gpus[0].qualified)
+            {
+                return Err(LlamaError::Invalid(
+                    "unsupported independent worker profile",
+                ));
+            }
+            // One fully resident Q3 worker has ten F16 attention blocks
+            // and one recurrent state. Check actual bytes after every load.
+            let estimate = VramModel {
+                weights_bytes: model.placement.gpu_bytes,
+                projector_bytes: model.placement.projector_bytes,
+                overhead: QWEN4_B13085_OVERHEAD,
+            };
+            let reserve = self.worker.reserve();
+            let free = estimate.predict(window) + 90 * MIB + reserve;
+            return Ok(Some(load::PoolBudget {
+                context_bytes: vec![
+                    66_158_592 + 10 * estimate.overhead.kv_bytes_per_attention_block * window,
+                ],
+                free_mib: vec![free.div_ceil(MIB)],
+                reserve_mib: reserve / MIB,
+            }));
         }
         // The context allocations below describe only Qwen4 Q3_K_M on
         // b13085 with five attention blocks per card, in CUDA order.
@@ -169,11 +202,13 @@ impl Section {
         let pool = u64::from(pool);
         let reserve = self.worker.reserve();
         let rotations = if q8 { 5 * placement::Q8_BLOCK_FIXED } else { 0 };
-        let free_mib = std::array::from_fn(|i| {
-            vram.predict_device_for(layers, &layout.loads[i], pool, estimate)
-                .saturating_add(rotations + GROWTH + reserve)
-                .div_ceil(MIB)
-        });
+        let free_mib = (0..2)
+            .map(|i| {
+                vram.predict_device_for(layers, &layout.loads[i], pool, estimate)
+                    .saturating_add(rotations + GROWTH + reserve)
+                    .div_ceil(MIB)
+            })
+            .collect();
 
         // Compare actual cache bytes separately from the forecast. The
         // worker charges KV per pool token, recurrent state per sequence
@@ -186,7 +221,7 @@ impl Section {
         let context_bytes = [33_226_752_u64, 32_931_840]
             .map(|recurrent| recurrent * u64::from(slots) + pool * kv + rotations);
         Ok(Some(load::PoolBudget {
-            context_bytes,
+            context_bytes: context_bytes.to_vec(),
             free_mib,
             reserve_mib: reserve / MIB,
         }))
@@ -390,6 +425,26 @@ impl Inventory {
         }
         result
     }
+}
+
+#[cfg(test)]
+pub(super) fn independent_fixture() -> PreparedModel {
+    use super::tests::{device, fixture, private_temp, unreadable_gpu};
+
+    let root = private_temp();
+    let mut model = fixture(root.path());
+    model.context_tokens = 131_072;
+    let devices = device(unreadable_gpu());
+    let layout = model.validated_layout(Some(&devices)).unwrap();
+    let worker = LinuxLayout::new(1, Layout::Fixed, KvCache::F16).unwrap();
+    Inventory::default()
+        .add_section(
+            &model,
+            Some(&devices),
+            &layout,
+            Section::for_model(worker, true),
+        )
+        .unwrap()
 }
 
 /// Exercise the actual staged split and budget in the fake router.

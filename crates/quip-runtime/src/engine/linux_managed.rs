@@ -308,7 +308,7 @@ type Launched = std::pin::Pin<Box<dyn Future<Output = Result<LlamaEngine, LlamaE
 #[cfg(test)]
 type WorkerLaunch =
     Arc<dyn Fn(LlamaConfig, Vec<LlamaConfig>, Stores, LinuxLayout) -> Launched + Send + Sync>;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) type RouterLaunch =
     Arc<dyn Fn(LlamaConfig, Vec<LlamaConfig>, Stores) -> Launched + Send + Sync>;
 

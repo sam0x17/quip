@@ -2,6 +2,8 @@
 //! No discovery, load, worker replacement or fallback on this path.
 
 mod admission;
+#[cfg(test)]
+pub(super) mod group;
 
 use super::{CONTROL_TIMEOUT, LlamaEngine, LlamaError, LlamaGate, ModelState, placement::Worker};
 use crate::engine::pool::{Layout, Ledger, Plan, Position, Refusal, Request, Reservation};

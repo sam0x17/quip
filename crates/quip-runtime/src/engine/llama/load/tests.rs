@@ -2601,6 +2601,72 @@ mod fixed_slots {
     }
 
     #[tokio::test]
+    async fn independent_slots_require_a_matching_window_and_the_exact_resident_cache() {
+        const SLOT: u32 = 131_072;
+        // CUDA0 carries every attention block and the one recurrent state.
+        const BYTES: u64 = 3_421_601_792;
+        for fault in 0..5 {
+            let prepared = crate::engine::llama::staging::independent_fixture();
+            assert!(prepared.split.is_none());
+            let pool = prepared.pool.unwrap();
+            assert_eq!(pool.context_bytes, [BYTES]);
+            assert_eq!(pool.free_mib.len(), 1);
+            let mut memory = full_offload_memory();
+            memory["n_ctx"] = json!(SLOT);
+            memory["devices"][0]["context"] = json!(BYTES);
+            if fault == 1 {
+                memory["devices"][0]["context"] = json!(BYTES - 1);
+            }
+            if fault == 2 {
+                memory["devices"][1]["context"] = json!(1);
+            }
+            let mut harness = Harness::gpu_sized(
+                FULL_RSS_KIB,
+                Some(memory),
+                timing(),
+                private_temp(),
+                SLOT,
+                Some(ESTIMATE),
+            )
+            .await;
+            harness.gate.loader = harness.gate.loader.with_pool(Some(pool));
+            assert_eq!(harness.gate.loader.fixed_count(), Some(1));
+            harness.fake.with(|state| {
+                state.properties = properties_for(SLOT);
+                state.properties["total_slots"]=json!(if fault==3 {2} else {1});
+                state.slots=json!([{"id":0,"is_processing":false,"n_ctx":if fault==4 {SLOT/2} else {SLOT}}]);
+            });
+            if matches!(fault, 1 | 2) {
+                let error = harness.dispatch().await.unwrap_err();
+                assert!(error.contains("expected context allocation"), "{error}");
+                assert_eq!(harness.fake.unload_requests(), 1);
+                continue;
+            }
+            harness.dispatch().await.unwrap();
+            let gate = Arc::new(harness.gate);
+            let _pool = FixedPool::new(&gate).unwrap();
+            let _lease = gate.acquire().unwrap();
+            let _fixed = gate.activity.hold_fixed();
+            let binding = FixedSlots::bind(gate).await;
+            if fault == 0 {
+                let binding = binding.unwrap();
+                let reserved = binding
+                    .reserve(Request {
+                        tokens: u64::from(SLOT),
+                        ..request()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(reserved.slot(), 0);
+                drop(reserved);
+                assert!(binding.reserve(request()).await.is_err());
+            } else {
+                assert!(binding.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_cold_forecast_does_not_replace_the_live_reserve_on_each_gpu() {
         for limit in [None, Some(WORKER_MIB)] {
             let harness = staged().await;

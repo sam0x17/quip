@@ -342,3 +342,23 @@ fn missing_mixed_parent_and_child_measurement_prevents_binding() {
         Err(Refusal::InvalidPlan)
     ));
 }
+
+#[tokio::test]
+async fn abandoned_streams_retire_without_a_status_reader() {
+    let (pool, ledgers) = pair();
+    let (_, mut a) = pool.acquire(root()).await.unwrap();
+    let (_, mut b) = pool.acquire(root()).await.unwrap();
+    a.dispatched();
+    b.dispatched();
+    let mut waiting = Box::pin(pool.acquire(root()));
+    pending(&mut waiting);
+    drop((a, b));
+    // Use a real time bound. No activity polling or idle confirmation
+    // can wake this waiter after it observes the abandoned streams.
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Refusal::Draining)));
+    assert_eq!(pool.queued(), 0);
+    assert!(ledgers.iter().all(|ledger| ledger.activity().orphaned == 1));
+}

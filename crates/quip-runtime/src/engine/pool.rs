@@ -895,6 +895,18 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    /// Verify both generation and request after waiting for a worker.
+    pub(crate) fn assigned_to(&self, ledger: &Ledger, request: Request) -> bool {
+        let held = self.order.request;
+        Arc::ptr_eq(&self.ledger.0, &ledger.0)
+            && held.root == request.root
+            && held.session == request.session
+            && held.exclusive == request.exclusive
+            && held.copy == request.copy
+            && held.tokens <= request.tokens
+            && self.ledger.lock().accepting
+    }
+
     pub(crate) fn position(&self) -> Position {
         Position {
             summary: self.summary.clone(),
