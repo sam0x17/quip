@@ -385,7 +385,7 @@ async fn a_permission_save_keeps_first_and_anonymous_drafts_in_the_editor() {
         let mut app = with_host(&host);
         let id = app.session.as_ref().unwrap().id;
         app.ephemeral = true;
-        app.update(Update::Fresh(id));
+        app.update(Update::Fresh { id, ready: true });
         let (tx, mut rx) = mpsc::channel(4);
         app.command("/permissions read-only", &tx);
         app.editor.set_text(text).unwrap();

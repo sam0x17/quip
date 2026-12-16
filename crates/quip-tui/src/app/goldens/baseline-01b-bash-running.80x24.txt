@@ -1,3 +1,5 @@
+ - Note 1: the fixture records line 1.
+ - Note 2: the fixture records line 2.
  - Note 3: the fixture records line 3.
  - Note 4: the fixture records line 4.
  - Note 5: the fixture records line 5.
@@ -15,9 +17,7 @@
  $ cat .gates/build >/dev/null; seq 1 60 | sed 's/^/build step /'
 
 
- ⠋ Working (0s • esc to interrupt)
-
-────────────────────────────────────────────────────────────────────────────────
+── ⠋ Working (0s • esc to interrupt) ───────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

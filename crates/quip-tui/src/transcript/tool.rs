@@ -1,3 +1,5 @@
+mod source;
+
 use super::{
     EditDiff, Entry, Item, MAX_SCAN_BYTES, Rows, agent,
     diff::{DiffRole, DiffView},
@@ -61,6 +63,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
     } = *view;
     let failed = view.failed();
     let unknown = view.unknown();
+    let source_path = call.path().filter(|_| !failed && !unknown);
     let write_diff = name == "write" && diff.is_some() && result.is_some() && !failed && !unknown;
     let base = match (result, failed || unknown) {
         (_, true) => rows.theme.tool_error,
@@ -184,7 +187,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
         render_diff(rows, width, proposal, base);
     } else if name == "write" && !write_diff && !args.is_empty() {
         rows.blank(base);
-        render_write_body(rows, width, args, expanded, base);
+        render_write_body(rows, width, args, expanded, base, source_path);
     } else if expanded && !write_diff && call.detail.is_empty() && !args.is_empty() {
         rows.blank(base);
         rows.padded(args, width, rows.theme.tool_output, base, false);
@@ -248,7 +251,17 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                 } else {
                     rows.theme.tool_output
                 };
-                render_tool_body(rows, width, &output, limit, shell, base, color);
+                // Only a single text result is source. Keep image fallbacks,
+                // blob references and truncation notices in the tool style.
+                if name == "read"
+                    && let Some(path) = source_path
+                    && let [section] = result.sections.as_slice()
+                    && section.image.is_none()
+                {
+                    source::draw(rows, width, &output, limit, base, Some(path));
+                } else {
+                    render_tool_body(rows, width, &output, limit, shell, base, color);
+                }
             }
         }
     }
@@ -513,21 +526,27 @@ pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) 
 /// The preview of a write's content: its lines without the empty ones at
 /// the end, the first 10 unless expanded, then how many more there are of
 /// how many in all.
-fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool, base: Style) {
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    while lines.last() == Some(&"") {
-        lines.pop();
+fn render_write_body(
+    rows: &mut Rows,
+    width: u16,
+    content: &str,
+    expanded: bool,
+    base: Style,
+    path: Option<&str>,
+) {
+    let content = content.trim_end_matches('\n');
+    if content.is_empty() {
+        return;
     }
-    let shown = if expanded { lines.len() } else { 10 };
-    for line in lines.iter().take(shown) {
-        rows.padded(line, width, rows.theme.tool_output, base, true);
-    }
-    let hidden = lines.len().saturating_sub(shown);
+    let lines = content.split('\n').count();
+    let shown = if expanded { lines } else { 10 };
+    source::draw(rows, width, content, shown, base, path);
+    let hidden = lines.saturating_sub(shown);
     if hidden > 0 {
         expand_hint(
             rows,
             width,
-            &format!("... ({hidden} more lines, {} total,", lines.len()),
+            &format!("... ({hidden} more lines, {lines} total,"),
             base,
         );
     }

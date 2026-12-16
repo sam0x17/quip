@@ -30,6 +30,12 @@ pub(crate) const CHANGED: &str = "Project resources changed; review them again."
 /// The status for `/trust` in a child agent's chat.
 pub(crate) const CHILD: &str = "Child agents use the root chat's project trust.";
 
+/// Only an uninterrupted project check may release a prompt entered
+/// before startup. Choosing an untrusted folder is still a valid decision.
+pub(crate) fn checked_for_send(view: &ProjectTrustView) -> bool {
+    view.prompt.is_none() && view.store_problem.is_none() && view.child_of.is_none()
+}
+
 /// What a chat's trust was read for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Read {

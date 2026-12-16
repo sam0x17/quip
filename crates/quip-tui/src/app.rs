@@ -197,7 +197,8 @@ async fn run_client(
     let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
-    let worker = tokio::spawn(network::work(paths.clone(), launch, action_rx, updates));
+    let (opening, work) = network::prepare(paths.clone(), launch, action_rx, updates);
+    let worker = tokio::spawn(work);
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
         fn drop(&mut self) {
@@ -207,6 +208,7 @@ async fn run_client(
     let mut worker = Worker(worker);
     let mut app = App {
         ephemeral,
+        fresh: fresh::State::launch(opening),
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
         ssh_tip: !paths.is_remote()
@@ -1401,6 +1403,7 @@ impl App {
                 (quit, true)
             }
             Event::Paste(text) => {
+                self.cancel_early_enter();
                 // A paste is input other than a focus key, so it leaves
                 // Alt+O's item focus, as a typed character does.
                 self.focus = None;
@@ -1461,11 +1464,15 @@ impl App {
                 {
                     tree.paste(&text);
                 } else if self.screen == Screen::Chat
-                    && self.session.is_some()
+                    && (self.session.is_some() || self.fresh.opening.is_some())
                     && !self.switching
                     && let Some(paths) = attachments::dropped_paths(&text)
                 {
-                    self.attachments.paste = Some(attachments::Paste::Drop { text, paths });
+                    if self.session.is_some() {
+                        self.attachments.paste = Some(attachments::Paste::Drop { text, paths });
+                    } else {
+                        self.paste_before_open();
+                    }
                 } else {
                     self.insert(&text);
                 }
@@ -1510,6 +1517,7 @@ impl App {
     /// before the terminal leaves fullscreen for a suspend or an external
     /// editor.
     fn before_terminal_stop(&mut self) {
+        self.cancel_early_enter();
         self.hide_terminal_notice();
         self.removal_visible(false);
         self.search = None;
@@ -1619,7 +1627,7 @@ impl App {
 
     fn update(&mut self, update: Update) {
         match update {
-            Update::Fresh(id) => self.fresh.id = Some(id),
+            Update::Fresh { id, .. } => self.fresh.id = Some(id),
             Update::FirstReady(_) => {} // handled by worker_update with the action channel
             Update::AnonymousOpened(id) => self.anonymous_opened(id),
             Update::AnonymousLost => {
@@ -2639,6 +2647,9 @@ impl App {
                 | Action::CommitImport
                 | Action::AnswerDirectory { .. }
         );
+        if switching {
+            self.end_opening();
+        }
         let submitted = command.is_some_and(|text| self.editor.text().trim_start() == text);
         if switching && self.screen == Screen::Chat && !submitted && !self.save_draft() {
             return false;
@@ -2787,7 +2798,7 @@ impl App {
             }
         }
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
-            self.status = "Attach or create a chat before sending a prompt.".into();
+            self.enter_while_opening(kind, text);
             return false;
         };
         if let Err(error) = UserPrompt::new(text.clone(), files.clone()).validate_limits() {

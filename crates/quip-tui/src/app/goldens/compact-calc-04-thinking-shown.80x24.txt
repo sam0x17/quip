@@ -1,0 +1,24 @@
+
+
+ Check the notes against the sample data.
+
+
+ Read the notes in the README first.
+
+ Read README.md:15
+
+ Then count the sample rows.
+
+ Ran wc -l data/sample.csv (1 line)
+
+ Both say the same thing.
+
+ The notes and the sample data agree.
+
+ Thinking blocks: visible
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑18k ↓576 ○ 0.2%/1.0M (auto)                                  local-qwen4 • high

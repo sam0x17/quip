@@ -683,7 +683,7 @@ impl App {
                     },
                 })
             });
-        self.push_progress(&mut dock, progress, width);
+        let upper_rule = self.layout_progress(&mut dock, progress, width);
         // The reference agent's `/mcp` manager and selector replace the editor
         // and keep the loader above.
         if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
@@ -712,7 +712,7 @@ impl App {
             dock.push(Line::raw(""));
         }
         self.push_agents(&mut dock, width, height, lines_count);
-        dock.push(rule(width, self.border_style()));
+        dock.push(upper_rule.unwrap_or_else(|| rule(width, self.border_style())));
         let editor_row = dock.len() as u16;
         dock.extend(
             std::mem::take(&mut view.lines)

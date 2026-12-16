@@ -81,6 +81,7 @@ impl App {
         {
             return false;
         }
+        self.cancel_early_enter();
         let clear = self.keymap.matches(AppClear, &key);
         if !clear {
             self.input.disarm_close();
@@ -341,6 +342,8 @@ impl App {
             AppClipboardPasteImage => {
                 if self.session.is_some() && !self.switching {
                     self.attachments.paste = Some(super::attachments::Paste::Clipboard);
+                } else if self.fresh.opening.is_some() {
+                    self.paste_before_open();
                 }
                 return false;
             }

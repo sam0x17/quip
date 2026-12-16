@@ -2706,3 +2706,90 @@ fn a_proposal_never_comes_from_streaming_or_replaces_an_error_or_saved_patch() {
         assert_eq!(rows.contains("+1 saved"), !failed);
     }
 }
+
+#[test]
+fn source_colors_apply_only_to_successful_read_text_and_leave_the_title_link_alone() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![
+        read("a", "src/sample.toml"),
+        read("b", "failure.toml"),
+    ])
+    .result("a", "[limits]\ncount = \x1b[31m42\x1b[0m\n", false)
+    .result("b", "count = 12", true);
+    let mut transcript = chat.transcript(Appearance {
+        expand_tool_output: true,
+        ..Appearance::full()
+    });
+    transcript.set_links(true, Some("/work"), None);
+    for width in [80, 120] {
+        assert_eq!(
+            linked_rows(&mut transcript, width),
+            [
+                (
+                    " read src/sample.toml".into(),
+                    vec![link("src/sample.toml", "file:///work/src/sample.toml")]
+                ),
+                (
+                    " read failure.toml".into(),
+                    vec![link("failure.toml", "file:///work/failure.toml")]
+                ),
+            ]
+        );
+        let rows = transcript.rows(width);
+        assert!(rows.iter().any(|line| line.to_string() == " count = 42"));
+        let spans = || rows.iter().flat_map(|line| &line.spans);
+        for (token, style) in [
+            ("count", "syntaxVariable"),
+            ("42", "syntaxNumber"),
+            ("count = 12", "toolOutput"),
+        ] {
+            assert!(
+                spans()
+                    .any(|span| span.content == token && span.style == crate::palette::role(style)),
+                "{token}: {rows:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_colors_keep_the_live_write_hint_and_expand_the_original_text() {
+    let content = (1..=13)
+        .map(|n| format!("# Title {n}\n"))
+        .collect::<String>();
+    let mut chat = Chat::default();
+    chat.assistant(vec![call(
+        "w",
+        "write",
+        serde_json::json!({
+            "file_path": "notes.md", "content": format!("{content}\n\n")
+        }),
+    )]);
+    let mut transcript = chat.transcript(Appearance::full());
+    transcript.set_live(true);
+    let live = Live {
+        spinner: &|_| '⠋',
+        elapsed: &|_| None,
+    };
+    for expanded in [false, true] {
+        transcript.set_visibility(true, expanded);
+        transcript.rows(80);
+        let rows = transcript.live_rows(80, &live);
+        let headings = rows
+            .iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| {
+                span.style == crate::palette::role("syntaxType")
+                    && span.content.starts_with("# Title ")
+            })
+            .map(|span| span.content.as_ref())
+            .collect::<Vec<_>>();
+        let shown = if expanded { 13 } else { 10 };
+        assert_eq!(headings, content.lines().take(shown).collect::<Vec<_>>());
+        assert_eq!(
+            rows.iter()
+                .any(|row| row.to_string() == " ... (3 more lines, 13 total, ctrl+o to expand)"),
+            !expanded
+        );
+    }
+}

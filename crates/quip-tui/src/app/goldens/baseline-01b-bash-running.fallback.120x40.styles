@@ -1,20 +1,20 @@
 cursor hidden
-0 1..23 fg=i1
-0 23..24 fg=i1 reversed
-0 24..25 fg=i1
-1 1..23 fg=i2
-1 23..28 fg=i2 reversed
-1 28..29 fg=i2
-2 1..5 dim
-3 1..28 dim
-4 1..25 dim
-5 1..5 dim
-6 1..8 dim
-9 0..120 dim italic
-12 1..6 bold
-12 7..15 fg=i5
-14 1..38 dim
-15 1..38 dim
+0 1..5 dim
+1 1..28 dim
+2 1..23 fg=i1
+2 23..24 fg=i1 reversed
+2 24..25 fg=i1
+3 1..23 fg=i2
+3 23..28 fg=i2 reversed
+3 28..29 fg=i2
+4 1..5 dim
+5 1..28 dim
+6 1..25 dim
+7 1..5 dim
+8 1..8 dim
+11 0..120 dim italic
+14 1..6 bold
+14 7..15 fg=i5
 16 1..38 dim
 17 1..38 dim
 18 1..38 dim
@@ -22,15 +22,18 @@ cursor hidden
 20 1..38 dim
 21 1..38 dim
 22 1..38 dim
-23 1..40 dim
-24 1..30 dim
-24 31..48 dim
-27 0..120 dim italic
-30 1..2 bold
-30 3..65 bold
-33 1..2 fg=i5
-33 3..34 dim
-35 0..120 fg=i5
+23 1..38 dim
+24 1..38 dim
+25 1..40 dim
+26 1..30 dim
+26 31..48 dim
+29 0..120 dim italic
+32 1..2 bold
+32 3..65 bold
+35 0..2 fg=i5
+35 3..4 fg=i5
+35 5..36 dim
+35 36..120 fg=i5
 36 0..1 reversed
 37 0..120 fg=i5
 38 0..120 dim

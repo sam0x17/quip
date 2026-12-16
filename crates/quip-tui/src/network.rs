@@ -341,7 +341,12 @@ pub(crate) enum SummaryUpdate {
 }
 
 pub(crate) enum Update {
-    Fresh(SessionId),
+    /// A blank local draft. If launch settings failed, an early Enter
+    /// must stay in the editor for review when the error arrives.
+    Fresh {
+        id: SessionId,
+        ready: bool,
+    },
     FirstReady(SessionId),
     AnonymousOpened(SessionId),
     AnonymousLost,
@@ -810,9 +815,31 @@ fn start_pending(
     }
 }
 
-pub(crate) async fn work(
+/// Reserve the blank chat's identity before the first terminal event.
+pub(crate) fn prepare(
     paths: RuntimePaths,
     launch: Launch,
+    actions: mpsc::Receiver<Action>,
+    updates: mpsc::Sender<Update>,
+) -> (Option<SessionId>, impl Future<Output = ()>) {
+    let fresh = fresh::State::launch(&launch.mode, &launch.setup, paths.is_remote());
+    (fresh.id, run_worker(paths, launch, fresh, actions, updates))
+}
+
+#[cfg(any(test, feature = "bench"))]
+pub(crate) fn work(
+    paths: RuntimePaths,
+    launch: Launch,
+    actions: mpsc::Receiver<Action>,
+    updates: mpsc::Sender<Update>,
+) -> impl Future<Output = ()> {
+    prepare(paths, launch, actions, updates).1
+}
+
+async fn run_worker(
+    paths: RuntimePaths,
+    launch: Launch,
+    fresh: fresh::State,
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) {
@@ -824,7 +851,6 @@ pub(crate) async fn work(
     let picker = matches!(mode, LaunchMode::Resume { session: None, .. });
     // `--approve` and `--no-approve` apply through the trust state, once to
     // each chat the client opens; the other flags through `chat_flags`.
-    let fresh = fresh::State::launch(&mode, &setup, paths.is_remote());
     let approve = setup.approve;
     let setup = quip_runtime::chat_setup::PreparedSetup {
         approve: None,
@@ -3330,14 +3356,14 @@ impl Worker {
         self.update_totals(&branch, &nodes).await;
         let shown = window::Shown::new(branch.id, nodes.clone());
         let first = self.fresh.target == Some(id);
-        let ready = !ephemeral
-            && flags_error.is_none()
+        let ready = flags_error.is_none()
             && setup_error.is_none()
             && unfinished.is_none()
             && branch.head.is_none()
             && session.parent_id.is_none();
         if self.fresh.id == Some(id) && ephemeral {
-            self.emit(Update::Fresh(id)).await;
+            let ready = ready && view.as_ref().is_some_and(trust::checked_for_send);
+            self.emit(Update::Fresh { id, ready }).await;
         } else if !first {
             self.fresh = Default::default();
         }
@@ -3429,7 +3455,7 @@ impl Worker {
             return Ok(());
         }
         if first {
-            self.finish_first(id, ready).await?;
+            self.finish_first(id, ready && !ephemeral).await?;
         } else if offer_draft {
             self.restore_queued_draft(&session).await;
         }

@@ -875,6 +875,10 @@ impl Store {
         let mut changed = Vec::new();
         for mut run in runs {
             edit_recovery::recover(&tx, &run, now)?;
+            if agents::recovery::retire_update_answer(&tx, &mut run, now)? {
+                changed.push(run);
+                continue;
+            }
             let active = matches!(run.state, RunState::Running | RunState::Waiting);
             let unknown = commands::mark_started_unknown(&tx, &run, now)?;
             if active || unknown {

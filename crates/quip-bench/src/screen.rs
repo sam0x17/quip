@@ -4,7 +4,7 @@
 //! The screen model, the terminal replies and the generic predicates are
 //! `quip_test_support::pty`'s; this module knows Quip's layout:
 //!
-//! - The editor sits between two rules, rows of `─` across the whole width.
+//! - Two full-width rules surround the editor. The upper rule can carry status.
 //!   The last two such rows on the screen bound it, in fullscreen and in
 //!   regular mode.
 //! - Quip hides the hardware cursor and draws its own as one cell in inverse
@@ -26,14 +26,29 @@ pub const TREE_TITLE: &str = "Session Tree";
 /// The `/session` panel's title.
 pub const SESSION_TITLE: &str = "Session Info";
 
-/// The rows that are rules: `─` in every column.
+/// Both the standalone progress line and the upper rule use the spinner
+/// followed by a space and the current activity.
+fn progress_text(row: &str) -> Option<&str> {
+    let row = row.strip_prefix("── ").unwrap_or(row).trim_start();
+    let (frame, message) = row.split_once(' ')?;
+    (frame.chars().count() == 1 && "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(frame)).then_some(message)
+}
+
+/// Full-width strokes, optionally interrupted by a progress message.
 pub fn rule_rows(screen: &Screen) -> Vec<u16> {
     let (_, cols) = screen.size();
     let cols = usize::from(cols.get());
     rows(screen)
         .iter()
         .enumerate()
-        .filter(|(_, row)| row.chars().count() == cols && row.chars().all(|c| c == '─'))
+        .filter(|(_, row)| {
+            row.chars().count() == cols
+                && (row.chars().all(|c| c == '─')
+                    || (row.starts_with("── ")
+                        && row.ends_with("──")
+                        && row.trim_end_matches('─').ends_with(' ')
+                        && progress_text(row).is_some()))
+        })
         .map(|(index, _)| index as u16)
         .collect()
 }
@@ -187,7 +202,8 @@ pub fn working() -> Predicate {
             .take(usize::from(first))
             .rev()
             .take(4)
-            .any(|row| row.contains(WORKING))
+            .filter_map(|row| progress_text(row))
+            .any(|message| message.split_ascii_whitespace().next() == Some(WORKING))
     })
 }
 
@@ -279,6 +295,44 @@ mod tests {
         // A short rule is not a rule.
         let parser = parse(20, 4, "──────────".as_bytes());
         assert!(rule_rows(parser.screen()).is_empty());
+    }
+
+    #[test]
+    fn progress_in_the_upper_rule_keeps_the_editor_and_working_state_visible() {
+        for (status, active) in [
+            ("⠋ Working (2s • esc to interrupt)", true),
+            ("⠼ Retrying (2s)", false),
+        ] {
+            let title = format!("── {status} ");
+            let line = format!("{title}{}", "─".repeat(80 - title.chars().count()));
+            let data = format!(
+                "answer: Working\r\n{line}\r\nabc\x1b[7m \x1b[27m\r\n{}",
+                "─".repeat(80)
+            );
+            let parser = parse(80, 6, data.as_bytes());
+            let screen = parser.screen();
+            assert_eq!(rule_rows(screen), [1, 3]);
+            assert_eq!(editor_rows(screen), Some((2, 2)));
+            assert!(editor_text("abc").holds(screen));
+            assert_eq!(working().holds(screen), active);
+        }
+    }
+
+    #[test]
+    fn partial_progress_and_transcript_text_cannot_start_a_sample() {
+        for text in [
+            "── ⠴ Working ──",
+            "── Working ─────────",
+            "── ⠋ Working       ─",
+        ] {
+            let data = format!("{text}\r\n\x1b[7m \x1b[27m\r\n{}", "─".repeat(20));
+            let parser = parse(20, 5, data.as_bytes());
+            assert!(!working().holds(parser.screen()));
+            assert!(editor_rows(parser.screen()).is_none());
+        }
+        let mut parser = parse(20, 10, &chat("Working", false, &[""], (0, 0)));
+        parser.process(b"\x1b[4;1HWorking on it");
+        assert!(!working().holds(parser.screen()));
     }
 
     #[test]

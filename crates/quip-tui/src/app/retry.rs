@@ -341,7 +341,10 @@ mod tests {
         const FRAMES: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
         app.inline_document(100, 30).into_iter().rev().find(|line| {
             let text = line.to_string();
-            let mut chars = text.chars();
+            let Some(message) = text.strip_prefix("──") else {
+                return false;
+            };
+            let mut chars = message.chars();
             chars.next() == Some(' ')
                 && chars.next().is_some_and(|frame| FRAMES.contains(frame))
                 && chars.next() == Some(' ')
@@ -349,7 +352,16 @@ mod tests {
     }
 
     fn progress_text(app: &mut App) -> Option<String> {
-        progress(app).map(|line| line.to_string())
+        progress(app).map(|line| {
+            assert_eq!(line.width(), 100);
+            let text = line.to_string();
+            text.strip_prefix("──")
+                .unwrap()
+                .trim_end_matches('─')
+                .strip_suffix(' ')
+                .unwrap()
+                .to_owned()
+        })
     }
 
     fn errors(app: &mut App) -> Vec<String> {
@@ -440,17 +452,19 @@ mod tests {
             .iter()
             .filter(|span| !span.content.trim().is_empty())
             .collect();
-        assert_eq!(spans.len(), 2, "{row:?}");
-        assert_eq!(spans[0].style, crate::palette::role("warning"));
+        assert_eq!(spans.len(), 4, "{row:?}");
+        assert_eq!(spans[0].content, "──");
+        assert_eq!(spans[3].style, spans[0].style);
+        assert_eq!(spans[1].style, crate::palette::role("warning"));
         assert_eq!(
-            spans[1].content,
+            spans[2].content,
             "Retrying (1/2) in 2s... (escape to cancel)"
         );
-        assert_eq!(spans[1].style, crate::palette::role("muted"));
+        assert_eq!(spans[2].style, crate::palette::role("muted"));
         // The working row keeps its accent spinner.
         app.update(Update::Run(Some(run)));
         let row = progress(&mut app).unwrap();
-        assert_eq!(row.spans[1].style, crate::palette::role("accent"));
+        assert_eq!(row.spans[2].style, crate::palette::role("accent"));
     }
 
     #[test]

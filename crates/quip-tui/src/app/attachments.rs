@@ -43,6 +43,15 @@ pub(super) enum Paste {
 }
 
 impl Attachments {
+    /// Even a label erased from the editor can still have a staged file.
+    pub(super) fn is_empty(&self) -> bool {
+        self.drafts.is_empty()
+            && self.paste.is_none()
+            && !self.reading
+            && self.queued.is_empty()
+            && self.submitted.is_none()
+    }
+
     pub(super) fn queue(&mut self, event: Event) -> Result<(), &'static str> {
         let bytes = if let Event::Paste(text) = &event {
             text.len()

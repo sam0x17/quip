@@ -35,9 +35,10 @@ cursor hidden
 15 1..12 fg=#969696 italic
 17 1..2 fg=#e45be2
 17 2..73 fg=#9d9d9d
-33 1..2 fg=#e45be2
-33 3..34 fg=#9d9d9d
-35 0..120 fg=#d51dd4
+35 0..2 fg=#d51dd4
+35 3..4 fg=#e45be2
+35 5..36 fg=#9d9d9d
+35 36..120 fg=#d51dd4
 36 0..1 reversed
 37 0..120 fg=#d51dd4
 38 0..120 fg=#7f7f7f

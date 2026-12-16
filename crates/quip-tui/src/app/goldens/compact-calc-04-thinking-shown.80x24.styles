@@ -1,0 +1,17 @@
+cursor hidden
+1 0..80 bg=#19294c
+2 0..80 bg=#19294c
+3 0..80 bg=#19294c
+5 0..80 fg=#969696 italic
+7 1..18 fg=#9d9d9d
+9 0..80 fg=#969696 italic
+11 1..28 fg=#9d9d9d
+11 28..29 fg=#9d9d9d bold
+11 29..35 fg=#9d9d9d
+13 0..80 fg=#969696 italic
+17 1..25 fg=#7f7f7f
+19 0..80 fg=#d51dd4
+20 0..1 reversed
+21 0..80 fg=#d51dd4
+22 0..80 fg=#7f7f7f
+23 0..80 fg=#7f7f7f

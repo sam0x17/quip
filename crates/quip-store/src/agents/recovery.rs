@@ -11,6 +11,77 @@ const RECOVERED_DETAILS_BYTES: usize = 32 * 1024;
 const NOT_APPLIED: &str =
     "Not applied: Quip stopped before this call committed. Repeat it if it is still needed.";
 
+/// An older daemon could start an answer on a completed child for an
+/// ordinary update. Its interrupted claim would bypass the current wake
+/// rules. Retire only a fresh answer for that single unread update. An
+/// assistant message, even a partial one, increments the request counter
+/// in the same transaction. Staging the mail alone leaves it at zero.
+pub(crate) fn retire_update_answer(
+    c: &Connection,
+    run: &mut Run,
+    now: TimestampMs,
+) -> Result<bool> {
+    if !matches!(
+        run.state,
+        RunState::Running | RunState::Waiting | RunState::Interrupted
+    ) || run.pause_requested
+        || run.final_response.is_some()
+        || run.model_retry.is_some()
+        || !schema_available(c)?
+    {
+        return Ok(false);
+    }
+    let obsolete: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_turns t
+         JOIN agents child ON child.id=t.session_id
+         JOIN sessions s ON s.id=child.id
+         JOIN mailbox_cursors b ON b.session_id=child.id
+         JOIN mail m ON m.id=json_extract(t.cause, '$.mail')
+         JOIN agent_mail a ON a.id=m.id
+         WHERE t.run_id=?1 AND t.session_id=?2 AND t.kind='answer' AND t.settled=0
+           AND t.mail_started=1 AND t.responded IS NULL AND t.owes_turn=0
+           AND json_extract(t.wake, '$.epoch')=1 AND json_extract(t.wake, '$.requests')=0
+           AND json_extract(t.wake, '$.resumed') IS NULL
+           AND coalesce(json_extract(t.wake, '$.busy'),0)=0
+           AND child.state='complete' AND child.branch_id=?3 AND s.active_branch=?3 AND s.archived=0
+           AND json_extract(t.cause, '$.kind')='mailbox'
+           AND json_extract(t.cause, '$.sequence')=m.sequence
+           AND m.recipient=child.id AND m.sender=child.parent_id AND m.reply_to IS NULL
+           AND m.sequence=b.accepted AND m.sequence=b.read+1
+           AND json_extract(m.record, '$.mail.kind')='update'
+           AND json_array_length(m.record, '$.mail.attachments')=0
+           AND json_extract(a.record, '$.origin')='agent'
+           AND json_extract(a.record, '$.reopened_assignment') IS NULL
+           AND NOT EXISTS(SELECT 1 FROM tools WHERE run_id=t.run_id)
+           AND EXISTS(SELECT 1 FROM events done WHERE done.session_id=child.parent_id
+                      AND done.sequence>json_extract(child.record, '$.assignment_event')
+                      AND done.sequence<a.first_event
+                      AND json_extract(done.event, '$.type')='agent_changed'
+                      AND json_extract(done.event, '$.data.id')=child.id
+                      AND json_extract(done.event, '$.data.state')='complete'))",
+        params![
+            run.id.to_string(),
+            run.session_id.to_string(),
+            run.branch_id.to_string()
+        ],
+        |row| row.get(0),
+    )?;
+    if !obsolete || commands::session_has_unknown(c, run.session_id)? {
+        return Ok(false);
+    }
+    // Keep both the original result and the note. Marking the turn
+    // settled without a failed response keeps future questions eligible.
+    commands::transition_run(
+        c,
+        run,
+        RunState::Cancelled,
+        Some("Update to a completed assignment required no reply".into()),
+        now,
+    )?;
+    turns::settle_cancelled(c, run.id, now)?;
+    Ok(true)
+}
+
 /// Settle the run's started coordination calls whose outcome the journal
 /// knows. Returns whether it settled any.
 pub(crate) fn recover_known_tools(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {

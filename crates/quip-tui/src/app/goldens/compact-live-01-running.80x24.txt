@@ -1,4 +1,6 @@
 
+ What I changed
+
  - mean now uses true division and raises ValueError on an empty sequence.
  - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the
    README.
@@ -15,9 +17,7 @@
 
  ⠸ Running wc -l data/sample.csv · 12s
 
- ⠸ Working (0s • esc to interrupt)
-
-────────────────────────────────────────────────────────────────────────────────
+── ⠸ Working (0s • esc to interrupt) ───────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

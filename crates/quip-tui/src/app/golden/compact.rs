@@ -226,14 +226,13 @@ fn compact_turn_screens_match_their_goldens() {
         }
     }
 
-    let mut app = attached(nodes().len());
-    goldens.check("compact-calc-03-absorbed", &mut app, 120, 40);
-    let (actions, _received) = mpsc::channel(4);
-    app.key(
-        KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
-        &actions,
-    );
-    goldens.check("compact-calc-04-thinking-shown", &mut app, 120, 40);
+    for (width, height) in [(80, 24), (120, 40)] {
+        let mut app = attached(nodes().len());
+        goldens.check("compact-calc-03-absorbed", &mut app, width, height);
+        let (actions, _received) = mpsc::channel(4);
+        control(&mut app, &actions, 't');
+        goldens.check("compact-calc-04-thinking-shown", &mut app, width, height);
+    }
     goldens.finish("compact-calc-");
 }
 

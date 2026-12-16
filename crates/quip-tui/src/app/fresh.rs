@@ -6,11 +6,29 @@ use super::*;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) id: Option<SessionId>,
+    pub(super) opening: Option<SessionId>,
+    entered: Option<String>,
+    early_save: Option<EarlySave>,
     first: Option<(SessionId, Box<Action>)>,
     shell_cancelled: bool,
 }
 
+/// The saved chat has a separate trust check. A question during the
+/// handoff permanently cancels this send, even if answered elsewhere.
+enum EarlySave {
+    Waiting,
+    Checked,
+    Interrupted,
+}
+
 impl State {
+    pub(super) fn launch(opening: Option<SessionId>) -> Self {
+        Self {
+            opening,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn cancel_shell(&mut self) -> bool {
         if self
             .first
@@ -43,7 +61,115 @@ pub(super) fn owner(action: &Action) -> Option<SessionId> {
     }
 }
 
+const OPENING: &str = "Opening chat. Further input cancels the pending send.";
+
 impl App {
+    fn can_wait_for_open(&self) -> bool {
+        self.fresh.opening.is_some()
+            && self.session.is_none()
+            && self.branch.is_none()
+            && self.screen == Screen::Chat
+            && !self.dialog_open()
+            && self.search.is_none()
+            && !self.pending
+            && !self.switching
+            && !self.restoring_inputs
+            && self.editor.queued.is_none()
+            && self.attachments.is_empty()
+    }
+
+    pub(super) fn enter_while_opening(&mut self, kind: QueuedInputKind, text: String) {
+        let input = text.trim_start();
+        if kind != QueuedInputKind::Steering
+            || !self.can_wait_for_open()
+            || input.starts_with(['/', '!'])
+        {
+            self.status = "Attach or create a chat before sending a prompt.".into();
+        } else if !self.defer_chat_switch() {
+            self.fresh.entered = Some(text);
+            self.status = OPENING.into();
+        }
+    }
+
+    pub(super) fn cancel_early_enter(&mut self) {
+        if self.fresh.entered.take().is_some() && self.status == OPENING {
+            self.status.clear();
+        }
+    }
+
+    pub(super) fn paste_before_open(&mut self) {
+        self.end_opening();
+        self.status = "Paste the attachment again once the chat opens.".into();
+    }
+
+    pub(super) fn end_opening(&mut self) {
+        self.cancel_early_enter();
+        self.fresh.opening = None;
+    }
+
+    pub(super) fn submit_early(&mut self, actions: &mpsc::Sender<Action>) {
+        self.submit(actions, QueuedInputKind::Steering);
+        if self.fresh.first.is_some() {
+            self.fresh.early_save = Some(EarlySave::Waiting);
+        }
+    }
+
+    /// Only a clean first attach for this launch can consume Enter. A
+    /// refusal, trust question or change of target ends the opportunity
+    /// even if a retry later attaches the very same chat.
+    pub(super) fn opening_enter(&mut self, update: &Update) -> Option<String> {
+        if self.fresh.early_save.is_some() {
+            match update {
+                Update::TrustQuestion { .. } => {
+                    self.fresh.early_save = Some(EarlySave::Interrupted);
+                }
+                Update::Trust {
+                    view,
+                    read: network::trust::Read::Attached,
+                } if self.fresh.saving(view.session_id)
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.id == view.session_id)
+                    && matches!(self.fresh.early_save, Some(EarlySave::Waiting))
+                    && network::trust::checked_for_send(view) =>
+                {
+                    self.fresh.early_save = Some(EarlySave::Checked);
+                }
+                _ => {}
+            }
+        }
+        let target = self.fresh.opening?;
+        match update {
+            Update::Totals { session_id, .. } if *session_id == target => {}
+            Update::ToolPatchSupport(_) | Update::ServiceNotice(_) | Update::Connection(None) => {}
+            Update::Fresh { id, ready: true } if *id == target && self.fresh.id.is_none() => {}
+            Update::Attached {
+                session,
+                branch,
+                ephemeral: true,
+                run: None,
+                nodes,
+                ..
+            } if self.can_wait_for_open()
+                && self.fresh.id == Some(target)
+                && session.id == target
+                && session.root_id == target
+                && session.parent_id.is_none()
+                && !session.archived
+                && session.active_branch == branch.id
+                && branch.session_id == target
+                && branch.head.is_none()
+                && nodes.is_empty() =>
+            {
+                self.fresh.opening = None;
+                return self.fresh.entered.take();
+            }
+            _ => self.end_opening(),
+        }
+        None
+    }
+
     /// Attaching a new chat drops the current model queue. A first save
     /// carries over only acknowledged changes, and an anonymous chat can
     /// open with the previous permissions if a revocation is still saving.
@@ -103,12 +229,14 @@ impl App {
         }
         if !first {
             self.fresh.first = None;
+            self.fresh.early_save = None;
         }
         first
     }
 
     pub(super) fn reject_first(&mut self) -> Option<String> {
         let (_, action) = self.fresh.first.take()?;
+        self.fresh.early_save = None;
         self.input.goal_pause = None;
         match *action {
             Action::Submit { text, .. } => Some(text),
@@ -144,6 +272,16 @@ impl App {
         {
             self.update(Update::Error {
                 message: "The chat changed. Review your draft before sending.".into(),
+                draft: None,
+            });
+            return;
+        }
+        if matches!(
+            self.fresh.early_save.take(),
+            Some(EarlySave::Waiting | EarlySave::Interrupted)
+        ) {
+            self.update(Update::Error {
+                message: "Project trust needs review. Press Enter again to send your draft.".into(),
                 draft: None,
             });
             return;
@@ -219,8 +357,8 @@ mod tests {
     use crate::app::tests::{attached, chat_model_update, key, model_state, sent_change};
     use quip_runtime::prompt::Attachment;
 
-    fn bind(app: &mut App, id: SessionId, ephemeral: bool) {
-        let mut session = app.session.clone().unwrap();
+    fn binding(id: SessionId, ephemeral: bool) -> Update {
+        let mut session = attached().session.unwrap();
         session.id = id;
         session.root_id = id;
         session.active_branch = BranchId::new();
@@ -230,7 +368,7 @@ mod tests {
             head: None,
             context_revision: 1,
         };
-        app.update(Update::Attached {
+        Update::Attached {
             session: Box::new(session),
             branch,
             ephemeral,
@@ -238,13 +376,17 @@ mod tests {
             nodes: Vec::new(),
             names: Default::default(),
             summaries: Vec::new(),
-        });
+        }
+    }
+
+    fn bind(app: &mut App, id: SessionId, ephemeral: bool) {
+        app.update(binding(id, ephemeral));
     }
 
     fn blank() -> App {
         let mut app = attached();
         let id = SessionId::new();
-        app.update(Update::Fresh(id));
+        app.update(Update::Fresh { id, ready: true });
         bind(&mut app, id, true);
         app
     }
@@ -263,6 +405,317 @@ mod tests {
         assert!(app.pending && app.switching && app.editor.is_empty());
         assert!(rx.try_recv().is_err());
         target
+    }
+
+    fn opening(id: SessionId) -> App {
+        App {
+            fresh: State::launch(Some(id)),
+            ..App::default()
+        }
+    }
+
+    fn project(session_id: SessionId, prompt: Option<TrustPromptReason>) -> Box<ProjectTrustView> {
+        Box::new(ProjectTrustView {
+            session_id,
+            root: "/project".into(),
+            parent: None,
+            saved: None,
+            session_grant: None,
+            folder: FolderDecision {
+                trusted: false,
+                source: DecisionSource::Undecided,
+            },
+            effective_trusted: false,
+            child_of: None,
+            policy: DefaultProjectTrust::Ask,
+            prompt,
+            manifest_digest: "test".into(),
+            resources: vec![],
+            omitted_resources: 0,
+            diagnostics: vec![],
+            store_problem: None,
+        })
+    }
+
+    fn checked_project(id: SessionId) -> Update {
+        Update::Trust {
+            view: project(id, None),
+            read: crate::network::trust::Read::Attached,
+        }
+    }
+
+    fn next_action(rx: &mut mpsc::Receiver<Action>) -> Option<Action> {
+        // The ordinary attach step asks for visible patches even on an empty page.
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|action| !matches!(action, Action::ToolPatches { .. }))
+    }
+
+    #[test]
+    fn early_enter_sends_once_before_during_or_after_a_fresh_bind() {
+        for stage in 0..=2 {
+            let id = SessionId::new();
+            let mut app = opening(id);
+            let (tx, mut rx) = mpsc::channel(8);
+            if stage >= 1 {
+                app.worker_update(Update::Fresh { id, ready: true }, &tx);
+            }
+            if stage == 2 {
+                app.worker_update(binding(id, true), &tx);
+            }
+            let message = "Explain src/lib.rs";
+            for c in message.chars() {
+                app.key(key(KeyCode::Char(c), KeyModifiers::NONE), &tx);
+            }
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            if stage < 2 {
+                assert_eq!(app.status, OPENING);
+                assert_eq!(app.editor.text(), message);
+                assert!(next_action(&mut rx).is_none());
+                if stage == 1 {
+                    // An extra Enter before binding cannot request another turn.
+                    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+                } else {
+                    app.worker_update(
+                        Update::Totals {
+                            session_id: id,
+                            usage: None,
+                            counting: false,
+                        },
+                        &tx,
+                    );
+                    app.worker_update(Update::Fresh { id, ready: true }, &tx);
+                }
+                app.worker_update(binding(id, true), &tx);
+            }
+            let Some(Action::SaveFirst { draft, target }) = next_action(&mut rx) else {
+                panic!("expected first save")
+            };
+            assert_eq!(draft, id);
+            assert_ne!(target, id);
+            assert!(app.pending && app.switching && app.editor.is_empty());
+            assert!(next_action(&mut rx).is_none());
+            app.worker_update(binding(target, false), &tx);
+            app.worker_update(checked_project(target), &tx);
+            app.worker_update(Update::FirstReady(target), &tx);
+            app.worker_update(Update::FirstReady(target), &tx);
+            assert!(matches!(next_action(&mut rx), Some(Action::Submit {
+                session, branch, text, attachments, from_queue: None, supersede: None,
+            }) if session.id == target && branch.session_id == target
+                && session.active_branch == branch.id && text == message && attachments.is_empty()));
+            assert!(next_action(&mut rx).is_none());
+        }
+    }
+
+    #[test]
+    fn early_enter_requires_uninterrupted_project_checks_on_the_saved_chat() {
+        for case in [
+            "question",
+            "unavailable",
+            "wrong chat",
+            "prompt",
+            "read error",
+        ] {
+            let id = SessionId::new();
+            let mut app = opening(id);
+            let (tx, mut rx) = mpsc::channel(16);
+            let draft = "early λ\nwith spaces  ";
+            enter(&mut app, draft, &tx);
+            app.worker_update(Update::Fresh { id, ready: true }, &tx);
+            app.worker_update(binding(id, true), &tx);
+            let Some(Action::SaveFirst { target, .. }) = next_action(&mut rx) else {
+                panic!("expected first save")
+            };
+            if case == "question" {
+                app.worker_update(
+                    Update::TrustQuestion {
+                        view: project(target, Some(TrustPromptReason::FirstSeen)),
+                        status: None,
+                    },
+                    &tx,
+                );
+                assert!(app.trust_open());
+                assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx));
+                assert!(
+                    matches!(next_action(&mut rx),Some(Action::TrustCancel { session_id, .. }) if session_id == target)
+                );
+                app.worker_update(Update::TrustAnswered(target), &tx);
+            }
+            app.worker_update(binding(target, false), &tx);
+            if case != "unavailable" {
+                let mut update = checked_project(if case == "wrong chat" { id } else { target });
+                let Update::Trust { view, .. } = &mut update else {
+                    unreachable!()
+                };
+                if case == "prompt" {
+                    view.prompt = Some(TrustPromptReason::FirstSeen);
+                }
+                if case == "read error" {
+                    view.store_problem = Some("unavailable".into());
+                }
+                app.worker_update(update, &tx);
+            }
+            app.worker_update(Update::FirstReady(target), &tx);
+            app.worker_update(Update::FirstReady(target), &tx);
+            assert!(next_action(&mut rx).is_none(), "{case}");
+            assert_eq!(app.editor.text(), draft, "{case}");
+            assert!(!app.pending && !app.switching && app.fresh.first.is_none());
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(
+                matches!(next_action(&mut rx),Some(Action::Submit { text, .. }) if text == draft)
+            );
+            assert!(next_action(&mut rx).is_none());
+        }
+    }
+
+    #[test]
+    fn early_enter_does_not_replay_an_edit_cancelled_send_or_refused_attach() {
+        for case in [
+            "edit", "undo", "escape", "clear", "paste", "navigate", "error", "trust", "settings",
+            "target", "branch", "child", "saved", "missing", "file", "reading",
+        ] {
+            let id = SessionId::new();
+            let mut app = opening(id);
+            let (tx, mut rx) = mpsc::channel(8);
+            enter(&mut app, "early", &tx);
+            assert_eq!(app.status, OPENING);
+            let mut update = binding(id, case != "saved");
+            let Update::Attached {
+                session, branch, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            match case {
+                "edit" => app.editor.set_text("changed").unwrap(),
+                "undo" => {
+                    app.key(key(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+                    app.key(key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+                    assert_eq!(app.editor.text(), "early");
+                }
+                "escape" => {
+                    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+                }
+                "clear" => {
+                    app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+                }
+                "paste" => {
+                    app.event(Event::Paste(" updated".into()), &tx);
+                }
+                "navigate" => {
+                    assert!(app.send(&tx, Action::Picker));
+                    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+                    app.switching = false;
+                }
+                "error" => {
+                    app.worker_update(
+                        Update::Error {
+                            message: "attach refused".into(),
+                            draft: None,
+                        },
+                        &tx,
+                    );
+                }
+                "trust" => {
+                    app.worker_update(
+                        Update::TrustQuestion {
+                            view: project(id, Some(TrustPromptReason::FirstSeen)),
+                            status: None,
+                        },
+                        &tx,
+                    );
+                    assert!(app.trust_open());
+                    app.worker_update(Update::TrustAnswered(id), &tx);
+                }
+                "target" => {
+                    session.id = SessionId::new();
+                    session.root_id = session.id;
+                    branch.session_id = session.id;
+                }
+                "branch" => branch.head = Some(NodeId::new()),
+                "child" => session.parent_id = Some(SessionId::new()),
+                "file" => app.attachments.restore(
+                    id,
+                    vec![Attachment::text("hidden.txt".into(), "contents".into())],
+                ),
+                "reading" => app.attachments.reading = true,
+                "missing" | "saved" | "settings" => {}
+                _ => unreachable!(),
+            }
+            if case != "missing" {
+                app.worker_update(
+                    Update::Fresh {
+                        id,
+                        ready: case != "settings",
+                    },
+                    &tx,
+                );
+            }
+            app.worker_update(update, &tx);
+            assert!(next_action(&mut rx).is_none(), "{case}");
+            assert!(!app.pending && app.fresh.entered.is_none(), "{case}");
+            assert_eq!(
+                app.editor.text(),
+                match case {
+                    "clear" => "",
+                    "edit" => "changed",
+                    "paste" => "early updated",
+                    _ => "early",
+                },
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn early_enter_cannot_send_a_partial_message_after_a_file_drop() {
+        let id = SessionId::new();
+        let mut app = opening(id);
+        let (tx, mut rx) = mpsc::channel(8);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        enter(&mut app, "Explain this file", &tx);
+        app.event(Event::Paste(file.path().display().to_string()), &tx);
+        assert!(app.status.contains("Paste the attachment again"));
+        assert_eq!(app.editor.text(), "Explain this file");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        app.worker_update(Update::Fresh { id, ready: true }, &tx);
+        app.worker_update(binding(id, true), &tx);
+        assert!(next_action(&mut rx).is_none());
+        assert_eq!(app.editor.text(), "Explain this file");
+    }
+
+    #[test]
+    fn early_enter_excludes_commands_queued_text_and_pastes() {
+        for input in [
+            "/rename Before",
+            "!echo hello",
+            "queued",
+            "file",
+            "upload",
+            "follow up",
+        ] {
+            let id = SessionId::new();
+            let mut app = opening(id);
+            let (tx, mut rx) = mpsc::channel(8);
+            app.editor.set_text(input).unwrap();
+            match input {
+                "queued" => app.editor.queued = Some(QueuedText::Literal),
+                "file" => app
+                    .attachments
+                    .restore(id, vec![Attachment::text("file".into(), "contents".into())]),
+                "upload" => app.attachments.paste = Some(attachments::Paste::Clipboard),
+                _ => {}
+            }
+            if input == "follow up" {
+                app.submit(&tx, QueuedInputKind::FollowUp);
+            } else {
+                app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            }
+            assert!(app.fresh.entered.is_none());
+            app.worker_update(Update::Fresh { id, ready: true }, &tx);
+            app.worker_update(binding(id, true), &tx);
+            assert_eq!(app.editor.text(), input);
+            assert!(next_action(&mut rx).is_none());
+        }
     }
 
     #[test]

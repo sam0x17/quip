@@ -1,3 +1,5 @@
+ 1. mean truncated. It used floor division (//), so mean([1, 2]) returned 1
+    instead of 1.5.
  2. round_money rounded half down. int(x * 100) / 100 truncates, so 2.675 came
     back as 2.67.
 
@@ -15,9 +17,7 @@
 
  [+] Read 1 file, ran 1 command
 
- ⠸ Working (0s • esc to interrupt)
-
-────────────────────────────────────────────────────────────────────────────────
+── ⠸ Working (0s • esc to interrupt) ───────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

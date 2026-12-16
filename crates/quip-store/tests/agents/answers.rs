@@ -591,6 +591,132 @@ fn question_to_a_finished_child_starts_an_answer_run() {
     );
 }
 
+/// A completed child used to start the same answer run for an update
+/// that a failed child starts today. Temporarily admit that claim in the
+/// fixture. Keep the actual completion event and original mail intact.
+fn legacy_update_answer() -> (Fixture, AgentRecord, Run) {
+    let mut f = Fixture::new();
+    let (child, lease, _) = running(&mut f);
+    run_state(&mut f, lease, RunState::Completed);
+    f.operation(
+        AgentActor::Controller,
+        &change(&child, AgentState::Complete),
+    )
+    .unwrap();
+    f.store.settle_agent_turn(lease.run_id, 4).unwrap();
+    let child = f.store.get_agent(child.id).unwrap();
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    let sql = "UPDATE agents SET state=?1, record=json_set(record, '$.state', ?1) WHERE id=?2";
+    let simulate_state = |state: &str| {
+        let changed = db
+            .execute(sql, rusqlite::params![state, child.id.to_string()])
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    simulate_state("failed");
+    let sender = parent(&mut f);
+    let update = send(f.root, child.id, MailKind::Update, None, "Thanks.");
+    f.operation(sender, &update).unwrap();
+    let answer = claim(&mut f, child.id, 10).unwrap();
+    assert!(answer.answer.is_some());
+    simulate_state("complete");
+    assert_eq!(f.store.get_agent(child.id).unwrap(), child);
+    (f, child, answer.run)
+}
+
+#[test]
+fn restart_retires_an_obsolete_update_answer_without_losing_the_note() {
+    for staged in [false, true] {
+        let (mut f, child, run) = legacy_update_answer();
+        if staged {
+            comms::stage(&mut f, child.id, child.branch_id, run.lease());
+            run_state(&mut f, run.lease(), RunState::Interrupted);
+        }
+        let before = f.store.mailbox_cursor(child.id).unwrap();
+        f.reopen();
+        f.store.recover_interrupted(12).unwrap();
+        f.reopen();
+        assert!(f.store.recover_interrupted(13).unwrap().is_empty());
+        assert_eq!(f.store.get_run(run.id).unwrap().state, RunState::Cancelled);
+        assert!(f.store.answer_run(run.id).unwrap().is_none());
+        assert!(!candidates(&f).contains(&child.id));
+        assert!(claim(&mut f, child.id, 14).is_none());
+        assert_eq!(f.store.get_agent(child.id).unwrap(), child);
+        assert_eq!(f.store.mailbox_cursor(child.id).unwrap(), before);
+        let note = f.store.read_agent_inbox(child.id, 0, 1).unwrap();
+        assert_eq!(note[0].item.mail.body, "Thanks.");
+
+        let question = send(f.root, child.id, MailKind::Question, None, "Which file?");
+        f.operation(AgentActor::User, &question).unwrap();
+        let fresh = claim(&mut f, child.id, 15).expect("explicit question");
+        assert_ne!(fresh.run.id, run.id);
+        f.reopen();
+        f.store.recover_interrupted(16).unwrap();
+        let resumed = claim(&mut f, child.id, 17).expect("recover the question");
+        assert_eq!(resumed.run.id, fresh.run.id);
+        assert!(resumed.answer.is_some());
+    }
+}
+
+#[test]
+fn restart_preserves_a_partial_answer_or_a_later_question_or_unknown_effect() {
+    for case in ["partial", "question", "unknown"] {
+        let (mut f, child, run) = legacy_update_answer();
+        match case {
+            "partial" => {
+                comms::stage(&mut f, child.id, child.branch_id, run.lease());
+                let branch = f.store.get_branch(child.branch_id).unwrap();
+                f.store
+                    .execute(
+                        &CommandRequest::new(Command::AppendNode {
+                            session_id: child.id,
+                            branch_id: child.branch_id,
+                            expected_revision: branch.context_revision,
+                            id: NodeId::new(),
+                            payload: NodePayload::InterruptedAssistant {
+                                run_id: run.id,
+                                content: vec![ContentBlock::text("I found")],
+                                model: None,
+                                usage: None,
+                                reason: "interrupted".into(),
+                                partial_response: serde_json::Value::Null,
+                                failure: None,
+                            },
+                            lease: Some(run.lease()),
+                            consume_mail: None,
+                        }),
+                        11,
+                    )
+                    .unwrap();
+            }
+            "question" => {
+                let question = send(f.root, child.id, MailKind::Question, None, "Which file?");
+                f.operation(AgentActor::User, &question).unwrap();
+            }
+            _ => {
+                tool_call(
+                    &mut f,
+                    run.lease(),
+                    "write",
+                    serde_json::json!({}),
+                    EffectKind::Mutating,
+                );
+            }
+        }
+        f.reopen();
+        f.store.recover_interrupted(12).unwrap();
+        assert!(f.store.answer_run(run.id).unwrap().is_some());
+        if case == "unknown" {
+            assert!(f.store.session_has_unknown_tool_effects(child.id).unwrap());
+            assert_eq!(f.store.get_run(run.id).unwrap().state, RunState::Blocked);
+        } else {
+            let resumed = claim(&mut f, child.id, 13).expect(case);
+            assert_eq!(resumed.run.id, run.id);
+            assert!(resumed.answer.is_some());
+        }
+    }
+}
+
 #[test]
 fn blocked_root_does_not_fence_descendants() {
     let mut fixture = Fixture::new();

@@ -18,12 +18,16 @@ impl App {
     /// layout is set.
     /// Returns true when a requested pause has cleared the way to exit.
     pub(super) fn worker_update(&mut self, update: Update, actions: &mpsc::Sender<Action>) -> bool {
+        let entered = self.opening_enter(&update);
         if let Update::FirstReady(id) = update {
             self.send_first(id, actions);
             return false;
         }
         self.observe_close(&update);
         self.update(update);
+        if entered.is_some_and(|text| self.editor.text() == text && self.editor.queued.is_none()) {
+            self.submit_early(actions);
+        }
         self.follow_pause(actions);
         if self.finish_close(actions) {
             return true;

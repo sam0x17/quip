@@ -690,30 +690,32 @@ fn replay_screens_match_their_goldens() {
     let mut goldens = Goldens::new();
     let (chat, names) = replay();
     let mut app = chat.attached(Appearance::default(), &names);
-    goldens.check("agents-replay-01", &mut app, 120, 40);
     goldens.check("agents-replay-01-tall", &mut app, 120, 120);
-    let before = transcript_text(&mut app, 120);
-    // The history as it arrived, one node at a time.
-    let mut live = Chat::new(chat.session.id, None, "").attached(Appearance::default(), &names);
-    for count in 1..=chat.nodes.len() {
-        live.update(Update::History {
-            branch: Branch {
-                id: chat.session.active_branch,
-                session_id: chat.session.id,
-                head: chat.nodes.get(count - 1).map(|node| node.id),
-                context_revision: count as u64,
-            },
-            nodes: chat.nodes[..count].to_vec(),
-            older: false,
-            summaries: Vec::new(),
-            names: names.clone(),
-        });
-        transcript_text(&mut live, 120);
+    for (width, height) in [(80, 24), (120, 40)] {
+        goldens.check("agents-replay-01", &mut app, width, height);
+        let before = transcript_text(&mut app, width);
+        // The history as it arrived, one node at a time.
+        let mut live = Chat::new(chat.session.id, None, "").attached(Appearance::default(), &names);
+        for count in 1..=chat.nodes.len() {
+            live.update(Update::History {
+                branch: Branch {
+                    id: chat.session.active_branch,
+                    session_id: chat.session.id,
+                    head: chat.nodes.get(count - 1).map(|node| node.id),
+                    context_revision: count as u64,
+                },
+                nodes: chat.nodes[..count].to_vec(),
+                older: false,
+                summaries: Vec::new(),
+                names: names.clone(),
+            });
+            transcript_text(&mut live, width);
+        }
+        assert_eq!(transcript_text(&mut live, width), before);
+        assert!(
+            before.contains(&" ⏺ Reopened Worker 0: Survey part 0 again with the new data.".into())
+        );
     }
-    assert_eq!(transcript_text(&mut live, 120), before);
-    assert!(
-        before.contains(&" ⏺ Reopened Worker 0: Survey part 0 again with the new data.".into())
-    );
     goldens.finish("agents-replay-");
 }
 
