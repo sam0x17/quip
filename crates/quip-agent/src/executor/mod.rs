@@ -150,6 +150,10 @@ pub trait Journal: Send + Sync {
         after: Option<ToolInvocationId>,
         limit: u32,
     ) -> JournalFuture<'_, Vec<ToolInvocation>>;
+    /// The current assignment after any consumed parent redirects.
+    fn child_instruction(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
     fn pending_agent_context(
         &self,
         _id: SessionId,
@@ -707,6 +711,7 @@ impl Executor {
         let mut image_sizes = ImageSizes::default();
         // The permissions and tool selection the context's tools were last
         // patched for.
+        let mut redirected = false;
         let mut initialized_scope = None;
         let mut initialized_security = None;
         // The control-token spellings the request that wrote the pending
@@ -833,6 +838,7 @@ impl Executor {
                 .system
                 .section_matches("output_recovery", guidance);
             if change_guidance
+                || redirected
                 || initialized_scope.as_ref() != Some(&(permissions, filter.clone()))
                 || initialized_security != Some(security)
             {
@@ -845,7 +851,9 @@ impl Executor {
                         ..SystemPatch::default()
                     }
                 };
-                self.system_override_patch(&loaded.projection, &mut patch);
+                self.system_override_patch(run.session_id, &loaded.projection, &mut patch)
+                    .await?;
+                redirected = false;
                 self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
                 untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
                 // A long custom prompt or SYSTEM.md is stored as a blob, so
@@ -1170,12 +1178,18 @@ impl Executor {
             } else {
                 MailStaging::Turn
             };
-            if self
+            let mail = self
                 .stage_pending_mail(lease, &loaded.branch, window, framing, staging)
-                .await?
-            {
+                .await?;
+            if mail != mail::Staged::Empty {
                 framed = true;
                 continuation_staged = continuing;
+                if self.delegated && mail == mail::Staged::Redirect {
+                    // Consumption committed the new assignment. Refresh it
+                    // before dispatch, just as on resume after this append.
+                    redirected = true;
+                    continue 'request;
+                }
                 match self.reload_context(loaded).await {
                     Ok(()) => (),
                     Err(ExecutorError::Invariant(reason)) => {
@@ -2355,11 +2369,25 @@ impl Executor {
         };
     }
 
-    fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
-        let desired = self
-            .system_override
-            .as_deref()
-            .filter(|text| !text.is_empty());
+    async fn system_override_patch(
+        &self,
+        session: SessionId,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+    ) -> Result<(), ExecutorError> {
+        // A reassignment must replace the original task, including in
+        // older journals where the first task was part of the base text.
+        // Only the store's current parent assignment has this authority.
+        let mut desired = self.system_override.as_deref();
+        let delegated;
+        if self.delegated
+            && let Some(instruction) = self.journal.child_instruction(session).await?
+        {
+            let base = desired.unwrap_or(&self.base_system_prompt);
+            delegated = format!("{base}{instruction}");
+            desired = Some(&delegated);
+        }
+        let desired = desired.filter(|text| !text.is_empty());
         if !projection
             .system
             .section_matches(SYSTEM_OVERRIDE_SECTION, desired)
@@ -2369,6 +2397,7 @@ impl Executor {
                 desired.map(SectionText::from),
             ));
         }
+        Ok(())
     }
 
     fn custom_prompt_patch(

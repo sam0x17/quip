@@ -99,6 +99,43 @@ impl ChatInference {
         Ok(selected)
     }
 
+    /// A follow-up keeps the child's current, pinned route. Never resolve
+    /// the original alias again or substitute the parent's default for it.
+    pub(in crate::execution) fn follow_up_selection(
+        &self,
+        target: &quip_store::ChildFollowUp,
+    ) -> Result<Selection, &'static str> {
+        let view = self.view();
+        if view.models.is_empty() {
+            return Err("This chat has no available models");
+        }
+        let parent_model = target
+            .parent
+            .model
+            .clone()
+            .unwrap_or_else(|| self.selection(&view, &target.parent).0.id.clone());
+        let (model, _) = self.selection(&view, &target.child);
+        if let Some(why) = child_route_error(&target.child, model) {
+            return Err(why);
+        }
+        if target
+            .child
+            .model
+            .as_ref()
+            .is_some_and(|saved| *saved != model.id)
+        {
+            return Err("The child's selected model is unavailable. Check /model");
+        }
+        Ok(Selection {
+            parent_revision: target.parent.revision,
+            parent_model,
+            model: model.id.clone(),
+            preferences: target.child.clone(),
+            external: model.external.is_some(),
+            provider: model.external.clone(),
+        })
+    }
+
     pub(in crate::execution) fn endpoint_grants(&self) -> quip_store::ContextGrantTable {
         self.context
             .child_grants(None, self.context.effective(None))

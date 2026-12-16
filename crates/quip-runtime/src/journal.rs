@@ -204,6 +204,13 @@ impl Journal for JournalHandle {
         Box::pin(self.call(move |store| store.list_run_tools(id, after, limit)))
     }
 
+    fn child_instruction(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(self.call(move |store| {
+            let child = store.get_agent(id)?;
+            Ok(Some(crate::execution::child_instruction(&child)))
+        }))
+    }
+
     fn pending_agent_context(
         &self,
         id: SessionId,

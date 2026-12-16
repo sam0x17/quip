@@ -165,6 +165,8 @@ Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `
 
 Use `/agents` to see delegated tasks or send a reply. Quip draws names at random from a pool of 45 philosophers, scientists and computing pioneers. Each chat and its descendants share one pool, even after reopening. Once every name has been used, Quip reshuffles and adds a number, as in `Turing 2`. Coding agents use separate Git worktrees by default.
 
+Finished agents move to **Agent history** and disappear from the working count. In the resume picker, press **Right** to expand a folded group. Use `/agents ask NAME QUESTION` for one reply or `/agents follow-up NAME OBJECTIVE` to give the agent a new task.
+
 The activity line shows how many agents are working, their activity, elapsed time and each model and effort in use. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
 
 Press **Down** with an empty draft or click **[+]** in fullscreen to see each agent’s name, activity and elapsed time grouped by model and effort. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.

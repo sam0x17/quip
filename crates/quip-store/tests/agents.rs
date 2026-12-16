@@ -3864,6 +3864,9 @@ fn result_mail_reports_only_on_the_current_assignment() {
     let (reopened, mail) = latest(&fixture);
     assert_eq!(reopened.state, AgentState::Pending);
     assert!(reopened.assignment_event > spawned.assignment_event);
+    assert_eq!(reopened.objective, "Check B too.");
+    fixture.reopen();
+    assert_eq!(latest(&fixture).0.objective, "Check B too.");
     assert_eq!(mail, None);
 }
 
@@ -3889,6 +3892,18 @@ fn reading_a_redirect_starts_a_new_assignment() {
         .operation(
             actor,
             &send(spawned.id, root, MailKind::Result, None, "A is 1."),
+        )
+        .unwrap();
+    fixture
+        .operation(
+            AgentActor::User,
+            &send(
+                root,
+                spawned.id,
+                MailKind::Redirect,
+                None,
+                "First redirect.",
+            ),
         )
         .unwrap();
     let redirect = accepted(
@@ -3926,6 +3941,8 @@ fn reading_a_redirect_starts_a_new_assignment() {
     let (redirected, mail) = latest(&fixture);
     assert_eq!(redirected.state, AgentState::Running);
     assert!(redirected.assignment_event > running.assignment_event);
+    assert_eq!(running.objective, spawned.objective);
+    assert_eq!(redirected.objective, "Check B instead.");
     assert_eq!(mail, None);
     fixture
         .operation(

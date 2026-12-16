@@ -290,6 +290,9 @@ async fn run_client(
             app.logo_frame = frame;
             dirty = true;
         }
+        if app.screen != Screen::Picker {
+            app.picker_watch = Default::default();
+        }
         let pointer_deadline = app.pointer_deadline();
         let tick_at = schedule.deadline(
             dirty,
@@ -353,6 +356,14 @@ async fn run_client(
                 } else {
                     // An idle parent or slow owner request needs one redraw per second.
                     frames.receive(Cause::Tick, dirty);
+                    dirty = true;
+                }
+            }
+            cards = app.picker_watch.next(app.paths.as_ref().expect("running terminal paths")),
+                if app.screen == Screen::Picker && !app.switching && !app.pending
+                    && app.picker_rename.is_none() && app.picker_delete.is_none() => {
+                if app.refresh_picker_agents(cards) {
+                    frames.receive(Cause::Update, dirty);
                     dirty = true;
                 }
             }
@@ -735,6 +746,7 @@ struct App {
     /// Capacity, the `/probe` modal, its footer segment and the banner.
     probe: probe::Probe,
     rows: Vec<PickerRow>,
+    picker_watch: network::PickerWatch,
     selected: usize,
     screen: Screen,
     status: String,
@@ -932,6 +944,7 @@ impl Default for App {
             conservative_context: None,
             probe: probe::Probe::default(),
             rows: Vec::new(),
+            picker_watch: Default::default(),
             selected: 0,
             screen: Screen::Chat,
             status: "Connecting to daemon...".into(),
@@ -2060,6 +2073,7 @@ impl App {
                     .filter(|row| row.coordination.history_only())
                     .map(|row| row.session.id)
                     .collect();
+                self.picker_watch = network::PickerWatch::new(&rows);
                 self.rows = rows;
                 self.selected = 0;
                 self.screen = Screen::Picker;

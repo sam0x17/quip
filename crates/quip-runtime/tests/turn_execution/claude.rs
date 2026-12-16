@@ -1702,6 +1702,145 @@ async fn delegate_to_fable(decision: Option<bool>) {
                 .to_string()
                 .contains("Keep this chat on the local model.")
         );
+        if decision == Some(true) {
+            // One cold read is not permission for a new assignment or
+            // another paid answer. Exercise both ways of redirecting it.
+            for (index, (name, arguments)) in [
+                (
+                    "agent_follow_up",
+                    json!({"agent_id":child.id, "question":"What did you check?"}),
+                ),
+                (
+                    "agent_follow_up",
+                    json!({"agent_id":child.id, "objective":"Review the second version."}),
+                ),
+                (
+                    "agent_send",
+                    json!({"recipient":child.id, "kind":"redirect", "body":"Check it again."}),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                reply(&mut next, &tool(&format!("again-{index}"), name, arguments)).await;
+                let review = bounded(async {
+                    loop {
+                        let ServerResult::MailboxSummary(view) = ask(&mut client, poll()).await
+                        else {
+                            panic!("mailbox")
+                        };
+                        if let Some(pending) = view.child_model_review {
+                            break pending;
+                        }
+                        assert_eq!(
+                            list(&mut client, parent.id).await[0].state,
+                            AgentState::Complete
+                        );
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert_eq!(review.model, "claude/claude-fable-5-1");
+                assert_eq!(review.effort, "max");
+                assert_eq!(
+                    review.task,
+                    [
+                        "What did you check?",
+                        "Review the second version.",
+                        "Check it again."
+                    ][index]
+                );
+                let decline = ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                    id: CommandId::new(),
+                    session_id: parent.id,
+                    command: AgentUserCommand::DecideModel {
+                        review: review.id,
+                        allow: false,
+                    },
+                }));
+                assert!(matches!(
+                    ask(&mut client, decline).await,
+                    ServerResult::ChildModelDecisionRecorded
+                ));
+                let (response, body) = request(&local).await;
+                // The child's completion mail can follow the refusal.
+                let results = super::child_permissions::call_results(&body);
+                assert_eq!(results.len(), index + 2);
+                assert!(results.last().unwrap().contains("declined"), "{results:?}");
+                next = response;
+                assert_eq!(
+                    list(&mut client, parent.id).await[0].state,
+                    AgentState::Complete
+                );
+                assert_eq!(
+                    claude
+                        .requests()
+                        .iter()
+                        .filter(|r| r.path() == "/v1/messages")
+                        .count(),
+                    1
+                );
+            }
+        }
+        // A fresh approval or Full access admits exactly one new assignment.
+        // The replacement task must reach the child in its own system prompt.
+        let task = "Reassess the revised API.";
+        claude.push(anthropic::text("claude-fable-5-1", "Revision verified."));
+        reply(
+            &mut next,
+            &tool(
+                "approved-again",
+                "agent_follow_up",
+                json!({"agent_id":child.id, "objective":task}),
+            ),
+        )
+        .await;
+        if decision.is_some() {
+            let review = bounded(async {
+                loop {
+                    let ServerResult::MailboxSummary(view) = ask(&mut client, poll()).await else {
+                        panic!("mailbox")
+                    };
+                    if let Some(pending) = view.child_model_review {
+                        break pending;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert_eq!(review.task, task);
+            let approve = ClientAction::AgentCommand(Box::new(AgentControlRequest {
+                id: CommandId::new(),
+                session_id: parent.id,
+                command: AgentUserCommand::DecideModel {
+                    review: review.id,
+                    allow: true,
+                },
+            }));
+            assert!(matches!(
+                ask(&mut client, approve).await,
+                ServerResult::ChildModelDecisionRecorded
+            ));
+        }
+        let (response, body) = request(&local).await;
+        let results = super::child_permissions::call_results(&body);
+        assert!(results.last().unwrap().contains("Sent"), "{results:?}");
+        next = response;
+        let completed = child_at(&mut client, child.id, AgentState::Complete).await;
+        assert_eq!(completed.objective, task);
+        assert_eq!(completed.result.unwrap().summary, "Revision verified.");
+        let delegated = claude
+            .requests()
+            .into_iter()
+            .filter(|r| r.path() == "/v1/messages")
+            .map(|r| r.json())
+            .collect::<Vec<_>>();
+        assert_eq!(delegated.len(), 2);
+        assert_eq!(delegated[1]["model"], "claude-fable-5-1");
+        assert_eq!(delegated[1]["output_config"]["effort"], "max");
+        let system = delegated[1]["system"].to_string();
+        assert_eq!(system.matches(task).count(), 1);
+        assert!(!system.contains("Independent fixture review"));
     }
     assert_eq!(
         initial.preferences,

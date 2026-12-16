@@ -79,6 +79,20 @@ fn root_reads(fixture: &mut Fixture, at: u64) {
 /// The answer run for a new parent request must not owe both answers.
 #[test]
 fn reopening_a_finished_child_only_owes_the_explicit_follow_up() {
+    check_reopened_questions(false, false);
+}
+
+#[test]
+fn a_redirect_does_not_revive_questions_from_the_previous_assignment() {
+    check_reopened_questions(true, false);
+}
+
+#[test]
+fn a_full_parent_inbox_cannot_revive_questions_from_a_completed_assignment() {
+    check_reopened_questions(true, true);
+}
+
+fn check_reopened_questions(redirect: bool, full: bool) {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let (child, actor) = running_child(&mut fixture);
@@ -109,7 +123,25 @@ fn reopening_a_finished_child_only_owes_the_explicit_follow_up() {
         ..all()
     };
     assert_eq!(page(&fixture, child.id, unread, ENGINE, 12).len(), 1);
+    if full {
+        mail(
+            &mut fixture,
+            actor,
+            (child.id, root),
+            MailKind::Update,
+            None,
+            "Filling the mailbox.",
+        );
+    }
     run_state(&mut fixture, lease, RunState::Completed);
+    let cap = fixture.policy.max_pending_mail;
+    if full {
+        fixture.policy.max_pending_mail = std::num::NonZeroU16::MIN;
+        fixture.store.set_mail_limits(quip_store::MailLimits {
+            system_headroom: 0,
+            ..Default::default()
+        });
+    }
     let current = fixture.store.get_agent(child.id).unwrap();
     fixture
         .operation(
@@ -118,9 +150,31 @@ fn reopening_a_finished_child_only_owes_the_explicit_follow_up() {
         )
         .unwrap();
     fixture.store.settle_agent_turn(lease.run_id, 13).unwrap();
+    if full {
+        assert_eq!(fixture.store.mailbox_cursor(root).unwrap().accepted, 1);
+        fixture.policy.max_pending_mail = cap;
+    }
     fixture.reopen();
     assert!(!fixture.store.agent_wake_pending(child.id).unwrap());
 
+    if redirect {
+        mail(
+            &mut fixture,
+            parent,
+            (root, child.id),
+            MailKind::Redirect,
+            None,
+            "Test the parser",
+        );
+        assert_eq!(
+            fixture
+                .store
+                .mailbox_summary(child.id, ENGINE, 14)
+                .unwrap()
+                .open_questions,
+            0
+        );
+    }
     let AgentCommand::SendMail(mail) = send(
         root,
         child.id,
@@ -139,7 +193,40 @@ fn reopening_a_finished_child_only_owes_the_explicit_follow_up() {
             mail: Some(mail),
         },
     };
-    let question = accepted(fixture.operation(parent, &follow).unwrap());
+    let question = if redirect {
+        let AgentCommand::FollowUp {
+            mail: Some(mail), ..
+        } = follow.command
+        else {
+            unreachable!()
+        };
+        let question = accepted(
+            fixture
+                .operation(
+                    parent,
+                    &AgentRequest {
+                        id: CommandId::new(),
+                        command: AgentCommand::SendMail(mail),
+                    },
+                )
+                .unwrap(),
+        );
+        let next = fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 14)
+            .unwrap()
+            .unwrap();
+        consume(
+            &mut fixture,
+            child.id,
+            child.branch_id,
+            next.run.lease(),
+            question.item.sequence,
+        );
+        question
+    } else {
+        accepted(fixture.operation(parent, &follow).unwrap())
+    };
     fixture.reopen();
     assert_eq!(
         fixture
@@ -166,7 +253,10 @@ fn reopening_a_finished_child_only_owes_the_explicit_follow_up() {
         assert_eq!(items[0].0, "Which check passed?");
     }
     // The old question is still in history.
-    assert_eq!(page(&fixture, child.id, all(), ENGINE, 14).len(), 2);
+    assert_eq!(
+        page(&fixture, child.id, all(), ENGINE, 14).len(),
+        if redirect { 3 } else { 2 }
+    );
 }
 
 #[test]

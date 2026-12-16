@@ -7548,7 +7548,10 @@ A nested agent uses the same rules within its existing permission cap.
 Agent instructions require explicit user direction before changing families.
 Full access skips interactive confirmation. In other modes a model change or
 delegation by an agent with an approval requirement needs a fresh decision
-from an attached root terminal. A disconnected or expired request cannot
+from an attached root terminal. This includes a new objective, a one-turn
+question for a completed child and mail that can start a reply from a
+failed child. Approval covers the exact request, assignment and model
+choices. A disconnected or expired request cannot
 authorize a new operation. Model tools cannot answer their own prompt.
 
 `agent_result` reads a direct child’s public report. Request
@@ -7585,6 +7588,8 @@ remain available in **Agent history** under `/agents`. The resume picker
 folds groups containing only finished assignments. Use Right to expand a
 group or search for the child. A working or paused descendant keeps its
 group visible. Only live assignments count toward active agents.
+While the picker is open, Quip refreshes one page of unfinished agents
+each second. Search text, selection and manual folds survive a refresh.
 Progress, acknowledgments, ordinary answers and status notices stay in
 the finished child's inbox without waking it.
 Quip refuses an ordinary model question to a completed child before
@@ -7598,6 +7603,11 @@ assignment so a directory move preserves the question. A reminder can
 wake the child only while the parent still waits for that reply.
 To assign new work, use `objective` in place of
 `question` or send a redirect. This returns the agent to the active list.
+A new objective replaces the previous task in the system prompt. A
+running child takes the latest redirect it reads before its next request.
+The previous task remains in conversation history. Clearing a goal after
+the parent acknowledges a completion or cancellation leaves a resolved
+question wait closed, even when the child never sent a formal answer.
 
 An answering turn reads the mail after a note on why the agent is stopped. It
 can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
@@ -7883,7 +7893,10 @@ turn.
 `/agents` lists the chat's direct agents with their state and pause cause,
 whether each is answering mail in a one-turn run, its unread mail in both
 directions and the questions it has open; `/agents help` lists every command.
-An agent can be named by its name, its ID, or a unique start of either. A name
+The first page also shows active children from later pages. Name lookup
+checks up to 512 assignments across the levels it searches. You can use
+a name, ID or unique prefix of either. If Quip cannot
+verify all names on a level, use the full agent ID. A name
 may have several words: the longest run of leading words that is a whole name
 is the agent, and quotes end a name where that is ambiguous. Two agents with
 the same name are refused until the ID or more of the name picks one. Commands
@@ -13082,6 +13095,9 @@ target/perf/release/quip-perf fixtures tiny tail small
 `report` settles each result against its budget, compares a qualified full run
 with `docs/performance/baselines/<profile-id>.json`, and with `--publish`
 writes the dated Markdown page and JSON sidecar and refreshes the index.
+Concurrent publishers to the same directory take turns checking existing
+files, writing the pair and refreshing the index. A conflicting publication
+requires `--replace`.
 `baseline --accept` takes only a full run, and an unqualified one only with
 `--force`; commit the new baseline in a reviewed change. `report --check` fails on a publication
 that is renamed, edited, unredacted or missing from the index. `fixtures`

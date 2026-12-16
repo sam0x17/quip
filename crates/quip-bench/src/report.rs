@@ -821,9 +821,15 @@ pub fn publish(
             json.len()
         )));
     }
+    // A publication also rewrites the shared index. Lock the directory
+    // itself so writers with different stems serialize too, and replacing
+    // a file cannot detach the lock. Keep the guard through the last write.
+    fs::create_dir_all(destination)?;
+    let directory = fs::File::open(destination)?;
+    fs2::FileExt::lock_exclusive(&directory)?;
     if !replace {
         for (path, contents) in [(&sidecar, &json), (&markdown, &rendered)] {
-            if path.exists() && fs::read_to_string(path)? != *contents {
+            if path.try_exists()? && fs::read_to_string(path)? != *contents {
                 return Err(Error::Report(format!(
                     "{} already holds another report; pass --replace to overwrite it",
                     path.display()
@@ -831,7 +837,6 @@ pub fn publish(
             }
         }
     }
-    fs::create_dir_all(destination)?;
     write_file(&sidecar, &json)?;
     write_file(&markdown, &rendered)?;
     let index = match destination.parent().map(|parent| parent.join("README.md")) {

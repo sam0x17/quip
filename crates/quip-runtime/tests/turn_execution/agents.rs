@@ -127,6 +127,21 @@ pub(super) async fn say(stream: &mut TcpStream, message: &str) {
     .await;
 }
 
+/// The active task is a system instruction. Preserve exactly one
+/// historical copy of the redirect in the mail tool result, too.
+fn assert_model_redirect(mut request: Value, task: &str) {
+    let messages = request["messages"].as_array_mut().unwrap();
+    let system = messages
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect::<String>();
+    assert_eq!(system.matches(task).count(), 1);
+    assert!(system.contains(&format!("Delegated task (JSON string): {task:?}")));
+    messages.retain(|m| m["role"] != "system");
+    assert_model_mail(&request, task, AgentMailOrigin::User);
+}
+
 fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
     let messages = request["messages"].as_array().unwrap();
     // The text indents each line of a body, so its lines are found one by one.
@@ -1756,12 +1771,11 @@ async fn informal_reply(typed: bool) {
 
     let (mut call, body) = request(&listener).await;
     assert!(from_child(&body), "typed {typed}");
-    let origin = if typed {
-        AgentMailOrigin::User
+    if typed {
+        assert_model_redirect(body, GUIDANCE);
     } else {
-        AgentMailOrigin::Agent
-    };
-    assert_model_mail(&body, GUIDANCE, origin);
+        assert_model_mail(&body, GUIDANCE, AgentMailOrigin::Agent);
+    }
     say(&mut call, RESULT).await;
     let done = child_at(&mut client, child.id, AgentState::Complete).await;
     assert_eq!(done.result.unwrap().summary, RESULT, "typed {typed}");
@@ -1954,6 +1968,59 @@ async fn user_reply(
     *envelope
 }
 
+/// A running child takes its newest assignment at the next request,
+/// even if a previous task is already in the journal's system text.
+#[tokio::test]
+async fn a_live_redirect_replaces_the_delegated_task_before_the_next_request() {
+    let fixture = Fixture::new();
+    let override_text = "Use the global system instructions.";
+    fs::write(fixture.paths.config.join("SYSTEM.md"), override_text).unwrap();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start_config(Some(unspaced_config(&endpoint))).await;
+    let parent = fixture.session(&mut client).await;
+    let original = "Inspect the first fixture.";
+    let current = "Review the replacement fixture.";
+    let child = spawn_research_child(&mut client, parent.id, original).await;
+    let (mut call, first) = request(&listener).await;
+    let system = |body: &Value| {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| message["content"].to_string())
+            .collect::<String>()
+    };
+    assert_eq!(system(&first).matches(original).count(), 1);
+    for task in ["Inspect the second fixture.", current] {
+        user_mail(&mut client, (parent.id, child.id), MailKind::Redirect, task).await;
+    }
+    reply(&mut call, &tool("list", "agent_list", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    let updated = system(&second);
+    assert_eq!(updated.matches(override_text).count(), 1);
+    assert!(!updated.contains(original));
+    assert!(!updated.contains("Inspect the second fixture."));
+    assert_eq!(updated.matches(current).count(), 1);
+    // The current task also appears once in the delivered mail, with
+    // the other redirect and its original provenance.
+    let mut history = second;
+    history["messages"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|m| m["role"] != "system");
+    assert_model_mail(&history, current, AgentMailOrigin::User);
+    assert_model_mail(
+        &history,
+        "Inspect the second fixture.",
+        AgentMailOrigin::User,
+    );
+    say(&mut call, RESULT).await;
+    let completed = child_at(&mut client, child.id, AgentState::Complete).await;
+    assert_eq!(completed.objective, current);
+    daemon.stop().await;
+}
+
 /// Mail is staged after the session acquires its inference slot, so mail
 /// accepted while its request waits behind another session is in that request.
 #[tokio::test]
@@ -2055,7 +2122,11 @@ async fn mail_after_the_report(
     user_mail(&mut client, (parent.id, child.id), kind, body).await;
     say(&mut call, RESULT).await;
     let (mut call, request) = next_child_request(&listener).await;
-    assert_model_mail(&request, body, AgentMailOrigin::User);
+    if kind == MailKind::Redirect {
+        assert_model_redirect(request, body);
+    } else {
+        assert_model_mail(&request, body, AgentMailOrigin::User);
+    }
     if look {
         reply(&mut call, &tool("look", "ls", json!({}))).await;
         call = next_child_request(&listener).await.0;
@@ -2234,7 +2305,7 @@ async fn reading_a_redirect_retires_earlier_result_mail() {
             say(&mut call, "Done.").await;
         }
         let (mut call, body) = next_child_request(&listener).await;
-        assert_model_mail(&body, REDIRECT, AgentMailOrigin::User);
+        assert_model_redirect(body, REDIRECT);
         say(&mut call, REOPENED).await;
         let record = child_at(&mut client, child.id, AgentState::Complete).await;
         assert_eq!(
@@ -2278,7 +2349,7 @@ async fn a_redirect_read_during_a_reply_replaces_the_report() {
     .await;
     reply(&mut call, &tool("look", "ls", json!({}))).await;
     let (mut call, body) = next_child_request(&listener).await;
-    assert_model_mail(&body, REDIRECT, AgentMailOrigin::User);
+    assert_model_redirect(body, REDIRECT);
     say(&mut call, REOPENED).await;
     let record = child_at(&mut client, child.id, AgentState::Complete).await;
     assert_eq!(record.result.unwrap().summary, REOPENED);

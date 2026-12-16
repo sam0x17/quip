@@ -12,7 +12,7 @@ mod mcp_controls;
 pub(crate) mod reload;
 mod supersede;
 mod user_shell;
-pub(crate) use agents::{MailViews, deliver_external_without_engine};
+pub(crate) use agents::{MailViews, child_instruction, deliver_external_without_engine};
 pub(crate) use branch_summary::SummaryHistory;
 pub(crate) use chat_models::{
     BackendModels, ContextChoices, DaemonDisplay, GenerationCapacity, ImportDestination,
@@ -1700,12 +1700,7 @@ impl Supervisor {
             }
             None => (&self.journal, &self.blobs, &self.previews, provider),
         };
-        let child_instruction = child.as_ref().map(agents::child_instruction);
         let provider = provider.into();
-        let mut base_system_prompt = self.config.base_system_prompt.clone();
-        if let Some(instruction) = &child_instruction {
-            base_system_prompt.push_str(instruction);
-        }
         let resource_roots =
             crate::resources::ResourceRoots::new(&tool_context.environment, &tool_context.cwd);
         let resource_cwd = tool_context.cwd.clone();
@@ -1730,7 +1725,7 @@ impl Supervisor {
             tool_context,
             policy: turn.policy,
             request_options: self.config.request_options.clone(),
-            base_system_prompt,
+            base_system_prompt: self.config.base_system_prompt.clone(),
             custom_system_prompt: turn.custom_system_prompt,
             system_override: None,
             // `[security]` adds the sentence for a delegated agent, with its
@@ -1809,17 +1804,11 @@ impl Supervisor {
                     .await;
                 match discovery {
                     Ok(Some((resources, catalog))) => {
-                        // A global SYSTEM.md replaces the base text. A child keeps
-                        // its delegation instruction after it, as after the base.
                         executor.system_override = launch
                             .system_prompt
                             .as_deref()
                             .or_else(|| resources.system_prompt())
-                            .map(|text| {
-                                let mut text = text.to_owned();
-                                text.push_str(child_instruction.as_deref().unwrap_or_default());
-                                text
-                            });
+                            .map(str::to_owned);
                         // Keep the custom prompt, the global addendum and the project
                         // instructions in a single replaceable system section. This
                         // preserves precedence even if the global prompt was initially empty

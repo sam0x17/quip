@@ -4,7 +4,7 @@ use crate::{
     network::{Action, PickerRow},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use quip_types::SessionId;
+use quip_types::{SessionCardEntry, SessionId};
 use regex::{Regex, RegexBuilder};
 use std::{
     cmp::Reverse,
@@ -17,6 +17,34 @@ use tokio::sync::mpsc;
 pub(super) const INPUT_LIMIT: usize = 1024;
 
 impl App {
+    /// An activity update can reorder rows. Keep the chat under the
+    /// cursor, the search, and the user's expansion choices.
+    pub(super) fn refresh_picker_agents(&mut self, cards: Vec<SessionCardEntry>) -> bool {
+        let updates = cards
+            .into_iter()
+            .map(|entry| (entry.session_id, entry.card))
+            .collect::<HashMap<_, _>>();
+        if updates.is_empty()
+            || !self.rows.iter().any(|row| {
+                updates
+                    .get(&row.session.id)
+                    .is_some_and(|card| card.agent != row.coordination.agent)
+            })
+        {
+            return false;
+        }
+        let selected = self
+            .filtered_rows()
+            .get(self.selected)
+            .map(|r| r.session.id);
+        PickerRow::refresh_agents(&mut self.rows, updates);
+        let visible = self.filtered_rows();
+        self.selected = selected
+            .and_then(|id| visible.iter().position(|r| r.session.id == id))
+            .unwrap_or_else(|| self.selected.min(visible.len().saturating_sub(1)));
+        true
+    }
+
     pub(super) fn picker_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) -> bool {
         if self.pending {
             return false;
@@ -368,6 +396,65 @@ mod tests {
             message_count: 0,
             coordination: Default::default(),
         }
+    }
+
+    #[test]
+    fn finishing_in_an_open_picker_preserves_the_query_selection_and_expansion() {
+        let parent = SessionId::new();
+        let child = SessionId::new();
+        let other = SessionId::new();
+        let mut owner = row(parent, None, "/project");
+        owner.coordination.child_count = 1;
+        owner.coordination.active_descendants = 1;
+        let mut working = row(child, Some(parent), "/project");
+        let mut other_row = row(other, None, "/project");
+        other_row.session.name = "Review notes".into();
+        other_row.session.updated_at = 10;
+        let info = AgentCard {
+            objective: "Review source".into(),
+            state: AgentState::Running,
+            model: "fixture".into(),
+            updated_at: 2,
+        };
+        working.coordination.agent = Some(info.clone());
+        let mut app = App::default();
+        app.update(super::super::Update::Picker(vec![
+            owner, working, other_row,
+        ]));
+        app.editor.set_text("Review").unwrap();
+        assert_eq!(app.filtered_rows()[app.selected].session.id, child);
+        let card = |state| SessionCardEntry {
+            session_id: child,
+            card: quip_types::SessionCard {
+                active_run: None,
+                first_prompt: None,
+                message_count: 1,
+                shell: None,
+                goal: None,
+                agent: Some(AgentCard {
+                    state,
+                    ..info.clone()
+                }),
+                mail: None,
+            },
+        };
+        assert!(!app.refresh_picker_agents(vec![card(AgentState::Running)]));
+        assert!(app.refresh_picker_agents(vec![card(AgentState::Paused)]));
+        assert!(app.refresh_picker_agents(vec![card(AgentState::Complete)]));
+        assert_eq!(app.editor.text(), "Review");
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.filtered_rows()[app.selected].session.id, child);
+        app.editor.clear();
+        assert!(!app.picker_collapsed.contains(&parent));
+        let rows = app.filtered_rows();
+        assert_eq!(rows.len(), 3);
+        let family = &rows
+            .iter()
+            .find(|r| r.session.id == parent)
+            .unwrap()
+            .coordination;
+        assert_eq!(family.agent_counts(), "Agent history (1)");
+        assert!(family.history_only());
     }
 
     #[test]

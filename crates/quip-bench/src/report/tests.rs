@@ -888,3 +888,50 @@ fn checks_find_renamed_edited_and_unredacted_publications() {
     let problems = check_published(&published.sidecar, &redactor());
     assert_eq!(problems.len(), 1);
 }
+
+#[test]
+fn concurrent_publications_keep_one_winner_per_name_and_index_every_winner() {
+    let root = tempfile::tempdir().unwrap();
+    let readme = readme(root.path());
+    let reports = root.path().join("reports");
+    let start = std::sync::Barrier::new(8);
+    let results = std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for i in 0..8 {
+            let mut report = sample();
+            // One group competes for a single publication. The other
+            // writers share only the README index with that group.
+            if i >= 5 {
+                report.build.git_commit = Some(format!("{i:07x}{}", "0".repeat(33)));
+            }
+            report.notes = format!("Writer {i}");
+            let start = &start;
+            let reports = &reports;
+            jobs.push(scope.spawn(move || {
+                start.wait();
+                (publish(&report, &redactor(), reports, false), report.notes)
+            }));
+        }
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+
+    let index = fs::read_to_string(&readme).unwrap();
+    assert_eq!(
+        results.iter().filter(|(result, _)| result.is_ok()).count(),
+        4
+    );
+    for (i, (result, notes)) in results.into_iter().enumerate() {
+        match result {
+            Ok(files) => {
+                assert_eq!(Report::load(&files.sidecar).unwrap().notes, notes);
+                assert!(check_published(&files.sidecar, &redactor()).is_empty());
+                let page = files.markdown.file_name().unwrap().to_str().unwrap();
+                assert_eq!(index.matches(page).count(), 1);
+            }
+            Err(error) => assert!(i < 5 && error.to_string().contains("--replace"), "{error}"),
+        }
+    }
+    assert_eq!(index, refresh_index(&readme, &reports).unwrap());
+}

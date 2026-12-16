@@ -1,10 +1,12 @@
 use super::{Update, Worker, connect, exchange};
 use crate::TuiError;
-use quip_runtime::RuntimeError;
+use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::*;
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    pin::Pin,
+    time::Duration,
 };
 
 const SESSION_LIMIT: usize = 4096;
@@ -148,6 +150,115 @@ impl PickerRow {
                 self.session.updated_at.max(agent.updated_at)
             })
             .max(self.coordination.descendant_updated_at)
+    }
+}
+
+type CardPage = (Client, Vec<SessionCardEntry>, Vec<SessionId>);
+type Reading = Pin<Box<dyn Future<Output = Result<CardPage, TuiError>> + Send + Sync>>;
+
+/// Follow the unfinished assignments in this snapshot. Keep one private
+/// socket, at most one page per second, and drop the whole read when the
+/// picker closes. Never rescan thousands of idle chats on a slow link.
+#[derive(Default)]
+pub(crate) struct PickerWatch {
+    ids: VecDeque<SessionId>,
+    client: Option<Client>,
+    reading: Option<Reading>,
+    retry: bool,
+}
+
+impl PickerWatch {
+    pub(crate) fn new(rows: &[PickerRow]) -> Self {
+        let ids = rows
+            .iter()
+            .filter(|r| !r.ephemeral && r.coordination.agent.is_some() && !r.assignment_closed())
+            .map(|r| r.session.id)
+            .collect();
+        Self {
+            ids,
+            ..Self::default()
+        }
+    }
+
+    /// A key or frame may interrupt this poll even after sending the request.
+    pub(crate) async fn next(&mut self, paths: &RuntimePaths) -> Vec<SessionCardEntry> {
+        if self.ids.is_empty() {
+            return std::future::pending().await;
+        }
+        if self.reading.is_none() {
+            let ids = self.ids.iter().take(MAX_SESSION_CARDS).copied().collect();
+            let client = self.client.take();
+            let paths = paths.clone();
+            let delay = if self.retry { 5 } else { 1 };
+            self.reading = Some(Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let mut client = match client {
+                    Some(client) => client,
+                    None => connect(&paths).await?,
+                };
+                match exchange(&mut client, ClientAction::ListSessionCards { ids }).await? {
+                    ServerResult::SessionCards { cards, more } => Ok((client, cards, more)),
+                    _ => Err(TuiError::Message(
+                        "Unexpected session cards response.".into(),
+                    )),
+                }
+            }));
+        }
+        let result = self.reading.as_mut().expect("pending card read").await;
+        self.reading = None;
+        let Ok((client, cards, more)) = result else {
+            self.retry = true;
+            return Vec::new();
+        };
+        self.retry = false;
+        let page: HashSet<_> = self
+            .ids
+            .drain(..self.ids.len().min(MAX_SESSION_CARDS))
+            .collect();
+        self.ids
+            .extend(more.into_iter().filter(|id| page.contains(id)));
+        let mut fresh = Vec::new();
+        for entry in cards {
+            if !page.contains(&entry.session_id) {
+                continue;
+            }
+            if let Some(agent) = &entry.card.agent {
+                if !agent.state.is_terminal() {
+                    self.ids.push_back(entry.session_id);
+                }
+                fresh.push(entry);
+            }
+        }
+        if !self.ids.is_empty() {
+            self.client = Some(client);
+        }
+        fresh
+    }
+}
+
+impl PickerRow {
+    /// Recompute ancestor counts and ranks only when an assignment changes.
+    pub(crate) fn refresh_agents(
+        rows: &mut Vec<Self>,
+        mut updates: HashMap<SessionId, SessionCard>,
+    ) {
+        let mut by_id = rows
+            .drain(..)
+            .map(|mut row| {
+                if let Some(card) = updates.remove(&row.session.id) {
+                    row.show_card(card);
+                }
+                let PickerCoordination { agent, mail, .. } = row.coordination;
+                row.coordination = PickerCoordination {
+                    agent,
+                    mail,
+                    ..Default::default()
+                };
+                (row.session.id, row)
+            })
+            .collect();
+        summarize_agents(&mut by_id);
+        rows.extend(by_id.into_values());
     }
 }
 
@@ -416,6 +527,72 @@ mod tests {
             archived: false,
             binding: None,
         })
+    }
+
+    #[tokio::test]
+    async fn picker_follows_only_open_assignments_until_their_last_reply() {
+        use crate::network::tests::{fixture, read_request, reply};
+        use tokio::io::BufReader;
+        let (_directory, paths, listener) = fixture();
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let agent = |state| AgentCard {
+            objective: "Check".into(),
+            state,
+            model: "fixture".into(),
+            updated_at: 2,
+        };
+        let mut working = row(child, root, Some(root), "/child");
+        working.coordination.agent = Some(agent(AgentState::Waiting));
+        let mut done = row(SessionId::new(), root, Some(root), "/done");
+        done.coordination.agent = Some(agent(AgentState::Complete));
+        let mut watch = PickerWatch::new(&[working, done, row(root, root, None, "/project")]);
+        assert_eq!(watch.ids, [child]);
+        let receive = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(
+                matches!(&request.action, ClientAction::ListSessionCards { ids } if ids == &[child])
+            );
+            (stream, request)
+        };
+        let (mut stream, request) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                res = receive => res,
+                _ = watch.next(&paths) => panic!("returned before the reply"),
+            }
+        })
+        .await
+        .unwrap();
+        // Simulate a key between request and reply. The next poll must
+        // finish that read without duplicating the request.
+        let entry = SessionCardEntry {
+            session_id: child,
+            card: SessionCard {
+                active_run: None,
+                shell: None,
+                message_count: 1,
+                first_prompt: None,
+                goal: None,
+                mail: None,
+                agent: Some(agent(AgentState::Complete)),
+            },
+        };
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::SessionCards {
+                cards: vec![entry.clone()],
+                more: vec![],
+            },
+        )
+        .await;
+        let result = tokio::time::timeout(Duration::from_secs(2), watch.next(&paths))
+            .await
+            .unwrap();
+        assert_eq!(result, vec![entry]);
+        assert!(watch.ids.is_empty() && watch.client.is_none() && watch.reading.is_none());
     }
 
     #[test]

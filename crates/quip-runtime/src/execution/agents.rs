@@ -568,22 +568,6 @@ impl Coordination {
         })
     }
 
-    /// A model's message, with its outcome known: sent, or refused unchanged.
-    async fn send_known(
-        &self,
-        actor: AgentActor,
-        operation: CommandId,
-        from: SessionId,
-        args: AgentSendArgs,
-    ) -> std::result::Result<AgentOutcome, ToolError> {
-        let policy = self.policy(self.settings());
-        let request = self
-            .mail_request(operation, from, args)
-            .await
-            .map_err(|error| refused(Act::Send, &error))?;
-        self.apply_known(actor, request, policy, Act::Send).await
-    }
-
     async fn change_child(
         &self,
         actor: AgentActor,
@@ -793,8 +777,12 @@ impl CoordinatedTools for ModelCoordination {
                     }
                 }
                 CoordinatedCall::Send(args) => {
+                    let request = coordination
+                        .mail_request(operation, session, args)
+                        .await
+                        .map_err(|error| refused(Act::Send, &error))?;
                     let outcome = coordination
-                        .send_known(actor, operation, session, args)
+                        .apply_mail(actor, request, Act::Send, &self.inference, &cancellation)
                         .await?;
                     let AgentCommandResult::Mail(mail) = outcome.result else {
                         return Err(ToolError::Uncertain(
@@ -825,9 +813,8 @@ impl CoordinatedTools for ModelCoordination {
                             attachments: Vec::new(),
                         })
                     });
-                    let policy = coordination.policy(coordination.settings());
                     let outcome = coordination
-                        .apply_known(
+                        .apply_mail(
                             actor,
                             AgentRequest {
                                 id: operation,
@@ -836,8 +823,9 @@ impl CoordinatedTools for ModelCoordination {
                                     mail,
                                 },
                             },
-                            policy,
                             Act::Change,
+                            &self.inference,
+                            &cancellation,
                         )
                         .await?;
                     match outcome.result {
@@ -1343,7 +1331,7 @@ impl Supervisor {
     }
 }
 
-pub(super) fn child_instruction(child: &AgentRecord) -> String {
+pub(crate) fn child_instruction(child: &AgentRecord) -> String {
     format!(
         "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message.\n\nDelegated task (JSON string): {}",
         child.id,

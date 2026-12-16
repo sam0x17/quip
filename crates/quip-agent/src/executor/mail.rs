@@ -13,6 +13,13 @@ const MAIL_ITEM_TEXT_BYTES: usize = 256;
 /// What the text of a format 2 or 3 node adds once: the count, the
 /// obligations and the authority line.
 const MAIL_ENVELOPE_TEXT_BYTES: usize = 1024;
+#[derive(PartialEq, Eq)]
+pub(super) enum Staged {
+    Empty,
+    Messages,
+    Redirect,
+}
+
 impl Executor {
     /// Stage a contiguous prefix of the session's unread mail in one node,
     /// within the batch limits for a context window of `window` tokens. The
@@ -24,7 +31,7 @@ impl Executor {
         window: u64,
         framing: Option<String>,
         staging: MailStaging,
-    ) -> Result<bool, ExecutorError> {
+    ) -> Result<Staged, ExecutorError> {
         let (cursor, pending) = self
             .journal
             .pending_agent_context(branch.session_id, MAIL_BATCH_ITEMS)
@@ -60,8 +67,9 @@ impl Executor {
                         .into(),
                 ));
             }
-            return Ok(false);
+            return Ok(Staged::Empty);
         }
+        let redirected = items.iter().any(|i| i.item.mail.kind == MailKind::Redirect);
         if through > cursor.delivered {
             self.command(Command::MarkMailDelivered {
                 session_id: branch.session_id,
@@ -96,7 +104,11 @@ impl Executor {
             }),
         )
         .await?;
-        Ok(true)
+        Ok(if redirected {
+            Staged::Redirect
+        } else {
+            Staged::Messages
+        })
     }
 
     /// Before the first model request of a full turn: asks the model for

@@ -99,6 +99,113 @@ pub(super) fn rejected(why: &str) -> ToolError {
 }
 
 impl Coordination {
+    fn review(&self, selection: &chat_models::choice::Selection, task: &str) -> ChildModelReview {
+        let provider = selection.provider.as_ref();
+        let managed = self.engine_routes.is_some();
+        ChildModelReview {
+            id: CommandId::new(),
+            model: selection.model.clone(),
+            effort: selection
+                .preferences
+                .effort
+                .clone()
+                .or_else(|| {
+                    selection
+                        .preferences
+                        .thinking
+                        .map(|level| level.as_str().to_owned())
+                })
+                .unwrap_or_else(|| "default".into()),
+            endpoint: provider.map_or_else(
+                || {
+                    if managed {
+                        "local"
+                    } else {
+                        "configured OpenAI-compatible endpoint"
+                    }
+                    .to_owned()
+                },
+                |p| p.endpoint_label.clone(),
+            ),
+            cost: match provider.map(|p| p.billing) {
+                None if !managed => "cost unknown",
+                None | Some(Billing::Free) => "free",
+                Some(Billing::Metered) => "metered",
+                Some(Billing::Unknown) => "cost unknown",
+            }
+            .into(),
+            task: task
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect(),
+        }
+    }
+
+    pub(super) async fn apply_mail(
+        &self,
+        actor: AgentActor,
+        request: AgentRequest,
+        act: Act,
+        inference: &chat_models::ChatInference,
+        cancellation: &Cancellation,
+    ) -> std::result::Result<AgentOutcome, ToolError> {
+        let settings = self.settings();
+        let mut policy = self.policy(settings);
+        let assignment = match &request.command {
+            AgentCommand::FollowUp {
+                mail: Some(mail), ..
+            } => Some(&mail.body),
+            AgentCommand::SendMail(mail) => Some(&mail.body),
+            _ => None,
+        };
+        if settings.permissions != AgentPermissions::FULL
+            && let Some(task) = assignment
+        {
+            let check = request.clone();
+            let (receipt, target) = self
+                .journal
+                .call(move |store| {
+                    if let Some(receipt) = store.replay_agent(check.id, &check.command, actor)? {
+                        return Ok((Some(receipt), None));
+                    }
+                    Ok((None, store.child_follow_up(actor, &check)?))
+                })
+                .await
+                .map_err(|e| refused(act, &e))?;
+            if let Some(receipt) = receipt {
+                return Ok(receipt);
+            }
+            if let Some(target) = target {
+                let resolve = || inference.follow_up_selection(&target).map_err(rejected);
+                let selection = resolve()?;
+                if target.inherited_approval || selection.parent_model != selection.model {
+                    let review = self.review(&selection, task);
+                    self.approvals
+                        .ask(target.root, review, cancellation)
+                        .await?;
+                    if selection != resolve()? {
+                        return Err(rejected(
+                            "The selected model changed while awaiting approval",
+                        ));
+                    }
+                }
+                policy.follow_up = Some(Box::new(target));
+            }
+            if settings != self.settings() {
+                return Err(rejected(
+                    "The agent permissions changed before sending the follow-up",
+                ));
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Err(ToolError::Refused(NOT_RUN.into()));
+        }
+        self.apply_known(actor, request, policy, act).await
+    }
+
     pub(super) async fn select_child(
         &self,
         session: SessionId,
@@ -128,49 +235,7 @@ impl Coordination {
             // A goal can be attended. Require the same live root terminal
             // and one-time decision, including for a nested spawner.
             let root = parent.as_ref().map_or(session, |agent| agent.root_id);
-            let provider = selection.provider.as_ref();
-            let managed = self.engine_routes.is_some();
-            let review = ChildModelReview {
-                id: CommandId::new(),
-                model: selection.model.clone(),
-                effort: selection
-                    .preferences
-                    .effort
-                    .clone()
-                    .or_else(|| {
-                        selection
-                            .preferences
-                            .thinking
-                            .map(|level| level.as_str().to_owned())
-                    })
-                    .unwrap_or_else(|| "default".into()),
-                endpoint: provider.map_or_else(
-                    || {
-                        if managed {
-                            "local"
-                        } else {
-                            "configured OpenAI-compatible endpoint"
-                        }
-                        .to_owned()
-                    },
-                    |p| p.endpoint_label.clone(),
-                ),
-                cost: match provider.map(|p| p.billing) {
-                    None if !managed => "cost unknown",
-                    None | Some(Billing::Free) => "free",
-                    Some(Billing::Metered) => "metered",
-                    Some(Billing::Unknown) => "cost unknown",
-                }
-                .into(),
-                task: args
-                    .objective
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(160)
-                    .collect(),
-            };
+            let review = self.review(&selection, &args.objective);
             self.approvals
                 .ask(root, review, &checkout.cancellation)
                 .await?;

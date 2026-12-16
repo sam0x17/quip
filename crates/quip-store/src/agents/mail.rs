@@ -259,19 +259,23 @@ pub(crate) fn consumed(
     let Some(mut child) = find_agent(c, id)? else {
         return Ok(());
     };
-    let redirected: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mail m
+    let redirected: Option<String> = c
+        .query_row(
+            "SELECT json_extract(m.record, '$.mail.body') FROM mail m
          WHERE m.recipient = ?1 AND m.sender = ?2 AND m.sequence > ?3 AND m.sequence <= ?4
-           AND json_extract(m.record, '$.mail.kind') = 'redirect')",
-        params![
-            id.to_string(),
-            child.parent_id.to_string(),
-            sql_integer(consumption.expected_consumed)?,
-            sql_integer(consumption.through)?,
-        ],
-        |row| row.get(0),
-    )?;
-    if redirected {
+           AND json_extract(m.record, '$.mail.kind') = 'redirect'
+         ORDER BY m.sequence DESC LIMIT 1",
+            params![
+                id.to_string(),
+                child.parent_id.to_string(),
+                sql_integer(consumption.expected_consumed)?,
+                sql_integer(consumption.through)?,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(objective) = redirected {
+        child.objective = objective;
         child.assignment_event = last_sequence(c)?;
         put_agent(c, &mut child, now)?;
     }
@@ -416,7 +420,7 @@ pub(super) fn send(
     }
     let first_event = increment(last_sequence(c)?)?;
     if parent_to_child && mail.kind == MailKind::Redirect {
-        follow_up(c, policy, mail.to, now)?;
+        follow_up(c, policy, mail, now)?;
     }
     let mut context = AgentMailContext::new(mail.id, correlation_id, origin);
     context.reopened_assignment = reopened_assignment;
@@ -523,9 +527,10 @@ pub(super) fn reply_recipient(
 fn follow_up(
     c: &Connection,
     policy: &AgentPolicy,
-    child_id: AgentId,
+    redirect: &AgentMail,
     now: TimestampMs,
 ) -> Result<()> {
+    let child_id = redirect.to;
     let mut child = find_agent(c, child_id)?.ok_or_else(|| missing_agent(child_id))?;
     match child.state {
         AgentState::Cancelled => {
@@ -551,6 +556,7 @@ fn follow_up(
         )));
     }
     child.state = AgentState::Pending;
+    child.objective.clone_from(&redirect.body);
     child.reason = None;
     child.result = None;
     child.assignment_event = last_sequence(c)?;

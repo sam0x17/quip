@@ -90,7 +90,7 @@ fn worker(paths: RuntimePaths) -> Worker {
     }
 }
 
-fn fixture() -> (tempfile::TempDir, RuntimePaths, UnixListener) {
+pub(super) fn fixture() -> (tempfile::TempDir, RuntimePaths, UnixListener) {
     let directory = tempfile::Builder::new()
         .prefix("quip-ui-")
         .tempdir_in("/tmp")
@@ -973,12 +973,12 @@ fn totals_for(update: Option<Update>, id: SessionId) -> bool {
     matches!(update, Some(Update::Totals { session_id, usage: None, counting: false }) if session_id == id)
 }
 
-async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
+pub(super) async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
     let mut line = String::new();
     assert!(stream.read_line(&mut line).await.unwrap() > 0);
     serde_json::from_str(&line).unwrap()
 }
-async fn reply(
+pub(super) async fn reply(
     stream: &mut BufReader<tokio::net::UnixStream>,
     request: &ClientRequest,
     result: ServerResult,
@@ -2002,6 +2002,7 @@ async fn agent_list_shows_effective_permissions_and_when_settings_limit_them() {
                 }
                 let request: ClientRequest = serde_json::from_str(&line).unwrap();
                 let result = match &request.action {
+                    ClientAction::ListAgents { after: Some(_), .. } => ServerResult::Agents(vec![]),
                     ClientAction::ListAgents { parent_id, .. } => {
                         assert_eq!(*parent_id, parent);
                         lists += 1;
@@ -6689,6 +6690,15 @@ fn mail_receipt(
 
 /// Answer the requests that name a chat's direct agents: the list, then
 /// each agent's name.
+async fn end_children(stream: &mut BufReader<tokio::net::UnixStream>) {
+    let end = read_request(stream).await;
+    assert!(matches!(
+        end.action,
+        ClientAction::ListAgents { after: Some(_), .. }
+    ));
+    reply(stream, &end, ServerResult::Agents(Vec::new())).await;
+}
+
 async fn reply_children(
     stream: &mut BufReader<tokio::net::UnixStream>,
     parent: SessionId,
@@ -6706,6 +6716,9 @@ async fn reply_children(
         ServerResult::Agents(children.iter().map(|(record, _)| record.clone()).collect()),
     )
     .await;
+    if !children.is_empty() {
+        end_children(stream).await;
+    }
     for (record, name) in children {
         reply_session_name(stream, record.id, name).await;
     }
@@ -7071,6 +7084,159 @@ async fn mailbox_summary_is_polled_on_the_tick() {
 }
 
 #[tokio::test]
+async fn an_agent_name_is_resolved_beyond_the_first_page_of_assignments() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let mut records = (0..65)
+            .map(|_| child_record(root, AgentState::Complete))
+            .collect::<Vec<_>>();
+        records.sort_by_key(|r| r.id);
+        records[64].state = AgentState::Running;
+        let target = records[64].id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut cursor = None;
+            for page in records.chunks(64) {
+                let list = read_request(&mut stream).await;
+                assert!(
+                    matches!(list.action, ClientAction::ListAgents { after, .. } if after == cursor)
+                );
+                reply(&mut stream, &list, ServerResult::Agents(page.to_vec())).await;
+                cursor = page.last().map(|r| r.id);
+            }
+            end_children(&mut stream).await;
+            for record in records {
+                let name = if record.id == target {
+                    "Turing"
+                } else {
+                    "Reviewer"
+                };
+                reply_session_name(&mut stream, record.id, name).await;
+            }
+            let request = read_request(&mut stream).await;
+            let (command, message) = sent_mail(&request);
+            assert_eq!(message.recipient, Some(target));
+            let receipt = mail_receipt(command, target, None, "Sent.");
+            reply(&mut stream, &request, receipt).await;
+            reply_session_name(&mut stream, target, "Turing").await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "tell Turing Check the parser.").await;
+        assert!(matches!(rx.recv().await, Some(Update::Accepted)));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A missing name could duplicate the one already matched. No command
+/// can safely be sent until all the names on this level are known.
+#[tokio::test]
+async fn an_unverified_name_cannot_hide_an_ambiguous_agent_target() {
+    for missing in [true, false] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_directory, paths, listener) = fixture();
+            let (chat, _) = session();
+            let root = chat.id;
+            let mut records = (0..65)
+                .map(|_| child_record(root, AgentState::Complete))
+                .collect::<Vec<_>>();
+            records.sort_by_key(|r| r.id);
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for page in records.chunks(64) {
+                    let list = read_request(&mut stream).await;
+                    assert!(matches!(list.action, ClientAction::ListAgents { .. }));
+                    reply(&mut stream, &list, ServerResult::Agents(page.to_vec())).await;
+                }
+                end_children(&mut stream).await;
+                for (index, record) in records[..64].iter().enumerate() {
+                    let name = if index == 0 { "Turing" } else { "Reviewer" };
+                    reply_session_name(&mut stream, record.id, name).await;
+                }
+                let last = read_request(&mut stream).await;
+                assert!(matches!(last.action, ClientAction::GetSession {session_id} if session_id == records[64].id));
+                if missing {
+                    reply_result(&mut stream, &last, Err(ProtocolError::new(ErrorCode::Conflict, "name unavailable"))).await;
+                } else {
+                    let (wrong, _) = session();
+                    reply(&mut stream, &last, ServerResult::Session(wrong)).await;
+                }
+                let mut bytes = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut bytes).await.unwrap();
+                assert!(bytes.is_empty(), "a command was sent after an incomplete lookup");
+            });
+            let mut worker = worker(paths);
+            let (updates, mut rx) = mpsc::channel(8);
+            worker.updates = updates;
+            worker.attached = Some(chat.clone());
+            agents_command(&mut worker, chat, "tell Turing Check the parser.").await;
+            assert!(next_error(&mut rx).await.contains("verify"));
+            drop(worker);
+            server.await.unwrap();
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn old_pages_of_history_cannot_hide_a_working_agent() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let root = chat.id;
+        let mut records = (0..9).map(|_| child_record(root, AgentState::Complete)).collect::<Vec<_>>();
+        records.sort_by_key(|r| r.id);
+        records[8].state = AgentState::Running;
+        let active = records[8].id;
+        let last = records[7].id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            // The first page ends early, e.g. because of the byte budget.
+            for (after, range) in [(None, 0..3), (Some(records[2].id), 3..9)] {
+                let list = read_request(&mut stream).await;
+                assert!(matches!(list.action, ClientAction::ListAgents { after: cursor, .. } if cursor == after));
+                reply(&mut stream, &list, ServerResult::Agents(records[range].to_vec())).await;
+            }
+            let summary = read_request(&mut stream).await;
+            assert!(matches!(summary.action, ClientAction::GetMailboxSummary { session_id } if session_id == root));
+            reply(&mut stream, &summary, ServerResult::MailboxSummary(Box::new(MailboxSummary {
+                active_agents: vec![ActiveAgent {
+                    agent_id: active, name: "Turing".into(), state: AgentState::Running, model: Some("fixture".into()),
+                    effort: Some("max".into()), started_at_ms: 3, phase: None, run_id: None
+                }],
+                ..Default::default()
+            }))).await;
+            let incoming = read_request(&mut stream).await;
+            reply(&mut stream, &incoming, ServerResult::AgentInbox(Vec::new())).await;
+            for record in records.into_iter().take(8) {
+                reply_session_name(&mut stream, record.id, "Reviewer").await;
+                let inbox = read_request(&mut stream).await;
+                reply(&mut stream, &inbox, ServerResult::AgentInbox(Vec::new())).await;
+                let run = read_request(&mut stream).await;
+                reply(&mut stream, &run, ServerResult::ActiveRun(None)).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat, "").await;
+        let Some(Update::AgentNotice(notice)) = rx.recv().await else { panic!("list") };
+        assert!(notice.starts_with(&format!("Turing · {active} · running · fixture · max\nAgent history\n")));
+        assert!(notice.ends_with(&format!("Next page /agents list {last}")));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn agents_list_separates_history_from_open_assignments() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (_directory, paths, listener) = fixture();
@@ -7093,6 +7259,7 @@ async fn agents_list_separates_history_from_open_assignments() {
                 ServerResult::Agents(vec![finished, working]),
             )
             .await;
+            end_children(&mut stream).await;
             let inbox = read_request(&mut stream).await;
             reply(&mut stream, &inbox, ServerResult::AgentInbox(Vec::new())).await;
             for (id, name) in [(closed, "Kant"), (active, "Hume")] {
@@ -7166,6 +7333,7 @@ async fn agents_list_shows_pause_cause_answering_mail_unread_and_open_questions(
                 ClientAction::ListAgents { parent_id, .. } if parent_id == root
             ));
             reply(&mut stream, &list, ServerResult::Agents(vec![record])).await;
+            end_children(&mut stream).await;
             let incoming = read_request(&mut stream).await;
             assert!(matches!(
                 incoming.action,
@@ -7307,6 +7475,7 @@ async fn agents_list_counts_only_direct_mail_across_full_and_short_pages() {
             let cancelled = child_record(root, AgentState::Cancelled);
             let sibling = cancelled.id;
             reply(&mut stream, &list, ServerResult::Agents(vec![record, cancelled])).await;
+            end_children(&mut stream).await;
 
             let mail = |from, to, sequence, kind, state| {
                 inbox_item(from, to, (kind, AgentMailOrigin::Agent), "Message", (sequence, state))
@@ -7387,6 +7556,7 @@ async fn agents_list_stops_at_the_page_budget_and_marks_incomplete_counts() {
             let mut stream = BufReader::new(socket);
             let list = read_request(&mut stream).await;
             reply(&mut stream, &list, ServerResult::Agents(vec![record])).await;
+            end_children(&mut stream).await;
             for sequence in (2..=super::agents::MAIL_PAGES as u64 + 1).rev() {
                 let request = read_request(&mut stream).await;
                 assert!(matches!(request.action, ClientAction::ReadAgentInbox { session_id, .. } if session_id == root));
@@ -7429,6 +7599,7 @@ async fn agents_list_rejects_a_repeated_inbox_page() {
             let mut stream = BufReader::new(socket);
             let list = read_request(&mut stream).await;
             reply(&mut stream, &list, ServerResult::Agents(vec![record])).await;
+            end_children(&mut stream).await;
             let item = inbox_item(
                 child,
                 root,

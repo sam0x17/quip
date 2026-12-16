@@ -23,6 +23,12 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
     #[derive(Clone, Copy, PartialEq)]
     enum Case {
         Answered,
+        CancelledQuestion,
+        CompletedQuestion,
+        CancelledAfterRedirect,
+        StagedAfterRedirect,
+        StagedQuestion,
+        LegacyQuestion,
         Legacy,
         LegacyMoved,
         BeforeAssignments,
@@ -33,6 +39,12 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
     }
     for case in [
         Case::Answered,
+        Case::CancelledQuestion,
+        Case::CompletedQuestion,
+        Case::CancelledAfterRedirect,
+        Case::StagedAfterRedirect,
+        Case::StagedQuestion,
+        Case::LegacyQuestion,
         Case::Legacy,
         Case::LegacyMoved,
         Case::BeforeAssignments,
@@ -43,14 +55,36 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
     ] {
         let legacy = matches!(
             case,
-            Case::Legacy | Case::LegacyMoved | Case::BeforeAssignments
+            Case::Legacy | Case::LegacyMoved | Case::BeforeAssignments | Case::LegacyQuestion
         );
         let moved = matches!(
             case,
             Case::LegacyMoved | Case::StagedMoved | Case::BeforeAssignments
         );
-        let staged = matches!(case, Case::Staged | Case::StagedMoved);
-        let answered = legacy || case == Case::Answered;
+        let staged = matches!(
+            case,
+            Case::Staged | Case::StagedMoved | Case::StagedQuestion | Case::StagedAfterRedirect
+        );
+        let answered = legacy
+            || matches!(
+                case,
+                Case::Answered
+                    | Case::CancelledQuestion
+                    | Case::CompletedQuestion
+                    | Case::CancelledAfterRedirect
+            );
+        let redirected = matches!(
+            case,
+            Case::CancelledAfterRedirect | Case::StagedAfterRedirect
+        );
+        let question = redirected
+            || matches!(
+                case,
+                Case::CancelledQuestion
+                    | Case::CompletedQuestion
+                    | Case::StagedQuestion
+                    | Case::LegacyQuestion
+            );
         let mut f = Fixture::new();
         let id = GoalId::new();
         let root = f.root;
@@ -86,9 +120,36 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
             .unwrap();
 
         let lease = f.run(root, f.branch);
-        let wait = AgentWait::Child {
-            agent_id: child.id,
-            timeout_seconds: Some(3600),
+        let running = redirected.then(|| {
+            let run = f.run_agent(&child);
+            f.operation(
+                AgentActor::Session { id: root, lease },
+                &send(
+                    root,
+                    child.id,
+                    MailKind::Redirect,
+                    None,
+                    "Check the new file.",
+                ),
+            )
+            .unwrap();
+            run
+        });
+        let wait = if question {
+            let request = send(root, child.id, MailKind::Question, None, "Which file?");
+            let mail = accepted(
+                f.operation(AgentActor::Session { id: root, lease }, &request)
+                    .unwrap(),
+            );
+            AgentWait::Answer {
+                correlation_id: mail.context.id,
+                timeout_seconds: Some(3600),
+            }
+        } else {
+            AgentWait::Child {
+                agent_id: child.id,
+                timeout_seconds: Some(3600),
+            }
         };
         let call = tool_call(
             &mut f,
@@ -100,9 +161,26 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         assert!(f.store.register_agent_wait(lease, call, &wait, 9).unwrap());
         settle_wait(&mut f, lease, call);
         assert!(f.store.agent_wait(root).unwrap().is_none());
+        if let Some(run) = running {
+            // Both items are delivered in one batch. The question was sent
+            // before the child committed the redirect.
+            let through = f.store.mailbox_cursor(child.id).unwrap().accepted;
+            assert_eq!(through, 2);
+            consume(&mut f, child.id, child.branch_id, run, through);
+            run_state(&mut f, run, RunState::Paused);
+        }
         if answered || staged {
-            f.operation(AgentActor::User, &change(&child, AgentState::Cancelled))
+            let child = f.store.get_agent(child.id).unwrap();
+            if case == Case::CompletedQuestion {
+                f.operation(
+                    AgentActor::Controller,
+                    &change(&child, AgentState::Complete),
+                )
                 .unwrap();
+            } else {
+                f.operation(AgentActor::User, &change(&child, AgentState::Cancelled))
+                    .unwrap();
+            }
             let answer = f
                 .store
                 .claim_agent_turn(root, "fixture-qwen", 12)
@@ -114,7 +192,8 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
                 comms::stage(&mut f, root, branch, answer.run.lease());
                 assert_eq!(f.store.mailbox_cursor(root).unwrap().read, 0);
             } else {
-                consume(&mut f, root, branch, answer.run.lease(), 1);
+                let through = f.store.mailbox_cursor(root).unwrap().accepted;
+                consume(&mut f, root, branch, answer.run.lease(), through);
             }
             run_state(&mut f, answer.run.lease(), RunState::Completed);
             f.store.settle_agent_turn(answer.run.id, 13).unwrap();

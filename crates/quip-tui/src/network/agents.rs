@@ -9,8 +9,9 @@ use std::time::Duration;
 const ACTIVITY_PAGE: u32 = 8;
 /// The most messages the activity view shows, and reads from each mailbox.
 const ACTIVITY_ITEMS: u32 = 24;
-/// The most direct agents of one chat a name is resolved among.
-const CHILDREN: u32 = 64;
+/// Bound name lookups across old assignments. Never act on a partial
+/// match when the rest of the family might contain the same name.
+const NAME_LIMIT: usize = 512;
 /// Allow the daemon its ten seconds to verify the job ended, plus transport.
 const STOP_WAIT: Duration = Duration::from_secs(12);
 /// How many levels below a chat a name is looked for.
@@ -93,9 +94,25 @@ impl Worker {
     /// A chat's name for a notice, or the end of its ID that the terminal
     /// shows for mail.
     pub(super) async fn chat_name(&mut self, id: SessionId) -> String {
+        self.verified_name(id)
+            .await
+            .unwrap_or_else(|_| agents::short(id))
+    }
+
+    /// A display fallback is unsafe for a command. The missing session
+    /// could have the same name as the one we would otherwise select.
+    async fn verified_name(&mut self, id: SessionId) -> Result<String, TuiError> {
         match self.ask(ClientAction::GetSession { session_id: id }).await {
-            Ok(ServerResult::Session(session)) if !session.name.trim().is_empty() => session.name,
-            _ => agents::short(id),
+            Ok(ServerResult::Session(session)) if session.id == id => {
+                Ok(if session.name.trim().is_empty() {
+                    agents::short(id)
+                } else {
+                    session.name
+                })
+            }
+            _ => Err(TuiError::Message(
+                "Could not verify all agent names. Retry or use the full agent ID.".into(),
+            )),
         }
     }
 
@@ -241,7 +258,7 @@ impl Worker {
                     .await?;
             }
             agents::Action::Activity(None) => {
-                let children = self.children(session.id).await?;
+                let children = self.children(session.id, NAME_LIMIT).await?;
                 self.agent_traffic(&session, &children).await?;
             }
             agents::Action::Activity(Some(child)) => {
@@ -563,27 +580,62 @@ impl Worker {
         }
     }
 
+    /// A short page can be a byte limit. Read to an empty page or one
+    /// record past the requested limit, keeping the daemon's ID cursor.
+    async fn child_records(
+        &mut self,
+        parent: SessionId,
+        mut after: Option<AgentId>,
+        limit: usize,
+    ) -> Result<(Vec<AgentRecord>, bool), TuiError> {
+        let mut records = Vec::new();
+        loop {
+            let count = (limit + 1 - records.len()).min(64) as u32;
+            let ServerResult::Agents(mut page) = self
+                .ask(ClientAction::ListAgents {
+                    parent_id: parent,
+                    after,
+                    limit: count,
+                })
+                .await?
+            else {
+                return Err(TuiError::Message("Unexpected agent list response.".into()));
+            };
+            let Some(last) = page.last() else {
+                return Ok((records, false));
+            };
+            if page.len() > count as usize
+                || page.iter().any(|child| {
+                    child.parent_id != parent || after.is_some_and(|id| child.id <= id)
+                })
+            {
+                return Err(TuiError::Message("Unexpected agent list page.".into()));
+            }
+            after = Some(last.id);
+            records.append(&mut page);
+            if records.len() > limit {
+                records.truncate(limit);
+                return Ok((records, true));
+            }
+        }
+    }
+
     /// This chat's direct agents with their names, oldest first.
     async fn children(
         &mut self,
         parent: SessionId,
+        remaining: usize,
     ) -> Result<Vec<(AgentRecord, String)>, TuiError> {
-        let ServerResult::Agents(records) = self
-            .ask(ClientAction::ListAgents {
-                parent_id: parent,
-                after: None,
-                limit: CHILDREN,
-            })
-            .await?
-        else {
-            return Err(TuiError::Message("Unexpected agent list response.".into()));
-        };
+        let (records, more) = self.child_records(parent, None, remaining).await?;
+        if more {
+            return Err(TuiError::Message(
+                "Too many assignments to match a name safely. Use the full agent ID from /agents."
+                    .into(),
+            ));
+        }
         let mut children = Vec::new();
-        for record in records
-            .into_iter()
-            .filter(|record| record.parent_id == parent)
-        {
-            let name = self.chat_name(record.id).await;
+        for record in records {
+            let name = self.verified_name(record.id).await?;
             children.push((record, name));
         }
         Ok(children)
@@ -673,10 +725,13 @@ impl Worker {
         mut pick: impl FnMut(&[(AgentId, String)]) -> Result<Option<(AgentId, T)>, String>,
     ) -> Result<Option<((AgentRecord, String), T)>, TuiError> {
         let mut level = vec![chat];
+        let mut remaining = NAME_LIMIT;
         for _ in 0..LEVELS {
             let mut agents = Vec::new();
             for parent in level {
-                agents.extend(self.children(parent).await?);
+                let entries = self.children(parent, remaining).await?;
+                remaining -= entries.len();
+                agents.extend(entries);
             }
             if agents.is_empty() {
                 break;
@@ -731,7 +786,7 @@ impl Worker {
         }
         // An agent named in full, then optionally its question's ID.
         let named = self
-            .children(session.id)
+            .children(session.id, NAME_LIMIT)
             .await?
             .into_iter()
             .map(|(record, name)| (record.id, name))
@@ -958,16 +1013,9 @@ impl Worker {
         after: Option<AgentId>,
         ceiling: Option<AgentPermissions>,
     ) -> Result<(), TuiError> {
-        let ServerResult::Agents(records) = self
-            .ask(ClientAction::ListAgents {
-                parent_id: session.id,
-                after,
-                limit: ACTIVITY_PAGE,
-            })
-            .await?
-        else {
-            return Err(TuiError::Message("Unexpected agent list response.".into()));
-        };
+        let (records, more) = self
+            .child_records(session.id, after, ACTIVITY_PAGE as usize)
+            .await?;
         let mut rows = Vec::new();
         if let Some(agent) = &self.agent_card {
             rows.push(format!(
@@ -980,6 +1028,30 @@ impl Worker {
                 agents::state_label(agent.state),
                 agent.objective
             ));
+        }
+        // The first page can predate all current assignments. Surface
+        // workers on later pages without disturbing the history cursor.
+        if after.is_none() && more {
+            let ServerResult::MailboxSummary(summary) = self
+                .ask(ClientAction::GetMailboxSummary {
+                    session_id: session.id,
+                })
+                .await?
+            else {
+                return Err(TuiError::Message("Unexpected mailbox response.".into()));
+            };
+            for child in summary.active_agents {
+                if !child.state.is_terminal() && !records.iter().any(|r| r.id == child.agent_id) {
+                    let mut columns = vec![
+                        child.name,
+                        child.agent_id.to_string(),
+                        agents::state_label(child.state).into(),
+                    ];
+                    columns.extend(child.model);
+                    columns.extend(child.effort);
+                    rows.push(columns.join(" · "));
+                }
+            }
         }
         let children = records
             .iter()
@@ -1056,10 +1128,7 @@ impl Worker {
         if rows.is_empty() {
             rows.push("No agent activity on this page.".into());
         }
-        if let Some(last) = records
-            .last()
-            .filter(|_| records.len() == ACTIVITY_PAGE as usize)
-        {
+        if let Some(last) = records.last().filter(|_| more) {
             rows.push(format!("Next page /agents list {}", last.id));
         }
         self.emit(Update::AgentNotice(rows.join("\n"))).await;

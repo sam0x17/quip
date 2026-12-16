@@ -43,7 +43,7 @@ pub(crate) use models::{ModelJobs, ModelJobsUpdate, older_service_note};
 pub(crate) use models::{older_build_note, older_pause_note};
 pub(crate) use outage::ConnectionView;
 use outage::{away_from, away_from_tui};
-pub(crate) use picker::PickerRow;
+pub(crate) use picker::{PickerRow, PickerWatch};
 #[cfg(test)]
 pub(crate) use tests::during_an_update;
 

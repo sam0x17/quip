@@ -297,9 +297,7 @@ pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
 /// answer turn handles the child's report. Use the assignment boundary
 /// so a response to an earlier assignment cannot dismiss a new result.
 fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
-    if wait.goal.is_some()
-        || !matches!(wait.condition, AgentWait::Child { agent_id, .. } if agent_id == wait.dependency)
-    {
+    if wait.goal.is_some() {
         return Ok(false);
     }
     let Some(child) = find_agent(c, wait.dependency)? else {
@@ -317,6 +315,45 @@ fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
         AgentState::Cancelled => "cancelled",
         _ => return Ok(false),
     };
+    let boundary = sql_integer(child.assignment_event)?;
+    let after = match wait.condition {
+        AgentWait::Child { agent_id, .. } if agent_id == child.id => boundary,
+        AgentWait::Child { .. } => return Ok(false),
+        AgentWait::Answer { correlation_id, .. } => {
+            // A terminal notice resolves only an unanswered question
+            // which this assignment can no longer answer. Real replies
+            // still need to be consumed, and a new parent follow-up is
+            // answerable even after the child has finished.
+            let question = c
+                .query_row(
+                    concat!(
+                        "SELECT qa.first_event FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                     WHERE q.id = ?1 AND q.sender = ?2 AND q.recipient = ?3
+                       AND ",
+                        agent_question!(),
+                        " AND ",
+                        unanswered!(),
+                        " AND NOT (",
+                        answerable!(),
+                        ")"
+                    ),
+                    params![
+                        correlation_id.to_string(),
+                        wait.session.to_string(),
+                        child.id.to_string()
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            let Some(question) = question else {
+                return Ok(false);
+            };
+            // A parent may ask just after redirecting. Consuming both
+            // together moves the assignment boundary past the question.
+            // The acknowledged report must come after both events.
+            question.max(boundary)
+        }
+    };
     // A worktree move advances the revision without sending a notice.
     // Only the system sends terminal notices, once per assignment. Even
     // for a child created before assignment events (zero), every redirect
@@ -329,12 +366,7 @@ fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
            AND json_extract(a.record, '$.origin') = 'system'
            AND json_extract(a.record, '$.event.kind') = ?3
            AND a.first_event > ?4)",
-        params![
-            child.id.to_string(),
-            wait.session.to_string(),
-            event,
-            sql_integer(child.assignment_event)?,
-        ],
+        params![child.id.to_string(), wait.session.to_string(), event, after,],
         |row| row.get(0),
     )?)
 }

@@ -18,6 +18,14 @@ question started the reply and was the only open question and the only
 mail read. An explicit send takes precedence. Older unread questions
 remain in history without counting as work for the closed assignment.
 
+The open resume picker follows unfinished agents and folds groups as
+they finish. The first page of `/agents` includes active children even
+when earlier pages of history would otherwise hide them. Question waits
+retire once the parent acknowledges that the child finished or was
+cancelled without an answer. A new assignment replaces the previous task
+in the agent's instructions, including during a running turn. Restricted
+cross-model follow-ups need their own approval.
+
 Agents can delegate across configured model providers and ask for a
 specific effort. The terminal groups active agents by model and effort,
 shows names and elapsed times and can open each child’s timeline. Quip

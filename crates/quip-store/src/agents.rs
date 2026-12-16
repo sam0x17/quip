@@ -56,14 +56,26 @@ macro_rules! wait_timed_out {
 
 /// The question's recipient can still answer: its chat is not deleted and it
 /// is not cancelled. A completed assignment can only answer a question
-/// explicitly opened against that same assignment.
+/// explicitly opened against that same assignment. A redirect cannot
+/// bring back a question retired by a previous completion. Check for a
+/// completion between the question and the current assignment, since
+/// fresh questions can arrive before the child reads the redirect.
+/// Use the committed state change even if a full mailbox dropped its notice.
 macro_rules! answerable {
     () => {
         "NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.recipient AND qs.archived = 1)
          AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.recipient
                         AND (qr.state = 'cancelled' OR
                             (qr.state = 'complete' AND json_extract(qa.record, '$.reopened_assignment')
-                             IS NOT coalesce(json_extract(qr.record, '$.assignment_event'), 0))))"
+                             IS NOT coalesce(json_extract(qr.record, '$.assignment_event'), 0))
+                         OR (qa.first_event <= json_extract(qr.record, '$.assignment_event')
+                             AND EXISTS(SELECT 1 FROM events done
+                                         WHERE done.session_id = qr.parent_id
+                                           AND done.sequence > qa.first_event
+                                           AND done.sequence <= json_extract(qr.record, '$.assignment_event')
+                                           AND json_extract(done.event, '$.type') = 'agent_changed'
+                                           AND json_extract(done.event, '$.data.id') = qr.id
+                                           AND json_extract(done.event, '$.data.state') = 'complete'))))"
     };
 }
 
@@ -216,6 +228,7 @@ macro_rules! answer_wanted {
 
 mod answers;
 mod child_model;
+pub use child_model::ChildFollowUp;
 pub(super) mod delivery;
 mod environment;
 mod external;
@@ -355,6 +368,8 @@ pub struct AgentPolicy {
     /// Pick a display name only after matching any existing spawn receipt.
     pub automatic_name: bool,
     pub child_model: Option<ChildModelSelection>,
+    /// One model-issued request to an existing child, checked by the runtime.
+    pub follow_up: Option<Box<ChildFollowUp>>,
     /// For a child using the daemon's current default model.
     pub context_grants: Option<ContextGrantTable>,
     /// An inherited selection can point to a different local model or
@@ -386,6 +401,7 @@ impl AgentPolicy {
         Self {
             automatic_name: false,
             child_model: None,
+            follow_up: None,
             context_grants: None,
             context_by_model: Default::default(),
             max_fan_out: NonZeroU16::new(4).unwrap(),
@@ -472,6 +488,14 @@ impl Store {
             });
         }
         sql_integer(now)?;
+        if policy.root_permissions != AgentPermissions::FULL
+            && let Some(target) = child_model::follow_up(&tx, actor, request)?
+            && policy.follow_up.as_deref() != Some(&target)
+        {
+            return Err(StoreError::Conflict(
+                "The assignment or model changed. Request fresh approval for this follow-up".into(),
+            ));
+        }
         let before = last_sequence(&tx)?;
         let result = match &request.command {
             AgentCommand::Spawn(spec) => AgentCommandResult::Agent(Box::new(spawn(

@@ -55,7 +55,7 @@ pub(super) fn last_result(request: &Value) -> String {
 /// The texts of the results a request carries for the calls its model
 /// made, oldest first. The agent mail Quip delivers among them, which can
 /// follow the newest, is left out.
-fn call_results(request: &Value) -> Vec<String> {
+pub(super) fn call_results(request: &Value) -> Vec<String> {
     let messages = request["messages"].as_array().unwrap();
     let mail: Vec<&Value> = messages
         .iter()

@@ -408,3 +408,111 @@ fn recovery_matches_the_raw_alias_and_effort_even_after_resolution() {
         );
     }
 }
+
+#[test]
+fn a_follow_up_approval_cannot_cover_a_different_request_assignment_or_route() {
+    let mut f = Fixture::new();
+    let child = start(&mut f);
+    f.policy.child_model = None;
+    f.policy.root_permissions.shell = false;
+    let parent = f.root;
+    let actor = AgentActor::Session {
+        id: parent,
+        lease: f.run(parent, f.branch),
+    };
+    let work = send(
+        parent,
+        child.id,
+        MailKind::Redirect,
+        None,
+        "Review the parser",
+    );
+    let grant = |f: &mut Fixture| {
+        let target = f.store.child_follow_up(actor, &work).unwrap().unwrap();
+        assert!(target.inherited_approval);
+        f.policy.follow_up = Some(Box::new(target));
+    };
+    assert!(matches!(
+        f.operation(actor, &work),
+        Err(StoreError::Conflict(_))
+    ));
+    grant(&mut f);
+    let mut changed = work.clone();
+    let AgentCommand::SendMail(mail) = &mut changed.command else {
+        unreachable!()
+    };
+    mail.body = "Do something else".into();
+    assert!(matches!(
+        f.operation(actor, &changed),
+        Err(StoreError::Conflict(_))
+    ));
+    for id in [child.id, parent] {
+        let prefs = f.store.chat_model_preferences(id).unwrap();
+        f.store
+            .set_chat_model_preferences(
+                id,
+                ChatModelPreferences {
+                    effort: Some("high".into()),
+                    ..prefs
+                },
+                4,
+            )
+            .unwrap();
+        assert!(matches!(
+            f.operation(actor, &work),
+            Err(StoreError::Conflict(_))
+        ));
+        grant(&mut f);
+    }
+    let current = f.store.get_agent(child.id).unwrap();
+    f.operation(
+        AgentActor::Controller,
+        &change(&current, AgentState::Complete),
+    )
+    .unwrap();
+    assert!(matches!(
+        f.operation(actor, &work),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 0);
+    grant(&mut f);
+    let result = f.operation(actor, &work).unwrap();
+    assert_eq!(
+        f.store.get_agent(child.id).unwrap().objective,
+        "Review the parser"
+    );
+    f.policy.follow_up = None;
+    let again = f.operation(actor, &work).unwrap();
+    assert_eq!(again.disposition, CommandDisposition::Replayed);
+    assert_eq!(again.outcome, result.outcome);
+    assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 1);
+}
+
+#[test]
+fn a_new_question_or_update_to_a_failed_external_child_needs_review() {
+    for kind in [MailKind::Question, MailKind::Update] {
+        let mut f = Fixture::new();
+        let child = start(&mut f);
+        f.policy.child_model = None;
+        f.policy.root_permissions.shell = false;
+        let parent = f.root;
+        let actor = AgentActor::Session {
+            id: parent,
+            lease: f.run(parent, f.branch),
+        };
+        let work = send(parent, child.id, kind, None, "Can you report the result?");
+        assert!(f.store.child_follow_up(actor, &work).unwrap().is_none());
+        f.operation(AgentActor::Controller, &change(&child, AgentState::Failed))
+            .unwrap();
+        assert!(matches!(
+            f.operation(actor, &work),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 0);
+        let target = f.store.child_follow_up(actor, &work).unwrap().unwrap();
+        assert!(target.inherited_approval);
+        f.policy.follow_up = Some(Box::new(target));
+        f.operation(actor, &work).unwrap();
+        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 1);
+    }
+}

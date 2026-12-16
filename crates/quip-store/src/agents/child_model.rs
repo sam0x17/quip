@@ -2,6 +2,83 @@
 
 use super::*;
 
+/// A one-time decision covers one model request and one child assignment.
+/// The journal rechecks the snapshot inside the mail transaction, after
+/// matching any receipt. Nothing here comes from tool arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildFollowUp {
+    pub root: SessionId,
+    pub parent: ChatModelPreferences,
+    pub child: ChatModelPreferences,
+    pub inherited_approval: bool,
+    revision: Revision,
+    operation: CommandId,
+    intent: String,
+}
+
+impl Store {
+    pub fn child_follow_up(
+        &self,
+        actor: AgentActor,
+        request: &AgentRequest,
+    ) -> Result<Option<ChildFollowUp>> {
+        let tx = self.connection.unchecked_transaction()?;
+        follow_up(&tx, actor, request)
+    }
+}
+
+pub(super) fn follow_up(
+    tx: &Connection,
+    actor: AgentActor,
+    request: &AgentRequest,
+) -> Result<Option<ChildFollowUp>> {
+    let AgentActor::Session { id, .. } = actor else {
+        return Ok(None);
+    };
+    let mail = match &request.command {
+        AgentCommand::FollowUp {
+            mail: Some(mail), ..
+        } => mail,
+        AgentCommand::SendMail(mail) => mail,
+        _ => return Ok(None),
+    };
+    let child = find_agent(tx, mail.to)?;
+    if matches!(request.command, AgentCommand::SendMail(_)) && mail.kind != MailKind::Redirect {
+        // Ordinary mail to a failed child can independently start a paid
+        // answer. Mail back to a parent still belongs to the existing job.
+        if !child
+            .as_ref()
+            .is_some_and(|child| child.parent_id == id && child.state == AgentState::Failed)
+        {
+            return Ok(None);
+        }
+    }
+    let child = child.ok_or_else(|| missing_agent(mail.to))?;
+    if child.parent_id != id || mail.from != id {
+        return Err(StoreError::Invalid(
+            "Expected a direct child of this chat".into(),
+        ));
+    }
+    if child.state == AgentState::Cancelled
+        || (matches!(request.command, AgentCommand::FollowUp { .. })
+            && mail.kind == MailKind::Question
+            && child.state != AgentState::Complete)
+    {
+        // The command reports the existing, more specific refusal.
+        return Ok(None);
+    }
+    Ok(Some(ChildFollowUp {
+        root: child.root_id,
+        parent: chat_models::load(tx, id)?,
+        child: chat_models::load(tx, child.id)?,
+        inherited_approval: child.model_approval_required
+            || find_agent(tx, id)?.is_some_and(|parent| parent.model_approval_required),
+        revision: child.revision,
+        operation: request.id,
+        intent: intent_hash(&(actor, &request.command))?,
+    }))
+}
+
 pub(super) struct SpawnModel {
     pub model: String,
     pub approval_required: bool,
