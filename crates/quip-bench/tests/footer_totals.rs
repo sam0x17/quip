@@ -563,3 +563,78 @@ fn an_imported_session_shows_the_totals_its_file_records() {
     });
     drop(daemon);
 }
+
+/// Another terminal appends to an inactive branch. No visible head,
+/// navigation or subsequent active reply should be needed to see its usage.
+#[test]
+fn the_footer_follows_an_inactive_branch_without_a_visible_change() {
+    let dirs = RuntimeDirs::new("totals-inactive");
+    let paths = RuntimePaths::new(&dirs.state, &dirs.config).unwrap();
+    let _daemon = JournalDaemon::start(paths.clone()).unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut writer = Client::connect(&paths).await.unwrap();
+            let id = SessionId::new();
+            execute(
+                &mut writer,
+                Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: dirs.cwd.to_string_lossy().into_owned(),
+                    name: "Two readers".into(),
+                    environment: None,
+                    tools: None,
+                },
+            )
+            .await;
+            let first = turn(&mut writer, id, "Shared reply.", usage(20, 10, 0, 0)).await;
+            turn(&mut writer, id, "Earlier reply.", usage(30, 5, 0, 0)).await;
+            let (_, old) = chat(&mut writer, id).await;
+            navigate(&mut writer, id, first).await;
+            let visible = turn(&mut writer, id, "Current reply.", usage(55, 15, 0, 0)).await;
+            let mut hooks = Shows {
+                text: "Current reply.",
+                expected: Some("↑105 ↓30".into()),
+                footer: None,
+            };
+            let (mut reader, _) = attach_headless(paths, id, 120, 40, &mut hooks, LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(hooks.footer, hooks.expected);
+            let reply = Message {
+                usage: Some(usage(60, 9, 30, 5)),
+                ..Message::text(Role::Assistant, "Other reply.")
+            };
+            execute(
+                &mut writer,
+                Command::AppendNode {
+                    session_id: id,
+                    branch_id: old.id,
+                    expected_revision: old.context_revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(reply),
+                    lease: None,
+                    consume_mail: None,
+                },
+            )
+            .await;
+            assert_eq!(chat(&mut writer, id).await.1.head, Some(visible));
+            let whole = statistics(&mut writer, id).await;
+            assert_eq!(whole, usage(165, 39, 30, 5));
+            assert_eq!(
+                shown(&mut reader, "Current reply.", &whole).await,
+                Some("↑130 ↓39 R30 W5".into())
+            );
+            assert!(!reader.screen().contains("Other reply."));
+            turn(&mut writer, id, "Current follow-up.", usage(40, 3, 0, 0)).await;
+            let whole = statistics(&mut writer, id).await;
+            assert_eq!(
+                shown(&mut reader, "Current follow-up.", &whole).await,
+                Some("↑170 ↓42 R30 W5".into())
+            );
+        });
+}

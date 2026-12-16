@@ -1398,3 +1398,88 @@ fn anonymous_copy_keeps_only_active_context_and_owns_all_its_blobs() {
     assert_eq!(store.last_event_sequence().unwrap(), cursor);
     assert_eq!(store.get_branch(id).unwrap(), active);
 }
+
+#[test]
+fn activity_checks_only_new_nodes_and_detects_silent_branch_changes() {
+    let mut store = Store::in_memory().unwrap();
+    let first = new_session(&mut store);
+    let other = new_session(&mut store);
+    let start = store
+        .session_activity(first.id, first.active_branch, None)
+        .unwrap()
+        .1;
+    assert_eq!(start, UsageCursor::default());
+    let common = append(&mut store, &first, message(Role::Assistant, "common"));
+    append(&mut store, &first, message(Role::Assistant, "old tip"));
+    let branch = store.get_branch(first.active_branch).unwrap();
+    let CommandResult::Session(view) = execute(
+        &mut store,
+        Command::NavigateTree {
+            session_id: first.id,
+            expected_revision: first.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            node_id: common,
+            branch_id: BranchId::new(),
+        },
+    ) else {
+        panic!("alternate branch")
+    };
+    assert_ne!(view.active_branch, first.active_branch);
+    let check = |store: &Store, after| {
+        store
+            .session_activity(first.id, view.active_branch, after)
+            .unwrap()
+    };
+    let (current, base, changed) = check(&store, None);
+    assert_eq!(current, view);
+    assert!(!changed);
+    assert!(check(&store, Some(start)).2);
+    append(
+        &mut store,
+        &other,
+        message(Role::Assistant, "other session"),
+    );
+    assert_eq!(check(&store, Some(base)), (view.clone(), base, false));
+    for _ in 0..128 {
+        append(&mut store, &view, message(Role::User, "current"));
+    }
+    let (_, page, changed) = check(&store, Some(base));
+    assert!(!changed);
+    append(&mut store, &view, message(Role::Assistant, "over budget"));
+    assert!(check(&store, Some(base)).2);
+    let (_, next, changed) = check(&store, Some(page));
+    assert!(!changed);
+    let visible = store.get_branch(view.active_branch).unwrap();
+    append(&mut store, &first, message(Role::Assistant, "other branch"));
+    append(
+        &mut store,
+        &view,
+        message(Role::Assistant, "another current reply"),
+    );
+    let (_, end, changed) = check(&store, Some(next));
+    assert!(changed);
+    assert_eq!(
+        store
+            .get_branch(view.active_branch)
+            .unwrap()
+            .context_revision,
+        visible.context_revision + 1
+    );
+    assert!(!check(&store, Some(end)).2);
+    assert!(
+        check(
+            &store,
+            Some(UsageCursor {
+                through: u64::MAX,
+                ..end
+            })
+        )
+        .2
+    );
+    assert!(
+        store
+            .session_activity(first.id, first.active_branch, Some(end))
+            .unwrap()
+            .2
+    );
+}

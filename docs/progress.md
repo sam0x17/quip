@@ -12,6 +12,11 @@ child stays out of the active list. The resume picker folds finished
 groups, and `/agents` lists finished children under **Agent history**.
 The parent can explicitly reopen a child with `agent_follow_up` and a
 question to keep the original result, or assign new work with an objective.
+If a completed child answers that one question in prose, the parent can
+receive the answer without registering a wait. Quip checks that the
+question started the reply and was the only open question and the only
+mail read. An explicit send takes precedence. Older unread questions
+remain in history without counting as work for the closed assignment.
 
 Agents can delegate across configured model providers and ask for a
 specific effort. The terminal groups active agents by model and effort,
@@ -38,7 +43,10 @@ controls, and steer work. A goal pause or clear can wait for the first
 tool result even when a response contains several calls. The daemon records
 the stop for that attempt. Ctrl-C still interrupts immediately. Rejected
 verification reports give the model a reason to recheck the current files.
-Goal reports stay expandable in the transcript.
+Goal reports stay expandable in the transcript. If Enter reaches a goal
+that just paused or blocked, the terminal can start an ordinary turn
+without resuming the goal. It keeps the draft if another terminal
+changes the goal or starts a turn before the message is accepted.
 
 The settings tabs include system prompt and skill counts for the most
 recent request. When Gent is installed, saved chats discover its tools
@@ -89,9 +97,12 @@ Opening a chat shows its newest messages while Quip counts the rest.
 Saved and temporary chats use separate readers. Anonymous chats share a
 background count with `/session` on the owning connection. Steering and
 interrupts can still run while counting. The daemon admits two ordinary
-counts at once. After mapping imported sources, each count reads up to
-128 nodes per journal job. Each anonymous owner has a private count,
-limited to 128 nodes and 1 MiB per job, outside the shared permit pool.
+counts at once. It pages the mapping of imported sources, including
+ancestors of copied chats. Each message page has limits of 128 nodes and
+1 MiB per job. Each anonymous owner has a private count outside the shared
+permit pool. In saved and shared temporary chats, the ordinary metadata
+poll detects a change to another branch and requests a fresh count even
+when the visible history and timestamp stay the same.
 A test inserts a write between pages and checks that the first count stays
 at 129 messages while the next sees 130. The headless client tests cover
 abandoned branches, imported files, and switching between model providers.

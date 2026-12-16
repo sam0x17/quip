@@ -641,7 +641,10 @@ that is idle for a minute and serves at most 64. With no model endpoint the
 daemon refuses `GetChatModels`, lists no extension commands without asking an
 executor and holds no turn preview, so those round trips cost less than on a
 daemon that runs turns, and the working poll's run and preview come back
-empty. Neither poll includes the goal, agent and chat model cards that a TUI
+empty. Both poll cases use the saved chat's `GetSessionActivity` metadata
+request and carry its usage cursor into the next round. The separate
+`get_session` latency benchmark still measures a plain metadata read.
+Neither poll includes the goal, agent and chat model cards that a TUI
 refreshes every 2 s, and a test checks each case's requests against the
 TUI's. `poll_load_daemon_cpu/{1,4,16}_tuis` sends the idle rounds to
 `quip-perf __daemon` in a process of its own and reports that process's CPU

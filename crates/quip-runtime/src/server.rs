@@ -1075,6 +1075,27 @@ async fn hung_up(stream: &mut BufReader<UnixStream>) {
     }
 }
 
+/// The last queued page can outlive the reader. Dropping a discarded
+/// import mapping can free many keys. Move that work and the admission
+/// slot to the blocking pool instead of tying up the sole journal thread.
+struct StatsPage {
+    runtime: tokio::runtime::Handle,
+    result: Option<(
+        quip_store::SessionStatsScan,
+        tokio::sync::OwnedSemaphorePermit,
+    )>,
+}
+
+impl Drop for StatsPage {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take()
+            && result.0.has_sources()
+        {
+            self.runtime.spawn_blocking(move || drop(result));
+        }
+    }
+}
+
 /// Yield the journal to other clients between pages. The connection owns
 /// the scan, so a disconnect cancels the remaining journal reads.
 async fn session_stats(
@@ -1096,10 +1117,17 @@ async fn session_stats(
         .await
         .map_err(store_error)?;
     while scan.has_more() {
-        (scan, slot) = journal
-            .call(move |store| Ok((scan.advance(store)?, slot)))
+        let runtime = tokio::runtime::Handle::current();
+        let mut page = journal
+            .call(move |store| {
+                Ok(StatsPage {
+                    runtime,
+                    result: Some((scan.advance_interactive(store)?, slot)),
+                })
+            })
             .await
             .map_err(store_error)?;
+        (scan, slot) = page.result.take().expect("completed statistics page");
     }
     let stats = if scan.has_sources() {
         let permit = admission
@@ -1109,16 +1137,32 @@ async fn session_stats(
             .map_err(|_| protocol(ErrorCode::Busy, "daemon is shutting down"))?;
         let blobs = blobs.clone();
         let owner = journal.clone();
-        tokio::task::spawn_blocking(move || {
+        read_stats_sources(move |cancelled| {
             let (_slot, _permit, _owner) = (slot, permit, owner);
-            scan.finish(&blobs)
+            scan.finish_with_cancel(&blobs, cancelled)
         })
+        .await?
+    } else {
+        scan.finish(blobs).map_err(store_error)?
+    };
+    Ok(ServerResult::SessionStats(stats))
+}
+
+/// Dropping a join handle cannot stop a running blocking task. Let the
+/// reader own the reply channel so a disconnect also stops the source
+/// scan at its next cancellation check, with both permits still held.
+async fn read_stats_sources(
+    read: impl FnOnce(&dyn Fn() -> bool) -> quip_store::Result<SessionStats> + Send + 'static,
+) -> std::result::Result<SessionStats, ProtocolError> {
+    let (reply, result) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let stats = read(&|| reply.is_closed());
+        let _ = reply.send(stats);
+    });
+    result
         .await
         .map_err(|_| protocol(ErrorCode::Internal, "could not count imported messages"))?
-    } else {
-        scan.finish(blobs)
-    };
-    stats.map(ServerResult::SessionStats).map_err(store_error)
+        .map_err(store_error)
 }
 
 type AnonymousStats = std::result::Result<(Branch, SessionStats), ProtocolError>;
@@ -1328,6 +1372,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ReconcileEphemeralEffect { .. }
                 | ClientAction::Execute(_)
                 | ClientAction::StartTurn(_)
+                | ClientAction::StartHeldTurn { .. }
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::SteerTurn(_)
                 | ClientAction::GoalCommand(_)
@@ -1921,8 +1966,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     .map_err(|_| RuntimeError::WorkerStopped)?
                 }
             }
-        } else if let ClientAction::StartTurn(command) | ClientAction::ResumeTurn(command) =
-            &request.action
+        } else if let ClientAction::StartTurn(command)
+        | ClientAction::StartHeldTurn {
+            request: command, ..
+        }
+        | ClientAction::ResumeTurn(command) = &request.action
             && let Err(error) = resources
                 .check_launch(journal, bound.as_ref(), command)
                 .await
@@ -1939,6 +1987,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             if matches!(
                 &request.action,
                 ClientAction::StartTurn(_)
+                    | ClientAction::StartHeldTurn { .. }
                     | ClientAction::ResumeTurn(_)
                     | ClientAction::CancelTurn(_)
                     | ClientAction::CancelScheduledRetry { .. }
@@ -2174,8 +2223,9 @@ fn undecodable(frame: &[u8], error: &serde_json::Error) -> Option<ServerResponse
 
 fn mutation_session(action: &ClientAction) -> Option<SessionId> {
     match action {
-        ClientAction::Execute(request) | ClientAction::StartTurn(request) => match &request.command
-        {
+        ClientAction::Execute(request)
+        | ClientAction::StartTurn(request)
+        | ClientAction::StartHeldTurn { request, .. } => match &request.command {
             // A create or fork reserves a destination. Check it under
             // the private chat lock at enqueue, returning a conflict
             // rather than asking the caller to bind to another chat.
@@ -2364,6 +2414,7 @@ fn dispatch(
         | ClientAction::Capacity(_)
         | ClientAction::Models(_)
         | ClientAction::StartTurn(_)
+        | ClientAction::StartHeldTurn { .. }
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
         | ClientAction::CancelScheduledRetry { .. }
@@ -2557,6 +2608,19 @@ fn dispatch(
             return Err(quip_store::StoreError::Invalid(
                 "ephemeral and blob queries must bypass the journal worker".into(),
             ));
+        }
+        ClientAction::GetSessionActivity {
+            session_id,
+            branch_id,
+            after,
+        } => {
+            let (session, cursor, recount) =
+                store.session_activity(session_id, branch_id, after)?;
+            ServerResult::SessionActivity {
+                session,
+                cursor,
+                recount,
+            }
         }
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)

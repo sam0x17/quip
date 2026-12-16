@@ -570,7 +570,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
         });
         let error = fixture
             .supervisor
-            .start(request.clone(), true, None, Default::default())
+            .start(request.clone(), TurnStart::Resume, None, Default::default())
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Busy);
@@ -594,7 +594,7 @@ async fn resume_waits_for_the_previous_actor_to_return_and_be_reaped() {
 
         let ServerResult::Command(receipt) = fixture
             .supervisor
-            .start(request, true, None, Default::default())
+            .start(request, TurnStart::Resume, None, Default::default())
             .await
             .unwrap()
         else {

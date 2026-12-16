@@ -7499,6 +7499,17 @@ both keys address that turn. A `/goal resume` entered during the ordinary
 turn waits until the turn settles. If the ordinary turn is stopped,
 `/run-resume` continues that turn and `/goal resume` ends it and returns
 to the goal. With no separate turn, `/run-resume` also resumes the goal.
+
+If the terminal still shows a running goal after the daemon put it on
+hold, Enter can cross that transition. A rejected steering request can
+carry the held goal's revision, the branch revision and the lease of its
+own stopped run, if any. Only that explicit refusal allows the terminal
+to send a guarded ordinary prompt with the original command ID, node ID,
+expanded text and attachments. The daemon checks the goal, branch and
+lease when it commits the message. A new turn in another terminal or
+already pending steering leaves the draft editable. A lost reply keeps
+the same request pending. Alt+Enter still queues a follow-up.
+
 When you reopen a saved chat with a blocked goal and a single pending
 steering message or untargeted follow-up, Quip puts its full text and
 attachments in the empty editor. You can edit it and press Enter to start
@@ -7776,8 +7787,12 @@ Local models often answer in prose. When an answering turn, or a child's reply
 to its parent, ends with a final message while its session owes exactly one
 open question to an asker that waits for it, has read that question or a
 notice about it, and sent the asker nothing, Quip sends that final message as
-the answer. The asker sees it as an answer "captured from Builder's final
-message". This holds for the one-turn answer run of a paused child too: only
+the answer. A parent's `agent_follow_up` question to a completed child
+can also receive a prose answer without an explicit wait. The question
+must be the only one open, start that answering turn and be the only
+mail the turn read. The turn must have made no `agent_send` calls.
+The asker sees the answer as "captured from Builder's final message".
+For the one-turn answer run of a paused child, only
 what the answer run itself did counts, so an update the child sent before it
 was paused does not stop the capture, and a question its stopped turn had
 already staged counts as read. A long answer is sent whole up to 64 KiB, the
@@ -13609,11 +13624,34 @@ reply. If an older daemon returns `InvalidRequest`, the client falls back
 to ordinary metadata reads and marks partial totals. It reports an
 unavailable `/session` count instead of blocking the owner connection.
 
-For saved and temporary chats the worker compares the head shown before
-the count with the branch head read after it. A changed head calls for
-one more scan. If both scans race with new replies, the footer keeps its
-local count and the worker makes one more attempt after an idle refresh.
-A failed attachment leaves the previous chat's count intact.
+For saved and shared temporary chats the reader checks the visible branch
+head and a whole-chat cursor on both sides of the count. Once the count
+succeeds, the reader disconnects. The existing foreground connection uses
+`GetSessionActivity` for its next metadata polls. In addition to the
+session, the daemon returns a cursor and a flag indicating whether the
+client needs to recount. It checks up to 129 branch IDs in the index order
+of new nodes. It never sends another branch's text. An append elsewhere
+in the chat, more than 128 new nodes or a new import mapping starts a
+replacement count. For a copied chat, Quip conservatively checks for new
+import entries across the journal to avoid traversing the chain of copies
+on the foreground connection. Native chats do not need that traversal.
+
+A changed head or invalidation during the count allows one more scan.
+After another race or a transient error the worker retries at the next
+successful idle refresh. Subsequent retries wait at least 30 seconds
+between attempts. Losing the metadata connection preserves the cursor
+so the next poll checks intervening changes. An older daemon that refuses
+the optional request keeps the previous active-window behavior. After a
+reconnect, the client checks for support again and recounts if the new
+daemon supports it. A failed replacement count lets the footer follow
+visible replies until the retry succeeds. A failed attachment leaves
+the previous chat's count intact.
+
+Imported history uses up to 128 entries or 1 MiB of revision records per
+journal job. A disconnected reader stops between sources, verification
+reads and 64 KiB chunks of a source line. Any file read or JSON decode
+already in progress can finish. The reader keeps its permits until it
+stops.
 
 Later pages add only replies, tool results and imported usage entries
 that follow the last counted node. An interrupted reply counts unless
@@ -13640,15 +13678,20 @@ Live previews carry the issuing model's accounting rule in the optional
 model preference changes before the first preview arrives. With an older
 daemon, the first observed model supplies the rule for that stream.
 
-The daemon counts at most two chats at a time to bound the number of
-imported source mappings it holds. A count captures the last node ordinal,
-source mappings and source references together. The subsequent scan
-reads at most 128 immutable nodes per journal
-job, giving other sessions and agents a turn between pages. Newer nodes
-belong to the next count. Imported source files are read outside the
-journal worker under the blob reader limit. Reading the initial mapping,
-particularly for a copy of an imported chat, still uses the journal
-worker. A client that disconnects stops submitting more pages.
+The daemon admits two shared counts at a time. Each count freezes the
+node and import entry bounds in one transaction. It follows one copy link
+or maps up to 128 source records per journal job. When several conversions
+share one source entry, its full ID and digest identify the latest
+matching line within the frozen bounds. Copied paths preserve native
+positions and skip regenerated labels. The mapping releases temporary
+keys in batches. Peak memory still grows with the number and size of
+distinct entries.
+
+Each job that parses node records handles at most 128 nodes and 1 MiB of
+records. Newer nodes belong to the next count. The blocking pool reads
+original source files under the blob reader limit. Disconnecting stops
+new jobs. If the reader leaves during a queued page, the blocking pool
+disposes of any returned import mapping and then releases its slot.
 
 The following measurements predate background counting.
 On the M5 Max under other load, the warm direct attach

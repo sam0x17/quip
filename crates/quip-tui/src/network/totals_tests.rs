@@ -2,11 +2,11 @@
 //! separate connection and extends the counts from incremental windows.
 
 use super::summaries::{
-    Reply, Step, active_run, attached_worker, drain, finished, queued_inputs, read_branch, refused,
-    serve, step,
+    Reply, Step, active_run, attached_worker, drain, finished, get_session, queued_inputs,
+    read_branch, refused, serve, step,
 };
 use super::*;
-use quip_types::ImportedMetadata;
+use quip_types::{ImportedMetadata, UsageCursor};
 
 fn usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> TokenUsage {
     TokenUsage {
@@ -85,6 +85,52 @@ fn counting(usage: TokenUsage) -> Reply {
         usage,
         ..SessionStats::default()
     }))
+}
+
+fn cursor(through: u64) -> UsageCursor {
+    UsageCursor {
+        through,
+        imports: 0,
+    }
+}
+
+fn activity(
+    session: &Session,
+    after: Option<UsageCursor>,
+    cursor: UsageCursor,
+    recount: bool,
+) -> Step {
+    let session = session.clone();
+    step(move |action| {
+        assert!(
+            matches!(action, ClientAction::GetSessionActivity { session_id, branch_id, after: seen }
+            if *session_id == session.id && *branch_id == session.active_branch && *seen == after),
+            "{action:?}"
+        );
+        Ok(ServerResult::SessionActivity {
+            session,
+            cursor,
+            recount,
+        })
+    })
+}
+
+fn baseline(session: &Session) -> Step {
+    activity(session, None, cursor(10), false)
+}
+
+fn verified(session: &Session) -> Step {
+    activity(session, Some(cursor(10)), cursor(10), false)
+}
+
+fn unsupported(after: Option<UsageCursor>) -> Step {
+    step(move |action| {
+        assert!(
+            matches!(action, ClientAction::GetSessionActivity { after: seen, .. } if *seen == after),
+            "{action:?}"
+        );
+        refused(ErrorCode::InvalidRequest)
+    })
 }
 
 /// The totals the worker sent, in order.
@@ -361,6 +407,376 @@ async fn complete(worker: &mut Worker, listener: &UnixListener, steps: Vec<Step>
     .unwrap();
 }
 
+async fn foreground(
+    worker: &mut Worker,
+    listener: &UnixListener,
+) -> BufReader<tokio::net::UnixStream> {
+    let (client, socket) = tokio::join!(Client::connect(&worker.paths), listener.accept());
+    worker.client = Some(client.unwrap());
+    BufReader::new(socket.unwrap().0)
+}
+
+async fn metadata(
+    worker: &mut Worker,
+    stream: &mut BufReader<tokio::net::UnixStream>,
+    session: &Session,
+    steps: Vec<Step>,
+) {
+    let (response, ()) = tokio::join!(worker.refresh_session(session.id), serve(stream, steps));
+    assert_eq!(response.unwrap(), *session);
+}
+
+#[tokio::test]
+async fn an_off_branch_append_replaces_the_count_without_holding_a_reader_between_polls() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+        worker.totals = Default::default();
+        let nodes = replies(&branch, None, &[usage(1, 0, 0, 0), usage(2, 0, 0, 0)]);
+        let first = head(&nodes[..1]);
+        worker.update_totals(&branch, &nodes[..1]).await;
+        complete(
+            &mut worker,
+            &listener,
+            vec![
+                baseline(&session),
+                stats(id, counting(usage(1, 0, 0, 0))),
+                branch_at(&branch, first, 2),
+                verified(&session),
+            ],
+        )
+        .await;
+        assert_eq!(
+            totals(&drain(&mut rx)),
+            [(id, None), (id, Some(usage(1, 0, 0, 0)))]
+        );
+
+        let mut stream = foreground(&mut worker, &listener).await;
+        metadata(&mut worker, &mut stream, &session, vec![verified(&session)]).await;
+        // The timestamp, branch and head are all unchanged.
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![activity(&session, Some(cursor(10)), cursor(17), true)],
+        )
+        .await;
+        // Further ticks use ordinary metadata while the count is pending.
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![get_session(&session)],
+        )
+        .await;
+        assert!(totals(&drain(&mut rx)).is_empty());
+
+        // The page advanced after the count's branch check but before
+        // the result reached the client. Extend it by the active reply once.
+        worker.update_totals(&branch, &nodes).await;
+        worker
+            .window
+            .keep(window::Change::Replace(window::Shown::new(
+                branch.id,
+                nodes.clone(),
+            )));
+        complete(
+            &mut worker,
+            &listener,
+            vec![
+                activity(&session, None, cursor(17), false),
+                stats(id, counting(usage(101, 0, 0, 0))),
+                branch_at(&branch, first, 2),
+                activity(&session, Some(cursor(17)), cursor(19), false),
+            ],
+        )
+        .await;
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(103, 0, 0, 0)))]);
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![activity(&session, Some(cursor(19)), cursor(22), false)],
+        )
+        .await;
+        worker.update_totals(&branch, &nodes).await;
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![activity(&session, Some(cursor(22)), cursor(22), false)],
+        )
+        .await;
+        assert!(totals(&drain(&mut rx)).is_empty());
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_revision_only_import_during_a_count_discards_the_racing_result() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    worker.update_totals(&branch, &[]).await;
+    let imported = UsageCursor {
+        imports: 1,
+        ..cursor(10)
+    };
+    let final_usage = usage(77, 8, 0, 0);
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            baseline(&session),
+            stats(id, counting(usage(1, 0, 0, 0))),
+            branch_at(&branch, None, 1),
+            activity(&session, Some(cursor(10)), imported, true),
+            stats(id, counting(final_usage.clone())),
+            branch_at(&branch, None, 1),
+            activity(&session, Some(imported), imported, false),
+        ],
+    )
+    .await;
+    assert_eq!(
+        totals(&drain(&mut rx)),
+        [(id, None), (id, Some(final_usage))]
+    );
+}
+
+#[tokio::test]
+async fn a_branch_switch_inside_the_reader_never_publishes_the_previous_count() {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+    worker.totals = Default::default();
+    worker.update_totals(&branch, &[]).await;
+    let changed = Session {
+        active_branch: BranchId::new(),
+        ..session.clone()
+    };
+    complete(
+        &mut worker,
+        &listener,
+        vec![
+            baseline(&session),
+            stats(id, counting(usage(1, 0, 0, 0))),
+            branch_at(&branch, None, 1),
+            step(move |action| {
+                assert!(matches!(
+                    action,
+                    ClientAction::GetSessionActivity { after: Some(_), .. }
+                ));
+                Ok(ServerResult::SessionActivity {
+                    session: changed,
+                    cursor: cursor(10),
+                    recount: false,
+                })
+            }),
+        ],
+    )
+    .await;
+    assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
+}
+
+#[tokio::test]
+async fn repeated_transient_failures_back_off_then_recover_on_an_idle_tick() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+        worker.totals = Default::default();
+        worker.update_totals(&branch, &[]).await;
+        complete(
+            &mut worker,
+            &listener,
+            vec![
+                baseline(&session),
+                stats(id, counting(usage(1, 0, 0, 0))),
+                branch_at(&branch, None, 1),
+                verified(&session),
+            ],
+        )
+        .await;
+        let mut stream = foreground(&mut worker, &listener).await;
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![activity(&session, Some(cursor(10)), cursor(50), true)],
+        )
+        .await;
+        assert_eq!(
+            totals(&drain(&mut rx)),
+            [(id, None), (id, Some(usage(1, 0, 0, 0)))]
+        );
+        let busy = || {
+            vec![
+                activity(&session, None, cursor(50), false),
+                stats(id, refused(ErrorCode::Busy)),
+            ]
+        };
+        worker.run = Some(running_run(&session));
+        complete(&mut worker, &listener, busy()).await;
+        // The first miss must release the stale total. The window can
+        // keep advancing through a long run before an idle retry is due.
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::Totals { session_id, usage: None, counting: false }
+        ] if *session_id == id));
+        let nodes = replies(
+            &branch,
+            None,
+            &[usage(2, 0, 0, 0), usage(3, 0, 0, 0), usage(4, 0, 0, 0)],
+        );
+        worker.update_totals(&branch, &nodes[..1]).await;
+        worker.retry_idle_totals(id, branch.id).await;
+        worker.run.as_mut().unwrap().state = RunState::Waiting;
+        worker.update_totals(&branch, &nodes[..2]).await;
+        worker.retry_idle_totals(id, branch.id).await;
+        assert!(totals(&drain(&mut rx)).is_empty());
+        tokio::select! {
+            _ = listener.accept() => panic!("retry during a run"),
+            _ = worker.totals.reading() => panic!("unexpected reader"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {},
+        }
+        worker.run = None;
+        worker.retry_idle_totals(id, branch.id).await;
+        complete(&mut worker, &listener, busy()).await;
+        assert!(totals(&drain(&mut rx)).is_empty());
+        worker.retry_idle_totals(id, branch.id).await;
+        tokio::select! {
+            _ = listener.accept() => panic!("early retry"),
+            _ = worker.totals.reading() => panic!("unexpected reader"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {},
+        }
+        worker
+            .retry_idle_totals_at(id, branch.id, Instant::now() + Duration::from_secs(60))
+            .await;
+        complete(
+            &mut worker,
+            &listener,
+            vec![
+                activity(&session, None, cursor(50), false),
+                stats(id, counting(usage(8, 0, 0, 0))),
+                branch_at(&branch, head(&nodes[..2]), 3),
+                activity(&session, Some(cursor(50)), cursor(50), false),
+            ],
+        )
+        .await;
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(8, 0, 0, 0)))]);
+        worker.update_totals(&branch, &nodes).await;
+        worker.update_totals(&branch, &nodes).await;
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(12, 0, 0, 0)))]);
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_reconnect_preserves_checked_activity_or_recounts_after_an_older_daemon() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx) = attached_worker(paths, &session, &branch);
+        worker.totals = Default::default();
+        worker.update_totals(&branch, &[]).await;
+        complete(
+            &mut worker,
+            &listener,
+            vec![
+                activity(&session, None, cursor(50), false),
+                stats(id, counting(usage(3, 0, 0, 0))),
+                branch_at(&branch, None, 1),
+                activity(&session, Some(cursor(50)), cursor(50), false),
+            ],
+        )
+        .await;
+        drain(&mut rx);
+        let mut stream = foreground(&mut worker, &listener).await;
+        // A lost poll leaves the last cursor intact for a reconnect.
+        let drop_reply = async move {
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetSessionActivity { after: Some(seen), .. } if seen == cursor(50)));
+            drop(stream);
+        };
+        let (failed, ()) = tokio::join!(worker.refresh_session(id), drop_reply);
+        assert!(failed.is_err());
+        assert!(worker.client.is_none());
+        // A reconnect to an older daemon disables this poll. Both reads
+        // still use the same new foreground socket.
+        let connect = async |steps| {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            stream
+        };
+        let (mut stream, reply) = tokio::join!(
+            connect(vec![unsupported(Some(cursor(50))), get_session(&session)]),
+            worker.refresh_session(id)
+        );
+        assert_eq!(reply.unwrap(), session);
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![get_session(&session)],
+        )
+        .await;
+        worker.client = None;
+        finished(stream).await;
+
+        // An unrelated request reconnects to a newer daemon. An append
+        // on a different branch did not move the active head. The first
+        // cursor says nothing about that gap, even with recount false.
+        let (mut stream, reply) = tokio::join!(
+            connect(vec![branch_at(&branch, None, 1)]),
+            worker.branch(branch.id)
+        );
+        assert_eq!(reply.unwrap().id, branch.id);
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![activity(&session, None, cursor(77), false)],
+        )
+        .await;
+        complete(
+            &mut worker,
+            &listener,
+            vec![
+                activity(&session, None, cursor(77), false),
+                stats(id, counting(usage(9, 0, 0, 0))),
+                branch_at(&branch, None, 1),
+                activity(&session, Some(cursor(77)), cursor(77), false),
+            ],
+        )
+        .await;
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(9, 0, 0, 0)))]);
+        metadata(
+            &mut worker,
+            &mut stream,
+            &session,
+            vec![activity(&session, Some(cursor(77)), cursor(78), false)],
+        )
+        .await;
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn new_replies_extend_the_totals_and_a_gap_reads_the_whole_chat_again() {
     let (_directory, paths, listener) = fixture();
@@ -376,8 +792,10 @@ async fn new_replies_extend_the_totals_and_a_gap_reads_the_whole_chat_again() {
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(chat.clone())),
             branch_at(&branch, head(&nodes), 2),
+            verified(&session),
         ],
     )
     .await;
@@ -397,8 +815,10 @@ async fn new_replies_extend_the_totals_and_a_gap_reads_the_whole_chat_again() {
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(whole.clone())),
             branch_at(&branch, head(&later), 3),
+            verified(&session),
         ],
     )
     .await;
@@ -424,10 +844,13 @@ async fn a_reply_during_the_scan_is_counted_exactly_once() {
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(usage(1, 0, 0, 0))),
             branch_at(&branch, end, 3),
+            verified(&session),
             stats(id, counting(usage(11, 0, 0, 0))),
             branch_at(&branch, end, 3),
+            verified(&session),
         ],
     )
     .await;
@@ -448,10 +871,13 @@ async fn a_busy_chat_limits_each_count_to_two_scans_and_never_publishes_an_unsta
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(usage(1, 0, 0, 0))),
             branch_at(&branch, Some(NodeId::new()), 3),
+            verified(&session),
             stats(id, counting(usage(2, 0, 0, 0))),
             branch_at(&branch, Some(NodeId::new()), 4),
+            verified(&session),
         ],
     )
     .await;
@@ -463,8 +889,10 @@ async fn a_busy_chat_limits_each_count_to_two_scans_and_never_publishes_an_unsta
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(chat.clone())),
             branch_at(&branch, None, 5),
+            verified(&session),
         ],
     )
     .await;
@@ -484,7 +912,7 @@ async fn another_active_branch_closes_the_previous_read_and_rebinds_the_temporar
         _ = worker.totals.reading() => panic!("no statistics yet"),
     };
     tokio::select! {
-        request = read_request(&mut old) => assert!(matches!(request.action, ClientAction::GetSessionStats { .. })),
+        request = read_request(&mut old) => assert!(matches!(request.action, ClientAction::GetSessionActivity { after: None, .. })),
         _ = worker.totals.reading() => panic!("no answer yet"),
     }
     worker.private_scope = Some(id);
@@ -492,10 +920,15 @@ async fn another_active_branch_closes_the_previous_read_and_rebinds_the_temporar
         id: BranchId::new(),
         ..branch
     };
+    let session = Session {
+        active_branch: other.id,
+        ..session
+    };
     worker.update_totals(&other, &[]).await;
     tokio::time::timeout(Duration::from_secs(2), finished(old))
         .await
         .unwrap();
+    let bound = session.clone();
     let chat = usage(107, 11, 0, 0);
     complete(
         &mut worker,
@@ -506,12 +939,14 @@ async fn another_active_branch_closes_the_previous_read_and_rebinds_the_temporar
                     matches!(action, ClientAction::BindSession { session_id } if *session_id == id)
                 );
                 Ok(ServerResult::BoundSession {
-                    session,
+                    session: bound,
                     ephemeral: true,
                 })
             }),
+            baseline(&session),
             stats(id, counting(chat.clone())),
             branch_at(&other, None, 2),
+            verified(&session),
         ],
     )
     .await;
@@ -529,7 +964,7 @@ async fn unavailable_statistics_leave_the_client_counting_only_the_window() {
     complete(
         &mut worker,
         &listener,
-        vec![stats(id, refused(ErrorCode::Internal))],
+        vec![baseline(&session), stats(id, refused(ErrorCode::Internal))],
     )
     .await;
     assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
@@ -552,6 +987,11 @@ async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
             socket = listener.accept() => BufReader::new(socket.unwrap().0),
             _ = worker.totals.reading() => panic!("missing background request"),
         };
+        // An older daemon still serves the original statistics requests.
+        tokio::select! {
+            () = serve(&mut background, vec![unsupported(None)]) => {},
+            _ = worker.totals.reading() => panic!("count ended at the capability probe"),
+        }
         let request = tokio::select! {
             request = read_request(&mut background) => request,
             _ = worker.totals.reading() => panic!("no response yet"),
@@ -563,7 +1003,7 @@ async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
             serve(&mut stream, vec![branch_at(&branch, None, 1)]).await;
             stream
         };
-        let (stream, response) = tokio::join!(foreground, worker.branch(branch.id));
+        let (mut stream, response) = tokio::join!(foreground, worker.branch(branch.id));
         assert_eq!(response.unwrap().id, branch.id);
         assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
         let chat = usage(100,10,0,0);
@@ -576,6 +1016,10 @@ async fn a_slow_footer_count_leaves_the_interactive_connection_available() {
         let (result, ()) = tokio::join!(worker.totals.reading(), slow);
         worker.finish_totals(result).await;
         assert_eq!(totals(&drain(&mut rx)), [(id, Some(chat))]);
+        // This foreground connection opened after the reader started.
+        // Check its capabilities once even though the reader is older.
+        metadata(&mut worker, &mut stream, &session, vec![unsupported(None), get_session(&session)]).await;
+        metadata(&mut worker, &mut stream, &session, vec![get_session(&session)]).await;
         drop(worker);
         finished(stream).await;
     }).await.unwrap();
@@ -604,8 +1048,10 @@ async fn a_late_count_never_replaces_a_newer_page_after_a_gap() {
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(usage(1, 0, 0, 0))),
             branch_at(&branch, head(&old), 1),
+            verified(&session),
         ],
     )
     .await;
@@ -616,8 +1062,10 @@ async fn a_late_count_never_replaces_a_newer_page_after_a_gap() {
         &mut worker,
         &listener,
         vec![
+            baseline(&session),
             stats(id, counting(full.clone())),
             branch_at(&branch, head(&later), 3),
+            verified(&session),
         ],
     )
     .await;

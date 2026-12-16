@@ -1,21 +1,28 @@
 //! Show history immediately, then read whole-chat token totals on an
 //! independent connection, or alongside metadata polls on an anonymous
 //! chat's only connection. Each read belongs to the current attachment.
-//! The worker adds subsequent replies from the newest window.
+//! The worker adds subsequent replies from the newest window. A cursor
+//! on the regular metadata poll catches changes outside that window.
 
 use super::{Update, Worker, exchange, exchange_within, open_chat_reader};
 use crate::TuiError;
-use quip_runtime::RuntimePaths;
+use quip_runtime::{RuntimeError, RuntimePaths};
 use quip_types::{
     Branch, BranchId, ClientAction, ConversationNode, ImportedMetadata, NodeId, NodePayload, Role,
-    ServerResult, Session, SessionId, SessionStats, TokenUsage,
+    ServerResult, Session, SessionId, SessionStats, TokenUsage, UsageCursor,
 };
 use serde_json::Value;
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 /// A large cold chat can take several seconds. This connection carries
 /// no input, interrupts or other interactive requests.
 const STATS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Minimum delay between further idle retries after a second failure.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// One explicit report at a time. Dropping this future on detach also
 /// closes its private reader. Repeated commands share a pending answer.
@@ -77,12 +84,14 @@ enum Retry {
     Available,
     WhenIdle,
     Used,
+    After(Instant),
 }
 
 pub(super) struct Snapshot {
     original: Option<NodeId>,
     head: Option<NodeId>,
     usage: TokenUsage,
+    cursor: Option<UsageCursor>,
 }
 
 #[derive(Default)]
@@ -91,6 +100,10 @@ pub(super) struct Totals {
     /// Last node shown, including replies received during the count.
     head: Option<NodeId>,
     counted: Option<TokenUsage>,
+    // Set only after the reader verifies a whole-chat snapshot.
+    cursor: Option<UsageCursor>,
+    // The foreground socket may now reach a daemon newer than the reader's.
+    probe_activity: bool,
     sent: Option<(SessionId, Option<TokenUsage>, bool)>,
     pending: Option<Reading>,
     // The anonymous owner shares one daemon count between these readers.
@@ -100,6 +113,10 @@ pub(super) struct Totals {
 }
 
 impl Totals {
+    pub(super) fn reconnected(&mut self) {
+        self.probe_activity = true;
+    }
+
     #[cfg(test)]
     pub(super) fn uncounted(session: SessionId, branch: BranchId) -> Self {
         Self {
@@ -119,9 +136,30 @@ impl Totals {
     }
 }
 
-/// A stable branch head on both sides of the scan lets the worker add
-/// later replies exactly once. If the branch moved during the read, try
-/// once more. A continually changing chat keeps its visible-window totals.
+fn activity(
+    response: Result<ServerResult, TuiError>,
+    id: SessionId,
+) -> Result<Option<(Session, UsageCursor, bool)>, TuiError> {
+    match response {
+        Ok(ServerResult::SessionActivity {
+            session,
+            cursor,
+            recount,
+        }) if session.id == id => Ok(Some((session, cursor, recount))),
+        // A daemon without the additive request can still count the chat.
+        Err(TuiError::Runtime(RuntimeError::Remote(error)))
+            if error.code == quip_types::ErrorCode::InvalidRequest =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+        Ok(_) => Err(TuiError::Message("unexpected session activity".into())),
+    }
+}
+
+/// Bound the count with the active head and a cursor across all branches.
+/// A competing append on an inactive branch can leave both the active head
+/// and the session timestamp unchanged. Retry once on either kind of race.
 async fn snapshot(
     paths: RuntimePaths,
     session_id: SessionId,
@@ -130,6 +168,18 @@ async fn snapshot(
     mut head: Option<NodeId>,
 ) -> Count {
     let mut client = open_chat_reader(&paths, session_id, private).await?;
+    let request = |after| ClientAction::GetSessionActivity {
+        session_id,
+        branch_id,
+        after,
+    };
+    let mut cursor = match activity(exchange(&mut client, request(None)).await, session_id)? {
+        Some((session, cursor, _)) if session.active_branch == branch_id && !session.archived => {
+            Some(cursor)
+        }
+        Some(_) => return Ok(None),
+        None => None,
+    };
     let original = head;
     for _ in 0..2 {
         let stats = statistics(&mut client, session_id).await?;
@@ -141,11 +191,27 @@ async fn snapshot(
         if branch.id != branch_id || branch.session_id != session_id {
             return Err(TuiError::Message("unexpected statistics branch".into()));
         }
-        if head == branch.head {
+        let mut stable = head == branch.head;
+        if let Some(before) = cursor {
+            let Some((session, after, recount)) = activity(
+                exchange(&mut client, request(Some(before))).await,
+                session_id,
+            )?
+            else {
+                return Ok(None);
+            };
+            if session.active_branch != branch_id || session.archived {
+                return Ok(None);
+            }
+            stable &= !recount;
+            cursor = Some(after);
+        }
+        if stable {
             return Ok(Some(Snapshot {
                 original,
                 head,
                 usage: stats.usage,
+                cursor,
             }));
         }
         head = branch.head;
@@ -163,7 +229,11 @@ impl Worker {
             self.totals.scope = Some(scope);
             self.totals.counted = None;
             self.begin_totals(scope, head);
-        } else if let Some(previous) = self.totals.counted.take() {
+        } else if self.totals.pending.is_none()
+            && let Some(previous) = self.totals.counted.take()
+        {
+            // Never add replies to a count invalidated by another branch.
+            // A pending replacement extends itself from the newest window.
             if let Some((_, usage)) = extend(self.totals.head, previous, nodes) {
                 self.totals.counted = Some(usage);
             } else {
@@ -177,6 +247,8 @@ impl Worker {
 
     fn begin_totals(&mut self, (session, branch): (SessionId, BranchId), head: Option<NodeId>) {
         self.totals.retry = Retry::Available;
+        self.totals.cursor = None;
+        self.totals.probe_activity = false;
         if self.anonymous == Some(session) {
             self.totals.anonymous_pending = true;
             return;
@@ -196,13 +268,66 @@ impl Worker {
         self.send_totals(id).await;
     }
 
+    /// Reuse the foreground metadata poll. No reader stays connected
+    /// between counts. On a dropped poll leave the last checked cursor
+    /// intact so the next successful refresh covers the gap.
+    async fn saved_session(&mut self, id: SessionId) -> Result<Session, TuiError> {
+        let session = if let Some((owner, branch_id)) = self.totals.scope
+            && owner == id
+            && self.totals.pending.is_none()
+            && self.totals.counted.is_some()
+            && (self.totals.cursor.is_some() || self.totals.probe_activity)
+        {
+            let after = self.totals.cursor;
+            let request = ClientAction::GetSessionActivity {
+                session_id: id,
+                branch_id,
+                after,
+            };
+            let observed = activity(self.ask(request).await, id)?;
+            self.totals.probe_activity = false;
+            match observed {
+                Some((session, cursor, recount)) => {
+                    if session.active_branch == branch_id && !session.archived {
+                        if recount || after.is_none() {
+                            // A fresh cursor cannot cover changes made while
+                            // attached to a daemon without activity support.
+                            self.begin_totals((id, branch_id), self.totals.head);
+                        } else {
+                            self.totals.cursor = Some(cursor);
+                        }
+                    }
+                    session
+                }
+                None => {
+                    // A reconnect may have reached an older daemon.
+                    self.totals.cursor = None;
+                    self.session(id).await?
+                }
+            }
+        } else {
+            self.session(id).await?
+        };
+        if session.archived
+            || self
+                .totals
+                .scope
+                .is_some_and(|scope| scope != (id, session.active_branch))
+        {
+            // Retire the pending reader even if the next branch read fails.
+            self.totals = Totals::default();
+        }
+        Ok(session)
+    }
+
     /// Anonymous chats cannot open a reader or recover a lost socket.
     /// Replace the ordinary metadata read while counting. No poll waits
     /// for the full scan, even if a previous page is still in the journal.
     pub(super) async fn refresh_session(&mut self, id: SessionId) -> Result<Session, TuiError> {
-        if self.anonymous != Some(id)
-            || !(self.totals.anonymous_pending || self.totals.anonymous_report)
-        {
+        if self.anonymous != Some(id) {
+            return self.saved_session(id).await;
+        }
+        if !(self.totals.anonymous_pending || self.totals.anonymous_report) {
             return self.session(id).await;
         }
         let (session, result) = match self
@@ -219,7 +344,7 @@ impl Worker {
                 return match response {
                     // Older daemon. Keep window totals and the same socket.
                     // A synchronous fallback could lose the entire chat.
-                    Err(TuiError::Runtime(quip_runtime::RuntimeError::Remote(error)))
+                    Err(TuiError::Runtime(RuntimeError::Remote(error)))
                         if error.code == quip_types::ErrorCode::InvalidRequest =>
                     {
                         self.session(id).await
@@ -279,6 +404,7 @@ impl Worker {
                     },
                     head: branch.head,
                     usage: stats.usage.clone(),
+                    cursor: None,
                 })))
                 .await;
             }
@@ -296,11 +422,22 @@ impl Worker {
         }
     }
 
-    /// Two moving snapshots or a transport failure during a long turn
-    /// should not leave the footer partial forever. Retry once after a
-    /// successful refresh with no active run, never in a polling loop.
+    /// Retry after a successful refresh with no active run. Repeated
+    /// transient failures on the reader must not trigger a scan every tick.
     pub(super) async fn retry_idle_totals(&mut self, session: SessionId, branch: BranchId) {
-        if matches!(self.totals.retry, Retry::WhenIdle)
+        self.retry_idle_totals_at(session, branch, Instant::now())
+            .await;
+    }
+
+    pub(super) async fn retry_idle_totals_at(
+        &mut self,
+        session: SessionId,
+        branch: BranchId,
+        now: Instant,
+    ) {
+        let due = matches!(self.totals.retry, Retry::WhenIdle)
+            || matches!(self.totals.retry, Retry::After(at) if now >= at);
+        if due
             && self.totals.scope == Some((session, branch))
             && !self.run.as_ref().is_some_and(|run| {
                 matches!(
@@ -315,6 +452,20 @@ impl Worker {
         }
     }
 
+    async fn missed_totals(&mut self, session: SessionId, transient: bool) {
+        if transient && matches!(self.totals.retry, Retry::Available) {
+            self.totals.retry = Retry::WhenIdle;
+        } else if transient && self.anonymous != Some(session) {
+            self.totals.retry = Retry::After(Instant::now() + RETRY_DELAY);
+        }
+        if self.anonymous != Some(session) {
+            // An active run can postpone the idle retry indefinitely.
+            // Let the footer follow visible replies until a count succeeds.
+            self.totals.counted = None;
+            self.send_totals(session).await;
+        }
+    }
+
     pub(super) async fn finish_totals(&mut self, result: Count) {
         self.totals.pending = None;
         let Some((session, branch)) = self.totals.scope else {
@@ -322,16 +473,15 @@ impl Worker {
         };
         let result = match result {
             Ok(Some(snapshot)) => snapshot,
-            Err(TuiError::Runtime(quip_runtime::RuntimeError::Remote(error)))
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if !quip_types::is_shutdown_refusal(&error)
                     && error.code != quip_types::ErrorCode::Busy =>
             {
+                self.missed_totals(session, false).await;
                 return;
             }
             _ => {
-                if matches!(self.totals.retry, Retry::Available) {
-                    self.totals.retry = Retry::WhenIdle;
-                }
+                self.missed_totals(session, true).await;
                 return;
             }
         };
@@ -350,11 +500,10 @@ impl Worker {
         } else {
             // A newer page evicted the snapshot or both readers advanced.
             // Never pair a total for a different head with the current page.
-            if matches!(self.totals.retry, Retry::Available) {
-                self.totals.retry = Retry::WhenIdle;
-            }
+            self.missed_totals(session, true).await;
             return;
         }
+        self.totals.cursor = result.cursor;
         self.totals.retry = Retry::Available;
         self.send_totals(session).await;
     }

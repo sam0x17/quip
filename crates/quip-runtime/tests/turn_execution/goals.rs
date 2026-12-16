@@ -1429,6 +1429,127 @@ async fn repeated_output_cutoffs_stop_until_explicit_resume_even_after_restart()
     daemon.stop().await;
 }
 
+/// A stale terminal tries to steer a goal just after its last executor
+/// stopped. The rejection and guarded start cross the real daemon socket.
+#[tokio::test]
+async fn held_turn_replaces_only_the_exact_stopped_goal_attempt() {
+    for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let (daemon, mut client) = fixture.start(&endpoint).await;
+        let chat = fixture.session(&mut client).await;
+        let first = create(chat.id);
+        let goal = GoalId(first.id.0);
+        submit(&mut client, &first).await;
+        let (mut call, _) = request(&listener).await;
+        let current = view(&mut client, chat.id, goal).await;
+        let lease = current.record.checkpoint.attempt.unwrap().lease;
+        if status == GoalStatusKind::Paused {
+            pause_turn(&mut client, lease).await;
+        } else {
+            for attempt in 0..3 {
+                reply(
+                    &mut call,
+                    &(delta(json!({"reasoning_content":"cut off"}), json!("length"))
+                        + "data: [DONE]\n\n"),
+                )
+                .await;
+                // The first two cutoffs retry internally.
+                if attempt == 2 {
+                    break;
+                }
+                (call, _) = request(&listener).await;
+            }
+        }
+        drop(call);
+        let held = await_status(&mut client, chat.id, goal, status).await;
+        let stopped = get_run(&mut client, lease.run_id).await;
+        let input = QueuedInput {
+            id: NodeId::new(),
+            kind: QueuedInputKind::Steering,
+            text: "Check only the legend.".into(),
+            expanded: None,
+            attachments: Vec::new(),
+        };
+        let refused = CommandRequest::new(Command::QueueGoalInput {
+            session_id: chat.id,
+            branch_id: chat.active_branch,
+            goal_id: goal,
+            input: input.clone(),
+        });
+        let Err(RuntimeError::Remote(problem)) = client
+            .request(ClientAction::Execute(Box::new(refused.clone())))
+            .await
+        else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(problem.code, ErrorCode::Conflict);
+        let Some(ErrorDetail::GoalOnHold {
+            target,
+            status: actual,
+            context_revision,
+            stopped_goal,
+        }) = problem.detail
+        else {
+            panic!("expected held state")
+        };
+        assert_eq!(actual, status);
+        assert_eq!(
+            target,
+            GoalTarget {
+                id: goal,
+                revision: held.record.revision
+            }
+        );
+        assert_eq!(stopped_goal, Some(stopped.lease()));
+        let message = input.clone().into_message().unwrap();
+        let start = |supersede| ClientAction::StartHeldTurn {
+            target,
+            request: Box::new(CommandRequest {
+                id: refused.id,
+                step_ms: None,
+                command: Command::BeginTurn {
+                    id: RunId::new(),
+                    session_id: chat.id,
+                    branch_id: chat.active_branch,
+                    expected_revision: context_revision,
+                    user_node_id: input.id,
+                    message: message.clone(),
+                    from_queue: None,
+                    supersede,
+                },
+            }),
+        };
+        for stale in [None, Some(lease)] {
+            assert!(
+                matches!(client.request(start(stale)).await,Err(RuntimeError::Remote(problem)) if problem.code == ErrorCode::Conflict)
+            );
+        }
+        let action = start(stopped_goal);
+        let outcome = command(ask(&mut client, action.clone()).await);
+        let turn = receipt_run(&outcome);
+        assert_eq!(command(ask(&mut client, action.clone()).await), outcome);
+        let (mut response, body) = request(&listener).await;
+        assert_eq!(
+            body.to_string().matches("Check only the legend.").count(),
+            1
+        );
+        say(&mut response, "The legend is correct.").await;
+        assert_eq!(
+            finished_run(&mut client, turn.id).await.state,
+            RunState::Completed
+        );
+        assert_eq!(
+            get_run(&mut client, lease.run_id).await.state,
+            RunState::Cancelled
+        );
+        assert_eq!(view(&mut client, chat.id, goal).await, held);
+        assert_eq!(command(ask(&mut client, action).await), outcome);
+        drop(client);
+        daemon.stop().await;
+    }
+}
+
 /// Steering follows the chat across a stopped goal and a restart. A
 /// resumed goal sees the later exchange and each delivered input once.
 #[tokio::test]

@@ -466,9 +466,25 @@ fn polls(
         let mut tasks = JoinSet::new();
         for mut client in clients.drain(..) {
             tasks.spawn(async move {
+                let mut after = None;
                 for _ in 0..iterations {
                     let client = &mut client;
-                    black_box(ask(client, ClientAction::GetSession { session_id }).await);
+                    // Measure the steady-state metadata poll once the
+                    // whole-chat count has established a cursor.
+                    let activity = ClientAction::GetSessionActivity {
+                        session_id,
+                        branch_id,
+                        after,
+                    };
+                    let ServerResult::SessionActivity {
+                        cursor,
+                        recount: false,
+                        ..
+                    } = black_box(ask(client, activity).await)
+                    else {
+                        panic!("the fixture's usage changed during polling")
+                    };
+                    after = Some(cursor);
                     black_box(ask(client, ClientAction::GetBranch { branch_id }).await);
                     black_box(ask(client, ClientAction::GetActiveRun { session_id }).await);
                     if poll == Poll::Working {

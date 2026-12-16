@@ -116,25 +116,7 @@ pub(super) fn restore(inputs: &mut [QueuedInput], blobs: Option<&BlobStore>) -> 
 
 pub(super) fn message(input: QueuedInput, blobs: Option<&BlobStore>) -> Result<Message> {
     verify(&input, blobs)?;
-    let mut message = match input.expanded.unwrap_or(input.text) {
-        QueuedBody::Inline(text) => Message::text(Role::User, text),
-        QueuedBody::Stored { source, preview } => {
-            let mut msg = Message::text(Role::User, "");
-            msg.content = vec![ContentBlock::TextBlob {
-                source: *source,
-                preview,
-                kind: TextBlobKind::Text,
-                seal: None,
-                item: None,
-            }];
-            msg
-        }
-        QueuedBody::Restored { .. } => return Err(invalid()),
-    };
-    message
-        .content
-        .extend(input.attachments.iter().map(InputAttachment::block));
-    Ok(message)
+    input.into_message().ok_or_else(invalid)
 }
 
 /// Check new commands before a schema step. Receipt replays are handled

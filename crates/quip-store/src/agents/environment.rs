@@ -29,7 +29,9 @@ impl BindingProblem {
             ErrorDetail::EnvironmentUnavailable { problem, .. } => {
                 Some(Self::Environment(*problem))
             }
-            ErrorDetail::StorageFull { .. } | ErrorDetail::Unknown => None,
+            ErrorDetail::StorageFull { .. }
+            | ErrorDetail::GoalOnHold { .. }
+            | ErrorDetail::Unknown => None,
         }
     }
 

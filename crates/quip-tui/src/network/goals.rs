@@ -2,8 +2,8 @@ use super::{After, GOAL_REFRESH_INTERVAL, Pending, Update, Worker};
 use crate::{TuiError, goal};
 use quip_runtime::RuntimeError;
 use quip_types::{
-    ClientAction, CommandId, ErrorCode, GoalId, GoalRequest, GoalTarget, GoalUserCommand, GoalView,
-    RunLease, ServerResult, SessionId,
+    ClientAction, Command, CommandId, CommandRequest, ErrorCode, GoalId, GoalRequest, GoalTarget,
+    GoalUserCommand, GoalView, QueuedInputKind, RunId, RunLease, ServerResult, SessionId,
 };
 use std::time::Instant;
 
@@ -12,7 +12,52 @@ const LIST_LIMIT: u32 = 12;
 const STOP_REFRESHES: u32 = 4;
 const NO_ACTIVE: &str = "No active goal. Use /goal list or /goal <objective>.";
 
+pub(super) fn matches_held_turn(request: &CommandRequest, reply: &ServerResult) -> bool {
+    let Command::BeginTurn {
+        id,
+        session_id,
+        branch_id,
+        ..
+    } = &request.command
+    else {
+        return false;
+    };
+    matches!(reply, ServerResult::Command(receipt) if receipt.command_id == request.id
+        && matches!(&receipt.result, quip_types::CommandResult::Run(run)
+            if run.id == *id && run.session_id == *session_id && run.branch_id == *branch_id))
+}
+
 impl Worker {
+    /// Clear provisional routing before Accepted unlocks Enter and Ctrl+C.
+    /// A slow history refresh must not leave the goal looking active.
+    pub(super) async fn show_held_goal(
+        &mut self,
+        target: GoalTarget,
+        status: quip_types::GoalStatusKind,
+    ) {
+        self.goal_refresh = Some(Instant::now());
+        let Some(session_id) = self.attached.as_ref().map(|s| s.id) else {
+            return;
+        };
+        // The refusal can arrive before our first full card. Keep the
+        // confirmed target for /goal clear even while history is loading.
+        let objective = self
+            .goal_card
+            .take()
+            .flatten()
+            .filter(|card| card.id == Some(target.id))
+            .map(|card| card.objective)
+            .unwrap_or_default();
+        let goal = Some(quip_types::GoalCard {
+            id: Some(target.id),
+            objective,
+            status,
+            blocked_on: None,
+        });
+        self.goal_card = Some(goal.clone());
+        self.emit(Update::GoalCard { session_id, goal }).await;
+    }
+
     /// Reads the attached chat's goal card and reports it when it changed,
     /// and once after each attach even when the chat has no goal, so the
     /// client can tell a chat without a goal from one whose card it has not
@@ -196,6 +241,73 @@ impl Worker {
             }
         };
         Ok(GoalEffect::Mutate(command))
+    }
+
+    /// Enter can race a goal stopping between two polls. Only convert a
+    /// definitively rejected steering command, never a follow-up or a
+    /// command with a lost receipt. The ordinary start keeps both IDs and
+    /// checks the selected branch revision again inside the transaction.
+    pub(super) fn chat_after_goal_stopped(
+        &self,
+        pending: &Pending,
+        held: GoalTarget,
+        context_revision: quip_types::Revision,
+        stopped_goal: Option<RunLease>,
+    ) -> Option<Pending> {
+        let (
+            ClientAction::Execute(request),
+            After::QueueInput {
+                draft,
+                steering: Some(target),
+                uncertain: false,
+            },
+        ) = (&pending.action, &pending.after)
+        else {
+            return None;
+        };
+        let Command::QueueGoalInput {
+            session_id,
+            branch_id,
+            goal_id,
+            input,
+        } = &request.command
+        else {
+            return None;
+        };
+        let attached = self.attached.as_ref()?;
+        if input.kind != QueuedInputKind::Steering
+            || held.id != *goal_id
+            || target != branch_id
+            || attached.id != *session_id
+            || attached.active_branch != *branch_id
+            || attached.parent_id.is_some()
+            || self.agent_card.is_some()
+        {
+            return None;
+        }
+
+        Some(Pending {
+            action: ClientAction::StartHeldTurn {
+                target: held,
+                request: Box::new(CommandRequest {
+                    id: request.id,
+                    step_ms: None,
+                    command: Command::BeginTurn {
+                        id: RunId::new(),
+                        session_id: *session_id,
+                        branch_id: *branch_id,
+                        expected_revision: context_revision,
+                        user_node_id: input.id,
+                        message: input.clone().into_message()?,
+                        from_queue: None,
+                        supersede: stopped_goal,
+                    },
+                }),
+            },
+            after: After::Submit {
+                draft: draft.clone(),
+            },
+        })
     }
 
     /// `pending` aimed at its goal's current revision, when it is a pause

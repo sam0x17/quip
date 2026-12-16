@@ -1290,6 +1290,7 @@ impl Worker {
             }
             self.client = Some(client);
             self.patches.reconnected();
+            self.totals.reconnected();
             if self.tool_summaries.reconnected() {
                 self.emit(Update::ToolPatchSupport(true)).await;
             }
@@ -2640,7 +2641,9 @@ impl Worker {
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if matches!(
                     pending.action,
-                    ClientAction::ResumeTurn(_) | ClientAction::StartTurn(_)
+                    ClientAction::ResumeTurn(_)
+                        | ClientAction::StartTurn(_)
+                        | ClientAction::StartHeldTurn { .. }
                 ) && ((error.code == ErrorCode::Busy
                     && refusal(&error)
                         == "this chat has an active goal; use its goal controls")
@@ -2675,6 +2678,9 @@ impl Worker {
                             ..
                         }
                     )
+                    || (matches!(pending.action, ClientAction::StartHeldTurn { .. })
+                        && refusal(&error)
+                            == "a shared child is still working in this directory")
                     || (matches!(pending.after, After::Delete { .. } | After::Move { .. })
                         && !transient_busy(&error)) =>
             {
@@ -2696,6 +2702,25 @@ impl Worker {
                 {
                     // A stop to a goal that moved on goes again at once.
                     self.pending = Some(again);
+                    return Ok(true);
+                }
+                if error.code == ErrorCode::Conflict
+                    && let Some(ErrorDetail::GoalOnHold {
+                        status: status @ (GoalStatusKind::Blocked | GoalStatusKind::Paused),
+                        target,
+                        context_revision,
+                        stopped_goal,
+                    }) = error.detail
+                    && let Some(turn) = self.chat_after_goal_stopped(
+                        &pending,
+                        target,
+                        context_revision,
+                        stopped_goal,
+                    )
+                {
+                    self.show_held_goal(target, status).await;
+                    self.input_queue = None;
+                    self.pending = Some(turn);
                     return Ok(true);
                 }
                 if let After::Directory(step) = pending.after {
@@ -2861,6 +2886,17 @@ impl Worker {
                 return Ok(false);
             }
         };
+        if let ClientAction::StartHeldTurn { request, .. } = &pending.action
+            && !goals::matches_held_turn(request, &reply)
+        {
+            self.client = None;
+            self.pending = Some(pending);
+            self.emit(Update::Status(
+                "Checking the original chat request after a mismatched receipt…".into(),
+            ))
+            .await;
+            return Ok(false);
+        }
         if let ClientAction::GoalCommand(request) = &pending.action {
             if let ServerResult::GoalCommand(receipt) = reply
                 && receipt.command_id == request.id

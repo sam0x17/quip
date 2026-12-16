@@ -677,9 +677,9 @@ impl Store {
         Ok(next)
     }
 
-    /// Send the final response that ended `run_id` as the answer to the one
-    /// question its session owes a waiting asker, when the segment it ends
-    /// read that question or a notice about it and sent the asker nothing.
+    /// Send the final response that ended `run_id` to a waiting asker or
+    /// the parent that requested this reply. The segment must have read
+    /// the question or a notice about it and sent the asker nothing.
     /// Returns the answer's ID. A retry sends nothing twice.
     pub fn capture_reply(
         &mut self,

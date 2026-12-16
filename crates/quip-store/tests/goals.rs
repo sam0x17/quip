@@ -762,6 +762,135 @@ fn stale_goal_guidance_neither_spills_into_another_turn_nor_makes_a_backup() {
     assert_eq!(before(), backups);
 }
 
+/// Enter and a goal going on hold can cross on the wire. The refusal
+/// names exactly what the terminal can try even after reconnecting.
+#[test]
+fn held_turn_rechecks_the_goal_and_branch_then_delivers_once() {
+    for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
+        let mut fixture = Fixture::new();
+        let goal = fixture.create_goal(GoalSlot::Active, 2);
+        let held = checkpoint(&fixture.blobs, 2, status, None, None);
+        let event = detail(&fixture.blobs, "held");
+        fixture
+            .operation(3, |tx| {
+                tx.checkpoint_goal(goal.id, goal.revision, held, event)?;
+                Ok(())
+            })
+            .unwrap();
+        let session_id = fixture.session;
+        let branch_id = fixture.branch;
+        let queue = |kind| {
+            CommandRequest::new(Command::QueueGoalInput {
+                session_id,
+                branch_id,
+                goal_id: goal.id,
+                input: QueuedInput {
+                    id: NodeId::new(),
+                    kind,
+                    text: "Check the build".into(),
+                    expanded: None,
+                    attachments: Vec::new(),
+                },
+            })
+        };
+        fixture
+            .store
+            .execute(&queue(QueuedInputKind::FollowUp), 4)
+            .unwrap();
+        let rejected = queue(QueuedInputKind::Steering);
+        let before = fixture.store.last_event_sequence().unwrap();
+        let Err(StoreError::GoalOnHold {
+            status: held_status,
+            stopped_goal: None,
+            target,
+            context_revision,
+        }) = fixture.store.execute(&rejected, 5)
+        else {
+            panic!("missing held goal")
+        };
+        assert_eq!(
+            target,
+            GoalTarget {
+                id: goal.id,
+                revision: 2
+            }
+        );
+        assert_eq!(held_status, status);
+        assert_eq!(context_revision, 0);
+        assert!(fixture.store.replay_command(&rejected).unwrap().is_none());
+        let Command::QueueGoalInput { input, .. } = rejected.command else {
+            unreachable!()
+        };
+        let start = CommandRequest {
+            id: rejected.id,
+            step_ms: None,
+            command: Command::BeginTurn {
+                id: RunId::new(),
+                session_id,
+                branch_id,
+                expected_revision: context_revision,
+                user_node_id: input.id,
+                message: input.into_message().unwrap(),
+                from_queue: None,
+                supersede: None,
+            },
+        };
+        for changed in [
+            GoalTarget {
+                id: GoalId::new(),
+                ..target
+            },
+            GoalTarget {
+                revision: 3,
+                ..target
+            },
+        ] {
+            assert!(matches!(
+                fixture.store.start_held_turn(&start, 6, changed),
+                Err(StoreError::Conflict(_))
+            ));
+        }
+        let mut stale = start.clone();
+        let Command::BeginTurn {
+            expected_revision, ..
+        } = &mut stale.command
+        else {
+            unreachable!()
+        };
+        *expected_revision += 1;
+        assert!(matches!(
+            fixture.store.start_held_turn(&stale, 6, target),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(before, fixture.store.last_event_sequence().unwrap());
+        let first = fixture.store.start_held_turn(&start, 7, target).unwrap();
+        assert_eq!(first.disposition, CommandDisposition::Applied);
+        let after = fixture.store.last_event_sequence().unwrap();
+        fixture.reopen();
+        let replay = fixture.store.start_held_turn(&start, 8, target).unwrap();
+        assert_eq!(replay.disposition, CommandDisposition::Replayed);
+        assert_eq!(replay.outcome, first.outcome);
+        assert!(matches!(
+            fixture
+                .store
+                .start_held_turn(&begin(session_id, branch_id).0, 9, target),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            fixture.store.execute(&queue(QueuedInputKind::Steering), 9),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(fixture.store.last_event_sequence().unwrap(), after);
+        assert_eq!(
+            fixture.store.get_goal(goal.id).unwrap().checkpoint.status,
+            status
+        );
+        let queued = fixture.store.queued_inputs(session_id, branch_id).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].kind, QueuedInputKind::FollowUp);
+    }
+}
+
 #[test]
 fn queued_draft_survives_reopen_and_is_taken_only_when_the_edit_commits() {
     check_queued_draft(false);
@@ -1073,6 +1202,24 @@ fn retyping_steering_preserves_other_drafts_and_intentional_repeats() {
         from_queue: None,
         supersede: None,
     });
+    // A stale steering fallback cannot take an identical pending
+    // message. The subsequent intentional ordinary prompt can.
+    let target = GoalTarget {
+        id: goal.id,
+        revision: 2,
+    };
+    assert!(matches!(
+        fixture.store.start_held_turn(&prompt, 5, target),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        fixture
+            .store
+            .queued_inputs(session_id, branch_id)
+            .unwrap()
+            .len(),
+        inputs.len()
+    );
     let receipt = fixture.store.execute(&prompt, 5).unwrap();
     assert_eq!(fixture.store.execute(&prompt, 6).unwrap(), receipt);
     let pending: Vec<_> = fixture

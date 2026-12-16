@@ -1,44 +1,48 @@
 //! Session statistics use the immutable tree, including abandoned branches and
 //! pre-compaction messages. No message text or tool arguments leave the store.
 
-use crate::{
-    legacy_import::{ENTRIES, SOURCES},
-    *,
-};
+mod imports;
+
+use crate::*;
+use imports::Imports;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::HashSet,
     io::{BufRead, BufReader, Read},
 };
 
 /// A snapshot of a chat's statistics, read over several journal jobs. Nodes
-/// never change or disappear. Freeze the last ordinal and the mapping to
-/// imported sources in one transaction, then release the journal between pages.
+/// and import entries are append-only. Freeze both upper bounds in one
+/// transaction, then release the journal between mapping and counting pages.
 pub struct SessionStatsScan {
     session: SessionId,
     after: i64,
     through: i64,
-    imported: HashSet<String>,
-    sources: Vec<(BlobRef, HashSet<u64>)>,
+    imports: Option<Box<Imports>>,
     stats: SessionStats,
 }
 
 impl SessionStatsScan {
-    /// Whether another page of nodes remains to be counted.
+    /// Whether another page of import mapping or node counting remains.
     pub fn has_more(&self) -> bool {
-        self.after < self.through
+        self.after < self.through || self.imports.as_deref().is_some_and(Imports::pending)
     }
 
-    /// Whether finishing the count needs blocking reads of the original files.
+    /// Whether finishing may need blocking reads of the original files.
+    /// For a fork this is conservative until the source is known.
     pub fn has_sources(&self) -> bool {
-        !self.sources.is_empty()
+        self.imports.as_deref().is_some_and(Imports::has_sources)
     }
 
     /// Read up to 128 nodes from the same journal, including any nodes
     /// that contribute nothing. Limit before filtering by JSON fields so
     /// long stretches of metadata also yield to other clients.
-    pub fn advance(self, store: &Store) -> Result<Self> {
-        if !self.has_more() {
+    pub fn advance(mut self, store: &Store) -> Result<Self> {
+        if let Some(imports) = self.imports.as_deref_mut().filter(|i| i.pending()) {
+            imports.advance(store)?;
+            return Ok(self);
+        }
+        if self.after == self.through {
             return Ok(self);
         }
         let id = self.session.to_string();
@@ -60,8 +64,12 @@ impl SessionStatsScan {
     /// messages too. Bound the JSON work to one maximum-size record's
     /// worth of bytes per job, still visiting at most 128 nodes. SQLite
     /// reads octet_length from the column size without parsing the JSON.
-    pub fn advance_interactive(self, store: &Store) -> Result<Self> {
-        if !self.has_more() {
+    pub fn advance_interactive(mut self, store: &Store) -> Result<Self> {
+        if let Some(imports) = self.imports.as_deref_mut().filter(|i| i.pending()) {
+            imports.advance(store)?;
+            return Ok(self);
+        }
+        if self.after == self.through {
             return Ok(self);
         }
         let id = self.session.to_string();
@@ -92,7 +100,7 @@ impl SessionStatsScan {
     fn count_through(mut self, store: &Store, id: &str, end: i64) -> Result<Self> {
         let stats = &mut self.stats;
         let mut stmt = store.connection.prepare_cached(
-            "SELECT id, record ->> '$.payload.type',
+            "SELECT ordinal, record ->> '$.payload.type',
                     CASE record ->> '$.payload.data.role' WHEN 'tool' THEN 'toolResult'
                          ELSE record ->> '$.payload.data.role' END,
                     CASE WHEN record ->> '$.payload.type' = 'imported_metadata'
@@ -111,7 +119,9 @@ impl SessionStatsScan {
         )?;
         let mut rows = stmt.query(params![id, self.after, end])?;
         while let Some(row) = rows.next()? {
-            if !self.imported.is_empty() && self.imported.contains(&row.get::<_, String>(0)?) {
+            if let Some(imports) = self.imports.as_deref()
+                && imports.contains(row.get(0)?)
+            {
                 continue;
             }
             let kind: String = row.get(1)?;
@@ -143,18 +153,95 @@ impl SessionStatsScan {
     }
 
     /// Finish outside the journal worker when the scan needs imported blobs.
-    pub fn finish(mut self, blobs: &BlobStore) -> Result<SessionStats> {
+    pub fn finish(self, blobs: &BlobStore) -> Result<SessionStats> {
+        self.finish_with_cancel(blobs, || false)
+    }
+
+    /// Stop between source files, verification reads and line chunks when
+    /// the reader disconnects. A single filesystem call or JSON decode can
+    /// still run to completion. Cancellation returns an interrupted I/O error.
+    pub fn finish_with_cancel(
+        mut self,
+        blobs: &BlobStore,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<SessionStats> {
         if self.has_more() {
             return Err(StoreError::Invalid("incomplete session statistics".into()));
         }
-        for (source, lines) in self.sources {
-            read_legacy_stats(blobs, &source, lines, &mut self.stats)?;
+        if let Some(imports) = self.imports {
+            imports.finish(blobs, &mut self.stats, &mut cancelled)?;
         }
         Ok(self.stats)
     }
 }
 
 impl Store {
+    /// Check the window used to extend whole-chat totals. A new node on
+    /// another branch does not advance the visible head. Keep the ordinary
+    /// metadata poll bounded even after a long disconnect or a large import.
+    pub fn session_activity(
+        &self,
+        id: SessionId,
+        branch: BranchId,
+        after: Option<UsageCursor>,
+    ) -> Result<(Session, UsageCursor, bool)> {
+        let tx = self.connection.unchecked_transaction()?;
+        let session = self.get_session(id)?;
+        let key = id.to_string();
+        let through = tx
+            .prepare_cached("SELECT COALESCE(MAX(ordinal), 0) FROM nodes WHERE session_id = ?1")?
+            .query_row([&key], |r| read_u64(r, 0))?;
+        // A later import can reuse every node and move its original
+        // line. Copies may have arbitrarily deep ancestry. For those,
+        // invalidate conservatively on any new import mapping instead
+        // of following the full chain on the interactive connection.
+        let imports = if !legacy_import::schema_available(&tx)? {
+            0
+        } else if session.copied_from.is_some() {
+            tx.prepare_cached(&format!(
+                "SELECT COALESCE(MAX(rowid), 0) FROM {}",
+                legacy_import::ENTRIES
+            ))?
+            .query_row([], |r| read_u64(r, 0))?
+        } else {
+            tx.prepare_cached(&format!(
+                "SELECT latest_revision FROM {} WHERE session_id = ?1",
+                legacy_import::SOURCES
+            ))?
+            .query_row([&key], |r| read_u64(r, 0))
+            .optional()?
+            .unwrap_or(0)
+        };
+        let cursor = UsageCursor { through, imports };
+        let recount = if let Some(previous) = after {
+            if branch != session.active_branch
+                || previous.imports != imports
+                || previous.through > through
+            {
+                true
+            } else if previous.through == through {
+                false
+            } else {
+                // Read no payloads. The index seeks to the first append
+                // in this session, even when other sessions interleave.
+                tx.prepare_cached(
+                    "SELECT count(*) > 128 OR COALESCE(MAX(branch_id != ?3), 0)
+                       FROM (SELECT branch_id FROM nodes
+                             WHERE session_id = ?1 AND ordinal > ?2
+                             ORDER BY ordinal LIMIT 129)",
+                )?
+                .query_row(
+                    params![key, sql_integer(previous.through)?, branch.to_string()],
+                    |r| r.get(0),
+                )?
+            }
+        } else {
+            false
+        };
+        tx.commit()?;
+        Ok((session, cursor, recount))
+    }
+
     pub fn session_stats(&self, id: SessionId, blobs: &BlobStore) -> Result<SessionStats> {
         let mut scan = self.begin_session_stats(id)?;
         while scan.has_more() {
@@ -173,102 +260,17 @@ impl Store {
             [id.to_string()],
             |row| row.get(0),
         )?;
-        let (source, imported) = self.imported_stats_lines(session)?;
-        let mut sources = Vec::new();
-        if let Some(identity) = source {
-            let mut revisions: BTreeMap<Revision, HashSet<u64>> = BTreeMap::new();
-            for &(rev, line) in imported.values() {
-                revisions.entry(rev).or_default().insert(line);
-            }
-            for (revision, lines) in revisions {
-                let source = self.get_legacy_import(&identity, revision)?.source;
-                sources.push((source, lines));
-            }
-        }
+        let imports = Imports::begin(&snapshot, session)?;
         snapshot.commit()?;
         Ok(SessionStatsScan {
             session: id,
             after: 0,
             through,
-            imported: imported.into_keys().collect(),
-            sources,
+            imports,
             stats: SessionStats::default(),
         })
     }
-
-    /// Imported session messages can be converted into a differently classified native node
-    /// (e.g. a shell execution), and summary usage lives only in the source.
-    /// Reconverted nodes can have new native IDs for the same original record.
-    fn imported_stats_lines(&self, mut session: Session) -> Result<(Option<String>, SourceLines)> {
-        let c = &self.connection;
-        if !legacy_import::schema_available(c)? {
-            return Ok((None, HashMap::new()));
-        }
-        let mut copies = Vec::new();
-        while let Some(from) = session.copied_from {
-            copies.push((session.id, from.head));
-            session = self.get_session(from.session_id)?;
-        }
-        let identity: Option<String> = c
-            .query_row(
-                &format!("SELECT identity FROM {SOURCES} WHERE session_id = ?1"),
-                [session.id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(identity) = identity else {
-            return Ok((None, HashMap::new()));
-        };
-        let mut stmt = c.prepare(
-            &format!("SELECT n.id, first_value(e.revision) OVER original, first_value(e.source_line) OVER original
-             FROM nodes n
-             JOIN {ENTRIES} e ON e.rowid = (
-                 SELECT rowid FROM {ENTRIES} WHERE node_id = n.id ORDER BY rowid DESC LIMIT 1
-             ) WHERE n.session_id = ?1
-             WINDOW original AS (PARTITION BY e.source_id, e.source_sha256 ORDER BY e.revision DESC)"),
-        )?;
-        let mut lines: SourceLines = stmt
-            .query_map([session.id.to_string()], |row| {
-                Ok((row.get(0)?, (read_u64(row, 1)?, read_u64(row, 2)?)))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-
-        // Forks allocate new IDs. copy_path appends the non-label ancestors of
-        // the recorded source head in order, followed by labels and later edits.
-        for (target, head) in copies.into_iter().rev() {
-            if lines.is_empty() || head.is_none() {
-                return Ok((None, HashMap::new()));
-            }
-            let mut ancestors = c.prepare(
-                "WITH RECURSIVE spine(id, parent_id) AS (
-                    SELECT id, parent_id FROM nodes WHERE id = ?1
-                    UNION ALL SELECT n.id, n.parent_id FROM nodes n JOIN spine ON n.id = spine.parent_id
-                 )
-                 SELECT n.id FROM spine JOIN nodes n USING (id)
-                 WHERE NOT COALESCE(n.record ->> '$.payload.type' = 'imported_metadata'
-                    AND n.record ->> '$.payload.data.type' = 'label', false)
-                 ORDER BY n.ordinal",
-            )?;
-            let mut copied =
-                c.prepare("SELECT id FROM nodes WHERE session_id = ?1 ORDER BY ordinal")?;
-            let mut originals = ancestors.query([head.map(|id| id.to_string())])?;
-            let mut destinations = copied.query([target.to_string()])?;
-            let mut retained = HashMap::new();
-            while let Some(row) = originals.next()? {
-                let dest = destinations
-                    .next()?
-                    .ok_or_else(|| StoreError::Corrupt("missing copied node".into()))?;
-                if let Some(line) = lines.remove(&row.get::<_, String>(0)?) {
-                    retained.insert(dest.get(0)?, line);
-                }
-            }
-            lines = retained;
-        }
-        Ok((Some(identity), lines))
-    }
 }
-
-type SourceLines = HashMap<String, (Revision, u64)>;
 
 /// Session statistics include system, shell, and other message roles in the total, and gives
 /// only assistant and tool-result messages a usage contribution.
@@ -306,29 +308,41 @@ fn read_legacy_stats(
     source: &BlobRef,
     mut selected: HashSet<u64>,
     stats: &mut SessionStats,
+    cancelled: &mut impl FnMut() -> bool,
 ) -> Result<()> {
-    const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
-    let mut reader = BufReader::new(blobs.open_reader(source)?);
+    const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    let mut reader = BufReader::new(blobs.open_reader_with_cancel(source, cancelled)?);
     let mut bytes = Vec::new();
     for line in 1.. {
-        if !selected.remove(&line) {
-            if reader.skip_until(b'\n')? == 0 {
+        let keep = selected.remove(&line);
+        bytes.clear();
+        loop {
+            // A skipped line can span the whole blob. Bound even those
+            // reads and discard each skipped chunk before the next.
+            blobs::check_cancelled(cancelled)?;
+            let limit = CHUNK.min(MAX_ENTRY_BYTES + 3 - bytes.len());
+            let read = reader
+                .by_ref()
+                .take(limit as u64)
+                .read_until(b'\n', &mut bytes)?;
+            if read == 0 && bytes.is_empty() {
                 return Err(StoreError::Corrupt("missing session source line".into()));
             }
-            continue;
+            if bytes.ends_with(b"\n") || read < CHUNK {
+                break;
+            }
+            if !keep {
+                bytes.clear();
+            }
         }
-        bytes.clear();
-        let read = reader
-            .by_ref()
-            .take(MAX_ENTRY_BYTES + 3)
-            .read_until(b'\n', &mut bytes)?;
-        if read == 0 {
-            return Err(StoreError::Corrupt("missing session source line".into()));
+        if !keep {
+            continue;
         }
         // Match the importer's line byte limit, including support for CRLF.
         let body = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
         let body = body.strip_suffix(b"\r").unwrap_or(body);
-        if body.len() as u64 > MAX_ENTRY_BYTES {
+        if body.len() > MAX_ENTRY_BYTES {
             return Err(StoreError::Corrupt(
                 "session entry exceeds the import limit".into(),
             ));
@@ -378,4 +392,171 @@ fn add_legacy_entry(stats: &mut SessionStats, entry: &Value) {
         },
         true,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+
+    fn interrupted<T>(result: Result<T>) {
+        assert!(matches!(result, Err(StoreError::Io(e)) if e.kind() == ErrorKind::Interrupted));
+    }
+
+    #[test]
+    fn verification_stops_between_digest_reads() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let blobs = BlobStore::open(root.path().join("blobs")).unwrap();
+        let source = blobs
+            .put(
+                std::io::repeat(0).take(256 * 1024),
+                "application/x-ndjson",
+                u64::MAX,
+            )
+            .unwrap();
+        let mut checks = 0;
+        interrupted(blobs.open_reader_with_cancel(&source, &mut || {
+            checks += 1;
+            checks == 3
+        }));
+        assert!(blobs.open_reader(&source).is_ok());
+    }
+
+    #[test]
+    fn long_selected_and_skipped_lines_stop_between_chunks() {
+        let blobs = BlobStore::in_memory();
+        let mut body = br#"{"type":"message","message":{"role":"assistant"}}"#.to_vec();
+        body.resize(4 * 64 * 1024, b' ');
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(br#"{"type":"message","message":{"role":"user"}}"#);
+        // The last line has no newline and ends exactly at a chunk boundary.
+        body.resize(5 * 64 * 1024 + 2, b' ');
+        let source = blobs
+            .put(body.as_slice(), "application/x-ndjson", u64::MAX)
+            .unwrap();
+        for line in [1, 2] {
+            let mut checks = 0;
+            let mut stats = SessionStats::default();
+            interrupted(read_legacy_stats(
+                &blobs,
+                &source,
+                HashSet::from([line]),
+                &mut stats,
+                &mut || {
+                    checks += 1;
+                    checks == 4
+                },
+            ));
+            assert_eq!(stats, SessionStats::default());
+        }
+        let mut stats = SessionStats::default();
+        read_legacy_stats(
+            &blobs,
+            &source,
+            HashSet::from([1, 2]),
+            &mut stats,
+            &mut || false,
+        )
+        .unwrap();
+        assert_eq!((stats.user_messages, stats.assistant_messages), (1, 1));
+    }
+
+    #[test]
+    fn transferred_revision_metadata_yields_at_the_byte_budget() {
+        let mut source = Store::in_memory().unwrap();
+        let blobs = BlobStore::in_memory();
+        let mut id = None;
+        // Each revision contributes one distinct source and two long
+        // provenance fields. Together they fit one row page but exceed 1 MiB.
+        for revision in 1..=36 {
+            let node = NodeId::new();
+            let body = format!(
+                "{{\"type\":\"session\"}}\n{{\"type\":\"usage\",\"usage\":{{\"output\":{revision}}}}}\n"
+            );
+            let input = PreparedImport {
+                source_identity: "transfer-test".into(),
+                source: blobs
+                    .put(body.as_bytes(), "application/x-ndjson", 1024)
+                    .unwrap(),
+                format_version: 3,
+                converter_version: 1,
+                original_session_id: "original".into(),
+                name: Some("a".repeat(16_384)),
+                source_cwd: Some("b".repeat(16_384)),
+                parent_session: None,
+                created_at: Some(1),
+                entries: vec![PreparedImportEntry {
+                    source_id: revision.to_string(),
+                    source_parent_id: None,
+                    source_line: 2,
+                    source_sha256: "ab".repeat(32),
+                    id: node,
+                    parent: None,
+                    created_at: revision,
+                    payload: NodePayload::Message(Message::text(Role::User, "native")),
+                }],
+                reopened_head: Some(node),
+                heads: vec![node],
+                issue_counts: Default::default(),
+                read_only: false,
+            };
+            let request = LegacyImportRequest {
+                command_id: CommandId::new(),
+                expected_revision: (revision > 1).then_some(revision - 1),
+                cwd_override: (revision == 1).then(|| "/test".into()),
+            };
+            id = Some(
+                source
+                    .import_legacy(&request, input, revision)
+                    .unwrap()
+                    .revision
+                    .session_id,
+            );
+        }
+        let mut bytes = Vec::new();
+        source
+            .export_session_jsonl(id.unwrap(), &blobs, &mut bytes, 40)
+            .unwrap();
+        let mut target = Store::in_memory().unwrap();
+        let inspected = inspect_session_export(bytes.as_slice()).unwrap();
+        let (chat, _) = target
+            .import_session_export(
+                bytes.as_slice(),
+                &blobs,
+                SessionImportRequest {
+                    export: &inspected,
+                    cwd: "/target",
+                    environment: EnvironmentId::new(),
+                },
+                41,
+            )
+            .unwrap();
+        let mut scan = target.begin_session_stats(chat.id).unwrap();
+        let mut pages = 0;
+        while scan.has_more() {
+            let before = record_bytes_read();
+            scan = scan.advance_interactive(&target).unwrap();
+            let read = record_bytes_read().wrapping_sub(before);
+            assert!(read <= MAX_RECORD_BYTES as u64);
+            if read >= 32 * 1024 {
+                pages += 1;
+            }
+        }
+        assert_eq!(pages, 2);
+        let stats = scan.finish(&blobs).unwrap();
+        assert_eq!(stats.usage.output, (1..=36).sum::<u64>());
+        assert_eq!(stats.user_messages, 0);
+
+        let mut retry = target.begin_session_stats(chat.id).unwrap();
+        while retry.has_more() {
+            retry = retry.advance_interactive(&target).unwrap();
+        }
+        let mut checks = 0;
+        interrupted(retry.finish_with_cancel(&blobs, || {
+            checks += 1;
+            // Each in-memory source takes one open and two line reads.
+            checks == 4
+        }));
+    }
 }

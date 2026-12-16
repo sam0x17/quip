@@ -357,6 +357,12 @@ impl ExecutionConfig {
     }
 }
 
+enum TurnStart {
+    Prompt,
+    Held(GoalTarget),
+    Resume,
+}
+
 pub(crate) struct Control {
     pub action: ClientAction,
     pub launch: Arc<LaunchResources>,
@@ -1030,12 +1036,31 @@ impl Supervisor {
                 .await
             }
             ClientAction::StartTurn(request) => {
-                self.start(*request, false, control.ephemeral, control.launch)
-                    .await
+                self.start(
+                    *request,
+                    TurnStart::Prompt,
+                    control.ephemeral,
+                    control.launch,
+                )
+                .await
+            }
+            ClientAction::StartHeldTurn { request, target } => {
+                self.start(
+                    *request,
+                    TurnStart::Held(target),
+                    control.ephemeral,
+                    control.launch,
+                )
+                .await
             }
             ClientAction::ResumeTurn(request) => {
-                self.start(*request, true, control.ephemeral, control.launch)
-                    .await
+                self.start(
+                    *request,
+                    TurnStart::Resume,
+                    control.ephemeral,
+                    control.launch,
+                )
+                .await
             }
             ClientAction::CancelTurn(request) => self.cancel(*request, control.ephemeral).await,
             ClientAction::CancelScheduledRetry { session_id } => {
@@ -1158,19 +1183,26 @@ impl Supervisor {
     async fn start(
         &mut self,
         request: CommandRequest,
-        resume: bool,
+        start: TurnStart,
         ephemeral: Option<Arc<EphemeralChat>>,
         launch: Arc<LaunchResources>,
     ) -> std::result::Result<ServerResult, ProtocolError> {
-        if !matches!(
-            (resume, &request.command),
-            (false, Command::BeginTurn { .. }) | (true, Command::ResumeRun { .. })
-        ) {
-            return Err(protocol(
-                ErrorCode::InvalidRequest,
-                "execution control does not match its command",
-            ));
-        }
+        let held = match (start, &request.command) {
+            (TurnStart::Prompt, Command::BeginTurn { .. })
+            | (TurnStart::Resume, Command::ResumeRun { .. }) => None,
+            (
+                TurnStart::Held(target),
+                Command::BeginTurn {
+                    from_queue: None, ..
+                },
+            ) => Some(target),
+            _ => {
+                return Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "execution control does not match its command",
+                ));
+            }
+        };
         let journal = ephemeral
             .as_ref()
             .map_or(&self.journal, |chat| &chat.journal);
@@ -1301,7 +1333,10 @@ impl Supervisor {
                         ));
                     }
                 }
-                store.execute_with_disposition(&request, crate::now_ms())
+                match held {
+                    Some(target) => store.start_held_turn(&request, crate::now_ms(), target),
+                    None => store.execute_with_disposition(&request, crate::now_ms()),
+                }
             })
             .await
             .map_err(store_error);
@@ -1981,7 +2016,21 @@ pub(crate) fn store_error(error: quip_store::StoreError) -> ProtocolError {
     if error.is_storage_full() {
         return ProtocolError::storage_full(quip_types::StorageArea::Journal);
     }
-    protocol(error.code(), error.to_string())
+    let response = protocol(error.code(), error.to_string());
+    match error {
+        quip_store::StoreError::GoalOnHold {
+            target,
+            status,
+            context_revision,
+            stopped_goal,
+        } => response.with_detail(ErrorDetail::GoalOnHold {
+            target,
+            status,
+            context_revision,
+            stopped_goal,
+        }),
+        _ => response,
+    }
 }
 
 #[cfg(test)]

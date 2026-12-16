@@ -666,6 +666,42 @@ async fn a_disconnected_count_keeps_its_slot_until_the_journal_releases_the_job(
 }
 
 #[tokio::test]
+async fn disconnected_readers_cancel_both_source_reads_before_the_next_file() {
+    let scans = Arc::new(tokio::sync::Semaphore::new(2));
+    let blobs = Arc::new(tokio::sync::Semaphore::new(2));
+    let mut reads = Vec::new();
+    for _ in 0..2 {
+        let slot = scans.clone().acquire_owned().await.unwrap();
+        let blob = blobs.clone().acquire_owned().await.unwrap();
+        let (started, ready) = oneshot::channel();
+        let (release, blocked) = blocking_mpsc::channel();
+        let (stopped, finished) = oneshot::channel();
+        let request = tokio::spawn(read_stats_sources(move |cancelled| {
+            let _permits = (slot, blob);
+            assert!(!cancelled());
+            started.send(()).unwrap();
+            // Simulate a file read that cannot be interrupted mid-call.
+            blocked.recv().unwrap();
+            stopped.send(cancelled()).unwrap();
+            Ok(SessionStats::default())
+        }));
+        ready.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        reads.push((release, finished));
+    }
+    // A retry still waits for its predecessor to leave the blocking pool.
+    assert_eq!(scans.available_permits(), 0);
+    assert_eq!(blobs.available_permits(), 0);
+    for (release, finished) in reads {
+        release.send(()).unwrap();
+        assert!(finished.await.unwrap());
+        let _next = scans.acquire().await.unwrap();
+        let _blob = blobs.acquire().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn anonymous_count_keeps_partial_frames_and_stops_with_the_connection() {
     use tokio::io::AsyncWriteExt;
 
@@ -768,9 +804,12 @@ async fn anonymous_count_yields_for_large_records_and_never_needs_shared_permits
         let (branch, stats) = anonymous.await.unwrap();
         assert_eq!(stats.user_messages, 2);
         assert_eq!(branch, store.get_branch(branch_id).unwrap());
-        tokio::select! {
-            job = jobs.recv() => job.unwrap()(&mut store),
-            _ = &mut foreground => panic!("expected ordinary page"),
+        // Saved chats use the same byte limit as anonymous chats.
+        for _ in 0..2 {
+            tokio::select! {
+                job = jobs.recv() => job.unwrap()(&mut store),
+                _ = &mut foreground => panic!("expected ordinary page"),
+            }
         }
         assert!(matches!(foreground.await.unwrap(), ServerResult::SessionStats(ordinary) if ordinary == stats));
         assert_eq!(scans.available_permits(), 1);

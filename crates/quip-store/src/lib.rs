@@ -251,10 +251,35 @@ impl Store {
         request: &CommandRequest,
         now: TimestampMs,
     ) -> Result<CommandExecution> {
+        self.execute_guarded(request, now, None)
+    }
+
+    /// A steering refusal is only valid while the same goal is still
+    /// on hold. A replay needs no new permission to read its receipt.
+    pub fn start_held_turn(
+        &mut self,
+        request: &CommandRequest,
+        now: TimestampMs,
+        target: GoalTarget,
+    ) -> Result<CommandExecution> {
+        self.execute_guarded(request, now, Some(target))
+    }
+
+    fn execute_guarded(
+        &mut self,
+        request: &CommandRequest,
+        now: TimestampMs,
+        held: Option<GoalTarget>,
+    ) -> Result<CommandExecution> {
         let hash = request_hash(request)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(target) = held
+            && command_receipt(&tx, request.id, &hash)?.is_none()
+        {
+            input_queue::check_held_turn(&tx, target, &request.command)?;
+        }
         let execution = execute_command(
             &tx,
             self.path.as_deref(),

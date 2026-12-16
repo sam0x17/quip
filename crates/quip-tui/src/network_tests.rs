@@ -199,6 +199,206 @@ async fn the_first_steering_receipt_releases_the_editor_with_the_queue_id_before
     .unwrap();
 }
 
+#[tokio::test]
+async fn held_turn_uses_one_guarded_start_and_keeps_the_original_draft_on_conflict() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let target = GoalTarget { id: GoalId::new(), revision: 7 };
+        let mut client = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        client.updates = updates;
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        client.input_queue = Some((branch.id, Vec::new()));
+        client.goal_card=Some(Some(GoalCard{id:Some(target.id),objective:"Check".into(),status:GoalStatusKind::Running,blocked_on:None}));
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let first = read_request(&mut stream).await;
+            let ClientAction::Execute(ref queue) = first.action else { panic!("expected steering") };
+            let Command::QueueGoalInput { ref input, goal_id, .. } = queue.command else { panic!("expected goal input") };
+            assert_eq!(goal_id, target.id);
+            let error = ProtocolError::new(ErrorCode::Conflict, "goal stopped").with_detail(
+                ErrorDetail::GoalOnHold {target, status: GoalStatusKind::Paused, context_revision: 24, stopped_goal: None}
+            );
+            reply_result(&mut stream, &first, Err(error)).await;
+            let second = read_request(&mut stream).await;
+            let ClientAction::StartHeldTurn {request, target: held} = &second.action else { panic!("expected guarded prompt") };
+            assert_eq!(*held, target);
+            assert_eq!(request.id, queue.id);
+            let Command::BeginTurn { user_node_id, message, supersede: None, from_queue: None, expected_revision: 24, .. } = &request.command else { panic!("expected fresh prompt") };
+            assert_eq!(*user_node_id, input.id);
+            assert_eq!(*message, Message::text(Role::User, "Check the build"));
+            drop(stream);
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let retry = read_request(&mut stream).await;
+            assert!(matches!(&retry.action, ClientAction::StartHeldTurn {request: same, target: guard} if same==request && guard==held));
+            reply_result(&mut stream, &retry, Err(ProtocolError::new(ErrorCode::Conflict, "goal changed"))).await;
+        });
+        client.handle(Action::QueueInput {
+            session_id: chat.id, branch_id:branch.id, target:QueueTarget::Goal(target.id), literal:false,
+            kind: QueuedInputKind::Steering, text:"Check the build".into(), attachments:Vec::new(),
+        }).await.unwrap();
+        assert!(matches!(received.recv().await, Some(Update::GoalCard {goal:Some(card),..}) if card.id==Some(target.id) && card.status==GoalStatusKind::Paused));
+        assert!(matches!(received.recv().await, Some(Update::Status(_))));
+        assert!(client.input_queue.is_none());
+        assert!(client.goal_refresh.is_some());
+        client.finish_pending().await.unwrap();
+        assert!(client.pending.is_none());
+        assert!(matches!(received.recv().await, Some(Update::Error {draft:Some(draft), ..}) if draft=="Check the build"));
+        server.await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn held_turn_unlocks_after_the_right_receipt_even_if_history_is_slow() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let target = GoalTarget {
+            id: GoalId::new(),
+            revision: 7,
+        };
+        let mut client = worker(paths);
+        let (updates, mut received) = mpsc::channel(8);
+        client.updates = updates;
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+        let session_id = chat.id;
+        let branch_id = branch.id;
+        let server = async {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let first = read_request(&mut stream).await;
+            assert!(matches!(first.action, ClientAction::Execute(_)));
+            let error = ProtocolError::new(ErrorCode::Conflict, "goal stopped").with_detail(
+                ErrorDetail::GoalOnHold {
+                    target,
+                    status: GoalStatusKind::Blocked,
+                    context_revision: 24,
+                    stopped_goal: None,
+                },
+            );
+            reply_result(&mut stream, &first, Err(error)).await;
+            let second = read_request(&mut stream).await;
+            let ClientAction::StartHeldTurn { request, .. } = &second.action else {
+                panic!()
+            };
+            let Command::BeginTurn { id, .. } = request.command else {
+                panic!()
+            };
+            let mut run = running_run(&chat);
+            let wrong = command_receipt(request, CommandResult::Run(run.clone()));
+            assert!(!goals::matches_held_turn(request, &wrong));
+            run.id = id;
+            let receipt = command_receipt(request, CommandResult::Run(run.clone()));
+            reply(&mut stream, &second, receipt).await;
+            let _refresh = read_request(&mut stream).await;
+            let Some(Update::GoalCard {
+                session_id: owner,
+                goal: Some(card),
+            }) = received.recv().await
+            else {
+                panic!("the confirmed goal must stay addressable during refresh");
+            };
+            assert_eq!(owner, session_id);
+            assert_eq!(card.id, Some(target.id));
+            assert_eq!(card.status, GoalStatusKind::Blocked);
+            assert!(matches!(received.recv().await,Some(Update::Run(Some(actual))) if actual==run));
+            assert!(matches!(received.recv().await, Some(Update::Accepted)));
+            assert!(received.try_recv().is_err());
+        };
+        let enter = client.handle(Action::QueueInput {
+            session_id,
+            branch_id,
+            target: QueueTarget::Goal(target.id),
+            literal: false,
+            kind: QueuedInputKind::Steering,
+            text: "Review the output".into(),
+            attachments: Vec::new(),
+        });
+        tokio::select! {
+            () = server => {}
+            result = enter => panic!("unexpected completion before the refresh: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn held_turn_only_converts_confirmed_steering_and_keeps_frozen_uploads() {
+    let (_directory, paths, _listener) = fixture();
+    let (chat, branch) = session();
+    let mut client = worker(paths);
+    client.attached = Some(chat.clone());
+    let target = GoalTarget {
+        id: GoalId::new(),
+        revision: 3,
+    };
+    let file = Attachment::text("/tmp/fixture.txt".into(), "content λ".into());
+    let attachment = file.item.block();
+    let prompt = UserPrompt::new("/review /tmp/fixture.txt".into(), vec![file]);
+    let expanded = "expanded text λ".repeat(32_000);
+    let pending = |kind, uncertain| {
+        let (input, _) = prompt.prepare_queued(kind, Some(&expanded)).unwrap();
+        Pending {
+            action: ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueGoalInput {
+                session_id: chat.id,
+                branch_id: branch.id,
+                goal_id: target.id,
+                input,
+            }))),
+            after: After::QueueInput {
+                draft: prompt.text.clone(),
+                steering: Some(branch.id),
+                uncertain,
+            },
+        }
+    };
+    let steering = pending(QueuedInputKind::Steering, false);
+    let turn = client
+        .chat_after_goal_stopped(&steering, target, 8, None)
+        .unwrap();
+    let ClientAction::StartHeldTurn { request, .. } = turn.action else {
+        panic!()
+    };
+    let Command::BeginTurn { message, .. } = request.command else {
+        panic!()
+    };
+    assert!(
+        matches!(message.content.as_slice(), [ContentBlock::TextBlob {source,preview,..}, file] if source.byte_length==expanded.len() as u64 && *preview==QueuedBody::preview(&expanded) && *file==attachment)
+    );
+    for rejected in [
+        pending(QueuedInputKind::Steering, true),
+        pending(QueuedInputKind::FollowUp, false),
+    ] {
+        assert!(
+            client
+                .chat_after_goal_stopped(&rejected, target, 8, None)
+                .is_none()
+        );
+    }
+    assert!(
+        client
+            .chat_after_goal_stopped(
+                &steering,
+                GoalTarget {
+                    id: GoalId::new(),
+                    ..target
+                },
+                8,
+                None
+            )
+            .is_none()
+    );
+    client.attached.as_mut().unwrap().active_branch = BranchId::new();
+    assert!(
+        client
+            .chat_after_goal_stopped(&steering, target, 8, None)
+            .is_none()
+    );
+}
+
 /// The first input queued for a goal with no live turn must show up
 /// even if the last poll cached an empty queue. Losing the receipt still
 /// retries the original command through a subsequent busy response.
@@ -6877,7 +7077,9 @@ async fn agents_list_separates_history_from_open_assignments() {
         let (mut chat, _) = session();
         chat.root_id = SessionId::new();
         chat.parent_id = Some(chat.root_id);
-        let finished = child_record(chat.id, AgentState::Complete);
+        let root = chat.id;
+        let mut finished = child_record(root, AgentState::Complete);
+        finished.assignment_event = 12;
         let working = child_record(chat.id, AgentState::Running);
         let (closed, active) = (finished.id, working.id);
         let server = tokio::spawn(async move {
@@ -6896,7 +7098,23 @@ async fn agents_list_separates_history_from_open_assignments() {
             for (id, name) in [(closed, "Kant"), (active, "Hume")] {
                 reply_session_name(&mut stream, id, name).await;
                 let mail = read_request(&mut stream).await;
-                reply(&mut stream, &mail, ServerResult::AgentInbox(Vec::new())).await;
+                let items = if id == closed {
+                    // Only a question reopening this assignment can be answered.
+                    [(3, Some(12)), (2, Some(6)), (1, None)]
+                        .into_iter()
+                        .map(|(sequence, assignment)| {
+                            let mut item = inbox_item(
+                                root, closed, (MailKind::Question, AgentMailOrigin::Agent),
+                                "Can you explain?", (sequence, MailState::Queued),
+                            );
+                            item.context.as_mut().unwrap().reopened_assignment = assignment;
+                            item
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                reply(&mut stream, &mail, ServerResult::AgentInbox(items)).await;
                 let run = read_request(&mut stream).await;
                 reply(&mut stream, &run, ServerResult::ActiveRun(None)).await;
             }
@@ -6920,7 +7138,7 @@ async fn agents_list_separates_history_from_open_assignments() {
             format!(
                 "Previous assignment · complete\nCheck results.\n\
                  Hume · {active} · running\nBuild the parser.\n\
-                 Agent history\nKant · {closed} · complete\nBuild the parser."
+                 Agent history\nKant · {closed} · complete · unread: 3 to it, 0 from it · 1 open question\nBuild the parser."
             )
         );
         server.await.unwrap();

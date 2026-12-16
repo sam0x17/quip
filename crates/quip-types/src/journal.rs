@@ -488,6 +488,31 @@ pub struct QueuedInput {
 }
 
 impl QueuedInput {
+    /// Deliver the frozen body and the original attachment references.
+    /// The store verifies these before delivery. Restored text belongs
+    /// in the editor and must be prepared again before submission.
+    pub fn into_message(self) -> Option<Message> {
+        let mut message = match self.expanded.unwrap_or(self.text) {
+            QueuedBody::Inline(text) => Message::text(Role::User, text),
+            QueuedBody::Stored { source, preview } => {
+                let mut msg = Message::text(Role::User, "");
+                msg.content = vec![ContentBlock::TextBlob {
+                    source: *source,
+                    preview,
+                    kind: TextBlobKind::Text,
+                    seal: None,
+                    item: None,
+                }];
+                msg
+            }
+            QueuedBody::Restored { .. } => return None,
+        };
+        message
+            .content
+            .extend(self.attachments.iter().map(InputAttachment::block));
+        Some(message)
+    }
+
     /// True only when an editor can use the full original and frozen text.
     pub fn complete(&self) -> bool {
         self.text.complete().is_some()

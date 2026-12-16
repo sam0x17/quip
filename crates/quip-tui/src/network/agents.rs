@@ -874,6 +874,7 @@ impl Worker {
         &mut self,
         recipient: SessionId,
         senders: impl IntoIterator<Item = SessionId>,
+        completed: Option<EventSequence>,
     ) -> Result<Option<HashMap<SessionId, MailCounts>>, TuiError> {
         let mut counts: HashMap<_, _> = senders
             .into_iter()
@@ -891,7 +892,15 @@ impl Worker {
                 if item.state.as_ref().is_some_and(MailState::unread) {
                     count.unread += 1;
                 }
+                // A closed assignment keeps unread mail, but only an
+                // explicit follow-up for that assignment still needs a reply.
                 if mail.kind == MailKind::Question
+                    && completed.is_none_or(|assignment| {
+                        item.context
+                            .as_ref()
+                            .and_then(|context| context.reopened_assignment)
+                            == Some(assignment)
+                    })
                     && !matches!(
                         item.state,
                         Some(MailState::Answered { .. } | MailState::Undelivered { .. })
@@ -976,7 +985,7 @@ impl Worker {
             .iter()
             .filter(|record| record.parent_id == session.id);
         let incoming = self
-            .mail_counts(session.id, children.clone().map(|record| record.id))
+            .mail_counts(session.id, children.clone().map(|record| record.id), None)
             .await?;
         // Separate results on this page without changing the server's
         // cursor order or losing access to finished children by name.
@@ -984,7 +993,12 @@ impl Worker {
         for record in children {
             let name = self.chat_name(record.id).await;
             let outgoing = if incoming.is_some() {
-                self.mail_counts(record.id, [session.id]).await?
+                self.mail_counts(
+                    record.id,
+                    [session.id],
+                    (record.state == AgentState::Complete).then_some(record.assignment_event),
+                )
+                .await?
             } else {
                 None
             };

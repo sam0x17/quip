@@ -1004,3 +1004,174 @@ fn inspection_detects_a_missing_reopened_head_in_the_receipt() {
     assert!(matches!(Store::check_journal(&path),
         Err(StoreError::Corrupt(reason)) if reason.contains("import revision")));
 }
+
+#[test]
+fn paged_import_stats_freeze_reused_lines_and_nested_copies() {
+    use quip_store::BlobStore;
+
+    fn fork(store: &mut Store, source: &Session, target: SessionForkTarget) -> Session {
+        let branch = store.get_branch(source.active_branch).unwrap();
+        let CommandResult::Session(copy) = store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: source.id,
+                    expected_revision: source.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    target,
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    cwd: None,
+                    environment: None,
+                }),
+                4,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected clone")
+        };
+        copy
+    }
+
+    fn append(store: &mut Store, copy: &Session) {
+        let branch = store.get_branch(copy.active_branch).unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: copy.id,
+                    branch_id: branch.id,
+                    expected_revision: branch.context_revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(Role::User, "native")),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                5,
+            )
+            .unwrap();
+    }
+
+    // The same source lines move by one in the new revision, with no new
+    // node ordinals. Separate stores expose even a single wrong blob read.
+    let old = BlobStore::in_memory();
+    let new = BlobStore::in_memory();
+    let ids: Vec<_> = (0..259).map(|_| NodeId::new()).collect();
+    let prepare = |blobs: &BlobStore, shifted: bool| {
+        let mut body = String::from("{\"type\":\"session\"}\n");
+        if shifted {
+            body.push('\n');
+        }
+        let mut entries: Vec<PreparedImportEntry> = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let parent = entries.last().map(|e| (e.source_id.as_str(), e.id));
+            // All entries share a digest. Distinguish even maximum-length
+            // source IDs whose only difference is at the end.
+            let name = format!("{}{:04}", "é".repeat(510), i);
+            let mut item = entry(id, &name, i + 2, parent);
+            item.source_line += usize::from(shifted);
+            if i == 128 {
+                item.payload = NodePayload::ImportedMetadata(ImportedMetadata::Label {
+                    target: entries[127].id,
+                    label: Some("copied separately".into()),
+                });
+                body.push_str("{\"type\":\"label\"}\n");
+            } else {
+                // The source carries original assistant usage while the
+                // converted native payload is a user message.
+                body.push_str("{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"usage\":{\"output\":3}}}\n");
+            }
+            entries.push(item);
+        }
+        let head = entries.last().unwrap().id;
+        let mut input = prepared("aa", entries, Some(head), vec![head]);
+        input.source = blobs
+            .put(body.as_bytes(), "application/x-ndjson", 64 * 1024)
+            .unwrap();
+        input
+    };
+    let mut store = Store::in_memory().unwrap();
+    let id = store
+        .import_legacy(&request(None), prepare(&old, false), 1)
+        .unwrap()
+        .revision
+        .session_id;
+    let source = store
+        .bind_imported_environment(id, 0, "/tmp", EnvironmentId::new(), 2)
+        .unwrap();
+    let empty = fork(&mut store, &source, SessionForkTarget::BeforeUser(ids[0]));
+    let scan = store.begin_session_stats(empty.id).unwrap();
+    assert!(!scan.has_sources());
+    assert!(!scan.has_more());
+    assert_eq!(scan.finish(&old).unwrap(), SessionStats::default());
+    append(&mut store, &empty);
+    let empty = store.get_session(empty.id).unwrap();
+    let native = fork(&mut store, &empty, SessionForkTarget::ActiveLeaf);
+    let scan = store.begin_session_stats(native.id).unwrap();
+    let scan = scan.advance_interactive(&store).unwrap();
+    assert!(!scan.has_sources(), "stop at the empty copy boundary");
+    let scan = scan.advance_interactive(&store).unwrap();
+    assert_eq!(
+        scan.finish(&BlobStore::in_memory()).unwrap().user_messages,
+        1
+    );
+
+    let child = fork(&mut store, &source, SessionForkTarget::ActiveLeaf);
+    append(&mut store, &child);
+    let child = store.get_session(child.id).unwrap();
+    let nested = fork(&mut store, &child, SessionForkTarget::ActiveLeaf);
+
+    let initial = store
+        .begin_session_stats(id)
+        .unwrap()
+        .advance(&store)
+        .unwrap();
+    let copied = store.begin_session_stats(nested.id).unwrap();
+    let cancelled = store
+        .begin_session_stats(id)
+        .unwrap()
+        .advance(&store)
+        .unwrap();
+    drop(cancelled);
+    let cursors = [&source, &nested].map(|chat| {
+        store
+            .session_activity(chat.id, chat.active_branch, None)
+            .unwrap()
+            .1
+    });
+    store
+        .import_legacy(&request(Some(1)), prepare(&new, true), 6)
+        .unwrap();
+    for (chat, before) in [&source, &nested].into_iter().zip(cursors) {
+        let (_, after, recount) = store
+            .session_activity(chat.id, chat.active_branch, Some(before))
+            .unwrap();
+        assert_eq!(before.through, after.through);
+        assert_ne!(before.imports, after.imports);
+        assert!(recount);
+    }
+    append(&mut store, &nested);
+
+    // The 259 entry keys take at least three more pages to release.
+    for (mut scan, expected_users, min_pages) in [(initial, 0, 11), (copied, 1, 26)] {
+        let mut pages = 0;
+        while scan.has_more() {
+            scan = scan.advance(&store).unwrap();
+            pages += 1;
+            assert!(pages < 40);
+        }
+        assert!(pages >= min_pages, "mapping must also yield");
+        assert!(scan.has_sources());
+        let stats = scan.finish(&old).unwrap();
+        assert_eq!(
+            (stats.assistant_messages, stats.user_messages),
+            (258, expected_users)
+        );
+        assert_eq!(stats.usage.output, 774);
+    }
+    let current = store.session_stats(nested.id, &new).unwrap();
+    assert_eq!(
+        (current.assistant_messages, current.user_messages),
+        (258, 2)
+    );
+    assert_eq!(current.usage.output, 774);
+}

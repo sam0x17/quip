@@ -796,6 +796,78 @@ fn double_clear_pauses_the_goal_once_and_exits_only_after_its_receipt() {
 }
 
 #[test]
+fn held_turn_redirects_enter_and_interrupt_before_history_catches_up() {
+    use crate::network::{QueueTarget, Update};
+    use quip_types::GoalStatusKind::{Blocked, Running};
+    for starting in [true, false] {
+        for interrupt in [true, false] {
+            let mut app = goal_chat(Running);
+            let id = app.displayed_goal_id().unwrap();
+            let session_id = app.session.as_ref().unwrap().id;
+            if starting {
+                app.update(Update::GoalStarted(session_id, id));
+            }
+            let (tx, mut rx) = mpsc::channel(2);
+            app.editor.set_text("first").unwrap();
+            assert!(!app.key(plain(KeyCode::Enter), &tx));
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::QueueInput{target:QueueTarget::Goal(target),..}) if target==id)
+            );
+            let mut card = app.goal.clone().unwrap();
+            card.status = Blocked;
+            app.update(Update::GoalCard {
+                session_id,
+                goal: Some(card),
+            });
+            let run = running(&app);
+            app.update(Update::Run(Some(run.clone())));
+            app.update(Update::Accepted);
+            if interrupt {
+                assert!(!app.key(ctrl('c'), &tx));
+                assert!(rx.try_recv().is_err());
+                assert!(!app.key(ctrl('c'), &tx));
+                assert!(matches!(rx.try_recv(),Ok(Action::Pause(lease)) if lease==run.lease()));
+            } else {
+                app.editor.set_text("second").unwrap();
+                assert!(!app.key(plain(KeyCode::Enter), &tx));
+                assert!(
+                    matches!(rx.try_recv(),Ok(Action::QueueInput{target:QueueTarget::Run(lease),..}) if lease==run.lease())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn held_turn_keeps_clear_targeted_before_the_first_full_card() {
+    use crate::{
+        goal::{Action as GoalAction, Change},
+        network::Update,
+    };
+    let mut app = attached();
+    let id = quip_types::GoalId::new();
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::GoalStarted(session_id, id));
+    app.update(Update::GoalCard {
+        session_id,
+        goal: Some(quip_types::GoalCard {
+            id: Some(id),
+            status: quip_types::GoalStatusKind::Blocked,
+            objective: String::new(),
+            blocked_on: None,
+        }),
+    });
+    app.update(Update::Run(Some(running(&app))));
+    app.update(Update::Accepted);
+    let (tx, mut rx) = mpsc::channel(1);
+    app.editor.set_text("/goal clear").unwrap();
+    assert!(!app.key(plain(KeyCode::Enter), &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+        action: GoalAction::Change(Some(target), Change::Cancel), ..
+    }) if target == id));
+}
+
+#[test]
 fn enter_steers_the_active_work_even_between_goal_attempts() {
     use crate::network::QueueTarget;
     use quip_types::GoalStatusKind::{Blocked, Paused, Running, Waiting};

@@ -115,7 +115,7 @@ fn attaches_and_polls_send_what_the_tui_sends() {
         (
             Poll::Idle,
             &[
-                "get_session",
+                "get_session_activity",
                 "get_branch",
                 "get_active_run",
                 "get_mailbox_summary",
@@ -124,7 +124,7 @@ fn attaches_and_polls_send_what_the_tui_sends() {
         (
             Poll::Working,
             &[
-                "get_session",
+                "get_session_activity",
                 "get_branch",
                 "get_active_run",
                 "get_queued_inputs",

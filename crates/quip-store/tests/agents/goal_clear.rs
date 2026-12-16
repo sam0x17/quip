@@ -25,6 +25,7 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         Answered,
         Legacy,
         LegacyMoved,
+        BeforeAssignments,
         Staged,
         StagedMoved,
         Live,
@@ -34,13 +35,20 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         Case::Answered,
         Case::Legacy,
         Case::LegacyMoved,
+        Case::BeforeAssignments,
         Case::Staged,
         Case::StagedMoved,
         Case::Live,
         Case::Expired,
     ] {
-        let legacy = matches!(case, Case::Legacy | Case::LegacyMoved);
-        let moved = matches!(case, Case::LegacyMoved | Case::StagedMoved);
+        let legacy = matches!(
+            case,
+            Case::Legacy | Case::LegacyMoved | Case::BeforeAssignments
+        );
+        let moved = matches!(
+            case,
+            Case::LegacyMoved | Case::StagedMoved | Case::BeforeAssignments
+        );
         let staged = matches!(case, Case::Staged | Case::StagedMoved);
         let answered = legacy || case == Case::Answered;
         let mut f = Fixture::new();
@@ -51,6 +59,15 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
         } else {
             f.spawn(root)
         };
+        if case == Case::BeforeAssignments {
+            // The worktree existed before records had assignment boundaries.
+            let c = rusqlite::Connection::open(&f.path).unwrap();
+            assert_eq!(c.execute(
+                "UPDATE agents SET record=json_remove(record, '$.assignment_event') WHERE id=?1",
+                [child.id.to_string()],
+            ).unwrap(), 1);
+            assert_eq!(f.store.get_agent(child.id).unwrap().assignment_event, 0);
+        }
         let blocked = GoalCheckpoint {
             controller_revision: 1,
             status: GoalStatusKind::Blocked,

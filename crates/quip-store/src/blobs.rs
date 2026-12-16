@@ -217,10 +217,20 @@ impl BlobStore {
     /// Open the verified contents. Disk reads recheck the complete file
     /// before returning. Memory reads share immutable bytes with the store.
     pub fn open_reader(&self, reference: &BlobRef) -> Result<BlobReader> {
+        self.open_reader_with_cancel(reference, &mut || false)
+    }
+
+    /// Check before opening the source and between digest verification reads.
+    pub(super) fn open_reader_with_cancel(
+        &self,
+        reference: &BlobRef,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<BlobReader> {
+        check_cancelled(cancelled)?;
         validate_reference(reference)?;
         let reader = match &self.backend {
             Backend::Directory(directory, _) => {
-                Reader::File(Self::verified_file(directory, reference, &mut || false)?)
+                Reader::File(Self::verified_file(directory, reference, cancelled)?)
             }
             Backend::Memory(memory) => Reader::Memory(Cursor::new(memory.get(reference)?)),
         };
@@ -411,9 +421,9 @@ fn validate_reference(reference: &BlobRef) -> Result<()> {
     validate_media_type(&reference.media_type)
 }
 
-fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<()> {
+pub(super) fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<()> {
     if cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "blob write cancelled").into());
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "blob operation cancelled").into());
     }
     Ok(())
 }

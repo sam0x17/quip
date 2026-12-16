@@ -311,6 +311,14 @@ pub struct SessionCard {
     pub mail: Option<MailBadges>,
 }
 
+/// A position in one chat's append-only history and import mapping.
+/// Reuse only with the same chat and branch. Treat both values as opaque.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageCursor {
+    pub through: u64,
+    pub imports: u64,
+}
+
 /// Counts each recorded message in the session once, across every branch.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionStats {
@@ -621,6 +629,13 @@ pub enum ClientAction {
         session_id: SessionId,
         provider: ExternalProviderId,
     },
+    /// Like GetSession, with a cheap check for changes invisible in
+    /// the current branch. No event bodies or other branch contents.
+    GetSessionActivity {
+        session_id: SessionId,
+        branch_id: BranchId,
+        after: Option<UsageCursor>,
+    },
     GetSessionStats {
         session_id: SessionId,
     },
@@ -640,6 +655,14 @@ pub enum ClientAction {
     Execute(Box<CommandRequest>),
     /// Runtime accepts exactly BeginTurn and schedules only a newly applied run.
     StartTurn(Box<CommandRequest>),
+    /// An ordinary prompt after a refused attempt to steer this exact
+    /// goal. The target is an admission check. Replays of a committed
+    /// prompt return the existing receipt without testing the goal again.
+    /// A daemon without the guard must refuse the whole request.
+    StartHeldTurn {
+        target: GoalTarget,
+        request: Box<CommandRequest>,
+    },
     /// Runtime accepts exactly ResumeRun and schedules its fresh executor epoch.
     ResumeTurn(Box<CommandRequest>),
     /// Runtime accepts exactly RequestRunPause, then signals cancellation.
@@ -1048,6 +1071,13 @@ pub enum ServerResult {
         received: usize,
     },
     StoredBlob(BlobRef),
+    /// Recount if a branch other than the requested one changed, the
+    /// source mapping changed or the intervening page was too large.
+    SessionActivity {
+        session: Session,
+        cursor: UsageCursor,
+        recount: bool,
+    },
     Session(Session),
     Branch(Branch),
     Run(Run),
@@ -1252,6 +1282,14 @@ pub struct ContextMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ErrorDetail {
+    /// Enter raced a goal going on hold. No input was queued. A new
+    /// ordinary prompt can use these revisions with StartHeldTurn.
+    GoalOnHold {
+        status: GoalStatusKind,
+        target: GoalTarget,
+        context_revision: Revision,
+        stopped_goal: Option<RunLease>,
+    },
     /// The write could not be persisted. Free space before retrying.
     StorageFull { area: StorageArea },
     /// The directory the chat would run in does not exist: its override when

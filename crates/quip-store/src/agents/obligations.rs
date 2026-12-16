@@ -537,11 +537,34 @@ impl FinalReply {
     }
 }
 
-/// Send `reply` as the answer to the one question `session` owes an asker
-/// that waits for it, when the segment read that question or a notice about
-/// it and sent its asker nothing. Local models often answer in prose; this
-/// keeps the asker from waiting forever. The answer's ID derives from the
-/// final response, so a retry sends nothing twice.
+/// A parent can request a reply from a completed child without waiting.
+/// Match only the exact question that started this one-turn answer. The
+/// ordinary question rules still exclude an earlier assignment, a reply
+/// the parent read another way and a timed-out wait.
+fn requested_reply(c: &Connection, run: RunId, question: MailId) -> Result<bool> {
+    Ok(c.query_row(
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM agent_turns t
+             JOIN agents child ON child.id = t.session_id
+             JOIN mail q ON q.recipient = child.id AND q.sender = child.parent_id
+             JOIN agent_mail qa ON qa.id = q.id
+             WHERE t.run_id = ?1 AND t.kind = 'answer' AND t.settled = 0
+               AND child.state = 'complete'
+               AND json_extract(t.cause, '$.kind') = 'mailbox'
+               AND json_extract(t.cause, '$.mail') = q.id AND q.id = ?2
+               AND ",
+            awaited!(),
+            ")"
+        ),
+        params![run.to_string(), question.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Send `reply` to one waiting asker or to a parent that explicitly
+/// requested this reply. The segment must have read the question or a
+/// notice about it and sent the asker nothing. The answer's ID derives
+/// from the final response, so a retry sends nothing twice.
 pub(super) fn capture(
     c: &Connection,
     limits: &MailLimits,
@@ -554,13 +577,22 @@ pub(super) fn capture(
     if !schema_available(c)? || text.is_empty() {
         return Ok(None);
     }
-    let owed = owed_questions(c, session, NOTICE_QUESTIONS)?
-        .into_iter()
-        .filter(|question| question.waiting)
-        .collect::<Vec<_>>();
+    let mut owed = owed_questions(c, session, NOTICE_QUESTIONS)?;
+    // Preserve the single waiting asker's precedence. Without a wait,
+    // only an unambiguous parent follow-up can receive this prose.
+    if owed.len() != 1 {
+        owed.retain(|question| question.waiting);
+    }
     let [question] = owed.as_slice() else {
         return Ok(None);
     };
+    if !question.waiting
+        && (reply.read != [question.id]
+            || !reply.sends.is_empty()
+            || !requested_reply(c, run, question.id)?)
+    {
+        return Ok(None);
+    }
     let asker = question.asker;
     let read = reply.read.contains(&question.id)
         || reply.read.iter().try_fold(false, |found, id| {

@@ -1110,6 +1110,69 @@ fn a_final_reply_answers_the_one_waited_question_once() {
     );
 }
 
+/// Without an answer wait, never guess which question or message a
+/// completed child's prose concerned.
+#[test]
+fn a_follow_up_without_a_wait_needs_one_clear_request() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let child = fixture.spawn(root);
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&child, AgentState::Complete),
+        )
+        .unwrap();
+    let parent = AgentActor::Session {
+        id: root,
+        lease: fixture.run(root, fixture.branch),
+    };
+    let follow = |fixture: &mut Fixture| {
+        let AgentCommand::SendMail(mail) =
+            send(root, child.id, MailKind::Question, None, "Which file?").command
+        else {
+            unreachable!()
+        };
+        let request = AgentRequest {
+            id: CommandId::new(),
+            command: AgentCommand::FollowUp {
+                id: child.id,
+                mail: Some(mail),
+            },
+        };
+        accepted(fixture.operation(parent, &request).unwrap()).item
+    };
+    let question = follow(&mut fixture);
+    let claim = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 10)
+        .unwrap()
+        .unwrap();
+    assert!(claim.answer.is_some());
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        claim.run.lease(),
+        question.sequence,
+    );
+    let mut reply = quip_store::FinalReply::new(NodeId::new(), "The parser.".into());
+    let capture = |fixture: &mut Fixture, reply: &quip_store::FinalReply| {
+        fixture
+            .store
+            .capture_reply(claim.run.id, reply, &fixture.policy, 12)
+            .unwrap()
+    };
+    reply.read = vec![question.mail.id, MailId::new()];
+    assert_eq!(capture(&mut fixture, &reply), None);
+    reply.read.truncate(1);
+    reply.sends.push(serde_json::json!({"recipient": root}));
+    assert_eq!(capture(&mut fixture, &reply), None);
+    reply.sends.clear();
+    follow(&mut fixture);
+    assert_eq!(capture(&mut fixture, &reply), None);
+}
+
 /// A final response longer than one message carries, or one the runtime
 /// read only in part, is sent cut, with a note that says where and how to
 /// get the rest.

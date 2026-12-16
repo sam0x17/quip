@@ -514,6 +514,40 @@ async fn finished_child_answers_and_keeps_its_result_byte_identical() {
     daemon.stop().await;
 }
 
+/// The parent explicitly asks for one answer, then ends its turn without
+/// registering a wait. A prose-only response still reaches it once.
+#[tokio::test]
+async fn a_parent_gets_a_completed_childs_prose_without_registering_a_wait() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let follow = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
+    let ((parent, _), (mut answer, body)) = parent_and_child(&listener).await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let question = newest_mail(&mut client, child.id).await.item.mail.id;
+    acknowledge(&mut client, parent, &run).await;
+    say(&mut answer, ANSWER).await;
+
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    assert_captured(&mut client, (root.id, child.id), question).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    let after = agent(&mut client, child.id).await;
+    assert_eq!(after.state, AgentState::Complete);
+    assert_eq!(after.result, child.result);
+    quiet(&listener).await;
+    daemon.stop().await;
+}
+
 /// The tools an answer run's framing names when it may only use mail.
 const MAIL_ONLY_TOOLS: &str =
     "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read";

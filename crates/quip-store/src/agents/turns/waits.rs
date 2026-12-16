@@ -317,14 +317,10 @@ fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
         AgentState::Cancelled => "cancelled",
         _ => return Ok(false),
     };
-    // A worktree move may advance the agent revision after the report.
-    // Only the system sends terminal notices, once per assignment. For
-    // old records without a boundary require the exact current notice.
-    let notice = notices::derived_id(
-        child.id,
-        wait.session,
-        &format!("{event}:{}", child.revision),
-    );
+    // A worktree move advances the revision without sending a notice.
+    // Only the system sends terminal notices, once per assignment. Even
+    // for a child created before assignment events (zero), every redirect
+    // since system notices were introduced advances this boundary.
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM mail m
              JOIN mailbox_cursors b ON b.session_id = m.recipient
@@ -332,13 +328,12 @@ fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
          WHERE m.sender = ?1 AND m.recipient = ?2 AND m.sequence <= b.read
            AND json_extract(a.record, '$.origin') = 'system'
            AND json_extract(a.record, '$.event.kind') = ?3
-           AND ((?4 > 0 AND a.first_event > ?4) OR (?4 = 0 AND m.id = ?5)))",
+           AND a.first_event > ?4)",
         params![
             child.id.to_string(),
             wait.session.to_string(),
             event,
             sql_integer(child.assignment_event)?,
-            notice.to_string(),
         ],
         |row| row.get(0),
     )?)

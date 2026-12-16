@@ -12,7 +12,7 @@ pub(super) const WAITING: &str = "Waiting for the previous turn to stop. Your pr
 pub(super) fn replaces(pending: &Pending) -> bool {
     matches!(
         &pending.action,
-        ClientAction::StartTurn(request)
+        ClientAction::StartTurn(request) | ClientAction::StartHeldTurn { request, .. }
             if matches!(request.command, Command::BeginTurn { supersede: Some(_), .. })
     )
 }

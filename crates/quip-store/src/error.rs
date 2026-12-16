@@ -6,6 +6,13 @@ pub enum StoreError {
     NotFound { kind: &'static str, id: String },
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("the goal is on hold. Send your message again to start an ordinary chat turn")]
+    GoalOnHold {
+        status: quip_types::GoalStatusKind,
+        target: quip_types::GoalTarget,
+        context_revision: quip_types::Revision,
+        stopped_goal: Option<quip_types::RunLease>,
+    },
     #[error("invalid operation: {0}")]
     Invalid(String),
     #[error("busy: {0}")]
@@ -50,7 +57,7 @@ impl StoreError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::NotFound { .. } => ErrorCode::NotFound,
-            Self::Conflict(_) => ErrorCode::Conflict,
+            Self::Conflict(_) | Self::GoalOnHold { .. } => ErrorCode::Conflict,
             Self::Invalid(_) | Self::ForeignDatabase => ErrorCode::InvalidRequest,
             Self::Busy(_) => ErrorCode::Busy,
             Self::UnsupportedSchema { .. } => ErrorCode::VersionMismatch,

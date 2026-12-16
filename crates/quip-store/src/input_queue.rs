@@ -263,7 +263,7 @@ pub(super) fn enqueue_goal(
     now: TimestampMs,
 ) -> Result<CommandResult> {
     let session = commands::writable_session(c, session_id)?;
-    commands::own_branch(c, session_id, branch_id)?;
+    let branch = commands::own_branch(c, session_id, branch_id)?;
     if session.parent_id.is_some() {
         return Err(StoreError::Invalid(
             "only queue input for a goal in a root chat".into(),
@@ -273,16 +273,28 @@ pub(super) fn enqueue_goal(
         session.active_branch == branch_id
             && goal.id == goal_id
             && !goal.checkpoint.status.is_terminal()
-            && (input.kind == QueuedInputKind::FollowUp
-                || matches!(
-                    goal.checkpoint.status,
-                    GoalStatusKind::Running | GoalStatusKind::Waiting
-                ))
     }) else {
         return Err(StoreError::Conflict(
             "the goal or branch changed before the input was queued".into(),
         ));
     };
+    if input.kind == QueuedInputKind::Steering
+        && matches!(
+            goal.checkpoint.status,
+            GoalStatusKind::Blocked | GoalStatusKind::Paused
+        )
+    {
+        let stopped_goal = held_lease(c, &goal, branch_id)?;
+        return Err(StoreError::GoalOnHold {
+            status: goal.checkpoint.status,
+            target: GoalTarget {
+                id: goal_id,
+                revision: goal.revision,
+            },
+            context_revision: branch.context_revision,
+            stopped_goal,
+        });
+    }
     // Completion and final delivery share a transaction. If that boundary
     // won, this attempt might be the last. Keep the new message editable.
     if let Some(attempt) = goal.checkpoint.attempt
@@ -293,6 +305,77 @@ pub(super) fn enqueue_goal(
         ));
     }
     insert(c, steps, session_id, branch_id, Some(goal_id), input, now)
+}
+
+// Only the settled goal's own stopped turn can yield. Keep ordinary
+// turns, answer runs and already queued steering under their own controls.
+fn held_lease(c: &Connection, goal: &GoalRecord, branch: BranchId) -> Result<Option<RunLease>> {
+    if goal.checkpoint.attempt.is_some()
+        || (enabled(c)?
+            && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE branch_id = ?1 AND priority = 0)",
+                [branch.to_string()],
+                |row| row.get::<_, bool>(0),
+            )?)
+    {
+        return Err(StoreError::Conflict(
+            "The turn or its queue changed. Review the chat and send your message again.".into(),
+        ));
+    }
+    let Some(run) = commands::live_run(c, goal.session_id)? else {
+        return Ok(None);
+    };
+    if run.branch_id != branch
+        || !matches!(
+            run.state,
+            RunState::Paused | RunState::Interrupted | RunState::Blocked
+        )
+        || agents::answer_record(c, run.id)?.is_some()
+        || supersede::goal_run(c, run.id)? != Some(goal.id.to_string())
+    {
+        return Err(StoreError::Conflict(
+            "The current turn changed. Check the chat and send your message again.".into(),
+        ));
+    }
+    Ok(Some(run.lease()))
+}
+
+/// Recheck the refusal's goal in the same transaction that appends the
+/// prompt. BeginTurn checks the active branch and its context revision.
+pub(super) fn check_held_turn(c: &Connection, target: GoalTarget, command: &Command) -> Result<()> {
+    let Command::BeginTurn {
+        session_id,
+        branch_id,
+        supersede,
+        from_queue: None,
+        ..
+    } = command
+    else {
+        return Err(StoreError::Invalid("expected a new chat turn".into()));
+    };
+    let goal = goals::active(c, *session_id)?
+        .filter(|goal| {
+            goal.id == target.id
+                && goal.revision == target.revision
+                && matches!(
+                    goal.checkpoint.status,
+                    GoalStatusKind::Blocked | GoalStatusKind::Paused
+                )
+        })
+        .ok_or_else(|| {
+            StoreError::Conflict(
+                "The goal changed. Review the chat and send your message again.".into(),
+            )
+        })?;
+    if session(c, *session_id)?.parent_id.is_some() {
+        return Err(StoreError::Invalid("expected a root chat".into()));
+    }
+    if held_lease(c, &goal, *branch_id)? != *supersede {
+        return Err(StoreError::Conflict(
+            "The stopped goal turn changed. Review your message before sending.".into(),
+        ));
+    }
+    Ok(())
 }
 
 // Keep goal provenance for older readers. Steering belongs to the branch
