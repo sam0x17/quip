@@ -2799,6 +2799,14 @@ impl Worker {
                         ..
                     }
                 ) {
+                    // A definitive first-save refusal leaves the original draft
+                    // open for another command, including a move.
+                    if let ClientAction::Execute(request) = &pending.action
+                        && let Command::CreateSession { id, .. } = request.command
+                        && self.fresh.target == Some(id)
+                    {
+                        self.fresh.target = None;
+                    }
                     EnvironmentStore::discard_refused_creation(
                         &self.paths.state,
                         &pending.action,
@@ -3302,6 +3310,12 @@ impl Worker {
     }
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
+        // Keep the full bind and setup future out of each command and retry frame.
+        let result = Box::pin(self.bind_chat(id)).await;
+        self.finish_switch(result).await
+    }
+
+    async fn bind_chat(&mut self, id: SessionId) -> Result<(), TuiError> {
         if self.anonymous.is_some_and(|owner| owner != id) {
             return Err(TuiError::Message(
                 "Anonymous chats cannot change bindings.".into(),
@@ -3325,7 +3339,11 @@ impl Worker {
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
         let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
-                drop(owner);
+                if self.fresh.target == Some(id)
+                    && let Some(draft) = self.fresh.id
+                {
+                    self.retain_draft(draft, owner, None);
+                }
                 (session, ephemeral)
             }
             Ok(_) => {
@@ -3389,13 +3407,38 @@ impl Worker {
         };
         // `--approve` and `--no-approve` apply once to each chat the client
         // opens, before its trust is read.
+        if let Some(approval) = self
+            .fresh
+            .approval
+            .take()
+            .filter(|approval| approval.session_id == id)
+        {
+            self.apply_draft_approval(approval).await?;
+        }
         let setup_error = match self.trust.approve_for(id) {
             Some(trusted) => {
                 let applied = self.apply_trust_flags(id, trusted).await;
-                if applied.is_ok() {
+                if !trusted && self.fresh.previous.is_some() {
+                    applied.map_err(|_|TuiError::Message("Could not keep project resources disabled. Check project trust and try again.".into()))?;
+                    let view = self.read_trust(id).await?;
+                    if view.folder.trusted
+                        || view.resources.iter().any(|resource| resource.admitted)
+                        || view.child_of.is_some()
+                        || view.store_problem.is_some()
+                    {
+                        return Err(TuiError::Message(
+                            "Could not confirm that project resources are disabled. Try again."
+                                .into(),
+                        ));
+                    }
                     self.trust.flags_applied(id);
+                    None
+                } else {
+                    if applied.is_ok() {
+                        self.trust.flags_applied(id);
+                    }
+                    applied.err()
                 }
-                applied.err()
             }
             None => None,
         };
@@ -3428,10 +3471,12 @@ impl Worker {
             setup_error,
         } = held;
         let id = session.id;
-        self.leave_extension_command(Some(id));
-        self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
+        let unfinished = self.active_run(id).await?;
+        self.fresh.previous = None;
+        self.leave_extension_command(Some(id));
+        self.leave_mcp(Some(id));
         self.attached = Some(session.clone());
         self.branch = Some(branch.clone());
         self.shell = None;
@@ -3441,7 +3486,8 @@ impl Worker {
         self.mailbox = None;
         self.preview = None;
         self.viewing_older = false;
-        let unfinished = self.refresh_runs().await?;
+        self.show_run(unfinished.as_ref(), session.active_branch)
+            .await;
         let summaries = self.summaries_for(id, &nodes).await;
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
@@ -3613,11 +3659,15 @@ impl Worker {
         let id = session.id;
         let branch_id = session.active_branch;
         let run = self.active_run(id).await?;
-        if run.as_ref().is_some_and(|run| run.branch_id != branch_id) {
+        self.show_run(run.as_ref(), branch_id).await;
+        Ok(run)
+    }
+
+    async fn show_run(&mut self, run: Option<&Run>, branch_id: BranchId) {
+        if run.is_some_and(|run| run.branch_id != branch_id) {
             self.emit(Update::Status(OTHER_BRANCH_RUN.into())).await;
         }
-        self.run = run.clone().filter(|run| run.branch_id == branch_id);
-        Ok(run)
+        self.run = run.filter(|run| run.branch_id == branch_id).cloned();
     }
 
     /// Refresh the run and collect any final notices before publishing

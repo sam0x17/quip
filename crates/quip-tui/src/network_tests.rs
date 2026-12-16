@@ -545,6 +545,7 @@ async fn a_refused_resume_keeps_the_idle_draft_and_saves_its_model_once() {
                 ClientAction::GetSession { session_id } if session_id == id
             ));
             reply(&mut owner, &read, ServerResult::Session(draft.clone())).await;
+            answer_trust(&mut owner, id).await;
             // The successful switch releases the old journal.
             assert_eq!(owner.read_line(&mut String::new()).await.unwrap(), 0);
         };
@@ -9737,6 +9738,9 @@ mod latest_tests;
 #[derive(Default)]
 struct DirectoryDaemon {
     waiting_trust: Option<ProjectTrustView>,
+    // Simulate an always-trusted folder with a per-chat refusal.
+    trust_by_default: bool,
+    disconnect: Option<fn(&ClientAction) -> bool>,
     chats: Vec<(Session, Branch)>,
     ephemeral: Vec<SessionId>,
     refusals: VecDeque<ProtocolError>,
@@ -9852,6 +9856,31 @@ impl DirectoryDaemon {
                     .flatten()
                     .collect(),
             )),
+            ClientAction::SetProjectTrust(update) if self.trust_by_default => {
+                assert_eq!(update.choice, ProjectTrustChoice::UntrustSession);
+                let ServerResult::ProjectTrust(mut view) = quiet_trust(update.session_id) else {
+                    unreachable!()
+                };
+                view.policy = DefaultProjectTrust::Always;
+                view.effective_trusted = false;
+                view.folder.trusted = false;
+                view.session_grant = Some(false);
+                self.waiting_trust = Some(*view.clone());
+                Ok(ServerResult::ProjectTrust(view))
+            }
+            ClientAction::GetProjectTrust { session_id }
+                if self.trust_by_default
+                    && self
+                        .waiting_trust
+                        .as_ref()
+                        .is_none_or(|v| v.session_id != *session_id) =>
+            {
+                let ServerResult::ProjectTrust(mut view) = quiet_trust(*session_id) else {
+                    unreachable!()
+                };
+                view.policy = DefaultProjectTrust::Always;
+                Ok(ServerResult::ProjectTrust(view))
+            }
             ClientAction::GetProjectTrust { session_id } => self
                 .waiting_trust
                 .as_ref()
@@ -10173,6 +10202,13 @@ fn serve_directory(
                     let _ = seen.send(request.action.clone());
                     let (result, hang_up) = {
                         let mut daemon = daemon.lock().unwrap();
+                        if daemon
+                            .disconnect
+                            .is_some_and(|matches| matches(&request.action))
+                        {
+                            daemon.disconnect = None;
+                            return;
+                        }
                         let result = daemon.answer(&request.action);
                         let command = matches!(
                             request.action,
@@ -12566,6 +12602,23 @@ async fn ssh_reconnect_binds_the_same_chat_and_preserves_uploads_and_receipts() 
 }
 
 #[tokio::test]
+async fn a_stale_private_refresh_cannot_capture_a_snapshot() {
+    let (_directory, paths, _listener) = fixture();
+    let mut worker = worker(paths);
+    let (updates, mut received) = mpsc::channel(8);
+    worker.updates = updates;
+    let (chat, _) = session();
+    worker.private_scope = Some(chat.id);
+    worker.attached = Some(chat.clone());
+    for id in [chat.id, SessionId::new()] {
+        worker.handle(Action::RefreshEnvironment(id)).await.unwrap();
+        assert!(matches!(received.try_recv(), Ok(Update::Error { .. })));
+    }
+    assert!(!worker.paths.state.join("environments").exists());
+    assert!(worker.client.is_none());
+}
+
+#[tokio::test]
 async fn ssh_rejects_local_environment_capture() {
     let (_directory, mut paths, _listener) = fixture();
     paths.remote = true;
@@ -12660,22 +12713,24 @@ fn fresh_only_defers_a_blank_local_launch_without_an_explicit_identity() {
     ] {
         assert!(fresh::State::launch(&other, &setup, false).id.is_none());
     }
-    for explicit in [
-        PreparedSetup {
-            initial_id: Some(SessionId::new()),
-            ..Default::default()
-        },
-        PreparedSetup {
-            name: Some("named".into()),
-            ..Default::default()
-        },
-    ] {
-        assert!(
-            fresh::State::launch(&mode(false, None), &explicit, false)
-                .id
-                .is_none()
-        );
-    }
+    let named = PreparedSetup {
+        name: Some("named".into()),
+        ..Default::default()
+    };
+    assert!(
+        fresh::State::launch(&mode(false, None), &named, false)
+            .id
+            .is_some()
+    );
+    let reserved = PreparedSetup {
+        initial_id: Some(SessionId::new()),
+        ..named
+    };
+    assert!(
+        fresh::State::launch(&mode(false, None), &reserved, false)
+            .id
+            .is_none()
+    );
     assert!(
         fresh::State::launch(&mode(false, None), &setup, true)
             .id
@@ -12690,11 +12745,12 @@ async fn fresh_launch_opens_in_memory_and_first_save_uses_a_different_connection
         let mode=LaunchMode::New{ephemeral:false,cwd:"/".into(),initial_prompt:None};
         let (_actions,receiver)=mpsc::channel(4);
         let (updates,_rx)=mpsc::channel(8);
-        let client=tokio::spawn(work(paths.clone(),Launch{mode,setup:Default::default(),warnings:Vec::new()},receiver,updates));
+        let client=tokio::spawn(work(paths.clone(),Launch{mode,setup:PreparedSetup{name:Some("Initial name".into()),..Default::default()},warnings:Vec::new()},receiver,updates));
         let mut stream=BufReader::new(listener.accept().await.unwrap().0);
         let open=read_request(&mut stream).await;
         let ClientAction::OpenEphemeral{request,..}=open.action else {panic!("expected an in-memory launch")};
-        let Command::CreateSession{id,environment:None,..}=request.command else {panic!("expected no environment file")};
+        let Command::CreateSession{id,environment:None,name,..}=request.command else {panic!("expected no environment file")};
+        assert_eq!(name,"Initial name");
         client.abort();
         let _=client.await;
         let mut app=worker(paths);
@@ -12708,10 +12764,11 @@ async fn fresh_launch_opens_in_memory_and_first_save_uses_a_different_connection
         app.attached=Some(preview);
         app.branch=Some(branch);
         app.client=Some(connect(&app.paths).await.unwrap());
-        let _original=listener.accept().await.unwrap();
+        let mut original=BufReader::new(listener.accept().await.unwrap().0);
         let target=SessionId::new();
         let save=app.handle(Action::SaveFirst{draft:id,target});
         let read=async {
+            answer_trust(&mut original,id).await;
             let mut durable=BufReader::new(listener.accept().await.unwrap().0);
             let save=read_request(&mut durable).await;
             assert!(matches!(save.action,ClientAction::Execute(command)
@@ -12993,4 +13050,417 @@ async fn new_replaces_a_blank_draft_in_memory_and_forgets_its_model_changes() {
     tokio::time::timeout(Duration::from_secs(5), run)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn moving_a_draft_checks_paths_replays_models_and_keeps_the_original_on_refusal() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon.clone());
+    let source = dir.path().join("source");
+    let target = dir.path().join("new path");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    app.handle(Action::New {
+        cwd: source,
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    let chat = app.attached.as_ref().unwrap().clone();
+    let opener = app.opened.unwrap();
+    let context = ChatModelChange::Context(Some(262_144));
+    app.fresh.changes.push(context.clone());
+    app.handle(move_action(&chat, alias)).await.unwrap();
+    assert!(app.blank_draft(chat.id));
+    assert_eq!(app.opened, Some(opener));
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::MoveUnchanged(_)))
+    );
+    let mut stale = chat.clone();
+    stale.metadata_revision += 1;
+    for act in [
+        move_action(&chat, file),
+        move_action(&chat, dir.path().join("missing")),
+        move_action(&stale, target.clone()),
+    ] {
+        app.handle(act).await.unwrap();
+        assert!(drain(&mut rx).iter().any(
+            |u| matches!(u, Update::Error{draft:Some(draft),..} if draft=="/move my project")
+        ));
+    }
+    assert!(!drain_seen(&mut seen).iter().any(|a| matches!(
+        a,
+        ClientAction::OpenEphemeral { .. } | ClientAction::Execute(_)
+    )));
+    daemon.lock().unwrap().models_refusal = Some(ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "model unavailable",
+    ));
+    app.handle(move_action(&chat, target.clone()))
+        .await
+        .unwrap();
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::Error{draft:Some(draft),..} if draft=="/move my project"))
+    );
+    assert_eq!(app.opened, Some(opener));
+    assert_eq!(app.session(chat.id).await.unwrap().id, chat.id);
+    assert_eq!(app.fresh.id, Some(chat.id));
+    app.trust = trust::State::new(Some(true));
+    app.attached.as_mut().unwrap().name = "Keep my title".into();
+    app.handle(move_action(&chat, target.clone()))
+        .await
+        .unwrap();
+    let (id, creation) = app.opened.unwrap();
+    assert_ne!(id, chat.id);
+    assert_ne!(creation, opener.1);
+    assert_eq!(app.fresh.id, Some(id));
+    assert_eq!(app.private_scope, Some(id));
+    assert!(app.fresh.previous.is_none());
+    let shown = app.attached.as_ref().unwrap();
+    assert_eq!(shown.name, "Keep my title");
+    assert_eq!(shown.cwd, canonical(&target));
+    assert!(shown.environment.is_none());
+    assert_eq!(
+        daemon.lock().unwrap().model_changes,
+        vec![(id, context.clone())]
+    );
+    assert_eq!(app.fresh.changes, vec![context]);
+    let updates = drain(&mut rx);
+    assert!(
+        updates
+            .iter()
+            .any(|u| matches!(u,Update::Fresh{id:owner,..} if *owner==id))
+    );
+    assert!(
+        refreshed_status(&updates)
+            .unwrap()
+            .contains(&canonical(&target))
+    );
+    let sent = drain_seen(&mut seen);
+    assert_eq!(
+        sent.iter()
+            .filter(|a| matches!(a,ClientAction::GetProjectTrust{session_id} if *session_id==id))
+            .count(),
+        1
+    );
+    assert!(!sent.iter().any(|a| matches!(
+        a,
+        ClientAction::Execute(_) | ClientAction::SetProjectTrust(_)
+    )));
+    assert!(!app.paths.state.join("environments").exists());
+
+    let ServerResult::ProjectTrust(mut view) = quiet_trust(id) else {
+        unreachable!()
+    };
+    view.root = canonical(&target);
+    view.session_grant = Some(false);
+    view.effective_trusted = false;
+    daemon.lock().unwrap().waiting_trust = Some(*view);
+    let saved = SessionId::new();
+    let result = app
+        .handle(Action::SaveFirst {
+            draft: id,
+            target: saved,
+        })
+        .await;
+    result.unwrap();
+    assert_eq!(app.attached.as_ref().unwrap().id, id);
+    assert_eq!(app.opened, Some((id, creation)));
+    let sent = drain_seen(&mut seen);
+    assert!(sent.iter().any(|a|matches!(a,ClientAction::Execute(request) if matches!(&request.command,Command::CreateSession{id,cwd,name,environment:Some(_),..} if *id==saved && name=="Keep my title" && *cwd==canonical(&target)))));
+    // The mock does not provide trust for the saved ID. Refuse the first
+    // send rather than letting the destination inherit the launch approval.
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::FirstReady(_)))
+    );
+}
+
+#[test]
+fn moved_drafts_never_extend_launch_approval_to_another_folder() {
+    for approval in [None, Some(true), Some(false)] {
+        let mut state = trust::State::new(approval);
+        let preview = SessionId::new();
+        let saved = SessionId::new();
+        state.moved_draft(preview, false);
+        assert_eq!(
+            state.approve_for(preview),
+            approval.filter(|trusted| !*trusted)
+        );
+        state.moved_draft(saved, true);
+        assert_eq!(state.approve_for(saved), Some(false));
+        assert_eq!(state.approve_for(SessionId::new()), approval);
+        state.flags_applied(saved);
+        assert_eq!(state.approve_for(saved), None);
+    }
+}
+
+#[tokio::test]
+async fn a_moved_named_draft_keeps_the_last_accepted_name_tools_and_destination_refusal() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    app.chat_flags.setup.tools = Some(no_tools());
+    let daemon = SharedDaemon::default();
+    daemon.lock().unwrap().trust_by_default = true;
+    let mut seen = serve_directory(listener, daemon.clone());
+    let original = dir.path().join("source");
+    std::fs::create_dir(&original).unwrap();
+    app.handle(Action::New {
+        cwd: original,
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    drain(&mut rx);
+    app.trust = trust::State::new(Some(true));
+    for name in ["First", "Last", "Refused"] {
+        if name == "Refused" {
+            daemon
+                .lock()
+                .unwrap()
+                .refusals
+                .push_back(ProtocolError::new(
+                    ErrorCode::InvalidRequest,
+                    "invalid name",
+                ));
+        }
+        app.handle(Action::Rename {
+            session: app.attached.clone().unwrap(),
+            name: name.into(),
+            ephemeral: true,
+        })
+        .await
+        .unwrap();
+        drain(&mut rx);
+    }
+    let original = app.attached.clone().unwrap();
+    assert_eq!(original.name, "Last");
+    let refused = SessionId::new();
+    daemon
+        .lock()
+        .unwrap()
+        .refusals
+        .push_back(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            "refused creation",
+        ));
+    app.handle(Action::SaveFirst {
+        draft: original.id,
+        target: refused,
+    })
+    .await
+    .unwrap();
+    assert_eq!(app.fresh.target, None);
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    app.handle(move_action(&original, dir.path().to_owned()))
+        .await
+        .unwrap();
+    let moved = app.attached.clone().unwrap();
+    assert_ne!(moved.id, original.id);
+    assert_eq!(moved.name, "Last");
+    let ServerResult::ProjectTrust(mut view) = quiet_trust(moved.id) else {
+        unreachable!()
+    };
+    view.policy = DefaultProjectTrust::Always;
+    view.session_grant = Some(false);
+    view.effective_trusted = false;
+    daemon.lock().unwrap().waiting_trust = Some(*view);
+    let saved = SessionId::new();
+    app.handle(Action::SaveFirst {
+        draft: moved.id,
+        target: saved,
+    })
+    .await
+    .unwrap();
+    let sent = drain_seen(&mut seen);
+    assert!(sent.iter().any(|a|matches!(a,ClientAction::SetProjectTrust(update) if update.session_id==saved && update.choice==ProjectTrustChoice::UntrustSession)));
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::FirstReady(id) if *id==saved))
+    );
+    let shown = app.attached.as_ref().unwrap();
+    assert_eq!(shown.cwd, canonical(dir.path()));
+    assert_eq!(shown.name, "Last");
+    let daemon = daemon.lock().unwrap();
+    for id in [original.id, moved.id, saved] {
+        assert!(daemon.tools.contains(&(id, no_tools())));
+    }
+    assert_eq!(
+        daemon
+            .chats
+            .iter()
+            .filter(|(s, _)| s.environment.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        daemon.waiting_trust.as_ref().unwrap().session_grant,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn a_lost_draft_move_binding_keeps_the_original_opener_and_restores_the_command() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon.clone());
+    let folder = dir.path().join("source");
+    std::fs::create_dir(&folder).unwrap();
+    app.handle(Action::New {
+        cwd: folder,
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    let original = app.attached.clone().unwrap();
+    let opener = app.opened;
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    daemon.lock().unwrap().disconnect = Some(|a| matches!(a, ClientAction::BindSession { .. }));
+    app.handle(move_action(&original, dir.path().to_owned()))
+        .await
+        .unwrap();
+    assert!(daemon.lock().unwrap().disconnect.is_none());
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u,Update::Error{draft:Some(text),..} if text=="/move my project"))
+    );
+    assert_eq!(app.opened, opener);
+    assert_eq!(app.private_scope, Some(original.id));
+    assert_eq!(app.attached.as_ref(), Some(&original));
+    assert!(app.blank_draft(original.id));
+    assert!(app.pending_attach.is_none() && app.fresh.previous.is_none());
+    assert_eq!(app.session(original.id).await.unwrap(), original);
+    assert!(
+        !drain_seen(&mut seen)
+            .iter()
+            .any(|a| matches!(a, ClientAction::Execute(_)))
+    );
+}
+
+#[tokio::test]
+async fn preflight_loss_returns_a_draft_before_capturing_a_snapshot() {
+    let (dir, paths, listener) = fixture();
+    let mut app = worker(paths);
+    let (updates, mut rx) = mpsc::channel(128);
+    app.updates = updates;
+    let daemon = SharedDaemon::default();
+    let mut seen = serve_directory(listener, daemon.clone());
+    app.handle(Action::New {
+        cwd: dir.path().to_owned(),
+        prompt: None,
+    })
+    .await
+    .unwrap();
+    let id = app.fresh.id.unwrap();
+    drain(&mut rx);
+    drain_seen(&mut seen);
+    daemon.lock().unwrap().disconnect = Some(|a| matches!(a, ClientAction::GetProjectTrust { .. }));
+    app.handle(Action::SaveFirst {
+        draft: id,
+        target: SessionId::new(),
+    })
+    .await
+    .unwrap();
+    assert!(daemon.lock().unwrap().disconnect.is_none());
+    assert!(app.fresh.target.is_none() && app.pending.is_none());
+    assert!(
+        drain(&mut rx)
+            .iter()
+            .any(|u| matches!(u, Update::Error { draft: None, .. }))
+    );
+    assert!(!app.paths.state.join("environments").exists());
+    assert!(
+        !drain_seen(&mut seen)
+            .iter()
+            .any(|a| matches!(a, ClientAction::Execute(_)))
+    );
+}
+
+#[tokio::test]
+async fn a_named_draft_never_opens_project_watchers_on_a_refused_trust_transfer() {
+    for approval in [None, Some(true)] {
+        let (dir, paths, listener) = fixture();
+        let mut app = worker(paths);
+        let (updates, mut rx) = mpsc::channel(128);
+        app.updates = updates;
+        let daemon = SharedDaemon::default();
+        daemon.lock().unwrap().trust_by_default = true;
+        let mut seen = serve_directory(listener, daemon.clone());
+        app.handle(Action::New {
+            cwd: dir.path().to_owned(),
+            prompt: None,
+        })
+        .await
+        .unwrap();
+        let original = app.attached.clone().unwrap();
+        let id = original.id;
+        app.handle(Action::Rename {
+            session: original,
+            name: "Keep".into(),
+            ephemeral: true,
+        })
+        .await
+        .unwrap();
+        app.trust = trust::State::new(approval);
+        let ServerResult::ProjectTrust(mut view) = quiet_trust(id) else {
+            unreachable!()
+        };
+        view.policy = DefaultProjectTrust::Always;
+        view.session_grant = Some(false);
+        view.effective_trusted = false;
+        view.folder.trusted = false;
+        daemon.lock().unwrap().waiting_trust = Some(*view);
+        drain(&mut rx);
+        drain_seen(&mut seen);
+        daemon.lock().unwrap().failures.push((
+            |a| matches!(a, ClientAction::SetProjectTrust(_)),
+            ProtocolError::new(ErrorCode::InvalidRequest, "resources changed"),
+        ));
+        let saved = SessionId::new();
+        app.handle(Action::SaveFirst {
+            draft: id,
+            target: saved,
+        })
+        .await
+        .unwrap();
+        assert!(app.blank_draft(id) && app.pending_attach.is_none());
+        let updates = drain(&mut rx);
+        assert!(updates.iter().any(|u| matches!(u, Update::Error { .. })));
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, Update::Attached { .. } | Update::FirstReady(_)))
+        );
+        let sent = drain_seen(&mut seen);
+        assert!(sent.iter().any(|a|matches!(a,ClientAction::SetProjectTrust(update) if update.session_id==saved && update.choice==ProjectTrustChoice::UntrustSession)));
+        assert!(
+            !sent
+                .iter()
+                .any(|a| matches!(a,ClientAction::GetActiveRun{session_id} if *session_id==saved))
+        );
+    }
 }

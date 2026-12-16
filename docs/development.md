@@ -5149,12 +5149,14 @@ A plain local `quip` launch and `/new` in a saved chat start with an unsaved,
 in-memory chat so you can choose a model and inspect resources without adding
 an empty picker row. The opening client can use its background connections
 for extensions, MCP, provider checks and statistics while this chat is idle.
-You can name the draft with `/rename` or `/name`. The name stays in memory
-and carries over when the chat is saved. The first message, goal, shell
-command, move or environment refresh creates the saved chat.
-Creation precedes submission, so an interruption
-between them can leave an empty chat. A launch prompt, requested name or
-reserved ID creates a saved chat immediately.
+A name supplied at launch or with `/rename` or `/name` stays in memory and
+carries over when the chat is saved. Use `/move` to change the folder without
+saving. Quip checks project trust in the new folder. A launch approval for
+the original folder does not carry over. Quip captures the environment
+when it saves the draft, so `/env refresh` leaves it in memory.
+The first message, goal or shell command creates the saved chat. Creation
+precedes submission, so an interruption between them can leave an empty
+chat. A launch prompt or reserved ID creates a saved chat immediately.
 
 `/anon` opens a separate in-memory chat on the current connection. If the
 chat already has history, you can start empty or copy the active context.

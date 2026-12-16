@@ -72,6 +72,8 @@ pub(super) struct State {
     approve: Option<bool>,
     /// The chats the flags were applied to on this client.
     flagged: HashSet<SessionId>,
+    // Preserve a session-only refusal when a moved draft is saved.
+    untrusted: Option<SessionId>,
     question: Option<Question>,
     /// Questions cancelled on this client, by chat and manifest digest,
     /// which are not asked again.
@@ -91,12 +93,29 @@ impl State {
     /// an agent's chat, keeps any decision saved since, such as with
     /// `/trust`, and resources that changed since stay waiting for review.
     pub(super) fn approve_for(&self, session_id: SessionId) -> Option<bool> {
+        if self.untrusted == Some(session_id) {
+            return Some(false);
+        }
         self.approve.filter(|_| !self.flagged.contains(&session_id))
+    }
+
+    /// The launch approval was for the original folder only. The negative
+    /// flag still applies to the new folder, as does a local refusal there.
+    pub(super) fn moved_draft(&mut self, id: SessionId, refused: bool) {
+        if self.approve == Some(true) {
+            self.flags_applied(id);
+        }
+        if refused {
+            self.untrusted = Some(id);
+        }
     }
 
     /// Notes that the flags applied to a chat, or that it was shown after
     /// they were tried, so they are not applied to it again.
     pub(super) fn flags_applied(&mut self, session_id: SessionId) {
+        if self.untrusted == Some(session_id) {
+            self.untrusted = None;
+        }
         if self.approve.is_some() {
             self.flagged.insert(session_id);
         }
@@ -172,7 +191,10 @@ fn decided(view: &ProjectTrustView) -> String {
 }
 
 impl Worker {
-    async fn read_trust(&mut self, session_id: SessionId) -> Result<ProjectTrustView, TuiError> {
+    pub(super) async fn read_trust(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ProjectTrustView, TuiError> {
         match self
             .ask_within(ClientAction::GetProjectTrust { session_id }, READ_TIMEOUT)
             .await?
@@ -181,6 +203,29 @@ impl Worker {
             _ => Err(TuiError::Message(
                 "unexpected project trust response".into(),
             )),
+        }
+    }
+
+    pub(super) async fn apply_draft_approval(
+        &mut self,
+        update: ProjectTrustUpdate,
+    ) -> Result<(), TuiError> {
+        let id = update.session_id;
+        let result = self
+            .ask_within(
+                ClientAction::SetProjectTrust(Box::new(update)),
+                READ_TIMEOUT,
+            )
+            .await?;
+        match result {
+            ServerResult::ProjectTrust(view)
+                if view.session_id == id
+                    && view.session_grant == Some(true)
+                    && checked_for_send(&view) =>
+            {
+                Ok(())
+            }
+            _ => Err(TuiError::Message(CHANGED.into())),
         }
     }
 
@@ -282,7 +327,10 @@ impl Worker {
         let session_id = question.view.session_id;
         self.emit(Update::TrustAnswered(session_id)).await;
         match question.attach {
-            Some(held) => self.finish_attach(held, view, status).await,
+            Some(held) => {
+                let result = Box::pin(self.finish_attach(held, view, status)).await;
+                self.finish_switch(result).await
+            }
             None => {
                 if let Some(view) = view {
                     self.trust_saved(view, Read::Saved).await;

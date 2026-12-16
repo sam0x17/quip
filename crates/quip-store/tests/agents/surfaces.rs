@@ -460,6 +460,45 @@ fn staged_mail_waits_for_the_model_and_quiet_mail_is_queued() {
 }
 
 #[test]
+fn an_empty_inbox_shows_child_work_and_refreshes_on_the_first_delivery() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    let empty = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(empty.cursor.accepted, 0);
+    assert_eq!(empty.active_agents[0].agent_id, child.id);
+    assert!(empty.sent.is_empty() && empty.unread.is_empty());
+
+    // Sending on behalf of the parent adds a quiet note to its inbox.
+    let sent = mail(
+        &mut fixture,
+        AgentActor::User,
+        (root, child.id),
+        MailKind::Update,
+        None,
+        "Check the second file.",
+    );
+    let summary = fixture.store.mailbox_summary(root, ENGINE, 10).unwrap();
+    assert_eq!(summary.cursor.accepted, 1);
+    assert_eq!(summary.sent[0].id, sent.context.id);
+    assert_eq!(summary.unread_count, 0);
+    assert!(summary.held.is_none() && summary.deferred.is_none());
+
+    mail(
+        &mut fixture,
+        actor,
+        (child.id, root),
+        MailKind::Question,
+        None,
+        "Which file?",
+    );
+    let next = fixture.store.mailbox_summary(root, ENGINE, 11).unwrap();
+    assert_eq!(next.open_questions, 1);
+    assert_eq!(next.questions[0].preview, "Which file?");
+    assert_eq!(next.sent, summary.sent);
+}
+
+#[test]
 fn summary_shows_questions_updates_holds_and_what_the_user_sent_within_2_kib() {
     let mut fixture = Fixture::new();
     let (root, branch) = (fixture.root, fixture.branch);

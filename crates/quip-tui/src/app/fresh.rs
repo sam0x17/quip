@@ -53,9 +53,7 @@ pub(super) fn owner(action: &Action) -> Option<SessionId> {
             session_id,
             action: goal::Action::Create(_) | goal::Action::Queue(_),
             ..
-        }
-        | Action::Move { session_id, .. }
-        | Action::RefreshEnvironment(session_id) => Some(*session_id),
+        } => Some(*session_id),
         Action::RunShell(request) => Some(request.session_id),
         _ => None,
     }
@@ -246,7 +244,7 @@ impl App {
         self.input.goal_pause = None;
         match *action {
             Action::Submit { text, .. } => Some(text),
-            Action::Goal { draft, .. } | Action::Move { draft, .. } => Some(draft),
+            Action::Goal { draft, .. } => Some(draft),
             Action::RunShell(request) => {
                 self.shells.retain(|shell| shell.request.id != request.id);
                 let prefix = if request.exclude_from_context {
@@ -256,7 +254,6 @@ impl App {
                 };
                 Some(format!("{prefix}{}", request.command))
             }
-            Action::RefreshEnvironment(_) => Some("/env refresh".into()),
             _ => None,
         }
     }
@@ -306,9 +303,7 @@ impl App {
                 *saved = session.clone();
                 *active = branch.clone();
             }
-            Action::Goal { session_id, .. } | Action::RefreshEnvironment(session_id) => {
-                *session_id = id
-            }
+            Action::Goal { session_id, .. } => *session_id = id,
             Action::RunShell(request) => {
                 if self.fresh.shell_cancelled {
                     self.shells.retain(|shell| shell.request.id != request.id);
@@ -326,15 +321,6 @@ impl App {
                     card.request = request.clone();
                 }
                 self.pending = false;
-            }
-            Action::Move {
-                session_id,
-                revision,
-                ..
-            } => {
-                *session_id = id;
-                *revision = session.metadata_revision;
-                self.switching = true;
             }
             _ => unreachable!("only first actions can be staged"),
         }
@@ -1011,6 +997,39 @@ mod tests {
         app.worker_update(Update::FirstReady(id), &tx);
         assert!(rx.try_recv().is_err());
         assert!(app.running_shell().is_none() && !app.pending && !app.switching);
+    }
+
+    #[test]
+    fn a_move_checks_the_destination_before_any_first_save() {
+        for command in ["/move", "/move 'new folder'", "/move ~/project"] {
+            let mut app = blank();
+            let id = app.fresh.id.unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            enter(&mut app, command, &tx);
+            assert!(
+                matches!(rx.try_recv(),Ok(Action::Move { session_id, draft, .. }) if session_id==id && draft==command)
+            );
+            assert!(app.pending && app.switching && app.fresh.first.is_none());
+            app.update(Update::MoveUnchanged("Already here.".into()));
+            assert!(!app.pending && !app.switching && rx.try_recv().is_err());
+            assert_eq!(app.fresh.id, Some(id));
+            enter(&mut app, "First prompt", &tx);
+            saving(&app, &mut rx);
+        }
+    }
+
+    #[test]
+    fn refreshing_a_draft_does_not_create_a_saved_session() {
+        let mut app = blank();
+        let id = app.fresh.id;
+        let (tx, mut rx) = mpsc::channel(4);
+        enter(&mut app, "/env refresh", &tx);
+        assert!(app.editor.is_empty());
+        assert!(app.status.contains("when you save the chat"));
+        assert_eq!(app.fresh.id, id);
+        assert!(!app.pending && !app.switching && rx.try_recv().is_err());
+        enter(&mut app, "First prompt", &tx);
+        saving(&app, &mut rx);
     }
 
     #[test]

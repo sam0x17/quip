@@ -180,8 +180,15 @@ impl Worker {
             .await;
             return Ok(());
         };
+        let moving_draft = self.blank_draft(id)
+            && self.opened.is_some_and(|(owner, _)| owner == id)
+            && self.fresh.target.is_none()
+            && self.pending.is_none()
+            && self.pending_attach.is_none();
         let Some(chat) = self.attached.as_ref().filter(|s| {
-            s.id == id && self.private_scope.is_none() && s.metadata_revision == revision
+            s.id == id
+                && (self.private_scope.is_none() || moving_draft)
+                && s.metadata_revision == revision
         }) else {
             self.emit(reject(
                 "Chat changed. Check the current chat before using /move again.",
@@ -207,6 +214,25 @@ impl Worker {
             )))
             .await;
             return Ok(());
+        }
+        if moving_draft {
+            match self.moved_preview(&cwd, &chat.name).await {
+                Ok((client, target, creation)) => {
+                    let owner = self.client.replace(client);
+                    self.retain_draft(id, owner, Some(draft));
+                    self.private_scope = Some(target);
+                    self.opened = Some((target, creation));
+                    self.fresh.id = Some(target);
+                    self.trust.moved_draft(target, false);
+                    self.directory.moved = Some((target, cwd, false));
+                    return self.attach(target).await;
+                }
+                Err(error) => {
+                    self.emit(reject(&format!("Could not move the draft. {error}")))
+                        .await;
+                    return Ok(());
+                }
+            }
         }
         let Some(environment) = chat.environment else {
             self.emit(reject(NOT_BOUND)).await;
@@ -236,6 +262,14 @@ impl Worker {
     /// to it, with the agent chats that share its snapshot, from its next
     /// turn. The chat is read again first for its revision.
     pub(super) async fn refresh_environment(&mut self, id: SessionId) -> Result<(), TuiError> {
+        if self.private_scope.is_some() {
+            self.emit(Update::Error {
+                message: "Only saved chats can refresh their environment.".into(),
+                draft: None,
+            })
+            .await;
+            return Ok(());
+        }
         let session = self.session(id).await?;
         let snapshot =
             EnvironmentStore::open(&self.paths.state).and_then(|store| store.capture_current())?;

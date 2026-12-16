@@ -152,7 +152,6 @@ impl Store {
         now: TimestampMs,
     ) -> Result<MailboxSummary> {
         let snapshot = self.connection.unchecked_transaction()?;
-        session(&snapshot, id)?;
         let cursor = mailbox(&snapshot, id)?;
         if !schema_available(&snapshot)? {
             return Ok(MailboxSummary {
@@ -161,54 +160,7 @@ impl Store {
             });
         }
         let c = &snapshot;
-        let owed = owed(c, id)?;
-        let mut questions = Vec::new();
-        for question in owed.iter().take(MailboxSummary::LINES) {
-            if let Some(mut line) = line(c, question.id)? {
-                line.waiting = question.waiting;
-                questions.push(line);
-            }
-        }
-        let mut unread = Vec::new();
         let lines = MailboxSummary::LINES as u32;
-        for mail in ids(
-            c,
-            UNREAD_LINES,
-            params![id.to_string(), sql_integer(cursor.read)?, lines],
-        )? {
-            unread.extend(line(c, mail)?);
-        }
-        // External mail whose reply is owed at the next full turn is still
-        // unread, though a one-turn answer run read it. While that run's
-        // model request is open, the mail is past the read cursor and so
-        // listed and counted above already; once its model answered, it is
-        // older than anything unread above.
-        let owed_replies = external::owed_replies(c, id)?;
-        for owed in owed_replies.iter().rev() {
-            if unread.len() >= MailboxSummary::LINES {
-                break;
-            }
-            if unread.iter().any(|line| line.id == owed.mail) {
-                continue;
-            }
-            unread.extend(line(c, owed.mail)?);
-        }
-        let read_but_owed = owed_replies
-            .iter()
-            .filter(|owed| owed.sequence <= cursor.read)
-            .count();
-        let unread_count: u32 = c.query_row(
-            concat!(
-                "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
-                 WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
-                not_a_quiet_note!()
-            ),
-            params![id.to_string(), sql_integer(cursor.read)?],
-            |row| row.get(0),
-        )?;
-        let unread_count =
-            unread_count.saturating_add(u32::try_from(read_but_owed).unwrap_or(u32::MAX));
-        let state = Unread::new(c, id, view, &self.limits, now)?;
         let mut sent = Vec::new();
         for mail in ids(
             c,
@@ -222,7 +174,7 @@ impl Store {
             sent.extend(line(c, mail)?);
         }
         let jobs = jobs::running_jobs(c, Some(id))?;
-        Ok(MailboxSummary {
+        let mut summary = MailboxSummary {
             // A terminal assignment stays in history even during a one-off
             // reply. An explicit new objective returns it to pending.
             active_agents: page_records(
@@ -249,14 +201,7 @@ impl Store {
                  ORDER BY r.id IS NULL, a.id LIMIT ?2",
                 params![id.to_string(), AgentSettings::MAX_FAN_OUT],
             )?,
-            child_model_review: None,
             cursor,
-            questions,
-            open_questions: u32::try_from(owed.len()).unwrap_or(u32::MAX),
-            unread,
-            unread_count,
-            held: state.hold(c, id)?,
-            deferred: state.deferral(c, id)?,
             sent,
             running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
             jobs: jobs
@@ -268,7 +213,68 @@ impl Store {
                     started_at: job.started_at,
                 })
                 .collect(),
-        })
+            ..MailboxSummary::default()
+        };
+        // An empty inbox does not imply an idle chat. The user may
+        // have sent mail, spawned agents or started background jobs.
+        // Read those above in the same snapshot as the cursor.
+        if summary.cursor.accepted == 0 {
+            return Ok(summary);
+        }
+        let owed = owed(c, id)?;
+        let mut questions = Vec::new();
+        for question in owed.iter().take(MailboxSummary::LINES) {
+            if let Some(mut line) = line(c, question.id)? {
+                line.waiting = question.waiting;
+                questions.push(line);
+            }
+        }
+        let mut unread = Vec::new();
+        for mail in ids(
+            c,
+            UNREAD_LINES,
+            params![id.to_string(), sql_integer(summary.cursor.read)?, lines],
+        )? {
+            unread.extend(line(c, mail)?);
+        }
+        // External mail whose reply is owed at the next full turn is still
+        // unread, though a one-turn answer run read it. While that run's
+        // model request is open, the mail is past the read cursor and so
+        // listed and counted above already; once its model answered, it is
+        // older than anything unread above.
+        let owed_replies = external::owed_replies(c, id)?;
+        for owed in owed_replies.iter().rev() {
+            if unread.len() >= MailboxSummary::LINES {
+                break;
+            }
+            if unread.iter().any(|line| line.id == owed.mail) {
+                continue;
+            }
+            unread.extend(line(c, owed.mail)?);
+        }
+        let read_but_owed = owed_replies
+            .iter()
+            .filter(|owed| owed.sequence <= summary.cursor.read)
+            .count();
+        let unread_count: u32 = c.query_row(
+            concat!(
+                "SELECT count(*) FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+                 WHERE m.recipient = ?1 AND m.sequence > ?2 AND ",
+                not_a_quiet_note!()
+            ),
+            params![id.to_string(), sql_integer(summary.cursor.read)?],
+            |row| row.get(0),
+        )?;
+        let unread_count =
+            unread_count.saturating_add(u32::try_from(read_but_owed).unwrap_or(u32::MAX));
+        let state = Unread::new(c, id, view, &self.limits, now)?;
+        summary.questions = questions;
+        summary.open_questions = u32::try_from(owed.len()).unwrap_or(u32::MAX);
+        summary.unread = unread;
+        summary.unread_count = unread_count;
+        summary.held = state.hold(c, id)?;
+        summary.deferred = state.deferral(c, id)?;
+        Ok(summary)
     }
 
     /// What `quip resume` shows beside `id` about its agent mail, if
@@ -416,7 +422,7 @@ const WAKING_MAIL: &str = concat!(
 );
 
 fn ids(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<Vec<MailId>> {
-    let mut statement = c.prepare(sql)?;
+    let mut statement = c.prepare_cached(sql)?;
     let rows = statement.query_map(params, |row| row.get::<_, String>(0))?;
     rows.map(|row| {
         row?.parse()
