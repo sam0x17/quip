@@ -706,7 +706,7 @@ fn upsert_replaces_the_turn_cause() {
 
 /// Stage all of `session`'s unread mail into the run of `lease`, as a model
 /// request does, and return it.
-fn stage(
+pub(super) fn stage(
     fixture: &mut Fixture,
     session: SessionId,
     branch: BranchId,
@@ -1088,4 +1088,160 @@ fn an_answer_to_a_registered_wait_is_not_reported_as_deferred() {
         panic!("expected the answer to start the child's turn at once");
     };
     assert_eq!(claim.trigger, AgentTurnTrigger::WaitResolved { wait });
+}
+
+/// Sending the final report resets the edge's chatter counter. An update
+/// that was held before completion must not turn into another model call.
+#[test]
+fn a_finished_assignment_does_not_reopen_for_chatter_or_acknowledgments() {
+    let mut fixture = Fixture::new();
+    fixture.store.set_mail_limits(MailLimits {
+        spacing_ms: 0,
+        ..MailLimits::default()
+    });
+    let (root, branch) = (fixture.root, fixture.branch);
+    let (child, actor) = running_child(&mut fixture);
+    for round in 1..=4 {
+        update(&mut fixture, actor, child.id, &format!("Progress {round}."));
+        acknowledge(&mut fixture, 10 * round);
+    }
+    assert_eq!(chatter(&fixture, child.id), 4);
+    let parent = AgentActor::Session {
+        id: root,
+        lease: fixture.run(root, branch),
+    };
+    let note = send(root, child.id, MailKind::Update, None, "Thanks.");
+    let held = accepted(fixture.operation(parent, &note).unwrap());
+    assert_eq!(delivery(&held).decision, DeliveryDecision::Queued);
+    let AgentActor::Session { lease, .. } = actor else {
+        unreachable!()
+    };
+    run_state(&mut fixture, lease, RunState::Completed);
+    let running = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&running, AgentState::Complete),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(lease.run_id, 55).unwrap();
+    assert_eq!(chatter(&fixture, child.id), 0);
+    assert!(!candidates(&fixture).contains(&child.id));
+    let ack = accepted(
+        fixture
+            .operation(
+                parent,
+                &send(root, child.id, MailKind::Update, None, "Got it."),
+            )
+            .unwrap(),
+    );
+    assert_eq!(delivery(&ack).decision, DeliveryDecision::Queued);
+    fixture.reopen();
+    assert!(!candidates(&fixture).contains(&child.id));
+    assert!(
+        fixture
+            .store
+            .claim_agent_turn(child.id, "fixture-qwen", 60)
+            .unwrap()
+            .is_none()
+    );
+    let finished = fixture.store.get_agent(child.id).unwrap();
+    assert_eq!(finished.state, AgentState::Complete);
+    let plain = send(root, child.id, MailKind::Question, None, "Which check?");
+    let refused = fixture.operation(parent, &plain).unwrap_err();
+    assert!(refused.to_string().contains("agent_follow_up"));
+    fixture.reopen();
+    assert!(!candidates(&fixture).contains(&child.id));
+    assert_eq!(fixture.store.get_agent(child.id).unwrap(), finished);
+
+    // The parent deliberately reopens for a reply. Even a full inbox of
+    // old updates leaves room for one such request.
+    fixture.policy.max_pending_mail = NonZeroU16::new(1).unwrap();
+    let AgentCommand::SendMail(mail) = plain.command else {
+        unreachable!()
+    };
+    let follow = AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::FollowUp {
+            id: child.id,
+            mail: Some(mail),
+        },
+    };
+    let question = accepted(fixture.operation(parent, &follow).unwrap());
+    assert_eq!(
+        question.context.reopened_assignment,
+        Some(finished.assignment_event)
+    );
+    assert_eq!(
+        accepted(fixture.operation(parent, &follow).unwrap()),
+        question
+    );
+    fixture.reopen();
+    let answer = fixture
+        .store
+        .claim_agent_turn(child.id, "fixture-qwen", 70)
+        .unwrap()
+        .unwrap();
+    assert!(answer.answer.is_some());
+    assert!(
+        matches!(answer.trigger,AgentTurnTrigger::Mailbox{mail:Some(id),..} if id==question.context.id)
+    );
+    assert_eq!(fixture.store.get_agent(child.id).unwrap(), finished);
+}
+
+#[test]
+fn restart_recovers_a_parent_reopening_a_finished_child_for_one_reply() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let (child, actor) = running_child(&mut f);
+    let AgentActor::Session { lease, .. } = actor else {
+        unreachable!()
+    };
+    run_state(&mut f, lease, RunState::Completed);
+    let running = f.store.get_agent(child.id).unwrap();
+    f.operation(
+        AgentActor::Controller,
+        &change(&running, AgentState::Complete),
+    )
+    .unwrap();
+    f.store.settle_agent_turn(lease.run_id, 3).unwrap();
+    let recorded = f.store.get_agent(child.id).unwrap();
+
+    let lease = f.run(root, f.branch);
+    let body = "What evidence did you find?";
+    let invocation = tool_call(
+        &mut f,
+        lease,
+        "agent_follow_up",
+        serde_json::json!({"agent_id": child.id, "question": body}),
+        EffectKind::Mutating,
+    );
+    let request = AgentRequest {
+        id: CommandId(invocation.0),
+        command: AgentCommand::FollowUp {
+            id: child.id,
+            mail: Some(Box::new(AgentMail {
+                id: MailId(invocation.0),
+                from: root,
+                to: child.id,
+                kind: MailKind::Question,
+                reply_to: None,
+                body: body.into(),
+                attachments: vec![],
+            })),
+        },
+    };
+    accepted(
+        f.operation(AgentActor::Session { id: root, lease }, &request)
+            .unwrap(),
+    );
+    f.reopen();
+    f.store.recover_interrupted(13).unwrap();
+    let tool = f.store.get_tool(invocation).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    assert!(!tool.outcome.unwrap().is_error);
+    assert!(f.store.recover_interrupted(14).unwrap().is_empty());
+    assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 1);
+    assert!(f.store.agent_wake_pending(child.id).unwrap());
+    assert_eq!(f.store.get_agent(child.id).unwrap(), recorded);
 }

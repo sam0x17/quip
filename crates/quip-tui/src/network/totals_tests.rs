@@ -93,7 +93,9 @@ fn totals(updates: &[Update]) -> Vec<(SessionId, Option<TokenUsage>)> {
         .iter()
         .filter_map(|update| match update {
             Update::Error { message, .. } => panic!("unexpected error: {message}"),
-            Update::Totals { session_id, usage } => Some((*session_id, usage.clone())),
+            Update::Totals {
+                session_id, usage, ..
+            } => Some((*session_id, usage.clone())),
             _ => None,
         })
         .collect()
@@ -455,7 +457,7 @@ async fn a_busy_chat_limits_each_count_to_two_scans_and_never_publishes_an_unsta
     .await;
     assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
     // Once the run stops, another refresh makes one final reading.
-    worker.retry_idle_totals(id, branch.id);
+    worker.retry_idle_totals(id, branch.id).await;
     let chat = usage(3, 0, 0, 0);
     complete(
         &mut worker,
@@ -608,7 +610,7 @@ async fn a_late_count_never_replaces_a_newer_page_after_a_gap() {
     )
     .await;
     assert_eq!(totals(&drain(&mut rx)), [(id, None)]);
-    worker.retry_idle_totals(id, branch.id);
+    worker.retry_idle_totals(id, branch.id).await;
     let full = usage(500, 0, 0, 0);
     complete(
         &mut worker,
@@ -659,4 +661,384 @@ async fn an_explicit_count_keeps_the_chat_connection_on_failure() {
         drop(worker);
         finished(stream).await;
     }).await.unwrap();
+}
+
+async fn owner(
+    paths: RuntimePaths,
+    listener: &UnixListener,
+    session: &Session,
+    branch: &Branch,
+) -> (
+    Worker,
+    mpsc::Receiver<Update>,
+    BufReader<tokio::net::UnixStream>,
+) {
+    let (mut worker, rx) = attached_worker(paths, session, branch);
+    worker.client = Some(Client::connect(&worker.paths).await.unwrap());
+    worker.anonymous = Some(session.id);
+    worker.private_scope = Some(session.id);
+    worker.totals = Default::default();
+    let stream = BufReader::new(listener.accept().await.unwrap().0);
+    (worker, rx, stream)
+}
+
+fn anonymous_poll(id: SessionId, result: Reply) -> Step {
+    step(move |action| {
+        assert!(
+            matches!(action, ClientAction::PollAnonymousStats {session_id} if *session_id == id),
+            "{action:?}"
+        );
+        result
+    })
+}
+
+#[tokio::test]
+async fn slow_anonymous_totals_leave_steering_on_the_owner_and_extend_copied_history_once() {
+    owner_while_counting(Duration::ZERO).await;
+}
+
+#[tokio::test]
+#[ignore = "real-time check with a count beyond the former 30-second deadline"]
+async fn anonymous_chat_survives_past_the_old_statistics_deadline() {
+    owner_while_counting(Duration::from_millis(250)).await;
+}
+
+async fn owner_while_counting(interval: Duration) {
+    tokio::time::timeout(Duration::from_secs(10) + interval * 150, async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx, mut stream) = owner(paths, &listener, &session, &branch).await;
+        let nodes = replies(
+            &branch,
+            Some(NodeId::new()),
+            &[usage(6, 1, 0, 0), usage(7, 2, 1, 0), usage(11, 3, 0, 0)],
+        );
+        worker.update_totals(&branch, &nodes[..1]).await;
+        worker
+            .window
+            .keep(window::Change::Replace(window::Shown::new(
+                branch.id,
+                nodes[..1].to_vec(),
+            )));
+        worker.handle(Action::SessionStats(id)).await.unwrap();
+        worker.handle(Action::SessionStats(id)).await.unwrap();
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::Totals { session_id, usage: None, counting: true }
+        ] if *session_id == id));
+        // Even a single slow page can delay foreground metadata past
+        // the reconnect deadline. A private owner must keep this socket.
+        let delayed_poll = async {
+            let query = read_request(&mut stream).await;
+            assert!(matches!(query.action, ClientAction::PollAnonymousStats { session_id } if session_id == id));
+            assert!(matches!(rx.recv().await, Some(Update::AnonymousWait(Some(_)))));
+            reply_result(&mut stream, &query, Ok(ServerResult::Session(session.clone()))).await;
+        };
+        let (_, response) = tokio::join!(delayed_poll, worker.refresh_session(id));
+        assert_eq!(response.unwrap().id, id);
+        assert!(matches!(rx.try_recv(), Ok(Update::AnonymousWait(None))));
+        // Exercise a full sequence of quarter-second polls, skipping
+        // the wait between them in the fast test.
+        for _ in 0..121 {
+            let pending = anonymous_poll(id, Ok(ServerResult::Session(session.clone())));
+            let (_, response) = tokio::join!(
+                serve(&mut stream, vec![pending]),
+                worker.refresh_session(id)
+            );
+            assert_eq!(response.unwrap().id, id);
+            if !interval.is_zero() {
+                tokio::time::sleep(interval).await;
+            }
+        }
+        assert_eq!(worker.window.newest(branch.id), head(&nodes[..1]));
+        let steer = SteeringRequest {
+            lease: RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            stream_id: "active".into(),
+            input_id: NodeId::new(),
+        };
+        let expected = steer.clone();
+        let delayed_steer = async {
+            let query = read_request(&mut stream).await;
+            assert!(matches!(&query.action, ClientAction::SteerTurn(request) if *request == expected));
+            assert!(matches!(rx.recv().await, Some(Update::AnonymousWait(Some(_)))));
+            reply_result(&mut stream, &query, Ok(ServerResult::SteeringRequested(true))).await;
+        };
+        let (_, response) = tokio::join!(delayed_steer, worker.handle(Action::SteerTurn(steer)));
+        response.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Update::AnonymousWait(None))));
+        worker.update_totals(&branch, &nodes[..2]).await;
+        worker
+            .window
+            .keep(window::Change::Replace(window::Shown::new(
+                branch.id,
+                nodes[..2].to_vec(),
+            )));
+        assert!(drain(&mut rx).is_empty());
+        let copied = SessionStats {
+            usage: usage(100, 10, 40, 0),
+            ..Default::default()
+        };
+        let frozen = Branch {
+            head: head(&nodes[..1]),
+            ..branch.clone()
+        };
+        let ready = anonymous_poll(
+            id,
+            Ok(ServerResult::AnonymousSession {
+                session: session.clone(),
+                stats: Box::new(Ok((frozen, copied.clone()))),
+            }),
+        );
+        let (_, response) =
+            tokio::join!(serve(&mut stream, vec![ready]), worker.refresh_session(id));
+        assert_eq!(response.unwrap().id, id);
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::Totals { usage: Some(total), counting: false, .. },
+            Update::SessionStats { stats, .. }
+        ] if *total == usage(107, 12, 41, 0) && *stats == copied));
+        assert_eq!(worker.window.newest(branch.id), head(&nodes[..2]));
+        worker.update_totals(&branch, &nodes).await;
+        worker.update_totals(&branch, &nodes).await;
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(118, 15, 41, 0)))]);
+        let ordinary = step(move |action| {
+            assert!(matches!(action, ClientAction::GetSession { session_id } if *session_id == id));
+            Ok(ServerResult::Session(session))
+        });
+        let (_, response) = tokio::join!(
+            serve(&mut stream, vec![ordinary]),
+            worker.refresh_session(id)
+        );
+        assert_eq!(response.unwrap().id, id);
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_older_daemon_keeps_the_anonymous_socket_and_ends_both_pending_counts() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx, mut stream) = owner(paths, &listener, &session, &branch).await;
+        worker.update_totals(&branch, &[]).await;
+        worker.handle(Action::SessionStats(id)).await.unwrap();
+        let fallback = step(move |action| {
+            assert!(matches!(action, ClientAction::GetSession { session_id } if *session_id == id));
+            Ok(ServerResult::Session(session))
+        });
+        let steps = vec![
+            anonymous_poll(id, refused(ErrorCode::InvalidRequest)),
+            fallback,
+        ];
+        let (_, response) = tokio::join!(serve(&mut stream, steps), worker.refresh_session(id));
+        assert_eq!(response.unwrap().id, id);
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::Totals { counting: true, .. },
+            Update::Totals { counting: false, usage: None, .. },
+            Update::SessionStatsFailed(owner)
+        ] if *owner == id));
+        let (_, reply) = tokio::join!(
+            serve(&mut stream, vec![branch_at(&branch, None, 2)]),
+            worker.branch(branch.id)
+        );
+        assert_eq!(reply.unwrap().id, branch.id);
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+fn anonymous_snapshot(session: &Session, branch: &Branch, usage: TokenUsage) -> Step {
+    anonymous_poll(
+        session.id,
+        Ok(ServerResult::AnonymousSession {
+            session: session.clone(),
+            stats: Box::new(Ok((
+                branch.clone(),
+                SessionStats {
+                    usage,
+                    ..Default::default()
+                },
+            ))),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn anonymous_report_while_viewing_older_history_tracks_the_known_head_through_latest() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx, mut stream) = owner(paths, &listener, &session, &branch).await;
+        worker.input_queue = Some((branch.id, Vec::new()));
+        let nodes = replies(
+            &branch,
+            None,
+            &[
+                usage(1, 0, 0, 0),
+                usage(2, 0, 0, 0),
+                usage(4, 0, 0, 0),
+                usage(8, 0, 0, 0),
+            ],
+        );
+        let first = Branch {
+            head: head(&nodes[..2]),
+            context_revision: 2,
+            ..branch.clone()
+        };
+        let next = Branch {
+            head: head(&nodes[..3]),
+            context_revision: 3,
+            ..branch.clone()
+        };
+        worker.branch = Some(first.clone());
+        worker.update_totals(&first, &nodes[1..2]).await;
+        let initial = anonymous_snapshot(&session, &first, usage(3, 0, 0, 0));
+        let (_, result) = tokio::join!(
+            serve(&mut stream, vec![initial]),
+            worker.refresh_session(id)
+        );
+        result.unwrap();
+        let (_, result) = tokio::join!(
+            serve(&mut stream, vec![read_branch(&nodes[..1])]),
+            worker.handle(Action::Older(nodes[1].id))
+        );
+        result.unwrap();
+        assert!(worker.viewing_older);
+        let metadata = || {
+            let session = session.clone();
+            step(move |action| {
+                assert!(
+                    matches!(action, ClientAction::GetSession { session_id } if *session_id == id)
+                );
+                Ok(ServerResult::Session(session))
+            })
+        };
+        let newer = vec![
+            metadata(),
+            branch_at(&branch, next.head, 3),
+            active_run(None),
+        ];
+        let (_, result) = tokio::join!(serve(&mut stream, newer), worker.refresh());
+        result.unwrap();
+        assert_eq!(worker.branch.as_ref(), Some(&next));
+        assert!(worker.window.nodes(branch.id).is_none());
+        drain(&mut rx);
+
+        worker.handle(Action::SessionStats(id)).await.unwrap();
+        // A count from a branch the owner left cannot satisfy the report.
+        let other = Branch {
+            id: BranchId::new(),
+            ..first.clone()
+        };
+        let late = anonymous_snapshot(&session, &other, usage(999, 0, 0, 0));
+        let (_, result) = tokio::join!(serve(&mut stream, vec![late]), worker.refresh_session(id));
+        result.unwrap();
+        let report = anonymous_snapshot(&session, &next, usage(7, 0, 0, 0));
+        let (_, result) =
+            tokio::join!(serve(&mut stream, vec![report]), worker.refresh_session(id));
+        result.unwrap();
+        assert!(matches!(drain(&mut rx).as_slice(), [
+            Update::Totals { counting: true, .. },
+            Update::Totals { counting: false, usage: Some(total), .. },
+            Update::SessionStats { stats, .. }
+        ] if total.input == 7 && stats.usage.input == 7));
+
+        let latest = vec![
+            metadata(),
+            branch_at(&branch, head(&nodes), 4),
+            read_branch(&nodes),
+            active_run(None),
+        ];
+        let (_, result) = tokio::join!(serve(&mut stream, latest), worker.handle(Action::Latest));
+        result.unwrap();
+        assert_eq!(totals(&drain(&mut rx)), [(id, Some(usage(15, 0, 0, 0)))]);
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn anonymous_gap_keeps_counting_until_the_idle_retry_finishes() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let (mut worker, mut rx, mut stream) = owner(paths, &listener, &session, &branch).await;
+        let old = Branch {
+            head: Some(NodeId::new()),
+            ..branch.clone()
+        };
+        let nodes = replies(&branch, Some(NodeId::new()), &[usage(8, 0, 0, 0)]);
+        let current = Branch {
+            head: head(&nodes),
+            context_revision: 4,
+            ..branch.clone()
+        };
+        worker.branch = Some(current.clone());
+        worker.update_totals(&current, &nodes).await;
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::Totals { counting: true, .. }]
+        ));
+        let stale = || anonymous_snapshot(&session, &old, usage(1, 0, 0, 0));
+        let (_, result) = tokio::join!(
+            serve(&mut stream, vec![stale()]),
+            worker.refresh_session(id)
+        );
+        result.unwrap();
+        worker.run = Some(running_run(&session));
+        worker.retry_idle_totals(id, branch.id).await;
+        assert!(drain(&mut rx).is_empty());
+        worker.run = None;
+        worker.retry_idle_totals(id, branch.id).await;
+        assert!(drain(&mut rx).is_empty());
+        let (_, result) = tokio::join!(
+            serve(&mut stream, vec![stale()]),
+            worker.refresh_session(id)
+        );
+        result.unwrap();
+        assert!(matches!(
+            drain(&mut rx).as_slice(),
+            [Update::Totals {
+                counting: false,
+                usage: None,
+                ..
+            }]
+        ));
+        drop(worker);
+        finished(stream).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closing_the_ui_releases_an_anonymous_owner_with_no_reply() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let (mut worker, rx, mut stream) = owner(paths, &listener, &session, &branch).await;
+        let stalled = async move {
+            let query = read_request(&mut stream).await;
+            assert!(matches!(query.action, ClientAction::GetBranch { .. }));
+            drop(rx);
+            finished(stream).await;
+        };
+        let (_, reply) = tokio::join!(stalled, worker.branch(branch.id));
+        assert!(reply.is_err());
+        assert!(worker.client.is_none());
+    })
+    .await
+    .unwrap();
 }

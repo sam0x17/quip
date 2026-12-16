@@ -169,14 +169,20 @@ fn original_commands(
     if invocation.name == "agent_follow_up"
         && let Some(args) = arguments::<AgentFollowUp>(invocation)
     {
-        let mail = args.objective.clone().map(|objective| {
+        let request = match (args.objective, args.question) {
+            (Some(_), Some(_)) => return commands,
+            (None, Some(body)) => Some((MailKind::Question, body)),
+            (Some(body), None) => Some((MailKind::Redirect, body)),
+            (None, None) => None,
+        };
+        let mail = request.map(|(kind, body)| {
             Box::new(AgentMail {
                 id: MailId(invocation.id.0),
                 from: run.session_id,
                 to: args.agent_id,
                 reply_to: None,
-                kind: MailKind::Redirect,
-                body: objective,
+                kind,
+                body,
                 attachments: Vec::new(),
             })
         });
@@ -331,4 +337,6 @@ struct AgentFollowUp {
     agent_id: AgentId,
     #[serde(default)]
     objective: Option<String>,
+    #[serde(default)]
+    question: Option<String>,
 }

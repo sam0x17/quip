@@ -285,10 +285,75 @@ pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
         || wait.goal != goals::active_id(c, id)?
         || session(c, id)?.active_branch != run(c, wait.lease.run_id)?.branch_id
         || answer_read(c, id, &wait.condition)?
+        // Older journals can contain an already answered registration.
+        || child_report_read(c, &wait)?
     {
         return Ok(None);
     }
     Ok(Some(wait))
+}
+
+/// A goal or a different branch can hide an ordinary wait while an
+/// answer turn handles the child's report. Use the assignment boundary
+/// so a response to an earlier assignment cannot dismiss a new result.
+fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
+    if wait.goal.is_some()
+        || !matches!(wait.condition, AgentWait::Child { agent_id, .. } if agent_id == wait.dependency)
+    {
+        return Ok(false);
+    }
+    let Some(child) = find_agent(c, wait.dependency)? else {
+        return Ok(false);
+    };
+    // Only an ordinary root chat is done after acknowledging the report.
+    // An agent can read it in a limited answer turn while an ancestor is
+    // paused. The wait must still wake its assignment when work resumes.
+    if wait.session != child.root_id || wait.session != child.parent_id {
+        return Ok(false);
+    }
+    let event = match child.state {
+        AgentState::Complete => "completed",
+        AgentState::Failed => "failed",
+        AgentState::Cancelled => "cancelled",
+        _ => return Ok(false),
+    };
+    // A worktree move may advance the agent revision after the report.
+    // Only the system sends terminal notices, once per assignment. For
+    // old records without a boundary require the exact current notice.
+    let notice = notices::derived_id(
+        child.id,
+        wait.session,
+        &format!("{event}:{}", child.revision),
+    );
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail m
+             JOIN mailbox_cursors b ON b.session_id = m.recipient
+             JOIN agent_mail a ON a.id = m.id
+         WHERE m.sender = ?1 AND m.recipient = ?2 AND m.sequence <= b.read
+           AND json_extract(a.record, '$.origin') = 'system'
+           AND json_extract(a.record, '$.event.kind') = ?3
+           AND ((?4 > 0 AND a.first_event > ?4) OR (?4 = 0 AND m.id = ?5)))",
+        params![
+            child.id.to_string(),
+            wait.session.to_string(),
+            event,
+            sql_integer(child.assignment_event)?,
+            notice.to_string(),
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Retire the registration in the transaction that records a full response.
+/// Staging mail or interrupting the request does not acknowledge the report.
+pub(crate) fn retire_read_child(c: &Connection, id: SessionId) -> Result<()> {
+    if let Some(wait) = last_registration(c, id)?
+        && !wait.retired
+        && child_report_read(c, &wait)?
+    {
+        retire(c, id)?;
+    }
+    Ok(())
 }
 
 /// Retire the session's answer wait once it has read the answer that
@@ -507,20 +572,19 @@ fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> 
     let agent = find_agent(c, dependency)?;
     match *condition {
         AgentWait::Child { .. } => Ok(agent.is_some_and(|agent| agent.state.is_terminal())),
-        // A finished agent still answers, in a one-turn answer run; a
-        // cancelled one or a deleted chat cannot.
-        AgentWait::Answer { .. }
-            if agent.is_some_and(|agent| agent.state == AgentState::Cancelled)
-                || session(c, dependency)?.archived =>
-        {
-            Ok(true)
-        }
-        // The answer's authenticated correlation and participants were
-        // checked when accepting it.
-        // An answer names the question it answers in reply_to.
+        // Never leave an old registration waiting for a question that
+        // cannot wake the completed assignment. Use the same predicate as
+        // reminders and implicit waits, including on a journal from before
+        // explicit follow-ups.
         AgentWait::Answer { correlation_id, .. } => Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mail m WHERE m.reply_to = ?1
-               AND json_extract(m.record, '$.mail.kind') = 'answer')",
+            concat!(
+                "SELECT NOT EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id=q.id
+                 WHERE q.id=?1 AND ",
+                answerable!(),
+                " AND ",
+                unanswered!(),
+                ")"
+            ),
             [correlation_id.to_string()],
             |row| row.get(0),
         )?),

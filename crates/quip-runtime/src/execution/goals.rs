@@ -320,12 +320,13 @@ impl Supervisor {
     }
 
     pub(super) async fn control_goal(&mut self, request: GoalRequest) -> ControlResult {
-        if let GoalUserCommand::ResumeAfterChat { lease, .. } = &request.command
+        if let GoalUserCommand::ResumeAfterChat { lease, .. }
+        | GoalUserCommand::CreateAfterChat { lease, .. } = &request.command
             && self.active.contains_key(&lease.run_id)
         {
             return Err(protocol(
                 ErrorCode::Conflict,
-                "Wait for the current chat turn to finish before resuming the goal.",
+                "Wait for the current chat turn to finish before starting or resuming a goal.",
             ));
         }
         if self.branch_summaries.owns_session(request.session_id) {

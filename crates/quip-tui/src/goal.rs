@@ -19,6 +19,10 @@ pub(crate) enum Action {
     Status(Option<GoalId>),
     List(Option<GoalId>),
     Create(GoalSpec),
+    CreateAfterChat {
+        spec: GoalSpec,
+        lease: quip_types::RunLease,
+    },
     Queue(GoalSpec),
     Change(Option<GoalId>, Change),
 }

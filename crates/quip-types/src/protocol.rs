@@ -624,6 +624,11 @@ pub enum ClientAction {
     GetSessionStats {
         session_id: SessionId,
     },
+    /// On the owning connection only. Return Session immediately while
+    /// counting or AnonymousSession with the result of a previous poll.
+    PollAnonymousStats {
+        session_id: SessionId,
+    },
     GetSessionCard {
         session_id: SessionId,
     },
@@ -1005,6 +1010,12 @@ pub enum ServerResult {
     ProviderCheck(Box<ProviderCheckReport>),
     SessionCard(SessionCard),
     SessionStats(SessionStats),
+    /// The branch head was captured with the count. The accompanying
+    /// session metadata, like GetSession, is current at the time of polling.
+    AnonymousSession {
+        session: Session,
+        stats: Box<Result<(Branch, SessionStats), ProtocolError>>,
+    },
     GoalCard(Option<GoalCard>),
     SessionTree(Box<SessionTreePage>),
     SessionNode(Box<ConversationNode>),

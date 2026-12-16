@@ -40,6 +40,10 @@ pub(crate) struct EphemeralChat {
 }
 
 impl EphemeralChat {
+    pub fn is_anonymous(&self) -> bool {
+        self.disconnect.is_some()
+    }
+
     pub fn cancellation(chat: Option<&Arc<Self>>) -> Cancellation {
         chat.and_then(|chat| chat.disconnect.as_ref())
             .map(Cancellation::child_token)

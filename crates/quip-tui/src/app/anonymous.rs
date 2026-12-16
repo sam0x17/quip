@@ -21,6 +21,7 @@ pub(super) struct State {
     pub(super) id: Option<SessionId>,
     pub(super) next: Option<LaunchMode>,
     pub(super) lost: bool,
+    pub(super) wait_since_ms: Option<u64>,
 }
 
 impl State {

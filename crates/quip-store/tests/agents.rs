@@ -17,6 +17,8 @@ mod context;
 mod environment;
 #[path = "agents/external.rs"]
 mod external;
+#[path = "agents/goal_clear.rs"]
+mod goal_clear;
 #[path = "agents/jobs.rs"]
 mod jobs;
 #[path = "agents/obligations.rs"]

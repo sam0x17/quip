@@ -55,13 +55,15 @@ macro_rules! wait_timed_out {
 }
 
 /// The question's recipient can still answer: its chat is not deleted and it
-/// is not a cancelled agent. A finished agent answers in a one-turn answer
-/// run.
+/// is not cancelled. A completed assignment can only answer a question
+/// explicitly opened against that same assignment.
 macro_rules! answerable {
     () => {
         "NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.recipient AND qs.archived = 1)
          AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.recipient
-                        AND qr.state = 'cancelled')"
+                        AND (qr.state = 'cancelled' OR
+                            (qr.state = 'complete' AND json_extract(qa.record, '$.reopened_assignment')
+                             IS NOT coalesce(json_extract(qr.record, '$.assignment_event'), 0))))"
     };
 }
 
@@ -152,7 +154,9 @@ macro_rules! chatter_mail {
 /// itself: any kind that is not quiet, except mail that counts toward
 /// update-only exchanges on an edge whose exchanges reached the limit given
 /// by the SQL parameter `$limit`. Such mail waits for the next turn that
-/// starts for another reason.
+/// starts for another reason. Once a child completes, ordinary updates
+/// and status notices no longer wake it, even if the final report reset
+/// the edge counter. A reminder still belongs to an open question.
 ///
 /// Mail accepted before waking mail existed has no acceptance time and keeps
 /// the rule it was accepted under: only a question, answer, redirect or
@@ -162,6 +166,19 @@ macro_rules! wakes {
     ($limit:literal) => {
         concat!(
             "coalesce(json_extract(a.record, '$.quiet'), 0) = 0
+             AND NOT EXISTS(SELECT 1 FROM agents done
+                  WHERE done.id = m.recipient AND done.state = 'complete'
+                    AND json_extract(a.record, '$.reopened_assignment') IS NOT coalesce(json_extract(done.record, '$.assignment_event'), 0)
+                    AND NOT (coalesce(json_extract(a.record, '$.event.kind'), '') = 'reminder'
+                      AND EXISTS(SELECT 1 FROM mail q JOIN agent_mail qa ON qa.id = q.id
+                                 WHERE q.id = json_extract(a.record, '$.event.question')
+                                   AND q.recipient = m.recipient
+                                   AND json_extract(qa.record, '$.reopened_assignment') = coalesce(json_extract(done.record, '$.assignment_event'), 0)
+                                   AND ",
+            unanswered!(),
+            " AND ",
+            asker_waiting!(),
+            ")))
              AND (a.accepted_at IS NOT NULL
                   OR json_extract(m.record, '$.mail.kind') IN ('question','answer','redirect','result')
                   OR ",
@@ -519,7 +536,7 @@ impl Store {
                 result
             }
             AgentCommand::SendMail(item) => {
-                let accepted = mail::send(&tx, &limits, actor, policy, blobs, item, now)?;
+                let accepted = mail::send(&tx, &limits, actor, policy, blobs, item, now, false)?;
                 let outcome = AgentOutcome {
                     command_id: request.id,
                     first_event: accepted.first_event,

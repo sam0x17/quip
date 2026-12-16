@@ -549,8 +549,7 @@ async fn a_chat_reference_is_resolved_by_the_persistent_journal_without_admissio
     connection.abort();
 }
 
-#[tokio::test]
-async fn a_session_count_yields_to_other_journal_requests_and_keeps_its_boundary() {
+fn statistics_store() -> (Store, SessionId, BranchId) {
     let mut store = Store::in_memory().unwrap();
     let session_id = SessionId::new();
     let branch_id = BranchId::new();
@@ -564,6 +563,12 @@ async fn a_session_count_yields_to_other_journal_requests_and_keeps_its_boundary
         tools: None,
     });
     store.execute(&create, 1).unwrap();
+    (store, session_id, branch_id)
+}
+
+#[tokio::test]
+async fn a_session_count_yields_to_other_journal_requests_and_keeps_its_boundary() {
+    let (mut store, session_id, branch_id) = statistics_store();
     let append = move |store: &mut Store| {
         let branch = store.get_branch(branch_id)?;
         let request = CommandRequest::new(Command::AppendNode {
@@ -658,4 +663,116 @@ async fn a_disconnected_count_keeps_its_slot_until_the_journal_releases_the_job(
     drop(second);
     drop(jobs);
     assert_eq!(scans.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn anonymous_count_keeps_partial_frames_and_stops_with_the_connection() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut client, server) = tokio::io::duplex(64);
+    let mut stream = BufReader::new(server);
+    let (finish, wait) = oneshot::channel();
+    let mut count = AnonymousCount::Counting(Box::pin(async move {
+        wait.await.unwrap();
+        Err(protocol(ErrorCode::Busy, "fixture"))
+    }));
+    // A complete foreground request need not wait for the result.
+    client.write_all(b"steer\n").await.unwrap();
+    assert_eq!(
+        count.read_frame(&mut stream).await.unwrap().unwrap(),
+        b"steer"
+    );
+    client.write_all(b"can").await.unwrap();
+    {
+        let mut frame = Box::pin(count.read_frame(&mut stream));
+        future::poll_fn(|cx| {
+            assert!(frame.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The read consumed the prefix. Complete the count mid-frame.
+        finish.send(()).unwrap();
+        future::poll_fn(|cx| {
+            assert!(frame.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        client.write_all(b"cel\n").await.unwrap();
+        assert_eq!(frame.await.unwrap().unwrap(), b"cancel");
+    }
+    assert!(matches!(count, AnonymousCount::Ready(_)));
+
+    let (still_waiting, wait) = oneshot::channel::<()>();
+    count = AnonymousCount::Counting(Box::pin(async move {
+        wait.await.unwrap();
+        unreachable!()
+    }));
+    drop(client);
+    assert!(count.read_frame(&mut stream).await.unwrap().is_none());
+    drop(count);
+    assert!(still_waiting.is_closed());
+}
+
+#[tokio::test]
+async fn anonymous_count_yields_for_large_records_and_never_needs_shared_permits() {
+    let (mut store, session_id, branch_id) = statistics_store();
+    for _ in 0..2 {
+        let branch = store.get_branch(branch_id).unwrap();
+        let append = CommandRequest::new(Command::AppendNode {
+            session_id,
+            branch_id,
+            expected_revision: branch.context_revision,
+            id: NodeId::new(),
+            lease: None,
+            consume_mail: None,
+            payload: NodePayload::Message(Message::text(Role::User, "a".repeat(600 * 1024))),
+        });
+        store.execute(&append, 2).unwrap();
+    }
+    let (sender, mut jobs) = mpsc::channel::<Job>(4);
+    let journal = JournalHandle::new(sender);
+    let blobs = Arc::new(BlobStore::in_memory());
+    let scans = Arc::new(tokio::sync::Semaphore::new(1));
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let _blob = permits.acquire().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let anonymous = anonymous_stats(journal.clone(), session_id, blobs.clone());
+        let foreground = session_stats(&journal, session_id, &blobs, &scans, &permits);
+        tokio::pin!(anonymous, foreground);
+
+        // Hold the owner's first page. An ordinary count can take the
+        // only scan slot and the journal before the owner continues.
+        tokio::select! {
+            job = jobs.recv() => job.unwrap()(&mut store),
+            _ = &mut anonymous => panic!("expected owner snapshot"),
+        }
+        let page = tokio::select! {
+            job = jobs.recv() => job.unwrap(),
+            _ = &mut anonymous => panic!("expected first page"),
+        };
+        assert_eq!(scans.available_permits(), 1);
+        tokio::select! {
+            job = jobs.recv() => job.unwrap()(&mut store),
+            _ = &mut foreground => panic!("expected ordinary snapshot"),
+        }
+        assert_eq!(scans.available_permits(), 0);
+        assert_eq!(permits.available_permits(), 0);
+        page(&mut store);
+        // The two large messages must be separate jobs despite fitting
+        // the row limit. Neither job needs the shared permits.
+        tokio::select! {
+            job = jobs.recv() => job.unwrap()(&mut store),
+            _ = &mut anonymous => panic!("expected second page"),
+        }
+        let (branch, stats) = anonymous.await.unwrap();
+        assert_eq!(stats.user_messages, 2);
+        assert_eq!(branch, store.get_branch(branch_id).unwrap());
+        tokio::select! {
+            job = jobs.recv() => job.unwrap()(&mut store),
+            _ = &mut foreground => panic!("expected ordinary page"),
+        }
+        assert!(matches!(foreground.await.unwrap(), ServerResult::SessionStats(ordinary) if ordinary == stats));
+        assert_eq!(scans.available_permits(), 1);
+    }).await.unwrap();
 }

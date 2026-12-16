@@ -898,15 +898,31 @@ pub(in crate::agents) fn follow_up(
         )));
     }
     if let Some(mail) = mail
-        && (mail.from != parent || mail.to != id || mail.kind != MailKind::Redirect)
+        && (mail.from != parent
+            || mail.to != id
+            || !(mail.kind == MailKind::Redirect
+                || (child.state == AgentState::Complete
+                    && mail.kind == MailKind::Question
+                    && mail.reply_to.is_none()
+                    && mail.attachments.is_empty())))
     {
         return Err(StoreError::Invalid(
-            "a follow-up objective is redirect mail from the parent to the child".into(),
+            "Use question only to reopen a completed direct child. Use objective for new work."
+                .into(),
         ));
     }
     let name = session_label(c, id)?;
     let send = |mail: &AgentMail| -> Result<(AgentCommandResult, Option<mail::AcceptedMail>)> {
-        let accepted = mail::send(c, limits, actor, policy, blobs, mail, now)?;
+        let accepted = mail::send(
+            c,
+            limits,
+            actor,
+            policy,
+            blobs,
+            mail,
+            now,
+            mail.kind == MailKind::Question,
+        )?;
         Ok((
             AgentCommandResult::Mail(Box::new(accepted.envelope.clone())),
             Some(accepted),
@@ -957,7 +973,7 @@ pub(in crate::agents) fn follow_up(
         AgentState::Complete | AgentState::Failed => match mail {
             Some(mail) => send(mail),
             None => Err(StoreError::Conflict(format!(
-                "{name} finished. Give an objective to reopen it, or send mail to ask about its result."
+                "{name} finished. Use agent_follow_up with a new objective, or with question for a completed child."
             ))),
         },
         AgentState::Cancelled => Err(StoreError::Conflict(format!(

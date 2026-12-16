@@ -75,6 +75,100 @@ fn root_reads(fixture: &mut Fixture, at: u64) {
     fixture.store.settle_agent_turn(claim.run.id, at).unwrap();
 }
 
+/// A finished child may have read an ordinary question before it closed.
+/// The answer run for a new parent request must not owe both answers.
+#[test]
+fn reopening_a_finished_child_only_owes_the_explicit_follow_up() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let (child, actor) = running_child(&mut fixture);
+    let AgentActor::Session { lease, .. } = actor else {
+        unreachable!()
+    };
+    let parent = AgentActor::Session {
+        id: root,
+        lease: fixture.run(root, fixture.branch),
+    };
+    let old = mail(
+        &mut fixture,
+        parent,
+        (root, child.id),
+        MailKind::Question,
+        None,
+        "What will you check?",
+    );
+    consume(
+        &mut fixture,
+        child.id,
+        child.branch_id,
+        lease,
+        old.item.sequence,
+    );
+    let unread = InboxQuery {
+        unread_only: true,
+        ..all()
+    };
+    assert_eq!(page(&fixture, child.id, unread, ENGINE, 12).len(), 1);
+    run_state(&mut fixture, lease, RunState::Completed);
+    let current = fixture.store.get_agent(child.id).unwrap();
+    fixture
+        .operation(
+            AgentActor::Controller,
+            &change(&current, AgentState::Complete),
+        )
+        .unwrap();
+    fixture.store.settle_agent_turn(lease.run_id, 13).unwrap();
+    fixture.reopen();
+    assert!(!fixture.store.agent_wake_pending(child.id).unwrap());
+
+    let AgentCommand::SendMail(mail) = send(
+        root,
+        child.id,
+        MailKind::Question,
+        None,
+        "Which check passed?",
+    )
+    .command
+    else {
+        unreachable!()
+    };
+    let follow = AgentRequest {
+        id: CommandId::new(),
+        command: AgentCommand::FollowUp {
+            id: child.id,
+            mail: Some(mail),
+        },
+    };
+    let question = accepted(fixture.operation(parent, &follow).unwrap());
+    fixture.reopen();
+    assert_eq!(
+        fixture
+            .store
+            .implicit_answer(child.id, MailId::new())
+            .unwrap(),
+        (root, question.context.id)
+    );
+    let summary = fixture.store.mailbox_summary(child.id, ENGINE, 14).unwrap();
+    assert_eq!(summary.open_questions, 1);
+    assert_eq!(summary.questions[0].id, question.context.id);
+    for newest_first in [false, true] {
+        let items = page(
+            &fixture,
+            child.id,
+            InboxQuery {
+                newest_first,
+                ..unread
+            },
+            ENGINE,
+            14,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "Which check passed?");
+    }
+    // The old question is still in history.
+    assert_eq!(page(&fixture, child.id, all(), ENGINE, 14).len(), 2);
+}
+
 #[test]
 fn inbox_reports_each_message_state_and_pages_unread_newest_first() {
     let mut fixture = Fixture::new();
@@ -961,4 +1055,79 @@ fn unread_inbox_pages_keep_the_questions_a_chat_owes_after_it_read_them() {
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(bodies[0].ends_with("\nKeep it."), "{bodies:?}");
     assert_eq!(bodies[1], "Tests pass.");
+}
+
+#[test]
+fn moving_a_finished_worktree_preserves_the_parents_pending_question() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let mut request = child_request(root);
+    let AgentCommand::Spawn(spec) = &mut request.command else {
+        unreachable!()
+    };
+    spec.workspace = AgentWorkspace::Worktree {
+        directory: "/state/worktrees/review".into(),
+        branch: "quip/review".into(),
+        base_commit: "a".repeat(40),
+    };
+    let child = spec.id;
+    f.operation(AgentActor::User, &request).unwrap();
+    let lease = f
+        .store
+        .claim_agent_turn(child, "fixture-qwen", 2)
+        .unwrap()
+        .unwrap()
+        .run
+        .lease();
+    run_state(&mut f, lease, RunState::Completed);
+    let running = f.store.get_agent(child).unwrap();
+    f.operation(
+        AgentActor::Controller,
+        &change(&running, AgentState::Complete),
+    )
+    .unwrap();
+    f.store.settle_agent_turn(lease.run_id, 10).unwrap();
+    let done = f.store.get_agent(child).unwrap();
+    let parent = AgentActor::Session {
+        id: root,
+        lease: f.run(root, f.branch),
+    };
+    let AgentCommand::SendMail(mail) =
+        send(root, child, MailKind::Question, None, "What did you find?").command
+    else {
+        unreachable!()
+    };
+    let question = accepted(
+        f.operation(
+            parent,
+            &AgentRequest {
+                id: CommandId::new(),
+                command: AgentCommand::FollowUp {
+                    id: child,
+                    mail: Some(mail),
+                },
+            },
+        )
+        .unwrap(),
+    );
+    assert!(f.store.agent_wake_pending(child).unwrap());
+    f.store
+        .rewrite_cwd_prefix("/state".as_ref(), "/moved".as_ref(), 12)
+        .unwrap();
+    f.reopen();
+    let moved = f.store.get_agent(child).unwrap();
+    assert!(moved.revision > done.revision);
+    assert_eq!(moved.assignment_event, done.assignment_event);
+    assert!(f.store.agent_wake_pending(child).unwrap());
+    assert_eq!(
+        f.store.implicit_answer(child, MailId::new()).unwrap(),
+        (root, question.context.id)
+    );
+    let claim = f
+        .store
+        .claim_agent_turn(child, "fixture-qwen", 14)
+        .unwrap()
+        .unwrap();
+    assert!(claim.answer.is_some());
+    assert_eq!(f.store.get_agent(child).unwrap(), moved);
 }

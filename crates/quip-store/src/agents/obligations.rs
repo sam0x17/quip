@@ -20,9 +20,8 @@ pub(super) struct OpenQuestion {
     pub waiting: bool,
 }
 
-/// The unanswered questions anyone asked `owner`, including those the user
-/// sent acting as the asker, whose asker can still read an answer: its chat
-/// is not deleted and it is not a cancelled agent. Oldest first.
+/// Questions `owner` can still answer and whose askers can still read
+/// the answer, including those the user sent as the asker. Oldest first.
 pub(super) fn owed_questions(
     c: &Connection,
     owner: SessionId,
@@ -65,8 +64,9 @@ macro_rules! open_question {
 
 pub(super) const OWED_QUESTIONS: &str = concat!(
     open_question!(),
-    " AND q.recipient = ?1
-       AND NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.sender AND qs.archived = 1)
+    " AND q.recipient = ?1 AND ",
+    answerable!(),
+    " AND NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.sender AND qs.archived = 1)
        AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.sender AND qr.state = 'cancelled')
      ORDER BY qa.first_event LIMIT ?2"
 );

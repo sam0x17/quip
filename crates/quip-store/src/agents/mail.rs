@@ -278,6 +278,7 @@ pub(crate) fn consumed(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn send(
     c: &Connection,
     limits: &MailLimits,
@@ -286,6 +287,7 @@ pub(super) fn send(
     blobs: &BlobStore,
     mail: &AgentMail,
     now: TimestampMs,
+    follow_up_question: bool,
 ) -> Result<AcceptedMail> {
     require_sender(c, actor, mail.from, Purpose::Send)?;
     let origin = match actor {
@@ -334,7 +336,9 @@ pub(super) fn send(
         )));
     }
     let child_to_parent = find_agent(c, mail.from)?.is_some_and(|agent| agent.parent_id == mail.to);
-    let parent_to_child = recipient.is_some_and(|agent| agent.parent_id == mail.from);
+    let parent_to_child = recipient
+        .as_ref()
+        .is_some_and(|agent| agent.parent_id == mail.from);
     if !child_to_parent && !parent_to_child {
         return Err(StoreError::Invalid(format!(
             "Not sent: {} is not your parent or direct child. Mail goes one level at a time.",
@@ -379,9 +383,32 @@ pub(super) fn send(
         mail
     };
     let correlation_id = correlation(c, mail)?;
+    let completed = recipient
+        .as_ref()
+        .filter(|child| child.state == AgentState::Complete);
+    // A human asking directly on the parent’s behalf is also an explicit
+    // request. Only a work turn can use the model's follow-up command.
+    let reopened_assignment = if let Some(child) = completed
+        && mail.kind == MailKind::Question
+    {
+        if !parent_to_child || !(follow_up_question || origin == AgentMailOrigin::User) {
+            return Err(StoreError::Conflict(format!(
+                "Not sent: {} has completed its assignment. Only its parent can explicitly reopen it with agent_follow_up and question.",
+                session_label(c, mail.to)?
+            )));
+        }
+        Some(child.assignment_event)
+    } else {
+        None
+    };
     let unread = waking_unread(c, mail.to)?;
     let limit = policy.max_pending_mail.get();
-    if unread >= u64::from(limit) {
+    // Reserve a single slot to reopen a finished assignment even when
+    // accumulated notes or a final status filled its ordinary mailbox.
+    let reopening = completed.is_some()
+        && parent_to_child
+        && (mail.kind == MailKind::Redirect || reopened_assignment.is_some());
+    if unread >= u64::from(limit) && (!reopening || turns::wake_pending(c, limits, mail.to)?) {
         return Err(StoreError::Busy(format!(
             "Not sent: {} has {unread} unread messages (limit {limit}). They are delivered at its next turn. Send again after it reads them.",
             peer_label(c, mail.from, mail.to)?
@@ -392,6 +419,7 @@ pub(super) fn send(
         follow_up(c, policy, mail.to, now)?;
     }
     let mut context = AgentMailContext::new(mail.id, correlation_id, origin);
+    context.reopened_assignment = reopened_assignment;
     // Mail sent from an answer run carries its chain, which bounds the
     // answer runs one exchange starts.
     if let AgentActor::Session { lease, .. } = actor

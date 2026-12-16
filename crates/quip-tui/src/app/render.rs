@@ -1266,9 +1266,15 @@ impl App {
         }
 
         let mut parts = Vec::new();
-        let totals = self
-            .totals
-            .shown(self.session.as_ref().map(|session| session.id));
+        let session = self.session.as_ref().map(|session| session.id);
+        if let Some(id) = self.anonymous.id
+            && session == Some(id)
+            && !self.anonymous.lost
+            && let Some(label) = self.totals.anonymous_label(id)
+        {
+            parts.push(label.into());
+        }
+        let totals = self.totals.shown(session);
         if totals.input > 0 {
             parts.push(format!("↑{}", format_tokens(totals.input)));
         }
@@ -1733,7 +1739,12 @@ impl App {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let state = match row.run.as_ref().map(|run| run.state) {
+            let state = match row
+                .run
+                .as_ref()
+                .filter(|_| !row.assignment_closed())
+                .map(|run| run.state)
+            {
                 Some(RunState::Running) => " running",
                 Some(RunState::Waiting)
                     if row.run.as_ref().is_some_and(super::retry::backing_off) =>
@@ -1808,11 +1819,6 @@ impl App {
             if row.shell == Some(SessionShellActivity::Running) {
                 right.push_str(" shell running");
             }
-            let right = if let Some((agent, label)) = agent.zip(agent_state) {
-                format!("agent {label} · {} · {right}", agent.model)
-            } else {
-                right
-            };
             let badges = row
                 .coordination
                 .mail
@@ -1824,18 +1830,21 @@ impl App {
             } else {
                 format!("{badges} · {right}")
             };
-            let right = match row.coordination.child_count {
-                0 => right,
-                count => {
-                    let active = row.coordination.active_descendants;
-                    let members = if count == 1 { "child" } else { "children" };
-                    let count = if active == 0 {
-                        format!("{count} {members}")
-                    } else {
-                        format!("{count} {members}, {active} active agents")
-                    };
-                    format!("{count} · {right}")
+            let counts = row.coordination.agent_counts();
+            let right = if counts.is_empty() {
+                right
+            } else {
+                format!("{counts} · {right}")
+            };
+            // Keep the assignment state ahead of counts and mail badges
+            // so a narrow screen still distinguishes a finished parent
+            // from its active descendants.
+            let right = match agent.zip(agent_state) {
+                Some((agent, label)) if row.assignment_closed() => {
+                    format!("history · {label} · {} · {right}", agent.model)
                 }
+                Some((agent, label)) => format!("agent {label} · {} · {right}", agent.model),
+                None => right,
             };
             let name_width = usize::from(width)
                 .saturating_sub(cursor.width() + marker.width() + right.width() + 2)

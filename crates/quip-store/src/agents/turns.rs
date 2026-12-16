@@ -4,11 +4,11 @@ mod waits;
 
 use super::*;
 use serde::Deserialize;
-pub(crate) use waits::condition as wait_condition;
 pub(super) use waits::{
     already_resolved, recover_registered_wait, resolved_by as wait_resolved_by, retire_read_answer,
     time_out_waits,
 };
+pub(crate) use waits::{condition as wait_condition, retire_read_child};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AgentTurnClaim {
@@ -402,6 +402,30 @@ fn mark_settled(c: &Connection, id: RunId, now: TimestampMs) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn settled_child_wake(c: &Connection, id: RunId) -> Result<bool> {
+    if !schema_available(c)? {
+        return Ok(false);
+    }
+    let cause: Option<String> = c
+        .query_row(
+            "SELECT cause FROM agent_turns
+         WHERE run_id = ?1 AND kind = 'work' AND settled = 1 AND mail_started = 0",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(cause) = cause else {
+        return Ok(false);
+    };
+    check_record(&cause)?;
+    Ok(matches!(
+        serde_json::from_str(&cause)?,
+        AgentTurnTrigger::WaitResolved {
+            wait: AgentWait::Child { .. }
+        }
+    ))
 }
 
 fn recorded_turn(c: &Connection, id: RunId) -> Result<Option<AgentTurnClaim>> {

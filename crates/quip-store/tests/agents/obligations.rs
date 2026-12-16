@@ -1150,72 +1150,65 @@ fn a_cut_final_reply_says_so() {
     }
 }
 
-/// A finished agent still answers in a one-turn answer run, so a wait for
-/// its answer holds when it finishes, and a wait registered after it
-/// finished is admitted. The answer ends it.
+/// An ordinary question from before completion cannot restart the
+/// assignment. The parent must never wait forever for that reply.
 #[test]
-fn an_answer_wait_on_a_finished_agent_holds_until_it_answers() {
-    let mut fixture = Fixture::new();
-    let root = fixture.root;
-    let (child, _) = running_child(&mut fixture, root);
-    let lease = fixture.run(root, fixture.branch);
-    let question = ask(
-        &mut fixture,
-        AgentActor::Session { id: root, lease },
-        root,
-        child.id,
-    );
-    let current = fixture.store.get_agent(child.id).unwrap();
-    fixture
-        .operation(
-            AgentActor::Controller,
-            &change(&current, AgentState::Complete),
-        )
-        .unwrap();
-    let wait = AgentWait::Answer {
-        correlation_id: question,
-        timeout_seconds: None,
-    };
-    let invocation = tool_call(
-        &mut fixture,
-        lease,
-        "agent_wait",
-        serde_json::to_value(wait).unwrap(),
-        EffectKind::Mutating,
-    );
-    assert!(
-        fixture
-            .store
-            .register_agent_wait(lease, invocation, &wait, 9)
-            .unwrap(),
-        "a finished agent can still answer"
-    );
-    assert_eq!(
-        fixture
-            .store
-            .registered_agent_wait(lease, invocation)
-            .unwrap(),
-        Some(true)
-    );
-    fixture
-        .operation(
-            AgentActor::User,
-            &send(
-                child.id,
-                root,
-                MailKind::Answer,
-                Some(question),
-                "fixture.txt",
-            ),
-        )
-        .unwrap();
-    assert_eq!(
-        fixture
-            .store
-            .registered_agent_wait(lease, invocation)
-            .unwrap(),
-        Some(false)
-    );
+fn completion_resolves_old_answer_waits_without_waking_the_child() {
+    for already_finished in [false, true] {
+        let mut fixture = Fixture::new();
+        let root = fixture.root;
+        let (child, _) = running_child(&mut fixture, root);
+        let lease = fixture.run(root, fixture.branch);
+        let question = ask(
+            &mut fixture,
+            AgentActor::Session { id: root, lease },
+            root,
+            child.id,
+        );
+        let finish = |fixture: &mut Fixture| {
+            let current = fixture.store.get_agent(child.id).unwrap();
+            fixture
+                .operation(
+                    AgentActor::Controller,
+                    &change(&current, AgentState::Complete),
+                )
+                .unwrap();
+        };
+        if already_finished {
+            finish(&mut fixture);
+        }
+        let wait = AgentWait::Answer {
+            correlation_id: question,
+            timeout_seconds: None,
+        };
+        let invocation = tool_call(
+            &mut fixture,
+            lease,
+            "agent_wait",
+            serde_json::to_value(wait).unwrap(),
+            EffectKind::Mutating,
+        );
+        assert_eq!(
+            fixture
+                .store
+                .register_agent_wait(lease, invocation, &wait, 9)
+                .unwrap(),
+            !already_finished
+        );
+        if !already_finished {
+            finish(&mut fixture);
+        }
+        fixture.reopen();
+        assert!(!fixture.store.agent_wake_pending(child.id).unwrap());
+        assert!(!fixture.store.agent_awaits_answer(root).unwrap());
+        assert_eq!(
+            fixture
+                .store
+                .registered_agent_wait(lease, invocation)
+                .unwrap(),
+            Some(false)
+        );
+    }
 }
 
 #[test]

@@ -223,9 +223,8 @@ impl Store {
         }
         let jobs = jobs::running_jobs(c, Some(id))?;
         Ok(MailboxSummary {
-            // A one-turn reply leaves the assignment paused or finished.
-            // Show the live run first, even at the fan-out limit. A model
-            // switch likewise changes the chat, not the original assignment.
+            // A terminal assignment stays in history even during a one-off
+            // reply. An explicit new objective returns it to pending.
             active_agents: page_records(
                 c,
                 "SELECT json_object(
@@ -245,7 +244,8 @@ impl Store {
                  LEFT JOIN chat_model_preferences p ON p.session_id=a.id
                  LEFT JOIN runs r ON r.session_id=a.id AND r.branch_id=a.branch_id
                     AND r.state NOT IN ('completed','cancelled') AND r.state IN ('running','waiting')
-                 WHERE a.parent_id=?1 AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))
+                 WHERE a.parent_id=?1 AND a.state NOT IN ('complete','cancelled','failed')
+                    AND (r.id IS NOT NULL OR a.state IN ('pending','running','waiting'))
                  ORDER BY r.id IS NULL, a.id LIMIT ?2",
                 params![id.to_string(), AgentSettings::MAX_FAN_OUT],
             )?,
@@ -350,15 +350,17 @@ impl Store {
 macro_rules! inbox_page {
     ($order:literal) => {
         concat!(
-            "SELECT json_object('item', json(m.record), 'context', json(a.record),
-                                'accepted_at', a.accepted_at)
-             FROM mail m LEFT JOIN agent_mail a ON a.id = m.id
+            "SELECT json_object('item', json(m.record), 'context', json(qa.record),
+                                'accepted_at', qa.accepted_at)
+             FROM mail m LEFT JOIN agent_mail qa ON qa.id = m.id
              WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence < ?3
                AND (m.sequence > ?5
                     OR m.sequence IN (SELECT value FROM json_each(?7) AS owed_external)
-                    OR (?6 AND a.id IS NOT NULL AND EXISTS(
+                    OR (?6 AND qa.id IS NOT NULL AND EXISTS(
                         SELECT 1 FROM mail q WHERE q.id = m.id
                           AND json_extract(q.record, '$.mail.kind') = 'question' AND ",
+            answerable!(),
+            " AND ",
             unanswered!(),
             " AND NOT EXISTS(SELECT 1 FROM sessions qs WHERE qs.id = q.sender AND qs.archived = 1)
               AND NOT EXISTS(SELECT 1 FROM agents qr WHERE qr.id = q.sender

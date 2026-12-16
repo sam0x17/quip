@@ -28,7 +28,10 @@ pub(crate) fn apply_at(
             let session = tx.get_session(request.session_id)?;
             let id = GoalId(request.id.0);
             match &request.command {
-                GoalUserCommand::Create { spec } => {
+                GoalUserCommand::Create { spec } | GoalUserCommand::CreateAfterChat { spec, .. } => {
+                    if let GoalUserCommand::CreateAfterChat { lease, .. } = &request.command {
+                        tx.yield_paused_child_wake(session.id, *lease)?;
+                    }
                     no_active_run(tx, session.id)?;
                     create(tx, blobs, id, &session, GoalSlot::Active, spec, now)?;
                 }

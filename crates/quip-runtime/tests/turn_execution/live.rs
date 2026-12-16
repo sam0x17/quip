@@ -15,7 +15,7 @@ async fn preview(
     preview
 }
 
-async fn preview_matching(
+pub(super) async fn preview_matching(
     client: &mut Client,
     run_id: RunId,
     after: Option<PreviewCursor>,
@@ -68,7 +68,7 @@ async fn last_event(client: &mut Client) -> EventSequence {
     last_event
 }
 
-async fn chunked(stream: &mut TcpStream, body: &str) {
+pub(super) async fn chunked(stream: &mut TcpStream, body: &str) {
     bounded(stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")).await.unwrap();
     chunk(stream, body).await;
 }

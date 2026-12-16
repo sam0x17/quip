@@ -962,7 +962,12 @@ impl Worker {
         let mut rows = Vec::new();
         if let Some(agent) = &self.agent_card {
             rows.push(format!(
-                "Current assignment · {}\n{}",
+                "{} · {}\n{}",
+                if agent.state.is_terminal() {
+                    "Previous assignment"
+                } else {
+                    "Current assignment"
+                },
                 agents::state_label(agent.state),
                 agent.objective
             ));
@@ -973,6 +978,9 @@ impl Worker {
         let incoming = self
             .mail_counts(session.id, children.clone().map(|record| record.id))
             .await?;
+        // Separate results on this page without changing the server's
+        // cursor order or losing access to finished children by name.
+        let mut history = Vec::new();
         for record in children {
             let name = self.chat_name(record.id).await;
             let outgoing = if incoming.is_some() {
@@ -1020,7 +1028,16 @@ impl Worker {
                 .chars()
                 .take(240)
                 .collect::<String>();
-            rows.push(format!("{}\n{objective}", columns.join(" · ")));
+            let row = format!("{}\n{objective}", columns.join(" · "));
+            if record.state.is_terminal() {
+                history.push(row);
+            } else {
+                rows.push(row);
+            }
+        }
+        if !history.is_empty() {
+            rows.push("Agent history".into());
+            rows.extend(history);
         }
         if rows.is_empty() {
             rows.push("No agent activity on this page.".into());

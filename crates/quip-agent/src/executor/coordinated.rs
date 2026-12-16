@@ -92,6 +92,8 @@ pub struct AgentFollowUpArgs {
     pub agent_id: AgentId,
     #[serde(default)]
     pub objective: Option<String>,
+    #[serde(default)]
+    pub question: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -229,7 +231,7 @@ impl ModelTool {
                 &[],
             ),
             Self::Send => schema(
-                "Send a durable message to your parent or a direct child. It reaches the recipient automatically as part of its conversation and wakes it if it is idle. Use question when you need a reply; the answer arrives automatically, so you do not need agent_wait. For an answer, set reply_to to the question's message ID; an answer that sets neither reply_to nor recipient answers the only open question you owe. A reply goes to the other participant of the message in reply_to, so recipient can be left out. Messages from your agents arrive automatically; do not poll for them. The result says when the recipient will see the message. Do not send acknowledgement-only messages.",
+                "Send a durable message to your parent or a direct child. It wakes an idle recipient. A completed child stays closed. Use agent_follow_up with question to explicitly reopen it for a reply. Use question when you need a reply; the answer arrives automatically, so you do not need agent_wait. For an answer, set reply_to to the question's message ID; an answer that sets neither reply_to nor recipient answers the only open question you owe. A reply goes to the other participant of the message in reply_to, so recipient can be left out. Messages from your agents arrive automatically; do not poll for them. The result says when the recipient will see the message. Do not send acknowledgement-only messages.",
                 json!({"recipient": id(), "kind": {"enum": ["update", "question", "answer", "redirect", "result"]},
                 "body": text(), "reply_to": id(), "attachments": {"type": "array", "items": {
                     "type": "object", "properties": {"sha256": {"type": "string"},
@@ -251,8 +253,8 @@ impl ModelTool {
                 &["agent_id"],
             ),
             Self::FollowUp => schema(
-                "Resume a direct child you paused, reopen a finished child with a new objective, or give a running child a new objective. The objective is sent as redirect mail.",
-                json!({"agent_id": id(), "objective": text()}),
+                "Resume a direct child you paused. Set question to explicitly reopen a completed child for a reply while keeping its report. Set objective to assign new work instead. Leave finished children closed unless you need a follow-up.",
+                json!({"agent_id": id(), "objective": text(), "question": text()}),
                 &["agent_id"],
             ),
             Self::Result => schema(

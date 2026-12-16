@@ -4,6 +4,15 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Once the parent has answered a child's final report, clearing a held goal
+no longer starts another turn for that report. A new goal can replace a
+paused automatic child wake from an earlier build after checking the
+displayed pause and confirming that the turn used no tools. A completed
+child stays out of the active list. The resume picker folds finished
+groups, and `/agents` lists finished children under **Agent history**.
+The parent can explicitly reopen a child with `agent_follow_up` and a
+question to keep the original result, or assign new work with an objective.
+
 Agents can delegate across configured model providers and ask for a
 specific effort. The terminal groups active agents by model and effort,
 shows names and elapsed times and can open each child’s timeline. Quip
@@ -76,11 +85,13 @@ The performance harness checks history pages close to 2 MiB and the
 8 MiB frame limit. It rejects a duplicate report ID before writing
 samples. Report redaction covers logins named like the executable.
 
-Opening a chat shows its newest messages while Quip counts the rest on a
-separate connection. An explicit `/session` report also leaves the
-interactive connection free for steering and interrupts. The daemon
-admits two counts at once. After mapping imported sources, each count
-reads up to 128 nodes per journal job.
+Opening a chat shows its newest messages while Quip counts the rest.
+Saved and temporary chats use separate readers. Anonymous chats share a
+background count with `/session` on the owning connection. Steering and
+interrupts can still run while counting. The daemon admits two ordinary
+counts at once. After mapping imported sources, each count reads up to
+128 nodes per journal job. Each anonymous owner has a private count,
+limited to 128 nodes and 1 MiB per job, outside the shared permit pool.
 A test inserts a write between pages and checks that the first count stays
 at 129 messages while the next sees 130. The headless client tests cover
 abandoned branches, imported files, and switching between model providers.

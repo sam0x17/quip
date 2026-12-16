@@ -562,13 +562,10 @@ fn question_to_a_finished_child_starts_an_answer_run() {
     );
     let view = fixture.policy.mail_view();
     let summary = fixture.store.mailbox_summary(root, view, 9).unwrap();
-    let [row] = summary.active_agents.as_slice() else {
-        panic!("a finished child is answering");
-    };
-    assert_eq!(row.agent_id, child.id);
-    assert_eq!(row.run_id, Some(answer.run.id));
-    assert_eq!(row.state, AgentState::Running);
-    assert_eq!(row.started_at_ms, 9);
+    assert!(
+        summary.active_agents.is_empty(),
+        "the assignment remains closed"
+    );
     let receipt = fixture
         .store
         .execute(
@@ -2239,16 +2236,13 @@ fn answer_run_chains_stop_at_three() {
     let (child, child_lease, _) = running(&mut fixture);
     run_state(&mut fixture, child_lease, RunState::Completed);
     fixture
-        .operation(
-            AgentActor::Controller,
-            &change(&child, AgentState::Complete),
-        )
+        .operation(AgentActor::Controller, &change(&child, AgentState::Failed))
         .unwrap();
     fixture
         .store
         .settle_agent_turn(child_lease.run_id, 4)
         .unwrap();
-    // The root reads the child's completion, then the user pauses it.
+    // A failed child can answer without resuming work. Pause its root.
     let root_lease = fixture.run(root, branch);
     let completion = fixture.store.mailbox_cursor(root).unwrap().accepted;
     consume(&mut fixture, root, branch, root_lease, completion);

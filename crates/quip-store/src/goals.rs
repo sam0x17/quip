@@ -193,6 +193,30 @@ impl GoalTransaction<'_> {
         commands::live_run(self.connection, id)
     }
 
+    /// A previous daemon could wake a root for a child report it had
+    /// already answered. Only the user's explicit new goal may replace
+    /// the paused continuation they saw. A normal prompt, an answer,
+    /// or a turn that already used tools keeps the chat.
+    pub fn yield_paused_child_wake(
+        &mut self,
+        session_id: SessionId,
+        lease: RunLease,
+    ) -> Result<()> {
+        if self.active_goal(session_id)?.is_none()
+            && let Some(run) = self.active_run(session_id)?
+            && run.lease() == lease
+            && run.state == RunState::Paused
+            && run.final_response.is_none()
+            && agents::turns::settled_child_wake(self.connection, run.id)?
+            && self.list_run_tools(run.id, None, 1)?.is_empty()
+        {
+            return self.yield_chat_turn(session_id, lease);
+        }
+        Err(StoreError::Conflict(
+            "Finish the current chat turn before starting a goal.".into(),
+        ))
+    }
+
     /// End only the stopped ordinary turn named by the caller. This
     /// shares the resume transaction and the normal tool safety checks.
     pub fn yield_chat_turn(&mut self, session_id: SessionId, lease: RunLease) -> Result<()> {
@@ -692,6 +716,11 @@ impl GoalTransaction<'_> {
         } else {
             GoalRevisionKind::Transition
         };
+        if previous.slot == GoalSlot::Active && slot == GoalSlot::History {
+            // An older daemon may have handled the report while the
+            // ordinary wait was hidden. Remove it from scheduler polling.
+            agents::turns::retire_read_child(self.connection, previous.session_id)?;
+        }
         self.publish(goal, kind, Some(detail), Some(&previous))
     }
 

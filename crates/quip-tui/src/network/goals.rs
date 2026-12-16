@@ -136,6 +136,9 @@ impl Worker {
                 return Ok(GoalEffect::Show(lines.join("\n")));
             }
             goal::Action::Create(spec) => GoalUserCommand::Create { spec },
+            goal::Action::CreateAfterChat { spec, lease } => {
+                GoalUserCommand::CreateAfterChat { spec, lease }
+            }
             goal::Action::Queue(spec) => GoalUserCommand::Queue { spec },
             goal::Action::Change(id, change) => {
                 if id.is_none() && matches!(change, goal::Change::StopAfterTool { .. }) {
@@ -322,7 +325,9 @@ enum GoalEffect {
 pub(super) fn goal_receipt(request: &GoalRequest, started: bool) -> String {
     let new_goal_id = GoalId(request.id.0);
     let (verb, id) = match &request.command {
-        GoalUserCommand::Create { .. } => ("started", new_goal_id),
+        GoalUserCommand::Create { .. } | GoalUserCommand::CreateAfterChat { .. } => {
+            ("started", new_goal_id)
+        }
         GoalUserCommand::Queue { .. } if started => ("started", new_goal_id),
         GoalUserCommand::Queue { .. } => ("added to the queue", new_goal_id),
         GoalUserCommand::Replace { .. } => ("replaced", new_goal_id),

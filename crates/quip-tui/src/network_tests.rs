@@ -770,7 +770,7 @@ pub(super) async fn answer_trust(stream: &mut BufReader<tokio::net::UnixStream>,
 
 /// Clear the previous count until the new chat has been counted.
 fn totals_for(update: Option<Update>, id: SessionId) -> bool {
-    matches!(update, Some(Update::Totals { session_id, usage: None }) if session_id == id)
+    matches!(update, Some(Update::Totals { session_id, usage: None, counting: false }) if session_id == id)
 }
 
 async fn read_request(stream: &mut BufReader<tokio::net::UnixStream>) -> ClientRequest {
@@ -1151,6 +1151,89 @@ fn running_goal(goal_id: GoalId, session_id: SessionId, revision: u64) -> Server
         reason: None,
         work_items: Vec::new(),
     })))
+}
+
+#[tokio::test]
+async fn create_after_chat_keeps_the_displayed_lease_and_restores_refused_drafts() {
+    async fn round_trip(refusal: Option<ErrorCode>) {
+        let (_directory, paths, listener) = fixture();
+        let (chat, _) = session();
+        let session_id = chat.id;
+        let mut current = running_run(&chat);
+        current.state = RunState::Paused;
+        let lease = current.lease();
+        current.epoch += 1;
+        let spec = GoalSpec {
+            objective: "finish λ".into(),
+            criteria: vec!["Tests pass".into()],
+        };
+        let expected = GoalUserCommand::CreateAfterChat {
+            spec: spec.clone(),
+            lease,
+        };
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let request = read_request(&mut stream).await;
+            let ClientAction::GoalCommand(command) = &request.action else {
+                panic!("expected a goal command")
+            };
+            assert_eq!(command.session_id, session_id);
+            assert_eq!(command.command, expected);
+            let result = match refusal {
+                Some(code) => Err(ProtocolError::new(code, "refused goal command")),
+                None => Ok(ServerResult::GoalCommand(GoalOperationOutcome {
+                    command_id: command.id,
+                    first_event: 10,
+                    last_event: 11,
+                })),
+            };
+            reply_result(&mut stream, &request, result).await;
+            GoalId(command.id.0)
+        });
+        let mut client = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        client.updates = updates;
+        client.attached = Some(chat);
+        client.run = Some(current);
+        let draft = "/goal finish λ\n- Tests pass";
+        client
+            .handle(Action::Goal {
+                session_id,
+                action: goal::Action::CreateAfterChat { spec, lease },
+                draft: draft.into(),
+            })
+            .await
+            .unwrap();
+        let id = server.await.unwrap();
+        assert!(client.pending.is_none());
+        let events = drain(&mut rx);
+        if refusal.is_some() {
+            assert!(
+                matches!(events.as_slice(), [Update::Error { draft: Some(text), .. }] if text == draft)
+            );
+        } else {
+            let [
+                Update::GoalStarted(owner, goal),
+                Update::GoalNotice(message),
+            ] = events.as_slice()
+            else {
+                panic!("expected both start and receipt notices")
+            };
+            assert_eq!(*owner, session_id);
+            assert_eq!(*goal, id);
+            assert_eq!(message, &format!("Goal started ({id})."));
+        }
+    }
+
+    for refusal in [
+        None,
+        Some(ErrorCode::InvalidRequest),
+        Some(ErrorCode::Conflict),
+    ] {
+        tokio::time::timeout(Duration::from_secs(5), round_trip(refusal))
+            .await
+            .expect("a refused command must not retry or fall back to plain goal creation");
+    }
 }
 
 #[tokio::test]
@@ -5623,6 +5706,51 @@ async fn only_a_managed_llama_engine_is_asked_why_a_run_waits() {
 }
 
 #[tokio::test]
+async fn anonymous_owner_survives_busy_shell_and_stalled_engine_polls() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let server = tokio::spawn(async move {
+            let mut owner = BufReader::new(listener.accept().await.unwrap().0);
+            let request = read_request(&mut owner).await;
+            assert!(matches!(request.action, ClientAction::UserShell(_)));
+            reply_result(
+                &mut owner,
+                &request,
+                Err(ProtocolError::new(ErrorCode::Busy, "busy")),
+            )
+            .await;
+            let mut status = BufReader::new(listener.accept().await.unwrap().0);
+            let request = read_request(&mut status).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::Engine(EngineCommand::Status)
+            ));
+            let retry = read_request(&mut owner).await;
+            assert!(matches!(retry.action, ClientAction::UserShell(_)));
+            reply(&mut owner, &retry, ServerResult::UserShell(None)).await;
+            drop(status);
+        });
+        let mut worker = worker(paths);
+        let (updates, _received) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.client = Some(connect(&worker.paths).await.unwrap());
+        worker.anonymous = Some(session.id);
+        worker.attached = Some(session);
+        worker.poll_shell().await.unwrap();
+        assert!(worker.client.is_some());
+        worker.gpu_wait.phase = Some(TurnPhase::WaitingForModel);
+        worker.refresh_gpu_wait().await;
+        assert!(worker.client.is_some());
+        worker.poll_shell().await.unwrap();
+        assert!(worker.client.is_some());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn an_engine_status_that_does_not_answer_is_dropped_after_two_seconds() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
@@ -6736,6 +6864,65 @@ async fn mailbox_summary_is_polled_on_the_tick() {
                 if session_id == id && *sent == summary
         ));
         assert!(rx.try_recv().is_err());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn agents_list_separates_history_from_open_assignments() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut chat, _) = session();
+        chat.root_id = SessionId::new();
+        chat.parent_id = Some(chat.root_id);
+        let finished = child_record(chat.id, AgentState::Complete);
+        let working = child_record(chat.id, AgentState::Running);
+        let (closed, active) = (finished.id, working.id);
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let list = read_request(&mut stream).await;
+            assert!(matches!(list.action, ClientAction::ListAgents { .. }));
+            reply(
+                &mut stream,
+                &list,
+                ServerResult::Agents(vec![finished, working]),
+            )
+            .await;
+            let inbox = read_request(&mut stream).await;
+            reply(&mut stream, &inbox, ServerResult::AgentInbox(Vec::new())).await;
+            for (id, name) in [(closed, "Kant"), (active, "Hume")] {
+                reply_session_name(&mut stream, id, name).await;
+                let mail = read_request(&mut stream).await;
+                reply(&mut stream, &mail, ServerResult::AgentInbox(Vec::new())).await;
+                let run = read_request(&mut stream).await;
+                reply(&mut stream, &run, ServerResult::ActiveRun(None)).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        worker.agent_card = Some(AgentCard {
+            objective: "Check results.".into(),
+            state: AgentState::Complete,
+            model: "fixture".into(),
+            updated_at: 3,
+        });
+        agents_command(&mut worker, chat, "").await;
+        let Some(Update::AgentNotice(notice)) = rx.recv().await else {
+            panic!("expected the agent list");
+        };
+        assert_eq!(
+            notice,
+            format!(
+                "Previous assignment · complete\nCheck results.\n\
+                 Hume · {active} · running\nBuild the parser.\n\
+                 Agent history\nKant · {closed} · complete\nBuild the parser."
+            )
+        );
         server.await.unwrap();
     })
     .await

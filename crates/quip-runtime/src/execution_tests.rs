@@ -1557,6 +1557,7 @@ async fn refused_coordination_calls_are_refusals_not_unknown_outcomes() {
                 CoordinatedCall::FollowUp(AgentFollowUpArgs {
                     agent_id: stranger,
                     objective: Some("Read it again.".into()),
+                    question: None,
                 }),
             ),
             (

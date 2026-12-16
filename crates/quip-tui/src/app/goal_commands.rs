@@ -74,11 +74,11 @@ impl App {
             self.notice(crate::goal::HELP.into());
             return true;
         }
-        let Some(session) = self.session.as_ref().map(|s| s.id) else {
+        let Some(session) = self.session.as_ref() else {
             self.status = "Open a chat before using /goal.".into();
             return false;
         };
-        let Some(branch) = self.branch.as_ref().map(|branch| branch.id) else {
+        let Some(branch) = self.branch.as_ref() else {
             self.status = "Waiting for the chat to open. Draft preserved.".into();
             return false;
         };
@@ -116,6 +116,19 @@ impl App {
         {
             command = Command::Queue(spec);
         }
+        // Bind this request before it can wait behind another command. Only
+        // the daemon can tell whether this pause followed an automatic wake.
+        if let Some(run) = &self.run
+            && run.state == quip_types::RunState::Paused
+            && self.live_goal().is_none()
+            && self.can_chat(session, branch)
+            && let Command::Create(spec) = command
+        {
+            command = Command::CreateAfterChat {
+                spec,
+                lease: run.lease(),
+            };
+        }
         let read_only = matches!(command, Command::Status(_) | Command::List(_));
         let wait = self
             .preview
@@ -135,8 +148,8 @@ impl App {
             .map(|p| p.lease);
         let stop = matches!(command, Command::Change(_, Change::Pause | Change::Cancel));
         let mut entry = Entry {
-            session,
-            branch,
+            session: session.id,
+            branch: branch.id,
             command,
             draft: text.into(),
             wait,
@@ -187,7 +200,9 @@ impl App {
         }
         match entry.command {
             Command::Queue(_) => self.live_goal().is_none(),
-            Command::Create(_) | Command::Change(_, Change::Replace(_)) => true,
+            Command::Create(_)
+            | Command::CreateAfterChat { .. }
+            | Command::Change(_, Change::Replace(_)) => true,
             Command::Change(_, Change::Resume(..) | Change::Reopen | Change::Edit(_)) => {
                 !self.active_goal()
             }
@@ -255,6 +270,7 @@ impl App {
         let starts = matches!(
             entry.command,
             Command::Create(_)
+                | Command::CreateAfterChat { .. }
                 | Command::Change(_, Change::Resume(..) | Change::Replace(_) | Change::Reopen)
         ) || (matches!(entry.command, Command::Queue(_))
             && self.live_goal().is_none()

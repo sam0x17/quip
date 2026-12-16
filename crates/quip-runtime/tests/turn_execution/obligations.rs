@@ -631,11 +631,24 @@ async fn reply_capture_answers_with_the_final_text() {
     acknowledge(&mut client, call, &run).await;
     let finished = child_at(&mut client, child.id, AgentState::Complete).await;
 
-    // The root asks and waits; the child answers in prose.
+    // Ordinary questions cannot wake a completed child. The refusal
+    // reaches the parent so it can explicitly request one reply.
     let root_run = start_turn(&mut client, &root).await;
     let (mut call, _) = request(&listener).await;
-    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
-    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let plain = json!({"recipient":child.id, "kind":"question","body":QUESTION});
+    reply(&mut call, &tool("ordinary", "agent_send", plain)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert!(super::super::child_permissions::last_result(&body).contains("agent_follow_up"));
+    assert!(client_idle(&mut client, child.id).await);
+    assert!(
+        inbox(&mut client, child.id)
+            .await
+            .iter()
+            .all(|m| m.item.mail.kind != MailKind::Question)
+    );
+    let ask = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", ask)).await;
     let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
     let (mut child_call, body) = turns.next().unwrap();
     assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
@@ -727,8 +740,8 @@ async fn finished_child_answers(prose: &str) -> (AgentInboxItem, String) {
 
     let root_run = start_turn(&mut client, &root).await;
     let (mut call, _) = request(&listener).await;
-    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
-    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let ask = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", ask)).await;
     let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
     let (mut child_call, _) = turns.next().unwrap();
     let question = newest_mail(&mut client, child.id).await.item.mail.id;
@@ -840,8 +853,8 @@ async fn recover_a_long_child_report_in_pages() {
     assert!(super::super::child_permissions::last_result(&body).contains("current agent_result"));
     // Keep the answer open between pages. Its incoming mail has advanced
     // the branch head but must leave the settled report's cursor valid.
-    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
-    reply(&mut call, &tool("ask", "agent_send", ask)).await;
+    let ask = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", ask)).await;
     let mut turns = turns_of(&listener, &[child.id, root.id]).await.into_iter();
     let (answer, _) = turns.next().unwrap();
     let (mut call, _) = turns.next().unwrap();

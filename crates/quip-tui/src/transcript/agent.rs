@@ -141,7 +141,11 @@ impl AgentCall {
             "agent_interrupt" => Self::Interrupt(id("agent_id")),
             "agent_follow_up" => Self::FollowUp {
                 agent: id("agent_id"),
-                objective: bounded(text("objective").unwrap_or_default()),
+                objective: bounded(
+                    text("objective")
+                        .or_else(|| text("question"))
+                        .unwrap_or_default(),
+                ),
             },
             "agent_list" => Self::List,
             "agent_result" => Self::Result(id("agent_id")),

@@ -5,6 +5,7 @@
  ... 26 more lines (ctrl+o to expand)
 ────────────────────────────────────────────────────────────────────────────────
 
+ Agent history
  01a25f01-02d1-75ee-9307-63c8e4d97d61 · complete · Survey notes.txt and report
  the fixture value.
 
@@ -16,8 +17,7 @@ ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rena
 
 >
 
-› ▾ Run the transcript fixture scenario.                        1 child · 12 now
-  └─ Surveyor · Survey notes.txt and repo…  agent complete · local-qwen4 · 5 now
+› ▸ Run the transcript fixture scenario.              Agent history (1) · 12 now
 
 ────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

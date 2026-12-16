@@ -9,12 +9,12 @@
 //! finishes; anything that wakes up after it, such as the root on the
 //! child's completion notice, runs to its end before the samples start.
 //!
-//! Each cycle sends the child an update from the user (`AgentCommand` with
-//! `Send`, over the socket, as the terminal client sends it) and times from
+//! Each cycle asks the child a question from the parent chat (`AgentCommand` with
+//! `Send`, as a user would) and times from
 //! the daemon's reply, which it sends once the mail is committed, to the
 //! first `GetActiveRun` reply that shows the child's new run. A connection
 //! of its own, opened before the mail is sent, polls about every
-//! millisecond. A finished child answers user mail in a one-turn answer run,
+//! millisecond. A finished child answers this explicit request in one turn,
 //! which §1.4 bounds by the claim (about 200 ms) and the admission queue;
 //! user mail is exempt from the spacing between mail-started turns, and
 //! nothing else runs, so the queue is empty. The cycle then waits for every
@@ -191,7 +191,7 @@ fn top_up(bench: &Bench) {
     bench.script((0..missing).map(|_| Response::text(ANSWER)));
 }
 
-/// Sends the child an update from the user; returns what acceptance decided.
+/// Ask as the parent. Routine updates leave a finished child idle.
 async fn send(client: &mut Client, chats: &Chats) -> Result<DeliveryDecision, Error> {
     let reply = client
         .request(ClientAction::AgentCommand(Box::new(AgentControlRequest {
@@ -199,8 +199,8 @@ async fn send(client: &mut Client, chats: &Chats) -> Result<DeliveryDecision, Er
             session_id: chats.root,
             command: AgentUserCommand::Send(Box::new(AgentSendArgs {
                 recipient: Some(chats.child),
-                kind: MailKind::Update,
-                body: "The fixture changed; check it again.".into(),
+                kind: MailKind::Question,
+                body: "Which fixture did you check?".into(),
                 reply_to: None,
                 attachments: Vec::new(),
             })),

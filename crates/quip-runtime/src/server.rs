@@ -1121,6 +1121,98 @@ async fn session_stats(
     stats.map(ServerResult::SessionStats).map_err(store_error)
 }
 
+type AnonymousStats = std::result::Result<(Branch, SessionStats), ProtocolError>;
+
+/// The owner has a private in-memory journal with no imported sources.
+/// Never hold a shared scan or blob permit while the connection is busy
+/// answering a foreground request. Only one page can be in its queue.
+async fn anonymous_stats(
+    journal: JournalHandle,
+    session_id: SessionId,
+    blobs: Arc<BlobStore>,
+) -> AnonymousStats {
+    let (branch, mut scan) = journal
+        .call(move |store| {
+            // Capture the branch head with the scan's upper ordinal so later
+            // replies can extend the count exactly once.
+            let branch = store.get_branch(store.get_session(session_id)?.active_branch)?;
+            Ok((branch, store.begin_session_stats(session_id)?))
+        })
+        .await
+        .map_err(store_error)?;
+    if scan.has_sources() {
+        return Err(protocol(
+            ErrorCode::Internal,
+            "unexpected anonymous import source",
+        ));
+    }
+    while scan.has_more() {
+        scan = journal
+            .call(move |store| scan.advance_interactive(store))
+            .await
+            .map_err(store_error)?;
+    }
+    Ok((branch, scan.finish(&blobs).map_err(store_error)?))
+}
+
+/// One count per anonymous owner. No second binding, spawned task or
+/// separate socket. Dropping this on disconnect or rebind stops the scan.
+#[derive(Default)]
+enum AnonymousCount {
+    #[default]
+    Idle,
+    Counting(Pin<Box<dyn Future<Output = AnonymousStats> + Send>>),
+    Ready(Box<AnonymousStats>),
+}
+
+impl AnonymousCount {
+    async fn read_frame(
+        &mut self,
+        stream: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    ) -> Result<Option<Vec<u8>>> {
+        // Keep one frame future even if the scan finishes between bytes.
+        // Recreating it would lose the prefix it already consumed.
+        let frame = framing::read_frame(stream);
+        tokio::pin!(frame);
+        if let Self::Counting(count) = self {
+            tokio::select! {
+                result = &mut frame => return result,
+                result = count => *self = Self::Ready(Box::new(result)),
+            }
+        }
+        frame.await
+    }
+
+    async fn poll(
+        &mut self,
+        journal: &JournalHandle,
+        session_id: SessionId,
+        blobs: &Arc<BlobStore>,
+    ) -> std::result::Result<ServerResult, ProtocolError> {
+        let session = journal
+            .call(move |store| store.get_session(session_id))
+            .await
+            .map_err(store_error)?;
+        if matches!(self, Self::Idle) {
+            *self = Self::Counting(Box::pin(anonymous_stats(
+                journal.clone(),
+                session_id,
+                blobs.clone(),
+            )));
+        }
+        if let Self::Ready(stats) = self {
+            let reply = ServerResult::AnonymousSession {
+                session,
+                stats: stats.clone(),
+            };
+            *self = Self::Idle;
+            Ok(reply)
+        } else {
+            Ok(ServerResult::Session(session))
+        }
+    }
+}
+
 async fn engine_request(
     engine: &mpsc::Sender<EngineControl>,
     request: EngineRequest,
@@ -1165,6 +1257,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         return Err(RuntimeError::ForeignPeer);
     }
     let mut binding = Binding::default();
+    let mut anonymous_count = AnonymousCount::default();
     // Persistent binds share a journal, so remember the exact session too.
     let mut inspection_session = None;
     let mut partial = None;
@@ -1181,7 +1274,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         } else {
             idle
         };
-        let frame = tokio::time::timeout(idle, framing::read_frame(&mut stream))
+        let frame = tokio::time::timeout(idle, anonymous_count.read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {
@@ -1404,6 +1497,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         resources.paths().launch.extensions.clone(),
                     );
                     inspection_session = Some(chat.id);
+                    anonymous_count = AnonymousCount::default();
                     binding.bind(Some(chat));
                     Ok(receipt)
                 }
@@ -1436,6 +1530,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 Ok(session) => {
                     let ephemeral = chat.is_some();
                     inspection_session = Some(session_id);
+                    anonymous_count = AnonymousCount::default();
                     binding.bind(chat);
                     Ok(ServerResult::BoundSession { session, ephemeral })
                 }
@@ -1621,6 +1716,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     result.map(|page| ServerResult::Context(Box::new(page)))
                 }
                 () = hung_up(&mut stream) => return Ok(()),
+            }
+        } else if let ClientAction::PollAnonymousStats { session_id } = request.action {
+            if bound
+                .as_ref()
+                .is_some_and(|chat| chat.id == session_id && chat.is_anonymous())
+            {
+                anonymous_count.poll(journal, session_id, blobs).await
+            } else {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "requires the anonymous owner",
+                ))
             }
         } else if let ClientAction::GetSessionStats { session_id } = request.action {
             tokio::select! {
@@ -2440,6 +2547,7 @@ fn dispatch(
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
         | ClientAction::GetSessionStats { .. }
+        | ClientAction::PollAnonymousStats { .. }
         | ClientAction::ListSessionCards { .. }
         | ClientAction::ReadBlob { .. }
         | ClientAction::GetToolPatch { .. }

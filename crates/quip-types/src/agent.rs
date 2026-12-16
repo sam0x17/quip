@@ -508,6 +508,11 @@ pub struct AgentMailContext {
     /// An answer Quip took from its sender's final message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub captured: bool,
+    /// The assignment event of a completed child whose parent explicitly
+    /// requested a reply. Moving its worktree changes the record revision
+    /// but leaves this assignment intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopened_assignment: Option<EventSequence>,
     /// Source of an automatic answer, if recorded. Only the sender's own
     /// public text can be returned to the recipient of this exact mail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +550,7 @@ impl AgentMailContext {
             sent_from: None,
             quiet: false,
             captured: false,
+            reopened_assignment: None,
             captured_node: None,
             external: None,
         }
@@ -1436,8 +1442,8 @@ pub enum AgentCommand {
         id: AgentId,
     },
     /// A parent resumes a child it paused, reopens a finished child, or
-    /// redirects a live one. `mail` carries the new objective as redirect
-    /// mail.
+    /// redirects a live one. A redirect supplies a new objective. A
+    /// question reopens just one reply without replacing the result.
     FollowUp {
         id: AgentId,
         mail: Option<Box<AgentMail>>,

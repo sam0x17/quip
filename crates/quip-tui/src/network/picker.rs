@@ -27,6 +27,8 @@ pub(crate) struct PickerCoordination {
     pub mail: Option<MailBadges>,
     pub child_count: usize,
     pub active_descendants: usize,
+    pub held_descendants: usize,
+    pub closed_descendants: usize,
     pub project: Option<String>,
     pub depth: usize,
     descendant_rank: Option<u8>,
@@ -34,6 +36,30 @@ pub(crate) struct PickerCoordination {
 }
 
 impl PickerCoordination {
+    /// Collapse a branch only when every known assignment below it ended.
+    /// A finished child may still have a working or paused child of its own.
+    pub(crate) fn history_only(&self) -> bool {
+        self.closed_descendants != 0 && self.active_descendants == 0 && self.held_descendants == 0
+    }
+
+    pub(crate) fn agent_counts(&self) -> String {
+        let mut parts = Vec::new();
+        let active = self.active_descendants;
+        if active > 0 {
+            let noun = if active == 1 { "agent" } else { "agents" };
+            parts.push(format!("{active} active {noun}"));
+        }
+        let held = self.held_descendants;
+        if held > 0 {
+            let noun = if held == 1 { "agent" } else { "agents" };
+            parts.push(format!("{held} {noun} on hold"));
+        }
+        if self.closed_descendants > 0 {
+            parts.push(format!("Agent history ({})", self.closed_descendants));
+        }
+        parts.join(" · ")
+    }
+
     pub(crate) fn state_label(&self) -> Option<&'static str> {
         Some(match self.agent.as_ref()?.state {
             AgentState::Pending => "queued",
@@ -76,7 +102,18 @@ impl PickerRow {
             .min(self.coordination.descendant_rank.unwrap_or(4))
     }
 
+    /// A reply from a closed assignment does not resume its work.
+    pub(crate) fn assignment_closed(&self) -> bool {
+        self.coordination
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.state.is_terminal())
+    }
+
     fn session_rank(&self) -> u8 {
+        if self.assignment_closed() {
+            return 4;
+        }
         if self.shell == Some(SessionShellActivity::Running) {
             return 0;
         }
@@ -336,8 +373,12 @@ fn summarize_agents(rows: &mut HashMap<SessionId, PickerRow>) {
             if distance == 0 {
                 row.coordination.child_count += 1;
             }
-            if rank <= 1 {
-                row.coordination.active_descendants += 1;
+            // Every entry here is an agent. Only a terminal assignment
+            // has no work rank, even while answering a follow-up.
+            match rank {
+                0 | 1 => row.coordination.active_descendants += 1,
+                2 | 3 => row.coordination.held_descendants += 1,
+                _ => row.coordination.closed_descendants += 1,
             }
             row.coordination.descendant_updated_at =
                 row.coordination.descendant_updated_at.max(activity);
@@ -378,6 +419,69 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_child_stays_in_history_without_promoting_the_chat() {
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let mut entry = row(child, root, Some(root), "/child");
+        entry.coordination.agent = Some(AgentCard {
+            objective: "Cold read".into(),
+            state: AgentState::Complete,
+            model: "fixture".into(),
+            updated_at: 2,
+        });
+        entry.run = Some(Run {
+            id: RunId::new(),
+            session_id: child,
+            branch_id: entry.session.active_branch,
+            epoch: 1,
+            state: RunState::Running,
+            reason: None,
+            pause_requested: false,
+            pause_reason: None,
+            final_response: None,
+            attempt_started_at: None,
+            model_retry: Default::default(),
+        });
+        let mut rows = HashMap::from([(root, row(root, root, None, "/project")), (child, entry)]);
+        summarize_agents(&mut rows);
+        assert_eq!(rows[&root].coordination.child_count, 1);
+        assert_eq!(rows[&root].coordination.active_descendants, 0);
+        assert!(rows[&root].coordination.history_only());
+        assert_eq!(rows[&root].coordination.agent_counts(), "Agent history (1)");
+        assert_eq!(rows[&root].rank(), 4);
+        assert_eq!(rows[&child].coordination.state_label(), Some("complete"));
+        assert_eq!(rows[&child].rank(), 4);
+    }
+
+    #[test]
+    fn a_paused_grandchild_keeps_its_finished_parent_visible() {
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let grandchild = SessionId::new();
+        let mut rows = HashMap::from([(root, row(root, root, None, "/project"))]);
+        for (id, parent, state) in [
+            (child, root, AgentState::Failed),
+            (grandchild, child, AgentState::Paused),
+        ] {
+            let mut entry = row(id, root, Some(parent), "/project");
+            entry.coordination.agent = Some(AgentCard {
+                objective: "Review".into(),
+                state,
+                model: "fixture".into(),
+                updated_at: 2,
+            });
+            rows.insert(id, entry);
+        }
+        summarize_agents(&mut rows);
+        assert!(!rows[&root].coordination.history_only());
+        assert!(!rows[&child].coordination.history_only());
+        assert_eq!(
+            rows[&root].coordination.agent_counts(),
+            "1 agent on hold · Agent history (1)"
+        );
+    }
+
+    #[test]
     fn a_detached_grandchild_promotes_its_parent_and_root() {
         let root = SessionId::new();
         let child = SessionId::new();
@@ -408,6 +512,12 @@ mod tests {
         assert_eq!(card.last_activity(), 3);
         assert_eq!(card.coordination.child_count, 1);
         assert_eq!(card.coordination.active_descendants, 1);
+        assert!(!card.coordination.history_only());
+        assert_eq!(
+            card.coordination.agent_counts(),
+            "1 active agent · Agent history (1)"
+        );
+        assert!(!rows[&child].coordination.history_only());
         assert_eq!(rows[&child].rank(), 1);
         assert_eq!(rows[&grandchild].coordination.depth, 2);
         assert_eq!(

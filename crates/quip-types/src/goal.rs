@@ -116,6 +116,11 @@ pub enum GoalUserCommand {
     Create {
         spec: GoalSpec,
     },
+    /// Start a goal after stopping the exact automatic child wake in view.
+    CreateAfterChat {
+        spec: GoalSpec,
+        lease: RunLease,
+    },
     Queue {
         spec: GoalSpec,
     },

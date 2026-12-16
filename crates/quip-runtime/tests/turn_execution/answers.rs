@@ -1231,8 +1231,8 @@ async fn a_goal_waiting_for_an_answer_reminds_the_child_and_reads_one_reply() {
     let child = finished_child(&mut client, &listener, root.id).await;
     let goal = create_goal(&mut client, root.id).await;
     let (mut call, _) = request(&listener).await;
-    let question = json!({"recipient":child.id, "kind":"question", "body":QUESTION});
-    reply(&mut call, &send_call("ask", question)).await;
+    let follow = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
     let question = newest_mail(&mut client, child.id).await.item.mail.id;
@@ -1298,8 +1298,8 @@ async fn a_child_answer_during_retry_after_wakes_the_goal_once_after_restart() {
     let child = finished_child(&mut client, &listener, root.id).await;
     let goal = create_goal(&mut client, root.id).await;
     let (mut call, _) = request(&listener).await;
-    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
-    reply(&mut call, &send_call("ask", ask)).await;
+    let follow = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
     let (mut call, _) = request(&listener).await;
     let question = newest_mail(&mut client, child.id).await.item.mail.id;
 

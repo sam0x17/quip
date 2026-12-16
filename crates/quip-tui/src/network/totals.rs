@@ -1,6 +1,6 @@
 //! Show history immediately, then read whole-chat token totals on an
-//! independent connection. Each read is owned by the current attachment.
-//! Dropping it closes the connection even on a reattach to the same chat.
+//! independent connection, or alongside metadata polls on an anonymous
+//! chat's only connection. Each read belongs to the current attachment.
 //! The worker adds subsequent replies from the newest window.
 
 use super::{Update, Worker, exchange, exchange_within, open_chat_reader};
@@ -8,7 +8,7 @@ use crate::TuiError;
 use quip_runtime::RuntimePaths;
 use quip_types::{
     Branch, BranchId, ClientAction, ConversationNode, ImportedMetadata, NodeId, NodePayload, Role,
-    ServerResult, SessionId, TokenUsage,
+    ServerResult, Session, SessionId, SessionStats, TokenUsage,
 };
 use serde_json::Value;
 use std::{future::Future, pin::Pin, time::Duration};
@@ -91,8 +91,11 @@ pub(super) struct Totals {
     /// Last node shown, including replies received during the count.
     head: Option<NodeId>,
     counted: Option<TokenUsage>,
-    sent: Option<(SessionId, Option<TokenUsage>)>,
+    sent: Option<(SessionId, Option<TokenUsage>, bool)>,
     pending: Option<Reading>,
+    // The anonymous owner shares one daemon count between these readers.
+    anonymous_pending: bool,
+    anonymous_report: bool,
     retry: Retry,
 }
 
@@ -101,7 +104,7 @@ impl Totals {
     pub(super) fn uncounted(session: SessionId, branch: BranchId) -> Self {
         Self {
             scope: Some((session, branch)),
-            sent: Some((session, None)),
+            sent: Some((session, None, false)),
             ..Self::default()
         }
     }
@@ -156,31 +159,6 @@ impl Worker {
     pub(super) async fn update_totals(&mut self, branch: &Branch, nodes: &[ConversationNode]) {
         let scope = (branch.session_id, branch.id);
         let head = nodes.last().map(|node| node.id);
-        if self.anonymous == Some(scope.0) {
-            // The independent statistics reader cannot bind a private
-            // session. Count the latest snapshot on the opening socket.
-            if self.totals.scope != Some(scope) || self.totals.head != head {
-                self.totals.scope = Some(scope);
-                self.totals.head = head;
-                self.totals.counted = if head.is_none() {
-                    Some(TokenUsage::default())
-                } else if let Ok(ServerResult::SessionStats(stats)) = self
-                    .ask_within(
-                        ClientAction::GetSessionStats {
-                            session_id: scope.0,
-                        },
-                        STATS_TIMEOUT,
-                    )
-                    .await
-                {
-                    Some(stats.usage)
-                } else {
-                    None
-                };
-            }
-            self.send_totals(scope.0).await;
-            return;
-        }
         if self.totals.scope != Some(scope) {
             self.totals.scope = Some(scope);
             self.totals.counted = None;
@@ -199,6 +177,10 @@ impl Worker {
 
     fn begin_totals(&mut self, (session, branch): (SessionId, BranchId), head: Option<NodeId>) {
         self.totals.retry = Retry::Available;
+        if self.anonymous == Some(session) {
+            self.totals.anonymous_pending = true;
+            return;
+        }
         let read = snapshot(
             self.paths.clone(),
             session,
@@ -209,10 +191,115 @@ impl Worker {
         self.totals.pending = Some(Box::pin(read));
     }
 
+    pub(super) async fn anonymous_report(&mut self, id: SessionId) {
+        self.totals.anonymous_report = true;
+        self.send_totals(id).await;
+    }
+
+    /// Anonymous chats cannot open a reader or recover a lost socket.
+    /// Replace the ordinary metadata read while counting. No poll waits
+    /// for the full scan, even if a previous page is still in the journal.
+    pub(super) async fn refresh_session(&mut self, id: SessionId) -> Result<Session, TuiError> {
+        if self.anonymous != Some(id)
+            || !(self.totals.anonymous_pending || self.totals.anonymous_report)
+        {
+            return self.session(id).await;
+        }
+        let (session, result) = match self
+            .ask(ClientAction::PollAnonymousStats { session_id: id })
+            .await
+        {
+            Ok(ServerResult::Session(session)) if session.id == id => return Ok(session),
+            Ok(ServerResult::AnonymousSession { session, stats }) if session.id == id => (
+                session,
+                (*stats).ok().filter(|(branch, _)| branch.session_id == id),
+            ),
+            response => {
+                self.finish_anonymous_count(id, None).await;
+                return match response {
+                    // Older daemon. Keep window totals and the same socket.
+                    // A synchronous fallback could lose the entire chat.
+                    Err(TuiError::Runtime(quip_runtime::RuntimeError::Remote(error)))
+                        if error.code == quip_types::ErrorCode::InvalidRequest =>
+                    {
+                        self.session(id).await
+                    }
+                    Err(error) => Err(error),
+                    _ => Err(TuiError::Message(
+                        "unexpected anonymous session response".into(),
+                    )),
+                };
+            }
+        };
+        if self
+            .totals
+            .scope
+            .is_some_and(|scope| scope != (id, session.active_branch))
+            || result
+                .as_ref()
+                .is_some_and(|(branch, _)| branch.id != session.active_branch)
+        {
+            // A branch switch overtook the snapshot. Poll the replacement
+            // on the next tick without publishing the previous branch.
+            return Ok(session);
+        }
+        self.finish_anonymous_count(id, result).await;
+        Ok(session)
+    }
+
+    async fn finish_anonymous_count(
+        &mut self,
+        id: SessionId,
+        result: Option<(Branch, SessionStats)>,
+    ) {
+        let report = std::mem::take(&mut self.totals.anonymous_report);
+        self.totals.anonymous_pending = false;
+        if let Some((branch, stats)) = &result
+            && self.totals.scope == Some((id, branch.id))
+        {
+            // While browsing older messages we no longer have a window
+            // to extend, but refresh still tracks the newest branch. A
+            // snapshot at that head (or ahead of it) is authoritative.
+            let shown = self
+                .branch
+                .as_ref()
+                .filter(|shown| shown.id == branch.id && shown.session_id == id);
+            let current = shown.is_some_and(|shown| {
+                shown.head == branch.head || shown.context_revision < branch.context_revision
+            });
+            if self.viewing_older && shown.is_some() && !current {
+                self.totals.counted = None;
+                self.finish_totals(Ok(None)).await;
+            } else {
+                self.finish_totals(Ok(Some(Snapshot {
+                    original: if current {
+                        self.totals.head
+                    } else {
+                        branch.head
+                    },
+                    head: branch.head,
+                    usage: stats.usage.clone(),
+                })))
+                .await;
+            }
+        }
+        self.send_totals(id).await;
+        if report {
+            let update = match result {
+                Some((_, stats)) => Update::SessionStats {
+                    session_id: id,
+                    stats,
+                },
+                None => Update::SessionStatsFailed(id),
+            };
+            self.emit(update).await;
+        }
+    }
+
     /// Two moving snapshots or a transport failure during a long turn
     /// should not leave the footer partial forever. Retry once after a
     /// successful refresh with no active run, never in a polling loop.
-    pub(super) fn retry_idle_totals(&mut self, session: SessionId, branch: BranchId) {
+    pub(super) async fn retry_idle_totals(&mut self, session: SessionId, branch: BranchId) {
         if matches!(self.totals.retry, Retry::WhenIdle)
             && self.totals.scope == Some((session, branch))
             && !self.run.as_ref().is_some_and(|run| {
@@ -224,6 +311,7 @@ impl Worker {
         {
             self.begin_totals((session, branch), self.totals.head);
             self.totals.retry = Retry::Used;
+            self.send_totals(session).await;
         }
     }
 
@@ -267,15 +355,29 @@ impl Worker {
             }
             return;
         }
+        self.totals.retry = Retry::Available;
         self.send_totals(session).await;
     }
 
     async fn send_totals(&mut self, session_id: SessionId) {
-        let usage = self.totals.counted.clone();
-        let sent = Some((session_id, usage.clone()));
+        let usage = self
+            .totals
+            .counted
+            .clone()
+            .filter(|_| self.totals.scope.is_some_and(|(id, _)| id == session_id));
+        let counting = self.anonymous == Some(session_id)
+            && (self.totals.anonymous_pending
+                || self.totals.anonymous_report
+                || matches!(self.totals.retry, Retry::WhenIdle));
+        let sent = Some((session_id, usage.clone(), counting));
         if self.totals.sent != sent {
             self.totals.sent = sent;
-            self.emit(Update::Totals { session_id, usage }).await;
+            self.emit(Update::Totals {
+                session_id,
+                usage,
+                counting,
+            })
+            .await;
         }
     }
 }
@@ -338,17 +440,4 @@ pub(crate) fn add(totals: &mut TokenUsage, more: &TokenUsage) {
     totals.output = totals.output.saturating_add(more.output);
     totals.cache_read = totals.cache_read.saturating_add(more.cache_read);
     totals.cache_write = totals.cache_write.saturating_add(more.cache_write);
-}
-
-impl Worker {
-    pub(super) async fn anonymous_report(&mut self, session_id: SessionId) {
-        let update = match self
-            .ask_within(ClientAction::GetSessionStats { session_id }, STATS_TIMEOUT)
-            .await
-        {
-            Ok(ServerResult::SessionStats(stats)) => Update::SessionStats { session_id, stats },
-            _ => Update::SessionStatsFailed(session_id),
-        };
-        self.emit(update).await;
-    }
 }

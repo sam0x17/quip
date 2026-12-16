@@ -125,6 +125,13 @@ impl Worker {
                 self.shell_problem(message).await;
                 return Ok(());
             }
+            // A complete Busy response leaves the anonymous owner socket
+            // usable. Keep the job and retry this poll on the next tick.
+            Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                if self.anonymous.is_some() && !starting && error.code == ErrorCode::Busy =>
+            {
+                return Ok(());
+            }
             Err(TuiError::Runtime(RuntimeError::Remote(error)))
                 if starting || error.code != ErrorCode::Busy =>
             {

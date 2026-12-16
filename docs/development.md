@@ -7371,6 +7371,17 @@ continues it from the latest conversation and `/goal clear` or `/goal cancel`
 ends it while keeping the chat. Typing a new objective with `/goal` while a
 goal runs queues another goal. `/goal queue` makes that choice explicit.
 
+Clearing a held goal leaves completed child reports in the chat. If the
+parent already answered the report, the old wait ends without another
+turn, even if the child's worktree moved after the reply. An unread
+report from a new assignment can still wake its parent. A child still
+working can report later. An explicitly queued goal can still start.
+
+If an earlier build woke the chat for a child and you
+paused that automatic turn before any tools ran, `/goal <objective>` can
+start a new goal from that pause. Quip checks the exact turn and pause
+you saw. A paused user prompt stays paused.
+
 You can enter goal commands during a step. Pause and clear target the
 displayed goal and allow a running tool to finish before stopping. A command
 waiting in the terminal for a step to finish or another command's receipt
@@ -7546,8 +7557,8 @@ gives the UTC time the agent was cancelled or its chat deleted. When an agent
 is cancelled with mail from other agents still unread, each sender gets one
 notice listing the messages that will not be read.
 
-Every message reaches its recipient as conversation input, and a recipient
-without a live turn gets a new turn that begins with it. That turn is recorded
+Accepted messages reach the recipient as conversation input. A waking
+message to an idle recipient starts a turn. That turn is recorded
 as started by agent mail, with the first message that started it, and appends
 no user message: the model reads the mail as a tool result labelled with its
 origin, which is the user, an agent, or Quip. The result of `agent_send` begins
@@ -7555,8 +7566,27 @@ with what acceptance decided, for example `Sent.` when the message starts a
 turn, `Sent. Builder sees it before its next model request.`, `Sent and
 deferred until 2026-12-09 20:15:02 UTC (rate limit).`, or `Sent and held: ...`
 when the recipient's chat is paused by the user, blocked or interrupted, or the
-engine is stopped. Mail to a paused or finished child, or to a child below a
-paused chat, starts one answering turn, and the result says so.
+engine is stopped. Mail to a paused child or to a child below a paused
+chat starts one answering turn, and the result says so.
+
+A completed child stays closed after its report. Its result and timeline
+remain available in **Agent history** under `/agents`. The resume picker
+folds groups containing only finished assignments. Use Right to expand a
+group or search for the child. A working or paused descendant keeps its
+group visible. Only live assignments count toward active agents.
+Progress, acknowledgments, ordinary answers and status notices stay in
+the finished child's inbox without waking it.
+Quip refuses an ordinary model question to a completed child before
+acceptance, so the sender can decide whether to reopen it.
+
+Only the direct parent can explicitly reopen a completed child. For a
+reply that preserves the original report, call `agent_follow_up` with
+`agent_id` and `question`. A human asking a question directly as the
+parent also requests a reply. Quip binds the request to that
+assignment so a directory move preserves the question. A reminder can
+wake the child only while the parent still waits for that reply.
+To assign new work, use `objective` in place of
+`question` or send a redirect. This returns the agent to the active list.
 
 An answering turn reads the mail after a note on why the agent is stopped. It
 can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
@@ -13201,7 +13231,7 @@ keys need, and wait after detaching until the daemon completes it.
 `mail.wake_claim` (`scenarios::mail`) is the one case without a terminal.
 Over the socket it creates a root chat with the target's captured
 environment and spawns a coordinated child, which the fake backend's short
-answers finish. Each sample sends the child an update from the user and runs
+answers finish. Each sample asks the child a question as the parent and runs
 from the daemon's reply, which must report the `wake` decision, to the first
 `GetActiveRun` reply that shows the child's run, polled about every
 millisecond on a connection opened before the send; the case then waits
@@ -13538,20 +13568,52 @@ that paragraph.
 whole chat, every branch and the history above the newest page included, as
 the daemon's session statistics (`GetSessionStats`, the totals `/session`
 shows) count it. When you open a chat or switch branches, the first frame
-counts the messages on the newest page. The worker reads the whole chat's
-statistics through a separate connection while it continues to accept input
-and poll for replies. That connection binds to the existing session for a
-temporary chat. Changing chats or branches closes any unfinished read.
+counts the messages on the newest page. For saved and temporary chats,
+the worker reads the whole chat's statistics through a separate connection
+while it continues to accept input and poll for replies. That connection
+binds to the existing session for a temporary chat. Changing chats or
+branches closes any unfinished read.
 
-An explicit `/session` request also uses its own connection. While the
-report is pending, the worker can still steer and interrupt the run.
+In these chats an explicit `/session` request also uses its own connection.
+While the report is pending, the worker can steer and interrupt the run.
 Repeated requests share one pending report. Leaving the chat cancels it.
 
-The worker compares the head shown before the count with the branch head
-read after it. A changed head calls for one more scan. If both scans race
-with new replies, the footer keeps its local count and the worker makes one
-more attempt after an idle refresh. A failed attachment leaves the previous
-chat's count intact.
+An anonymous chat has only its owner connection. While a count is pending,
+the optional `PollAnonymousStats` action replaces the normal `GetSession`
+metadata poll. Each poll reads current metadata without waiting for the
+full count. The daemon runs one count between requests and returns the
+result on a later poll. Rebinding or disconnecting drops it. Each private
+journal job counts up to 128 nodes or 1 MiB of records. The private journal
+has no imported source files and takes no shared scan or blob permits.
+
+The worker can steer and interrupt between pages. The usual two-second
+reconnect deadline does not apply to the owner's regular requests. An
+individual slow reply can delay the next command, but the worker keeps the
+connection until the reply, a disconnect or the user closing the UI.
+After two seconds the progress row shows a timed wait for the anonymous
+chat. Incoming replies clear it without replacing the draft or status.
+Opening an anonymous chat and commands with explicit deadlines retain
+their own limits.
+
+A pending `/session` shares the snapshot. The footer marks this chat's
+last count or the visible messages as counting, including while waiting for
+one idle retry after a gap. If the retry fails, the footer marks partial
+totals. The snapshot carries the branch head at the frozen ordinal. The
+worker can accept a snapshot at the known head while browsing older
+history, then add just the newer replies when the user returns to the
+latest window.
+
+This opt-in action leaves `GetSessionStats` and the protocol version
+unchanged. Existing clients never receive the new `AnonymousSession`
+reply. If an older daemon returns `InvalidRequest`, the client falls back
+to ordinary metadata reads and marks partial totals. It reports an
+unavailable `/session` count instead of blocking the owner connection.
+
+For saved and temporary chats the worker compares the head shown before
+the count with the branch head read after it. A changed head calls for
+one more scan. If both scans race with new replies, the footer keeps its
+local count and the worker makes one more attempt after an idle refresh.
+A failed attachment leaves the previous chat's count intact.
 
 Later pages add only replies, tool results and imported usage entries
 that follow the last counted node. An interrupted reply counts unless

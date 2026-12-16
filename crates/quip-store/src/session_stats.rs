@@ -37,7 +37,7 @@ impl SessionStatsScan {
     /// Read up to 128 nodes from the same journal, including any nodes
     /// that contribute nothing. Limit before filtering by JSON fields so
     /// long stretches of metadata also yield to other clients.
-    pub fn advance(mut self, store: &Store) -> Result<Self> {
+    pub fn advance(self, store: &Store) -> Result<Self> {
         if !self.has_more() {
             return Ok(self);
         }
@@ -53,6 +53,43 @@ impl SessionStatsScan {
             })
             .optional()?
             .unwrap_or(self.through);
+        self.count_through(store, &id, end)
+    }
+
+    /// A count sharing the foreground journal must yield for large
+    /// messages too. Bound the JSON work to one maximum-size record's
+    /// worth of bytes per job, still visiting at most 128 nodes. SQLite
+    /// reads octet_length from the column size without parsing the JSON.
+    pub fn advance_interactive(self, store: &Store) -> Result<Self> {
+        if !self.has_more() {
+            return Ok(self);
+        }
+        let id = self.session.to_string();
+        let mut stmt = store.connection.prepare_cached(
+            "SELECT ordinal, octet_length(record) FROM nodes
+              WHERE session_id = ?1 AND ordinal > ?2 AND ordinal <= ?3
+              ORDER BY ordinal LIMIT 128",
+        )?;
+        let mut rows = stmt.query(params![id, self.after, self.through])?;
+        let mut end = self.after;
+        let mut remaining = MAX_RECORD_BYTES as u64;
+        while let Some(row) = rows.next()? {
+            let size = read_u64(row, 1)?;
+            if size > remaining {
+                break;
+            }
+            end = row.get(0)?;
+            remaining -= size;
+        }
+        if end == self.after {
+            return Err(StoreError::Invalid(
+                "missing or oversized statistics page".into(),
+            ));
+        }
+        self.count_through(store, &id, end)
+    }
+
+    fn count_through(mut self, store: &Store, id: &str, end: i64) -> Result<Self> {
         let stats = &mut self.stats;
         let mut stmt = store.connection.prepare_cached(
             "SELECT id, record ->> '$.payload.type',

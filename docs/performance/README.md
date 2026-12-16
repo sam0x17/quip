@@ -228,8 +228,9 @@ directory, with the target chat's captured environment, and spawns a
 coordinated child of it with the research workspace over the socket, as
 `/agents` does. The fake backend answers every model request with a short
 final message, so the child's first turn completes and the child finishes.
-Once no run has been active for 500 ms, each cycle sends the child an update
-from the user (`AgentCommand` with `Send`). t0 is the daemon's reply, which
+Once no run has been active for 500 ms, each cycle asks the child a question
+as the parent (`AgentCommand` with `Send`). Routine updates leave a finished
+child idle. Earlier reports measured updates. t0 is the daemon's reply, which
 it sends after committing the mail and which must report the `wake`
 decision; t1 is the first reply to `GetActiveRun` that shows the child's new
 run, polled about every millisecond on a connection opened before the send.

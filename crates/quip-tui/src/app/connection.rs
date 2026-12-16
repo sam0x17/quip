@@ -25,6 +25,14 @@ impl App {
     /// its spinner. Past the state's patience the row says the daemon is
     /// unavailable, and the status line says what to do.
     pub(super) fn connection_progress(&self) -> Option<(&'static str, String)> {
+        if self.anonymous.active()
+            && let Some(since) = self.anonymous.wait_since_ms
+        {
+            return Some((
+                "warning",
+                format!("Waiting for the anonymous chat… ({})", self.since(since)),
+            ));
+        }
         let view: &ConnectionView = self.connection.as_ref()?;
         if self
             .paths
@@ -203,6 +211,24 @@ mod tests {
             since_ms: NOW - seconds * 1000,
             draining: false,
         }))
+    }
+
+    #[test]
+    fn an_anonymous_wait_preserves_the_draft_and_status_until_reply_or_disconnect() {
+        let mut app = app();
+        app.anonymous.id = Some(app.session.as_ref().unwrap().id);
+        app.editor.set_text("unfinished draft").unwrap();
+        app.status = "Notice".into();
+        app.update(Update::AnonymousWait(Some(NOW - 3000)));
+        assert!(document(&mut app).contains("Waiting for the anonymous chat… (3s)"));
+        assert!(!app.pending);
+        app.update(Update::AnonymousWait(None));
+        assert_eq!(app.connection_progress(), None);
+        assert_eq!(app.editor.text(), "unfinished draft");
+        assert_eq!(app.status, "Notice");
+        app.update(Update::AnonymousWait(Some(NOW - 3000)));
+        app.update(Update::AnonymousLost);
+        assert_eq!(app.connection_progress(), None);
     }
 
     #[test]

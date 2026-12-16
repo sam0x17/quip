@@ -76,6 +76,7 @@ async fn check_hidden(observer: &mut Client, chat: &Session, action: ClientActio
     );
     let session_id = chat.id;
     denied(observer, ClientAction::BindSession { session_id }).await;
+    denied(observer, ClientAction::PollAnonymousStats { session_id }).await;
     denied(observer, ClientAction::GetSessionCard { session_id }).await;
     denied(observer, action.clone()).await;
     let ClientAction::OpenAnonymous {
@@ -155,6 +156,42 @@ async fn anonymous_followup_uses_the_snapshot_and_leaves_the_saved_journal_untou
         assert_eq!(new.session_id, private.id);
         assert_eq!(new.payload, old.payload);
     }
+
+    // The copied history, including the messages before the visible
+    // window, belongs to the owner. A poll for the original must fail.
+    denied(
+        &mut owner,
+        ClientAction::PollAnonymousStats {
+            session_id: saved.id,
+        },
+    )
+    .await;
+    let poll = ClientAction::PollAnonymousStats {
+        session_id: private.id,
+    };
+    assert!(
+        matches!(ask(&mut owner, poll.clone()).await, ServerResult::Session(chat) if chat.id == private.id)
+    );
+    let (branch, stats) = bounded(async {
+        loop {
+            match ask(&mut owner, poll.clone()).await {
+                ServerResult::Session(chat) if chat.id == private.id => {
+                    sleep(Duration::from_millis(5)).await
+                }
+                ServerResult::AnonymousSession { session, stats } if session.id == private.id => {
+                    break (*stats).unwrap();
+                }
+                _ => panic!("unexpected anonymous count"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(branch, current(&mut owner, &private).await);
+    assert_eq!(stats.user_messages, 1);
+    assert!(
+        matches!(ask(&mut owner, ClientAction::GetSessionStats { session_id: private.id }).await,
+        ServerResult::SessionStats(ordinary) if ordinary == stats)
+    );
 
     // Reads and writes stay scoped to the anonymous journal and blobs.
     denied(

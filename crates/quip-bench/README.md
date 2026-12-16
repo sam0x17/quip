@@ -486,8 +486,8 @@ There are four kinds of case:
   the redraw measure until the client marks its frames, and must be none.
 - `mail` (`mail.wake_claim`) uses no terminal. It creates a root chat over
   the socket and spawns a coordinated child of it, which the fake backend's
-  short answers finish. Each cycle then sends the child an update from the
-  user and times from the daemon's reply to the first `GetActiveRun` that
+  short answers finish. Each cycle asks the child a question as the parent
+  and times from the daemon's reply to the first `GetActiveRun` that
   shows the run it woke, polled about every millisecond, and waits for every
   run to end. The result is informational, reported beside agent-comms
   §1.4's 200 ms bound, with the `AgentCommand` round trip as `send_ms`.

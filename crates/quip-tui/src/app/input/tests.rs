@@ -963,6 +963,100 @@ fn goal_clear_during_thinking_only_cancels_the_displayed_goal() {
 }
 
 #[test]
+fn goal_creation_binds_the_paused_chat_lease_at_enter() {
+    use crate::{goal::Action as GoalAction, network::Update};
+    for pending in [false, true] {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut run = running(&app);
+        run.state = quip_types::RunState::Paused;
+        let lease = run.lease();
+        app.update(Update::Run(Some(run.clone())));
+        app.pending = pending;
+        let draft = "/goal finish λ\n- Tests pass";
+        app.editor.set_text(draft).unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(app.editor.is_empty());
+        if pending {
+            assert!(rx.try_recv().is_err());
+            run.epoch += 1;
+            app.update(Update::Run(Some(run)));
+            app.update(Update::GoalNotice("accepted".into()));
+            app.follow_goal_commands(&tx);
+        }
+        let Action::Goal {
+            action: GoalAction::CreateAfterChat { spec, lease: seen },
+            draft: submitted,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a goal bound to the paused chat")
+        };
+        assert_eq!(seen, lease);
+        assert_eq!(spec.objective, "finish λ");
+        assert_eq!(spec.criteria, ["Tests pass"]);
+        assert_eq!(submitted, draft);
+        app.update(Update::Error {
+            message: "turn changed".into(),
+            draft: Some(submitted),
+        });
+        assert_eq!(app.editor.text(), draft);
+        assert!(!app.pending);
+    }
+}
+
+#[test]
+fn goal_creation_never_picks_up_an_unseen_pause_or_replaces_a_held_goal() {
+    use crate::{goal::Action as GoalAction, network::Update};
+    use quip_types::{GoalStatusKind, RunState};
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut run = running(&app);
+    app.update(Update::Run(Some(run.clone())));
+    app.editor.set_text("/goal later").unwrap();
+    app.key(plain(KeyCode::Enter), &tx);
+    assert!(rx.try_recv().is_err());
+    run.state = RunState::Paused;
+    app.update(Update::Run(Some(run)));
+    app.follow_goal_commands(&tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Goal {
+            action: GoalAction::Create(_),
+            ..
+        })
+    ));
+
+    for status in [GoalStatusKind::Paused, GoalStatusKind::Blocked] {
+        let mut app = goal_chat(status);
+        app.run.as_mut().unwrap().state = RunState::Paused;
+        app.editor.set_text("/goal later").unwrap();
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: GoalAction::Create(_),
+                ..
+            })
+        ));
+    }
+
+    let mut app = attached();
+    let mut run = running(&app);
+    run.state = RunState::Paused;
+    app.update(Update::Run(Some(run)));
+    app.editor.set_text("/goal queue later").unwrap();
+    app.key(plain(KeyCode::Enter), &tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::Goal {
+            action: GoalAction::Queue(_),
+            ..
+        })
+    ));
+}
+
+#[test]
 fn goal_clear_while_starting_waits_for_the_accepted_goal_id() {
     use crate::network::Update;
     let goal = quip_types::GoalId::new();

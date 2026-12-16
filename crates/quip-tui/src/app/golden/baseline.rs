@@ -468,16 +468,17 @@ fn walk(
     // `/agents`.
     let child_id = child.id;
     walk.update(Update::AgentNotice(format!(
-        "{child_id} · complete · {OBJECTIVE}"
+        "Agent history\n{child_id} · complete · {OBJECTIVE}"
     )));
     walk.check("09-agents-list");
 
-    // `/resume`, threaded, with the child under its parent.
+    // `/resume`, threaded, with the finished child folded under its parent.
     let mut rows = vec![
         picker_row(&root, Some("Run the transcript fixture scenario."), 12),
         picker_row(&child, None, 5),
     ];
     rows[0].coordination.child_count = 1;
+    rows[0].coordination.closed_descendants = 1;
     rows[1].coordination.agent = Some(fixture.agent());
     rows[1].coordination.depth = 1;
     walk.update(Update::Picker(rows));

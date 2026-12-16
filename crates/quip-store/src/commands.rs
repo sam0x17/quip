@@ -293,11 +293,14 @@ fn apply_with_waiting(
             {
                 if matches!(payload, NodePayload::Message(_)) {
                     // The model has answered everything it was given.
-                    c.execute(
+                    let advanced = c.execute(
                         "UPDATE mailbox_cursors SET read = consumed
                          WHERE session_id = ?1 AND read != consumed",
                         [session_id.to_string()],
                     )?;
+                    if advanced != 0 {
+                        agents::turns::retire_read_child(c, *session_id)?;
+                    }
                 }
                 agents::count_answer_request(c, *lease)?;
             }

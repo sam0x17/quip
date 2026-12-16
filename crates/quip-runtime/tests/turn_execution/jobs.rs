@@ -1398,16 +1398,12 @@ async fn an_idle_root_answers_mail_beside_a_shared_writer() {
     close(&mut client, root.id, call, "Answered.").await;
     assert!(!fixture.cwd.join("notes.txt").exists());
 
-    // The finished child it answered reads the answer in its own answer run.
-    let (mut call, body) = requests.child().await;
-    assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
-    say(&mut call, "Thanks.").await;
-    bounded(async {
-        while !client_idle(&mut client, other.id).await {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
+    // The answer is available in history. The finished assignment
+    // cannot wake simply to acknowledge it.
+    let received = newest_mail(&mut client, other.id).await;
+    assert_eq!(received.item.mail.body, ANSWER);
+    assert_eq!(received.item.mail.reply_to, Some(asked.item.mail.id));
+    assert!(client_idle(&mut client, other.id).await);
     assert_eq!(
         tool_now(&mut client, &build).await.state,
         ToolState::Started

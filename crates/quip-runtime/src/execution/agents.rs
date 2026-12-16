@@ -804,14 +804,24 @@ impl CoordinatedTools for ModelCoordination {
                     mail_output(&mail)
                 }
                 CoordinatedCall::FollowUp(args) => {
-                    let mail = args.objective.map(|objective| {
+                    let request = match (args.objective, args.question) {
+                        (Some(_), Some(_)) => {
+                            return Err(ToolError::Refused(
+                                "Choose a question or a new objective for the follow-up.".into(),
+                            ));
+                        }
+                        (None, Some(body)) => Some((MailKind::Question, body)),
+                        (Some(body), None) => Some((MailKind::Redirect, body)),
+                        (None, None) => None,
+                    };
+                    let mail = request.map(|(kind, body)| {
                         Box::new(AgentMail {
                             id: MailId(operation.0),
                             from: session,
                             to: args.agent_id,
                             reply_to: None,
-                            kind: MailKind::Redirect,
-                            body: objective,
+                            kind,
+                            body,
                             attachments: Vec::new(),
                         })
                     });

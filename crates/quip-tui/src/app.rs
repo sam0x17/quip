@@ -346,11 +346,12 @@ async fn run_client(
                 dirty = true;
             }
             _ = expiry.tick(), if app.refresh_agent_clock()
+                || app.anonymous.wait_since_ms.is_some()
                 || (app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral)) => {
                 if app.screen == Screen::Picker {
                     let _ = actions.try_send(Action::CheckEphemeral);
                 } else {
-                    // An idle parent's clock needs only one redraw per second.
+                    // An idle parent or slow owner request needs one redraw per second.
                     frames.receive(Cause::Tick, dirty);
                     dirty = true;
                 }
@@ -1608,7 +1609,11 @@ impl App {
             Update::Fresh(id) => self.fresh.id = Some(id),
             Update::FirstReady(_) => {} // handled by worker_update with the action channel
             Update::AnonymousOpened(id) => self.anonymous_opened(id),
-            Update::AnonymousLost => self.anonymous.lost = true,
+            Update::AnonymousLost => {
+                self.anonymous.wait_since_ms = None;
+                self.anonymous.lost = true;
+            }
+            Update::AnonymousWait(since_ms) => self.anonymous.wait_since_ms = since_ms,
             Update::Attached {
                 ephemeral,
                 session,
@@ -1851,7 +1856,11 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
-            Update::Totals { session_id, usage } => self.totals.chat(session_id, usage),
+            Update::Totals {
+                session_id,
+                usage,
+                counting,
+            } => self.totals.chat(session_id, usage, counting),
             Update::ToolSummaries(summaries) => {
                 for summary in summaries {
                     self.tool_summaries.insert(summary.call_id.clone(), summary);
@@ -2046,7 +2055,11 @@ impl App {
                 // opened from a chat starts in the current folder.
                 self.picker_all = self.session.is_none()
                     || self.paths.as_ref().is_some_and(RuntimePaths::is_remote);
-                self.picker_collapsed.clear();
+                self.picker_collapsed = rows
+                    .iter()
+                    .filter(|row| row.coordination.history_only())
+                    .map(|row| row.session.id)
+                    .collect();
                 self.rows = rows;
                 self.selected = 0;
                 self.screen = Screen::Picker;
@@ -5450,6 +5463,30 @@ mod tests {
             assert!(!app.key(ctrl_c, &tx));
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn pending_anonymous_statistics_keep_the_editor_and_interrupt_available() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.ephemeral = true;
+        app.anonymous.id = Some(id);
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor.set_text("/session").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::SessionStats(owner)) if owner == id));
+        app.update(Update::Totals {
+            session_id: id,
+            usage: None,
+            counting: true,
+        });
+        assert!(!app.pending);
+        app.key(key(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), "a");
+        app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
     }
 
     #[test]

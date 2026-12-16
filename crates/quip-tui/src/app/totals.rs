@@ -12,6 +12,7 @@ use quip_types::{ConversationNode, NodeId, SessionId, TokenUsage};
 pub(super) struct Totals {
     /// The worker's, and the chat they count.
     chat: Option<(SessionId, TokenUsage)>,
+    counting: Option<SessionId>,
     /// The nodes read since the chat or branch was shown, and the last.
     read: TokenUsage,
     tail: Option<NodeId>,
@@ -20,8 +21,23 @@ pub(super) struct Totals {
 impl Totals {
     /// The worker's totals for `session`; `None` when the daemon could not
     /// count them.
-    pub(super) fn chat(&mut self, session: SessionId, usage: Option<TokenUsage>) {
-        self.chat = usage.map(|usage| (session, usage));
+    pub(super) fn chat(&mut self, session: SessionId, usage: Option<TokenUsage>, counting: bool) {
+        self.counting = counting.then_some(session);
+        // Keep a previous whole-chat count while refreshing that same
+        // anonymous chat. On failure, fall back to marked window totals.
+        if !counting || usage.is_some() || self.chat.as_ref().is_none_or(|(id, _)| *id != session) {
+            self.chat = usage.map(|usage| (session, usage));
+        }
+    }
+
+    pub(super) fn anonymous_label(&self, session: SessionId) -> Option<&'static str> {
+        if self.counting == Some(session) {
+            Some("counting…")
+        } else if self.chat.as_ref().is_none_or(|(id, _)| *id != session) {
+            Some("partial")
+        } else {
+            None
+        }
     }
 
     /// Counts read nodes from nothing again, for another chat or branch.
@@ -137,6 +153,7 @@ mod tests {
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;
         app.update(Update::Totals {
+            counting: false,
             session_id: id,
             usage: Some(usage(50, 6, 8, 3)),
         });
@@ -163,20 +180,45 @@ mod tests {
             footer(&mut app)
         );
         app.update(Update::Totals {
+            counting: false,
             session_id: SessionId::new(),
             usage: Some(usage(9_000, 900, 0, 0)),
         });
         assert!(footer(&mut app).starts_with(counted));
         app.update(Update::Totals {
+            counting: false,
             session_id: id,
             usage: None,
         });
         assert!(footer(&mut app).starts_with(counted));
         app.update(Update::Totals {
+            counting: false,
             session_id: id,
             usage: Some(usage(9_000, 900, 0, 0)),
         });
         assert!(footer(&mut app).starts_with("↑9.0k ↓900 "));
+    }
+
+    #[test]
+    fn anonymous_totals_mark_a_refresh_and_never_reuse_another_chats_count() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        app.anonymous.id = Some(id);
+        read(&mut app, vec![reply(usage(7, 2, 0, 0))]);
+        let totals = |session_id, usage, counting| Update::Totals {
+            session_id,
+            usage,
+            counting,
+        };
+        app.update(totals(SessionId::new(), Some(usage(999, 0, 0, 0)), false));
+        app.update(totals(id, None, true));
+        assert!(footer(&mut app).starts_with("counting… ↑7 ↓2 "));
+        app.update(totals(id, Some(usage(90, 10, 0, 0)), false));
+        assert!(footer(&mut app).starts_with("↑90 ↓10 "));
+        app.update(totals(id, None, true));
+        assert!(footer(&mut app).starts_with("counting… ↑90 ↓10 "));
+        app.update(totals(id, None, false));
+        assert!(footer(&mut app).starts_with("partial ↑7 ↓2 "));
     }
 
     #[test]
@@ -231,6 +273,7 @@ mod tests {
         assert!(footer(&mut app).starts_with(shown), "{}", footer(&mut app));
         // The daemon's statistics for the same replies.
         app.update(Update::Totals {
+            counting: false,
             session_id: id,
             usage: Some(usage(9_632, 99, 8_192, 322)),
         });

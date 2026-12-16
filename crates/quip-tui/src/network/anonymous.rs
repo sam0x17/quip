@@ -3,6 +3,32 @@
 use super::*;
 use std::sync::Arc;
 
+/// Keep a single request pinned through the slow-response warning.
+/// Closing the UI drops the owner even when the daemon never replies.
+pub(super) async fn owner_exchange(
+    client: &mut Client,
+    action: ClientAction,
+    updates: &mpsc::Sender<Update>,
+) -> Result<ServerResult, TuiError> {
+    let exchange = async {
+        let since = quip_runtime::now_ms();
+        let request = client.request(action);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => return result,
+            _ = tokio::time::sleep(REQUEST_TIMEOUT) => {}
+        }
+        let _ = updates.send(Update::AnonymousWait(Some(since))).await;
+        let result = request.await;
+        let _ = updates.send(Update::AnonymousWait(None)).await;
+        result
+    };
+    tokio::select! {
+        result = exchange => Ok(result?),
+        _ = updates.closed() => Err(TuiError::Message("Anonymous chat closed.".into())),
+    }
+}
+
 impl Worker {
     pub(super) async fn open_anonymous(
         &mut self,

@@ -394,6 +394,8 @@ pub(crate) enum Update {
     Totals {
         session_id: SessionId,
         usage: Option<TokenUsage>,
+        /// An anonymous count is still pending on the owner connection.
+        counting: bool,
     },
     Branch(Branch),
     Run(Option<Run>),
@@ -556,6 +558,8 @@ pub(crate) enum Update {
     Status(String),
     /// The daemon stopped answering, or (`None`) answered again.
     Connection(Option<ConnectionView>),
+    /// A slow owner request keeps its socket. None clears the wait.
+    AnonymousWait(Option<u64>),
     /// The footer's note on the user service's update queue: an update that
     /// is installing or one that waits for the daemon to be free.
     ServiceNotice(Option<String>),
@@ -1149,7 +1153,8 @@ async fn open_chat_reader(
 
 /// How long the worker's connection waits for most replies. A reply that
 /// takes longer drops the connection, and with it an ephemeral chat that no
-/// running work holds.
+/// running work holds. An anonymous owner cannot reconnect, so its normal
+/// exchanges wait for the answer or the socket closing.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
@@ -1289,7 +1294,16 @@ impl Worker {
                 self.emit(Update::ToolPatchSupport(true)).await;
             }
         }
-        let result = exchange_within(self.client.as_mut().expect("connected"), action, limit).await;
+        let client = self.client.as_mut().expect("connected");
+        let result = if self.anonymous.is_some() && limit == REQUEST_TIMEOUT {
+            // A journal page may still be finishing when the metadata
+            // poll or steering request arrives. Cancelling the exchange
+            // drops its stream and the chat with it. Keep the owner alive
+            // until the reply, disconnect, or the user closes the UI.
+            anonymous::owner_exchange(client, action, &self.updates).await
+        } else {
+            exchange_within(client, action, limit).await
+        };
         if result.as_ref().is_err_and(|error| {
             scope_change || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
         }) {
@@ -2852,9 +2866,9 @@ impl Worker {
                 && receipt.command_id == request.id
             {
                 let started = match &request.command {
-                    GoalUserCommand::Create { .. } | GoalUserCommand::Replace { .. } => {
-                        Some(GoalId(request.id.0))
-                    }
+                    GoalUserCommand::Create { .. }
+                    | GoalUserCommand::CreateAfterChat { .. }
+                    | GoalUserCommand::Replace { .. } => Some(GoalId(request.id.0)),
                     GoalUserCommand::Resume { target, .. }
                     | GoalUserCommand::ResumeAfterChat { target, .. }
                     | GoalUserCommand::Reopen { target } => Some(target.id),
@@ -3562,7 +3576,7 @@ impl Worker {
         let Some(session) = &self.attached else {
             return Ok(());
         };
-        let session = self.session(session.id).await?;
+        let session = self.refresh_session(session.id).await?;
         if session.archived {
             // Another client deleted this chat; leave it like a local delete.
             // The client drops an open import question, so closing the
@@ -3640,7 +3654,8 @@ impl Worker {
         if let Some(branch) = fresh {
             self.branch = Some(branch);
         }
-        self.retry_idle_totals(session.id, session.active_branch);
+        self.retry_idle_totals(session.id, session.active_branch)
+            .await;
         if self.run != previous_run {
             self.emit(Update::Run(self.run.clone())).await;
         }
@@ -3711,7 +3726,18 @@ impl Worker {
                 return;
             }
             self.gpu_wait.checked = Some(Instant::now());
-            let status = self.ask(ClientAction::Engine(EngineCommand::Status));
+            // Engine status needs no chat binding. Cancelling a slow read
+            // on the anonymous owner socket would destroy the chat.
+            let anonymous = self.anonymous.is_some();
+            let status = async {
+                let action = ClientAction::Engine(EngineCommand::Status);
+                if anonymous {
+                    let mut reader = connect(&self.paths).await?;
+                    exchange(&mut reader, action).await
+                } else {
+                    self.ask(action).await
+                }
+            };
             match tokio::time::timeout(GPU_WAIT_TIMEOUT, status).await {
                 Ok(Ok(ServerResult::Engine(status))) => {
                     self.gpu_wait.backend = Some(status.backend);
@@ -3719,8 +3745,10 @@ impl Worker {
                 }
                 Ok(_) => None,
                 Err(_) => {
-                    // The reply may still arrive on this connection.
-                    self.client = None;
+                    // The reply may still arrive on the polled connection.
+                    if !anonymous {
+                        self.client = None;
+                    }
                     None
                 }
             }

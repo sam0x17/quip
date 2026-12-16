@@ -396,6 +396,53 @@ mod tests {
     }
 
     #[test]
+    fn closed_agent_history_starts_folded_but_can_be_found_opened_and_reassigned() {
+        let parent_id = SessionId::new();
+        let child_id = SessionId::new();
+        let rows = |state: AgentState| {
+            let mut parent = row(parent_id, None, "/project");
+            parent.coordination.child_count = 1;
+            if state.is_terminal() {
+                parent.coordination.closed_descendants = 1;
+            } else {
+                parent.coordination.active_descendants = 1;
+            }
+            let mut child = row(child_id, Some(parent_id), "/private/worktree");
+            child.coordination.agent = Some(AgentCard {
+                objective: "Audit the parser".into(),
+                state,
+                model: "fixture".into(),
+                updated_at: 3,
+            });
+            super::super::Update::Picker(vec![parent, child])
+        };
+        let mut app = App::default();
+        let (actions, mut commands) = mpsc::channel(1);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for state in [
+            AgentState::Complete,
+            AgentState::Failed,
+            AgentState::Cancelled,
+        ] {
+            app.update(rows(state));
+            assert_eq!(app.filtered_rows().len(), 1);
+            app.editor.set_text("Audit the parser").unwrap();
+            assert_eq!(app.filtered_rows()[0].session.id, child_id);
+            app.editor.clear();
+            assert_eq!(app.filtered_rows().len(), 1);
+            app.picker_key(press(KeyCode::Right), &actions);
+            assert_eq!(app.filtered_rows().len(), 2);
+            app.picker_key(press(KeyCode::Right), &actions);
+            app.picker_key(press(KeyCode::Enter), &actions);
+            assert!(matches!(commands.try_recv(), Ok(Action::Attach(id)) if id == child_id));
+        }
+        app.update(rows(AgentState::Complete));
+        assert_eq!(app.filtered_rows().len(), 1);
+        app.update(rows(AgentState::Pending));
+        assert_eq!(app.filtered_rows().len(), 2);
+    }
+
+    #[test]
     fn a_waiting_worktree_is_in_its_project_and_searchable_after_collapse() {
         let parent_id = SessionId::new();
         let child_id = SessionId::new();
