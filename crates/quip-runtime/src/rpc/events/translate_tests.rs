@@ -219,6 +219,7 @@ impl Chat {
     ) -> Vec<Value> {
         let preview = TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart,
             lease: RunLease {
                 run_id: self.run.id,

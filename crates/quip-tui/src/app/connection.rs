@@ -369,6 +369,7 @@ mod tests {
     fn preview_with(app: &App, wait: Option<TurnWait>) -> TurnPreview {
         TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: app.run.as_ref().unwrap().lease(),
             stream_id: "stream".into(),

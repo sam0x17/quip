@@ -2228,6 +2228,7 @@ async fn a_run_that_ended_between_polls_hands_over_its_notices() {
                         previews += 1;
                         ServerResult::TurnPreview(Some(TurnPreview {
                             steerable: true,
+                            settled_tools: None,
                             cache_apart: None,
                             lease,
                             stream_id: "stream".into(),
@@ -6735,6 +6736,64 @@ async fn agents_command(worker: &mut Worker, chat: Session, input: &str) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn agent_navigation_distinguishes_a_refused_lookup_from_a_dropped_bind() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut chat, _) = session();
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(chat.clone());
+        agents_command(&mut worker, chat.clone(), "parent").await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Error { draft: Some(draft), .. }) if draft == "/agents parent"
+        ));
+        assert!(worker.pending_attach.is_none());
+
+        let parent = SessionId::new();
+        chat.parent_id = Some(parent);
+        chat.root_id = parent;
+        worker.attached = Some(chat.clone());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut BufReader::new(socket)).await;
+            assert!(
+                matches!(request.action, ClientAction::BindSession { session_id } if session_id == parent)
+            );
+        });
+        let error = worker
+            .handle(Action::AgentActivity {
+                session: chat,
+                action: crate::agents::Action::Parent,
+                draft: "/agents parent".into(),
+                ceiling: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(worker.connection_failed(&error).await);
+        assert_eq!(worker.pending_attach, Some(parent));
+        while let Ok(update) = rx.try_recv() {
+            assert!(!matches!(update, Update::Error { .. }));
+        }
+        server.await.unwrap();
+
+        // A local timeout after the drop is an ordinary display error.
+        // The automatic bind retry is still pending, so it must not
+        // unlock the source editor before the destination replaces it.
+        let error = connection_timeout(false, "daemon response timed out; reconnecting");
+        assert!(!worker.connection_failed(&error).await);
+        worker.error(error, None).await;
+        assert_eq!(worker.pending_attach, Some(parent));
+        assert!(matches!(rx.recv().await,
+            Some(Update::Status(message)) if message.contains("reconnecting")));
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

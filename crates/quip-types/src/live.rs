@@ -13,6 +13,10 @@ pub struct TurnPreview {
     /// Mail-only answer runs and older daemons leave Escape as pause.
     #[serde(default)]
     pub steerable: bool,
+    /// Calls whose result was committed in this lease, across all streams.
+    /// Absent on older daemons. A retry by itself advances no tool boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_tools: Option<u64>,
     /// Whether this request reports cached tokens separately from input.
     /// The next model preference can change while a reply is in flight.
     /// Absent before generation and on older daemons.

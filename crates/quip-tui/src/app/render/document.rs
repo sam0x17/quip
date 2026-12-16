@@ -216,6 +216,7 @@ mod tests {
         let run = running(&app);
         app.preview = Some(TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "fixture".into(),

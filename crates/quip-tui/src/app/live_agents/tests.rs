@@ -2,7 +2,7 @@ use super::*;
 use crate::app::{
     Update,
     render::Clock,
-    tests::{fullscreen_chat, key, redraw, running, screen, wheel},
+    tests::{attached, fullscreen_chat, key, redraw, running, screen, wheel},
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{AgentState, BranchId, MailboxSummary, RunId};
@@ -33,6 +33,103 @@ fn children(app: &mut App, active_agents: Vec<ActiveAgent>) {
 
 fn press(app: &mut App, keys: &mpsc::Sender<Action>, code: KeyCode) {
     assert!(!app.key(key(code, KeyModifiers::NONE), keys));
+}
+
+#[test]
+fn parent_title_animates_until_the_last_active_child_leaves() {
+    let mut app = attached();
+    let name = app.window_title();
+    let agent = child("Kant");
+    app.clock = Clock::Fixed {
+        since_start: Duration::ZERO,
+        now_ms: 1_000,
+    };
+    children(&mut app, vec![agent.clone(), child("Plato")]);
+    let first = app.window_title();
+    assert_eq!(first, format!("{} {name}", app.spinner()));
+    app.clock = Clock::Fixed {
+        since_start: Duration::from_secs(1),
+        now_ms: 2_000,
+    };
+    children(&mut app, vec![agent]);
+    assert!(app.refresh_agent_clock());
+    assert_ne!(app.window_title(), first);
+    assert_eq!(app.window_title(), format!("{} {name}", app.spinner()));
+    children(&mut app, Vec::new());
+    assert!(!app.refresh_agent_clock());
+    assert_eq!(app.window_title(), name);
+}
+
+#[test]
+fn agent_navigation_guards_the_editor_and_restores_the_destination_draft() {
+    for command in ["/agents open Hume", "/agents parent"] {
+        let mut app = attached();
+        let mut destination = attached();
+        let source = app.session.as_ref().unwrap().id;
+        let target = destination.session.as_ref().unwrap().id;
+        if command == "/agents parent" {
+            let child = app.session.as_mut().unwrap();
+            child.parent_id = Some(target);
+            child.root_id = target;
+        } else {
+            let child = destination.session.as_mut().unwrap();
+            child.parent_id = Some(source);
+            child.root_id = source;
+        }
+        app.drafts.insert(target, "existing draft".into());
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor.set_text(command).unwrap();
+        for failed in [true, false] {
+            press(&mut app, &tx, KeyCode::Enter);
+            let Ok(Action::AgentActivity { session, draft, .. }) = rx.try_recv() else {
+                panic!("expected agent navigation");
+            };
+            assert_eq!(session.id, source);
+            assert_eq!(draft, command);
+            assert!(app.switching && app.pending);
+            press(&mut app, &tx, KeyCode::Char('x'));
+            assert!(app.editor.is_empty());
+            assert!(app.status.contains("Opening chat"));
+            assert!(!app.drafts.contains_key(&source));
+            if failed {
+                app.update(Update::Error {
+                    message: "Lookup failed".into(),
+                    draft: Some(draft),
+                });
+                assert_eq!(app.editor.text(), command);
+                assert_eq!(app.drafts[&target], "existing draft");
+                assert!(!app.switching && !app.pending);
+            }
+        }
+        app.update(Update::Status("Reconnecting…".into()));
+        press(&mut app, &tx, KeyCode::Char('y'));
+        assert!(app.editor.is_empty() && app.switching);
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(destination.session.unwrap()),
+            branch: destination.branch.unwrap(),
+            nodes: Vec::new(),
+            run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        assert!(!app.switching && !app.pending);
+        assert_eq!(app.editor.text(), "existing draft");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn reading_agent_activity_still_allows_typing() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(1);
+    app.editor.set_text("/agents").unwrap();
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv(), Ok(Action::AgentActivity { .. })));
+    assert!(app.pending && !app.switching);
+    press(&mut app, &tx, KeyCode::Char('x'));
+    app.update(Update::AgentNotice("Agent history".into()));
+    assert_eq!(app.editor.text(), "x");
 }
 
 #[test]

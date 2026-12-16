@@ -22,6 +22,7 @@ impl App {
             return format!("{transfer} · {name}");
         }
         if self.is_working()
+            || !self.active_agents().is_empty()
             || self.running_shell().is_some()
             || self.compaction.is_some()
             || self.branch_summary_working()

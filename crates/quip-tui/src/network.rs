@@ -1728,7 +1728,14 @@ impl Worker {
             // state, and the status line says to try again.
             _ => self.said(&error).await,
         };
-        self.emit(Update::Error { message, draft }).await;
+        // An outstanding bind is retried on the next refresh. A local
+        // timeout or a second socket drop may still need a visible error,
+        // but the old editor must stay guarded until the switch resolves.
+        if self.pending_attach.is_some() && self.attached.is_some() && draft.is_none() {
+            self.emit(Update::Status(message)).await;
+        } else {
+            self.emit(Update::Error { message, draft }).await;
+        }
     }
 
     async fn handle(&mut self, action: Action) -> Result<(), TuiError> {
@@ -2502,10 +2509,11 @@ impl Worker {
                 draft,
                 ceiling,
             } => {
+                let source = session.id;
                 if self
                     .attached
                     .as_ref()
-                    .is_none_or(|attached| attached.id != session.id)
+                    .is_none_or(|attached| attached.id != source)
                 {
                     self.error(
                         TuiError::Message(
@@ -2517,6 +2525,14 @@ impl Worker {
                 } else if let Err(error) =
                     self.agent_activity(session, action, &draft, ceiling).await
                 {
+                    // Once a bind is retrying or the destination is already
+                    // shown, use the normal attach error path. Restoring the
+                    // command would unlock or overwrite the wrong editor.
+                    if self.pending_attach.is_some()
+                        || self.attached.as_ref().is_none_or(|chat| chat.id != source)
+                    {
+                        return Err(error);
+                    }
                     self.error(error, Some(draft)).await;
                 }
             }

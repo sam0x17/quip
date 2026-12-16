@@ -543,6 +543,7 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
             &request,
             ServerResult::TurnPreview(Some(TurnPreview {
                 steerable: true,
+                settled_tools: None,
                 cache_apart: None,
                 lease: run.lease(),
                 stream_id: "stream".into(),
@@ -622,6 +623,7 @@ fn serve_notice(fixture: Fixture, notice: &'static str) {
             &request,
             ServerResult::TurnPreview(Some(TurnPreview {
                 steerable: true,
+                settled_tools: None,
                 cache_apart: None,
                 lease: run.lease(),
                 stream_id: "stream".into(),
@@ -1362,6 +1364,7 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
             &request,
             ServerResult::TurnPreview(Some(TurnPreview {
                 steerable: true,
+                settled_tools: None,
                 cache_apart: None,
                 lease: resumed.lease(),
                 stream_id: "newer-attempt".into(),

@@ -77,6 +77,7 @@ impl Progress {
                 observer,
                 preview: TurnPreview {
                     steerable: false,
+                    settled_tools: Some(0),
                     cache_apart: None,
                     lease,
                     stream_id: NodeId::new().to_string(),
@@ -371,6 +372,16 @@ impl Progress {
             | (append_tail(&mut tool.name, name, 64) != 0);
         state.preview.tools = vec![tool];
         self.phase(TurnPhase::ExecutingTool);
+    }
+
+    /// Advance only after the result node is durable. Keep this across
+    /// stream resets so a client can miss the entire executing-tool phase.
+    pub(super) fn tool_settled(&mut self) {
+        if let Some(state) = &mut self.state {
+            let count = state.preview.settled_tools.get_or_insert(0);
+            *count = count.saturating_add(1);
+            self.publish(true);
+        }
     }
 
     pub(super) fn flush(&mut self) {

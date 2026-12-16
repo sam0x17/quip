@@ -278,6 +278,7 @@ mod tests {
     fn preview(lease: RunLease, revision: u64) -> TurnPreview {
         TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease,
             stream_id: "one".into(),

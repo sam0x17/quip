@@ -3652,6 +3652,7 @@ async fn each_streams_message_and_tool_results_are_committed_before_the_next_str
     let seen = observer.seen.lock().unwrap();
     let mut streams: Vec<&str> = Vec::new();
     for (snapshot, assistants, results) in seen.iter() {
+        assert_eq!(snapshot.settled_tools, Some(*results as u64));
         if snapshot.phase == TurnPhase::Generating
             && !streams.contains(&snapshot.stream_id.as_str())
         {

@@ -942,6 +942,7 @@ impl Executor {
                     {
                         return Ok(outcome);
                     }
+                    progress.tool_settled();
                     if stop_after_tool() {
                         return self.pause(lease, "goal stopped after tool call").await;
                     }

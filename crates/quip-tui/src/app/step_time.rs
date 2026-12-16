@@ -171,6 +171,7 @@ mod tests {
         app.update(Update::Run(Some(run.clone())));
         let preview = TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "one".into(),
@@ -211,6 +212,86 @@ mod tests {
             summaries: Vec::new(),
             names: Default::default(),
         });
+    }
+
+    #[test]
+    fn goal_commands_follow_tool_settlement_while_viewing_older_messages() {
+        use crate::app::tests::prime_patch_subscription;
+        use crate::goal::{Action as GoalAction, Change};
+        use quip_types::{GoalCard, GoalId, GoalStatusKind};
+        let (mut app, mut preview) = start();
+        let id = GoalId::new();
+        app.goal_loaded = true;
+        app.goal = Some(GoalCard {
+            id: Some(id),
+            objective: "first".into(),
+            status: GoalStatusKind::Running,
+            blocked_on: None,
+        });
+        prime_patch_subscription(&mut app);
+        let (tx, mut rx) = mpsc::channel(8);
+        preview.settled_tools = Some(4);
+        app.update(Update::Preview(preview.clone()));
+        let draft = "/goal edit revised";
+        app.editor.set_text(draft).unwrap();
+        app.command(draft, &tx);
+        app.editor.set_text("keep this draft").unwrap();
+        let branch = app.branch.clone().unwrap();
+        app.worker_update(
+            Update::History {
+                branch,
+                nodes: Vec::new(),
+                older: true,
+                summaries: vec![],
+                names: Default::default(),
+            },
+            &tx,
+        );
+        // A retry or a phase change need not settle a call.
+        preview.stream_id = "retry".into();
+        preview.revision += 1;
+        app.worker_update(Update::Preview(preview.clone()), &tx);
+        assert!(rx.try_recv().is_err());
+        // A preview of the next generation can be the first update the client
+        // sees after a whole group of calls. The original lease must match.
+        let mut foreign = preview.clone();
+        foreign.lease.epoch += 1;
+        foreign.settled_tools = Some(8);
+        app.worker_update(Update::Preview(foreign), &tx);
+        assert!(rx.try_recv().is_err());
+        preview.stream_id = "answer".into();
+        preview.revision += 5;
+        preview.settled_tools = Some(6);
+        app.worker_update(Update::Preview(preview.clone()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+            action: GoalAction::Change(Some(target), Change::Edit(_)), ..
+        }) if target == id));
+        app.worker_update(Update::GoalNotice("Edited".into()), &tx);
+        app.worker_update(Update::Preview(preview.clone()), &tx);
+        assert!(app.older);
+        assert!(app.nodes.is_empty());
+        assert_eq!(app.editor.text(), "keep this draft");
+        assert!(rx.try_recv().is_err());
+        // A new command waits for a new result. Showing a delayed page or
+        // replaying a previous cursor must not release it.
+        let draft = "/goal queue later";
+        app.editor.set_text(draft).unwrap();
+        app.command(draft, &tx);
+        app.worker_update(Update::Preview(preview.clone()), &tx);
+        app.input.goal_commands.after_tool(preview.lease);
+        app.follow_goal_commands(&tx);
+        assert!(rx.try_recv().is_err());
+        preview.settled_tools = Some(7);
+        preview.revision += 1;
+        app.worker_update(Update::Preview(preview), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Goal {
+                action: GoalAction::Queue(_),
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

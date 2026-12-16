@@ -5,9 +5,11 @@ use quip_types::QueuedInputPreview;
 
 impl App {
     pub(super) fn push_queued(&self, lines: &mut Vec<Line<'static>>, width: u16) {
-        if width >= 5 && !self.input.goal_commands.is_empty() {
-            lines.push(Line::raw(""));
-            for (draft, wait) in self.input.goal_commands.previews() {
+        if width >= 5 {
+            for (index, (draft, wait)) in self.queued_goal_previews().enumerate() {
+                if index == 0 {
+                    lines.push(Line::raw(""));
+                }
                 let when = if wait {
                     "After the next tool call"
                 } else {

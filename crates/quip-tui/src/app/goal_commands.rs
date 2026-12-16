@@ -5,35 +5,65 @@ use crate::{
     goal::{Action as Command, Change},
     network::Action,
 };
-use quip_types::{BranchId, GoalId, RunLease, SessionId, TurnPhase};
+use quip_types::{Branch, BranchId, GoalId, RunLease, SessionId, TurnPhase};
 use tokio::sync::mpsc;
 
 #[derive(Default)]
 pub(super) struct Queue(std::collections::VecDeque<Entry>);
 
 struct Entry {
+    root: SessionId,
     session: SessionId,
     branch: BranchId,
     command: Command,
     draft: String,
     wait: Option<RunLease>,
+    settled_at_entry: Option<u64>,
     starting: bool,
     implicit: bool,
     pausing: bool,
 }
 
+impl Entry {
+    fn belongs_to(&self, branch: &Branch) -> bool {
+        self.session == branch.session_id && self.branch == branch.id
+    }
+}
+
 impl Queue {
+    // Keep a single bound across chats. Taking a command from the
+    // displayed branch leaves other chats' pending commands intact.
+    fn first_for(&self, branch: &Branch) -> Option<usize> {
+        self.0.iter().position(|entry| entry.belongs_to(branch))
+    }
+
+    pub(super) fn forget(&mut self, session: SessionId) {
+        self.0
+            .retain(|entry| entry.session != session && entry.root != session);
+    }
+
+    // Only older daemons require inference from overlapping history pages.
+    // A page can lag a preview and include a result from before Enter.
     pub(super) fn after_tool(&mut self, lease: RunLease) {
+        self.advance(lease, None);
+    }
+
+    pub(super) fn advance(&mut self, lease: RunLease, count: Option<u64>) {
         for entry in &mut self.0 {
-            if entry.wait == Some(lease) {
+            let reached = match (entry.settled_at_entry, count) {
+                (Some(before), Some(now)) => now > before,
+                (None, None) => true,
+                _ => false,
+            };
+            if entry.wait == Some(lease) && reached {
                 entry.wait = None;
             }
         }
     }
 
-    pub(super) fn started(&mut self, session: SessionId, id: GoalId) {
+    pub(super) fn started(&mut self, branch: &Branch, id: GoalId) {
         for entry in &mut self.0 {
-            if entry.session == session
+            if entry.belongs_to(branch)
                 && entry.starting
                 && let Command::Change(target, _) = &mut entry.command
             {
@@ -42,19 +72,30 @@ impl Queue {
             }
         }
     }
-
-    pub(super) fn previews(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.0
-            .iter()
-            .map(|entry| (entry.draft.as_str(), entry.wait.is_some()))
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 impl App {
+    fn goal_command_branch(&self) -> Option<&Branch> {
+        let session = self.session.as_ref()?;
+        // A branch switch can report new session metadata before its history.
+        self.branch.as_ref().filter(|branch| {
+            !session.archived
+                && !self.anonymous.lost
+                && session.id == branch.session_id
+                && session.active_branch == branch.id
+        })
+    }
+
+    pub(super) fn queued_goal_previews(&self) -> impl Iterator<Item = (&str, bool)> {
+        let shown = self.goal_command_branch();
+        self.input
+            .goal_commands
+            .0
+            .iter()
+            .filter(move |entry| shown.is_some_and(|branch| entry.belongs_to(branch)))
+            .map(|entry| (entry.draft.as_str(), entry.wait.is_some()))
+    }
+
     pub(super) fn goal_command(
         &mut self,
         actions: &mpsc::Sender<Action>,
@@ -78,7 +119,7 @@ impl App {
             self.status = "Open a chat before using /goal.".into();
             return false;
         };
-        let Some(branch) = self.branch.as_ref() else {
+        let Some(branch) = self.goal_command_branch() else {
             self.status = "Waiting for the chat to open. Draft preserved.".into();
             return false;
         };
@@ -148,11 +189,13 @@ impl App {
             .map(|p| p.lease);
         let stop = matches!(command, Command::Change(_, Change::Pause | Change::Cancel));
         let mut entry = Entry {
+            root: session.root_id,
             session: session.id,
             branch: branch.id,
             command,
             draft: text.into(),
             wait,
+            settled_at_entry: self.preview.as_ref().and_then(|p| p.settled_tools),
             starting,
             implicit,
             pausing: false,
@@ -174,7 +217,7 @@ impl App {
         }
         let priority = stop || read_only;
         if !self.pending
-            && (self.input.goal_commands.is_empty() || priority)
+            && (priority || self.input.goal_commands.first_for(branch).is_none())
             && entry.wait.is_none()
             && !self.wait_for_turn(&entry)
         {
@@ -214,12 +257,11 @@ impl App {
         if self.pending || self.switching || self.input.closing {
             return;
         }
-        while let Some(mut entry) = self.input.goal_commands.0.pop_front() {
-            if self.session.as_ref().is_none_or(|s| s.id != entry.session)
-                || self.branch.as_ref().is_none_or(|b| b.id != entry.branch)
-            {
-                continue;
-            }
+        while let Some(index) = self
+            .goal_command_branch()
+            .and_then(|branch| self.input.goal_commands.first_for(branch))
+            && let Some(mut entry) = self.input.goal_commands.0.remove(index)
+        {
             if entry.wait.is_some_and(|lease| {
                 self.is_working() && self.run.as_ref().is_some_and(|run| run.lease() == lease)
             }) {
@@ -291,5 +333,199 @@ impl App {
         }
         self.status = "Contacting the goal controller…".into();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        Update,
+        tests::{attached, key, running},
+    };
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use quip_types::{
+        ActiveAgent, AgentState, GoalCard, GoalStatusKind, MailboxSummary, Run, Session,
+        TurnPreview,
+    };
+
+    fn attach(session: Session, branch: Branch, run: Option<Run>) -> Update {
+        Update::Attached {
+            ephemeral: false,
+            session: Box::new(session),
+            branch,
+            nodes: Vec::new(),
+            run,
+            summaries: Vec::new(),
+            names: Default::default(),
+        }
+    }
+
+    fn card(session_id: SessionId, id: GoalId) -> Update {
+        Update::GoalCard {
+            session_id,
+            goal: Some(GoalCard {
+                id: Some(id),
+                objective: "First objective".into(),
+                status: GoalStatusKind::Running,
+                blocked_on: None,
+            }),
+        }
+    }
+
+    fn generating(app: &mut App, tx: &mpsc::Sender<Action>) {
+        let run = running(app);
+        let lease = run.lease();
+        app.update(Update::Run(Some(run)));
+        app.update(card(app.session.as_ref().unwrap().id, GoalId::new()));
+        app.update(Update::Preview(TurnPreview {
+            steerable: true,
+            settled_tools: Some(3),
+            cache_apart: None,
+            lease,
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: String::new(),
+            thinking: "working".into(),
+            tools: Vec::new(),
+            usage: Default::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+            prefill: None,
+            wait: None,
+        }));
+        app.editor.set_text("/goal edit revise").unwrap();
+        assert!(!app.command("/goal edit revise", tx));
+        assert!(app.editor.is_empty());
+        assert_eq!(
+            app.queued_goal_previews().next(),
+            Some(("/goal edit revise", true))
+        );
+    }
+
+    #[test]
+    fn opening_a_live_child_preserves_the_parents_goal_commands_in_order() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(8);
+        generating(&mut app, &tx);
+        assert!(app.goal_command(&tx, "queue later", "/goal queue later"));
+        let parent = app.session.clone().unwrap();
+        let branch = app.branch.clone().unwrap();
+        let parent_run = app.run.clone();
+        let mut next = app.preview.clone().unwrap();
+        let goal = app.displayed_goal_id().unwrap();
+        let mut child = attached();
+        let session = child.session.as_mut().unwrap();
+        session.parent_id = Some(parent.id);
+        session.root_id = parent.id;
+        let id = session.id;
+        app.update(Update::MailboxSummary {
+            session_id: parent.id,
+            summary: Some(Box::new(MailboxSummary {
+                active_agents: vec![ActiveAgent {
+                    agent_id: id,
+                    name: "Kant".into(),
+                    model: None,
+                    effort: None,
+                    run_id: None,
+                    started_at_ms: 1,
+                    phase: None,
+                    state: AgentState::Running,
+                }],
+                ..Default::default()
+            })),
+        });
+        let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+        app.toggle_agents();
+        assert!(app.agent_key(enter, &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+        app.worker_update(
+            attach(child.session.unwrap(), child.branch.unwrap(), None),
+            &tx,
+        );
+        assert!(matches!(rx.try_recv(), Ok(Action::ToolPatches { .. })));
+        assert!(app.queued_goal_previews().next().is_none());
+        assert!(app.goal_command(&tx, "queue separate", "/goal queue separate"));
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+                session_id, action: Command::Queue(spec), ..
+            }) if session_id == id && spec.objective == "separate"));
+        app.worker_update(Update::GoalNotice("Accepted".into()), &tx);
+        assert!(app.agent_key(enter, &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == parent.id));
+        app.worker_update(attach(parent.clone(), branch, parent_run), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ToolPatches { .. })));
+        app.worker_update(card(parent.id, goal), &tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.queued_goal_previews().count(), 2);
+        // The tool settled in the parent while the user viewed the child.
+        // There is no overlapping page from which to infer a new result.
+        next.revision += 4;
+        next.stream_id = "next".into();
+        next.settled_tools = Some(4);
+        app.worker_update(Update::Preview(next), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+                session_id, action: Command::Change(Some(target), Change::Edit(spec)), ..
+            }) if session_id == parent.id && target == goal && spec.objective == "revise"));
+        assert!(rx.try_recv().is_err());
+        app.worker_update(Update::GoalNotice("Edited".into()), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::Goal {
+                session_id, action: Command::Queue(spec), ..
+            }) if session_id == parent.id && spec.objective == "later"));
+        app.worker_update(Update::GoalNotice("Queued".into()), &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(app.queued_goal_previews().next().is_none());
+    }
+
+    #[test]
+    fn returning_to_a_branch_checks_the_goal_again_before_sending_a_queued_edit() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(4);
+        generating(&mut app, &tx);
+        let original = app.session.clone().unwrap();
+        let current_goal = app.displayed_goal_id().unwrap();
+        let branch = app.branch.clone().unwrap();
+        let mut other = original.clone();
+        let mut fork = branch.clone();
+        fork.id = BranchId::new();
+        other.active_branch = fork.id;
+        app.worker_update(attach(other, fork, None), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ToolPatches { .. })));
+        app.worker_update(card(original.id, current_goal), &tx);
+        assert!(app.queued_goal_previews().next().is_none());
+        app.worker_update(attach(original.clone(), branch, None), &tx);
+        assert_eq!(app.queued_goal_previews().count(), 1);
+        assert!(rx.try_recv().is_err());
+        app.worker_update(card(original.id, GoalId::new()), &tx);
+        assert!(app.queued_goal_previews().next().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn deletion_and_private_disconnect_remove_unsent_goal_commands() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut app = attached();
+        let root = app.session.clone().unwrap();
+        generating(&mut app, &tx);
+        let child = attached();
+        let mut session = child.session.unwrap();
+        session.parent_id = Some(root.id);
+        session.root_id = root.id;
+        app.update(attach(session, child.branch.unwrap(), None));
+        generating(&mut app, &tx);
+        assert_eq!(app.input.goal_commands.0.len(), 2);
+        app.update(Update::Deleted(root));
+        assert!(app.input.goal_commands.0.is_empty());
+
+        let mut private = attached();
+        let id = private.session.as_ref().unwrap().id;
+        private.update(Update::AnonymousOpened(id));
+        generating(&mut private, &tx);
+        private.update(Update::AnonymousLost);
+        assert!(private.input.goal_commands.0.is_empty());
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -7386,6 +7386,14 @@ You can enter goal commands during a step. Pause and clear target the
 displayed goal and allow a running tool to finish before stopping. A command
 waiting in the terminal for a step to finish or another command's receipt
 is local to that terminal. Keep it open until Quip confirms the change.
+You can read older messages while waiting. The daemon counts settled tool
+calls across model requests in the same run attempt. The terminal uses
+that count even when the tool result is outside the displayed page.
+If you open a child, the terminal holds pending commands until you
+return to the original chat and branch. It skips an implicit edit if
+another goal has taken its place. Once submitted, goal commands apply
+to the chat. A goal follows the chat's active branch, including changes
+made in another terminal.
 
 The transcript folds a structured completion report at the end of an
 assistant reply. The report is a proposal that Quip can reject. Expand its

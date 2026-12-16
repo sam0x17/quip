@@ -165,7 +165,7 @@ impl Panel {
 }
 
 impl App {
-    fn active_agents(&self) -> &[ActiveAgent] {
+    pub(super) fn active_agents(&self) -> &[ActiveAgent] {
         self.mailbox
             .as_ref()
             .map_or(&[], |summary| summary.active_agents.as_slice())

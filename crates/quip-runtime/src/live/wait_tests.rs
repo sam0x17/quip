@@ -220,6 +220,7 @@ async fn parked(fixture: &Fixture, jobs: usize) {
 fn preview(lease: RunLease, stream_id: &str, revision: u64) -> TurnPreview {
     TurnPreview {
         steerable: true,
+        settled_tools: None,
         cache_apart: None,
         lease,
         stream_id: stream_id.into(),

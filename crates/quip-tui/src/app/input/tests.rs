@@ -441,7 +441,7 @@ fn switching_by_shortcut_preserves_command_drafts_and_their_attachments() {
 
 #[test]
 fn only_a_successfully_submitted_switch_command_consumes_the_draft() {
-    for command in ["/resume", "/new"] {
+    for command in ["/resume", "/new", "/agents open Hume", "/agents parent"] {
         let (tx, mut rx) = mpsc::channel(1);
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;
@@ -991,6 +991,7 @@ fn goal_clear_during_thinking_only_cancels_the_displayed_goal() {
         let (tx, mut rx) = mpsc::channel(4);
         app.update(Update::Preview(TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: app.run.as_ref().unwrap().lease(),
             stream_id: "live".into(),

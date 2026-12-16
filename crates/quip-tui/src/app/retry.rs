@@ -507,6 +507,7 @@ mod tests {
         app.update(Update::Run(Some(run.clone())));
         app.update(Update::Preview(TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "stream".into(),
@@ -783,6 +784,7 @@ mod tests {
     fn streamed(run: &Run, text: &str) -> TurnPreview {
         TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "attempt".into(),

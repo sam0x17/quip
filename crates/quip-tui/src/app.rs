@@ -1631,6 +1631,7 @@ impl App {
             Update::FirstReady(_) => {} // handled by worker_update with the action channel
             Update::AnonymousOpened(id) => self.anonymous_opened(id),
             Update::AnonymousLost => {
+                self.input.goal_commands = Default::default();
                 self.anonymous.wait_since_ms = None;
                 self.anonymous.lost = true;
             }
@@ -1959,6 +1960,11 @@ impl App {
                 let running = matches!(run.state, RunState::Running | RunState::Waiting);
                 self.run_notices(preview.lease, &preview.notices);
                 if running {
+                    if preview.settled_tools.is_some() {
+                        self.input
+                            .goal_commands
+                            .advance(preview.lease, preview.settled_tools);
+                    }
                     self.steps.observe(
                         self.preview.as_ref(),
                         &preview,
@@ -2237,7 +2243,9 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.started_goal = Some(id);
-                    self.input.goal_commands.started(session_id, id);
+                    if let Some(branch) = &self.branch {
+                        self.input.goal_commands.started(branch, id);
+                    }
                     if let Some(interrupt::GoalPause::Starting { pause }) = self.input.goal_pause {
                         self.input.goal_pause =
                             pause.then_some(interrupt::GoalPause::AfterReceipt(session_id, id));
@@ -2398,6 +2406,7 @@ impl App {
     /// Leave a deleted chat (and any delegated rows below it) without keeping
     /// drafts, attachments, cards, or transcript state that belonged to it.
     fn forget_deleted_chat(&mut self, session: &Session, notice: &str) {
+        self.input.goal_commands.forget(session.id);
         let family =
             |row: &PickerRow| row.session.id == session.id || row.session.root_id == session.id;
         let ephemeral = self
@@ -2512,6 +2521,9 @@ impl App {
     }
 
     fn update_session_metadata(&mut self, session: Session) {
+        if session.archived {
+            self.input.goal_commands.forget(session.id);
+        }
         if let Some(row) = self
             .rows
             .iter_mut()
@@ -2641,6 +2653,10 @@ impl App {
             Action::New { .. }
                 | Action::Anonymous { .. }
                 | Action::Attach(_)
+                | Action::AgentActivity {
+                    action: agents::Action::Open(_) | agents::Action::Parent,
+                    ..
+                }
                 | Action::Move { .. }
                 | Action::Picker
                 | Action::Import { .. }
@@ -2650,7 +2666,8 @@ impl App {
         if switching {
             self.end_opening();
         }
-        let submitted = command.is_some_and(|text| self.editor.text().trim_start() == text);
+        let submitted =
+            switching && command.is_some_and(|text| self.editor.text().trim_start() == text);
         if switching && self.screen == Screen::Chat && !submitted && !self.save_draft() {
             return false;
         }
@@ -2940,7 +2957,7 @@ impl App {
                     agents::Action::List(_) => self.agent_permissions(),
                     _ => None,
                 };
-                if !self.send(
+                if !self.send_with_command(
                     actions,
                     Action::AgentActivity {
                         session,
@@ -2948,6 +2965,7 @@ impl App {
                         draft: text.into(),
                         ceiling,
                     },
+                    Some(text),
                 ) {
                     return false;
                 }
@@ -6899,6 +6917,7 @@ mod tests {
         app.run = Some(run.clone());
         app.preview = Some(TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "held".into(),
@@ -6947,6 +6966,7 @@ mod tests {
         app.run = Some(run.clone());
         let mut preview = TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "live".into(),
@@ -7134,6 +7154,7 @@ mod tests {
         for revision in [1, 2] {
             app.update(Update::Preview(TurnPreview {
                 steerable: true,
+                settled_tools: None,
                 cache_apart: None,
                 lease: run.lease(),
                 stream_id: "stream".into(),
@@ -7169,6 +7190,7 @@ mod tests {
         app.run = Some(run.clone());
         let preview = |lease| TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease,
             stream_id: "stream".into(),
@@ -7234,6 +7256,7 @@ mod tests {
         app.run = Some(run.clone());
         app.update(Update::Preview(TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "old".into(),
@@ -7363,6 +7386,7 @@ mod tests {
         };
         let mut preview = TurnPreview {
             steerable: true,
+            settled_tools: None,
             cache_apart: None,
             lease: run.lease(),
             stream_id: "live".into(),
