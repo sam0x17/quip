@@ -76,7 +76,10 @@ use std::{
     collections::BTreeSet,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex, PoisonError},
+    sync::{
+        Arc, Mutex as StdMutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -228,6 +231,11 @@ const UNREADABLE_READINGS: u32 = 12;
 /// cannot fix a worker whose own retained allocation is too large.
 const LOW_RESERVE_READINGS: u8 = 3;
 
+enum Target {
+    Load,
+    Resident(Option<Worker>),
+}
+
 /// How the GPU answered one admission check.
 enum Admit {
     /// Go ahead; with GPU offload, the reading that admitted the dispatch.
@@ -275,6 +283,12 @@ pub(super) enum LoadError {
     InvalidStatus { model: String },
     #[error("{message}")]
     Placement { verdict: Verdict, message: String },
+    /// A resident worker cannot be admitted or left in service.
+    #[error("{0}")]
+    ResidentLimit(String),
+    /// The fixed worker is still fully offloaded but lacks its reserve.
+    #[error("{message}")]
+    PoolReserve { worker: Worker, message: String },
     /// A host condition Quip does not wait out.
     #[error("{0}")]
     Host(String),
@@ -329,9 +343,12 @@ pub(super) struct PoolBudget {
 impl PoolBudget {
     /// The forecast admits a cold load. Only the current reading can
     /// establish that every card still has its reserve after loading.
-    /// A sibling can temporarily consume headroom, so refuse this dispatch
-    /// without unloading or invalidating the checked worker.
-    fn check_reserve(self, gpu: Option<&GpuState>) -> Result<(), LoadError> {
+    /// A short reading alone does not disqualify this worker.
+    fn check_reserve(
+        self,
+        gpu: Option<&GpuState>,
+        worker: Option<Worker>,
+    ) -> Result<(), LoadError> {
         let Some(gpu) = gpu.filter(|gpu| gpu.devices.len() == self.free_mib.len()) else {
             return Err(LoadError::Host(
                 "Could not verify free memory on every GPU of the fixed-slot worker.".into(),
@@ -342,12 +359,16 @@ impl PoolBudget {
             .iter()
             .find(|device| device.free_mib < self.reserve_mib)
         {
-            return Err(LoadError::Host(format!(
+            let message = format!(
                 "The fixed-slot worker needs {} MiB free on each GPU after loading. Only {} MiB remain on {}.",
                 grouped(self.reserve_mib),
                 grouped(device.free_mib),
                 device.label()
-            )));
+            );
+            return Err(match worker {
+                Some(worker) => LoadError::PoolReserve { worker, message },
+                None => LoadError::Host(message),
+            });
         }
         Ok(())
     }
@@ -366,6 +387,28 @@ impl PoolBudget {
             mib: mib.to_vec(),
             source: NeedSource::Estimated,
         }
+    }
+}
+
+/// Predict a full load including the physical reserve on each device.
+/// Capped probes and regular loads must use the same memory model.
+pub(super) fn forecast_mib(
+    estimate: &VramModel,
+    context: u64,
+    split: Option<&SplitLoad>,
+) -> Vec<u64> {
+    match split {
+        None => vec![required_free_bytes(estimate, context).div_ceil(MIB)],
+        Some(split) => split
+            .devices
+            .iter()
+            .map(|load| {
+                (estimate.predict_device(&split.layout, load, context)
+                    + GPU_RESERVE_BYTES
+                    + GPU_CREEP_BYTES)
+                    .div_ceil(MIB)
+            })
+            .collect(),
     }
 }
 
@@ -399,7 +442,10 @@ pub(super) fn lower_bound_mib(weights: WeightPlacement, split: Option<&SplitLoad
 }
 
 pub(super) struct Loader {
+    pub(super) load_allowed: std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub(super) router: Router,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) approval: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// The router's process ID; its only child is the model's worker.
     router_pid: u32,
     context_tokens: u32,
@@ -419,6 +465,9 @@ pub(super) struct Loader {
     fixed_check: Mutex<()>,
     fixed_wait: WaitStatus,
     state: Mutex<LoadState>,
+    /// Limits are immutable within a launch. A missing later reading
+    /// cannot turn a capped load into an uncapped one.
+    limited: AtomicBool,
     /// Where loads that are not entirely on the GPU are reported.
     health: Option<Arc<HealthMonitor>>,
     /// `allow_partial_offload`: keep a degraded load instead of unloading
@@ -441,6 +490,9 @@ impl Loader {
             context_tokens,
             offload,
             pool: None,
+            load_allowed: Default::default(),
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            approval: std::sync::OnceLock::new(),
             timing,
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
@@ -448,10 +500,19 @@ impl Loader {
             fixed_check: Mutex::default(),
             fixed_wait: WaitStatus::default(),
             state: Mutex::default(),
+            limited: AtomicBool::new(false),
             health: None,
             keep_partial: false,
             host_floor: None,
         }
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn check_approval(&self) -> Result<(), String> {
+        if self.approval.get().is_some_and(|current| !current()) {
+            return Err("the approval for this fixed worker changed".into());
+        }
+        Ok(())
     }
 
     pub(super) fn with_pool(mut self, pool: Option<PoolBudget>) -> Self {
@@ -485,22 +546,44 @@ impl Loader {
 
     /// A long slot wait or prompt encoding can outlive a GPU reading.
     /// Recheck without loading or unloading the worker under its siblings.
-    pub(super) async fn fixed_dispatch(&self) -> Result<Instant, LlamaError> {
+    pub(super) async fn fixed_dispatch(
+        &self,
+        gate: &super::LlamaGate,
+        worker: Worker,
+    ) -> Result<Instant, LlamaError> {
+        let activity = &gate.activity;
         let pool = self.pool.ok_or(LlamaError::InvalidStatus)?;
         let _guard = self.fixed_check.lock().await;
         let _waiting = Waiting(&self.fixed_wait);
         let mut dispatch = Dispatch::default();
         let mut short = 0;
         loop {
+            if activity.retiring() {
+                return Err(LlamaError::Busy);
+            }
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            self.check_approval().map_err(LlamaError::Admission)?;
             let sampled = self.clock.now();
-            let message = match self.admit(None, false, None, &mut dispatch).await {
-                Ok(Admit::Wait(reason)) => reason,
+            let message = match self
+                .admit(None, Target::Resident(Some(worker)), None, &mut dispatch)
+                .await
+            {
+                Err(error @ LoadError::ResidentLimit(_)) => {
+                    activity.retire();
+                    return Err(LlamaError::Admission(error.to_string()));
+                }
+                _ if activity.retiring() => return Err(LlamaError::Busy),
+                Ok(Admit::Wait(reason)) => {
+                    short = 0;
+                    reason
+                }
                 Ok(Admit::Go(Some(gpu))) if gpu.devices.len() == pool.free_mib.len() => {
-                    match pool.check_reserve(Some(&gpu)) {
+                    match pool.check_reserve(Some(&gpu), Some(worker)) {
                         Ok(()) => return Ok(sampled),
                         Err(reason) => {
                             short += 1;
                             if short >= LOW_RESERVE_READINGS {
+                                Box::pin(gate.slots.confirm_pressure(gate, worker)).await;
                                 return Err(LlamaError::Admission(reason.to_string()));
                             }
                             reason.to_string()
@@ -513,6 +596,31 @@ impl Loader {
             dispatch.waited = true;
             self.fixed_wait.replace(Some(message));
             self.clock.sleep(self.timing.gpu_poll).await;
+        }
+    }
+
+    /// Re-sample after an idle observation. A foreign process, a failed
+    /// reading or a host limit is not proof of a permanently short pair.
+    pub(super) async fn short_reserve(&self, activity: &Activity, worker: Worker) -> bool {
+        let Some(pool) = self.pool else { return false };
+        match self
+            .admit(
+                None,
+                Target::Resident(Some(worker)),
+                None,
+                &mut Dispatch::default(),
+            )
+            .await
+        {
+            Ok(Admit::Go(gpu)) => matches!(
+                pool.check_reserve(gpu.as_ref(), Some(worker)),
+                Err(LoadError::PoolReserve { .. })
+            ),
+            Err(LoadError::ResidentLimit(_)) => {
+                activity.retire();
+                false
+            }
+            _ => false,
         }
     }
 
@@ -572,10 +680,44 @@ impl Loader {
     async fn gpu_state(&self) -> Option<GpuState> {
         let read = self.offload.as_ref()?.gpu.clone();
         let router = self.router_pid;
-        tokio::task::spawn_blocking(move || read(router))
+        let gpu = tokio::task::spawn_blocking(move || read(router))
             .await
             .ok()?
-            .ok()
+            .ok()?;
+        if gpu.limited() {
+            self.limited.store(true, Ordering::Release);
+        }
+        Some(gpu)
+    }
+
+    /// A PID in an earlier placement report is not enough. Check the
+    /// worker start time again after reading the process list.
+    async fn capped_worker<'a>(
+        &self,
+        gpu: Option<&'a GpuState>,
+        worker: Option<Worker>,
+    ) -> Result<Option<(&'a GpuState, u32)>, LoadError> {
+        if !self.limited.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let unverifiable = || {
+            LoadError::ResidentLimit(
+                "Could not verify the resident worker against the GPU memory limits.".into(),
+            )
+        };
+        let gpu = gpu.filter(|gpu| gpu.limited()).ok_or_else(unverifiable)?;
+        let worker = worker.ok_or_else(unverifiable)?;
+        let offload = self.offload.as_ref().ok_or_else(unverifiable)?;
+        let count = offload
+            .split
+            .as_ref()
+            .map_or(1, |split| split.devices.len());
+        if gpu.devices.len() != count
+            || offload.placement.worker(self.router_pid).await != Some(worker)
+        {
+            return Err(unverifiable());
+        }
+        Ok(Some((gpu, worker.pid)))
     }
 
     /// Make sure the model is loaded with verified placement, waiting while
@@ -583,20 +725,59 @@ impl Loader {
     /// sends nothing but a status read and, with GPU offload, one GPU reading.
     /// While the dispatch waits, `activity` lets the idle release unload the
     /// model between readings.
-    pub async fn ensure_loaded(&self, activity: &Activity) -> Result<(), LoadError> {
+    pub async fn ensure_loaded(
+        &self,
+        activity: &Activity,
+        recover_pair: bool,
+    ) -> Result<(), LoadError> {
         let _dispatch = self.dispatch.lock().await;
         let _waiting = Waiting(&self.waiting);
         let mut dispatch = Dispatch::default();
         let mut wait: Option<GpuWait<'_>> = None;
+        let mut low = None;
         loop {
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            self.check_approval().map_err(LoadError::Host)?;
             let reading = match &wait {
                 Some(wait) => Some(wait.reading().await),
                 None => None,
             };
             let mut state = self.state.lock().await;
-            let message = match self.pass(&mut state, &mut dispatch).await {
-                Ok(Pass::Wait(message)) => message,
+            if activity.retiring() {
+                return Err(LoadError::Host(
+                    "Waiting for a worker outside its GPU memory limits to unload.".into(),
+                ));
+            }
+            let message = match self.pass(&mut state, &mut dispatch, activity).await {
+                Err(error @ LoadError::ResidentLimit(_)) => {
+                    state.worker = None;
+                    state.kept = None;
+                    activity.retire();
+                    return Err(error);
+                }
+                _ if activity.retiring() => {
+                    return Err(LoadError::Host(
+                        "The worker is unloading after a GPU memory check failed.".into(),
+                    ));
+                }
+                Err(error @ LoadError::PoolReserve { worker, .. }) if recover_pair => {
+                    // Idle release can replace a worker between polls.
+                    let count = match low {
+                        Some((previous, count)) if previous == worker => count + 1,
+                        _ => 1,
+                    };
+                    if count >= LOW_RESERVE_READINGS {
+                        return Err(error);
+                    }
+                    low = Some((worker, count));
+                    error.to_string()
+                }
+                Ok(Pass::Wait(message)) => {
+                    low = None;
+                    message
+                }
                 Ok(Pass::Failed(failed)) => {
+                    low = None;
                     let message = failed.message.clone();
                     state.failure = Some(failed);
                     message
@@ -609,6 +790,9 @@ impl Loader {
                     // can start another unload.
                     drop(wait.take());
                     drop(reading);
+                    // Loading can outlive the decision that authorized it.
+                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                    self.check_approval().map_err(LoadError::Host)?;
                     return done.map(|_| ());
                 }
             };
@@ -628,6 +812,7 @@ impl Loader {
         &self,
         state: &mut LoadState,
         dispatch: &mut Dispatch,
+        activity: &Activity,
     ) -> Result<Pass, LoadError> {
         let fixed_pool = match self.fixed_count() {
             Some(_) => Some(self.pool.ok_or_else(|| {
@@ -666,7 +851,7 @@ impl Loader {
             };
             match model {
                 Some(ModelState::Loaded | ModelState::Sleeping) => {
-                    match self.check_placement(state, mark).await {
+                    match self.check_placement(state, mark, activity).await {
                         Ok(()) => {}
                         // A spill may be waited out; an unverifiable load
                         // stays unverifiable however the GPU changes.
@@ -687,11 +872,12 @@ impl Loader {
                     // compute job.
                     let full_window =
                         u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS;
-                    return Ok(match self.admit(None, false, None, dispatch).await? {
+                    let target = Target::Resident(state.worker);
+                    return Ok(match self.admit(None, target, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
                         Admit::Go(gpu) => {
                             if let Some(pool) = fixed_pool {
-                                pool.check_reserve(gpu.as_ref())?;
+                                pool.check_reserve(gpu.as_ref(), state.worker)?;
                             }
                             if full_window
                                 && let Some(state) = gpu
@@ -744,7 +930,7 @@ impl Loader {
                         });
                     }
                     match self
-                        .admit(self.need(), true, state.failure.as_ref(), dispatch)
+                        .admit(self.need(), Target::Load, state.failure.as_ref(), dispatch)
                         .await?
                     {
                         Admit::Wait(message) => return Ok(Pass::Wait(message)),
@@ -824,23 +1010,8 @@ impl Loader {
                     .collect(),
                 NeedSource::Measured,
             ),
-            (_, Some(estimate), None) => (
-                vec![required_free_bytes(&estimate, context).div_ceil(MIB)],
-                NeedSource::Estimated,
-            ),
-            // `P(C)` of each GPU's share, plus the reserve and the creep
-            // allowance.
-            (_, Some(estimate), Some(split)) => (
-                split
-                    .devices
-                    .iter()
-                    .map(|load| {
-                        (estimate.predict_device(&split.layout, load, context)
-                            + GPU_RESERVE_BYTES
-                            + GPU_CREEP_BYTES)
-                            .div_ceil(MIB)
-                    })
-                    .collect(),
+            (_, Some(estimate), split) => (
+                forecast_mib(&estimate, context, split.as_ref()),
                 NeedSource::Estimated,
             ),
             (_, None, split) => (
@@ -868,7 +1039,7 @@ impl Loader {
         MINIMUM_AVAILABLE_RAM_KIB + inputs
     }
 
-    /// Check the dispatch against the GPU; `loading` says whether it loads
+    /// Check the dispatch against the GPU. `target` says whether it loads
     /// the model first. Without GPU offload everything is admitted. Before
     /// the dispatch first waits, an unreadable GPU, low system memory or a
     /// GPU of a split the driver no longer lists blocks it; once it waits,
@@ -877,14 +1048,20 @@ impl Loader {
     async fn admit(
         &self,
         need: Option<LoadNeed>,
-        loading: bool,
+        target: Target,
         failure: Option<&Failure>,
         dispatch: &mut Dispatch,
     ) -> Result<Admit, LoadError> {
         if self.offload.is_none() {
             return Ok(Admit::Go(None));
         }
+        let loading = matches!(target, Target::Load);
         let Some(gpu) = self.gpu_state().await else {
+            if !loading && self.limited.load(Ordering::Acquire) {
+                return Err(LoadError::ResidentLimit(
+                    "Could not verify the worker's GPU memory use.".into(),
+                ));
+            }
             dispatch.unreadable += 1;
             if dispatch.waited && dispatch.unreadable < UNREADABLE_READINGS {
                 return Ok(Admit::Wait(format!(
@@ -900,6 +1077,45 @@ impl Loader {
             ));
         };
         dispatch.unreadable = 0;
+        let mut need = need;
+        let mut limit_wait = None;
+        if let Target::Resident(worker) = target {
+            // A sibling can borrow the fixed pool's reserve briefly.
+            // Its existing final check retries that condition only.
+            let reserve = if self.pool.is_some() { 0 } else { RESERVE_MIB };
+            if let Some((gpu, pid)) = self.capped_worker(Some(&gpu), worker).await? {
+                gpu.check_resident_limits(pid, reserve)
+                    .map_err(LoadError::ResidentLimit)?;
+            }
+        } else if gpu.limited() {
+            let reserve = self.pool.map_or(RESERVE_MIB, |pool| pool.reserve_mib);
+            let unverified = || {
+                LoadError::Host(
+                    "This load has no verified VRAM estimate for the selected GPU limits.".into(),
+                )
+            };
+            let request = need.as_mut().ok_or_else(unverified)?;
+            match request.source {
+                NeedSource::Estimated => {}
+                NeedSource::LowerBound => return Err(unverified()),
+                NeedSource::Measured => {
+                    // A past load may have left less than the normal
+                    // reserve. Do not count that shortfall as usable.
+                    let last = self
+                        .offload
+                        .as_ref()
+                        .and_then(|o| o.expected.last())
+                        .ok_or_else(unverified)?;
+                    request.mib = last
+                        .iter()
+                        .map(|row| row.worker_mib.saturating_add(reserve))
+                        .collect();
+                }
+            }
+            limit_wait = gpu
+                .load_limit_wait(&request.mib, reserve)
+                .map_err(LoadError::Host)?;
+        }
         match admission(&gpu, need.as_ref(), self.minimum_ram_kib(loading)) {
             Admission::Refuse(Refusal::HostMemory(message)) if dispatch.waited => {
                 Ok(Admit::Wait(format!(
@@ -913,14 +1129,19 @@ impl Loader {
             Admission::Refuse(refusal) => Err(LoadError::Host(refusal.into_message())),
             Admission::Block(message) => Err(LoadError::Host(message)),
             Admission::Wait(message) => Ok(Admit::Wait(message)),
-            Admission::Admit => Ok(
-                match failure.filter(|failure| {
-                    !failure.may_retry(self.clock.now(), &gpu, self.timing.retry_interval)
-                }) {
-                    Some(failure) => Admit::Wait(failure.message.clone()),
-                    None => Admit::Go(Some(gpu)),
-                },
-            ),
+            Admission::Admit => {
+                if let Some(message) = limit_wait {
+                    return Ok(Admit::Wait(message));
+                }
+                Ok(
+                    match failure.filter(|failure| {
+                        !failure.may_retry(self.clock.now(), &gpu, self.timing.retry_interval)
+                    }) {
+                        Some(failure) => Admit::Wait(failure.message.clone()),
+                        None => Admit::Go(Some(gpu)),
+                    },
+                )
+            }
         }
     }
 
@@ -977,6 +1198,15 @@ impl Loader {
         self.router
             .verify()
             .map_err(|_| LoadError::ListenerUnavailable)?;
+        // GPU, host and placement checks all awaited since admission.
+        // Authorize each individual load attempt, including a retry.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        self.check_approval().map_err(LoadError::Host)?;
+        if self.load_allowed.get().is_some_and(|allowed| !allowed()) {
+            return Err(LoadError::Host(
+                "The saved GPU limits changed before loading.".into(),
+            ));
+        }
         match self.router.control.load(&self.router.model_id).await {
             Ok(request) => Ok(request),
             Err(LlamaError::Starting | LlamaError::Unreachable) => Ok(LoadRequest::Retry),
@@ -997,6 +1227,7 @@ impl Loader {
         &self,
         state: &mut LoadState,
         mark: Option<Mark>,
+        activity: &Activity,
     ) -> Result<(), LoadError> {
         let Some(offload) = &self.offload else {
             return Ok(());
@@ -1066,6 +1297,40 @@ impl Loader {
             })
             .unwrap_or_default();
         let verdict = placement.classify(report.as_ref(), resident, &vram);
+        // Fixed workers retry low physical reserve after checking for
+        // activity. A real cap overrun always retires this worker.
+        let reserve = if self.pool.is_some() { 0 } else { RESERVE_MIB };
+        let budget = self
+            .capped_worker(gpu.as_ref(), worker)
+            .await?
+            .map_or(Ok(()), |(gpu, pid)| gpu.check_resident_limits(pid, reserve));
+        if budget.is_err() {
+            // Fence the worker even if this dispatch is cancelled while
+            // persisting the measurement. Its lease keeps it alive until
+            // the write is done.
+            activity.retire();
+        }
+        // Preserve the measured cost of a full load even if it exceeded
+        // the forecast. A missing or ambiguous worker is not a measurement.
+        if verdict == Verdict::Full
+            && let (Some(gpu), Some(used)) = (&gpu, used)
+            && !gpu.busy()
+            && (!gpu.limited() || used.iter().all(|&mib| mib > 0))
+        {
+            offload
+                .expected
+                .record(
+                    used.iter()
+                        .zip(&gpu.devices)
+                        .map(|(&worker_mib, device)| FullLoad {
+                            worker_mib,
+                            free_after_mib: device.free_mib,
+                        })
+                        .collect(),
+                )
+                .await;
+        }
+        budget.map_err(LoadError::ResidentLimit)?;
         if verdict.is_full() {
             // The model is entirely on the GPUs, so a load whose pipeline
             // parallelism llama.cpp turned off is kept, with a notice.
@@ -1075,25 +1340,6 @@ impl Loader {
             }
             state.worker = worker;
             state.kept = None;
-            // Another compute job on any GPU could have changed what it had
-            // free, and a load that fell back is never a measurement.
-            if let (Some(gpu), Some(used)) = (&gpu, used)
-                && !gpu.busy()
-                && !fell_back
-            {
-                offload
-                    .expected
-                    .record(
-                        used.iter()
-                            .zip(&gpu.devices)
-                            .map(|(&worker_mib, device)| FullLoad {
-                                worker_mib,
-                                free_after_mib: device.free_mib,
-                            })
-                            .collect(),
-                    )
-                    .await;
-            }
             return Ok(());
         }
         let foreign = gpu.as_ref().is_some_and(GpuState::busy);

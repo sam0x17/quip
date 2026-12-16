@@ -198,18 +198,17 @@ impl GpuRequirements {
                 .cmp(&b.unqualified)
                 .then_with(|| a.device.uuid.cmp(&b.device.uuid))
         });
-        let missing = match choice {
-            GpuChoice::All => Vec::new(),
-            GpuChoice::Listed(uuids) => uuids
-                .iter()
-                .filter(|uuid| {
-                    !devices
-                        .iter()
-                        .any(|device| device.uuid.eq_ignore_ascii_case(uuid))
-                })
-                .cloned()
-                .collect(),
-        };
+        let missing = choice
+            .chosen()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|uuid| {
+                !devices
+                    .iter()
+                    .any(|device| device.uuid.eq_ignore_ascii_case(uuid))
+            })
+            .map(str::to_owned)
+            .collect();
         GpuSelection {
             used,
             excluded,

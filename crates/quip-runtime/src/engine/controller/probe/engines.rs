@@ -15,7 +15,7 @@ use crate::{
         host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
         plan::{
             DeviceFree, InstanceCost, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
-            QuantizationInputs, VramModel, plan_quantization,
+            QuantizationInputs, VramModel, quantization::plan_quantization_with_limits,
         },
         probe::{
             EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
@@ -257,12 +257,15 @@ impl DaemonMeasurement {
                     probe: None,
                     router: None,
                 };
-                Ok(Self::Linux(Box::new(LinuxMeasurement::new(
-                    engines,
-                    LinuxSampler::system(sampled, Arc::new(SystemClock::new())),
-                    Arc::new(SystemClock::new()),
-                    inputs,
-                ))))
+                Ok(Self::Linux(Box::new(
+                    LinuxMeasurement::new(
+                        engines,
+                        LinuxSampler::system(sampled, Arc::new(SystemClock::new())),
+                        Arc::new(SystemClock::new()),
+                        inputs,
+                    )
+                    .with_limits(launched.iter().map(|gpu| gpu.limit_mib).collect()),
+                )))
             }
         }
     }
@@ -313,7 +316,7 @@ fn gpu_inputs(
         })
         .collect();
     let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
-        plan_quantization(
+        plan_quantization_with_limits(
             quip_models::catalog::linux_ladder(entry),
             &QuantizationInputs {
                 devices: launched
@@ -333,6 +336,7 @@ fn gpu_inputs(
                 overhead,
                 pipeline: PIPELINE_MODE,
             },
+            &launched.iter().map(|gpu| gpu.limit_mib).collect::<Vec<_>>(),
         )
         .candidates
     });
@@ -488,6 +492,15 @@ pub(in crate::engine) struct LlamaProbeEngines {
 impl ProbeEngines for LlamaProbeEngines {
     type Session = RecallSession<LlamaOracle>;
 
+    fn gpu_choice_current(&self) -> bool {
+        let EnginePlan::Llama(plan) = &*self.plan else {
+            return false;
+        };
+        self.gpus
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.choice == plan.saved_choice())
+    }
+
     async fn start(
         &mut self,
         spec: EngineSpec,
@@ -495,6 +508,11 @@ impl ProbeEngines for LlamaProbeEngines {
         let EnginePlan::Llama(plan) = &*self.plan else {
             return Err(OracleError::Backend("not a llama.cpp engine".into()));
         };
+        if !self.gpu_choice_current() {
+            return Err(OracleError::Backend(
+                crate::capacity::probe::GPU_CHOICE_CHANGED.into(),
+            ));
+        }
         if self.probe.is_none() {
             self.probe = Some(
                 plan.begin_probe(&self.paths, &self.run_id)
@@ -566,6 +584,7 @@ mod tests {
 
     fn rtx_4090(index: u32, uuid: &str, qualified: bool) -> LaunchedGpu {
         LaunchedGpu {
+            limit_mib: None,
             uuid: uuid.into(),
             label: format!("GPU {index} ({}…)", &uuid[..12]),
             memory_total_mib: Some(24_564),
@@ -590,6 +609,30 @@ mod tests {
             free_bytes,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn the_probe_tier_table_and_actual_split_use_the_same_second_card_limit() {
+        let mut cards = [
+            rtx_4090(0, "GPU-e97ced9a-61b4", true),
+            rtx_4090(1, "GPU-f3a81c52-07d9", true),
+        ];
+        let free = Some(vec![24_066 << 20, 24_210 << 20]);
+        let ordinary = inputs(&cards, free.clone());
+        cards[1].limit_mib = Some(18_423);
+        let capped = inputs(&cards, free);
+        let ceiling = |gpus: &ProbeGpus| {
+            gpus.quantizations
+                .iter()
+                .find(|q| q.tier == "Q3_K_M")
+                .unwrap()
+                .predicted_context_tokens
+                .unwrap()
+        };
+        assert!(ceiling(&capped) < ceiling(&ordinary));
+        let split = capped.split.unwrap();
+        assert_ne!(split.counts, ordinary.split.unwrap().counts);
+        assert_eq!(split.devices[1].memory_total_mib, Some(24_564));
     }
 
     /// A probe on two GPUs measures the split its routers launch, 20 and 22

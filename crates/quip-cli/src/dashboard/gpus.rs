@@ -1,7 +1,10 @@
 //! Read-only samples. An engine may share a worker across sessions and
 //! split it across cards. Count only memory the driver reports for that
 //! worker, never memory from other users of the same cards.
-use quip_runtime::capacity::host::gpu::{NVIDIA_SMI, parse_compute_apps, valid_uuid};
+use quip_runtime::capacity::host::{
+    choice::gpu_status_id,
+    gpu::{NVIDIA_SMI, parse_compute_apps, valid_uuid},
+};
 use quip_tui::dashboard::Card;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{process::Command, time::timeout};
@@ -79,7 +82,9 @@ fn cards(devices: &str, processes: Option<&str>, owned: impl Fn(u32) -> bool) ->
             if fields.next().is_some() {
                 return None;
             }
-            let mut matching = apps.iter().filter(|p| p.gpu_uuid == id && owned(p.pid));
+            let mut matching = apps
+                .iter()
+                .filter(|p| p.gpu_uuid.eq_ignore_ascii_case(id) && owned(p.pid));
             let first = matching.next();
             // A router switch can span the samples. Do not attribute an
             // ambiguous reading or a larger number than this card has in use.
@@ -90,6 +95,7 @@ fn cards(devices: &str, processes: Option<&str>, owned: impl Fn(u32) -> bool) ->
                     .is_none_or(|(total, free)| *mib <= total - free)
             });
             Some(Card {
+                device_id: gpu_status_id(id),
                 index,
                 name,
                 total_mib,
@@ -116,6 +122,8 @@ mod tests {
         let processes = format!("{A}, 13, 5000\n{B}, 12, 20000\n{A}, 12, 11000");
         let rows = cards(&devices, Some(&processes), |pid| pid == 12);
         assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].device_id, gpu_status_id(A));
+        assert_eq!(rows[1].device_id, gpu_status_id(B));
         assert_eq!(rows[0].worker_mib, Some(11000));
         assert_eq!(rows[1].worker_mib, Some(20000));
         assert_eq!(rows[1].utilization, Some(98));

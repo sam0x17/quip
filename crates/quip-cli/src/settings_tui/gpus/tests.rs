@@ -79,8 +79,9 @@ fn the_picker_orders_by_device_index_and_never_prints_full_ids() {
     );
     assert_eq!(
         rows[0].description,
-        "GPU 0 · NVIDIA GeForce RTX 4090 · 24,564 MiB · GPU-f3a81c52…"
+        "NVIDIA GeForce RTX 4090 · GPU-f3a81c52…"
     );
+    assert_eq!(rows[0].memory_total_mib, Some(24_564));
     assert!(matches!(rows[0].availability, GpuAvailability::Eligible));
     assert!(matches!(
         rows[2].availability,
@@ -135,7 +136,7 @@ fn only_the_linux_managed_backend_offers_the_gpu_draft() {
 }
 
 #[test]
-fn only_a_matching_choice_skips_confirmation_and_a_floor_stays_provisional() {
+fn only_a_matching_choice_shows_a_measurement_and_a_floor_stays_provisional() {
     let (_root, paths) = crate::fake_daemon::paths();
     let mut settings = settings();
     let model = settings.execution.managed_model().unwrap().to_owned();
@@ -170,15 +171,31 @@ fn only_a_matching_choice_skips_confirmation_and_a_floor_stays_provisional() {
     let inventory = view(paths.clone(), settings, host, read, None);
     assert!(inventory.hardware_probe.contains("327,680"));
     let single = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
-    assert!(single.confirmation.is_none());
     assert!(single.note.contains("2026-12-09"));
+    let tight = (inventory.capacity)(&GpuDraft::Budgets([(FIRST.to_owned(), 1)].into()), &model);
+    assert!(
+        tight.note.contains("Increase the VRAM budget"),
+        "{}",
+        tight.note
+    );
+    assert!(!tight.note.contains("32,768"));
+    let small_pair = (inventory.capacity)(
+        &GpuDraft::Budgets([(FIRST.to_owned(), 1), (SECOND.to_owned(), 1)].into()),
+        &model,
+    );
+    assert!(
+        small_pair.note.contains("Increase the VRAM budget"),
+        "{}",
+        small_pair.note
+    );
+    assert!(!tight.note.contains("327,680"), "{}", tight.note);
+    assert!(!tight.note.contains("2026-12-09"), "{}", tight.note);
     let split = (inventory.capacity)(&GpuDraft::All, &model);
     assert!(split.note.contains("327,680"), "{}", split.note);
     assert!(split.note.contains("on 1 GPU"));
-    let prompt = split.confirmation.unwrap();
-    assert!(prompt.contains(&probe_duration_on("llama.cpp", 2)));
+    assert!(split.note.contains("estimates"));
     let other = (inventory.capacity)(&GpuDraft::Listed(vec![SECOND.into()]), &model);
-    assert!(other.confirmation.unwrap().contains("131,072"));
+    assert!(other.note.contains("131,072"));
     assert!(matches!(
         read_receipt(&paths.state, &target.profile),
         ReceiptLookup::Missing
@@ -198,6 +215,7 @@ fn gpu_status_never_substitutes_the_checked_set_for_an_unknown_running_set() {
         gpus: vec![],
         next_gpus: None,
         gpu_switch_error: None,
+        gpu_budgets: Vec::new(),
         assignments: Vec::new(),
     };
     let read = devices(GpuChoice::All, false);
@@ -280,4 +298,33 @@ async fn a_gpu_only_edit_saves_live_and_keeps_other_settings() {
     assert_eq!(saved.settings, expected);
     assert_eq!(stamp.as_ref(), Some(&saved.stamp));
     assert_eq!(session.baseline(), (stamp, expected));
+}
+
+#[test]
+fn budgets_use_physical_vram_keep_absent_ids_and_normalize_full_limits() {
+    let limits =
+        std::collections::BTreeMap::from([(FIRST.to_owned(), 75), (MISSING.to_owned(), 40)]);
+    let chosen = GpuChoice::budgets(limits.clone());
+    let read = devices(chosen.clone(), false);
+    let rows = rows(&read);
+    assert_eq!(rows[1].uuid, FIRST);
+    assert_eq!(rows[1].memory_total_mib, Some(24_564));
+    assert_eq!(rows[2].uuid, MISSING);
+    assert_eq!(rows[2].memory_total_mib, None);
+    let mut settings = settings();
+    if !supported(&settings) {
+        return;
+    }
+    let edit = GpuDraft::Budgets(limits);
+    apply(&mut settings, Some(&edit)).unwrap();
+    assert_eq!(settings.capacity.gpus, chosen);
+    assert_eq!(draft(&settings), Some(edit));
+    let full = GpuDraft::Budgets([(FIRST.to_ascii_uppercase(), 100)].into());
+    apply(&mut settings, Some(&full)).unwrap();
+    assert_eq!(settings.capacity.gpus, GpuChoice::listed([FIRST]));
+    for invalid in [0, 101] {
+        let bad = GpuDraft::Budgets([(FIRST.to_owned(), invalid)].into());
+        assert!(apply(&mut settings, Some(&bad)).is_err());
+        assert_eq!(settings.capacity.gpus, GpuChoice::listed([FIRST]));
+    }
 }

@@ -34,6 +34,8 @@ use tokio::{
 
 mod gpu_switch;
 mod probe;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod rejoin;
 mod removal;
 mod window;
 
@@ -267,7 +269,7 @@ pub(crate) struct EngineRoutes {
     swapping: AtomicBool,
     /// A lifecycle stop or restart, `quip engine stop` or the daemon's
     /// shutdown asked the running swap to end early (design section 7.9).
-    swap_stopped: AtomicBool,
+    swap_stopped: Mutex<bool>,
 }
 
 /// What the next generation adds to the current one.
@@ -407,7 +409,64 @@ struct HealthGate {
     activity: Arc<GenerationActivity>,
     run: Option<RunId>,
     order: Option<gpu_switch::DispatchOrder>,
+    redirected: Mutex<Option<Box<dyn Send>>>,
     claim: Arc<removal::Claim>,
+}
+
+impl HealthGate {
+    fn check_redirect(&self) -> std::result::Result<(), String> {
+        let Some(order) = &self.order else {
+            return Ok(());
+        };
+        let mut ticket = self.redirected.lock().expect("GPU redirect");
+        // A best-effort count may fall back to an estimate. Keep the first
+        // refusal latched so the route still cannot send a summary or answer.
+        if ticket.is_none() {
+            *ticket = order.redirect();
+        }
+        if ticket.is_some() {
+            return Err("The GPU assignment changed before dispatch.".into());
+        }
+        Ok(())
+    }
+
+    fn protect(
+        self: &Arc<Self>,
+        provider: quip_models::OpenAiProvider,
+    ) -> quip_models::OpenAiProvider {
+        if self.order.is_none() {
+            return provider;
+        }
+        let gate = Arc::downgrade(self);
+        let current = move || {
+            gate.upgrade()
+                .ok_or_else(|| ModelError::new(ErrorKind::Cancelled, "The GPU route expired."))
+        };
+        let waiting = current.clone();
+        provider.with_llama_dispatch_guard(
+            move || {
+                current()?
+                    .check_redirect()
+                    .map_err(|message| ModelError::new(ErrorKind::Cancelled, message))
+            },
+            move || {
+                let gate = waiting();
+                async move {
+                    let gate = match gate {
+                        Ok(gate) => gate,
+                        Err(error) => return error,
+                    };
+                    let order = gate.order.as_ref().expect("managed GPU order");
+                    let ticket = order.reroute().await;
+                    *gate.redirected.lock().expect("GPU redirect") = Some(ticket);
+                    ModelError::new(
+                        ErrorKind::Cancelled,
+                        "The GPU assignment changed before dispatch.",
+                    )
+                }
+            },
+        )
+    }
 }
 
 impl InferenceGate for HealthGate {
@@ -423,7 +482,12 @@ impl InferenceGate for HealthGate {
         &self,
     ) -> std::pin::Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
         Box::pin(async move {
-            self.gate.check_dispatch().await?;
+            // The watch can change while the backend admission future
+            // runs. Preserve the ticket on this final pre-send check.
+            self.check_redirect()?;
+            let check = self.gate.check_dispatch().await;
+            self.check_redirect()?;
+            check?;
             if let Some(run) = self.run
                 && let Some(row) = self
                     .activity
@@ -439,12 +503,24 @@ impl InferenceGate for HealthGate {
     }
 
     fn reassign_before_send(&self) -> Option<Box<dyn Send>> {
-        let ticket = self.gate.reassign_before_send()?;
+        let ticket = self
+            .redirected
+            .lock()
+            .expect("GPU redirect")
+            .take()
+            .or_else(|| self.gate.reassign_before_send())?;
         Some(Box::new((ticket, self.claim.clone())))
     }
 
     fn reassign_refused(&self) -> Option<Box<dyn Send>> {
-        let ticket = self.gate.reassign_refused()?;
+        // Never read the current GPU choice here. A change after a send
+        // cannot turn a lost response into proof that no bytes were sent.
+        let ticket = self
+            .redirected
+            .lock()
+            .expect("GPU redirect")
+            .take()
+            .or_else(|| self.gate.reassign_refused())?;
         Some(Box::new((ticket, self.claim.clone())))
     }
 
@@ -556,7 +632,7 @@ impl EngineRoutes {
             wanted: Arc::default(),
             reread: AtomicBool::new(false),
             swapping: AtomicBool::new(false),
-            swap_stopped: AtomicBool::new(false),
+            swap_stopped: Mutex::new(false),
             transition: Arc::default(),
             dispatch: Dispatch {
                 closed: AtomicBool::new(false),
@@ -879,11 +955,13 @@ impl EngineRoutes {
             .added
             .iter()
             .any(|old| !added.iter().any(|row| row.id == old.id));
-        if added.is_empty() {
-            inventory.clear();
-        } else {
+        if !added.is_empty() {
             inventory.added = added;
             inventory.next = Some(next);
+        } else if lost {
+            // An unchanged model list must not erase the retry delay
+            // from a busy router or failed worker replacement.
+            inventory.clear();
         }
         drop(inventory);
         if lost {
@@ -900,10 +978,15 @@ impl EngineRoutes {
     pub(crate) fn swap_check(&self) -> SwapCheck {
         // Restore the sole 1M worker before another transition. A queued
         // window, however, must use the newly selected GPUs.
-        if !self.temporary_window()
-            && let Some(check) = self.gpu_check()
-        {
-            return check;
+        if !self.temporary_window() {
+            if let Some(check) = self.gpu_check() {
+                return check;
+            }
+            // A read in progress or a refused edit cannot be bypassed by
+            // opening a dedicated window or installing another model.
+            if self.gpus.tightened() {
+                return SwapCheck::None;
+            }
         }
         if let Some(check) = self.window_check() {
             return check;
@@ -921,6 +1004,15 @@ impl EngineRoutes {
             } else {
                 SwapCheck::Waiting
             };
+        }
+        // A paired worker that failed verification can try again at a
+        // drained request boundary. Inventory, GPU and window changes
+        // keep their existing priority. Never stall an active answer.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if !self.temporary_window()
+            && let Some(check) = self.pair_retry_check()
+        {
+            return check;
         }
         let (wanted_since, swap_wait) = {
             let inventory = self.inventory();
@@ -950,9 +1042,54 @@ impl EngineRoutes {
         }
     }
 
+    // The single-worker cooldown and a subsequent busy or failed
+    // replacement both have to expire before we can try again.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn single_until(&self) -> Option<Instant> {
+        let at = self.gpus.retry_pair()?;
+        let deferred = self.inventory().retry_at;
+        Some(deferred.map_or(at, |later| at.max(later)))
+    }
+
+    // A pending GPU edit owns the next safe boundary. A busy
+    // preparation on either path still gives the solo worker time
+    // to serve. A probe and the dedicated window own their drains.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn solo_boundary(&self) -> Option<Instant> {
+        let at = self.single_until()?;
+        if self.dispatch_closed() || self.temporary_window() || self.window_check().is_some() {
+            return None;
+        }
+        Some(self.gpus.device_retry().map_or(at, |later| at.max(later)))
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn pair_retry_check(&self) -> Option<SwapCheck> {
+        let at = self.single_until()?;
+        if Instant::now() < at {
+            // An explicit inventory change can still run before the
+            // recovery deadline. Never postpone a due check for a model
+            // that was added but has no requests.
+            return self
+                .inventory()
+                .added
+                .is_empty()
+                .then_some(SwapCheck::Waiting);
+        }
+        Some(if self.local_activity() == (0, 0) {
+            SwapCheck::Due
+        } else {
+            SwapCheck::Waiting
+        })
+    }
+
     /// Whether a swap gains anything now: a request waits for an added
     /// model, or no model is loaded, so no chat reloads its model for it.
     fn swap_wanted(&self) -> bool {
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(check) = self.pair_retry_check() {
+            return check == SwapCheck::Due;
+        }
         self.retiring_fixed() || self.inventory().waiters > 0 || self.resident().is_none()
     }
 
@@ -1065,15 +1202,16 @@ impl EngineRoutes {
     /// and stays pending, and one that already stopped the engine leaves
     /// it stopped (design section 7.9). Whether a swap runs.
     pub(crate) fn stop_swap(&self) -> bool {
-        let swapping = self.swapping.load(Ordering::Acquire);
-        if swapping {
-            self.swap_stopped.store(true, Ordering::Release);
+        let mut stopped = self.swap_stopped.lock().expect("swap stop mutex");
+        if !self.swapping.load(Ordering::Acquire) {
+            return false;
         }
-        swapping
+        *stopped = true;
+        true
     }
 
     fn swap_stop_requested(&self) -> bool {
-        self.swap_stopped.load(Ordering::Acquire)
+        *self.swap_stopped.lock().expect("swap stop mutex")
     }
 
     /// Inspect only an existing resident model. This path has no route
@@ -1215,6 +1353,21 @@ impl EngineRoutes {
         model: &str,
         requested: Option<u64>,
     ) -> Routing {
+        tokio::select! {
+            biased;
+            reason = self.gpus.refused() => Routing::Blocked(reason),
+            route = self.route_waiting(session, run, private, model, requested) => route,
+        }
+    }
+
+    async fn route_waiting(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+        model: &str,
+        requested: Option<u64>,
+    ) -> Routing {
         // Hold the claim across both queues and the whole assignment,
         // including a handoff to the dedicated 1M worker.
         let claim = self.removals.claim(model);
@@ -1243,6 +1396,20 @@ impl EngineRoutes {
                 if self.gpus.ahead((session, run)) {
                     drop(transition);
                     self.gpus.wait((session, run), turn.1.as_deref()).await;
+                    continue;
+                }
+                // Keep incoming assignments outside the draining solo
+                // generation. A backend can defer the swap without changing
+                // generations, in which case promptly resume solo work.
+                #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                if self.solo_boundary().is_some_and(|at| Instant::now() >= at) {
+                    name_route_wait(TurnWait::Queued { ahead: 0 });
+                    drop(transition);
+                    self.wanted.notify_one();
+                    tokio::select! {
+                        result=generations.changed()=>if result.is_err(){return None.into()},
+                        ()=tokio::time::sleep(IDLE_POLL)=>{}
+                    }
                     continue;
                 }
                 if !self.temporary_window() && !self.retiring_fixed() {
@@ -1350,6 +1517,10 @@ impl EngineRoutes {
         requested: Option<u64>,
         claim: removal::Claim,
     ) -> Option<InferenceRoute> {
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        // The thread can be descheduled after the admission check.
+        // An elapsed deadline must wake an unsent route immediately.
+        let recheck_at = self.solo_boundary();
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let full_context = requested == Some(FULL_CONTEXT_TOKENS);
@@ -1391,17 +1562,26 @@ impl EngineRoutes {
         let cap = health.as_ref().and_then(|monitor| monitor.cap());
         let limit = choices.effective(cap);
         let claim = Arc::new(claim);
-        let gate: Arc<dyn InferenceGate> = Arc::new(HealthGate {
+        let gate = Arc::new(HealthGate {
             claim: claim.clone(),
             gate: route.gate,
             health,
             activity: generation.activity.clone(),
             run: health_run,
-            order: self.gpus.order((session, health_run)),
+            order: {
+                let order = self.gpus.order((session, health_run));
+                #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                let order = order.map(|mut order| {
+                    order.recheck_at = recheck_at;
+                    order
+                });
+                order
+            },
+            redirected: Mutex::default(),
         });
         Some(InferenceRoute {
             estimator: None,
-            provider: provider.into(),
+            provider: gate.protect(provider).into(),
             permit: route.permit,
             gate: Some(gate),
             reasoning: None,
@@ -1475,6 +1655,25 @@ fn record_applied(paths: &RuntimePaths, routes: &EngineRoutes, config: &mut Exec
     }
 }
 
+/// A process with a pending measurement is private until the exact
+/// reviewed inputs are accepted. Do not publish even a diagnostic
+/// for a rejected launch. A failed stop keeps its process handle.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn accept_inventory(
+    paths: &RuntimePaths,
+    process: &mut Option<ManagedEngine>,
+) -> Result<Option<crate::capacity::ReceiptGuard>> {
+    let Some(ManagedEngine::Llama(worker)) = process.as_mut() else {
+        return Ok(None);
+    };
+    let Some(pending) = worker.pending_pair.as_ref() else {
+        return Ok(None);
+    };
+    let guard = pending.commit(&paths.state).map_err(state_error)?;
+    worker.pending_pair = None;
+    Ok(Some(guard))
+}
+
 impl EngineController {
     pub async fn initialize(
         paths: &RuntimePaths,
@@ -1507,6 +1706,11 @@ impl EngineController {
             .map_err(state_error)?
             .ok_or_else(|| state_error("private engine state directory is missing"))?;
         let inhibited = read_intent(&directory)?.is_inhibited();
+        // Even an inhibited restart previews the next worker's receipts.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if matches!(&plan, EnginePlan::Llama(_)) {
+            crate::capacity::ReceiptGuard::before_launch(&paths.state).map_err(state_error)?;
+        }
         // A probe the previous daemon did not finish holds production's
         // lease or replaced its receipt (design section 8.4).
         let last_probe = if draining {
@@ -1556,8 +1760,18 @@ impl EngineController {
         let mut routes = EngineRoutes::new(capacity.clone(), health);
         routes.removals.restore(&directory, &capacity);
         let routes = Arc::new(routes);
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let mut process = process;
         if process.is_some() {
-            routes.gpus.published(process.as_ref());
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            let _guard = match accept_inventory(paths, &mut process) {
+                Ok(guard) => guard,
+                Err(error) => {
+                    process.as_mut().expect("new engine").force_stop().await?;
+                    return Err(error);
+                }
+            };
+            routes.gpus.published(process.as_ref(), &plan);
             record_applied(paths, &routes, &mut config);
             routes.publish(
                 config
@@ -1645,7 +1859,7 @@ impl EngineController {
     /// [`Self::ended_swap`], [`EngineRoutes::stop_swap`] ends it early.
     pub(crate) fn begin_swap(&self) {
         if let Some(managed) = &self.managed {
-            managed.routes.swap_stopped.store(false, Ordering::Release);
+            *managed.routes.swap_stopped.lock().expect("swap stop mutex") = false;
             managed.routes.gpus.snapshot_destination();
             managed.routes.swapping.store(true, Ordering::Release);
         }
@@ -1656,7 +1870,7 @@ impl EngineController {
         if let Some(managed) = &self.managed {
             managed.routes.swapping.store(false, Ordering::Release);
             managed.routes.gpus.ended_swap();
-            managed.routes.swap_stopped.store(false, Ordering::Release);
+            *managed.routes.swap_stopped.lock().expect("swap stop mutex") = false;
         }
     }
 
@@ -1775,8 +1989,22 @@ impl EngineController {
             Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Busy => {
                 return Ok(routes.defer_swap(error.message));
             }
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            Err(error) if routes.single_until().is_some() => {
+                // A failed status check did not stop or replace anything.
+                // Keep the existing ownership checks on each dispatch,
+                // and surface the error rather than spin the swap loop.
+                routes.defer_swap(error.to_string());
+                return Err(error);
+            }
             Err(error) => return Err(error),
         };
+        // The last stop check can span a settings edit. Leave this
+        // generation and its queue intact for the GPU transition.
+        if routes.swap_stop_requested() || !routes.gpus.window_allowed(&managed.plan) {
+            drop(permit);
+            return Ok(SwapEnd::Unchanged);
+        }
         // An inventory refresh must not apply an untested or blocked GPU
         // edit. Keep the live snapshot and any edit observed during drain.
         routes.withdraw_generation();
@@ -1788,37 +2016,50 @@ impl EngineController {
             }
         }
         managed.process = None;
-        let stopped = async |managed: &mut Managed| {
-            managed.routes.revoke();
-            managed.relaunch_pending = Some(Relaunch::Saved);
-            managed.show_next_capacity(paths).await;
-            Ok(SwapEnd::Stopped)
+        // Keep the original inventory and every unsent ticket until a
+        // replacement is published. A late rejection after startup is a
+        // failed attempt just like a failed launch. Try the pinned list once.
+        let mut failure = None;
+        let error = loop {
+            if routes.swap_stop_requested() {
+                routes.revoke();
+                managed.relaunch_pending = Some(Relaunch::Saved);
+                managed.show_next_capacity(paths).await;
+                return Ok(SwapEnd::Stopped);
+            }
+            // A settings edit can race a failed upgrade. The original
+            // models are still known, but their device set may be forbidden.
+            if let (EnginePlan::Llama(plan), Some(live)) = (managed.plan.as_ref(), &devices)
+                && gpu_switch::exceeds(live, &plan.saved_choice())
+            {
+                return Err(routes.incompatible_restore(
+                    live.clone(),
+                    "The GPU limits changed during recovery.",
+                ));
+            }
+            let only = failure.as_ref().map(|_| previous.as_slice());
+            let attempt = Box::pin(managed.relaunch_serving(paths, only, devices.as_ref())).await;
+            match attempt {
+                Ok(()) => match failure {
+                    None => return Ok(SwapEnd::Swapped),
+                    Some(original) => break original,
+                },
+                Err(error) if managed.process.is_some() => {
+                    // The rejected worker is still ours. Never start another
+                    // or lose the handle if it could not be reaped.
+                    routes.revoke();
+                    return Err(error);
+                }
+                Err(_) if routes.swap_stop_requested() => continue,
+                Err(error) if failure.is_none() => failure = Some(error),
+                Err(error) => {
+                    routes.revoke();
+                    managed.show_next_capacity(paths).await;
+                    return Err(error);
+                }
+            }
         };
-        if routes.swap_stop_requested() {
-            return stopped(managed).await;
-        }
-        let error = match managed
-            .relaunch_serving(paths, None, devices.as_ref())
-            .await
-        {
-            Ok(()) => return Ok(SwapEnd::Swapped),
-            Err(error) => error,
-        };
-        if routes.swap_stop_requested() {
-            return stopped(managed).await;
-        }
-        eprintln!(
-            "quip: the engine could not start with the models installed since it launched: {error}"
-        );
         // Chats keep the models they had, and the added models wait.
-        if let Err(again) = managed
-            .relaunch_serving(paths, Some(&previous), devices.as_ref())
-            .await
-        {
-            routes.revoke();
-            managed.show_next_capacity(paths).await;
-            return Err(again);
-        }
         let pause = routes.swap_failed(added, next, error.to_string(), failures);
         eprintln!(
             "quip: the engine serves the models it served before, and tries to add the others \
@@ -1842,6 +2083,7 @@ impl EngineController {
             gpus: Vec::new(),
             next_gpus: None,
             gpu_switch_error: None,
+            gpu_budgets: Vec::new(),
             assignments: Vec::new(),
             gpu_wait: None,
             probe: None,
@@ -1965,7 +2207,8 @@ impl Managed {
             self.process = None;
             return Err(error);
         }
-        self.publish_generation(paths, config, models.is_some());
+        self.publish_generation(paths, config, models.is_some())
+            .await?;
         if models.is_some() {
             // The pending preview could have changed while shutdown was deferred.
             self.routes.request_reread();
@@ -2000,24 +2243,60 @@ impl Managed {
     ) -> Result<()> {
         let (config, process) = self.launch_selected_inventory(paths, only, devices).await?;
         self.process = Some(process);
-        self.publish_generation(paths, config, only.is_some());
+        self.publish_generation(paths, config, only.is_some())
+            .await?;
         self.relaunch_pending = None;
         Ok(())
     }
 
     /// Route chats to a launched generation and record what it applied.
-    fn publish_generation(
-        &self,
+    async fn publish_generation(
+        &mut self,
         paths: &RuntimePaths,
         mut config: ExecutionConfig,
         keep_pending: bool,
-    ) {
-        self.routes.gpus.published(self.process.as_ref());
+    ) -> Result<()> {
+        let result = self.commit_generation(paths, &mut config, keep_pending);
+        if result.is_err()
+            && let Some(process) = &mut self.process
+        {
+            // No inventory lock or stop gate may be held across this wait.
+            // On failure the caller retains the handle and cannot roll back.
+            process.force_stop().await?;
+            self.process = None;
+        }
+        result
+    }
+
+    fn commit_generation(
+        &mut self,
+        paths: &RuntimePaths,
+        config: &mut ExecutionConfig,
+        keep_pending: bool,
+    ) -> Result<()> {
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        rejoin::before_publish();
+        // A stop wins before any measurement or diagnostic is written.
+        // A later stop applies to the newly published generation. A failed
+        // attempt leaves the decision open for the one rollback.
+        let stopped = self.routes.swap_stopped.lock().expect("swap stop mutex");
+        if *stopped {
+            return Err(state_error("the engine swap was stopped"));
+        }
+        // A probe records its measured device set even if a later save
+        // arrived while the cold router started. GpuSwitch::published
+        // snapshots the newer choice before routes are made available.
+        // It holds new work until a compatible worker is ready.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let _guard = accept_inventory(paths, &mut self.process)?;
+        self.routes
+            .gpus
+            .published(self.process.as_ref(), self.plan.as_ref());
         let capacity = Arc::new(GenerationCapacity::with_health(
-            &config,
+            config,
             Some(&self.routes.health),
         ));
-        record_applied(paths, &self.routes, &mut config);
+        record_applied(paths, &self.routes, config);
         self.routes.publish_generation(
             config
                 .managed_inference
@@ -2026,6 +2305,7 @@ impl Managed {
             capacity,
             keep_pending,
         );
+        Ok(())
     }
 
     /// Show chats the capacity the next launch resolves, while production
@@ -2099,8 +2379,18 @@ impl Managed {
             gpus: Vec::new(),
             next_gpus: None,
             gpu_switch_error: None,
+            gpu_budgets: Vec::new(),
             assignments,
         };
+        if let EnginePlan::Llama(plan) = self.plan.as_ref() {
+            let live = match self.process.as_ref() {
+                Some(ManagedEngine::Llama(engine)) if process_id.is_some() => {
+                    engine.launched_on.as_ref()
+                }
+                _ => None,
+            };
+            status.gpu_budgets = plan.gpu_budgets(live);
+        }
         self.routes.gpus.status(&mut status, self.process.as_ref());
         status
     }

@@ -3,6 +3,8 @@
 /// One card sampled on the same host as the monitored daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Card {
+    /// UUID digest from the same driver sample as the index.
+    pub device_id: String,
     pub index: Option<u32>,
     pub name: String,
     pub total_mib: Option<u64>,
@@ -18,7 +20,9 @@ pub struct Card {
 use crate::{TerminalMode, TuiError, app::render::truncate, terminal::TerminalGuard};
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures_util::StreamExt;
-use quip_types::{ChatActivity, EngineBackend, EngineStatus, EventSequence, MAX_ACTIVITY_ROWS};
+use quip_types::{
+    ChatActivity, EngineBackend, EngineStatus, EventSequence, GpuBudget, MAX_ACTIVITY_ROWS,
+};
 use ratatui::{
     style::{Color, Stylize},
     text::{Line, Span},
@@ -82,6 +86,33 @@ fn gauge(width: usize, value: u64, total: u64, worker: Option<u64>) -> Vec<Span<
         }),
         "░".repeat(width - used).dark_gray(),
     ]
+}
+
+fn budget_lines(
+    budget: &GpuBudget,
+    sampled_total: Option<u64>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let percent = budget.percent;
+    // The cached card size can lag the driver. Keep the configured share
+    // visible without displaying a contradictory amount.
+    let mib = budget
+        .budget_mib
+        .filter(|_| sampled_total.is_none() || sampled_total == budget.cached_total_mib);
+    let amount = match (percent, mib) {
+        (0, _) => "off (0%)".into(),
+        (_, Some(mib)) => format!("{} GiB ({percent}%)", gib(mib)),
+        (_, None) => format!("{percent}%"),
+    };
+    let mut line = Line::from(format!("   Quip budget {amount}").cyan());
+    if let Some(current) = budget.launched_percent.filter(|&p| p != percent) {
+        let previous = format!("   running {current}%");
+        if line.width() + previous.width() > width {
+            return vec![line, Line::from(previous.yellow())];
+        }
+        line.spans.push(previous.yellow());
+    }
+    vec![line]
 }
 
 impl Card {
@@ -237,8 +268,24 @@ impl Snapshot {
         } else if self.cards.is_empty() {
             lines.push(Line::from(" GPU readings unavailable".dark_gray()));
         }
+        let budgets = self
+            .engine
+            .as_ref()
+            .map_or(&[][..], |e| e.gpu_budgets.as_slice());
         for card in &self.cards {
             lines.extend(card.lines(width));
+            if let Some(budget) = budgets.iter().find(|b| b.device_id == card.device_id) {
+                lines.extend(budget_lines(budget, card.total_mib, width));
+            } else if !budgets.is_empty() {
+                lines.push(Line::from("   Quip budget unavailable".dark_gray()));
+            }
+        }
+        if self.cards.is_empty() && !budgets.is_empty() {
+            lines.push(Line::from(" Cached GPU budgets".dark_gray()));
+            for budget in budgets {
+                lines.push(Line::from(format!(" {}", clean(&budget.label))));
+                lines.extend(budget_lines(budget, None, width));
+            }
         }
         if self.cards.iter().any(|c| c.worker) {
             lines.push(Line::from(
@@ -525,6 +572,24 @@ mod tests {
             gpus: vec![],
             next_gpus: None,
             gpu_switch_error: None,
+            gpu_budgets: vec![
+                GpuBudget {
+                    device_id: "card-1".into(),
+                    label: "GPU 0".into(),
+                    cached_total_mib: Some(24_576),
+                    percent: 75,
+                    budget_mib: Some(18_432),
+                    launched_percent: Some(100),
+                },
+                GpuBudget {
+                    device_id: "card-0".into(),
+                    label: "GPU 1".into(),
+                    cached_total_mib: Some(24_576),
+                    percent: 0,
+                    budget_mib: Some(0),
+                    launched_percent: Some(100),
+                },
+            ],
             inhibited: false,
             assignments: vec![
                 EngineAssignment {
@@ -539,10 +604,11 @@ mod tests {
                 },
             ],
         };
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             engine: Some(engine),
             cards: (0..2)
                 .map(|index| Card {
+                    device_id: format!("card-{index}"),
                     index: Some(index),
                     name: "RTX".into(),
                     total_mib: Some(24576),
@@ -575,7 +641,27 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("10.0 GiB"));
+            let (first, second) = text.split_once(" GPU 1  ").unwrap();
+            assert!(first.contains("Quip budget off (0%)"));
+            assert!(second.contains("Quip budget 18.0 GiB (75%)"));
+            assert_eq!(text.matches("running 100%").count(), 2);
         }
+        snapshot.cards[1].total_mib = Some(32768);
+        assert!(
+            !snapshot
+                .lines(80, 0)
+                .iter()
+                .any(|line| line.to_string().contains("18.0 GiB"))
+        );
+        snapshot.cards.clear();
+        let text = snapshot
+            .lines(80, 0)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Cached GPU budgets") && text.contains("18.0 GiB (75%)"));
+        assert!(!text.contains("Quip 20.0"));
     }
 
     #[test]

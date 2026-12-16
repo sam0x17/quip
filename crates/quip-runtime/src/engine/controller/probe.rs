@@ -189,6 +189,9 @@ impl ProbeHandle {
             status.process_id = None;
             status.activity = None;
             status.gpus.clear();
+            for budget in &mut status.gpu_budgets {
+                budget.launched_percent = None;
+            }
         }
         status.affected_runs = Vec::new();
         status.probe = Some(Box::new(self.run()));
@@ -694,6 +697,7 @@ impl EngineController {
                 gpus: Vec::new(),
                 next_gpus: None,
                 gpu_switch_error: None,
+                gpu_budgets: Vec::new(),
                 assignments: Vec::new(),
                 gpu_wait: None,
                 probe: None,

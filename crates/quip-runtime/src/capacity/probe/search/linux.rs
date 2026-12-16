@@ -5,7 +5,9 @@ use crate::capacity::{
     host::eligibility::and_list,
     plan::{
         GPU_CREEP_BYTES, GPU_RESERVE_BYTES, GRANULARITY, MIB, MINIMUM_CONTEXT, VramModel,
-        available_vram, largest_context, round_down, split::LayerLayout, vram::DeviceLoad,
+        available_vram, largest_context, round_down,
+        split::LayerLayout,
+        vram::{DeviceLoad, free_for_limit},
     },
     probe::{LoadCosts, LoadPrediction},
 };
@@ -90,6 +92,14 @@ pub struct DeviceReading {
     pub vram_bytes: u64,
     /// The GPU's free memory.
     pub free_bytes: u64,
+}
+
+impl DeviceReading {
+    pub(crate) fn allocation(limit_mib: u64) -> u64 {
+        limit_mib
+            .saturating_mul(MIB)
+            .saturating_sub(GPU_CREEP_BYTES)
+    }
 }
 
 /// How a search load ended.
@@ -238,6 +248,8 @@ struct Track {
     share: Option<DeviceLoad>,
     /// `A`: the VRAM the worker may use on the GPU.
     available: u64,
+    /// The per-card limit less creep, independent of other users' memory.
+    allocation: Option<u64>,
     /// Measured worker VRAM on the GPU, by context.
     points: Vec<VramPoint>,
 }
@@ -281,13 +293,25 @@ impl LinuxSearch {
     /// first load goes to the corrected ceiling. A split's points name
     /// their GPU by its CUDA index; a point of another shape is left out.
     pub fn resume(inputs: LinuxSearchInputs, points: &[VramPoint]) -> Self {
+        let limits = vec![None; inputs.devices.len()];
+        Self::resume_with_limits(inputs, points, &limits)
+    }
+
+    pub(crate) fn resume_with_limits(
+        inputs: LinuxSearchInputs,
+        points: &[VramPoint],
+        limits_mib: &[Option<u64>],
+    ) -> Self {
+        assert_eq!(limits_mib.len(), inputs.devices.len());
         let tracks = inputs
             .devices
             .iter()
-            .map(|device| Track {
+            .zip(limits_mib)
+            .map(|(device, &limit)| Track {
                 label: device.label.clone(),
                 share: device.share,
-                available: available_vram(device.free_bytes),
+                available: available_vram(free_for_limit(device.free_bytes, limit)),
+                allocation: limit.map(DeviceReading::allocation),
                 points: Vec::new(),
             })
             .collect();
@@ -451,10 +475,33 @@ impl LinuxSearch {
                 .min(failed.saturating_sub(GRANULARITY)),
             None => self.inputs.model_limit,
         };
-        largest_context(limit, |context| {
-            self.tracks
-                .iter()
-                .all(|track| self.predict_track(track, context) <= track.available)
+        largest_context(limit, |context| self.fits(context))
+    }
+
+    /// The router admits a capped load using the static estimate even when
+    /// a measured refit predicts a smaller footprint. Respect both bounds
+    /// on every card, including an uncapped neighbour in the same split.
+    fn fits(&self, context: u64) -> bool {
+        self.tracks
+            .iter()
+            .all(|track| self.predict_track(track, context) <= track.available)
+            && (!self.limited()
+                || self
+                    .tracks
+                    .iter()
+                    .all(|track| self.planned(track, context) <= track.available))
+    }
+
+    fn limited(&self) -> bool {
+        self.tracks.iter().any(|track| track.allocation.is_some())
+    }
+
+    fn readings_fit(&self, readings: &[DeviceReading]) -> bool {
+        self.tracks.iter().zip(readings).all(|(track, reading)| {
+            reading.free_bytes >= REQUIRED_FREE_BYTES
+                && track
+                    .allocation
+                    .is_none_or(|limit| reading.vram_bytes <= limit)
         })
     }
 
@@ -576,10 +623,7 @@ impl LinuxSearch {
                 return false;
             }
         };
-        if readings
-            .iter()
-            .any(|reading| reading.free_bytes < REQUIRED_FREE_BYTES)
-        {
+        if !self.readings_fit(&readings) {
             self.fail_at(context);
             return false;
         }
@@ -611,6 +655,7 @@ impl LinuxSearch {
             && self.linear_points() < 2
             && SECOND_POINT_TOKENS < context
             && below_failure(SECOND_POINT_TOKENS)
+            && (!self.limited() || self.fits(SECOND_POINT_TOKENS))
             && !self.tracks.iter().any(|track| {
                 track
                     .points
@@ -635,7 +680,10 @@ impl LinuxSearch {
             .iter()
             .zip(&best.readings)
             .map(|(track, reading)| {
-                let headroom = reading.free_bytes.checked_sub(REQUIRED_FREE_BYTES)?;
+                let mut headroom = reading.free_bytes.checked_sub(REQUIRED_FREE_BYTES)?;
+                if let Some(limit) = track.allocation {
+                    headroom = headroom.min(limit.checked_sub(reading.vram_bytes)?);
+                }
                 let per_step = self.slope(track) * GRANULARITY as f64;
                 (per_step > 0.0).then(|| (headroom as f64 / per_step).floor() as u64)
             })
@@ -673,6 +721,9 @@ impl LinuxSearch {
         if let Some(failed) = self.failed_at {
             up = up.min(failed.saturating_sub(GRANULARITY));
         }
+        if self.limited() {
+            up = up.min(self.ceiling()?);
+        }
         (up > context).then_some(up)
     }
 
@@ -696,10 +747,7 @@ impl LinuxSearch {
     pub fn record_validation_load(&mut self, context: u64, load: LinuxLoad) -> bool {
         let passed = match load {
             LinuxLoad::Measured(readings) => {
-                self.add_readings(context, &readings)
-                    && readings
-                        .iter()
-                        .all(|reading| reading.free_bytes >= REQUIRED_FREE_BYTES)
+                self.add_readings(context, &readings) && self.readings_fit(&readings)
             }
             LinuxLoad::Failed => false,
         };
@@ -804,6 +852,16 @@ impl LinuxSearch {
         };
         let track = &self.tracks[index];
         let per_step = (self.slope(track) * GRANULARITY as f64).ceil() as u64;
+        if let Some(limit) = track.allocation
+            && (self.planned(track, context + GRANULARITY) > limit
+                || best.readings[index].vram_bytes.saturating_add(per_step) > limit)
+        {
+            let label = track.label.as_deref().unwrap_or("the GPU");
+            return format!(
+                "GPU memory limit on {label} is {} MiB including the creep allowance",
+                grouped((limit + GPU_CREEP_BYTES) / MIB)
+            );
+        }
         let free = grouped(best.readings[index].free_bytes / MIB);
         let need = grouped(per_step.div_ceil(MIB));
         let reserve = grouped(REQUIRED_FREE_BYTES / MIB);

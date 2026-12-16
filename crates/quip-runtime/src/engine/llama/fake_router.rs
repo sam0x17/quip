@@ -185,6 +185,7 @@ pub(super) struct FakeGpu {
     /// The VRAM of every worker, or `None` when the driver does not report
     /// it.
     pub worker_mib: Option<u64>,
+    pub limit_mib: Option<u64>,
     /// Compute processes outside the router's process group.
     pub foreign: Vec<ComputeApp>,
     /// Memory held outside any compute process, such as a display.
@@ -240,6 +241,7 @@ impl FakeGpu {
             unlisted: false,
             free_mib: self.idle_free_mib.saturating_sub(held),
             total_mib: self.total_mib,
+            limit_mib: self.limit_mib,
             owned,
             foreign: self.foreign.clone(),
         }
@@ -259,6 +261,7 @@ impl Default for FakeGpu {
             unlisted: false,
             idle_free_mib: WORKER_MIB + FREE_AFTER_MIB,
             worker_mib: Some(WORKER_MIB),
+            limit_mib: None,
             foreign: Vec::new(),
             non_compute_mib: 0,
             total_mib: Some(24_564),

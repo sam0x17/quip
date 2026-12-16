@@ -1472,6 +1472,18 @@ pub(crate) fn write_record<T: Serialize>(
     max: usize,
     validate: impl FnOnce(&T) -> Result<(), &'static str>,
 ) -> io::Result<()> {
+    let bytes = record_bytes(record, max, validate)?;
+    Directory::create(directory)
+        .map_err(settings_io)?
+        .write(name, &bytes, || Ok(()))
+        .map_err(settings_io)
+}
+
+pub(super) fn record_bytes<T: Serialize>(
+    record: &T,
+    max: usize,
+    validate: impl FnOnce(&T) -> Result<(), &'static str>,
+) -> io::Result<Vec<u8>> {
     validate(record).map_err(invalid_input)?;
     let value = serde_json::to_value(record)?;
     check_bounds(&value, 0).map_err(invalid_input)?;
@@ -1479,10 +1491,7 @@ pub(crate) fn write_record<T: Serialize>(
     if bytes.len() > max {
         return Err(invalid_input("capacity record exceeds its size limit"));
     }
-    Directory::create(directory)
-        .map_err(settings_io)?
-        .write(name, &bytes, || Ok(()))
-        .map_err(settings_io)
+    Ok(bytes)
 }
 
 pub(crate) fn read_record<T: DeserializeOwned>(

@@ -559,6 +559,47 @@ async fn pending_window_requests_count_for_status_and_stop_but_do_not_prevent_a_
 }
 
 #[tokio::test]
+async fn a_stop_during_the_private_window_launch_does_not_publish_the_worker() {
+    let mut fixture = Fixture::start().await;
+    let routes = fixture.routes.clone();
+    let before = capacity::read_applied(&fixture.paths.state).unwrap();
+    let full = fixture.request(true);
+    bounded(routes.wanted()).await;
+    let normal = fixture.request(false);
+    let count = fixture.launches.clone();
+    let pause = fixture.pause.clone();
+    let hold = pause.acquire().await.unwrap();
+    let interrupt = async {
+        while count.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        // The transition keeps admission open for queued requests while
+        // the retiring worker is gone and the private one is unpublished.
+        assert!(routes.windows.switching.load(Ordering::Acquire));
+        assert!(routes.current.lock().unwrap().is_none());
+        assert!(crate::server::hold_engine_stop(true, Some(&routes), None).unwrap());
+        drop(hold);
+    };
+    let (result, ()) = tokio::join!(fixture.swap(), bounded(interrupt));
+    assert!(matches!(result.unwrap(), SwapEnd::Stopped));
+    assert!(!routes.is_available());
+    assert!(!fixture.controller.has_process());
+    assert!(fixture.controller.needs_relaunch());
+    assert_eq!(
+        capacity::read_applied(&fixture.paths.state).unwrap(),
+        before
+    );
+    for request in [full, normal] {
+        assert!(matches!(
+            bounded(request).await.unwrap(),
+            Routing::Blocked(_)
+        ));
+    }
+    assert_eq!(routes.requested_activity(), ((0, 0), Vec::new()));
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn refusing_a_stop_during_launch_or_restore_keeps_both_chats() {
     let mut fixture = Fixture::start().await;
     let routes = fixture.routes.clone();
@@ -627,6 +668,15 @@ impl Fixture {
         store
             .set(&stamp, "capacity.gpus", choice.as_deref())
             .unwrap();
+    }
+
+    fn lower_budget(&self) {
+        // Keep the fixture's original context. A 60% budget cannot fit
+        // this model on one card. The test isolates the generation switch.
+        let store = crate::settings::SettingsStore::open(&self.paths.config).unwrap();
+        let stamp = store.load().unwrap().stamp;
+        let edits = format!(r#"{{ "{FIRST}" = 95 }}"#);
+        store.set(&stamp, "capacity.gpus", Some(&edits)).unwrap();
     }
 
     async fn choose(&self, uuid: Option<&str>) {
@@ -1104,7 +1154,7 @@ async fn a_blocked_gpu_switch_keeps_inventory_previews_on_the_running_cards() {
 
 #[cfg(target_arch = "x86_64")]
 #[tokio::test]
-async fn a_blocked_gpu_edit_survives_inventory_swaps_and_rollbacks() {
+async fn excluding_the_last_available_gpu_blocks_dispatch_and_inventory_until_corrected() {
     let mut fixture = Fixture::start_on(None, true).await;
     let before = fixture.status().await;
     fixture.install_other().await;
@@ -1113,19 +1163,28 @@ async fn a_blocked_gpu_edit_survives_inventory_swaps_and_rollbacks() {
         .await;
     let blocked = fixture.status().await.next_gpus.unwrap();
     assert!(blocked.blocked.is_some());
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::None);
+    for full in [false, true] {
+        assert!(matches!(bounded(fixture.request(full)).await.unwrap(),
+            Routing::Blocked(message) if message.contains("saved GPU limits")));
+    }
+    assert!(!fixture.routes.offers_full_window(&fixture.model));
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 1);
+    fixture.save_choice(Some(FIRST));
+    bounded(fixture.controller.gpu_watch().unwrap().changed()).await;
     assert_eq!(fixture.routes.swap_check(), SwapCheck::Due);
     fixture.fail.store(1, Ordering::SeqCst);
     assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
     let restored = fixture.status().await;
     assert_eq!(restored.gpus, before.gpus);
-    assert_eq!(restored.next_gpus.as_ref(), Some(&blocked));
+    assert!(restored.next_gpus.is_none());
     assert!(!fixture.routes.capacity().serves("qwen4-standard"));
     fixture.routes.inventory().retry_at = None;
     assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Swapped));
     assert!(fixture.routes.capacity().serves("qwen4-standard"));
     let updated = fixture.status().await;
     assert_eq!(updated.gpus, before.gpus);
-    assert_eq!(updated.next_gpus.as_ref(), Some(&blocked));
+    assert!(updated.next_gpus.is_none());
     fixture.stop().await;
 }
 
@@ -1460,4 +1519,233 @@ impl EngineRoutes {
         fixture.routes.set_owners(0);
         fixture.stop().await;
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn tightening_an_unchanged_gpu_set_drains_only_active_answers() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let routes = fixture.routes.clone();
+    let active = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    let unsent = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    let prepared = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    let gate = unsent.gate.as_ref().unwrap();
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    fixture.lower_budget();
+    // One poll sees the lower ceiling. Do not wait for inventory.
+    bounded(watch.changed()).await;
+    assert!(routes.gpus.tightened());
+    assert!(gate.check_dispatch().await.is_err());
+    let ticket = gate.reassign_before_send().unwrap();
+    assert!(gate.reassign_before_send().is_none());
+    drop(unsent);
+    assert!(routes.gpus.has_tickets());
+    drop(ticket);
+    assert!(!routes.gpus.has_tickets());
+    // This route already passed through selection. The provider still
+    // needs the same order as the gate when generation begins later.
+    let request = quip_models::CompletionRequest {
+        messages: vec![quip_models::RequestMessage::user("hello")],
+        max_output_tokens: Some(64),
+        ..Default::default()
+    };
+    let error = bounded(prepared.provider.stream(request))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, quip_models::ErrorKind::Cancelled);
+    let ticket = prepared.gate.as_ref().unwrap().reassign_refused().unwrap();
+    drop(prepared);
+    assert!(routes.gpus.has_tickets());
+    drop(ticket);
+    assert!(!routes.gpus.has_tickets());
+    let mut waiting: Vec<_> = (0..8).map(|_| fixture.request(false)).collect();
+    routes.set_owners(24);
+    bounded(async {
+        while routes.windows.waiters() != 8 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let cancelled = waiting.pop().unwrap();
+    cancelled.abort();
+    assert!(cancelled.await.is_err());
+    bounded(watch.changed()).await;
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    assert!(waiting.iter().all(|request| !request.is_finished()));
+    assert!(!active.revoked.is_cancelled());
+    let old = fixture.status().await;
+    let gpu = old.gpu_budgets.iter().find(|b| b.percent == 95).unwrap();
+    assert_eq!(gpu.launched_percent, Some(100));
+    drop(active);
+    // The other owners do not have to finish their turns for this switch.
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    let new = fixture.status().await;
+    assert_ne!(new.process_id, old.process_id);
+    assert_eq!(new.gpus, old.gpus);
+    assert!(
+        new.gpu_budgets
+            .iter()
+            .any(|b| b.percent == 95 && b.launched_percent == Some(95))
+    );
+    for request in waiting {
+        drop(ready(request, SINGLE_CONTEXT).await);
+    }
+    routes.set_owners(0);
+    assert_eq!(routes.local_activity(), (0, 0));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn an_incompatible_rollback_never_restarts_the_higher_budget() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let window = fixture.request(true);
+    bounded(fixture.routes.wanted()).await;
+    let ordinary = fixture.request(false);
+    fixture.lower_budget();
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    fixture.fail.store(1, Ordering::SeqCst);
+    assert!(fixture.swap().await.is_err());
+    // The replacement failed. A third launch on the old, larger cap
+    // would work in this fixture, but is no longer authorized.
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+    assert!(!fixture.controller.has_process());
+    for request in [window, ordinary, fixture.request(false)] {
+        assert!(matches!(
+            bounded(request).await.unwrap(),
+            Routing::Blocked(_)
+        ));
+    }
+    assert!(
+        fixture
+            .status()
+            .await
+            .gpu_switch_error
+            .unwrap()
+            .contains("saved GPU limits")
+    );
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_running_temporary_window_restores_only_the_lower_budget() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let request = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let full = ready(request, FULL_CONTEXT_TOKENS).await;
+    fixture.lower_budget();
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    let ordinary = fixture.request(false);
+    assert!(!full.revoked.is_cancelled());
+    drop(full);
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
+    bounded(watch.changed()).await;
+    fixture.swap().await.unwrap();
+    assert_eq!(
+        fixture
+            .routes
+            .gpus
+            .ordinary()
+            .unwrap()
+            .choice
+            .percent(FIRST),
+        95
+    );
+    drop(ready(ordinary, SINGLE_CONTEXT).await);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_limit_change_during_window_launch_prevents_the_first_dispatch() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let window = fixture.request(true);
+    let store = crate::settings::SettingsStore::open(&fixture.paths.config).unwrap();
+    let stamp = store.load().unwrap().stamp;
+    let launches = fixture.launches.clone();
+    let pause = fixture.pause.clone();
+    let hold = pause.acquire().await.unwrap();
+    let lower = async {
+        while launches.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let edits = format!(r#"{{ "{FIRST}" = 95 }}"#);
+        store.set(&stamp, "capacity.gpus", Some(&edits)).unwrap();
+        drop(hold);
+    };
+    let (result, ()) = tokio::join!(fixture.swap(), bounded(lower));
+    assert!(matches!(result.unwrap(), SwapEnd::WindowChanged));
+    assert!(
+        matches!(bounded(window).await.unwrap(), Routing::Blocked(reason) if reason.contains("GPU limits"))
+    );
+    assert_eq!(fixture.routes.local_activity(), (0, 0));
+    // The launch itself rechecked the settings before the watch tick.
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    fixture.swap().await.unwrap();
+    assert_eq!(
+        fixture
+            .routes
+            .gpus
+            .ordinary()
+            .unwrap()
+            .choice
+            .percent(FIRST),
+        95
+    );
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_budget_increase_takes_a_request_boundary_under_continuous_demand() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let routes = fixture.routes.clone();
+    fixture.lower_budget();
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    let active = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    routes.set_owners(12);
+    fixture.choose(Some(FIRST)).await;
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    let queued = fixture.request(false);
+    bounded(async {
+        while routes.windows.waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(!active.revoked.is_cancelled());
+    assert!(!queued.is_finished());
+    drop(active);
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    drop(ready(queued, SINGLE_CONTEXT).await);
+    assert!(
+        fixture
+            .status()
+            .await
+            .gpu_budgets
+            .iter()
+            .any(|gpu| gpu.launched_percent == Some(100))
+    );
+    routes.set_owners(0);
+    fixture.stop().await;
 }

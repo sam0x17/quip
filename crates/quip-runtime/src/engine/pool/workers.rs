@@ -1,0 +1,316 @@
+//! Queue once across the verified fixed workers. A row belongs to the
+//! actual worker ledger, including during cancellation and drain.
+use super::*;
+use crate::capacity::{
+    CapacityProfile,
+    elastic::{Candidate, CapacityPins, ROOT_WINDOW, Role, RootDemand, select_for_demand},
+    host::GpuChoice,
+};
+use tokio::sync::Notify;
+
+/// A worker after loading and checking its fixed slots. Device order is
+/// significant for a split. Use the same ledger as its provider guard.
+pub struct Worker {
+    pub devices: Vec<String>,
+    pub ledger: Ledger,
+}
+
+struct Domain {
+    worker: Worker,
+    role: Role,
+    preference: u32,
+}
+
+/// Admissions for one verified group of resident Linux workers.
+pub struct Workers {
+    domains: Vec<Domain>,
+    queue: Mutex<Queue>,
+    changed: Arc<Notify>,
+    child_window: u64,
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: BTreeMap<u64, Order>,
+    next: u64,
+}
+
+struct Ticket<'a> {
+    workers: &'a Workers,
+    order: Order,
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if self
+            .workers
+            .queue()
+            .waiting
+            .remove(&self.order.ticket)
+            .is_some()
+        {
+            self.workers.changed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Workers {
+    /// Bind a simultaneous validation to this generation. Do not construct
+    /// a group from separate single-worker measurements. The controller
+    /// owns the matching process, model and staged configuration checks.
+    pub fn bind(
+        profile: &CapacityProfile,
+        candidate: &Candidate,
+        pins: &CapacityPins,
+        cap: Option<u64>,
+        current: &GpuChoice,
+        workers: Vec<Worker>,
+    ) -> Result<Self, Refusal> {
+        let selection = select_for_demand(
+            profile,
+            std::slice::from_ref(candidate),
+            pins,
+            cap,
+            RootDemand::new(1),
+            current,
+        );
+        if selection.candidate.is_none() || workers.len() != candidate.gpu_groups().len() {
+            return Err(Refusal::InvalidPlan);
+        }
+        let changed = Arc::new(Notify::new());
+        // Acquire the complete set before changing any ledger. Another
+        // group can be binding overlapping candidates in a different
+        // order. Never wait while holding a partial set.
+        let mut states: Vec<_> = workers
+            .iter()
+            .map(|w| w.ledger.0.try_lock().map_err(|_| Refusal::InvalidPlan))
+            .collect::<Result<_, _>>()?;
+        let shape = |plan: &Plan| match plan {
+            Plan::Llama {
+                devices,
+                sequences,
+                layout: Layout::Fixed,
+                host_cache: false,
+            } => Some((devices.len(), *sequences, devices.iter().copied().min()?)),
+            _ => None,
+        };
+        for ((worker, ids), (expected, state)) in workers
+            .iter()
+            .zip(candidate.gpu_groups())
+            .zip(candidate.evaluation().domains().zip(&states))
+        {
+            if ids != &worker.devices
+                || shape(expected).is_none()
+                || shape(expected) != shape(&state.plan)
+                || !state.accepting
+                || !state.waiting.is_empty()
+                || !state.rows.is_empty()
+                || state.group.is_some()
+            {
+                return Err(Refusal::InvalidPlan);
+            }
+        }
+        for state in &mut states {
+            state.group = Some(Arc::downgrade(&changed));
+        }
+        drop(states);
+        let domains = workers
+            .into_iter()
+            .enumerate()
+            .map(|(index, worker)| Domain {
+                worker,
+                role: candidate.plan().copies[index].role,
+                preference: candidate.worker_preference(index),
+            })
+            .collect();
+        Ok(Self {
+            domains,
+            queue: Mutex::default(),
+            changed,
+            child_window: candidate.evaluation().child_window,
+        })
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queue().waiting.len()
+    }
+
+    /// A closed generation refuses all still-unsent work. Running streams
+    /// stay charged until the original worker confirms completion.
+    pub fn close(&self) {
+        let _queue = self.queue();
+        for domain in &self.domains {
+            domain.worker.ledger.close();
+        }
+    }
+
+    /// Return a worker index in validation order and its real reservation.
+    /// A split is one candidate, regardless of how many GPUs it spans.
+    pub async fn acquire(&self, request: Request) -> Result<(usize, Reservation), Refusal> {
+        self.acquire_window(request, ROOT_WINDOW).await
+    }
+
+    /// Reserve the whole promised window even if a root sends a short
+    /// prompt. A child keeps its own, separately bounded reservation.
+    pub async fn acquire_window(
+        &self,
+        mut request: Request,
+        root_window: u64,
+    ) -> Result<(usize, Reservation), Refusal> {
+        if request.copy != 0 {
+            return Err(Refusal::UnknownCopy);
+        }
+        if request.tokens == 0
+            || (request.root != request.session && request.tokens > self.child_window)
+        {
+            return Err(Refusal::ContextOverflow);
+        }
+        if request.root == request.session {
+            request.tokens = request.tokens.max(ROOT_WINDOW).max(root_window);
+        }
+        let ticket = {
+            let mut queue = self.queue();
+            let ticket = queue.next;
+            queue.next = ticket.checked_add(1).ok_or(Refusal::Draining)?;
+            let order = Order {
+                ticket,
+                rank: ticket,
+                since: Instant::now(),
+                request,
+            };
+            queue.waiting.insert(ticket, order);
+            Ticket {
+                workers: self,
+                order,
+            }
+        };
+        loop {
+            let change = self.changed.notified();
+            tokio::pin!(change);
+            change.as_mut().enable();
+            if let Some(grant) = self.try_grant(&ticket)? {
+                self.changed.notify_waiters();
+                return Ok(grant);
+            }
+            change.await;
+        }
+    }
+
+    fn try_grant(&self, ticket: &Ticket<'_>) -> Result<Option<(usize, Reservation)>, Refusal> {
+        // All callers lock the queue first, then ledgers in plan order.
+        // No ledger ever locks the queue. An idle signal only wakes tasks.
+        let mut queue = self.queue();
+        let mut states: Vec<_> = self
+            .domains
+            .iter()
+            .map(|d| d.worker.ledger.lock())
+            .collect();
+        let allowed = |index: usize, req: Request| {
+            let role = self.domains[index].role;
+            (if req.session == req.root {
+                role != Role::Agents
+            } else {
+                role != Role::Main
+            }) && states[index]
+                .plan
+                .window(0)
+                .is_some_and(|limit| req.tokens <= limit)
+        };
+        let req = ticket.order.request;
+        if !(0..states.len()).any(|i| allowed(i, req)) {
+            return Err(Refusal::ContextOverflow);
+        }
+        if !(0..states.len()).any(|i| allowed(i, req) && states[i].accepting) {
+            return Err(Refusal::Draining);
+        }
+        let active = |order: &Order| {
+            states
+                .iter()
+                .flat_map(|s| s.rows.values())
+                .filter(|row| row.order.request.root == order.request.root)
+                .count()
+        };
+        let now = Instant::now();
+        let mut choices = Vec::new();
+        for (index, state) in states.iter().enumerate() {
+            if !state.accepting || !allowed(index, req) || !state.waiting.is_empty() {
+                continue;
+            }
+            let eligible = queue.waiting.values().filter(|o| allowed(index, o.request));
+            let Some(first) = eligible.clone().next() else {
+                continue;
+            };
+            let barrier = eligible.clone().find(|o| {
+                o.request.exclusive || now.saturating_duration_since(o.since) >= MAX_BACKFILL
+            });
+            let next = eligible
+                .take_while(|o| {
+                    o.ticket == first.ticket || barrier.is_none_or(|b| o.ticket < b.ticket)
+                })
+                .filter(|o| state.fits(o.request))
+                .min_by_key(|o| (active(o), o.ticket));
+            if next.is_none_or(|o| o.ticket != ticket.order.ticket) {
+                continue;
+            }
+            if let Some(slot) = state.slot(req) {
+                let same = state.copies[0].slots[slot].session == Some(req.session);
+                choices.push((
+                    !same,
+                    state.rows.len(),
+                    std::cmp::Reverse(self.domains[index].preference),
+                    index,
+                    slot,
+                ));
+            }
+        }
+        let Some((_, _, _, index, slot)) = choices.into_iter().min() else {
+            // The drain monitor expires abandoned streams and wakes us.
+            // If every compatible worker is now waiting solely on an
+            // orphan, the controller must be free to retire the generation.
+            if states
+                .iter()
+                .enumerate()
+                .filter(|(i, state)| state.accepting && allowed(*i, req))
+                .all(|(_, state)| {
+                    !state.rows.is_empty()
+                        && state
+                            .rows
+                            .values()
+                            .all(|row| matches!(row.phase, Phase::Orphaned))
+                })
+            {
+                return Err(Refusal::Draining);
+            }
+            return Ok(None);
+        };
+        let state = &mut states[index];
+        let local = state.next;
+        state.next = local.checked_add(1).ok_or(Refusal::Draining)?;
+        let order = Order {
+            ticket: local,
+            rank: local,
+            ..ticket.order
+        };
+        state.reserve(order, slot);
+        queue.waiting.remove(&ticket.order.ticket);
+        Ok(Some((
+            index,
+            Reservation {
+                ledger: self.domains[index].worker.ledger.clone(),
+                order,
+                slot,
+                summary: SummaryRetry::default(),
+            },
+        )))
+    }
+}

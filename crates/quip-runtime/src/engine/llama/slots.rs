@@ -38,6 +38,8 @@ pub(super) struct Bindings {
     closed: AtomicBool,
     closing: Cancellation,
     retiring: AtomicBool,
+    // Opt in only if the controller has an ordinary replacement plan.
+    failed: OnceLock<Arc<AtomicBool>>,
     wake: OnceLock<(Weak<Notify>, Cancellation)>,
 }
 
@@ -46,9 +48,18 @@ impl Bindings {
         self.current.lock().expect("fixed worker mutex")
     }
 
+    pub(super) fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.retiring.load(Ordering::Acquire)
+    }
+
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.closing.cancel();
+        self.drain();
+    }
+
+    /// Stop new sends and wake waiters without retiring the whole router.
+    pub(super) fn drain(&self) {
         if let Some(worker) = self.current().as_ref() {
             worker.ledger.close();
         }
@@ -79,6 +90,58 @@ impl Bindings {
         self.close();
         self.notify();
         true
+    }
+
+    pub(super) fn recoverable(&self) -> bool {
+        self.failed.get().is_some()
+    }
+
+    /// Only escalate a repeated shortage when a fresh GPU reading is
+    /// bracketed by idle checks on the same worker. Siblings can borrow
+    /// memory during prefill or decode. A busy sample is inconclusive.
+    pub(super) async fn confirm_pressure(&self, gate: &LlamaGate, worker: Worker) {
+        if !self.recoverable() || self.closed() {
+            return;
+        }
+        let Ok((identity, slots)) = observe_checked(gate).await else {
+            return;
+        };
+        if identity.worker == worker
+            && slots.active == 0
+            && gate.loader.short_reserve(&gate.activity, worker).await
+            && let Ok((fresh, slots)) = observe_checked(gate).await
+            && fresh == identity
+            && slots.active == 0
+        {
+            self.failed_check();
+        }
+    }
+
+    /// Close the dispatch ledger before signalling the controller. A
+    /// checked worker may have failed while another stream was running.
+    /// Its lease still pins this generation until that stream finishes.
+    pub(super) fn failed_check(&self) {
+        let Some(failed) = self.failed.get() else {
+            return;
+        };
+        {
+            let current = self.current();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            failed.store(true, Ordering::Release);
+            self.closed.store(true, Ordering::Release);
+            if let Some(worker) = current.as_ref() {
+                worker.ledger.retire_fixed(&self.retiring);
+            } else {
+                self.retiring.store(true, Ordering::Release);
+            }
+        }
+        self.closing.cancel();
+        if let Some((_, retiring)) = self.wake.get() {
+            retiring.cancel();
+        }
+        self.notify();
     }
 
     fn notify(&self) {
@@ -145,14 +208,54 @@ impl LlamaEngine {
 
 impl FixedPool {
     pub(super) fn new(gate: &Arc<LlamaGate>) -> Option<Self> {
+        // Every managed worker needs a release path after a rejected
+        // load, including a single-slot worker with no idle timer.
+        gate.activity.track_gate(gate);
         gate.loader.fixed_count()?;
-        gate.activity.track_fixed(gate);
         Some(Self(gate.clone()))
     }
 
     pub(in crate::engine) fn matches(&self, alias: &str, gate: &Arc<dyn InferenceGate>) -> bool {
         let staged: Arc<dyn InferenceGate> = self.0.clone();
         self.0.loader.router.model_id == alias && Arc::ptr_eq(&staged, gate)
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) fn recover_on_failure(&self, failed: Arc<AtomicBool>) {
+        self.0
+            .slots
+            .failed
+            .set(failed)
+            .expect("one recovery owner per worker");
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) fn require_approval(
+        &self,
+        current: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        // The loader belongs to this gate. The check must not pin the
+        // router once its last outstanding answer has finished.
+        let gate = Arc::downgrade(&self.0);
+        self.0
+            .loader
+            .approval
+            .set(Box::new(move || {
+                let Some(gate) = gate.upgrade() else {
+                    return false;
+                };
+                if !current() {
+                    gate.slots.failed_check();
+                    return false;
+                }
+                !gate.slots.closed.load(Ordering::Acquire)
+            }))
+            .unwrap_or_else(|_| panic!("one approval per worker"));
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) fn reject_for_test(&self) {
+        self.0.slots.failed_check();
     }
 
     pub(in crate::engine) fn observe(&self, wake: &Arc<Notify>, retiring: &Cancellation) {
@@ -228,7 +331,7 @@ impl FixedSlots {
             let _refresh = gate.slots.refresh.lock().await;
             let previous = gate.slots.current().clone();
             let idle = previous.as_ref().map(|old| old.ledger.idle_prefixes());
-            let (identity, slots) = observe(&gate).await?;
+            let (identity, slots) = observe_checked(&gate).await?;
             let binding = gate.slots.bind(identity, slots.active)?;
             if let (Some(old), Some(idle)) = (previous, idle)
                 && Arc::ptr_eq(&old, &binding)
@@ -275,7 +378,7 @@ impl FixedSlots {
         let started = tokio::select! {
             biased;
             () = self.gate.slots.closing.cancelled() => return Err(LlamaError::Busy),
-            result = self.gate.loader.fixed_dispatch() => result?,
+            result = self.gate.loader.fixed_dispatch(&self.gate, self.binding.identity.worker) => result?,
         };
         let active = self.active().await?;
         if active & (1 << slot) != 0 {
@@ -288,7 +391,7 @@ impl FixedSlots {
     }
 
     pub(super) async fn active(&self) -> Result<u16, LlamaError> {
-        let (identity, slots) = observe(&self.gate).await?;
+        let (identity, slots) = observe_checked(&self.gate).await?;
         if identity != self.binding.identity {
             self.binding.ledger.close();
             return Err(LlamaError::InvalidStatus);
@@ -300,6 +403,25 @@ impl FixedSlots {
     pub(super) fn ledger(&self) -> &Ledger {
         &self.binding.ledger
     }
+}
+
+// Busy is a valid concurrent transition. Closing a ledger on a
+// worker identity change also does not in itself disqualify a new worker.
+async fn observe_checked(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError> {
+    let result = observe(gate).await;
+    // The provider calls this again after prompt encoding, immediately
+    // before committing the reservation to the send.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    gate.loader
+        .check_approval()
+        .map_err(LlamaError::Admission)?;
+    if matches!(
+        result,
+        Err(LlamaError::InvalidStatus | LlamaError::Unreachable)
+    ) {
+        gate.slots.failed_check();
+    }
+    result
 }
 
 async fn observe(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError> {

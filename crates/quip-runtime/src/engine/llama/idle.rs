@@ -55,12 +55,15 @@ struct ActivityState {
     /// work outside Quip's leases.
     last_activity: Instant,
     unloading: bool,
+    /// A capped worker failed validation. Block admission until the
+    /// router confirms its exit, even when idle unloading is disabled.
+    retiring: bool,
 }
 
 impl ActivityState {
     /// Whether a lease may have work at the router.
     fn holds_model(&self) -> bool {
-        self.fixed > 0 || self.leases > 0 && !self.waiting
+        self.fixed > 0 || self.leases > 0 && (self.retiring || !self.waiting)
     }
 }
 
@@ -72,7 +75,7 @@ pub(super) struct Activity {
     state: watch::Sender<ActivityState>,
     /// One gate per model. The gate owns this activity, so the idle
     /// controller must not keep the gate alive.
-    fixed_gate: OnceLock<Weak<LlamaGate>>,
+    gate: OnceLock<Weak<LlamaGate>>,
     /// Held by each reading of a GPU wait and by the start of an idle unload,
     /// so the two never overlap.
     reading: Mutex<()>,
@@ -86,10 +89,11 @@ impl Activity {
             waiting: false,
             last_activity: Instant::now(),
             unloading: false,
+            retiring: false,
         };
         Arc::new(Self {
             state: watch::channel(state).0,
-            fixed_gate: OnceLock::new(),
+            gate: OnceLock::new(),
             reading: Mutex::new(()),
         })
     }
@@ -99,8 +103,29 @@ impl Activity {
         ActivityLease(self.clone())
     }
 
-    pub(super) fn track_fixed(&self, gate: &Arc<LlamaGate>) {
-        self.fixed_gate.get_or_init(|| Arc::downgrade(gate));
+    pub(super) fn track_gate(&self, gate: &Arc<LlamaGate>) {
+        self.gate.get_or_init(|| Arc::downgrade(gate));
+    }
+
+    pub(super) fn retiring(&self) -> bool {
+        self.state.borrow().retiring
+    }
+
+    /// Fence new checks immediately. Release asynchronously so neither
+    /// the rejecting caller's lease nor a sibling's stream can deadlock
+    /// the unload. No task retains a gate while waiting for a lease.
+    pub(super) fn retire(&self) {
+        if !self.state.send_if_modified(|state| {
+            let first = !state.retiring;
+            state.retiring = true;
+            first
+        }) {
+            return;
+        }
+        if let Some(gate) = self.gate.get().and_then(Weak::upgrade) {
+            gate.slots.drain();
+            tokio::spawn(retire_worker(Arc::downgrade(&gate), self.state.subscribe()));
+        }
     }
 
     pub(super) fn hold_fixed(self: &Arc<Self>) -> FixedLease {
@@ -129,10 +154,12 @@ impl Activity {
     /// this returns. Invalidate the old worker before lifting that fence.
     async fn release_worker(&self, router: &Router) -> Result<Release, LlamaError> {
         let outcome = router.release().await?;
-        if outcome == Release::Unloaded
-            && let Some(gate) = self.fixed_gate.get().and_then(Weak::upgrade)
-        {
-            gate.slots.unloaded();
+        if outcome == Release::Unloaded {
+            if let Some(gate) = self.gate.get().and_then(Weak::upgrade) {
+                gate.slots.unloaded();
+            }
+            self.state
+                .send_if_modified(|state| std::mem::take(&mut state.retiring));
         }
         Ok(outcome)
     }
@@ -176,6 +203,47 @@ impl Activity {
                 activity: self.clone(),
                 transition: Some(transition),
             })
+    }
+}
+
+/// A violation may occur during a final slot check with another answer
+/// in flight. Wait for all leases, then use the idle controller's atomic
+/// fence and the router's own busy check. A normal release can win first.
+async fn retire_worker(gate: Weak<LlamaGate>, mut changes: watch::Receiver<ActivityState>) {
+    loop {
+        let state = *changes.borrow_and_update();
+        if !state.retiring {
+            return;
+        }
+        if state.holds_model() || state.unloading {
+            if changes.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        {
+            let Some(gate) = gate.upgrade() else { return };
+            let activity = &gate.activity;
+            let reading = activity.reading.lock().await;
+            // A cancelled stream with an uncertain send requires retiring
+            // the entire router. Its controller owns that transition.
+            if !activity.retiring() || gate.slots.closed() {
+                return;
+            }
+            if let Ok(held) = gate.transition.clone().try_read_owned()
+                && let Some(_unloading) = activity.begin_unload(Duration::ZERO, held)
+            {
+                drop(reading);
+                if matches!(
+                    activity.release_worker(&gate.loader.router).await,
+                    Ok(Release::Unloaded)
+                ) {
+                    return;
+                }
+            }
+        }
+        // A prepared stop or an external request can still own the worker.
+        sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -348,7 +416,7 @@ pub(super) async fn run(
     let mut baseline: Option<(Instant, Option<Observation>)> = None;
     loop {
         let state = *changes.borrow_and_update();
-        if state.holds_model() || state.unloading {
+        if state.retiring || state.holds_model() || state.unloading {
             if changes.changed().await.is_err() {
                 return;
             }

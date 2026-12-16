@@ -170,9 +170,30 @@ pub struct EngineStatus {
     pub next_gpus: Option<NextGpus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_switch_error: Option<String>,
+    /// Last accepted settings and cached inventory. Omitted for older
+    /// daemons and when no card identity is available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpu_budgets: Vec<GpuBudget>,
     /// Managed requests in this generation, excluding private sessions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<EngineAssignment>,
+}
+
+/// Per-device limits, independent of current usage or free memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuBudget {
+    /// Digest of the full UUID, stable across changes in driver index.
+    pub device_id: String,
+    /// A short label from the cached inventory, for display only.
+    pub label: String,
+    pub cached_total_mib: Option<u64>,
+    /// Share of physical VRAM in the daemon's latest accepted settings.
+    /// Zero excludes a card. 100 leaves the physical reserve in force.
+    pub percent: u8,
+    pub budget_mib: Option<u64>,
+    /// The current generation may still be on the previous settings.
+    /// None if this device is outside that generation or it is unknown.
+    pub launched_percent: Option<u8>,
 }
 
 /// A route can exist before a request gets a slot. The slot index is

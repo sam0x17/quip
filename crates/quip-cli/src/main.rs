@@ -1087,7 +1087,13 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             {
                 if let Some(engine) = &engine {
                     let mut fields = serde_json::to_value(engine)?;
-                    for key in ["gpu_wait", "gpus", "next_gpus", "gpu_switch_error"] {
+                    for key in [
+                        "gpu_wait",
+                        "gpus",
+                        "next_gpus",
+                        "gpu_switch_error",
+                        "gpu_budgets",
+                    ] {
                         if let Some(value) = fields.get_mut(key) {
                             data.insert(key.into(), value.take());
                         }

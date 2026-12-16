@@ -11,13 +11,19 @@ use quip_types::FULL_CONTEXT_TOKENS;
 use serde::{Deserialize, Serialize};
 
 mod choice;
+mod copies;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod pair_check;
 pub(crate) mod rows_check;
 mod settings;
-pub use choice::{Basis, Candidate, FullContextCheck, Measurements, Selection, select};
+pub use choice::{
+    Basis, Candidate, DemandSelection, FullContextCheck, Measurements, RootDemand, Selection,
+    select, select_for_demand,
+};
 
 const MIB: u64 = 1 << 20;
 const AGENT_WINDOW: u64 = 65_536;
-const ROOT_WINDOW: u64 = 131_072;
+pub(crate) const ROOT_WINDOW: u64 = 131_072;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,22 +208,60 @@ impl CapacityPlan {
     /// Bind a check to the device actually used. Two automatic selections
     /// on one host can resolve to different cards without changing a pin.
     pub fn validation_digest(&self, profile: &CapacityProfile, memory: &MemoryBudget) -> String {
-        match memory {
-            MemoryBudget::Gpu(gpu) => digest(&[
-                "single-card-validation-v1",
-                &self.digest(profile),
-                &gpu.device_uuid,
-            ]),
-            MemoryBudget::Split(devices) => {
-                let ids: Vec<_> = devices.iter().map(|device| &device.device_uuid).collect();
-                digest(&[
-                    "split-validation-v1",
-                    &self.digest(profile),
-                    &serde_json::to_string(&ids).expect("device IDs serialize"),
-                ])
-            }
-            MemoryBudget::Mac(_) => self.digest(profile),
-        }
+        let evaluation = evaluate(self, memory).ok();
+        self.allocation_digest(profile, memory, evaluation.as_ref())
+    }
+
+    fn allocation_digest(
+        &self,
+        profile: &CapacityProfile,
+        memory: &MemoryBudget,
+        evaluation: Option<&Evaluation>,
+    ) -> String {
+        // Card identity alone does not bind the split or the size of the
+        // pool actually staged. Ignore free-space fluctuation only while
+        // each worker still fits exactly the same allocation.
+        let groups: Vec<&[GpuMemory]> = match memory {
+            MemoryBudget::Mac(_) => return self.digest(profile),
+            MemoryBudget::Gpu(device) => vec![std::slice::from_ref(device)],
+            MemoryBudget::Split(devices) => vec![devices],
+            MemoryBudget::Copies(groups) => groups.iter().map(Vec::as_slice).collect(),
+        };
+        let layout: Vec<_> = groups
+            .into_iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|device| {
+                        (
+                            &device.device_uuid,
+                            device.intercept,
+                            device.per_sequence,
+                            device.kv_per_token,
+                            device.compute_per_token,
+                            device.compute_per_sequence_token,
+                            device.kv_cache,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let pools = evaluation.map(|value| {
+            value
+                .domains()
+                .map(|domain| {
+                    let pool::Plan::Llama { devices, .. } = domain else {
+                        unreachable!()
+                    };
+                    devices.iter().min().copied()
+                })
+                .collect::<Vec<_>>()
+        });
+        digest(&[
+            "linux-allocation-validation-v2",
+            &self.digest(profile),
+            &serde_json::to_string(&(layout, pools)).expect("Linux allocations serialize"),
+        ])
     }
 
     fn check(&self) -> Result<(), String> {
@@ -261,7 +305,11 @@ impl CapacityPlan {
 pub struct GpuMemory {
     /// The measured device, including when selected automatically.
     pub device_uuid: String,
+    /// Physical free bytes before the reserve, after all current allocations.
     pub available: u64,
+    /// Bytes held by Quip in the same sample. A capped device cannot
+    /// authorize another worker unless its current charge is known.
+    pub held: Option<u64>,
     pub intercept: u64,
     pub per_sequence: u64,
     /// Full-pool KV bytes per token on this card, including any
@@ -286,6 +334,9 @@ pub enum MemoryBudget {
     Gpu(GpuMemory),
     /// Per-device measurements of one layer split, in CUDA order.
     Split(Vec<GpuMemory>),
+    /// Disjoint Linux workers in plan order. Each worker can use one
+    /// card or an ordered set of cards sharing a layer split.
+    Copies(Vec<Vec<GpuMemory>>),
 }
 
 #[derive(Clone, Debug)]
@@ -300,7 +351,10 @@ pub struct Evaluation {
     pub agent_sequences: u8,
     pub child_window: u64,
     pub free_mib: Option<u64>,
+    /// First memory domain. Mac aliases and a single Linux copy each
+    /// need only this ledger. Use `domains` with independent copies.
     pub admission: pool::Plan,
+    other_domains: Vec<pool::Plan>,
 }
 
 impl GpuMemory {
@@ -375,6 +429,7 @@ fn gpu(copy: &CopySpec, devices: &[GpuMemory]) -> Result<Evaluation, String> {
             .iter()
             .map(|gpu| gpu.free(shape, tokens) / MIB)
             .min(),
+        other_domains: Vec::new(),
         admission: pool::Plan::Llama {
             devices: pools,
             sequences: n as usize,
@@ -468,6 +523,7 @@ fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
         agent_sequences: agents,
         child_window: child,
         free_mib: None,
+        other_domains: Vec::new(),
         admission: pool::Plan::Mac {
             bytes: memory.budget - free + usable,
             copies: models,
@@ -480,6 +536,7 @@ pub fn evaluate(plan: &CapacityPlan, memory: &MemoryBudget) -> Result<Evaluation
     plan.check()?;
     let mut result = match memory {
         MemoryBudget::Mac(memory) => mac(plan, memory)?,
+        MemoryBudget::Copies(groups) => copies::evaluate_copies(plan, groups)?,
         MemoryBudget::Gpu(memory) if plan.copies.len() == 1 => {
             gpu(&plan.copies[0], std::slice::from_ref(memory))?
         }
@@ -497,8 +554,13 @@ pub fn evaluate(plan: &CapacityPlan, memory: &MemoryBudget) -> Result<Evaluation
         ));
     }
     if let Some(divisor) = plan.sub_agents {
-        result.child_window =
+        let requested =
             (result.largest_single / u64::from(divisor) / 1024 * 1024).max(MINIMUM_CONTEXT);
+        result.child_window = if matches!(memory, MemoryBudget::Copies(_)) {
+            requested.min(result.child_window)
+        } else {
+            requested
+        };
     }
     Ok(result)
 }

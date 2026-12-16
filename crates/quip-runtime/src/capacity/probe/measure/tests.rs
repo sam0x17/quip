@@ -397,6 +397,10 @@ fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool
 #[derive(Clone)]
 struct LinuxScript {
     split_warmup: Option<Answer>,
+    /// Allocation limits for the fake sampler's CUDA order.
+    limits_mib: Option<Vec<Option<u64>>>,
+    /// A GPU exclusion on the first load, or a reduction during recall.
+    change_after_recall: Option<bool>,
     replies: Vec<Answer>,
     idle_free_mib: u64,
     /// The worker's real VRAM as a share of the planning prediction.
@@ -530,6 +534,8 @@ impl Default for LinuxScript {
     fn default() -> Self {
         Self {
             split_warmup: None,
+            limits_mib: None,
+            change_after_recall: None,
             replies: Vec::new(),
             idle_free_mib: 24_066,
             truth_percent: 100,
@@ -695,6 +701,15 @@ struct Routers(Shared<LinuxWorld>);
 
 impl ProbeEngines for Routers {
     type Session = Router;
+
+    fn gpu_choice_current(&self) -> bool {
+        let world = lock(&self.0);
+        match world.script.change_after_recall {
+            None => true,
+            Some(false) => world.loads.is_empty(),
+            Some(true) => world.asks.is_empty(),
+        }
+    }
 
     async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
         let mut world = lock(&self.0);
@@ -959,6 +974,9 @@ fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
             split: script.split.map(|_| two_gpu_split()),
         },
     );
+    if let Some(limits) = script.limits_mib {
+        measurement = measurement.with_limits(limits);
+    }
     let cgroups = tempfile::tempdir().unwrap();
     let proc = cgroups.path().join(format!("proc/{}", std::process::id()));
     std::fs::create_dir_all(&proc).unwrap();
@@ -2301,6 +2319,81 @@ fn loads(world: &Shared<LinuxWorld>) -> Vec<(u64, bool)> {
 }
 
 #[tokio::test]
+async fn a_capped_probe_loads_the_smaller_ceiling_and_keeps_physical_readings() {
+    let context = 262_144;
+    for split in [false, true] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let script = if split {
+            let split = two_gpu_split();
+            let second = q3().predict_device(&split.layout, &split.devices[1].load, context);
+            LinuxScript {
+                limits_mib: Some(vec![None, Some(second.div_ceil(MIB) + 32)]),
+                ..two_gpus([1_000, 1_000])
+            }
+        } else {
+            LinuxScript {
+                idle_free_mib: 48_000,
+                limits_mib: Some(vec![Some(q3().predict(context).div_ceil(MIB) + 32)]),
+                ..LinuxScript::default()
+            }
+        };
+        let mut probe = linux_probe(script);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-capped", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        assert_eq!(loads(&probe.world), [(context, true)]);
+        assert_eq!(applied_receipt(&state, &target, 1).context_tokens, context);
+        let report = read_report(&state, "llama", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        assert!(report.decision.limited_by.contains("GPU memory limit"));
+        if split {
+            assert_eq!(report.devices[1].free_idle_mib, 24_210);
+        } else {
+            assert_eq!(report.conditions.gpu_free_bytes, Some(48_000 * MIB));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gpu_edit_during_a_probe_discards_the_trial_and_stops_its_router() {
+    for after_recall in [false, true] {
+        let (_root, state) = state();
+        let target = linux_target();
+        let mut probe = linux_probe(LinuxScript {
+            truth_percent: if after_recall { 100 } else { 90 },
+            change_after_recall: Some(after_recall),
+            ..LinuxScript::default()
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-changed", target),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        assert!(run.outcome.detail.unwrap().contains("GPU selection"));
+        assert_eq!(loads(&probe.world).len(), 1);
+        assert_eq!(lock(&probe.world).asks.len(), usize::from(after_recall));
+        assert!(lock(&probe.world).running.is_none());
+        assert!(
+            read_report(&state, "llama", "qwen4-abliterated")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320() {
     let (_root, state) = state();
     let target = linux_target();
@@ -2417,6 +2510,7 @@ async fn a_probe_records_the_receipt_it_applies_and_the_one_it_replaces() {
     target.profile.backend_revision =
         format!("{} {}", target.profile.backend_revision, set_token(&used));
     target.gpus = GpuFacts::Known(GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: Some(FIRST.into()),
         used: used.clone(),
@@ -3139,6 +3233,7 @@ fn split_speed_target() -> CapacityTarget {
     let artifact = candidate.model_artifact;
     target.profile.backend = candidate.backend.into();
     let gpus = GpuFacts::Known(GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: None,
         used: two_gpu_split()
@@ -5796,6 +5891,7 @@ async fn pinned_full_trial_calibrates_q8_only_with_the_original_host_reserve() {
     target.profile.weights = format!("{}@{}:Q3_K_M", artifact.repository, artifact.revision);
     let uuid = "GPU-00000000-0000-0000-0000-000000000001";
     let gpus = GpuSetFacts {
+        limits: None,
         listed: 1,
         legacy: Some(uuid.into()),
         used: vec![uuid.into()],

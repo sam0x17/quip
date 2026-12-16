@@ -7,7 +7,7 @@ use super::{
     },
     vram::{
         DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,
-        VramModel, available_vram, required_free_bytes,
+        VramModel, available_vram, free_for_limit, required_free_bytes,
     },
 };
 use crate::capacity::{QuantizationCandidate, grouped};
@@ -184,6 +184,7 @@ impl Evaluated<'_> {
 /// The GPUs of one plan and the memory each leaves a worker.
 struct Gpus<'a> {
     inputs: &'a QuantizationInputs,
+    limits_mib: &'a [Option<u64>],
     available: Vec<u64>,
 }
 
@@ -241,11 +242,15 @@ impl Gpus<'_> {
             let devices = inputs
                 .devices
                 .iter()
-                .map(|device| {
-                    Some(SplitDevice {
-                        uuid: device.uuid.clone(),
-                        memory_total_mib: device.memory_total_mib?,
-                    })
+                .zip(self.limits_mib)
+                .map(|(device, &limit)| {
+                    Some(
+                        SplitDevice {
+                            uuid: device.uuid.clone(),
+                            memory_total_mib: device.memory_total_mib?,
+                        }
+                        .with_limit(limit),
+                    )
                 })
                 .collect::<Option<Vec<_>>>()?;
             let plan = plan_split(
@@ -398,10 +403,27 @@ impl Gpus<'_> {
                 tier: id,
                 requirement: self.unsplit(tier.tier),
             },
-            None => NoTier::Busy {
-                tier: id,
-                requirement: requirement(tier.tier, model, self.single_free()),
-            },
+            None => {
+                let need = model.predict(MINIMUM_CONTEXT) + GPU_CREEP_BYTES;
+                if let Some(limit) = self.limits_mib.first().copied().flatten()
+                    && need > limit.saturating_mul(super::MIB)
+                {
+                    return NoTier::Unfit {
+                        tier: id,
+                        requirement: format!(
+                            "needs {} MiB within the GPU allocation for a {}-token context with {}. The limit is {} MiB",
+                            grouped(mib_ceil(need)),
+                            grouped(MINIMUM_CONTEXT),
+                            tier.tier.id,
+                            grouped(limit)
+                        ),
+                    };
+                }
+                NoTier::Busy {
+                    tier: id,
+                    requirement: requirement(tier.tier, model, self.single_free()),
+                }
+            }
             Some(split) => {
                 let (requirement, gpu, need) = self.split_requirement(tier.tier, model, split);
                 if split.plan.static_ceiling.is_some() {
@@ -455,6 +477,32 @@ impl Gpus<'_> {
         model: &VramModel,
         split: &Split,
     ) -> (String, String, u64) {
+        for ((share, device), &limit) in split
+            .plan
+            .devices
+            .iter()
+            .zip(&self.inputs.devices)
+            .zip(self.limits_mib)
+        {
+            let need =
+                model.predict_device(split.layout, &share.load, MINIMUM_CONTEXT) + GPU_CREEP_BYTES;
+            if let Some(limit) = limit
+                && need > limit.saturating_mul(super::MIB)
+            {
+                return (
+                    format!(
+                        "needs {} MiB within the allocation on {} for its share of a {}-token context with {}. The limit is {} MiB",
+                        grouped(mib_ceil(need)),
+                        device.label,
+                        grouped(MINIMUM_CONTEXT),
+                        tier.id,
+                        grouped(limit)
+                    ),
+                    device.label.clone(),
+                    need,
+                );
+            }
+        }
         let fits_sizes = split.plan.static_ceiling.is_some();
         let (device, need, have) = split
             .plan
@@ -549,14 +597,27 @@ fn layer_layout(tier: &QuantTier) -> Option<&'static LayerLayout> {
 /// whose split holds no 32,768-token context, or that has no layer layout,
 /// is not eligible.
 pub fn plan_quantization(ladder: &[QuantTier], inputs: &QuantizationInputs) -> QuantizationPlan {
+    plan_quantization_with_limits(ladder, inputs, &vec![None; inputs.devices.len()])
+}
+
+/// Use the same allocation ceilings for split placement and tier predictions
+/// as the router. Both input lists are in CUDA order.
+pub(crate) fn plan_quantization_with_limits(
+    ladder: &[QuantTier],
+    inputs: &QuantizationInputs,
+    limits_mib: &[Option<u64>],
+) -> QuantizationPlan {
+    assert_eq!(inputs.devices.len(), limits_mib.len());
     let mut tiers = ladder.to_vec();
     sort_ladder(&mut tiers);
     let gpus = Gpus {
         inputs,
+        limits_mib,
         available: inputs
             .devices
             .iter()
-            .map(|device| available_vram(device.free_bytes))
+            .zip(limits_mib)
+            .map(|(device, &limit)| available_vram(free_for_limit(device.free_bytes, limit)))
             .collect(),
     };
     let evaluated: Vec<Evaluated<'_>> = tiers.iter().map(|tier| gpus.evaluate(tier)).collect();

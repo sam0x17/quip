@@ -398,6 +398,15 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
         "capacity.gpus: the engine switches to GPU 1 (GPU-f3a81c52…) when it is next idle."
     );
 
+    super::super::run_with(paths.clone(), set("0:75%,1"), fake_host, fake_gpus)
+        .await
+        .unwrap();
+    let budgeted = store.load().unwrap();
+    assert_eq!(
+        budgeted.settings.capacity.gpus,
+        GpuChoice::budgets([(E97.to_owned(), 75), (F3A.to_owned(), 100)].into())
+    );
+
     super::super::run_with(paths.clone(), set("all"), fake_host, fake_gpus)
         .await
         .unwrap();
@@ -412,4 +421,47 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
         without_revision(&store.load().unwrap().toml),
         without_revision(&initial.toml)
     );
+}
+
+#[test]
+fn percentages_resolve_by_uuid_and_zero_excludes_a_card() {
+    let limits = prepared("1, GPU-e97ced9a:67%", two).unwrap();
+    assert_eq!(
+        limits.value,
+        Some(format!(r#"{{ "{E97}" = 67, "{F3A}" = 100 }}"#))
+    );
+    let engine = limits.engine.unwrap();
+    assert!(engine.label.contains("67% VRAM"));
+    let GpuFacts::Known(set) = engine.gpus else {
+        panic!("missing GPU facts");
+    };
+    let caps = set.limits.unwrap();
+    assert_eq!(caps.percent(E97), 67);
+    assert_eq!(caps.percent(F3A), 100);
+    assert_eq!(
+        prepared("0:0%,1:100", two).unwrap(),
+        prepared("1", two).unwrap()
+    );
+    assert!(prepared("0:0,1:0", two).is_err());
+    assert!(prepared("0:0, GPU-e97ced9a:77", two).is_err());
+    for invalid in ["0:", "0:101%", "0:1.5", "1:-1", "0:abc"] {
+        assert!(prepared(invalid, unread).is_err(), "{invalid}");
+    }
+    let offline = prepared(&format!("{F3A}:68"), || {
+        HostGpus::Read(Err("offline".into()))
+    })
+    .unwrap();
+    assert_eq!(offline.value, Some(format!(r#"{{ "{F3A}" = 68 }}"#)));
+    assert!(offline.engine.is_none());
+}
+
+#[test]
+fn tiny_limits_do_not_advertise_the_minimum_context() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    for limits in ["0:1%", "0:1%,1:1%"] {
+        let engine = prepared(limits, two).unwrap().engine.unwrap();
+        let note = engine_note(&paths, &llama(), &engine, &fake_host());
+        assert!(note.contains("Increase the VRAM budget"), "{note}");
+        assert!(!note.contains("32,768"));
+    }
 }

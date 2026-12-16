@@ -5,8 +5,8 @@ use crate::{
     engine::llama::{
         GpuList, engine_lease,
         fake_router::{
-            FakeGpu, FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, memory,
-            q3_layout, split_loads_in, split_memory, split_shares,
+            FakeGpu, FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, WORKER_MIB,
+            memory, q3_layout, split_loads_in, split_memory, split_shares,
         },
         gpu::{ComputeApp, DeviceState},
         placement::Expectation,
@@ -915,6 +915,121 @@ fn measured(compute: u64, free: u64, host_compute: u64) -> serde_json::Value {
              "compute": host_compute},
         ],
     })
+}
+
+#[tokio::test]
+async fn a_probe_rechecks_memory_held_by_the_router_before_starting_a_load() {
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    let (read, need) = harness.oracle.gpu.as_mut().unwrap();
+    let forecast = need.gpu_mib[0] - super::super::load::RESERVE_MIB;
+    let original = read.clone();
+    *read = Arc::new(move |pid| {
+        let mut state = original(pid)?;
+        state.devices[0].limit_mib = Some(forecast);
+        state.devices[0].owned.push(ComputeApp {
+            pid: 10,
+            name: None,
+            used_mib: Some(1),
+        });
+        Ok(state)
+    });
+    assert!(harness.oracle.ready_to_count().await.is_err());
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert!(harness.fake.with(|state| state.chats.is_empty()));
+}
+
+#[tokio::test]
+async fn the_probe_must_measure_the_worker_on_the_second_card_before_counting() {
+    for used in [Some(WORKER_MIB + 1), None, Some(0)] {
+        let mut harness = Harness::split_with(262_144, |gpus| {
+            gpus[1].limit_mib = Some(WORKER_MIB);
+            gpus[1].worker_mib = used;
+        })
+        .await;
+        assert!(harness.oracle.ready_to_count().await.is_err());
+        assert_eq!(harness.fake.load_requests(), 1);
+        assert_eq!(harness.fake.unload_requests(), 1);
+        assert_eq!(harness.fake.status(), "unloaded");
+        assert!(harness.fake.with(|state| state.chats.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn a_saved_exclusion_after_gpu_sampling_prevents_the_load() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut harness = Harness::new(FULL_RSS_KIB).await;
+    let selected = Arc::new(AtomicBool::new(true));
+    let gate = selected.clone();
+    harness.oracle.gpu_choice = Some(Arc::new(move || gate.load(Ordering::Acquire)));
+    let (read, _) = harness.oracle.gpu.as_mut().unwrap();
+    let original = read.clone();
+    *read = Arc::new(move |pid| {
+        let state = original(pid)?;
+        selected.store(false, Ordering::Release);
+        Ok(state)
+    });
+    assert!(
+        matches!(harness.oracle.ready_to_count().await,Err(OracleError::Backend(error)) if error==GPU_CHOICE_CHANGED)
+    );
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert!(harness.fake.with(|state| state.chats.is_empty()));
+}
+
+#[tokio::test]
+async fn reducing_an_unrestricted_probe_budget_fences_warmup_and_recall() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    for warmed in [false, true] {
+        let mut harness = Harness::new(FULL_RSS_KIB).await;
+        let percent = Arc::new(AtomicU8::new(100));
+        let gate = percent.clone();
+        harness.oracle.gpu_choice = Some(Arc::new(move || gate.load(Ordering::Acquire) == 100));
+        harness.oracle.ready_to_count().await.unwrap();
+        let prompt = harness.prompt(4_096).await;
+        if warmed {
+            harness.oracle.load(&prompt).await.unwrap();
+        }
+        percent.store(75, Ordering::Release);
+        assert!(harness.oracle.check_gpu_choice().is_err());
+        if warmed {
+            assert!(harness.oracle.ask(&prompt).await.is_err());
+        } else {
+            assert!(harness.oracle.load(&prompt).await.is_err());
+        }
+        assert_eq!(harness.fake.unload_requests(), 1);
+        assert_eq!(
+            harness.fake.with(|state| state.chats.len()),
+            usize::from(warmed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn capped_probe_checks_before_warmup_and_recall_and_releases_a_rejected_worker() {
+    for after_warmup in [false, true] {
+        let mut harness = Harness::new(FULL_RSS_KIB).await;
+        harness.fake.with(|state| {
+            state.gpu.limit_mib = Some(WORKER_MIB);
+            state.gpu.idle_free_mib = WORKER_MIB + super::super::load::RESERVE_MIB;
+        });
+        harness.oracle.ready_to_count().await.unwrap();
+        let prompt = harness.prompt(4_096).await;
+        if after_warmup {
+            harness.oracle.load(&prompt).await.unwrap();
+            harness
+                .fake
+                .with(|state| state.gpu.worker_mib = Some(WORKER_MIB + 1));
+            assert!(harness.oracle.ask(&prompt).await.is_err());
+        } else {
+            harness.fake.with(|state| state.gpu.non_compute_mib = 1);
+            assert!(harness.oracle.load(&prompt).await.is_err());
+        }
+        assert_eq!(harness.fake.unload_requests(), 1);
+        assert_eq!(harness.fake.status(), "unloaded");
+        assert_eq!(
+            harness.fake.with(|state| state.chats.len()),
+            usize::from(after_warmup)
+        );
+    }
 }
 
 #[tokio::test]

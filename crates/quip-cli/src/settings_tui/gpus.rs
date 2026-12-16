@@ -12,7 +12,6 @@ use quip_runtime::{
             choice::lowercase_uuid,
             gpu::{GpuDetails, GpuDevice},
         },
-        plan::probe_duration_on,
         utc_date,
     },
 };
@@ -34,6 +33,7 @@ pub(super) fn draft(settings: &Settings) -> Option<GpuDraft> {
             sorted.sort_unstable();
             GpuDraft::Listed(sorted)
         }
+        GpuChoice::Budgets(limits) => GpuDraft::Budgets(limits.clone()),
     })
 }
 
@@ -41,6 +41,7 @@ fn choice(edit: &GpuDraft) -> GpuChoice {
     match edit {
         GpuDraft::All => GpuChoice::All,
         GpuDraft::Listed(ids) => GpuChoice::listed(ids),
+        GpuDraft::Budgets(limits) => GpuChoice::budgets(limits.clone()),
     }
 }
 
@@ -124,10 +125,14 @@ fn rows(read: &DetectedGpus) -> Vec<GpuRow> {
     let row = |gpu: &GpuDevice, details: Option<&GpuDetails>, availability| {
         let index = details.and_then(|device| device.index);
         let label = HostFact::gpu_short_label(index, &gpu.uuid);
-        let mut description = format!("{label} · {}", gpu.name);
-        if let Some(memory) = gpu.memory_total_mib {
-            description.push_str(&format!(" · {} MiB", grouped(memory)));
-        }
+        // A selected device may already reflect a saved limit. Sliders start
+        // from the physical inventory so editing a limit never reapplies it.
+        let memory_total_mib = read
+            .devices
+            .iter()
+            .find(|device| device.uuid.eq_ignore_ascii_case(&gpu.uuid))
+            .and_then(|device| device.memory_total_mib);
+        let mut description = gpu.name.clone();
         if index.is_some() {
             description.push_str(&format!(" · {}", HostFact::short_gpu_uuid(&gpu.uuid)));
         }
@@ -137,6 +142,7 @@ fn rows(read: &DetectedGpus) -> Vec<GpuRow> {
                 uuid: lowercase_uuid(&gpu.uuid),
                 label,
                 description,
+                memory_total_mib,
                 availability,
             },
         )
@@ -165,6 +171,7 @@ fn rows(read: &DetectedGpus) -> Vec<GpuRow> {
             uuid: uuid.clone(),
             label: HostFact::short_gpu_uuid(uuid),
             description: String::new(),
+            memory_total_mib: None,
             availability: GpuAvailability::Missing,
         }))
         .collect()
@@ -230,7 +237,7 @@ fn view(
         });
     let hardware_probe = match resolve(&paths, &settings, &host, read.facts()) {
         None => "no usable GPU choice".into(),
-        Some(limit) => match limit.measured {
+        Some((limit, _)) => match limit.measured {
             Some(measured) => format!(
                 "measured {}, {} tokens",
                 utc_date(measured.at_ms),
@@ -264,14 +271,15 @@ fn view(
             if selection.launched().is_empty() {
                 return GpuCapacity {
                     note: "Select a GPU this host can use.".into(),
-                    confirmation: None,
                 };
             }
-            let limit = resolve(&paths, &desired, &host, GpuSetFacts::of(&selection));
-            estimate(
-                limit,
-                &probe_duration_on("llama.cpp", selection.launched().len()),
-            )
+            let limit = resolve(
+                &paths,
+                &desired,
+                &host,
+                GpuSetFacts::for_choice(&selection, &desired.capacity.gpus),
+            );
+            estimate(limit)
         }),
     }
 }
@@ -283,26 +291,23 @@ fn resolve(
     settings: &Settings,
     host: &HostFacts,
     set: GpuSetFacts,
-) -> Option<ContextCapacity> {
+) -> Option<(ContextCapacity, bool)> {
     if set.used.is_empty() {
         return None;
     }
-    let target =
-        CapacityTarget::for_installation_on(settings, &paths.config, host, &GpuFacts::Known(set))?;
-    Some(
-        target
-            .resolve_earlier(&paths.state, &host.fingerprint_facts())
-            .1,
-    )
+    let preview =
+        CapacityTarget::gpu_preview(settings, &paths.config, host, &GpuFacts::Known(set))?;
+    let capacity = preview
+        .target
+        .resolve_earlier(&paths.state, &host.fingerprint_facts())
+        .1;
+    Some((capacity, preview.insufficient_budget))
 }
 
-fn estimate(limit: Option<ContextCapacity>, duration: &str) -> GpuCapacity {
-    let Some(limit) = limit else {
+fn estimate(limit: Option<(ContextCapacity, bool)>) -> GpuCapacity {
+    let Some((limit, insufficient)) = limit else {
         return GpuCapacity {
             note: "No capacity estimate for this model.".into(),
-            confirmation: Some(format!(
-                "This GPU choice has no capacity estimate. Measuring it takes {duration}."
-            )),
         };
     };
     if let Some(measured) = limit.measured {
@@ -317,9 +322,11 @@ fn estimate(limit: Option<ContextCapacity>, duration: &str) -> GpuCapacity {
                 grouped(limit.limit)
             ));
         }
+        return GpuCapacity { note };
+    }
+    if insufficient {
         return GpuCapacity {
-            note,
-            confirmation: None,
+            note: "The model is unlikely to fit. Increase the VRAM budget or add a GPU.".into(),
         };
     }
     let mut provisional = format!("{} tokens", grouped(limit.limit));
@@ -332,9 +339,6 @@ fn estimate(limit: Option<ContextCapacity>, duration: &str) -> GpuCapacity {
     }
     GpuCapacity {
         note: format!("Quip estimates {provisional} for this choice."),
-        confirmation: Some(format!(
-            "Quip estimates {provisional} for this choice. An optional measurement takes {duration}."
-        )),
     }
 }
 

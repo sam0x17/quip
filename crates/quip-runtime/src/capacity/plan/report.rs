@@ -4,8 +4,9 @@
 use super::{
     DeviceFree, FallbackHost, GpuHolding, InstanceCost, MacInstanceInputs, PIPELINE_MODE,
     PipelineMode, ProjectorPlacement, QuantizationInputs, conservative_fallback, instance_context,
-    mib_floor, plan_linux_instances, plan_mac_instances, plan_quantization,
-    vram::{OverheadEstimate, available_vram},
+    mib_floor, plan_linux_instances, plan_mac_instances,
+    quantization::plan_quantization_with_limits,
+    vram::{OverheadEstimate, available_vram, free_for_limit},
 };
 use crate::{
     capacity::{
@@ -242,7 +243,7 @@ impl PlanGpus {
     /// `choice` with each chosen GPU named by its `nvidia-smi` index where
     /// `detected` lists it.
     fn of(choice: &GpuChoice, detected: Option<&DetectedGpus>) -> Self {
-        let GpuChoice::Listed(uuids) = choice else {
+        let Some(uuids) = choice.chosen() else {
             return Self::All;
         };
         Self::Chosen(
@@ -255,7 +256,11 @@ impl PlanGpus {
                         .flatten()
                         .find(|row| row.uuid.eq_ignore_ascii_case(uuid))
                         .and_then(|row| row.index);
-                    HostFact::gpu_label(index, uuid)
+                    let label = HostFact::gpu_label(index, uuid);
+                    match choice.percent(uuid) {
+                        100 => label,
+                        percent => format!("{label} up to {percent}%"),
+                    }
                 })
                 .collect(),
         )
@@ -1285,9 +1290,32 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         })
         .collect::<Option<Vec<_>>>()
         .filter(|devices| !devices.is_empty());
-    let plan_free_bytes = devices
-        .as_ref()
-        .map(|devices| devices.iter().map(|device| device.free_bytes).sum::<u64>());
+    let limits_mib: Vec<_> = used
+        .iter()
+        .map(|gpu| {
+            context
+                .settings
+                .capacity
+                .gpus
+                .limit_mib(&gpu.device.uuid, gpu.device.memory_total_mib)
+        })
+        .collect();
+    let plan_free_bytes = devices.as_ref().map(|devices| {
+        devices
+            .iter()
+            .zip(&limits_mib)
+            .map(|(device, &limit)| free_for_limit(device.free_bytes, limit))
+            .sum::<u64>()
+    });
+    for (gpu, &limit) in used.iter().zip(&limits_mib) {
+        if let Some(limit) = limit {
+            notes.push(format!(
+                "The Quip allocation on {} is limited to {} MiB.",
+                gpu.label(),
+                grouped(limit)
+            ));
+        }
+    }
 
     // The model's own limit, never the pin, which a split's counts would
     // follow.
@@ -1308,7 +1336,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     };
     match (devices, overhead) {
         (Some(devices), Some(overhead)) => {
-            let plan = plan_quantization(
+            let plan = plan_quantization_with_limits(
                 linux_ladder(entry),
                 &QuantizationInputs {
                     devices: devices.clone(),
@@ -1317,6 +1345,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                     overhead,
                     pipeline: PIPELINE_MODE,
                 },
+                &limits_mib,
             );
             prediction.quantizations = plan.candidates;
             prediction.estimate = Some(overhead.source.into());

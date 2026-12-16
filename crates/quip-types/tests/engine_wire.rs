@@ -53,6 +53,7 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        gpu_budgets: Vec::new(),
         assignments: Vec::new(),
         gpu_wait: Some(message.into()),
         probe: None,
@@ -83,7 +84,7 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
     }))
     .unwrap();
     assert_eq!(older, idle);
-    for field in ["gpus", "next_gpus", "gpu_switch_error"] {
+    for field in ["gpus", "next_gpus", "gpu_switch_error", "gpu_budgets"] {
         assert!(value.get(field).is_none());
     }
     let changing = EngineStatus {

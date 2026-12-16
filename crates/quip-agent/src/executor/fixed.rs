@@ -110,6 +110,9 @@ impl FixedPrompt {
                 cache.insert(self.key.clone(), self.configured, count.input_tokens);
                 Some(count.input_tokens)
             }
+            // A redirected request did not reach the tokenizer. Let the
+            // replacement assignment measure the system prompt normally.
+            Err(error) if error.kind == quip_models::ErrorKind::Cancelled => None,
             Err(_) => {
                 cache.insert_failure(self.key.clone(), Instant::now());
                 None

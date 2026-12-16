@@ -153,3 +153,244 @@ async fn pressure_recovery_requires_a_new_gpu_and_slot_check_on_the_same_worker(
     assert_eq!(harness.fake.unload_requests(), 0);
     assert!(routes.is_idle());
 }
+
+// Drop permission during a successful GPU reading, after the check that
+// preceded it. This catches a missing check just before the load or send.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn revocable(mut gate: LlamaGate) -> (Arc<LlamaGate>, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let revoke = Arc::new(AtomicBool::new(false));
+    let gpu = &mut gate.loader.offload.as_mut().unwrap().gpu;
+    let read = gpu.clone();
+    let trigger = revoke.clone();
+    let approved = Arc::new(AtomicBool::new(true));
+    let permission = approved.clone();
+    *gpu = Arc::new(move |router| {
+        let result = read(router)?;
+        if trigger.load(Ordering::Acquire) {
+            permission.store(false, Ordering::Release);
+        }
+        Ok(result)
+    });
+    let gate = Arc::new(gate);
+    let worker = FixedPool::new(&gate).unwrap();
+    let failed = Arc::new(AtomicBool::new(false));
+    worker.recover_on_failure(failed.clone());
+    worker.require_approval(move || approved.load(Ordering::Acquire));
+    (gate, revoke, failed)
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn revoking_a_cold_pair_during_gpu_admission_sends_no_load() {
+    let harness = staged().await;
+    let (gate, revoke, failed) = revocable(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let request = route(&routes).await;
+    let admission = request.gate.as_ref().unwrap();
+    let _lease = admission.acquire().unwrap();
+    let mut dispatch = admission.check_dispatch();
+    harness.fake.with(|s| s.gpu.foreign = python(600));
+    tokio::select! {
+        result = &mut dispatch => panic!("expected a GPU wait, got {result:?}"),
+        () = harness.clock.slept(1) => {}
+    }
+    assert!(!failed.load(Ordering::Acquire));
+    harness.fake.with(|s| s.gpu.foreign.clear());
+    revoke.store(true, Ordering::Release);
+    harness.clock.advance(timing().gpu_poll);
+    assert!(
+        timeout(Duration::from_secs(3), dispatch)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(failed.load(Ordering::Acquire));
+    assert!(admission.reassign_before_send().is_some());
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn a_failed_worker_frees_unsent_work_without_interrupting_a_live_answer() {
+    check_live_answer(false).await;
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn a_revoked_worker_frees_unsent_work_without_interrupting_a_live_answer() {
+    check_live_answer(true).await;
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+async fn check_live_answer(revoke: bool) {
+    let harness = loaded().await;
+    let (gate, trigger, failed) = revocable(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let a = route(&routes).await;
+    let held = admit(&a).await;
+    pool(&a).begin(128, 64).unwrap();
+    let mut stream = a.provider.stream(chat(A)).await.unwrap();
+    let prior = FixedSlots::bind(gate.clone()).await.unwrap();
+    let b = route(&routes).await;
+    let other = admit(&b).await;
+    pool(&b).begin(128, 64).unwrap();
+    let c = route(&routes).await;
+    let waiting = c.gate.as_ref().unwrap();
+    let queued = waiting.acquire().unwrap();
+    let mut wait = waiting.check_dispatch();
+    tokio::select! {
+        result=&mut wait=>panic!("expected a queue, got {result:?}"),
+        ()=eventually("waiting for the second slot",||prior.ledger().activity().queued==1)=>{}
+    }
+    if revoke {
+        trigger.store(true, Ordering::Release);
+    } else {
+        harness
+            .fake
+            .with(|s| s.properties["total_slots"] = json!(1));
+    }
+    assert!(b.provider.stream(chat(B)).await.is_err());
+    assert!(failed.load(Ordering::Acquire));
+    assert!(
+        timeout(Duration::from_secs(3), wait)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(waiting.reassign_before_send().is_some());
+    assert!(b.gate.as_ref().unwrap().reassign_refused().is_some());
+    assert!(b.gate.as_ref().unwrap().reassign_refused().is_none());
+    assert!(a.gate.as_ref().unwrap().reassign_refused().is_none());
+    drop((other, queued, b, c));
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    assert!(!prior.ledger().admission_status().0);
+    while stream.next_event().await.unwrap().is_some() {}
+    assert!(stream.into_result().unwrap().text.contains("123456789"));
+    pool(&a).end(None);
+    drop((held, a));
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+    assert!(prior.ledger().drains().is_empty());
+    assert_eq!(harness.fake.with(|s| s.chat_markers.clone()), ["123456789"]);
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn persistent_idle_shortage_retires_the_pair_before_the_only_send() {
+    for prepared in [false, true] {
+        let harness = loaded().await;
+        let (gate, _, failed) = revocable(harness.gate);
+        let routes = controller(&gate, &harness.fake);
+        let next = route(&routes).await;
+        let admission = next.gate.as_ref().unwrap();
+        let lease = if prepared {
+            let lease = admit(&next).await;
+            pool(&next).begin(128, 64).unwrap();
+            lease
+        } else {
+            admission.acquire().unwrap()
+        };
+        harness.fake.with(|s| {
+            let gpu = &mut s.more_gpus[0];
+            gpu.worker_mib = Some(gpu.idle_free_mib - 1_087);
+        });
+        let mut waiting = Box::pin(async {
+            if prepared {
+                next.provider
+                    .complete(chat(B))
+                    .await
+                    .unwrap_err()
+                    .to_string()
+            } else {
+                admission.check_dispatch().await.unwrap_err()
+            }
+        });
+        for tick in 1..LOW_RESERVE_READINGS {
+            tokio::select! {
+                error = &mut waiting => panic!("premature refusal: {error}"),
+                () = harness.clock.slept(usize::from(tick)) => {}
+            }
+            assert!(!failed.load(Ordering::Acquire));
+            assert!(gate.loader.wait_status().unwrap().contains("1,087 MiB"));
+            harness.clock.advance(timing().gpu_poll);
+        }
+        let error = timeout(Duration::from_secs(5), waiting).await.unwrap();
+        assert!(error.contains("1,087 MiB"), "{error}");
+        assert!(failed.load(Ordering::Acquire));
+        assert!(gate.loader.wait_status().is_none());
+        assert_eq!(admission.reassign_before_send().is_some(), !prepared);
+        assert_eq!(admission.reassign_refused().is_some(), prepared);
+        assert!(admission.reassign_refused().is_none());
+        assert!(harness.fake.with(|s| s.chats.is_empty()));
+        drop((lease, next));
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        assert_eq!(harness.fake.unload_requests(), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn recovery_needs_a_fresh_short_reading_on_an_idle_pair() {
+    use std::sync::atomic::AtomicUsize;
+
+    for busy in [false, true] {
+        let mut harness = loaded().await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let gpu = &mut harness.gate.loader.offload.as_mut().unwrap().gpu;
+        let read = gpu.clone();
+        *gpu = Arc::new(move |router| {
+            let mut reading = read(router)?;
+            let index = counter.fetch_add(1, Ordering::Relaxed);
+            if index < usize::from(LOW_RESERVE_READINGS) {
+                reading.devices[1].free_mib = 1_087;
+            }
+            Ok(reading)
+        });
+        let (gate, _, failed) = revocable(harness.gate);
+        let routes = controller(&gate, &harness.fake);
+        let next = route(&routes).await;
+        let admission = next.gate.as_ref().unwrap();
+        let lease = admission.acquire().unwrap();
+        if busy {
+            harness.fake.with(|s| {
+                s.processing = 1;
+                s.slots[0]["is_processing"] = json!(true);
+                s.slots[0]["id_task"] = json!(44);
+            });
+        }
+        let mut wait = admission.check_dispatch();
+        for tick in 1..LOW_RESERVE_READINGS {
+            tokio::select! {
+                result = &mut wait => panic!("premature admission: {result:?}"),
+                () = harness.clock.slept(usize::from(tick)) => {}
+            }
+            harness.clock.advance(timing().gpu_poll);
+        }
+        assert!(
+            timeout(Duration::from_secs(5), wait)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            usize::from(LOW_RESERVE_READINGS) + usize::from(!busy)
+        );
+        assert!(!failed.load(Ordering::Acquire));
+        assert!(admission.reassign_before_send().is_none());
+        drop((lease, next));
+        harness.fake.with(|s| {
+            s.processing = 0;
+            s.slots = idle();
+        });
+        let fresh = route(&routes).await;
+        let _held = admit(&fresh).await;
+        pool(&fresh).begin(128, 64).unwrap();
+        fresh.provider.complete(chat(C)).await.unwrap();
+        pool(&fresh).end(None);
+        assert_eq!(harness.fake.with(|s| s.chat_markers.clone()), ["222222222"]);
+        assert_eq!(harness.fake.load_requests(), 1);
+        assert_eq!(harness.fake.unload_requests(), 0);
+    }
+}

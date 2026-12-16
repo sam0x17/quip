@@ -41,6 +41,10 @@ impl ManagedLlamaPlan {
         plan.managed.model = entry.id.into();
         plan.settings.execution = ExecutionSettings::ManagedLlamaCpp(plan.managed.clone());
         plan.catalog = entry;
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        {
+            plan.reviewed_pair = None;
+        }
         let lease = plan.lease_store().ok()?;
         let weights = plan.verified_weights().ok()?;
         plan.tier = weights.tier;

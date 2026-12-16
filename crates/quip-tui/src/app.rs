@@ -1548,6 +1548,11 @@ impl App {
         {
             let effect = match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => modal.click_at(mouse.column, mouse.row),
+                MouseEventKind::Drag(MouseButton::Left) => return modal.drag_gpu(mouse.column),
+                MouseEventKind::Up(MouseButton::Left) => {
+                    modal.release_gpu();
+                    return false;
+                }
                 MouseEventKind::ScrollUp => modal.wheel(false),
                 MouseEventKind::ScrollDown => modal.wheel(true),
                 _ => return false,

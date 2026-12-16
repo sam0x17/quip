@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+pub mod workers;
+
 const MAX_SEQUENCES: usize = 16;
 const MAX_BACKFILL: Duration = Duration::from_secs(30);
 pub(super) const ORPHAN_AFTER: Duration = Duration::from_secs(10);
@@ -119,6 +121,7 @@ impl Activity {
 /// after a slot has been reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Drain {
+    generation: u64,
     ticket: u64,
     pub copy: usize,
     pub slot: usize,
@@ -214,6 +217,7 @@ struct PairPressure {
 }
 
 struct State {
+    generation: u64,
     plan: Plan,
     copies: Vec<CopyState>,
     next: u64,
@@ -222,6 +226,8 @@ struct State {
     /// grants in this generation. The per-chat window never shrinks.
     row_cap: Option<usize>,
     pair_pressure: Option<PairPressure>,
+    /// A cross-worker queue waits for a slot on any eligible ledger.
+    group: Option<std::sync::Weak<tokio::sync::Notify>>,
     waiting: BTreeMap<u64, Waiting>,
     rows: BTreeMap<u64, Row>,
 }
@@ -297,6 +303,7 @@ impl Plan {
 impl State {
     fn close(&mut self) {
         self.accepting = false;
+        self.wake_group();
         for (_, waiter) in std::mem::take(&mut self.waiting) {
             let _ = waiter.ready.send(Err(Refusal::Draining));
         }
@@ -495,32 +502,43 @@ impl State {
     fn grant(&mut self, now: Instant) {
         while let Some((ticket, slot)) = self.next_grant(now) {
             let wait = self.waiting.remove(&ticket).expect("selected waiter");
-            let index = wait.order.request.copy;
-            let growth = !self.rows.is_empty();
-            if wait.ready.send(Ok(slot)).is_err() {
-                continue;
+            if wait.ready.send(Ok(slot)).is_ok() {
+                self.reserve(wait.order, slot);
             }
-            if self.row_cap == Some(1)
-                && let Some(recovery) = &mut self.pair_pressure
-            {
-                recovery.solo = Some(ticket);
-            }
-            for row in self.rows.values_mut() {
-                row.growth |= row.order.request.copy == index;
-            }
-            self.rows.insert(
-                ticket,
-                Row {
-                    order: wait.order,
-                    slot,
-                    phase: Phase::Reserved,
-                    overlap: false,
-                    count_overlap: None,
-                    prepared: std::sync::Weak::new(),
-                    growth,
-                },
-            );
         }
+        self.wake_group();
+    }
+
+    fn wake_group(&self) {
+        if let Some(group) = self.group.as_ref().and_then(std::sync::Weak::upgrade) {
+            group.notify_waiters();
+        }
+    }
+
+    fn reserve(&mut self, order: Order, slot: usize) {
+        let ticket = order.ticket;
+        let index = order.request.copy;
+        let growth = !self.rows.is_empty();
+        if self.row_cap == Some(1)
+            && let Some(recovery) = &mut self.pair_pressure
+        {
+            recovery.solo = Some(ticket);
+        }
+        for row in self.rows.values_mut() {
+            row.growth |= row.order.request.copy == index;
+        }
+        self.rows.insert(
+            ticket,
+            Row {
+                order,
+                slot,
+                phase: Phase::Reserved,
+                overlap: false,
+                count_overlap: None,
+                prepared: std::sync::Weak::new(),
+                growth,
+            },
+        );
     }
 
     fn enqueue(&mut self, order: Order) -> oneshot::Receiver<Result<usize, Refusal>> {
@@ -573,13 +591,23 @@ impl Ledger {
 
     pub fn new(plan: Plan) -> Result<Self, Refusal> {
         let copies = plan.validate()?;
+        // Tickets are local to each worker. Fence idle replies even if
+        // the old worker has been replaced or its slot number reused.
+        static NEXT: Mutex<u64> = Mutex::new(0);
+        let generation = {
+            let mut next = NEXT.lock().unwrap_or_else(|err| err.into_inner());
+            *next = next.checked_add(1).ok_or(Refusal::InvalidPlan)?;
+            *next
+        };
         Ok(Self(Arc::new(Mutex::new(State {
+            generation,
             plan,
             copies,
             next: 0,
             accepting: true,
             row_cap: None,
             pair_pressure: None,
+            group: None,
             waiting: BTreeMap::new(),
             rows: BTreeMap::new(),
         }))))
@@ -640,6 +668,14 @@ impl Ledger {
             }
         }
         activity
+    }
+
+    /// A structural verification failure prevents any further sends.
+    /// Publish the redirect bit before waking the first refused waiter.
+    pub(crate) fn retire_fixed(&self, retiring: &AtomicBool) {
+        let mut state = self.lock();
+        retiring.store(true, Ordering::Release);
+        state.close();
     }
 
     /// First stop admission, then let accepted streams finish. Waiting
@@ -717,6 +753,7 @@ impl Ledger {
             .iter()
             .filter_map(|(&ticket, row)| {
                 matches!(row.phase, Phase::Draining(_) | Phase::Orphaned).then_some(Drain {
+                    generation: state.generation,
                     ticket,
                     copy: row.order.request.copy,
                     slot: row.slot,
@@ -729,7 +766,9 @@ impl Ledger {
     /// The backend is idle, but a stopped stream can still be storing.
     /// Its measured writer delay is independent of the orphan timeout.
     pub(crate) fn drain_writing(&self, drain: Drain) {
-        if let Some(row) = self.lock().rows.get_mut(&drain.ticket)
+        let mut state = self.lock();
+        if state.generation == drain.generation
+            && let Some(row) = state.rows.get_mut(&drain.ticket)
             && row.slot == drain.slot
             && row.order.request.copy == drain.copy
             && matches!(row.phase, Phase::Draining(_) | Phase::Orphaned)
@@ -740,14 +779,16 @@ impl Ledger {
 
     pub fn confirm_idle(&self, drain: Drain) {
         let mut state = self.lock();
-        if state.rows.get(&drain.ticket).is_some_and(|row| {
-            row.slot == drain.slot
-                && row.order.request.copy == drain.copy
-                && matches!(
-                    row.phase,
-                    Phase::Draining(_) | Phase::Orphaned | Phase::Writing
-                )
-        }) {
+        if state.generation == drain.generation
+            && state.rows.get(&drain.ticket).is_some_and(|row| {
+                row.slot == drain.slot
+                    && row.order.request.copy == drain.copy
+                    && matches!(
+                        row.phase,
+                        Phase::Draining(_) | Phase::Orphaned | Phase::Writing
+                    )
+            })
+        {
             state.rows.remove(&drain.ticket);
             state.grant(Instant::now());
         }
@@ -776,6 +817,14 @@ impl Ledger {
     ) -> Result<Reservation, Refusal> {
         let (order, receive, summary) = {
             let mut state = self.lock();
+            if state
+                .group
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some()
+            {
+                return Err(Refusal::Draining);
+            }
             state.validate(request)?;
             let now = Instant::now();
             state.expire(now);
@@ -914,7 +963,15 @@ impl Reservation {
         let ticket = self.order.ticket;
         let receive = {
             let mut state = self.ledger.lock();
-            self.order.request.tokens = tokens;
+            if state.group.is_some() {
+                // A group reserves a complete fixed window. Never grow
+                // past that allowance or jump the shared queue locally.
+                if tokens == 0 || tokens > self.order.request.tokens {
+                    return Err(Refusal::ContextOverflow);
+                }
+            } else {
+                self.order.request.tokens = tokens;
+            }
             state.validate(self.order.request)?;
             let row = state.rows.get_mut(&ticket).expect("held reservation");
             assert!(matches!(row.phase, Phase::Reserved));
@@ -941,6 +998,14 @@ impl Reservation {
         let receive = {
             let mut state = self.ledger.lock();
             let ticket = self.order.ticket;
+            if state.group.is_some() {
+                // The backend has replied. Release this slot before the
+                // caller retries through the cross-worker scheduler.
+                state.rows.remove(&ticket);
+                state.copies[self.order.request.copy].slots[self.slot] = Cache::default();
+                state.grant(Instant::now());
+                return Err(Refusal::Draining);
+            }
             self.order.request.exclusive |= exclusive;
             state.validate(self.order.request)?;
             let row = state.rows.remove(&ticket).expect("held reservation");
@@ -981,7 +1046,7 @@ impl Reservation {
         overlap
     }
 
-    /// Bind one completion after counting on a checked multi-slot worker.
+    /// Bind one completion after counting on a checked fixed worker.
     /// The route holds the reservation across all summary chunks and the
     /// generation. Dropping this handle before dispatch leaves no drain.
     pub fn prepare_fixed(&mut self, prompt: u64, output: u64) -> Result<LlamaSlot, ModelError> {
@@ -993,9 +1058,9 @@ impl Reservation {
             Plan::Llama {
                 layout: Layout::Fixed,
                 host_cache: false,
-                sequences: 2..,
+                sequences,
                 ..
-            }
+            } if sequences >= 2 || state.group.as_ref().and_then(std::sync::Weak::upgrade).is_some()
         ) {
             return Err(ModelError::new(
                 ErrorKind::InvalidRequest,
@@ -1153,6 +1218,7 @@ impl Reservation {
     /// request reuses the slot. Drop moves the request into Draining.
     pub(crate) fn abandon(self) -> Drain {
         Drain {
+            generation: self.ledger.lock().generation,
             ticket: self.order.ticket,
             copy: self.order.request.copy,
             slot: self.slot,
@@ -1218,7 +1284,7 @@ impl Drop for Reservation {
         let ticket = self.order.ticket;
         state.waiting.remove(&ticket);
         let copy = self.order.request.copy;
-        let single = state.copies[copy].slots.len() == 1;
+        let single = state.copies[copy].slots.len() == 1 && state.group.is_none();
         let now = Instant::now();
         if let Some(row) = state.rows.get_mut(&ticket) {
             match row.phase {

@@ -185,15 +185,26 @@ impl Calibration {
         spec: &RecallSpec,
         mode: RecallMode,
     ) -> Result<Self, OracleError> {
+        Self::measure_checked(provider, spec, mode, || Ok(())).await
+    }
+
+    pub(super) async fn measure_checked(
+        provider: &OpenAiProvider,
+        spec: &RecallSpec,
+        mode: RecallMode,
+        check: impl Fn() -> Result<(), OracleError>,
+    ) -> Result<Self, OracleError> {
         // The markers only need the right shape to cost what real ones do.
         let markers = Markers::from_codes(
             ["0000-0000", "1111-1111", "2222-2222", "3333-3333"].map(String::from),
         )
         .expect("fixed calibration markers are valid");
         let empty = Composed::new(provider, spec, &markers, 0, mode);
+        check()?;
         let overhead_tokens = count(provider, &empty.request, mode).await?;
         let sample_chars = (CALIBRATION_SAMPLE_TOKENS as f64 * INITIAL_CHARS_PER_TOKEN) as usize;
         let sample = Composed::new(provider, spec, &markers, sample_chars, mode);
+        check()?;
         let counted = count(provider, &sample.request, mode).await?;
         if counted <= overhead_tokens {
             return Err(OracleError::Backend(
@@ -256,6 +267,20 @@ impl RecallPrompt {
         markers: Markers,
         target_tokens: u64,
     ) -> Result<Self, OracleError> {
+        Self::build_checked(provider, spec, calibration, markers, target_tokens, || {
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn build_checked(
+        provider: &OpenAiProvider,
+        spec: &RecallSpec,
+        calibration: &Calibration,
+        markers: Markers,
+        target_tokens: u64,
+        check: impl Fn() -> Result<(), OracleError>,
+    ) -> Result<Self, OracleError> {
         let lowest = target_tokens.saturating_sub(SIZING_WINDOW_TOKENS);
         let aim = target_tokens.saturating_sub(SIZING_WINDOW_TOKENS / 2);
         let too_small = |counted| OracleError::Sizing {
@@ -272,6 +297,7 @@ impl RecallPrompt {
         let mut previous = calibration.sample;
         for counts in 1..=MAX_SIZING_COUNTS {
             let composed = Composed::new(provider, spec, &markers, chars, calibration.mode);
+            check()?;
             counted = count(provider, &composed.request, calibration.mode).await?;
             if (lowest..=target_tokens).contains(&counted) {
                 return Ok(Self {

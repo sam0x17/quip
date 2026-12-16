@@ -140,6 +140,17 @@ pub struct SplitDevice {
 }
 
 impl SplitDevice {
+    /// Keep physical headroom independent of a Quip allocation limit.
+    /// The cost model subtracts driver and reserve bytes from the total.
+    /// Neither belongs to Quip's allocation. Keep creep inside the cap.
+    pub(crate) fn with_limit(mut self, limit_mib: Option<u64>) -> Self {
+        if let Some(limit) = limit_mib {
+            let outside = (SPLIT_DRIVER_ALLOWANCE_BYTES + GPU_RESERVE_BYTES) / MIB;
+            self.memory_total_mib = self.memory_total_mib.min(limit.saturating_add(outside));
+        }
+        self
+    }
+
     /// `U`: the memory a split may plan on the GPU, its total less the
     /// driver allowance, the reserve and the creep allowance.
     pub fn usable_bytes(&self) -> u64 {

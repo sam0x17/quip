@@ -155,10 +155,12 @@ impl<O: Oracle + Send> RecallSession<O> {
         } else {
             &self.spec
         };
+        let check = || self.oracle.check_gpu_choice();
         let calibration = match (mode, self.calibration) {
             (RecallMode::Benchmark, Some(calibration)) => calibration,
             _ => {
-                let measured = Calibration::measure_for(self.oracle.provider(), spec, mode).await?;
+                let measured =
+                    Calibration::measure_checked(self.oracle.provider(), spec, mode, check).await?;
                 if mode == RecallMode::Benchmark {
                     self.calibration = Some(measured);
                 }
@@ -172,9 +174,15 @@ impl<O: Oracle + Send> RecallSession<O> {
         };
         let markers = Markers::random()
             .map_err(|error| OracleError::Backend(format!("could not draw markers: {error}")))?;
-        let mut prompt =
-            RecallPrompt::build(self.oracle.provider(), spec, &calibration, markers, target)
-                .await?;
+        let mut prompt = RecallPrompt::build_checked(
+            self.oracle.provider(),
+            spec,
+            &calibration,
+            markers,
+            target,
+            check,
+        )
+        .await?;
         prompt.observer = self.observer.take();
         Ok(prompt)
     }
@@ -182,7 +190,7 @@ impl<O: Oracle + Send> RecallSession<O> {
 
 impl<O> ProbeSession for RecallSession<O>
 where
-    O: Oracle + Send,
+    O: Oracle + Send + Sync,
     O::Load: Into<Loaded>,
 {
     fn observe_prompt(&mut self, observer: Option<super::PromptObserver>) {
@@ -238,6 +246,11 @@ pub struct StartedEngine<S> {
 /// Starts and stops a run's probe engines, one at a time.
 pub trait ProbeEngines: Send {
     type Session: ProbeSession;
+
+    /// Invalidate measurements when their captured device assignment changes.
+    fn gpu_choice_current(&self) -> bool {
+        true
+    }
 
     fn start(
         &mut self,

@@ -372,9 +372,7 @@ impl EngineController {
                     && let Some((profile, limit)) = engine.profiles.get(next.installed().0.id)
                 {
                     if let Some(launched) = engine.launched_on.as_mut() {
-                        launched.profile.clone_from(profile);
-                        launched.limit = Some(*limit);
-                        launched.probe_receipt = None;
+                        launched.replace_primary(profile, *limit);
                     }
                     managed.routes.gpus.replace_primary(profile, *limit);
                 }

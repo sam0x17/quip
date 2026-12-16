@@ -200,6 +200,13 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    /// Capture the exact section before any companion is appended.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn primary_text(&self) -> String {
+        debug_assert_eq!(self.links.len(), 2);
+        self.text.clone()
+    }
+
     pub(super) fn new(
         first: &LlamaConfig,
         others: &[LlamaConfig],
@@ -240,17 +247,17 @@ impl Inventory {
         Ok(Self::default())
     }
 
-    pub(super) fn add(
+    #[cfg(test)]
+    fn add(
         &mut self,
         model: &LlamaConfig,
         device: Option<&GpuSet>,
         layout: &GpuLayout,
     ) -> Result<PreparedModel, LlamaError> {
-        // Current generations always use the existing one-slot worker.
         self.add_section(model, device, layout, Section::default())
     }
 
-    fn add_section(
+    pub(super) fn add_section(
         &mut self,
         model: &LlamaConfig,
         device: Option<&GpuSet>,
@@ -694,7 +701,7 @@ mod tests {
         second.placement.projector_bytes += 1024;
         let gpus = two_gpus(unreadable_gpu());
         let staged = first
-            .prepare_inventory(Some(&gpus), from_ref(&second))
+            .prepare_inventory(Some(&gpus), from_ref(&second), LinuxLayout::default())
             .await
             .unwrap();
         let root = &first.working_directory;
@@ -738,7 +745,7 @@ mod tests {
         let (mut first, mut second) = pair(root);
         let gpu = device(unreadable_gpu());
         let staged = first
-            .prepare_inventory(Some(&gpu), from_ref(&second))
+            .prepare_inventory(Some(&gpu), from_ref(&second), LinuxLayout::default())
             .await
             .unwrap();
         let text = fs::read_to_string(first.working_directory.join("models.ini")).unwrap();
@@ -758,7 +765,7 @@ mod tests {
         first.output_tokens *= 2;
         second.context_tokens /= 2;
         let swapped = second
-            .prepare_inventory(Some(&gpu), from_ref(&first))
+            .prepare_inventory(Some(&gpu), from_ref(&first), LinuxLayout::default())
             .await
             .unwrap();
         assert_eq!(swapped.preset_digest, other);
@@ -768,7 +775,7 @@ mod tests {
         next_generation(root, &mut first, &mut second, "changed");
         fs::write(&second.projector, b"changed").unwrap();
         let changed = first
-            .prepare_inventory(Some(&gpu), from_ref(&second))
+            .prepare_inventory(Some(&gpu), from_ref(&second), LinuxLayout::default())
             .await
             .unwrap();
         assert_eq!(changed.preset_digest, primary);
@@ -791,7 +798,7 @@ mod tests {
                     (&short, &full)
                 };
                 first
-                    .prepare_inventory(Some(&gpu), from_ref(other))
+                    .prepare_inventory(Some(&gpu), from_ref(other), LinuxLayout::default())
                     .await
                     .unwrap();
                 let text = fs::read_to_string(first.working_directory.join("models.ini")).unwrap();
@@ -822,7 +829,9 @@ mod tests {
     async fn invalid_inventory_leaves_the_generation_empty() {
         async fn refused(first: &LlamaConfig, second: &LlamaConfig) {
             assert!(matches!(
-                first.prepare_inventory(None, from_ref(second)).await,
+                first
+                    .prepare_inventory(None, from_ref(second), LinuxLayout::default())
+                    .await,
                 Err(LlamaError::Invalid(_))
             ));
             assert!(
@@ -860,7 +869,7 @@ mod tests {
         second.working_directory = first.working_directory.clone();
         let launch = Launch::Probe(ProbePreset::new(&probe).unwrap());
         assert!(matches!(
-            first.prepare_models(None, launch, from_ref(&second)),
+            first.prepare_models(None, launch, from_ref(&second), LinuxLayout::default()),
             Err(LlamaError::Invalid("a llama.cpp probe takes one model"))
         ));
         assert!(

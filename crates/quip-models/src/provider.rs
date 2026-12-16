@@ -203,6 +203,13 @@ impl LlamaSlot {
     }
 }
 
+type Interrupted = std::pin::Pin<Box<dyn Future<Output = ModelError> + Send>>;
+
+struct DispatchGuard {
+    check: Box<dyn Fn() -> Result<()> + Send + Sync>,
+    interrupted: Box<dyn Fn() -> Interrupted + Send + Sync>,
+}
+
 struct SlotBinding {
     model: String,
     take: Box<dyn Fn() -> Result<LlamaSlot> + Send + Sync>,
@@ -214,6 +221,7 @@ pub struct OpenAiProvider {
     skip_cache_store: bool,
     row_stores: Option<Arc<RowStores>>,
     slot: Option<Arc<SlotBinding>>,
+    dispatch_guard: Option<Arc<DispatchGuard>>,
     prompt_progress: bool,
     config: EndpointConfig,
     profile: ProviderProfile,
@@ -288,6 +296,7 @@ impl OpenAiProvider {
             skip_cache_store: false,
             row_stores: None,
             slot: None,
+            dispatch_guard: None,
             prompt_progress: false,
             config,
             profile,
@@ -325,6 +334,31 @@ impl OpenAiProvider {
             take: Box::new(take),
         }));
         self
+    }
+
+    /// Bind a managed route's current GPU assignment to each send, including
+    /// counts and summary chunks. Only the unsent worker check is interruptible.
+    /// A refusal here always precedes the slot marker and the HTTP request.
+    pub fn with_llama_dispatch_guard<F>(
+        mut self,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+        interrupted: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = ModelError> + Send + 'static,
+    {
+        self.dispatch_guard = Some(Arc::new(DispatchGuard {
+            check: Box::new(check),
+            interrupted: Box::new(move || Box::pin(interrupted())),
+        }));
+        self
+    }
+
+    fn check_dispatch(&self) -> Result<()> {
+        if let Some(guard) = &self.dispatch_guard {
+            (guard.check)()?;
+        }
+        Ok(())
     }
 
     fn check_slot_route(&self, request: &CompletionRequest) -> Result<()> {
@@ -449,6 +483,7 @@ impl OpenAiProvider {
         if let Some(key) = &self.config.api_key {
             request = request.bearer_auth(key);
         }
+        self.check_dispatch()?;
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await
             .map_err(|_| {
@@ -600,16 +635,29 @@ impl OpenAiProvider {
             None => None,
         };
         if let Some(slot) = slot {
-            let checked = match slot.check {
-                Some(check) => check.await,
-                None => Ok(()),
+            let checked = match (slot.check, &self.dispatch_guard) {
+                (Some(check), Some(guard)) => {
+                    self.check_dispatch()?;
+                    tokio::select! {
+                        biased;
+                        error = (guard.interrupted)() => return Err(error),
+                        result = check => result,
+                    }
+                }
+                (Some(check), None) => check.await,
+                (None, _) => Ok(()),
             };
+            // An edit can arrive in the last poll of the worker check.
+            // Once the marker is set, even a missing reply is a sent request.
+            self.check_dispatch()?;
             if let Err(error) = checked.and_then(|()| (slot.dispatch)()) {
                 if let Some(refused) = slot.refused {
                     refused();
                 }
                 return Err(error);
             }
+        } else {
+            self.check_dispatch()?;
         }
         let mut response = tokio::time::timeout(self.config.read_timeout, request.send())
             .await

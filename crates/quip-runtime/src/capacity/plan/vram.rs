@@ -367,6 +367,19 @@ impl VramModel {
     }
 }
 
+/// Planning input for a worker with no other Quip allocation. The physical
+/// reserve stays outside the allocation, and creep must fit inside it.
+/// Keep sensor readings unchanged for the measurement and its report.
+pub(crate) fn free_for_limit(free_bytes: u64, limit_mib: Option<u64>) -> u64 {
+    limit_mib.map_or(free_bytes, |limit| {
+        free_bytes.min(
+            limit
+                .saturating_mul(super::MIB)
+                .saturating_add(GPU_RESERVE_BYTES),
+        )
+    })
+}
+
 /// The VRAM a worker may use on a GPU with `free_bytes` free and no Quip
 /// worker: the free memory less the reserve and the creep allowance.
 pub fn available_vram(free_bytes: u64) -> u64 {

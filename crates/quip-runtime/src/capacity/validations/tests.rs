@@ -58,6 +58,7 @@ fn launch_on(host: &HostFacts, listed: &[&str], used: &[&str], context: Option<u
     };
     let entry = quip_models::catalog::catalog_entry(&managed.model).unwrap();
     let set = GpuSetFacts {
+        limits: None,
         listed: listed.len(),
         legacy: listed.iter().min().map(|uuid| (*uuid).into()),
         used: used.iter().map(|uuid| (*uuid).into()).collect(),

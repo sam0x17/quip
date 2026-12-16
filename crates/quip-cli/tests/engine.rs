@@ -30,6 +30,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        gpu_budgets: Vec::new(),
         assignments: Vec::new(),
         gpu_wait: None,
         probe: None,
@@ -43,6 +44,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        gpu_budgets: Vec::new(),
         assignments: Vec::new(),
         gpu_wait: None,
         probe: None,
@@ -157,6 +159,14 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
             blocked: None,
         }),
         gpu_switch_error: None,
+        gpu_budgets: vec![quip_types::GpuBudget {
+            device_id: "card".into(),
+            label: "GPU 0".into(),
+            cached_total_mib: Some(24576),
+            percent: 75,
+            budget_mib: Some(18432),
+            launched_percent: Some(100),
+        }],
         assignments: Vec::new(),
         gpu_wait: Some(message.into()),
         probe: None,
@@ -249,6 +259,10 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
         assert_eq!(printed["type"], "status");
         assert_eq!(printed["data"]["daemon_pid"], 99);
         if engine.is_ok() {
+            let cap = &printed["data"]["gpu_budgets"][0];
+            assert_eq!(cap["percent"], 75);
+            assert_eq!(cap["budget_mib"], 18432);
+            assert_eq!(cap["launched_percent"], 100);
             assert_eq!(
                 printed["data"]["gpus"],
                 serde_json::json!(["GPU 0", "GPU 1"])
@@ -259,6 +273,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
             );
         } else {
             assert!(printed["data"].get("gpus").is_none());
+            assert!(printed["data"].get("gpu_budgets").is_none());
             assert!(printed["data"].get("next_gpus").is_none());
         }
         assert_eq!(

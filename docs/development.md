@@ -1378,9 +1378,9 @@ support `quip settings set`.
   and changing it keeps the receipt.
 - `gpus`, managed llama.cpp on Linux: the GPUs the model may use. Left out,
   or `"all"`, it is every GPU that can run the model, including one added
-  later; otherwise it is a list of 1 to 16 NVIDIA GPU UUIDs in lowercase,
-  such as `["GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591"]`, which need not be
-  installed now. A file with an empty list, an entry that is not such a
+  later. To choose specific GPUs, supply up to 16 lowercase NVIDIA GPU
+  UUIDs as a list or a table of [percentage limits](#gpu-memory-limits).
+  A card in the list can be absent when you save the file. A file with an empty list, an entry that is not such a
   UUID, a repeated entry or more than 16 entries is refused with a message
   that names the key and never the value. After you save a change, the
   daemon switches GPUs when the engine is idle. Active requests finish on
@@ -1420,17 +1420,40 @@ support `quip settings set`.
   every listed GPU, so a GPU added later is left out, and which chosen GPUs
   the driver does not list.
 
-On x86-64 Linux with managed llama.cpp, open `/settings` and select GPUs.
-The page lists the GPUs the driver reports and explains why each unavailable
-GPU cannot run the model. Use Space or the selection key to toggle a GPU.
-Keep at least one usable GPU checked. The note below the list tells you
-whether a GPU added later will join automatically. When you leave the page
-with an unmeasured choice, you can apply it and measure the context,
-apply it without a probe, or cancel the change.
+#### GPU memory limits
+
+On x86-64 Linux with managed llama.cpp, open **GPU memory limits** in
+`/settings`. Drag a slider or use Left and Right in steps of five
+percentage points. Use `-` and `+` for single points. A limit of 0%
+excludes that card. Keep at least one usable card enabled. The page
+shows the corresponding memory budget and whether new cards will join
+automatically.
+
+For example, to leave at least a quarter of GPU 0 outside Quip's budget
+and allow GPU 1 to use all available VRAM, run
+
+```sh
+quip settings set capacity.gpus '0:75%,1:100%'
+```
+
+Quip resolves driver indexes to UUIDs before saving. A percentage is a
+ceiling on Quip's share of physical VRAM. The driver must also report
+enough free memory for the load and the safety reserve. Other programs
+can therefore reduce what fits. Check `quip status` for the saved budget
+and the share in effect for each GPU.
+
+A changed limit can change the layer split and the estimated context.
+A measurement for a larger budget cannot authorize that load on a
+smaller one. If the estimate says the model is unlikely to fit, raise
+the limit or add another GPU. Partial CPU offload and the dedicated 1M
+window require unrestricted memory on participating cards. To remove
+all limits and include newly added cards, run
+`quip settings set capacity.gpus all`.
 
 For a switch in progress, `quip engine status` reports the current GPUs in
 `gpus` and the saved choice and reason for waiting in `next_gpus`. If a
-launch fails, Quip tries to restore the previous GPUs. Check
+launch fails, Quip can restore the previous GPUs only if that placement
+respects the saved limits. Check
 `gpu_switch_error` for the outcome before retrying. A successful switch
 uses the measurements for the selected GPUs, with the same fallback rules
 as an engine start.

@@ -458,6 +458,10 @@ fn capacity_files(state: &Path, model: &str) -> io::Result<Vec<(Directory, Vec<S
             &directory, model,
         ));
     }
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    profiles.extend(crate::capacity::elastic::pair_check::removal_files(
+        &directory, model,
+    ));
     // Leave files a later build may own in place, even when they are
     // larger than this build's report limit. Recovery uses the same check.
     match read_validations(state, backend, model) {

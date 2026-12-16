@@ -8,7 +8,8 @@ fn device(index: usize, availability: GpuAvailability) -> GpuRow {
     GpuRow {
         uuid: format!("id{index}"),
         label: format!("GPU {index}"),
-        description: format!("GPU {index} · 24,564 MiB"),
+        description: "NVIDIA GeForce RTX 4090".into(),
+        memory_total_mib: Some(24_564),
         availability,
     }
 }
@@ -33,7 +34,6 @@ fn view(measured: bool) -> GpuInventoryView {
                     "No matching measurement."
                 }
                 .into(),
-                confirmation: (!measured).then(|| "Quip uses 32,768 tokens until measured.".into()),
             }
         }),
     }
@@ -152,34 +152,34 @@ async fn gpu_toggles_use_the_keymap_refuse_unusable_choices_and_preserve_focus()
 }
 
 #[tokio::test]
-async fn unmeasured_gpu_choice_can_be_saved_with_or_without_a_probe_or_cancelled() {
-    for choice in 0..=3 {
+async fn unmeasured_limits_are_staged_without_a_probe_and_can_be_discarded() {
+    for save in [true, false] {
         let (host, mut modal) = open(GpuDraft::All, Ok(view(false)));
         refresh(&mut modal).await;
         select_row(&mut modal, MainRow::Gpus);
-        select(&mut modal, 1);
-        if matches!(choice, 0 | 2) {
+        modal.key(key(KeyCode::Left));
+        modal.key(key(KeyCode::Char('-')));
+        let page = modal.list_page().unwrap();
+        assert!(page.options[0].contains("94%"));
+        assert!(page.options[0].contains("22.5 of 24.0 GiB"));
+        assert!(page.options[1].contains("100%"));
+        assert!(page.note.unwrap().contains("No matching measurement"));
+        assert!(modal.original == modal.draft);
+        if save {
             select(&mut modal, 3);
         } else {
             modal.key(key(KeyCode::Esc));
         }
-        assert!(matches!(modal.mode, Mode::GpuChange));
-        assert!(modal.original == modal.draft);
-        let page = modal.list_page().unwrap();
-        assert_eq!(page.options, change_choices());
-        assert!(page.context[0].contains("32,768"));
-        if choice == 3 {
-            modal.key(key(KeyCode::Esc));
-        } else {
-            select(&mut modal, choice);
-        }
-        if choice >= 2 {
-            assert!(matches!(modal.mode, Mode::Gpus));
-            assert!(modal.list_page().unwrap().options[1].starts_with(CHECKED));
-            assert!(modal.draft == host.initial);
-            assert!(!modal.pending());
-        } else {
-            assert!(modal.pending());
+        assert!(matches!(modal.mode, Mode::Main));
+        let expected = Some(GpuDraft::Budgets(
+            [("id0".into(), 94), ("id1".into(), 100)].into(),
+        ));
+        assert_eq!(modal.draft.gpus, expected);
+        assert!(option(&modal, MainRow::Gpus).contains("next idle"));
+        assert!(!modal.pending());
+        assert!(host.session.saved.lock().unwrap().is_empty());
+        if save {
+            select_row(&mut modal, MainRow::Save);
             tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 while modal.take_outcome().is_none() {
                     tokio::task::yield_now().await;
@@ -188,15 +188,104 @@ async fn unmeasured_gpu_choice_can_be_saved_with_or_without_a_probe_or_cancelled
             .await
             .unwrap();
             let saved = host.session.saved.lock().unwrap();
-            let probed = host.session.probed.lock().unwrap();
-            assert_eq!((saved.len(), probed.len()), (1 - choice, choice));
-            let draft = if choice == 1 { &probed[0] } else { &saved[0] };
-            assert_eq!(
-                draft.as_ref().unwrap().gpus,
-                Some(GpuDraft::Listed(vec!["id0".into()]))
-            );
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].as_ref().unwrap().gpus, expected);
+        } else {
+            assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+            assert!(host.session.saved.lock().unwrap().is_empty());
+            assert!(modal.original == host.initial);
         }
+        assert!(host.session.probed.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn editing_a_slider_preserves_a_temporarily_unavailable_cards_limit() {
+    for value in [90, 100] {
+        let mut inventory = view(false);
+        inventory.rows.remove(1);
+        let choice = GpuDraft::Budgets([("id0".into(), 95), ("id2".into(), 60)].into());
+        let (_, mut modal) = open(choice, Ok(inventory));
+        refresh(&mut modal).await;
+        select_row(&mut modal, MainRow::Gpus);
+        modal.key(key(if value == 90 {
+            KeyCode::Left
+        } else {
+            KeyCode::Right
+        }));
+        select(&mut modal, 2);
+        assert_eq!(
+            modal.draft.gpus,
+            Some(GpuDraft::Budgets(
+                [("id0".into(), value), ("id2".into(), 60)].into()
+            ))
+        );
+    }
+}
+
+#[tokio::test]
+async fn keyboard_limits_preserve_other_cards_and_never_disable_the_last_one() {
+    let mut inventory = view(false);
+    inventory.rows.push(device(3, GpuAvailability::Missing));
+    inventory.rows[1].memory_total_mib = None;
+    let limits = [("id0".into(), 5), ("id3".into(), 50)].into();
+    let (_, mut modal) = open(GpuDraft::Budgets(limits), Ok(inventory));
+    refresh(&mut modal).await;
+    select_row(&mut modal, MainRow::Gpus);
+    modal.key(key(KeyCode::Left));
+    assert_eq!(
+        modal.error.as_deref(),
+        Some("At least one GPU must stay checked.")
+    );
+    assert!(modal.list_page().unwrap().options[0].contains("  5%"));
+    modal.key(key(KeyCode::Down));
+    for _ in 0..20 {
+        modal.key(key(KeyCode::Right));
+    }
+    modal.key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT));
+    modal.key(key(KeyCode::Up));
+    modal.key(key(KeyCode::Left));
+    let options = modal.list_page().unwrap().options;
+    assert!(options[0].starts_with(UNCHECKED));
+    assert!(options[1].contains("100%  VRAM unknown"));
+    assert!(options[3].contains("50%"));
+    modal.key(key(KeyCode::Esc));
+    assert_eq!(
+        modal.draft.gpus,
+        Some(GpuDraft::Budgets(
+            [("id1".into(), 100), ("id3".into(), 50)].into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn slider_hit_targets_follow_rendered_rows_and_drag_stays_on_the_clicked_card() {
+    let (_, mut modal) = open(GpuDraft::All, Ok(view(false)));
+    refresh(&mut modal).await;
+    select_row(&mut modal, MainRow::Gpus);
+    modal.body_origin = 4;
+    let (rows, _) = modal.rows(90, 40, Style::default(), Style::default());
+    let (y, line) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row.to_string().contains("GPU 1  ━"))
+        .unwrap();
+    let text = line.to_string();
+    let (prefix, _) = text.split_once('━').unwrap();
+    let x = prefix.width() as u16;
+    let y = y as u16 + 4;
+    assert!(!modal.drag_gpu(0));
+    modal.click_at(x + 10, y);
+    assert_eq!(modal.selected, 1);
+    assert!(modal.list_page().unwrap().options[1].contains("50%  12.0 of 24.0 GiB"));
+    assert!(modal.drag_gpu(0));
+    assert!(modal.list_page().unwrap().options[1].starts_with(UNCHECKED));
+    assert!(modal.drag_gpu(x + 22));
+    assert!(modal.list_page().unwrap().options[1].contains("100%"));
+    modal.release_gpu();
+    assert!(!modal.drag_gpu(0));
+    modal.key(key(KeyCode::Esc));
+    assert_eq!(modal.draft.gpus, Some(GpuDraft::All));
 }
 
 #[tokio::test]

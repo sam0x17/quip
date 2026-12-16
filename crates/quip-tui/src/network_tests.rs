@@ -5855,6 +5855,7 @@ fn engine_status_from(backend: EngineBackend, gpu_wait: Option<&str>) -> ServerR
         gpus: Vec::new(),
         next_gpus: None,
         gpu_switch_error: None,
+        gpu_budgets: Vec::new(),
         assignments: Vec::new(),
         gpu_wait: gpu_wait.map(str::to_owned),
         probe: None,

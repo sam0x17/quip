@@ -1,18 +1,20 @@
 //! Which of the eligible GPUs managed llama.cpp may use: the `[capacity]
 //! gpus` setting.
 //!
-//! The file holds either nothing, which means every eligible GPU, or a list
-//! of NVIDIA GPU UUIDs. Validation is static, because the file cannot see
+//! The file holds either nothing, which means every eligible GPU, a list
+//! of NVIDIA GPU UUIDs or a table of VRAM percentages by UUID. Validation is static, because the file cannot see
 //! the host: the writers, `/settings` and `quip settings set`, add the check
 //! that a choice keeps at least one present, eligible GPU. Every message
 //! names the key and never the value.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 /// At most this many GPUs can be listed.
 pub const MAX_CHOSEN_GPUS: usize = 16;
 
 const NOT_A_LIST: &str = "capacity.gpus must be \"all\" or a list of GPU UUIDs";
+const PERCENT: &str = "capacity.gpus percentages must be whole numbers from 0 to 100";
 const EMPTY: &str = "capacity.gpus must name at least one GPU, or be \"all\"";
 const NOT_A_UUID: &str = "capacity.gpus entries must be NVIDIA GPU UUIDs such as \
                           GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
@@ -28,6 +30,9 @@ pub enum GpuChoice {
     All,
     /// Only the GPUs with these UUIDs, which need not be listed now.
     Listed(Vec<String>),
+    /// An explicit set with a maximum share of total VRAM per card.
+    /// A missing or zero entry makes that device unavailable to Quip.
+    Budgets(BTreeMap<String, u8>),
 }
 
 impl GpuChoice {
@@ -43,12 +48,78 @@ impl GpuChoice {
         Self::Listed(uuids)
     }
 
+    /// Build the explicit selection saved by the settings editors.
+    /// Preserve the list form when every selected GPU is unrestricted.
+    pub fn budgets(limits: BTreeMap<String, u8>) -> Self {
+        let limits: BTreeMap<_, _> = limits
+            .into_iter()
+            .filter(|(_, percent)| *percent > 0)
+            .map(|(id, percent)| (lowercase_uuid(&id), percent))
+            .collect();
+        if limits.values().all(|percent| *percent == 100) {
+            Self::Listed(limits.into_keys().collect())
+        } else {
+            Self::Budgets(limits)
+        }
+    }
+
     /// Whether the choice includes the GPU with `uuid`. UUIDs compare
     /// without regard to case.
     pub fn includes(&self, uuid: &str) -> bool {
+        self.percent(uuid) > 0
+    }
+
+    pub(crate) fn has_limits(&self) -> bool {
+        matches!(self, Self::Budgets(limits) if limits.values().any(|value| (1..100).contains(value)))
+    }
+
+    /// Maximum share of physical memory, independent of current free VRAM.
+    pub fn percent(&self, uuid: &str) -> u8 {
         match self {
-            Self::All => true,
-            Self::Listed(uuids) => uuids.iter().any(|listed| listed.eq_ignore_ascii_case(uuid)),
+            Self::All => 100,
+            Self::Listed(uuids) if uuids.iter().any(|id| id.eq_ignore_ascii_case(uuid)) => 100,
+            Self::Listed(_) => 0,
+            Self::Budgets(limits) => limits.get(&lowercase_uuid(uuid)).copied().unwrap_or(0),
+        }
+    }
+
+    /// A finite limit in MiB. Never round up to the next MiB. A missing
+    /// total on a capped device cannot authorize a load.
+    pub fn limit_mib(&self, uuid: &str, total_mib: Option<u64>) -> Option<u64> {
+        match self.percent(uuid) {
+            100 => None,
+            percent => Some(
+                (u128::from(total_mib.unwrap_or(0)) * u128::from(percent.min(100)) / 100) as u64,
+            ),
+        }
+    }
+
+    /// UUIDs the user selected explicitly. None follows all eligible cards.
+    pub fn chosen(&self) -> Option<Vec<&str>> {
+        match self {
+            Self::All => None,
+            Self::Listed(ids) => Some(ids.iter().map(String::as_str).collect()),
+            Self::Budgets(limits) => Some(
+                limits
+                    .iter()
+                    .filter(|(_, value)| **value > 0)
+                    .map(|(id, _)| id.as_str())
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Pin a replacement to the same physical devices and limits as the
+    /// previous generation, even when a different edit is pending.
+    pub(crate) fn restricted_to(&self, used: &[String]) -> Self {
+        if matches!(self, Self::Budgets(_)) {
+            Self::Budgets(
+                used.iter()
+                    .map(|id| (lowercase_uuid(id), self.percent(id)))
+                    .collect(),
+            )
+        } else {
+            Self::listed(used)
         }
     }
 
@@ -61,8 +132,25 @@ impl GpuChoice {
     /// [`MAX_CHOSEN_GPUS`] entries, an entry that is not a GPU UUID in
     /// lowercase, or one listed twice.
     pub fn validate(&self) -> Result<(), &'static str> {
-        let Self::Listed(uuids) = self else {
-            return Ok(());
+        let uuids = match self {
+            Self::All => return Ok(()),
+            Self::Listed(ids) => ids,
+            Self::Budgets(limits) => {
+                if limits.len() > MAX_CHOSEN_GPUS {
+                    return Err(TOO_MANY);
+                }
+                if limits.keys().any(|id| !canonical_uuid(id)) {
+                    return Err(NOT_A_UUID);
+                }
+                if limits.values().any(|value| *value > 100) {
+                    return Err(PERCENT);
+                }
+                return if limits.values().any(|value| *value > 0) {
+                    Ok(())
+                } else {
+                    Err(EMPTY)
+                };
+            }
         };
         if uuids.is_empty() {
             return Err(EMPTY);
@@ -93,10 +181,16 @@ pub fn lowercase_uuid(uuid: &str) -> String {
     }
 }
 
+/// Join driver samples to daemon budgets without exposing full hardware
+/// identifiers in the status output. Labels and indexes are not unique.
+pub fn gpu_status_id(uuid: &str) -> String {
+    crate::capacity::digest(&["gpu-status-v1", &lowercase_uuid(uuid)])
+}
+
 /// The text of a refusal [`GpuChoice`]'s deserializer reported, so a
 /// settings reader can show it: these name only the key, never the value.
 pub(crate) fn refusal(message: &str) -> Option<&'static str> {
-    [NOT_A_LIST, EMPTY, NOT_A_UUID, REPEATED, TOO_MANY]
+    [NOT_A_LIST, EMPTY, NOT_A_UUID, REPEATED, TOO_MANY, PERCENT]
         .into_iter()
         .find(|known| *known == message)
 }
@@ -121,6 +215,7 @@ impl Serialize for GpuChoice {
         match self {
             Self::All => serializer.serialize_str("all"),
             Self::Listed(uuids) => uuids.serialize(serializer),
+            Self::Budgets(limits) => limits.serialize(serializer),
         }
     }
 }
@@ -132,11 +227,22 @@ impl<'de> Deserialize<'de> for GpuChoice {
         enum Raw {
             Text(String),
             List(Vec<String>),
+            Limits(BTreeMap<String, i64>),
             Other(IgnoredAny),
         }
         let choice = match Raw::deserialize(deserializer)? {
             Raw::Text(text) if text == "all" => Self::All,
             Raw::List(uuids) => Self::Listed(uuids),
+            Raw::Limits(limits) => Self::Budgets(
+                limits
+                    .into_iter()
+                    .map(|(uuid, value)| {
+                        u8::try_from(value)
+                            .map(|value| (uuid, value))
+                            .map_err(|_| serde::de::Error::custom(PERCENT))
+                    })
+                    .collect::<Result<_, D::Error>>()?,
+            ),
             Raw::Text(_) | Raw::Other(_) => return Err(serde::de::Error::custom(NOT_A_LIST)),
         };
         choice.validate().map_err(serde::de::Error::custom)?;
@@ -184,6 +290,35 @@ mod tests {
     }
 
     #[test]
+    fn memory_limits_follow_the_device_and_round_down() {
+        let choice = read(&format!("gpus = {{ {FIRST} = 75, {SECOND} = 0 }}")).unwrap();
+        assert_eq!(choice.chosen(), Some(vec![FIRST]));
+        assert_eq!(choice.percent(&FIRST.to_uppercase()), 75);
+        assert_eq!(choice.limit_mib(FIRST, Some(24_567)), Some(18_425));
+        assert_eq!(choice.limit_mib(FIRST, None), Some(0));
+        assert_eq!(choice.limit_mib(SECOND, Some(24_576)), Some(0));
+        assert_eq!(GpuChoice::All.limit_mib(FIRST, None), None);
+        let pinned = choice.restricted_to(&[FIRST.to_uppercase()]);
+        assert_eq!(pinned.percent(FIRST), 75);
+        assert!(!pinned.includes(SECOND));
+        let written = toml_edit::ser::to_string(&Table {
+            gpus: choice.clone(),
+        })
+        .unwrap();
+        assert_eq!(read(&written), Ok(choice));
+        for value in [-1, 101, 256] {
+            assert_eq!(
+                read(&format!("gpus = {{ {FIRST} = {value} }}")),
+                Err(PERCENT.into())
+            );
+        }
+        assert_eq!(
+            read(&format!("gpus = {{ {FIRST} = 0 }}")),
+            Err(EMPTY.into())
+        );
+    }
+
+    #[test]
     fn every_refusal_names_the_key_and_not_the_value() {
         let many: Vec<String> = (0..17)
             .map(|index| format!("\"GPU-{index:08x}-0000-0000-0000-000000000000\""))
@@ -215,6 +350,7 @@ mod tests {
             read(&format!("gpus = [{}]", many[..16].join(", "))).map(|choice| match choice {
                 GpuChoice::Listed(uuids) => uuids.len(),
                 GpuChoice::All => 0,
+                GpuChoice::Budgets(limits) => limits.len(),
             }),
             Ok(16)
         );

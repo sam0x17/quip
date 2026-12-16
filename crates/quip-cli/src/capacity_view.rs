@@ -1356,6 +1356,7 @@ pub(crate) mod tests {
         target.fallback = 32_768;
         target.instances = InstancePolicy::Pinned(1);
         target.gpus = GpuFacts::Known(GpuSetFacts {
+            limits: None,
             listed: 2,
             legacy: Some("GPU-e97ced9a-0000-0000-0000-000000000000".into()),
             used: vec![

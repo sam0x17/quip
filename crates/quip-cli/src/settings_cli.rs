@@ -37,7 +37,7 @@ pub enum SettingsAction {
     /// Replace a TOML document or update the custom system prompt.
     Update(Update),
     /// Set one setting by its dotted path, such as `ui.tui_mode regular`,
-    /// `capacity.gpus 0,1` or `capacity.gpus all`.
+    /// `capacity.gpus 0,1`, `capacity.gpus 0:75%,1:100%` or `capacity.gpus all`.
     Set(SetSetting),
     /// Report whether the running daemon has applied the saved settings.
     Apply,

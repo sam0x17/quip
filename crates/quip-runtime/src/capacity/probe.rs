@@ -83,6 +83,8 @@ pub enum PromptUpdate {
 
 pub type PromptObserver = std::sync::Arc<dyn Fn(PromptUpdate) + Send + Sync>;
 
+pub(crate) const GPU_CHOICE_CHANGED: &str = "The GPU selection or memory limits changed during the probe. Run the probe again with the current settings.";
+
 /// A probe engine that loads its model and answers recall prompts.
 pub trait Oracle {
     /// What the backend reports about a load.
@@ -90,6 +92,11 @@ pub trait Oracle {
 
     /// The provider that sizes and sends this engine's prompts.
     fn provider(&self) -> &OpenAiProvider;
+
+    /// A count can itself use the worker. Check again before each send.
+    fn check_gpu_choice(&self) -> Result<(), OracleError> {
+        Ok(())
+    }
 
     /// Make the backend able to count the warmup's tokens before [`load`]
     /// gets it. llama.cpp's router counts only for a loaded model, so its

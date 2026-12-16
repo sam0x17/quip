@@ -22,6 +22,7 @@ struct WatchedGpu {
     /// The index `nvidia-smi` shows, when the detail query read it.
     index: Option<u32>,
     total_mib: Option<u64>,
+    limit_mib: Option<u64>,
 }
 
 /// Every GPU full offload uses, in CUDA order, read through a
@@ -70,6 +71,8 @@ pub(super) struct DeviceState {
     pub free_mib: u64,
     /// The GPU's total memory, when the driver reports it.
     pub total_mib: Option<u64>,
+    /// The worker budget on this card. Free memory is always physical.
+    pub limit_mib: Option<u64>,
     /// Compute processes in the router's process group: its worker.
     pub owned: Vec<ComputeApp>,
     /// Every other compute process on the GPU.
@@ -87,16 +90,120 @@ impl DeviceState {
         HostFact::gpu_short_label(self.index, &self.uuid)
     }
 
-    /// The VRAM of the router's worker with this PID on this GPU, in MiB.
-    pub fn worker_mib(&self, pid: u32) -> Option<u64> {
+    fn held_mib(&self) -> Result<u64, String> {
         self.owned
             .iter()
-            .find(|app| app.pid == pid)
-            .and_then(|app| app.used_mib)
+            .try_fold(0_u64, |total, app| total.checked_add(app.used_mib?))
+            .ok_or_else(|| {
+                format!(
+                    "Could not verify Quip's GPU memory use on {}.",
+                    self.label()
+                )
+            })
+    }
+
+    fn check_fit(&self, required: u64, limit: u64) -> Result<(), String> {
+        if required > limit {
+            return Err(format!(
+                "{} needs {} MiB for Quip. Its limit is {} MiB. Raise the limit in /settings or choose a smaller model.",
+                self.label(),
+                grouped(required),
+                grouped(limit)
+            ));
+        }
+        Ok(())
+    }
+
+    /// The VRAM of the router's worker with this PID on this GPU, in MiB.
+    pub fn worker_mib(&self, pid: u32) -> Option<u64> {
+        let mut rows = self.owned.iter().filter(|app| app.pid == pid);
+        let used = rows.next()?.used_mib?;
+        if self.limit_mib.is_some() && (used == 0 || rows.next().is_some()) {
+            return None;
+        }
+        Some(used)
     }
 }
 
 impl GpuState {
+    pub(super) fn limited(&self) -> bool {
+        self.devices.iter().any(|gpu| gpu.limit_mib.is_some())
+    }
+
+    /// A forecast includes the physical reserve, which is not charged
+    /// against Quip's limit. A forecast that only fits after the previous
+    /// worker exits can wait. Check every card for a permanent refusal
+    /// before reporting any such wait.
+    pub(super) fn load_limit_wait(
+        &self,
+        load: &[u64],
+        reserve: u64,
+    ) -> Result<Option<String>, String> {
+        let unknown = || "Could not verify the worker against the GPU memory limits.".to_owned();
+        if load.len() != self.devices.len() {
+            return Err(unknown());
+        }
+        let mut wait = None;
+        for (gpu, need) in self.devices.iter().zip(load) {
+            if gpu.unlisted {
+                continue;
+            }
+            if let Some(total) = gpu.total_mib
+                && *need > total
+            {
+                return Err(format!(
+                    "{} needs {} MiB including the reserve, but has only {} MiB in total. Choose a smaller context or another GPU.",
+                    gpu.label(),
+                    grouped(*need),
+                    grouped(total)
+                ));
+            }
+            let Some(limit) = gpu.limit_mib else { continue };
+            let required = need.checked_sub(reserve).ok_or_else(unknown)?;
+            gpu.check_fit(required, limit)?;
+            let held = gpu.held_mib()?;
+            if held.checked_add(required).ok_or_else(unknown)? > limit && wait.is_none() {
+                wait = Some(format!(
+                    "Waiting for Quip to release GPU memory on {}. It still holds {} MiB and the new worker needs {} MiB within a {} MiB limit.",
+                    gpu.label(),
+                    grouped(held),
+                    grouped(required),
+                    grouped(limit)
+                ));
+            }
+        }
+        Ok(wait)
+    }
+
+    /// A positive total for the process group alone does not identify
+    /// the loaded worker. Require its own measurement on each capped GPU
+    /// and keep the physical reserve on every GPU in the layout.
+    pub(super) fn check_resident_limits(&self, pid: u32, reserve: u64) -> Result<(), String> {
+        for gpu in &self.devices {
+            if gpu.unlisted {
+                return Err(format!("{} is no longer listed.", gpu.label()));
+            }
+            if let Some(limit) = gpu.limit_mib {
+                gpu.check_fit(gpu.held_mib()?, limit)?;
+                if gpu.worker_mib(pid).is_none() {
+                    return Err(format!(
+                        "Could not verify the worker's GPU memory use on {}.",
+                        gpu.label()
+                    ));
+                }
+            }
+            if gpu.free_mib < reserve {
+                return Err(format!(
+                    "The worker needs {} MiB free on each GPU after loading. Only {} MiB remain on {}.",
+                    grouped(reserve),
+                    grouped(gpu.free_mib),
+                    gpu.label()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The VRAM of the router's worker with this PID on each GPU, in MiB
     /// and CUDA order, when the driver reports it on every one.
     pub fn worker_mib(&self, pid: u32) -> Option<Vec<u64>> {
@@ -177,6 +284,7 @@ impl NvidiaGpu {
                     uuid: gpu.device.uuid.clone(),
                     index: gpu.details.as_ref().and_then(|details| details.index),
                     total_mib: gpu.device.memory_total_mib,
+                    limit_mib: choice.limit_mib(&gpu.device.uuid, gpu.device.memory_total_mib),
                 })
                 .collect(),
             driver: first
@@ -263,6 +371,7 @@ fn devices(
             uuid: gpu.uuid.clone(),
             index: gpu.index,
             total_mib: gpu.total_mib,
+            limit_mib: gpu.limit_mib,
             ..DeviceState::default()
         };
         match free.iter().find(|row| row.uuid == gpu.uuid) {
@@ -656,6 +765,7 @@ mod tests {
             uuid: uuid.into(),
             index: None,
             total_mib: None,
+            limit_mib: None,
         };
         let devices = devices(
             &[gpu],
@@ -1302,6 +1412,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn caps_charge_each_worker_once_and_leave_the_physical_reserve_free() {
+        let mut state = reading(20_000, vec![]);
+        state.devices[0].limit_mib = Some(12_000);
+        assert_eq!(state.load_limit_wait(&[13_024], 1_024).unwrap(), None);
+        assert!(state.load_limit_wait(&[13_025], 1_024).is_err());
+        assert!(state.load_limit_wait(&[], 1_024).is_err());
+        assert!(state.check_resident_limits(20, 1_024).is_err());
+        state.devices[0].owned.push(ComputeApp {
+            pid: 20,
+            name: None,
+            used_mib: Some(12_000),
+        });
+        state.check_resident_limits(20, 1_024).unwrap();
+        assert!(state.load_limit_wait(&[1_025], 1_024).unwrap().is_some());
+        state.devices[0].owned[0].used_mib = Some(12_001);
+        assert!(state.check_resident_limits(20, 1_024).is_err());
+        state.devices[0].owned[0].used_mib = None;
+        assert!(state.check_resident_limits(20, 1_024).is_err());
+        assert!(state.load_limit_wait(&[1_025], 1_024).is_err());
+    }
+
+    #[test]
+    fn an_impossible_physical_reserve_cannot_wait_on_either_side_of_a_split() {
+        let mut state = split_reading(&[24_564, 24_564]);
+        state.devices[0].limit_mib = Some(24_318);
+        for gpu in &mut state.devices {
+            gpu.total_mib = Some(24_564);
+        }
+        for needs in [[24_924, 13_024], [13_024, 24_924]] {
+            assert!(
+                state
+                    .load_limit_wait(&needs, 1024)
+                    .unwrap_err()
+                    .contains("in total")
+            );
+        }
+        assert_eq!(
+            state.load_limit_wait(&[24_564, 24_564], 1024).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn limits_require_the_same_worker_on_each_capped_gpu_and_count_its_siblings() {
+        let mut state = split_reading(&[1_024, 1_024]);
+        for gpu in &mut state.devices {
+            gpu.limit_mib = Some(12_000);
+            gpu.owned = vec![app(11, None, Some(100)), app(20, None, Some(11_900))];
+        }
+        state.check_resident_limits(20, 1_024).unwrap();
+        assert!(state.check_resident_limits(22, 1_024).is_err());
+        // A temporary conflict on GPU 0 must not hide an impossible
+        // forecast on GPU 1.
+        assert!(state.load_limit_wait(&[1_025, 13_025], 1_024).is_err());
+        for used in [None, Some(0), Some(11_901), Some(u64::MAX)] {
+            state.devices[1].owned[1].used_mib = used;
+            assert!(state.check_resident_limits(20, 1_024).is_err());
+        }
+        state.devices[1].owned.pop();
+        assert!(state.check_resident_limits(20, 1_024).is_err());
+        state.devices[1].limit_mib = None;
+        state.check_resident_limits(20, 1_024).unwrap();
+        state.devices[1].free_mib = 1_023;
+        assert!(state.check_resident_limits(20, 1_024).is_err());
+    }
+
     /// A load of 933,888 tokens split across two RTX 4090s, with each GPU's
     /// need from `source`. The tests below give each GPU's need by hand: an
     /// estimate of 24,020 and 23,018 MiB is the planning model's prediction
@@ -1587,6 +1764,7 @@ mod tests {
             uuid: uuid.into(),
             index: Some(index),
             total_mib: Some(24_564),
+            limit_mib: None,
         };
         let gpus = [watched(SELECTED, 0), watched(OTHER, 1)];
         let free = |rows: &[(&str, Option<u64>)]| {

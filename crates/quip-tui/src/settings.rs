@@ -64,6 +64,8 @@ pub struct Draft {
 pub enum GpuDraft {
     All,
     Listed(Vec<String>),
+    /// Positive percentages by full UUID. Omitted devices are disabled.
+    Budgets(std::collections::BTreeMap<String, u8>),
 }
 
 pub enum GpuAvailability {
@@ -77,13 +79,13 @@ pub struct GpuRow {
     /// The driver's current index or a short UUID if it has no index.
     pub label: String,
     pub description: String,
+    /// Physical VRAM before applying any saved percentage.
+    pub memory_total_mib: Option<u64>,
     pub availability: GpuAvailability,
 }
 
 pub struct GpuCapacity {
     pub note: String,
-    /// Only an unmeasured choice needs a confirmation.
-    pub confirmation: Option<String>,
 }
 
 /// Read once on opening the settings editor. The driver query happens

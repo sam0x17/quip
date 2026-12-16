@@ -577,6 +577,7 @@ mod tests {
         // An old report lists both cards without naming the one it used.
         let report = report_for(&legacy, both.clone());
         let second = GpuFacts::Known(GpuSetFacts {
+            limits: None,
             listed: 2,
             legacy: Some(E97.into()),
             used: vec![F3A.into()],
@@ -610,6 +611,7 @@ mod tests {
             &both,
             REVISION,
             GpuFacts::Known(GpuSetFacts {
+                limits: None,
                 listed: 2,
                 legacy: Some(E97.into()),
                 used: vec![E97.into()],

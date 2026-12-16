@@ -48,7 +48,7 @@ use super::{
         inventory::{set_token, split_gpu_token},
     },
     profile_file_stem, read_report,
-    records::{RecordBytes, decode_record, read_record_bytes, write_record},
+    records::{RecordBytes, decode_record, read_record_bytes, record_bytes},
     stale::{legacy_fact, listed_gpus},
     utc_date,
 };
@@ -56,6 +56,9 @@ use quip_types::TimestampMs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, io, path::Path};
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod inventory;
 
 /// The validations file's format version.
 pub const VALIDATIONS_SCHEMA_VERSION: u32 = 1;
@@ -267,22 +270,15 @@ pub fn read_validations(state_dir: &Path, backend: &str, model: &str) -> Stored 
     }
 }
 
-/// Replace the validations in `name` with `entries`,
-/// dropping the least recently recorded while they exceed the size limit.
-fn write_validations(directory: &Path, name: &str, mut entries: Vec<Validation>) -> io::Result<()> {
+/// Drop the least recently recorded while the entries exceed the size limit.
+fn encode_validations(mut entries: Vec<Validation>) -> io::Result<Vec<u8>> {
     entries.truncate(VALIDATION_ENTRIES);
     loop {
         let file = ValidationsFile {
             schema_version: VALIDATIONS_SCHEMA_VERSION,
             entries,
         };
-        match write_record(
-            directory,
-            name,
-            &file,
-            MAX_VALIDATIONS_BYTES,
-            ValidationsFile::validate,
-        ) {
+        match record_bytes(&file, MAX_VALIDATIONS_BYTES, ValidationsFile::validate) {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput && file.entries.len() > 1 => {
                 entries = file.entries;
                 entries.pop();
@@ -362,18 +358,28 @@ impl ReceiptGuard {
             stored => stored.entries(),
         };
         let name = file_name(backend, model);
-        if let Some(index) = entries
-            .iter()
-            .position(|stored| stored.profile_digest == entry.profile_digest)
-        {
-            if !newest {
-                return Ok(());
-            }
-            entries.remove(index);
+        if !merge(&mut entries, entry, newest) {
+            return Ok(());
         }
-        entries.insert(0, entry);
-        write_validations(self.directory.path(), &name, entries)
+        let bytes = encode_validations(entries)?;
+        self.directory
+            .write(&name, &bytes, || Ok(()))
+            .map_err(super::settings_io)
     }
+}
+
+fn merge(entries: &mut Vec<Validation>, entry: Validation, newest: bool) -> bool {
+    if let Some(index) = entries
+        .iter()
+        .position(|stored| stored.profile_digest == entry.profile_digest)
+    {
+        if !newest {
+            return false;
+        }
+        entries.remove(index);
+    }
+    entries.insert(0, entry);
+    true
 }
 
 /// The facts the report beside `receipt` holds for its host, when the
@@ -556,6 +562,10 @@ impl Current<'_> {
     fn floor(&self, candidate: &Candidate) -> Option<SubsetFloor> {
         let target = self.target;
         let set = target.gpus.known()?;
+        // A validated subset cannot justify a floor on different budgets.
+        if set.limits.is_some() {
+            return None;
+        }
         let used = self.used.as_ref()?;
         let subset: BTreeSet<&String> = candidate.used.iter().collect();
         if !target.automatic
@@ -574,6 +584,7 @@ impl Current<'_> {
             .map(|(uuid, total)| (uuid.clone(), *total))
             .unzip();
         let subset_set = GpuSetFacts {
+            limits: None,
             listed: set.listed,
             legacy: set.legacy.clone(),
             used,

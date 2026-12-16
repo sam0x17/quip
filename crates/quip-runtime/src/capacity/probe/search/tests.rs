@@ -543,6 +543,25 @@ fn a_cold_page_cache_shows_in_the_plan_line_and_its_time() {
 }
 
 #[test]
+fn a_lower_measured_cost_cannot_step_past_the_routers_allocation_check() {
+    let inputs = linux_inputs();
+    let context = 131_072;
+    let cap = q3().predict(context).div_ceil(MIB) + 32;
+    let point = VramPoint {
+        context_tokens: 65_536,
+        bytes: q3().predict(65_536) / 100 * 90,
+        cuda_index: None,
+    };
+    let mut search = LinuxSearch::resume_with_limits(inputs, &[point], &[Some(cap)]);
+    let attempts = search_loads(&mut search, &gpu(90));
+    assert_eq!(attempts, [(context, LoadPurpose::Ceiling, true)]);
+    assert_eq!(search.validation(), Some(context));
+    let over = LinuxLoad::measured((cap + 1) * MIB, 4_096 * MIB);
+    assert!(!search.record_validation_load(context, over));
+    assert_eq!(search.validation(), Some(context - 4096));
+}
+
+#[test]
 fn measured_points_refit_only_past_three_percent() {
     let model = q3();
     let point = |context: u64, percent: u64| VramPoint {

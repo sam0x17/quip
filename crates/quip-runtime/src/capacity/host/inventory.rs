@@ -55,12 +55,15 @@ pub struct GpuSetFacts {
     /// across them is planned from; `None` where `nvidia-smi` does not
     /// report it.
     pub memory_total_mib: Vec<Option<u64>>,
+    /// Effective caps by physical UUID. Keep reported totals unchanged.
+    pub limits: Option<GpuChoice>,
 }
 
 impl GpuSetFacts {
     /// The GPUs `selection` launches on.
     pub fn of(selection: &GpuSelection) -> Self {
         Self {
+            limits: None,
             listed: selection.listed,
             legacy: selection.legacy.clone(),
             used: selection
@@ -76,6 +79,33 @@ impl GpuSetFacts {
         }
     }
 
+    /// Bind a proposed selection to the same card limits used at launch.
+    /// Use this for draft settings so an earlier, larger budget cannot
+    /// supply a measurement for the proposed configuration.
+    pub fn for_choice(selection: &GpuSelection, choice: &GpuChoice) -> Self {
+        let mut facts = Self::of(selection);
+        if facts.used.iter().any(|id| choice.percent(id) < 100) {
+            facts.limits = Some(choice.restricted_to(&facts.used));
+        }
+        facts
+    }
+
+    pub(crate) fn budget_digest(&self) -> Option<String> {
+        let choice = self.limits.as_ref()?;
+        let mut digest = Sha256::new();
+        for (id, total) in self.used.iter().zip(&self.memory_total_mib) {
+            let limit = choice.limit_mib(id, *total);
+            digest.update(lowercase_uuid(id).as_bytes());
+            digest.update([choice.percent(id)]);
+            digest.update(limit.unwrap_or(u64::MAX).to_be_bytes());
+        }
+        let mut hex = String::with_capacity(64);
+        for byte in digest.finalize() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Some(hex)
+    }
+
     /// The used GPUs as the split planner reads them, or `None` when
     /// `nvidia-smi` does not report a total.
     pub fn split_devices(&self) -> Option<Vec<SplitDevice>> {
@@ -83,10 +113,17 @@ impl GpuSetFacts {
             .iter()
             .zip(&self.memory_total_mib)
             .map(|(uuid, total)| {
-                Some(SplitDevice {
-                    uuid: uuid.clone(),
-                    memory_total_mib: (*total)?,
-                })
+                Some(
+                    SplitDevice {
+                        uuid: uuid.clone(),
+                        memory_total_mib: (*total)?,
+                    }
+                    .with_limit(
+                        self.limits
+                            .as_ref()
+                            .and_then(|choice| choice.limit_mib(uuid, *total)),
+                    ),
+                )
             })
             .collect()
     }
@@ -144,7 +181,13 @@ impl GpuSetFacts {
         {
             return GpuFacts::Unknown;
         }
-        let unread = GpuFacts::unread(host);
+        // A missing cache cannot recover the cap in MiB, even on a
+        // single-card host. Do not fall through to its untagged receipt.
+        let unread = if matches!(choice, GpuChoice::Budgets(_)) {
+            GpuFacts::Unknown
+        } else {
+            GpuFacts::unread(host)
+        };
         let Some(linux) = host.linux().filter(|linux| !linux.gpus.is_empty()) else {
             return unread;
         };
@@ -179,7 +222,7 @@ impl GpuSetFacts {
         if linux.gpus.len() == 1 && selection.launched().is_empty() {
             return GpuFacts::Unknown;
         }
-        GpuFacts::Known(Self::of(&selection))
+        GpuFacts::Known(Self::for_choice(&selection, choice))
     }
 }
 
@@ -329,7 +372,7 @@ impl DetectedGpus {
 
     /// The set the selection launches on.
     pub fn facts(&self) -> GpuSetFacts {
-        GpuSetFacts::of(&self.selection)
+        GpuSetFacts::for_choice(&self.selection, &self.choice)
     }
 
     /// A successful inventory with no usable GPU must not match an

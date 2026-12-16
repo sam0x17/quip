@@ -230,6 +230,9 @@ impl Modal {
         {
             return self.switch_tab(*tab);
         }
+        if self.click_gpu(column, row) {
+            return Effect::Stay;
+        }
         self.click(row)
     }
     pub(super) fn open_inspection(&mut self, skills: bool) -> Effect {

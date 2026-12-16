@@ -1,7 +1,7 @@
 use super::*;
 use crate::capacity::plan::split::{PIPELINE_MODE, PipelineMode};
 use crate::engine::llama::{
-    LlamaGate,
+    FixedPool, LlamaGate,
     fake_router::{
         FREE_AFTER_MIB, FakeGpu, FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript,
         ROUTER_PID, WORKER_MIB, alive, full_offload_memory, memory, q3_layout, split_loads,
@@ -590,7 +590,7 @@ async fn an_unowned_listener_gets_no_load_request() {
     let fake = FakeRouter::start().await;
     let loader = Loader::new(fake.router(false), ROUTER_PID, CONTEXT, None, timing());
     assert_eq!(
-        loader.ensure_loaded(&idle::Activity::new()).await,
+        loader.ensure_loaded(&idle::Activity::new(), false).await,
         Err(LoadError::ListenerUnavailable)
     );
     assert_eq!(fake.load_requests(), 0);
@@ -726,7 +726,7 @@ async fn a_classified_spill_carries_its_evidence() {
     let error = harness
         .gate
         .loader
-        .check_placement(&mut LoadState::default(), None)
+        .check_placement(&mut LoadState::default(), None, &harness.gate.activity)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -842,6 +842,140 @@ async fn recorded_harness_with(memory: Option<serde_json::Value>, load: FullLoad
         .record(vec![load])
         .await;
     Harness::gpu_recorded(FULL_RSS_KIB, memory, timing(), records).await
+}
+
+#[tokio::test]
+async fn a_saved_gpu_exclusion_blocks_a_cold_load_before_the_watcher_ticks() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    assert!(
+        harness
+            .gate
+            .loader
+            .load_allowed
+            .set(Arc::new(|| false))
+            .is_ok()
+    );
+    let error = harness.dispatch().await.unwrap_err();
+    assert!(error.contains("saved GPU limits"), "{error}");
+    assert_eq!(harness.fake.load_requests(), 0);
+}
+
+#[tokio::test]
+async fn an_exiting_worker_only_holds_up_a_capped_load_while_it_still_owns_memory() {
+    for cancel in [false, true] {
+        let mut harness = recorded_harness(Some(full_offload_memory())).await;
+        harness
+            .fake
+            .with(|state| state.gpu.limit_mib = Some(WORKER_MIB));
+        let offload = harness.gate.loader.offload.as_mut().unwrap();
+        let read = offload.gpu.clone();
+        let fake = harness.fake.clone();
+        offload.gpu = Arc::new(move |pid| {
+            let mut gpu = read(pid)?;
+            if fake.with(|state| state.gpu_reads) == 1 {
+                gpu.devices[0].owned.push(ComputeApp {
+                    pid: 10,
+                    name: None,
+                    used_mib: Some(1),
+                });
+                gpu.devices[0].free_mib -= 1;
+            }
+            Ok(gpu)
+        });
+        let waiting = async {
+            harness.clock.slept(1).await;
+            assert!(harness.waiting().unwrap().contains("still holds 1 MiB"));
+            assert_eq!(harness.fake.load_requests(), 0);
+        };
+        if cancel {
+            tokio::select! {
+                result = harness.dispatch() => panic!("did not wait for the old worker: {result:?}"),
+                () = waiting => {}
+            }
+            assert_eq!(harness.fake.load_requests(), 0);
+        } else {
+            harness
+                .dispatch_while(async {
+                    waiting.await;
+                    harness.clock.advance(timing().gpu_poll);
+                })
+                .await
+                .unwrap();
+            assert_eq!(harness.fake.load_requests(), 1);
+        }
+        assert!(harness.waiting().is_none());
+        assert_eq!(harness.gate.activity.leases(), 0);
+    }
+}
+
+async fn await_retirement(gate: &LlamaGate, fake: &FakeRouter) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate.activity.retiring() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        gate.activity.settled().await;
+    })
+    .await
+    .expect("the rejected worker did not retire");
+    assert_eq!(fake.status(), "unloaded");
+    assert_eq!(fake.unload_requests(), 1);
+    assert!(fake.with(|state| state.chats.is_empty()));
+}
+
+#[tokio::test]
+async fn a_capped_load_one_mib_over_forecast_retires_and_raises_the_next_forecast() {
+    let harness = recorded_harness(Some(full_offload_memory())).await;
+    harness.fake.with(|state| {
+        state.gpu.limit_mib = Some(WORKER_MIB);
+        state.gpu.worker_mib = Some(WORKER_MIB + 1);
+    });
+    let gate = Arc::new(harness.gate);
+    assert!(FixedPool::new(&gate).is_none());
+    let lease = gate.acquire().unwrap();
+    let error = gate.check_dispatch().await.unwrap_err();
+    assert!(error.contains("limit"), "{error}");
+    drop(lease);
+    await_retirement(&gate, &harness.fake).await;
+    let offload = gate.loader.offload.as_ref().unwrap();
+    assert_eq!(
+        offload.expected.last().unwrap()[0].worker_mib,
+        WORKER_MIB + 1
+    );
+    let _lease = gate.acquire().unwrap();
+    assert!(gate.check_dispatch().await.is_err());
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn capped_dispatch_checks_the_reserve_and_worker_on_the_final_reading() {
+    for missing in [false, true] {
+        let mut harness = recorded_harness(Some(full_offload_memory())).await;
+        harness
+            .fake
+            .with(|state| state.gpu.limit_mib = Some(WORKER_MIB));
+        let offload = harness.gate.loader.offload.as_mut().unwrap();
+        let read = offload.gpu.clone();
+        let fake = harness.fake.clone();
+        offload.gpu = Arc::new(move |pid| {
+            let mut gpu = read(pid)?;
+            if fake.with(|state| state.gpu_reads) >= 3 {
+                if missing {
+                    // Only another process from the same router is visible.
+                    gpu.devices[0].owned[0].pid = 0;
+                } else {
+                    gpu.devices[0].free_mib = RESERVE_MIB - 1;
+                }
+            }
+            Ok(gpu)
+        });
+        let gate = Arc::new(harness.gate);
+        assert!(FixedPool::new(&gate).is_none());
+        let lease = gate.acquire().unwrap();
+        assert!(gate.check_dispatch().await.is_err());
+        drop(lease);
+        await_retirement(&gate, &harness.fake).await;
+        assert_eq!(harness.fake.load_requests(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1337,6 +1471,32 @@ async fn without_a_recorded_load_the_planning_estimate_sizes_the_need() {
         harness.gate.loader.need().map(|need| need.source),
         Some(NeedSource::Measured)
     );
+}
+
+#[tokio::test]
+async fn a_capped_measurement_needing_more_than_total_vram_cannot_wait_forever() {
+    let harness = recorded_harness_with(
+        Some(full_offload_memory()),
+        FullLoad {
+            worker_mib: 23_900,
+            free_after_mib: 600,
+        },
+    )
+    .await;
+    harness.fake.with(|state| {
+        state.gpu.idle_free_mib = 24_564;
+        state.gpu.total_mib = Some(24_564);
+        state.gpu.limit_mib = Some(24_318);
+    });
+    tokio::select! {
+        result = harness.dispatch() => {
+            let message = result.unwrap_err();
+            assert!(message.contains("24,924 MiB") && message.contains("24,564 MiB in total"), "{message}");
+        }
+        () = harness.clock.slept(1) => panic!("waiting for impossible GPU capacity"),
+    }
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert_eq!(harness.waiting(), None);
 }
 
 #[tokio::test]
@@ -2442,24 +2602,27 @@ mod fixed_slots {
 
     #[tokio::test]
     async fn the_cold_forecast_does_not_replace_the_live_reserve_on_each_gpu() {
-        let harness = staged().await;
-        harness.fake.with(|state| {
-            state.gpu.idle_free_mib = WORKER_MIB + 1_088;
-            state.more_gpus[0].idle_free_mib = WORKER_MIB + 1_087;
-        });
-        let (error, worker) = blocked(&harness).await;
-        assert!(
-            error.contains("1,088 MiB") && error.contains("1,087 MiB remain on GPU 1"),
-            "{error}"
-        );
-        assert_eq!(harness.recorded().unwrap()[1].free_after_mib, 1_087);
-        assert_eq!(harness.fake.unload_requests(), 0);
-        harness
-            .fake
-            .with(|state| state.more_gpus[0].idle_free_mib += 1);
-        harness.dispatch().await.unwrap();
-        assert_eq!(harness.fake.load_requests(), 1);
-        assert_eq!(harness.fake.model_pid(), Some(worker));
+        for limit in [None, Some(WORKER_MIB)] {
+            let harness = staged().await;
+            harness.fake.with(|state| {
+                state.more_gpus[0].limit_mib = limit;
+                state.gpu.idle_free_mib = WORKER_MIB + 1_088;
+                state.more_gpus[0].idle_free_mib = WORKER_MIB + 1_087;
+            });
+            let (error, worker) = blocked(&harness).await;
+            assert!(
+                error.contains("1,088 MiB") && error.contains("1,087 MiB remain on GPU 1"),
+                "{error}"
+            );
+            assert_eq!(harness.recorded().unwrap()[1].free_after_mib, 1_087);
+            assert_eq!(harness.fake.unload_requests(), 0);
+            harness
+                .fake
+                .with(|state| state.more_gpus[0].idle_free_mib += 1);
+            harness.dispatch().await.unwrap();
+            assert_eq!(harness.fake.load_requests(), 1);
+            assert_eq!(harness.fake.model_pid(), Some(worker));
+        }
     }
 
     #[tokio::test]
@@ -2482,6 +2645,50 @@ mod fixed_slots {
         harness.dispatch().await.unwrap();
         assert_eq!(harness.fake.model_pid(), Some(worker));
         assert_eq!(harness.fake.load_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_late_slot_budget_violation_drains_the_sibling_then_releases_once() {
+        let harness = staged().await;
+        harness
+            .fake
+            .with(|state| state.more_gpus[0].limit_mib = Some(WORKER_MIB));
+        harness.dispatch().await.unwrap();
+        let gate = Arc::new(harness.gate);
+        let _pool = FixedPool::new(&gate).unwrap();
+        let lease = gate.acquire().unwrap();
+        let fixed = gate.activity.hold_fixed();
+        let checked = FixedSlots::bind(gate.clone()).await.unwrap();
+        let mut sibling = checked.reserve(request()).await.unwrap();
+        sibling.dispatched();
+        let worker = harness.fake.model_pid().unwrap();
+        harness.fake.with(|state| {
+            state.processing = 1;
+            state.slots[0]["is_processing"] = json!(true);
+            state.slots[0]["id_task"] = json!(23);
+            state.more_gpus[0].worker_mib = Some(WORKER_MIB + 1);
+        });
+        assert!(matches!(
+            checked.reserve(request()).await,
+            Err(LlamaError::Admission(_))
+        ));
+        assert!(gate.activity.retiring());
+        assert!(gate.check_dispatch().await.is_err());
+        assert!(checked.reserve(request()).await.is_err());
+        assert_eq!(checked.ledger().activity().in_flight, 1);
+        assert_eq!(harness.fake.unload_requests(), 0);
+        assert_eq!(harness.fake.model_pid(), Some(worker));
+        sibling.finish(1024);
+        harness.fake.with(|state| {
+            state.processing = 0;
+            state.slots = idle();
+        });
+        drop(lease);
+        tokio::task::yield_now().await;
+        assert_eq!(harness.fake.unload_requests(), 0);
+        drop(fixed);
+        await_retirement(&gate, &harness.fake).await;
+        assert!(checked.ledger().activity().drained());
     }
 
     #[tokio::test]

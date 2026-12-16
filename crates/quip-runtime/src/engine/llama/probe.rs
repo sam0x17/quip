@@ -33,7 +33,9 @@ use super::{
 use crate::{
     capacity::{
         PlacementFacts, PlacementSignal, PlacementVerdict, ProbeDeviceMemory,
-        probe::{Answer, GpuRefusal, Oracle, OracleError, RecallPrompt, collect},
+        probe::{
+            Answer, GPU_CHOICE_CHANGED, GpuRefusal, Oracle, OracleError, RecallPrompt, collect,
+        },
     },
     engine::{ProbeEngineClaim, ProbeGenerations},
 };
@@ -82,6 +84,8 @@ pub(super) const PROBE_TIMING: ProbeTiming = ProbeTiming {
     unresponsive_polls: 12,
 };
 
+type ChoiceCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// How a capacity probe's router is staged: in the probe's directory, under
 /// the engine lease the probe holds, with the production preset and
 /// placement keys and the router's memory figures turned on.
@@ -94,6 +98,8 @@ pub struct ProbePreset {
     /// The probe's engine claim, which the router keeps until its process
     /// group has exited.
     pub(super) claim: ProbeEngineClaim,
+    /// The active probe can run independently of the production GPU watch.
+    pub(in crate::engine) gpu_choice: Option<ChoiceCheck>,
 }
 
 impl ProbePreset {
@@ -110,6 +116,7 @@ impl ProbePreset {
             .ok_or_else(|| io::Error::other("a probe directory has a parent"))?
             .to_owned();
         Ok(Self {
+            gpu_choice: None,
             lease: probe.lease()?,
             directory,
             lease_directory,
@@ -139,6 +146,7 @@ pub struct ProbeRouter {
     kv_cache: super::KvCache,
     /// Given back once the router's process group has exited.
     claim: Option<ProbeEngineClaim>,
+    gpu_choice: Option<ChoiceCheck>,
 }
 
 impl ProbeRouter {
@@ -184,7 +192,8 @@ impl ProbeRouter {
             }
             None => None,
         };
-        if let Some((read, need)) = &gpu {
+        let mut gpu = gpu;
+        if let Some((read, need)) = &mut gpu {
             // No process of this router exists yet, so whatever computes on
             // the GPUs is another's.
             let mut state = read_gpu(read, std::process::id())
@@ -193,8 +202,30 @@ impl ProbeRouter {
             for gpu in &mut state.devices {
                 gpu.foreign.append(&mut gpu.owned);
             }
+            if state.limited() {
+                let overhead = config.overhead.ok_or_else(|| {
+                    LlamaError::Admission(
+                        "Cannot estimate VRAM for a probe with GPU memory limits.".into(),
+                    )
+                })?;
+                let estimate = super::VramModel {
+                    weights_bytes: config.placement.gpu_bytes,
+                    projector_bytes: config.placement.projector_bytes,
+                    overhead,
+                };
+                let split = config
+                    .layout(device.as_ref())?
+                    .split_load(config.compute(true), config.context_tokens);
+                need.gpu_mib = super::load::forecast_mib(
+                    &estimate,
+                    u64::from(config.context_tokens),
+                    split.as_ref(),
+                );
+                need.check_limits(&state).map_err(LlamaError::Admission)?;
+            }
             admit(&state, need).map_err(LlamaError::GpuRefused)?;
         }
+        let gpu_choice = preset.gpu_choice.clone();
         let Prepared {
             command,
             api_key,
@@ -203,6 +234,9 @@ impl ProbeRouter {
             expected,
             ..
         } = config.prepare_as(device.as_ref(), Launch::Probe(preset))?;
+        if gpu_choice.as_ref().is_some_and(|current| !current()) {
+            return Err(LlamaError::Admission(GPU_CHOICE_CHANGED.into()));
+        }
         let Spawned {
             child,
             pid,
@@ -224,6 +258,7 @@ impl ProbeRouter {
             kv_cache: config.kv_cache,
             store_lease: None,
             claim: probe_claim,
+            gpu_choice,
         };
         // The router leads its own process group, which its measure child
         // and worker join. Lowering the group now reaches a child the router
@@ -268,7 +303,7 @@ impl ProbeRouter {
             owned: self.owned.clone(),
         };
         let reports = MemoryReports::for_gpus(self.expected.gpus());
-        let oracle = LlamaOracle::new(
+        let mut oracle = LlamaOracle::new(
             router(),
             router(),
             self.pid,
@@ -279,6 +314,7 @@ impl ProbeRouter {
             PROBE_TIMING,
         )?
         .with_partial_offload(self.partial_offload);
+        oracle.gpu_choice = self.gpu_choice.clone();
         Ok(match &self.gpu {
             Some((gpu, need)) => oracle.with_gpu(gpu.clone(), need.clone()),
             None => oracle,
@@ -422,6 +458,15 @@ pub(super) struct ProbeNeed {
 }
 
 impl ProbeNeed {
+    /// A probe cannot start while a previous allocation still occupies
+    /// the budget. Decline this attempt instead of delaying a measurement.
+    fn check_limits(&self, state: &GpuState) -> Result<(), String> {
+        match state.load_limit_wait(&self.gpu_mib, super::load::RESERVE_MIB)? {
+            Some(wait) => Err(wait),
+            None => Ok(()),
+        }
+    }
+
     /// What a load of `placement`'s weights needs on one GPU, or across
     /// `split`'s GPUs.
     pub(super) fn new(placement: WeightPlacement, split: Option<&SplitLoad>) -> Self {
@@ -573,6 +618,9 @@ pub struct LlamaOracle {
     /// Reads the GPU before each load, with what each load needs free;
     /// `None` without GPU offload.
     gpu: Option<(GpuRead, ProbeNeed)>,
+    /// Identity checked at the start of a load under a per-card limit.
+    capped_worker: Option<placement::Worker>,
+    gpu_choice: Option<ChoiceCheck>,
     provider: OpenAiProvider,
     timing: ProbeTiming,
     /// A load off the GPU is the measurement, not a failure.
@@ -615,6 +663,8 @@ impl LlamaOracle {
             router_pid,
             placement,
             gpu: None,
+            capped_worker: None,
+            gpu_choice: None,
             provider,
             timing,
             partial_offload: false,
@@ -640,14 +690,54 @@ impl LlamaOracle {
     /// GPU for its share of the model before its context. The router's own
     /// processes may hold memory, such as its measure child, and a worker
     /// that is still exiting leaves too little free.
-    async fn admit(&self) -> Result<(), OracleError> {
+    async fn admit(&self) -> Result<bool, OracleError> {
         let Some((read, need)) = &self.gpu else {
-            return Ok(());
+            return Ok(false);
         };
         let state = read_gpu(read, self.router_pid)
             .await
             .map_err(OracleError::Gpu)?;
-        admit(&state, need).map_err(OracleError::Gpu)
+        admit(&state, need).map_err(OracleError::Gpu)?;
+        if state.limited() {
+            need.check_limits(&state).map_err(OracleError::Backend)?;
+        }
+        Ok(state.limited())
+    }
+
+    /// A load forecast cannot qualify a worker. Check the process and
+    /// its actual footprint before token counting, warmup and each recall.
+    async fn check_worker(&self) -> Result<(), OracleError> {
+        let Some(worker) = self.capped_worker else {
+            return Ok(());
+        };
+        let (read, need) = self
+            .gpu
+            .as_ref()
+            .ok_or(OracleError::Gpu(GpuRefusal::Unreadable))?;
+        let state = read_gpu(read, self.router_pid)
+            .await
+            .map_err(OracleError::Gpu)?;
+        if !state.limited()
+            || state.devices.len() != need.gpu_mib.len()
+            || self.placement.worker(self.router_pid).await != Some(worker)
+        {
+            return Err(OracleError::Gpu(GpuRefusal::Unreadable));
+        }
+        state
+            .check_resident_limits(worker.pid, super::load::RESERVE_MIB)
+            .map_err(OracleError::Backend)
+    }
+
+    async fn admit_prompt(&self) -> Result<(), OracleError> {
+        if let Err(error) = self
+            .check_worker()
+            .await
+            .and_then(|()| self.check_gpu_choice())
+        {
+            self.unload().await;
+            return Err(error);
+        }
+        self.verify()
     }
 
     fn verify(&self) -> Result<(), OracleError> {
@@ -656,10 +746,12 @@ impl LlamaOracle {
             .map_err(|error| OracleError::Backend(error.to_string()))
     }
 
-    async fn request_load(&self) -> Result<(Mark, Instant), OracleError> {
+    async fn request_load(&self) -> Result<(Mark, Instant, bool), OracleError> {
         self.verify()?;
-        self.admit().await?;
         let mark = self.placement.mark().await;
+        let limited = self.admit().await?;
+        self.verify()?;
+        self.check_gpu_choice()?;
         let started = Instant::now();
         // With --models-memory-margin the router waits for its measurement
         // child before acknowledging the load. A fitted split can take
@@ -671,20 +763,26 @@ impl LlamaOracle {
             .await
         {
             // A load already under way is followed like a new one.
-            Ok(_) => Ok((mark, started)),
+            Ok(_) => Ok((mark, started, limited)),
             Err(LlamaError::Starting | LlamaError::Unreachable) => Err(OracleError::Disconnected),
             Err(error) => Err(OracleError::Backend(error.to_string())),
         }
     }
 
     /// Request a load and wait until the router reports the model loaded.
-    async fn start_load(&self) -> Result<StartedLoad, OracleError> {
-        let (mark, started) = self.request_load().await?;
+    async fn start_load(&mut self) -> Result<StartedLoad, OracleError> {
+        let (mark, started, limited) = self.request_load().await?;
         self.wait_loaded(started).await?;
-        Ok(StartedLoad {
-            mark,
-            load_time: started.elapsed(),
-        })
+        let load_time = started.elapsed();
+        if limited {
+            let Some(worker) = self.placement.worker(self.router_pid).await else {
+                self.unload().await;
+                return Err(OracleError::Gpu(GpuRefusal::Unreadable));
+            };
+            self.capped_worker = Some(worker);
+            self.admit_prompt().await?;
+        }
+        Ok(StartedLoad { mark, load_time })
     }
 
     async fn wait_loaded(&self, started: Instant) -> Result<(), OracleError> {
@@ -818,6 +916,13 @@ impl Oracle for LlamaOracle {
         &self.provider
     }
 
+    fn check_gpu_choice(&self) -> Result<(), OracleError> {
+        if self.gpu_choice.as_ref().is_some_and(|current| !current()) {
+            return Err(OracleError::Backend(GPU_CHOICE_CHANGED.into()));
+        }
+        Ok(())
+    }
+
     /// The router refuses to count tokens for a model that is not loaded,
     /// and starts no worker for the request, so the model loads first. The
     /// GPU is checked before the load request, as in [`Oracle::load`].
@@ -897,7 +1002,7 @@ impl Oracle for LlamaOracle {
     /// end-of-sequence token. A worker that exits during the request reports
     /// its exit code.
     async fn ask(&mut self, prompt: &RecallPrompt) -> Result<Answer, OracleError> {
-        self.verify()?;
+        self.admit_prompt().await?;
         match collect(&self.provider, prompt).await {
             Ok(answer) => Ok(answer),
             Err(error) => Err(match self.router.state().await {

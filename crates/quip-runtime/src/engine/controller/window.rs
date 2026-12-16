@@ -126,6 +126,7 @@ impl EngineRoutes {
     pub(crate) fn offers_full_window(&self, model: &str) -> bool {
         let capacity = self.capacity();
         capacity.full_window
+            && !self.gpus.tightened()
             && !self.removals.withdrawn(model)
             && !self.windows.stale.load(Ordering::Acquire)
             && (model.is_empty() || (capacity.serves(model) && capacity.is_configured(model)))
@@ -142,6 +143,45 @@ impl EngineRoutes {
             && self
                 .health_cap(&current, model)
                 .is_none_or(|cap| cap >= FULL_CONTEXT_TOKENS)
+    }
+
+    // The private worker bypasses ordinary publication. Grant its single
+    // route under the same stop gate, or let the caller reap the worker.
+    fn publish_window(
+        &self,
+        mut config: ExecutionConfig,
+        request: Request,
+        plan: &EnginePlan,
+    ) -> bool {
+        let stopped = self.swap_stopped.lock().expect("swap stop mutex");
+        if *stopped {
+            return false;
+        }
+        let capacity = Arc::new(GenerationCapacity::new(&config));
+        let inference = config.managed_inference.take().expect("managed inference");
+        *self.current.lock().expect("engine routes mutex") = Some(Generation {
+            temporary: true,
+            inference,
+            capacity,
+            activity: Arc::default(),
+        });
+        if !self.gpus.window_allowed(plan) {
+            // Keep ownership until restoration. This request never entered the worker.
+            let _ = request.reply.send(Routing::Blocked(
+                "The GPU limits changed before the 1M window opened.".into(),
+            ));
+            return true;
+        }
+        let route = self.route_current(
+            request.session,
+            request.run,
+            request.private,
+            &request.model,
+            Some(FULL_CONTEXT_TOKENS),
+            request.claim,
+        );
+        let _ = request.reply.send(route.into());
+        true
     }
 
     pub(super) fn temporary_window(&self) -> bool {
@@ -172,6 +212,10 @@ impl EngineRoutes {
             if self.gpus.ahead(owner) {
                 return Some(SwapCheck::Waiting);
             }
+        } else if self.gpus.reading_limit() {
+            // Restore onto the newly checked devices, never on the
+            // previous higher limits just because detection is underway.
+            return Some(SwapCheck::Waiting);
         }
         let deferred = self
             .windows
@@ -288,6 +332,9 @@ impl Managed {
         if routes.swap_stop_requested() {
             return Ok(SwapEnd::Unchanged);
         }
+        if !restore && !routes.gpus.window_allowed(&self.plan) {
+            return Ok(SwapEnd::Unchanged);
+        }
         let pending = routes.windows.pending.lock().expect("window queue").take();
         let request = match pending {
             Some(waiting) if waiting.reply.is_closed() => return Ok(SwapEnd::Unchanged),
@@ -305,7 +352,12 @@ impl Managed {
                     let _ = waiting.reply.send(route.into());
                     return Ok(SwapEnd::Unchanged);
                 }
-                if !self.plan.still_valid(paths, ordinary.as_ref()).await {
+                let valid = self.plan.still_valid(paths, ordinary.as_ref()).await;
+                if !routes.gpus.window_allowed(&self.plan) {
+                    *routes.windows.pending.lock().expect("window queue") = Some(waiting);
+                    return Ok(SwapEnd::Unchanged);
+                }
+                if !valid {
                     routes.windows.stale.store(true, Ordering::Release);
                 }
                 if !routes.offers_full_window(&waiting.model) {
@@ -341,29 +393,27 @@ impl Managed {
             return Ok(SwapEnd::Stopped);
         }
         if let Some(request) = request.filter(|request| !request.reply.is_closed()) {
+            if !routes.gpus.window_allowed(&self.plan) {
+                let _ = request.reply.send(Routing::Blocked(
+                    "The GPU limits changed before the 1M window opened.".into(),
+                ));
+                return self.restore_window(paths, restore).await;
+            }
             match self.plan.launch_full(paths, ordinary.as_ref()).await {
-                Ok((mut config, process)) => {
+                Ok((config, process)) => {
                     self.process = Some(process);
-                    let capacity = Arc::new(GenerationCapacity::new(&config));
-                    let inference = config.managed_inference.take().expect("managed inference");
-                    *routes.current.lock().expect("engine routes mutex") = Some(Generation {
-                        temporary: true,
-                        inference,
-                        capacity,
-                        activity: Arc::default(),
-                    });
-                    if !routes.swap_stop_requested() {
-                        let route = routes.route_current(
-                            request.session,
-                            request.run,
-                            request.private,
-                            &request.model,
-                            Some(FULL_CONTEXT_TOKENS),
-                            request.claim,
-                        );
-                        let _ = request.reply.send(route.into());
+                    if routes.publish_window(config, request, &self.plan) {
+                        return Ok(SwapEnd::WindowChanged);
                     }
-                    return Ok(SwapEnd::WindowChanged);
+                    routes.revoke();
+                    self.relaunch_pending = Some(Relaunch::Saved);
+                    self.process
+                        .as_mut()
+                        .expect("new window worker")
+                        .force_stop()
+                        .await?;
+                    self.process = None;
+                    return Ok(SwapEnd::Stopped);
                 }
                 Err(error) => {
                     let _ = request.reply.send(Routing::Blocked(format!(

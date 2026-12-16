@@ -266,15 +266,17 @@ fn diff(
         before.map(Item::as_table_like),
         after.map(Item::as_table_like),
     );
-    let (before_table, after_table) = match tables {
-        (Some(None), _) | (_, Some(None)) => {
-            if before.map(rendered) != after.map(rendered) {
-                record(path);
-            }
-            return;
+    // All, a list and a per-card map are alternative values of one setting.
+    // Removing the map one UUID at a time would leave an invalid empty choice.
+    if path.as_slice() == ["capacity", "gpus"]
+        || matches!(tables, (Some(None), _) | (_, Some(None)))
+    {
+        if before.map(rendered) != after.map(rendered) {
+            record(path);
         }
-        (before, after) => (before.flatten(), after.flatten()),
-    };
+        return;
+    }
+    let (before_table, after_table) = (tables.0.flatten(), tables.1.flatten());
     let mut keys: Vec<&str> = before_table
         .into_iter()
         .chain(after_table)
@@ -796,6 +798,32 @@ untrusted_content = "prompt"
             restart_pending(&before, &after).unwrap(),
             ["capacity.auto_probe"]
         );
+    }
+
+    #[test]
+    fn gpu_limits_change_as_one_setting_in_both_directions() {
+        use crate::capacity::host::GpuChoice;
+        let first = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+        let second = "GPU-f3a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+        let mut before = Settings::default();
+        for choice in [
+            GpuChoice::budgets([(first.to_owned(), 75), (second.to_owned(), 100)].into()),
+            GpuChoice::budgets([(first.to_owned(), 60), (second.to_owned(), 100)].into()),
+            GpuChoice::listed([second]),
+            GpuChoice::budgets([(second.to_owned(), 70)].into()),
+            GpuChoice::All,
+        ] {
+            let mut after = before.clone();
+            after.capacity.gpus = choice;
+            let changed = changes(&before, &after).unwrap();
+            assert_eq!(paths(&changed), [("capacity.gpus", ApplyClass::NextUse)]);
+            assert_eq!(
+                before.with_changes(&before, &after, |_| true).unwrap(),
+                after
+            );
+            assert!(changes(&after, &after).unwrap().is_empty());
+            before = after;
+        }
     }
 
     #[test]

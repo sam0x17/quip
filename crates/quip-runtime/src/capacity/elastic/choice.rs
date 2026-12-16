@@ -65,7 +65,12 @@ pub struct Candidate {
     static_rows: bool,
     concurrent: bool,
     score: f64,
-    automatic_gpu: Option<(u32, f64)>,
+    automatic_gpu: Option<(Vec<u32>, f64)>,
+    gpu_groups: Vec<Vec<String>>,
+    worker_indexes: Vec<Option<u32>>,
+    gpu_choice: Option<crate::capacity::host::GpuChoice>,
+    // Index zero is the measured throughput at one ordinary chat.
+    root_rates: Vec<f64>,
 }
 
 fn positive(rate: f64) -> bool {
@@ -81,7 +86,7 @@ impl Candidate {
     ) -> Result<Self, String> {
         let backend = match memory {
             MemoryBudget::Mac(_) => "omlx",
-            MemoryBudget::Gpu(_) | MemoryBudget::Split(_) => "llama.cpp",
+            MemoryBudget::Gpu(_) | MemoryBudget::Split(_) | MemoryBudget::Copies(_) => "llama.cpp",
         };
         if profile.backend != backend
             || profile.validate().is_err()
@@ -102,12 +107,13 @@ impl Candidate {
         };
         let two = aggregate(n.min(2));
         let four = aggregate(n.min(4));
-        let validation_digest = plan.validation_digest(profile, memory);
+        let validation_digest = plan.allocation_digest(profile, memory, Some(&evaluation));
         let same_profile = data.validated_plan.as_deref() == Some(validation_digest.as_str());
         // A split needs an actual check on these devices. Derived
         // single-card or other-layout costs are useful for forecasts.
         let verified = data.basis == Basis::Measured
-            || (data.basis == Basis::Derived && !matches!(memory, MemoryBudget::Split(_)));
+            || (data.basis == Basis::Derived
+                && matches!(memory, MemoryBudget::Mac(_) | MemoryBudget::Gpu(_)));
         let validation = same_profile
             && verified
             && data.validated_window >= evaluation.largest_routable
@@ -169,7 +175,35 @@ impl Candidate {
         } else {
             0.
         };
+        // Only a simultaneous measurement of this whole layout can
+        // authorize extra root windows. Agent-only copies never count.
+        let roots = evaluation.root_slots(&plan, ROOT_WINDOW);
+        // Simultaneous load includes dedicated child workers as well.
+        let rows = plan
+            .copies
+            .iter()
+            .map(|copy| usize::from(copy.sequences))
+            .sum::<usize>();
+        let measured = u8::try_from(rows).ok().is_some_and(|n| {
+            // A larger layout can be launched for fewer requests. Check
+            // all the counts it could serve, including odd occupancies.
+            (1..=n).all(|count| {
+                aggregate(count)
+                    .zip(aggregate(count / 2))
+                    .is_some_and(|(full, half)| full >= half)
+            })
+        });
         Ok(Self {
+            root_rates: if data.basis == Basis::Measured && measured {
+                (1..=roots)
+                    .map(|count| aggregate(count as u8).expect("checked rate"))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            gpu_groups: Vec::new(),
+            worker_indexes: Vec::new(),
+            gpu_choice: None,
             automatic_gpu: None,
             plan,
             evaluation,
@@ -181,9 +215,8 @@ impl Candidate {
         })
     }
 
-    /// Rank automatic single-card alternatives using the current driver
-    /// indexes. The UUID still identifies the measured card. A layer
-    /// split is one candidate and keeps its validated device order.
+    /// Bind validated GPU groups to eligible physical devices. Order
+    /// matters within a split. Driver indexes only break automatic ties.
     pub fn from_inventory(
         profile: &CapacityProfile,
         plan: CapacityPlan,
@@ -191,20 +224,92 @@ impl Candidate {
         data: &Measurements,
         inventory: &crate::capacity::host::DetectedGpus,
     ) -> Result<Self, String> {
-        let mut candidate = Self::new(profile, plan, memory, data)?;
-        if let MemoryBudget::Gpu(gpu) = memory
-            && inventory.choice.is_all()
-            && candidate.plan.copies[0].devices.is_none()
+        let mut bounded = memory.clone();
+        let groups: Vec<&mut [GpuMemory]> = match &mut bounded {
+            MemoryBudget::Mac(_) => return Self::new(profile, plan, memory, data),
+            MemoryBudget::Gpu(gpu) => vec![std::slice::from_mut(gpu)],
+            MemoryBudget::Split(gpus) => vec![gpus],
+            MemoryBudget::Copies(groups) => groups.iter_mut().map(Vec::as_mut_slice).collect(),
+        };
+        if plan.copies.len() != groups.len() {
+            return Err("each worker must have one measured GPU group".into());
+        }
+        let mut indexes = Vec::new();
+        let mut gpu_groups = Vec::new();
+        for (group, copy) in groups.into_iter().zip(&plan.copies) {
+            let shape = LinuxLayout::new(copy.sequences, copy.layout, copy.kv_cache)?;
+            let mut ids = Vec::new();
+            for gpu in group {
+                let id = &gpu.device_uuid;
+                let mut matches = inventory
+                    .selection
+                    .used
+                    .iter()
+                    .filter(|card| card.device.uuid.eq_ignore_ascii_case(id));
+                let card = matches.next().filter(|card| {
+                    !card.unqualified
+                        && inventory.choice.includes(id)
+                        && card
+                            .device
+                            .memory_total_mib
+                            .is_some_and(|mib| gpu.available <= mib.saturating_mul(MIB))
+                });
+                let Some(card) = card.filter(|_| matches.next().is_none()) else {
+                    return Err("each measured GPU must match one qualified selected card".into());
+                };
+                indexes.push(card.details.as_ref().and_then(|info| info.index));
+                ids.push(id.clone());
+                if let Some(limit) = inventory.choice.limit_mib(id, card.device.memory_total_mib) {
+                    let held = gpu
+                        .held
+                        .ok_or_else(|| format!("GPU {id} has no current Quip memory reading"))?;
+                    let bytes = limit.checked_mul(MIB).ok_or("GPU budget overflow")?;
+                    if held > bytes {
+                        return Err(format!("GPU {id} is already over its memory budget"));
+                    }
+                    *gpu = gpu.clone().with_limit(shape, bytes, held);
+                }
+            }
+            gpu_groups.push(ids);
+        }
+        let mut candidate = Self::new(profile, plan, &bounded, data)?;
+        if gpu_groups.iter().all(|group| group.len() == 1) {
+            candidate.worker_indexes = indexes.clone();
+        }
+        candidate.gpu_groups = gpu_groups;
+        candidate.gpu_choice = Some(inventory.choice.clone());
+        if candidate
+            .plan
+            .copies
+            .iter()
+            .all(|copy| copy.devices.is_none())
+            && let Some(mut indexes) = indexes.into_iter().collect::<Option<Vec<_>>>()
         {
-            candidate.automatic_gpu = inventory
-                .selection
-                .used
-                .iter()
-                .find(|card| !card.unqualified && card.device.uuid == gpu.device_uuid)
-                .and_then(|card| card.details.as_ref()?.index)
-                .map(|index| (index, data.single_decode));
+            indexes.sort_unstable();
+            candidate.automatic_gpu = Some((indexes, data.single_decode));
         }
         Ok(candidate)
+    }
+
+    /// Physical devices for each domain, in the order checked by
+    /// `from_inventory`. Empty without a verified inventory match.
+    pub fn gpu_groups(&self) -> &[Vec<String>] {
+        &self.gpu_groups
+    }
+
+    /// Keep measured plan order for mixed or pinned workers. Only
+    /// equivalent automatic copies can break a tie by driver index.
+    pub(crate) fn worker_preference(&self, index: usize) -> u32 {
+        let first = &self.plan.copies[0];
+        if first.devices.is_none()
+            && self.plan.copies.iter().all(|copy| copy == first)
+            && self.worker_indexes.len() == self.plan.copies.len()
+            && self.worker_indexes.iter().all(Option::is_some)
+        {
+            self.worker_indexes[index].unwrap_or_default()
+        } else {
+            0
+        }
     }
 
     pub fn plan(&self) -> &CapacityPlan {
@@ -242,6 +347,17 @@ impl Candidate {
         )
     }
 
+    fn ordinary(&self, profile: &CapacityProfile, pins: &CapacityPins) -> bool {
+        self.score > 0.
+            && !self.static_rows
+            && self.plan.copies.iter().enumerate().all(|(index, copy)| {
+                !copy.on_demand
+                    && (profile.backend != "omlx"
+                        || copy.memory != Memory::SsdPle
+                        || pins.ssd_pinned(index))
+            })
+    }
+
     fn preferred_to(&self, other: &Self) -> bool {
         let priority = |candidate: &Self| {
             if candidate.concurrent {
@@ -261,9 +377,12 @@ impl Candidate {
         if (self.score - other.score).abs() > 0.01 * self.score.max(other.score) {
             return self.score > other.score;
         }
-        if let Some(((index, speed), (other_index, other_speed))) =
-            self.automatic_gpu.zip(other.automatic_gpu)
+        if let Some(((index, speed), (other_index, other_speed))) = self
+            .automatic_gpu
+            .as_ref()
+            .zip(other.automatic_gpu.as_ref())
             && self.plan == other.plan
+            && index.len() == other_index.len()
             && self.score == other.score
         {
             // The capacity score caps speed near the baseline, so a
@@ -304,6 +423,7 @@ pub fn select<'a>(
     let identity = profile.digest();
     for candidate in candidates {
         if candidate.profile != identity
+            || !candidate.evaluation.other_domains.is_empty()
             || health_cap.is_some_and(|cap| cap < candidate.evaluation.largest_routable)
         {
             continue;
@@ -321,21 +441,7 @@ pub fn select<'a>(
         {
             selection.full_context = Some(candidate);
         }
-        if !matches
-            || candidate.score == 0.
-            || candidate.static_rows
-            || candidate
-                .plan
-                .copies
-                .iter()
-                .enumerate()
-                .any(|(index, copy)| {
-                    copy.on_demand
-                        || (profile.backend == "omlx"
-                            && copy.memory == Memory::SsdPle
-                            && !pins.ssd_pinned(index))
-                })
-        {
+        if !matches || !candidate.ordinary(profile, pins) {
             continue;
         }
         let best = if candidate.validation {
@@ -357,4 +463,106 @@ pub fn select<'a>(
         }
     }
     selection
+}
+
+/// Potential service at a safe launch boundary. The caller retains
+/// ownership of queued requests and of all current reservations.
+#[derive(Debug)]
+pub struct DemandSelection<'a> {
+    pub candidate: Option<&'a Candidate>,
+    pub runnable: usize,
+    pub queued: usize,
+}
+
+/// Count ordinary chats with the same minimum context requirement.
+/// A saved window or explicit request survives even a short prompt.
+#[derive(Debug, Copy, Clone)]
+pub struct RootDemand {
+    count: usize,
+    window: u64,
+}
+
+impl RootDemand {
+    pub fn new(count: usize) -> Self {
+        Self {
+            count,
+            window: ROOT_WINDOW,
+        }
+    }
+
+    pub fn at_least(mut self, tokens: u64) -> Self {
+        self.window = self.window.max(tokens);
+        self
+    }
+}
+
+/// Select for a group of Linux root requests. Build candidates
+/// with `from_inventory` against the same fresh inventory and capped free
+/// memory. Remove failed layouts until verified again. Never infer that two
+/// separately successful trials certify an untested combination.
+pub fn select_for_demand<'a>(
+    profile: &CapacityProfile,
+    candidates: &'a [Candidate],
+    pins: &CapacityPins,
+    health_cap: Option<u64>,
+    demand: RootDemand,
+    current: &crate::capacity::host::GpuChoice,
+) -> DemandSelection<'a> {
+    let requested = demand.count;
+    let mut result = DemandSelection {
+        candidate: None,
+        runnable: 0,
+        queued: requested,
+    };
+    if requested == 0 || profile.backend != "llama.cpp" {
+        return result;
+    }
+    let identity = profile.digest();
+    // Compare measured throughput at the actual occupancy. A larger
+    // window alone must not outweigh faster independent workers.
+    let mut best = None;
+    for candidate in candidates {
+        if candidate.profile != identity
+            || candidate.gpu_groups.is_empty()
+            || candidate.gpu_choice.as_ref() != Some(current)
+            || candidate.root_rates.is_empty()
+            || candidate
+                .plan
+                .copies
+                .iter()
+                .any(|copy| copy.layout != Layout::Fixed)
+            || !candidate.validation
+            || !pins.matches(&candidate.plan)
+            || !candidate.ordinary(profile, pins)
+            || health_cap.is_some_and(|cap| cap < candidate.evaluation.largest_routable)
+        {
+            continue;
+        }
+        let slots = candidate
+            .evaluation
+            .root_slots(&candidate.plan, demand.window);
+        let runnable = requested.min(slots);
+        if runnable == 0 {
+            continue;
+        }
+        let rank = (
+            runnable,
+            candidate.root_rates[runnable - 1],
+            std::cmp::Reverse(candidate.gpu_groups.iter().map(Vec::len).sum::<usize>()),
+            std::cmp::Reverse(slots),
+        );
+        if best.is_none_or(|prior| {
+            rank > prior
+                || (rank == prior
+                    && result
+                        .candidate
+                        .is_some_and(|other| candidate.preferred_to(other)))
+        }) {
+            best = Some(rank);
+            result.candidate = Some(candidate);
+            result.runnable = runnable;
+            result.queued = requested - result.runnable;
+        }
+    }
+    result
 }

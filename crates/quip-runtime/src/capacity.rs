@@ -249,6 +249,13 @@ pub struct CapacityTarget {
     pub gpus: GpuFacts,
 }
 
+/// A settings preview keeps a failed fit estimate distinct from the minimum
+/// window used to construct a target. A matching measurement takes precedence.
+pub struct GpuPreview {
+    pub target: CapacityTarget,
+    pub insufficient_budget: bool,
+}
+
 impl CapacityTarget {
     /// The target for saved settings on this host as it is now. Managed
     /// llama.cpp names the quantization tier setup installs, and the GPUs
@@ -304,11 +311,25 @@ impl CapacityTarget {
         host: &HostFacts,
         gpus: &GpuFacts,
     ) -> Option<Self> {
-        let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+        let ExecutionSettings::ManagedLlamaCpp(_) = &settings.execution else {
             return Self::for_settings_on(settings, host, gpus);
         };
+        Some(Self::gpu_preview(settings, config_dir, host, gpus)?.target)
+    }
+
+    /// Estimate the managed llama.cpp choice with the installed weights and
+    /// the proposed device budgets in one pass.
+    pub fn gpu_preview(
+        settings: &Settings,
+        config_dir: &Path,
+        host: &HostFacts,
+        gpus: &GpuFacts,
+    ) -> Option<GpuPreview> {
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+            return None;
+        };
         let (_, tier) = installed_tier(settings, config_dir, managed)?;
-        Self::llama(
+        Self::llama_preview(
             managed,
             tier,
             host,
@@ -441,6 +462,16 @@ impl CapacityTarget {
         allow_partial_offload: bool,
         gpus: &GpuFacts,
     ) -> Option<Self> {
+        Some(Self::llama_preview(managed, tier, host, allow_partial_offload, gpus)?.target)
+    }
+
+    fn llama_preview(
+        managed: &ManagedLlamaSettings,
+        tier: GgufTier,
+        host: &HostFacts,
+        allow_partial_offload: bool,
+        gpus: &GpuFacts,
+    ) -> Option<GpuPreview> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
         let model_limit = u64::from(entry.mac_profile.context_tokens);
@@ -453,28 +484,35 @@ impl CapacityTarget {
         } = LlamaSet::plan(entry, tier, &gpus)?;
         // Use the same reserved memory, installed tensor sizes and split
         // as the launcher. Live memory admission still runs before loading.
-        let fallback = if managed.context_tokens.is_some() {
-            configured
-        } else {
-            let estimate = static_ceiling.or_else(|| {
-                let devices = gpus.known()?.split_devices()?;
-                let [device] = devices.as_slice() else {
-                    return None;
-                };
-                let overhead = plan::OverheadEstimate::find(
+        let mut estimated = static_ceiling;
+        let mut insufficient_budget = false;
+        if let Some(set) = gpus.known() {
+            if set.used.len() > 1 {
+                insufficient_budget = set.limits.is_some() && estimated.is_none();
+            } else if let Some(devices) = set.split_devices()
+                && let [device] = devices.as_slice()
+                && let Some(overhead) = plan::OverheadEstimate::find(
                     candidate.gguf_architecture,
                     candidate.backend_source_revision,
-                )?;
-                plan::VramModel {
+                )
+            {
+                let model = plan::VramModel {
                     weights_bytes: tier.files.weights_bytes.gpu_resident_without_mtp(),
                     projector_bytes: tier.files.projector_bytes.gpu_resident,
                     overhead,
-                }
-                .ceiling_with_margin(device.usable_bytes(), model_limit)
-            });
-            plan::automatic_window(estimate, model_limit)
+                };
+                let available = device.usable_bytes();
+                estimated = model.ceiling_with_margin(available, model_limit);
+                insufficient_budget =
+                    set.limits.is_some() && model.predict(plan::MINIMUM_CONTEXT) > available;
+            }
+        }
+        let fallback = if managed.context_tokens.is_some() {
+            configured
+        } else {
+            plan::automatic_window(estimated, model_limit)
         };
-        Some(Self {
+        let target = Self {
             profile: CapacityProfile {
                 host: fingerprint(&facts),
                 backend: candidate.backend.into(),
@@ -495,6 +533,10 @@ impl CapacityTarget {
             instances: InstancePolicy::Automatic { max: 1 },
             allow_partial_offload,
             gpus,
+        };
+        Some(GpuPreview {
+            target,
+            insufficient_budget,
         })
     }
 
@@ -781,6 +823,10 @@ impl LlamaSet {
         if worker != plan::LinuxLayout::default() {
             backend_revision.push_str(" plan:");
             backend_revision.push_str(short_digest(&worker.load_digest()));
+        }
+        if let Some(key) = gpus.known().and_then(|set| set.budget_digest()) {
+            backend_revision.push_str(" budget:");
+            backend_revision.push_str(&key);
         }
         if let Some(token) = gpus.token() {
             backend_revision.push(' ');
@@ -1368,10 +1414,13 @@ impl ReceiptGuard {
         let directory =
             Directory::create(&state_dir.join(RECEIPT_DIRECTORY)).map_err(settings_io)?;
         let lock = directory.try_lock("receipts.lock").map_err(settings_io)?;
-        Ok(Self {
+        let guard = Self {
             directory,
             _lock: lock,
-        })
+        };
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        guard.recover_inventory()?;
+        Ok(guard)
     }
 
     pub(crate) fn write_receipt(&self, receipt: &CapacityReceipt) -> io::Result<PathBuf> {

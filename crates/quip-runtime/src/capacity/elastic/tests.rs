@@ -35,6 +35,7 @@ fn plan(n: u8, mode: Memory) -> CapacityPlan {
 fn gpu_memory(n: u8) -> MemoryBudget {
     MemoryBudget::Gpu(GpuMemory {
         device_uuid: "GPU-A".into(),
+        held: Some(0),
         available: 24_066 * MIB,
         intercept: 17_157_376_512 + 1_562 * MIB + 57_491_072,
         per_sequence: 66_158_592,
@@ -494,6 +495,7 @@ fn split_projection(
     let state = (631 * MIB).div_ceil(10);
     let card = |uuid: &str, base: u64, delta: u64| GpuMemory {
         device_uuid: uuid.into(),
+        held: Some(0),
         available: (22_996 + 1_024) * MIB,
         intercept: (base + if q4 { delta } else { 0 }) * MIB - state,
         per_sequence: state,
@@ -654,3 +656,5 @@ fn linux_layout_limits_the_split_to_its_weakest_member_and_binds_device_order() 
         );
     }
 }
+
+mod linux_demand;

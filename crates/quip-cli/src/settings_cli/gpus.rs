@@ -1,6 +1,6 @@
 //! `quip settings set capacity.gpus`: GPU indexes, UUID prefixes or full
-//! UUIDs become the full UUIDs the file stores, checked against the GPUs
-//! this host lists so a choice always keeps one the model can use.
+//! UUIDs become full UUIDs, checked against the GPUs this host lists.
+//! An optional percentage limits VRAM per card, e.g. `0:70%,1:100%`.
 
 use quip_runtime::{
     ExecutionSettings, RuntimePaths, Settings,
@@ -13,6 +13,8 @@ use quip_runtime::{
         },
     },
 };
+
+use std::collections::BTreeMap;
 
 const KEY: &str = "capacity.gpus";
 
@@ -117,17 +119,14 @@ pub(crate) fn prepare(
         Ok(inventory) => inventory,
         Err(error) => {
             // Full UUIDs need no inventory; they are saved unchecked.
-            let uuids = entries
-                .iter()
-                .map(|entry| match entry {
-                    Entry::Uuid(uuid) => Ok(uuid.clone()),
-                    Entry::Index(_) | Entry::Prefix { .. } => Err(format!(
-                        "{KEY}: could not list the GPUs ({error}); give full UUIDs, or all"
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let choice = resolve_choice(&entries, |entry| match entry {
+                Entry::Uuid(uuid) => Ok(uuid.clone()),
+                Entry::Index(_) | Entry::Prefix { .. } => Err(format!(
+                    "{KEY}: could not list the GPUs ({error}); give full UUIDs, or all"
+                )),
+            })?;
             return Ok(Prepared {
-                value: Some(toml_list(&GpuChoice::listed(uuids))),
+                value: Some(toml_value(&choice)),
                 notes: vec![format!(
                     "{KEY} was not checked against this host's GPUs, because they could not be \
                      listed ({error})."
@@ -136,14 +135,7 @@ pub(crate) fn prepare(
             });
         }
     };
-    let uuids = entries
-        .iter()
-        .map(|entry| resolve(entry, &inventory))
-        .collect::<Result<Vec<_>, _>>()?;
-    let choice = GpuChoice::listed(uuids);
-    if let Err(message) = choice.validate() {
-        return Err(message.into());
-    }
+    let choice = resolve_choice(&entries, |entry| resolve(entry, &inventory))?;
     let selection = LLAMA_GPU.select_all(
         &inventory.devices,
         inventory.details.as_deref(),
@@ -196,15 +188,24 @@ pub(crate) fn prepare(
             HostFact::short_gpu_uuid(uuid)
         ));
     }
-    // The engine splits the model across every GPU it uses.
-    let labels: Vec<String> = selection.launched().iter().map(|gpu| gpu.label()).collect();
+    let labels: Vec<String> = selection
+        .launched()
+        .iter()
+        .map(|gpu| {
+            let mut label = gpu.label();
+            if matches!(choice, GpuChoice::Budgets(_)) {
+                label.push_str(&format!(" at {}% VRAM", choice.percent(&gpu.device.uuid)));
+            }
+            label
+        })
+        .collect();
     let engine = join(&labels, "and");
     Ok(Prepared {
-        value: Some(toml_list(&choice)),
+        value: Some(toml_value(&choice)),
         notes,
         engine: Some(EngineChoice {
             label: engine,
-            gpus: GpuFacts::Known(GpuSetFacts::of(&selection)),
+            gpus: GpuFacts::Known(GpuSetFacts::for_choice(&selection, &choice)),
         }),
     })
 }
@@ -219,12 +220,18 @@ pub(crate) fn engine_note(
 ) -> String {
     let engine = &choice.label;
     let mut note = format!("{KEY}: the engine switches to {engine} when it is next idle");
-    if let Some(target) =
-        CapacityTarget::for_installation_on(settings, &paths.config, host, &choice.gpus)
+    if let Some(preview) = CapacityTarget::gpu_preview(settings, &paths.config, host, &choice.gpus)
     {
         // An earlier measurement can restore a receipt for the choice, or
         // give it a provisional floor.
-        let (lookup, capacity) = target.resolve_earlier(&paths.state, &host.fingerprint_facts());
+        let (lookup, capacity) = preview
+            .target
+            .resolve_earlier(&paths.state, &host.fingerprint_facts());
+        if preview.insufficient_budget && capacity.measured.is_none() {
+            return format!(
+                "{KEY}: {engine}. The model is unlikely to fit. Increase the VRAM budget or add a GPU."
+            );
+        }
         if !matches!(lookup, ReceiptLookup::Matched(_)) {
             let limit = capacity.limit;
             note.push_str(&format!(
@@ -241,7 +248,7 @@ pub(crate) fn engine_note(
 /// list. An entry may be a label as `quip doctor` and `quip probe --plan`
 /// print it, `GPU 1 (GPU-f3a81c52…)` or `GPU-f3a81c52…`, which names the
 /// GPU by the start of its UUID.
-fn entries(value: &str) -> Result<Vec<Entry>, String> {
+fn entries(value: &str) -> Result<Vec<(Entry, u8)>, String> {
     let texts: Vec<String> = match value.strip_prefix('[') {
         Some(list) => toml_strings(list)
             .ok_or_else(|| format!("{KEY} must be \"all\" or a list of GPU UUIDs"))?,
@@ -256,28 +263,64 @@ fn entries(value: &str) -> Result<Vec<Entry>, String> {
     texts
         .iter()
         .map(|text| {
-            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
-                return text
-                    .parse()
-                    .map(Entry::Index)
-                    .map_err(|_| format!("{KEY}: no GPU has index {text}"));
-            }
-            let uuid = lowercase_uuid(label_uuid(text));
-            if canonical_uuid(&uuid) {
-                Ok(Entry::Uuid(uuid))
-            } else if uuid.starts_with("GPU-") {
-                Ok(Entry::Prefix {
-                    prefix: uuid,
-                    given: text.clone(),
-                })
+            let (id, percent) = if let Some((id, value)) = text.split_once(':') {
+                let value = value.trim();
+                let limit = value.strip_suffix('%').unwrap_or(value);
+                let limit = limit
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&p| p <= 100)
+                    .ok_or_else(|| {
+                        format!("{KEY}: use a VRAM percentage from 0 to 100, e.g. 0:75%,1:100%")
+                    })?;
+                (id.trim(), limit)
             } else {
-                Err(format!(
-                    "{KEY} takes all, nvidia-smi indexes such as 0,1, or GPU UUIDs such as \
-                     GPU-e97ced9a, not {text:?}"
-                ))
-            }
+                (text.as_str(), 100)
+            };
+            Ok((entry(id)?, percent))
         })
         .collect()
+}
+
+fn entry(text: &str) -> Result<Entry, String> {
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return text
+            .parse()
+            .map(Entry::Index)
+            .map_err(|_| format!("{KEY}: no GPU has index {text}"));
+    }
+    let uuid = lowercase_uuid(label_uuid(text));
+    if canonical_uuid(&uuid) {
+        Ok(Entry::Uuid(uuid))
+    } else if uuid.starts_with("GPU-") {
+        Ok(Entry::Prefix {
+            prefix: uuid,
+            given: text.to_owned(),
+        })
+    } else {
+        Err(format!(
+            "{KEY} takes all, nvidia-smi indexes such as 0,1, or GPU UUIDs such as \
+             GPU-e97ced9a, not {text:?}"
+        ))
+    }
+}
+
+fn resolve_choice(
+    entries: &[(Entry, u8)],
+    resolve: impl Fn(&Entry) -> Result<String, String>,
+) -> Result<GpuChoice, String> {
+    let mut limits = BTreeMap::new();
+    for (entry, percent) in entries {
+        if let Some(previous) = limits.insert(resolve(entry)?, *percent)
+            && previous != *percent
+        {
+            return Err(format!("{KEY}: conflicting VRAM limits for the same GPU"));
+        }
+    }
+    limits.retain(|_, percent| *percent > 0);
+    let choice = GpuChoice::budgets(limits);
+    choice.validate()?;
+    Ok(choice)
 }
 
 /// The UUID or UUID prefix `text` names: `text` itself, or the
@@ -385,13 +428,22 @@ fn short_label(inventory: &DetectedGpus, uuid: &str) -> String {
     HostFact::gpu_short_label(index, uuid)
 }
 
-/// `["GPU-…", "GPU-…"]`.
-fn toml_list(choice: &GpuChoice) -> String {
-    let GpuChoice::Listed(uuids) = choice else {
-        return "\"all\"".into();
-    };
-    let quoted: Vec<String> = uuids.iter().map(|uuid| format!("\"{uuid}\"")).collect();
-    format!("[{}]", quoted.join(", "))
+/// The identifiers are full, validated UUIDs before formatting TOML.
+fn toml_value(choice: &GpuChoice) -> String {
+    match choice {
+        GpuChoice::All => "\"all\"".into(),
+        GpuChoice::Listed(uuids) => {
+            let quoted: Vec<_> = uuids.iter().map(|uuid| format!("\"{uuid}\"")).collect();
+            format!("[{}]", quoted.join(", "))
+        }
+        GpuChoice::Budgets(limits) => {
+            let pairs: Vec<_> = limits
+                .iter()
+                .map(|(uuid, percent)| format!("\"{uuid}\" = {percent}"))
+                .collect();
+            format!("{{ {} }}", pairs.join(", "))
+        }
+    }
 }
 
 /// `A`, `A or B`, `A, B or C`.

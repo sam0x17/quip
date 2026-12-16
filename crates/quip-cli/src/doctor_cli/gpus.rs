@@ -109,6 +109,7 @@ pub(super) fn describe(
     let chosen = match choice {
         GpuChoice::All => "capacity.gpus = all".to_owned(),
         GpuChoice::Listed(uuids) => format!("capacity.gpus lists {}", uuids.len()),
+        GpuChoice::Budgets(limits) => format!("capacity.gpus sets {} VRAM limits", limits.len()),
     };
     let listed = match selection.listed {
         0 => "The NVIDIA driver lists no GPU".to_owned(),
@@ -128,7 +129,7 @@ pub(super) fn describe(
         Some(gpu) => format!(
             "{listed}; the model uses {}{} ({chosen}).",
             HostFact::gpu_short_label(index_of(&gpu.device.uuid), &gpu.device.uuid),
-            if matches!(choice, GpuChoice::Listed(_)) && selection.listed > 1 {
+            if !choice.is_all() && selection.listed > 1 {
                 " only"
             } else {
                 ""
@@ -140,10 +141,18 @@ pub(super) fn describe(
     let mut notice = selection.used.is_empty() || !selection.missing.is_empty();
     for device in &inventory.devices {
         let label = HostFact::gpu_label(index_of(&device.uuid), &device.uuid);
-        let memory = device.memory_total_mib.map_or_else(
+        let mut memory = device.memory_total_mib.map_or_else(
             || "memory unknown".to_owned(),
             |mib| format!("{} MiB", grouped(mib)),
         );
+        if matches!(choice, GpuChoice::Budgets(_)) {
+            let percent = choice.percent(&device.uuid);
+            memory.push_str(&format!(", VRAM limit {percent}%"));
+            if let Some(total) = device.memory_total_mib {
+                let cap = total as f64 * f64::from(percent) / 102_400.0;
+                memory.push_str(&format!(" ({cap:.1} GiB)"));
+            }
+        }
         let role = match used.iter().position(|gpu| gpu.device.uuid == device.uuid) {
             Some(index) => {
                 let display = used[index]

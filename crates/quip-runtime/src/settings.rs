@@ -281,6 +281,17 @@ fn probe_off(mode: &quip_types::AutoProbe) -> bool {
 }
 
 impl CapacitySettings {
+    // Keep a hand-edited file readable. The running engine must see a
+    // tighter cap immediately, even when the requested mode conflicts.
+    pub(crate) fn validate_gpu_edit(&self) -> SettingsResult<()> {
+        if self.allow_partial_offload && self.gpus.has_limits() {
+            return Err(SettingsError::Invalid(
+                "partial offload requires an unrestricted GPU budget. Turn off capacity.allow_partial_offload or remove the GPU limits",
+            ));
+        }
+        Ok(())
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }

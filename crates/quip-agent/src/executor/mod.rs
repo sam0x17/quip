@@ -1418,7 +1418,12 @@ impl Executor {
                     }
                     match self.count_fixed(provider, &fixed, signals).await {
                         FixedCount::Counted(tokens) => costs.count_system(tokens),
-                        FixedCount::Unavailable => {}
+                        FixedCount::Unavailable => {
+                            if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
+                        }
                         FixedCount::Cancelled => {
                             drop(permit);
                             return self
@@ -1600,6 +1605,12 @@ impl Executor {
                         if let Err(error) = &mut count {
                             mark_pool_retry(error);
                         }
+                    }
+                    if count.is_err()
+                        && let Some(ticket) = gate.and_then(InferenceGate::reassign_refused)
+                    {
+                        priority = Some(ticket);
+                        continue 'request;
                     }
                     if let (Err(error), Some(gate)) = (&count, gate)
                         && is_capacity(error)

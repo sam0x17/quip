@@ -35,6 +35,7 @@ fn host(uuids: &[&str], driver: &str) -> HostFacts {
 
 fn set(legacy: Option<&str>, used: &[&str]) -> GpuSetFacts {
     GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: legacy.map(Into::into),
         used: used.iter().map(|uuid| (*uuid).into()).collect(),

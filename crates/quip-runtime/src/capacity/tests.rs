@@ -53,6 +53,7 @@ fn llama_target_with_offload(context: Option<u32>, allow_partial_offload: bool) 
     };
     let host = validations::tests::host_on(&[FIRST], "595.91.07");
     let gpus = GpuFacts::Known(GpuSetFacts {
+        limits: None,
         listed: 1,
         legacy: Some(FIRST.into()),
         used: vec![FIRST.into()],
@@ -68,6 +69,7 @@ fn full_context_binds_the_legacy_gpu_even_if_the_normal_profile_omits_it() {
     for id in [FIRST, SECOND] {
         let host = validations::tests::host_on(&[id], "595.91.07");
         let gpus = GpuFacts::Known(GpuSetFacts {
+            limits: None,
             listed: 1,
             legacy: Some(id.into()),
             used: vec![id.into()],
@@ -108,6 +110,7 @@ fn one_gpu_q8_is_separate_from_f16_and_bound_to_the_pin() {
     };
     assert_eq!(on(GpuFacts::Unknown).full_context_cache(), KvCache::F16);
     let selected = on(GpuFacts::Known(GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: Some(FIRST.into()),
         used: vec![FIRST.into()],
@@ -123,6 +126,7 @@ fn one_gpu_q8_is_separate_from_f16_and_bound_to_the_pin() {
         target.profile.backend_revision
     );
     let split = on(GpuFacts::Known(GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: Some(FIRST.into()),
         used: vec![FIRST.into(), SECOND.into()],
@@ -638,6 +642,7 @@ fn a_measurement_names_the_gpus_it_spans_and_a_floor_says_it_is_provisional() {
             ..ManagedLlamaSettings::default()
         };
         let set = GpuSetFacts {
+            limits: None,
             listed: 2,
             legacy: Some(FIRST.into()),
             used: vec![FIRST.into(), SECOND.into()],
@@ -1254,6 +1259,7 @@ fn only_the_unambiguous_legacy_gpu_omits_the_set_token() {
     // A split cannot be planned without each GPU's total memory, and
     // neither launches. (Eligibility never uses such a GPU.)
     let unknown_total = GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: Some(FIRST.into()),
         used: vec![FIRST.into(), SECOND.into()],
@@ -1293,6 +1299,7 @@ fn linux_layout_marks_only_the_plan_when_the_worker_changes() {
     let target = llama_target(None);
     let entry = quip_models::catalog::catalog_entry(&target.profile.model).unwrap();
     let gpu = GpuFacts::Known(GpuSetFacts {
+        limits: None,
         listed: 2,
         legacy: Some(FIRST.into()),
         used: vec![SECOND.into()],

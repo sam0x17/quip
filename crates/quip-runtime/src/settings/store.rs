@@ -177,6 +177,7 @@ impl SettingsStore {
     /// Explicit initialization never replaces an existing settings file.
     pub fn initialize(&self, mut settings: Settings) -> SettingsResult<SettingsSnapshot> {
         settings.revision = 0;
+        settings.capacity.validate_gpu_edit()?;
         let document = settings.to_toml()?;
         let directory = self.directory(true)?;
         let _lock = directory.lock(SETTINGS_LOCK)?;
@@ -303,6 +304,7 @@ impl SettingsStore {
     ) -> SettingsResult<SettingsSnapshot> {
         require_writable(directory)?;
         let result = snapshot_from_document(directory.path(), document)?;
+        result.settings.capacity.validate_gpu_edit()?;
         // Advisory locking serializes cooperating writers. Rechecking the exact
         // bytes also detects manual edits made before the rename; filesystem
         // rename alone cannot serialize an editor that ignores this lock.
@@ -581,6 +583,12 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
     let after = settings_for_merge(&settings)?;
     let mut document = parse_document(&current.toml)?;
     let mut removed_comments = String::new();
+    if !matches!(
+        settings.capacity.gpus,
+        crate::capacity::host::GpuChoice::Budgets(_)
+    ) {
+        remove_gpu_table(&mut document, &mut removed_comments);
+    }
     merge_changes(
         document.as_item_mut(),
         before.as_item(),
@@ -787,6 +795,31 @@ fn insert_table(
     Ok(())
 }
 
+/// A whole-document save can write a GPU choice as `[capacity.gpus]`.
+/// Retain comments from that table and its UUID entries when replacing it
+/// with a list, the default, or the CLI's inline table.
+fn remove_gpu_table(document: &mut DocumentMut, comments: &mut String) {
+    let Some(capacity) = document
+        .get_mut("capacity")
+        .and_then(Item::as_table_like_mut)
+    else {
+        return;
+    };
+    let Some((key, item)) = capacity.get_key_value("gpus") else {
+        return;
+    };
+    let Some(limits) = item.as_table() else {
+        return;
+    };
+    keep_comments(key, item, comments);
+    for (name, _) in limits.iter() {
+        if let Some((key, item)) = limits.get_key_value(name) {
+            keep_comments(key, item, comments);
+        }
+    }
+    capacity.remove("gpus");
+}
+
 /// Paths name keys, never values, in errors: a value can be a credential.
 fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<String> {
     let keys = toml_edit::Key::parse(path).map_err(|_| {
@@ -802,6 +835,10 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
     }
     let edit = |item: Option<Item>| -> SettingsResult<String> {
         let mut document = parse_document(document)?;
+        let mut removed_comments = String::new();
+        if matches!(parents, [parent] if parent.get() == "capacity") && leaf.get() == "gpus" {
+            remove_gpu_table(&mut document, &mut removed_comments);
+        }
         let mut table: &mut dyn TableLike = document.as_table_mut();
         for key in parents {
             if !table.contains_key(key.get()) {
@@ -839,6 +876,7 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
         if unset {
             remove_emptied_tables(&mut document, parents);
         }
+        keep_removed_comments(&mut document, removed_comments);
         let document = document.to_string();
         Settings::from_toml(&document)?;
         Ok(document)
@@ -1501,6 +1539,51 @@ mod cache_tests {
     }
 
     #[test]
+    fn gpu_budget_tables_can_be_replaced_and_removed_across_editors() {
+        use crate::capacity::host::GpuChoice;
+        const ID: &str = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+        let budget = |percent| GpuChoice::budgets([(ID.to_owned(), percent)].into());
+        let document = format!(
+            r#"schema_version = 1
+revision = 1
+[execution]
+mode = "journal_only"
+[capacity]
+allow_partial_offload = true
+[capacity.gpus] # display cards
+"{ID}" = 75 # leave room
+"#
+        );
+        let inline = format!(r#"{{ "{ID}" = 55 }}"#);
+        let list = format!(r#"["{ID}"]"#);
+        for (value, expected) in [
+            (Some(inline.as_str()), budget(55)),
+            (Some(list.as_str()), GpuChoice::listed([ID])),
+            (None, GpuChoice::All),
+        ] {
+            let edited = set_leaf(&document, "capacity.gpus", value).unwrap();
+            let settings = Settings::from_toml(&edited).unwrap();
+            assert_eq!(settings.capacity.gpus, expected);
+            assert!(settings.capacity.allow_partial_offload);
+            assert!(edited.contains("# display cards") && edited.contains("# leave room"));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let base = store.initialize(Settings::default()).unwrap();
+        let mut edited = base.settings.clone();
+        edited.capacity.gpus = budget(75);
+        let staged = store.update_live(&base.settings, &edited).unwrap();
+        let saved = store
+            .set(&staged.stamp, "capacity.gpus", Some(&inline))
+            .unwrap();
+        assert_eq!(saved.settings.capacity.gpus, budget(55));
+        let cleared = store.update_live(&saved.settings, &base.settings).unwrap();
+        assert_eq!(cleared.settings.capacity.gpus, GpuChoice::All);
+        assert!(!cleared.toml.contains(ID));
+        assert!(!cleared.toml.contains("[capacity"));
+    }
+
+    #[test]
     fn set_edits_one_leaf_in_place_and_reads_values_as_literals_or_text() {
         let base = "# Keep this comment.\nschema_version = 1\nrevision = 2\nsystem_prompt = \"old\" # trailing\n\n[execution]\nmode = \"journal_only\"\n";
         let prompt = set_leaf(base, "system_prompt", Some("true")).unwrap();
@@ -1859,5 +1942,23 @@ mod cache_tests {
             store.set(&created.stamp, "goals.resume_after_restart", Some("true")),
             Err(SettingsError::Conflict)
         ));
+    }
+}
+
+#[test]
+fn limits_and_partial_offload_cannot_be_saved_together_in_either_order() {
+    let cap = r#"{ "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591" = 90 }"#;
+    let offload = ("capacity.allow_partial_offload", "true");
+    let gpus = ("capacity.gpus", cap);
+    for (first, second) in [(offload, gpus), (gpus, offload)] {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let original = store.initialize(Settings::default()).unwrap();
+        let saved = store.set(&original.stamp, first.0, Some(first.1)).unwrap();
+        let error = store
+            .set(&saved.stamp, second.0, Some(second.1))
+            .unwrap_err();
+        assert!(error.to_string().contains("partial offload"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
     }
 }

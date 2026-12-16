@@ -1,11 +1,14 @@
-//! GPU selection is a draft until the user leaves this page. In particular,
-//! cancelling an offer to probe restores the choice that opened the page.
+//! GPU limits stay in the settings draft until the user saves it.
 
-use super::{ListPage, Modal, Mode, change_choices, checkbox};
+use super::{ListPage, Modal, Mode, checkbox};
 use crate::settings::{
     GpuAvailability, GpuCapacity, GpuDraft, GpuFuture, GpuInventoryView, GpuRow,
 };
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::text::Line;
+use std::collections::BTreeMap;
 use tokio::sync::oneshot;
+use unicode_width::UnicodeWidthStr;
 
 enum Inventory {
     Reading(oneshot::Receiver<Result<GpuInventoryView, String>>),
@@ -18,26 +21,62 @@ pub(super) struct Panel {
     choice: GpuDraft,
     estimate: Option<GpuCapacity>,
     edited: bool,
+    sliders: Vec<Slider>,
+    dragging: Option<Slider>,
 }
 
-const TITLE: &str = "GPUs for the model";
+const STEP: u8 = 5;
+const STEPS: usize = (100 / STEP) as usize;
+
+#[derive(Clone, Copy)]
+struct Slider {
+    index: usize,
+    y: usize,
+    left: usize,
+}
+
+impl Slider {
+    fn percent(self, column: u16) -> u8 {
+        usize::from(column).saturating_sub(self.left).min(STEPS) as u8 * STEP
+    }
+}
+
+fn slider(percent: u8) -> String {
+    let point = usize::from((percent + STEP / 2) / STEP);
+    format!("{}●{}", "━".repeat(point), "─".repeat(STEPS - point))
+}
+
+const TITLE: &str = "GPU memory limits";
 const LAST: &str = "At least one GPU must stay checked.";
 
-fn checked(row: &GpuRow, choice: &GpuDraft) -> bool {
-    if matches!(row.availability, GpuAvailability::Ineligible(_)) {
-        return false;
-    }
+fn percent(row: &GpuRow, choice: &GpuDraft) -> u8 {
     match choice {
-        GpuDraft::All => matches!(row.availability, GpuAvailability::Eligible),
-        GpuDraft::Listed(ids) => ids.contains(&row.uuid),
+        GpuDraft::All if matches!(row.availability, GpuAvailability::Eligible) => 100,
+        GpuDraft::Listed(ids) if ids.contains(&row.uuid) => 100,
+        GpuDraft::Budgets(limits) => limits.get(&row.uuid).copied().unwrap_or(0),
+        _ => 0,
     }
 }
 
-fn selected(rows: &[GpuRow], choice: &GpuDraft) -> Vec<String> {
-    rows.iter()
-        .filter(|row| checked(row, choice) && matches!(row.availability, GpuAvailability::Eligible))
-        .map(|row| row.label.clone())
-        .collect()
+fn checked(row: &GpuRow, choice: &GpuDraft) -> bool {
+    percent(row, choice) > 0
+}
+
+fn control(row: &GpuRow, value: u8) -> String {
+    let memory = row.memory_total_mib.map_or_else(
+        || "VRAM unknown".to_owned(),
+        |mib| {
+            let total = mib as f64 / 1024.0;
+            let cap = total * f64::from(value) / 100.0;
+            format!("{cap:.1} of {total:.1} GiB")
+        },
+    );
+    format!(
+        "{}  {}  {value:>3}%  {memory}\n     {}",
+        row.label,
+        slider(value),
+        row.description
+    )
 }
 
 fn names(labels: &[String]) -> String {
@@ -47,40 +86,57 @@ fn names(labels: &[String]) -> String {
     }
 }
 
-fn change(rows: &[GpuRow], choice: &GpuDraft, index: usize) -> Result<GpuDraft, String> {
+fn change(
+    rows: &[GpuRow],
+    choice: &GpuDraft,
+    index: usize,
+    value: u8,
+    include_new: bool,
+) -> Result<GpuDraft, String> {
     let row = &rows[index];
     match &row.availability {
         GpuAvailability::Ineligible(reason) => {
             return Err(format!("{} cannot run the model. {reason}.", row.label));
         }
-        GpuAvailability::Missing if !checked(row, choice) => {
+        GpuAvailability::Missing if value != 0 || !checked(row, choice) => {
             return Err(format!("{} is no longer present.", row.label));
         }
         _ => {}
     }
-    let mut present = 0;
-    let mut ids = Vec::new();
+    let mut present = false;
+    let mut limits = BTreeMap::new();
     let mut all = true;
     for (i, item) in rows.iter().enumerate() {
-        let on = checked(item, choice) != (i == index);
-        if on {
-            ids.push(item.uuid.clone());
+        let limit = if i == index {
+            value
+        } else {
+            percent(item, choice)
+        };
+        if limit > 0 {
+            limits.insert(item.uuid.clone(), limit);
         }
         match item.availability {
-            GpuAvailability::Eligible if on => present += 1,
-            GpuAvailability::Eligible => all = false,
-            GpuAvailability::Missing if on => all = false,
+            GpuAvailability::Eligible => {
+                present |= limit != 0;
+                all &= limit == 100;
+            }
+            // Keep the original percentage through a temporary driver
+            // restriction. An edit to another card must not enable this one.
+            GpuAvailability::Ineligible(_) if !include_new && limit != 100 => all = false,
+            GpuAvailability::Missing if limit != 0 => all = false,
             _ => {}
         }
     }
-    if present == 0 {
+    if !present {
         return Err(LAST.into());
     }
     if all {
         return Ok(GpuDraft::All);
     }
-    ids.sort_unstable();
-    Ok(GpuDraft::Listed(ids))
+    if limits.values().all(|&limit| limit == 100) {
+        return Ok(GpuDraft::Listed(limits.into_keys().collect()));
+    }
+    Ok(GpuDraft::Budgets(limits))
 }
 
 impl Panel {
@@ -94,6 +150,8 @@ impl Panel {
             choice,
             estimate: None,
             edited: false,
+            sliders: Vec::new(),
+            dragging: None,
         }
     }
 
@@ -115,7 +173,7 @@ impl Panel {
         }
     }
 
-    fn label(&self, choice: &GpuDraft) -> String {
+    fn label(&self, choice: &GpuDraft, changed: bool) -> String {
         let view = match &self.inventory {
             Inventory::Reading(_) => return "GPUs: reading…".into(),
             Inventory::Failed(error) => return format!("GPUs: unreadable ({error})"),
@@ -138,18 +196,16 @@ impl Panel {
                 running.join(", ")
             ),
         };
-        let chosen = selected(&view.rows, choice);
+        let usable = view.rows.iter().any(|row| {
+            matches!(row.availability, GpuAvailability::Eligible) && checked(row, choice)
+        });
         if let Some(error) = &view.error {
             label.push_str(&format!(" · switch failed ({error})"));
-        } else if chosen.is_empty() {
+        } else if !usable {
             label.push_str(" · no usable GPU selected");
         } else if matches!(view.active.as_deref(), Some([])) {
             label.push_str(" · applies when the engine next starts");
-        } else if view.pending.is_some()
-            || view.active.as_ref().is_some_and(|active| {
-                active.len() != chosen.len() || active.iter().any(|gpu| !chosen.contains(gpu))
-            })
-        {
+        } else if view.pending.is_some() || changed {
             label.push_str(" · applies when the engine is next idle");
         }
         label
@@ -160,7 +216,7 @@ impl Panel {
             GpuDraft::All => {
                 "Will save as all GPUs, so a GPU added later joins automatically.".into()
             }
-            GpuDraft::Listed(_) => {
+            GpuDraft::Listed(_) | GpuDraft::Budgets(_) => {
                 let labels: Vec<_> = rows
                     .iter()
                     .filter(|row| checked(row, &self.choice))
@@ -187,12 +243,14 @@ impl Panel {
                 "Could not read GPUs ({error}). Reopen /settings to retry."
             )),
             Inventory::Ready(view) => {
-                page.context.push("Quip splits one copy of the model across the checked GPUs by layers. A change applies when the engine is next idle.".into());
+                page.context.push(
+                    "Set each card’s VRAM limit. 0% disables it. Changes apply when idle.".into(),
+                );
+                page.context
+                    .push("←/→ adjust by 5% · −/+ by 1% · click or drag a slider".into());
                 page.context.push(match view.active.as_deref() {
                     None => "Engine status unavailable.".into(),
-                    Some([]) => {
-                        "The engine is stopped. The next start uses the checked GPUs.".into()
-                    }
+                    Some([]) => "The engine is stopped. Limits apply on its next start.".into(),
                     Some(active) => format!("In use now: {}.", names(active)),
                 });
                 if let Some(error) = &view.error {
@@ -209,16 +267,20 @@ impl Panel {
                     page.context.push("The driver lists no GPU that can run this model. Run quip doctor for details.".into());
                 }
                 page.options.extend(view.rows.iter().map(|row| {
-                    let on = checked(row, &self.choice);
+                    let value = percent(row, &self.choice);
+                    let on = value > 0;
                     let text = match &row.availability {
                         GpuAvailability::Ineligible(reason) => {
-                            format!("{} — cannot run the model ({reason})", row.description)
+                            format!(
+                                "{} · {} — cannot run the model ({reason})",
+                                row.label, row.description
+                            )
                         }
                         GpuAvailability::Missing if on => {
-                            format!("{} — not present. Space removes it", row.label)
+                            format!("{} · {value}% — not present. Space removes it", row.label)
                         }
                         GpuAvailability::Missing => format!("{} — not present", row.label),
-                        GpuAvailability::Eligible => row.description.clone(),
+                        GpuAvailability::Eligible => control(row, value),
                     };
                     checkbox(&text, on)
                 }));
@@ -235,17 +297,29 @@ impl Panel {
         page
     }
 
-    pub(super) fn confirmation(&self) -> ListPage {
-        ListPage {
-            title: TITLE.into(),
-            context: self
-                .estimate
-                .as_ref()
-                .and_then(|estimate| estimate.confirmation.clone())
-                .into_iter()
-                .collect(),
-            options: change_choices(),
-            note: None,
+    // Derive hit targets from the actual visible cells. On a narrow terminal
+    // the slider may wrap, so only a complete track accepts clicks.
+    pub(super) fn locate_sliders(&mut self, rows: &[Line<'_>], hits: &[(usize, usize)]) {
+        self.sliders.clear();
+        let Inventory::Ready(view) = &self.inventory else {
+            return;
+        };
+        for &(y, index) in hits {
+            let Some(row) = view.rows.get(index) else {
+                continue;
+            };
+            if !matches!(row.availability, GpuAvailability::Eligible) {
+                continue;
+            }
+            let text = rows[y].to_string();
+            let track = slider(percent(row, &self.choice));
+            if let Some((prefix, _)) = text.split_once(&track) {
+                self.sliders.push(Slider {
+                    index,
+                    y,
+                    left: prefix.width(),
+                });
+            }
         }
     }
 }
@@ -256,8 +330,10 @@ impl Modal {
     }
 
     pub(super) fn gpu_label(&self) -> String {
-        self.gpu_panel()
-            .label(self.draft.gpus.as_ref().expect("GPU draft"))
+        self.gpu_panel().label(
+            self.draft.gpus.as_ref().expect("GPU draft"),
+            self.draft.gpus != self.original.gpus,
+        )
     }
 
     pub(super) fn poll_gpus(&mut self) -> bool {
@@ -295,19 +371,89 @@ impl Modal {
         let panel = self.gpus.as_mut().expect("GPU page");
         panel.choice = self.draft.gpus.clone().expect("GPU draft");
         panel.edited = false;
+        panel.sliders.clear();
+        panel.dragging = None;
         panel.refresh(self.draft.model_alias.as_deref().unwrap_or_default());
         self.show(Mode::Gpus);
     }
 
+    pub(super) fn click_gpu(&mut self, column: u16, row: u16) -> bool {
+        self.release_gpu();
+        if self.result.is_some() || !matches!(self.mode, Mode::Gpus) {
+            return false;
+        }
+        let Ok(relative) = usize::try_from(i64::from(row) - self.body_origin) else {
+            return false;
+        };
+        let panel = self.gpus.as_mut().expect("GPU page");
+        let Some(&slider) = panel
+            .sliders
+            .iter()
+            .find(|s| s.y == relative && (s.left..=s.left + STEPS).contains(&usize::from(column)))
+        else {
+            return false;
+        };
+        panel.dragging = Some(slider);
+        self.drag_gpu(column)
+    }
+
+    pub(in crate::app) fn release_gpu(&mut self) {
+        if let Some(panel) = &mut self.gpus {
+            panel.dragging = None;
+        }
+    }
+
+    pub(in crate::app) fn drag_gpu(&mut self, column: u16) -> bool {
+        if self.result.is_some() || !matches!(self.mode, Mode::Gpus) {
+            return false;
+        }
+        let Some(slider) = self.gpu_panel().dragging else {
+            return false;
+        };
+        self.error = None;
+        self.selected = slider.index;
+        self.update_gpu(|_| slider.percent(column))
+    }
+
+    pub(super) fn adjust_gpu(&mut self, key: KeyEvent) -> bool {
+        if !KeyModifiers::SHIFT.contains(key.modifiers) {
+            return false;
+        }
+        let step = match key.code {
+            KeyCode::Left => -(STEP as i8),
+            KeyCode::Right => STEP as i8,
+            KeyCode::Char('-') => -1,
+            KeyCode::Char('+') => 1,
+            _ => return false,
+        };
+        self.update_gpu(|value| value.saturating_add_signed(step).min(100))
+    }
+
     pub(super) fn toggle_gpu(&mut self) -> bool {
+        self.update_gpu(|value| if value == 0 { 100 } else { 0 })
+    }
+
+    fn update_gpu(&mut self, adjust: impl FnOnce(u8) -> u8) -> bool {
         let panel = self.gpus.as_mut().expect("GPU page");
         let Inventory::Ready(view) = &panel.inventory else {
             return false;
         };
-        if self.selected >= view.rows.len() {
+        let Some(row) = view.rows.get(self.selected) else {
             return false;
+        };
+        let current = percent(row, &panel.choice);
+        let value = adjust(current);
+        if value == current && matches!(row.availability, GpuAvailability::Eligible) {
+            return true;
         }
-        let result = change(&view.rows, &panel.choice, self.selected).and_then(|choice| {
+        let result = change(
+            &view.rows,
+            &panel.choice,
+            self.selected,
+            value,
+            matches!(self.original.gpus, Some(GpuDraft::All)),
+        )
+        .and_then(|choice| {
             let mut draft = self.draft.clone();
             draft.gpus = Some(choice.clone());
             self.session.validate(&draft)?;
@@ -327,30 +473,8 @@ impl Modal {
     pub(super) fn leave_gpus(&mut self) {
         let panel = self.gpu_panel();
         if panel.edited {
-            let choice = Some(panel.choice.clone());
-            if choice != self.draft.gpus
-                && choice != self.original.gpus
-                && panel
-                    .estimate
-                    .as_ref()
-                    .is_some_and(|estimate| estimate.confirmation.is_some())
-            {
-                self.show(Mode::GpuChange);
-                return;
-            }
-            self.draft.gpus = choice;
+            self.draft.gpus = Some(panel.choice.clone());
         }
         self.show(Mode::Main);
-    }
-
-    pub(super) fn confirm_gpus(&mut self) {
-        match self.selected {
-            choice @ (0 | 1) => {
-                self.draft.gpus = Some(self.gpu_panel().choice.clone());
-                self.show(Mode::Main);
-                self.start_save(choice == 1);
-            }
-            _ => self.open_gpus(),
-        }
     }
 }

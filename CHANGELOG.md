@@ -61,9 +61,10 @@ journal format or the library APIs.
   with a compatible build](docs/development.md#offline-recovery) while
   preserving later work. Automatic updates keep their existing behavior.
 
-- Choose which GPUs to use for local inference on Linux in `/settings`.
-  Active requests finish before Quip switches. A chat still waiting for
-  GPU memory can move to the new selection without losing its place.
+- Set a VRAM limit for each Linux GPU in `/settings` or with
+  `quip settings set capacity.gpus '0:75%,1:100%'`. Check the current
+  budgets in `quip status`. Active answers finish before Quip switches.
+  A chat still waiting for memory keeps its place in the queue.
 
 - See how many input tokens a managed local model has read and the
   estimated time left for the prompt, both in chat and during a hardware
@@ -212,13 +213,13 @@ journal format or the library APIs.
   setup --model ID` reuses an earlier install's copy.
 - Managed llama.cpp on Linux has a GPU choice, `[capacity] gpus`: left out
   or `"all"`, every GPU that can run the model, including one added later;
-  otherwise a list of 1 to 16 NVIDIA GPU UUIDs. `quip settings set
+  otherwise a list of 1 to 16 NVIDIA GPU UUIDs or a table of percentage
+  limits keyed by UUID. `quip settings set
   capacity.gpus` takes `all`, `nvidia-smi` indexes such as `0,1`, UUID
   prefixes of at least 8 hexadecimal digits, the labels `quip doctor` and
   `quip probe --plan` print, or full UUIDs, and saves full UUIDs after
-  checking them against the GPUs the driver lists. A change applies at the
-  next engine start, `quip engine restart` or a probe's relaunch, with no
-  daemon restart. With several eligible GPUs selected, Quip splits one
+  checking them against the GPUs the driver lists. Changes take effect
+  after current requests finish or when a stopped engine starts. With several eligible GPUs selected, Quip splits one
   model across them by layer. Each GPU must have room for its share and
   the memory reserve. The probe checks recall and speed on that split.
   Quip remembers measurements for each GPU choice. Switching back to

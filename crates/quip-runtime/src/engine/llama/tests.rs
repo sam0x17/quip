@@ -87,6 +87,7 @@ pub(super) fn listing(uuids: &[&str]) -> GpuList {
 pub(super) fn device(read: GpuRead) -> GpuSet {
     GpuSet {
         gpus: vec![LaunchedGpu {
+            limit_mib: None,
             uuid: FIXTURE_GPUS[0].into(),
             label: "GPU 0 (GPU-00000001…)".into(),
             memory_total_mib: Some(24_564),
@@ -125,6 +126,7 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         split,
         pool,
         others,
+        ..
     } = config
         .prepare_blocking(Some(&device(unreadable_gpu())))
         .unwrap();
@@ -852,6 +854,7 @@ fn a_probe_on_two_gpus_measures_the_split_its_routers_launch() {
 pub(super) fn two_gpus(read: GpuRead) -> GpuSet {
     let mut set = device(read);
     set.gpus.push(LaunchedGpu {
+        limit_mib: None,
         uuid: FIXTURE_GPUS[1].into(),
         label: "GPU 1 (GPU-00000002…)".into(),
         memory_total_mib: Some(24_564),
@@ -1449,10 +1452,20 @@ pub(crate) mod linux {
     /// Substitute the fixture executable and driver for a managed launch,
     /// keeping the plan's selected GPU, verified weights and original locks.
     pub(in crate::engine) async fn launch_fixture_inventory(
+        first: LlamaConfig,
+        others: Vec<LlamaConfig>,
+        stores: BTreeMap<String, crate::engine::weight_removal::Serving>,
+        runtime: PathBuf,
+    ) -> Result<LlamaEngine, LlamaError> {
+        launch_fixture_worker(first, others, stores, runtime, LinuxLayout::default()).await
+    }
+
+    pub(in crate::engine) async fn launch_fixture_worker(
         mut first: LlamaConfig,
         mut others: Vec<LlamaConfig>,
         stores: BTreeMap<String, crate::engine::weight_removal::Serving>,
         runtime: PathBuf,
+        layout: LinuxLayout,
     ) -> Result<LlamaEngine, LlamaError> {
         let generation = first.working_directory.clone();
         let mut paths = Vec::new();
@@ -1468,7 +1481,8 @@ pub(crate) mod linux {
             idle_gpu(),
             listing(&FIXTURE_GPUS[..1]),
         )?;
-        let engine = LlamaEngine::launch_inventory(first, Some(gpu), others, stores).await?;
+        let engine =
+            LlamaEngine::launch_inventory(first, Some(gpu), others, stores, layout).await?;
         inherited_stores(engine.pid(), &paths);
         fs::write(
             generation.join("metrics"),
@@ -1690,7 +1704,14 @@ pub(crate) mod linux {
         let store = Serving::acquire(first.weights.parent().unwrap()).unwrap();
         let stores = BTreeMap::from([(first.model_id.clone(), store)]);
         assert!(matches!(
-            LlamaEngine::launch_inventory(first, None, vec![second], stores).await,
+            LlamaEngine::launch_inventory(
+                first,
+                None,
+                vec![second],
+                stores,
+                LinuxLayout::default()
+            )
+            .await,
             Err(LlamaError::Invalid(_))
         ));
         assert!(fs::read_dir(generation).unwrap().next().is_none());
@@ -1713,10 +1734,15 @@ pub(crate) mod linux {
             .zip(&stores)
             .map(|(id, path)| (id.to_owned(), Serving::acquire(path).unwrap()))
             .collect();
-        let mut engine =
-            LlamaEngine::launch_inventory(first, Some(device(idle_gpu())), vec![second], leases)
-                .await
-                .unwrap();
+        let mut engine = LlamaEngine::launch_inventory(
+            first,
+            Some(device(idle_gpu())),
+            vec![second],
+            leases,
+            LinuxLayout::default(),
+        )
+        .await
+        .unwrap();
         inherited_stores(engine.pid(), &stores);
         assert!(engine.gate_for("not-installed").is_err());
         let unloaded = model_activity(ModelState::Unloaded, (0, 0));
@@ -2396,5 +2422,54 @@ mod fixed_dispatch {
         drop(row);
         assert!(ledger.activity().drained());
         assert!(router.with(|state| state.chats.is_empty()));
+    }
+}
+
+#[test]
+fn uneven_caps_change_the_split_consistently_without_rewriting_card_sizes() {
+    use crate::capacity::host::{
+        GpuChoice, LLAMA_GPU,
+        gpu::tests::{FIRST, SECOND, device as gpu, indexed},
+    };
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    let files = quip_models::catalog::linux_model_files(entry);
+    let devices = [SECOND, FIRST]
+        .map(|id| gpu(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "580.95.05"))
+        .to_vec();
+    let details = vec![indexed(SECOND, 0), indexed(FIRST, 1)];
+    for (left, right) in [(60, 100), (100, 60), (100, 100)] {
+        let choice =
+            GpuChoice::budgets([(FIRST.to_owned(), left), (SECOND.to_owned(), right)].into());
+        let reading = DetectedGpus {
+            selection: LLAMA_GPU.select_all(&devices, Some(&details), Default::default(), &choice),
+            choice,
+            devices: devices.clone(),
+            details: Some(details.clone()),
+        };
+        let host = reading.facts();
+        let set = GpuSet::of(&reading, "580.95.05".into(), unreadable_gpu(), listing(&[])).unwrap();
+        assert_eq!(set.visible_devices(), format!("{FIRST},{SECOND}"));
+        assert_eq!(host.memory_total_mib, [Some(24_564); 2]);
+        let planned = host.split_devices().unwrap();
+        assert_eq!(set.split_devices().unwrap(), planned);
+        let layout = GpuLayout::for_tier(entry, files, &planned).unwrap();
+        let probe = probe_split(entry, files, &set.gpus).unwrap().unwrap();
+        assert_eq!(layout.counts, probe.counts);
+        assert_eq!(
+            probe
+                .devices
+                .iter()
+                .map(|g| g.memory_total_mib)
+                .collect::<Vec<_>>(),
+            [Some(24_564); 2]
+        );
+        if left < right {
+            assert!(layout.counts[0] < 20);
+        } else if right < left {
+            assert!(layout.counts[0] > 20);
+        } else {
+            assert_eq!(layout.counts, [20, 22]);
+        }
     }
 }

@@ -276,3 +276,18 @@ fn a_split_names_each_gpus_layers_from_the_installed_tier() {
         None
     );
 }
+
+#[test]
+fn per_card_limits_are_distinct_from_physical_memory() {
+    let choice = GpuChoice::budgets([(F3A.to_owned(), 75)].into());
+    let inventory = read(
+        vec![rtx_4090(E97), rtx_4090(F3A)],
+        vec![row(E97, 0, false), row(F3A, 1, false)],
+        &choice,
+    );
+    let (status, detail) = describe(inventory, &choice, None);
+    assert_eq!(status, Status::Ok);
+    assert!(detail.contains("GPU 1 only"));
+    assert!(detail.contains("24,564 MiB, VRAM limit 0% (0.0 GiB)"));
+    assert!(detail.contains("24,564 MiB, VRAM limit 75% (18.0 GiB)"));
+}

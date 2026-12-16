@@ -18,7 +18,7 @@ use crate::capacity::{
         GPU_CREEP_BYTES, GPU_RESERVE_BYTES, GRANULARITY, MIB, MINIMUM_CONTEXT, VramModel,
         plan_linux_instances,
         split::{LayerLayout, PipelineMode},
-        vram::DeviceLoad,
+        vram::{DeviceLoad, free_for_limit},
     },
     probe::{
         Abort, Answer, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts,
@@ -326,6 +326,8 @@ pub struct LinuxMeasurement<E: ProbeEngines, S> {
     sampler: Arc<Mutex<S>>,
     clock: Arc<dyn Clock>,
     inputs: LinuxProbeInputs,
+    /// Allocation ceilings in the same CUDA order as the sampler.
+    limits_mib: Vec<Option<u64>>,
     pub(super) linux: LinuxRoot,
     state: LinuxState<E::Session>,
 }
@@ -380,10 +382,16 @@ where
             engines,
             sampler: Arc::new(Mutex::new(sampler)),
             clock,
+            limits_mib: vec![None; inputs.split.as_ref().map_or(1, |split| split.devices.len())],
             inputs,
             linux: LinuxRoot::system(),
             state: LinuxState::new(),
         }
+    }
+
+    pub(crate) fn with_limits(mut self, limits_mib: Vec<Option<u64>>) -> Self {
+        self.limits_mib = limits_mib;
+        self
     }
 
     pub fn engines(&self) -> &E {
@@ -751,6 +759,26 @@ where
                     .any(|reading| reading.free_bytes < GPU_RESERVE_BYTES + GPU_CREEP_BYTES)
                 {
                     step.outcome = ProbeStepOutcome::ReserveShort;
+                }
+                for (index, (reading, limit)) in measured.iter().zip(&self.limits_mib).enumerate() {
+                    if let Some(limit) = *limit
+                        && reading.vram_bytes > DeviceReading::allocation(limit)
+                    {
+                        step.outcome = ProbeStepOutcome::ReserveShort;
+                        step.detail = Some(format!(
+                            "{} needs {} MiB within the {} MiB limit, including {} MiB for growth.",
+                            self.label(index).unwrap_or("The GPU"),
+                            grouped(
+                                reading
+                                    .vram_bytes
+                                    .saturating_add(GPU_CREEP_BYTES)
+                                    .div_ceil(MIB)
+                            ),
+                            grouped(limit),
+                            grouped(GPU_CREEP_BYTES / MIB)
+                        ));
+                        break;
+                    }
                 }
                 // The fitted path returned earlier. Inspect the original
                 // memory report including its row count and CUDA indices.
@@ -1129,6 +1157,11 @@ where
     ) -> Result<ProbeResult, End> {
         let split = self.inputs.split.is_some();
         let gpus = self.gpus();
+        if self.limits_mib.len() != gpus {
+            return Err(End::Failed(
+                "The GPU memory limits do not match the probe devices.".into(),
+            ));
+        }
         let checking = if split {
             "Checking that the GPUs are idle"
         } else {
@@ -1248,10 +1281,11 @@ where
             .reusable
             .as_ref()
             .map(|measurements| (measurements.vram.clone(), measurements.measured_at_ms));
-        let (mut search, measured_at_ms) = match &reused {
-            Some((points, at)) if !points.is_empty() => (LinuxSearch::resume(inputs, points), *at),
-            _ => (LinuxSearch::new(inputs), crate::now_ms()),
+        let (points, measured_at_ms) = match &reused {
+            Some((points, at)) if !points.is_empty() => (points.as_slice(), *at),
+            _ => (&[][..], crate::now_ms()),
         };
+        let mut search = LinuxSearch::resume_with_limits(inputs, points, &self.limits_mib);
         let plan = LinuxPlan::new(
             &search,
             &self.inputs.prediction,
@@ -1270,6 +1304,11 @@ where
                 let load = self
                     .load(stepper, cx, context, purpose, expected, Trial::Ceiling)
                     .await?;
+                if !self.engines.gpu_choice_current() {
+                    return Err(End::Failed(
+                        crate::capacity::probe::GPU_CHOICE_CHANGED.into(),
+                    ));
+                }
                 search.record_load(load);
                 self.record_points(cx, &search, measured_at_ms)?;
                 let keep = search.next_load().is_none()
@@ -1331,7 +1370,14 @@ where
         let context = result.context_tokens;
         let model = self.inputs.model;
         let free_idle: u64 = self.state.free_idle.iter().sum();
-        let plan = plan_linux_instances(Some(&model), Some(free_idle), Some(context), gpus);
+        let planning_free = self
+            .state
+            .free_idle
+            .iter()
+            .zip(&self.limits_mib)
+            .map(|(&free, &limit)| free_for_limit(free, limit))
+            .sum();
+        let plan = plan_linux_instances(Some(&model), Some(planning_free), Some(context), gpus);
         // The whole worker's VRAM at each context measured on every GPU.
         let mut totals: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
         for point in search.points() {
@@ -1548,6 +1594,9 @@ where
         self.stop_engine(cx).await;
         stepper.watch(Watched::default());
         match result {
+            Ok(_) if !self.engines.gpu_choice_current() => {
+                Measured::Failed(crate::capacity::probe::GPU_CHOICE_CHANGED.into())
+            }
             Ok(result) => Measured::Result(Box::new(result)),
             Err(end) => end.measured(),
         }

@@ -337,7 +337,6 @@ enum Mode {
     /// Confirm a memory mode without a measurement at the draft's count.
     MemoryChange(Box<Draft>),
     Gpus,
-    GpuChange,
     Unavailable(&'static str, &'static str),
     /// A read-only explanation the host wrote.
     Note(&'static str, String),
@@ -816,9 +815,7 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.instance_options().len(),
-            Mode::InstanceChange(_) | Mode::MemoryChange(_) | Mode::GpuChange => {
-                INSTANCE_CHANGE_CHOICES.len()
-            }
+            Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
             Mode::Gpus => self.gpu_panel().len(),
             Mode::Memory => self
                 .memory
@@ -913,6 +910,9 @@ impl Modal {
                 && key.modifiers.is_empty()
                 && !keymap.configured(TuiSelectConfirm));
         if !choose {
+            if matches!(self.mode, Mode::Gpus) && action.is_none() && self.adjust_gpu(key) {
+                return Effect::Stay;
+            }
             if matches!(self.mode, Mode::Models) && self.models_key(key, keymap) {
                 return Effect::Stay;
             }
@@ -1076,7 +1076,6 @@ impl Modal {
             Mode::Memory => self.select_memory(),
             Mode::MemoryChange(_) => self.confirm_memory(),
             Mode::Gpus => self.leave_gpus(),
-            Mode::GpuChange => self.confirm_gpus(),
             Mode::Appearance => match APPEARANCE_ROWS[self.selected] {
                 // The preset row goes from compact to full and back; custom
                 // switches go to compact. The switches change in the draft,
@@ -1182,7 +1181,6 @@ impl Modal {
             Mode::InstanceChange(_) => Mode::Instances,
             Mode::MemoryChange(_) => Mode::Memory,
             Mode::Gpus => return self.leave_gpus(),
-            Mode::GpuChange => return self.open_gpus(),
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
             Mode::ModelLevel(_) => Mode::Models,
             _ => Mode::Main,
@@ -1833,7 +1831,6 @@ impl Modal {
                 note: None,
             },
             Mode::Gpus => self.gpu_panel().page(),
-            Mode::GpuChange => self.gpu_panel().confirmation(),
             Mode::Memory => page(MEMORY_TITLE, self.memory_options()),
             Mode::MemoryChange(candidate) => ListPage {
                 title: MEMORY_TITLE.into(),
@@ -2016,7 +2013,6 @@ impl Modal {
                 | Mode::Memory
                 | Mode::MemoryChange(_)
                 | Mode::Gpus
-                | Mode::GpuChange
                 | Mode::Appearance
                 | Mode::Interface
                 | Mode::Agents(_)
@@ -2115,6 +2111,12 @@ impl Modal {
                         accent,
                         muted,
                     );
+                    if matches!(self.mode, Mode::Gpus) {
+                        self.gpus
+                            .as_mut()
+                            .expect("GPU page")
+                            .locate_sliders(&rows, &self.hit_rows);
+                    }
                     rows.extend(note_rows);
                     rows.push(Line::raw(""));
                     rows.push(footer);

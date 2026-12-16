@@ -14,6 +14,10 @@ const HOLD: Duration = Duration::from_secs(600);
 #[derive(Default)]
 struct State {
     ordinary: Option<LaunchedGpus>,
+    reader: Option<Arc<crate::engine::linux_managed::GpuChoiceReader>>,
+    // A saved ceiling applies before its inventory read finishes, and
+    // survives a failed read, rollback or superseded destination.
+    saved: Option<GpuChoice>,
     revision: u64,
     pending: Option<Pending>,
     // The transition owns this snapshot. A later save can change or
@@ -36,7 +40,41 @@ struct Pending {
     held: Option<Instant>,
 }
 
+pub(super) fn exceeds(launch: &LaunchedGpus, saved: &GpuChoice) -> bool {
+    launch
+        .used
+        .iter()
+        .any(|id| launch.choice.percent(id) > saved.percent(id))
+}
+
 impl State {
+    fn tightened(&self) -> bool {
+        self.ordinary
+            .as_ref()
+            .zip(self.saved.as_ref())
+            .is_some_and(|(live, saved)| exceeds(live, saved))
+    }
+
+    fn redirecting(&self) -> bool {
+        // A busy stop on a capacity increase leaves the current
+        // worker usable until retry. A reduction is always binding.
+        self.tightened() || (self.rerouting && self.retry.is_none_or(|at| Instant::now() >= at))
+    }
+
+    fn refusal(&self) -> Option<String> {
+        if !self.tightened() {
+            return None;
+        }
+        let pending = self.pending.as_ref()?;
+        if self.saved.as_ref() != Some(&pending.choice) {
+            return None;
+        }
+        let reason = pending.blocked.as_ref()?;
+        Some(format!(
+            "The running engine exceeds the saved GPU limits. {reason} Check /settings."
+        ))
+    }
+
     // A forced stop can leave a ticket alive while its owner is still
     // preparing to re-enter the queue. Only that owner needs to see it.
     fn priority_owner(&self) -> Option<Owner> {
@@ -55,13 +93,20 @@ impl State {
 
     fn ready(&self) -> Option<&LaunchedGpus> {
         let pending = self.pending.as_ref()?;
-        if pending.held.is_some() || pending.blocked.is_some() {
+        if pending.held.is_some()
+            || pending.blocked.is_some()
+            || self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved != &pending.choice)
+        {
             return None;
         }
         pending.target.as_ref()
     }
 
     fn needs_read(&mut self, choice: &GpuChoice) -> bool {
+        self.saved = Some(choice.clone());
         if self
             .ordinary
             .as_ref()
@@ -81,11 +126,17 @@ impl State {
     }
 
     fn observed(&mut self, choice: GpuChoice, gpus: Option<&DetectedGpus>) {
+        self.saved = Some(choice.clone());
         let target = gpus.map(LaunchedGpus::selected);
         if let Some(old) = &mut self.ordinary
-            && target
-                .as_ref()
-                .is_some_and(|new| !old.used.is_empty() && new.used == old.used)
+            && target.as_ref().is_some_and(|new| {
+                !old.used.is_empty()
+                    && new.used == old.used
+                    && old
+                        .used
+                        .iter()
+                        .all(|id| old.choice.percent(id) == choice.percent(id))
+            })
         {
             old.choice = choice;
             self.clear();
@@ -102,6 +153,22 @@ impl State {
             ),
             _ => None,
         };
+        // Opening more room must not require every chat to finish its
+        // turn. As for tightening, only requests already sent may drain.
+        if blocked.is_none()
+            && self
+                .ordinary
+                .as_ref()
+                .zip(target.as_ref())
+                .is_some_and(|(old, new)| {
+                    new.used.iter().any(|id| {
+                        !old.used.iter().any(|prior| prior.eq_ignore_ascii_case(id))
+                            || old.choice.percent(id) < new.choice.percent(id)
+                    })
+                })
+        {
+            self.rerouting = true;
+        }
         let held = blocked.as_ref().map(|_| Instant::now() + HOLD);
         self.pending = Some(Pending {
             choice,
@@ -166,11 +233,54 @@ impl GpuSwitch {
         self.events.send_modify(|n| *n += 1);
     }
 
-    pub(super) fn published(&self, process: Option<&ManagedEngine>) {
+    pub(super) fn tightened(&self) -> bool {
+        self.state().tightened()
+    }
+
+    // A dedicated window uses exactly the ordinary GPU set. A change
+    // can arrive while an asynchronous validation or launch is running.
+    pub(super) fn window_allowed(&self, plan: &EnginePlan) -> bool {
+        let EnginePlan::Llama(plan) = plan else {
+            return true;
+        };
+        let mut state = self.state();
+        let saved = plan.saved_choice();
+        if state.saved.as_ref() != Some(&saved) {
+            state.needs_read(&saved);
+            drop(state);
+            self.wake();
+            return !self.tightened();
+        }
+        !state.tightened()
+    }
+
+    pub(super) fn reading_limit(&self) -> bool {
+        let state = self.state();
+        state.tightened() && state.ready().is_none() && state.refusal().is_none()
+    }
+
+    /// A failed change cannot hold the queue until the retry deadline.
+    /// This also covers a waiting window or newly installed model.
+    pub(super) async fn refused(&self) -> String {
+        let mut events = self.events.subscribe();
+        loop {
+            if let Some(reason) = self.state().refusal() {
+                return reason;
+            }
+            events.changed().await.expect("switch owns the sender");
+        }
+    }
+
+    pub(super) fn published(&self, process: Option<&ManagedEngine>, plan: &EnginePlan) {
         let Some(ManagedEngine::Llama(engine)) = process else {
             return;
         };
+        let EnginePlan::Llama(plan) = plan else {
+            return;
+        };
         let mut state = self.state();
+        state.reader = Some(plan.gpu_choice.clone());
+        state.saved = Some(plan.saved_choice());
         state.ordinary = engine.launched_on.clone();
         state.revision += 1;
         // Restoring the current GPUs does not consume a different saved
@@ -189,9 +299,7 @@ impl GpuSwitch {
     pub(super) fn replace_primary(&self, profile: &Option<String>, limit: u64) {
         let mut state = self.state();
         if let Some(ordinary) = &mut state.ordinary {
-            ordinary.profile.clone_from(profile);
-            ordinary.limit = Some(limit);
-            ordinary.probe_receipt = None;
+            ordinary.replace_primary(profile, limit);
             state.revision += 1;
             drop(state);
             self.wake();
@@ -201,6 +309,8 @@ impl GpuSwitch {
     pub(super) fn stopped(&self) {
         let mut state = self.state();
         state.ordinary = None;
+        state.reader = None;
+        state.saved = None;
         state.revoked_through = state.serial;
         state.revision += 1;
         state.clear();
@@ -240,6 +350,18 @@ impl GpuSwitch {
 
     pub(super) fn has_tickets(&self) -> bool {
         self.state().priority_owner().is_some()
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn retry_pair(&self) -> Option<Instant> {
+        self.state().ordinary.as_ref()?.retry_at()
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn device_retry(&self) -> Option<Instant> {
+        let state = self.state();
+        state.ready()?;
+        state.retry
     }
 
     pub(super) fn ordinary(&self) -> Option<LaunchedGpus> {
@@ -344,21 +466,23 @@ impl GpuWatch {
         if let Some(task) = &mut self.reading {
             let result = task.await;
             self.reading = None;
-            if let Ok(gpus) = result
-                && plan.saved_choice() == self.choice
-            {
-                let mut state = switch.state();
-                if state.revision == self.revision {
-                    state.observed(self.choice.clone(), gpus.reading.as_deref());
-                }
+            let mut state = switch.state();
+            let saved = plan.saved_choice();
+            if state.revision == self.revision && saved == self.choice {
+                // An interrupted inventory job is a failed read too.
+                let gpus = result.ok().and_then(|gpus| gpus.reading);
+                state.observed(saved, gpus.as_deref());
+            } else {
+                state.needs_read(&saved);
             }
+            drop(state);
             switch.wake();
             return;
         }
         self.tick.tick().await;
-        self.choice = plan.saved_choice();
         let mut state = switch.state();
-        let previous = state.pending.is_some();
+        self.choice = plan.saved_choice();
+        let previous = state.pending.is_some() || state.tightened();
         if state.needs_read(&self.choice) {
             if state.ordinary.is_none() {
                 let cached = plan.cached_choice(&self.choice);
@@ -377,9 +501,9 @@ impl GpuWatch {
                 plan.read_choice(choice).await
             }));
         }
-        let cleared = previous && state.pending.is_none();
+        let notify = state.pending.is_none() && (previous || state.tightened());
         drop(state);
-        if cleared {
+        if notify {
             switch.wake();
         }
     }
@@ -418,6 +542,7 @@ impl EngineRoutes {
                 blocked: None,
             }),
             gpu_switch_error: None,
+            gpu_budgets: Vec::new(),
             assignments: Vec::new(),
         })
     }
@@ -428,7 +553,7 @@ impl EngineRoutes {
             state.ready()?;
             (
                 state.retry.is_some_and(|at| at > Instant::now()),
-                state.rerouting,
+                state.redirecting(),
             )
         };
         if self.current.lock().expect("engine routes mutex").is_none() {
@@ -438,8 +563,13 @@ impl EngineRoutes {
         // In that case take a request boundary after *all* assignments
         // have drained, as for the dedicated window.
         let idle = rerouting
+            || self.retiring_fixed()
             || self.window_check().is_some()
             || *self.dispatch.owners.borrow() <= self.windows.waiters() as usize;
+        // While recovering, all new assignments wait outside this
+        // generation. A parent can stay alive across the switch.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let idle = idle || self.solo_boundary().is_some_and(|at| Instant::now() >= at);
         Some(if !deferred && idle && self.local_activity() == (0, 0) {
             SwapCheck::Due
         } else {
@@ -447,8 +577,18 @@ impl EngineRoutes {
         })
     }
 
+    pub(super) fn incompatible_restore(&self, target: LaunchedGpus, reason: &str) -> RuntimeError {
+        self.revoke();
+        let message = format!(
+            "{reason} The previous router exceeds the saved GPU limits. Check /settings and run quip engine start."
+        );
+        self.gpus.failed(target, message.clone());
+        state_error(message)
+    }
+
     pub(in crate::engine) fn suppress_auto_probe(&self) -> bool {
-        self.gpus.state().pending.is_some()
+        let state = self.gpus.state();
+        state.pending.is_some() || state.tightened()
     }
 }
 
@@ -467,6 +607,13 @@ impl Managed {
         let Some(target) = target else {
             return Ok(SwapEnd::Unchanged);
         };
+        if plan.incompatible_limits(&target.choice) {
+            // A valid editor cannot save this combination. A manual
+            // edit must leave both the router and the send fence intact.
+            routes.gpus.failed(target,
+                "Partial offload cannot use GPU limits. Remove the limits or disable partial offload and restart the engine.".into());
+            return Ok(SwapEnd::Unchanged);
+        }
         let Some(process) = self.process.as_mut() else {
             return Ok(SwapEnd::Unchanged);
         };
@@ -475,6 +622,7 @@ impl Managed {
             Ok(permit) => permit,
             Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Busy => {
                 routes.gpus.state().retry = Some(Instant::now() + SWAP_RETRY);
+                routes.gpus.wake();
                 return Ok(SwapEnd::Deferred);
             }
             Err(error) => {
@@ -484,7 +632,8 @@ impl Managed {
                 return Err(error);
             }
         };
-        if plan.saved_choice() != target.choice {
+        let saved = plan.saved_choice();
+        if saved != target.choice {
             // Avoid immediately rescheduling a stale swap until the next
             // tick, without losing a newer selection already observed.
             let mut state = routes.gpus.state();
@@ -494,6 +643,7 @@ impl Managed {
             {
                 state.clear();
             }
+            state.saved = Some(saved);
             drop(state);
             routes.gpus.wake();
             return Ok(SwapEnd::Unchanged);
@@ -519,19 +669,21 @@ impl Managed {
         self.launch_selected(paths, target).await
     }
 
-    // A stop can arrive while either router starts. Keep any new process
-    // private until this check and retain ownership if stopping it fails.
-    async fn preempt_gpu_launch(&mut self) -> Result<bool> {
-        if !self.routes.swap_stop_requested() {
+    // A final inventory check can fail after the router starts. Treat
+    // that as a failed selection only once the process has been reaped.
+    async fn launch_gpu_generation(
+        &mut self,
+        paths: &RuntimePaths,
+        served: &[String],
+        devices: Option<&LaunchedGpus>,
+    ) -> Result<bool> {
+        let result = Box::pin(self.relaunch_serving(paths, Some(served), devices)).await;
+        if result.is_err() && self.process.is_none() && self.routes.swap_stop_requested() {
+            self.routes.revoke();
+            self.relaunch_pending = Some(Relaunch::Saved);
             return Ok(false);
         }
-        self.routes.revoke();
-        self.relaunch_pending = Some(Relaunch::Saved);
-        if let Some(process) = &mut self.process {
-            process.force_stop().await?;
-            self.process = None;
-        }
-        Ok(true)
+        result.map(|()| true)
     }
 
     async fn launch_selected(
@@ -540,19 +692,29 @@ impl Managed {
         target: Option<LaunchedGpus>,
     ) -> Result<SwapEnd> {
         let routes = self.routes.clone();
+        if routes.swap_stop_requested() {
+            routes.revoke();
+            self.relaunch_pending = Some(Relaunch::Saved);
+            return Ok(SwapEnd::Stopped);
+        }
         let previous = routes.gpus.state().ordinary.clone();
         let plan = self.plan.clone();
         let (EnginePlan::Llama(plan), Some(previous)) = (plan.as_ref(), previous) else {
             let served = routes.served_ids();
-            self.relaunch_serving(paths, Some(&served), None).await?;
-            return Ok(SwapEnd::WindowChanged);
+            return Ok(if self.launch_gpu_generation(paths, &served, None).await? {
+                SwapEnd::WindowChanged
+            } else {
+                SwapEnd::Stopped
+            });
         };
-        if self.preempt_gpu_launch().await? {
-            return Ok(SwapEnd::Stopped);
-        }
         let switching = target.is_some();
-        let target = target.filter(|new| new.choice == plan.saved_choice());
+        let saved = plan.saved_choice();
+        let target = target.filter(|new| new.choice == saved);
         let requested = target.as_ref().unwrap_or(&previous);
+        if exceeds(requested, &saved) {
+            return Err(routes
+                .incompatible_restore(previous, "The GPU settings changed during the switch."));
+        }
         {
             let mut state = routes.gpus.state();
             if switching || state.switching.is_some() {
@@ -560,16 +722,12 @@ impl Managed {
             }
         }
         let served = routes.served_ids();
-        let result = plan
-            .start_selected(paths, false, Some(requested), Some(&served))
-            .await;
-        let error = match result {
-            Ok((config, engine)) => {
-                self.process = Some(ManagedEngine::Llama(Box::new(engine)));
-                if self.preempt_gpu_launch().await? {
-                    return Ok(SwapEnd::Stopped);
-                }
-                self.publish_generation(paths, config, true);
+        let error = match self
+            .launch_gpu_generation(paths, &served, Some(requested))
+            .await
+        {
+            Ok(false) => return Ok(SwapEnd::Stopped),
+            Ok(true) => {
                 if target.is_none() {
                     return Ok(SwapEnd::WindowChanged);
                 }
@@ -579,11 +737,12 @@ impl Managed {
                 );
                 return Ok(SwapEnd::GpusChanged);
             }
+            Err(error) if self.process.is_some() => {
+                routes.revoke();
+                return Err(error);
+            }
             Err(error) => error,
         };
-        if self.preempt_gpu_launch().await? {
-            return Ok(SwapEnd::Stopped);
-        }
         let Some(target) = target else {
             // A later save can supersede a switch while the old router
             // stops. Only the previous devices were tried. That launch
@@ -601,17 +760,18 @@ impl Managed {
             routes.gpus.wake();
             return Err(state_error(message));
         };
+        if exceeds(&previous, &plan.saved_choice()) {
+            return Err(
+                routes.incompatible_restore(target, &format!("Could not switch GPUs. {error}"))
+            );
+        }
         routes.gpus.state().switching = Some(previous.labels.clone());
-        match plan
-            .start_selected(paths, false, Some(&previous), Some(&served))
+        match self
+            .launch_gpu_generation(paths, &served, Some(&previous))
             .await
         {
-            Ok((config, engine)) => {
-                self.process = Some(ManagedEngine::Llama(Box::new(engine)));
-                if self.preempt_gpu_launch().await? {
-                    return Ok(SwapEnd::Stopped);
-                }
-                self.publish_generation(paths, config, true);
+            Ok(false) => Ok(SwapEnd::Stopped),
+            Ok(true) => {
                 let message = format!(
                     "Could not switch GPUs. {error}. The engine runs on {} again.",
                     previous.labels.join(" and ")
@@ -659,27 +819,75 @@ pub(super) struct DispatchOrder {
     switch: Arc<GpuSwitch>,
     serial: u64,
     owner: Owner,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) recheck_at: Option<Instant>,
 }
 
 impl DispatchOrder {
+    fn recovery(&self) -> Option<Instant> {
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.recheck_at
+        }
+        #[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
+        {
+            None
+        }
+    }
+
+    pub(super) fn redirect(&self) -> Option<Box<dyn Send>> {
+        self.redirect_for(self.recovery().is_some_and(|at| Instant::now() >= at))
+    }
+
+    fn redirect_for(&self, recheck_due: bool) -> Option<Box<dyn Send>> {
+        let mut state = self.switch.state();
+        // A save can precede the watcher's next tick, or race a long
+        // inventory read. Serialize this cheap settings read with the
+        // watcher so an older observation cannot undo a newer limit.
+        if let Some(reader) = &state.reader {
+            let saved = reader.read();
+            if state.saved.as_ref() != Some(&saved) {
+                state.needs_read(&saved);
+                self.switch.wake();
+            }
+        }
+        if !recheck_due && !state.redirecting() {
+            return None;
+        }
+        // The slot normally serializes these calls. A held dispatch may
+        // re-enter admission out of order.
+        let index = state.tickets.partition_point(|(id, ..)| *id < self.serial);
+        let ticket = Arc::new(Ticket {
+            switch: self.switch.clone(),
+            serial: self.serial,
+        });
+        state
+            .tickets
+            .insert(index, (self.serial, self.owner, Arc::downgrade(&ticket)));
+        Some(Box::new(ticket))
+    }
+
     pub(super) async fn reroute(&self) -> Box<dyn Send> {
         let mut events = self.switch.events.subscribe();
+        // Only pre-dispatch waits poll this future. A due pair check
+        // preserves queue order exactly like a pending device switch.
+        let recovery = self.recovery();
         loop {
+            if let Some(ticket) = self.redirect_for(recovery.is_some_and(|at| Instant::now() >= at))
             {
-                let mut state = self.switch.state();
-                if state.rerouting {
-                    // The slot normally serializes these calls. A held
-                    // dispatch may re-enter admission out of order.
-                    let index = state.tickets.partition_point(|(id, ..)| *id < self.serial);
-                    let ticket = Arc::new(Ticket {
-                        switch: self.switch.clone(),
-                        serial: self.serial,
-                    });
-                    state
-                        .tickets
-                        .insert(index, (self.serial, self.owner, Arc::downgrade(&ticket)));
-                    return Box::new(ticket);
+                return ticket;
+            }
+            let retry = {
+                let state = self.switch.state();
+                state.retry.filter(|_| state.rerouting)
+            };
+            let retry = retry.into_iter().chain(recovery).min();
+            if let Some(at) = retry {
+                tokio::select! {
+                    result=events.changed()=> result.expect("switch owns the sender"),
+                    ()=tokio::time::sleep_until(at)=>{},
                 }
+                continue;
             }
             events.changed().await.expect("switch owns the sender");
         }
@@ -695,12 +903,14 @@ impl GpuSwitch {
             switch: self.clone(),
             serial: state.serial,
             owner,
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            recheck_at: None,
         })
     }
 
     pub(super) fn ahead(&self, owner: Owner) -> bool {
         let state = self.state();
-        state.rerouting || state.priority_owner().is_some_and(|next| next != owner)
+        state.redirecting() || state.priority_owner().is_some_and(|next| next != owner)
     }
 
     /// Only a previously assigned request can bypass the window queue.
@@ -724,6 +934,23 @@ impl GpuSwitch {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl GpuSwitch {
+    pub(super) fn expire_for_test(&self, pending: bool) {
+        let mut state = self.state();
+        let current = state.ordinary.as_mut().unwrap();
+        current.expire_for_test();
+        if pending {
+            // A freshly detected selection has no previous worker's
+            // cooldown, profile or pinned rollback receipt.
+            let choice = current.choice.clone();
+            current.used.pop();
+            state.observed(choice.clone(), Some(&tests::inventory(&choice)));
+            assert!(state.ready().is_some());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,7 +959,7 @@ mod tests {
         gpu::tests::{FIRST, FakeGpus, SECOND, device},
     };
 
-    fn inventory(choice: &GpuChoice) -> DetectedGpus {
+    pub(super) fn inventory(choice: &GpuChoice) -> DetectedGpus {
         let inventory = FakeGpus {
             devices: [FIRST, SECOND]
                 .map(|id| device(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07"))
@@ -831,3 +1058,76 @@ mod tests {
         assert!(switch.state().tickets.is_empty());
     }
 }
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::capacity::host::{
+        LLAMA_GPU,
+        gpu::tests::{FIRST, SECOND, device},
+    };
+
+    pub(super) fn launch() -> LaunchedGpus {
+        let devices = [FIRST, SECOND]
+            .map(|id| device(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07"))
+            .to_vec();
+        LaunchedGpus::selected(&DetectedGpus {
+            selection: LLAMA_GPU.select_all(&devices, None, Default::default(), &GpuChoice::All),
+            devices,
+            details: None,
+            choice: GpuChoice::All,
+        })
+    }
+
+    #[tokio::test]
+    async fn tightening_survives_inventory_failure_and_releases_waiters_on_revert() {
+        let switch = Arc::new(GpuSwitch::default());
+        let live = launch();
+        assert_eq!(live.used.len(), 2);
+        switch.state().ordinary = Some(live);
+        let owner = (SessionId::new(), None);
+        let edit = GpuChoice::budgets([(FIRST.into(), 60), (SECOND.into(), 100)].into());
+        let order = switch.order(owner).unwrap();
+        assert!(switch.state().needs_read(&edit));
+        assert!(switch.ahead(owner));
+        assert!(switch.reading_limit());
+        let ticket = tokio::time::timeout(Duration::from_secs(1), order.reroute())
+            .await
+            .unwrap();
+        switch.state().observed(edit, None);
+        switch.wake();
+        assert!(!switch.reading_limit());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), switch.refused())
+                .await
+                .unwrap()
+                .contains("NVIDIA")
+        );
+        drop(ticket);
+        assert!(!switch.has_tickets());
+        assert!(!switch.state().needs_read(&GpuChoice::All));
+        switch.wake();
+        assert!(!switch.ahead(owner));
+    }
+
+    #[test]
+    fn exclusions_and_percent_edits_are_compared_only_on_active_devices() {
+        let mut live = launch();
+        live.used = vec![FIRST.into()];
+        assert!(!exceeds(&live, &GpuChoice::listed([FIRST])));
+        assert!(exceeds(&live, &GpuChoice::listed([SECOND])));
+        live.choice = GpuChoice::budgets([(FIRST.into(), 60)].into());
+        assert!(!exceeds(&live, &GpuChoice::All));
+        assert!(!exceeds(
+            &live,
+            &GpuChoice::budgets([(FIRST.into(), 60)].into())
+        ));
+        assert!(exceeds(
+            &live,
+            &GpuChoice::budgets([(FIRST.into(), 59)].into())
+        ));
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests;

@@ -707,6 +707,54 @@ fn build_beside(
 }
 
 #[test]
+fn the_linux_plan_limits_allocations_without_relabeling_physical_memory() {
+    use crate::capacity::host::{GpuChoice, gpu::tests::SECOND};
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = llama_settings();
+    settings.capacity.gpus = GpuChoice::budgets([(FIRST.into(), 90)].into());
+    let one = build(
+        &settings,
+        &linux_facts(),
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    let vram = one.prediction.vram.as_ref().unwrap();
+    assert_eq!(vram.free_bytes, QUALIFIED_FREE);
+    let available = (24_564 * 90 / 100 - 32) * MIB;
+    assert_eq!(vram.available_bytes, available);
+    let model = model("Q3_K_M", ProjectorPlacement::Pinned);
+    assert_eq!(
+        one.prediction.context_tokens,
+        model.ceiling(available, 1_048_576)
+    );
+    assert!(one.prediction.context_tokens.unwrap() < 184_320);
+    let busy = build(
+        &settings,
+        &linux_facts(),
+        &qualified_gpu(20_500),
+        directory.path(),
+    );
+    assert_eq!(
+        busy.prediction.vram.unwrap().available_bytes,
+        available_vram(20_500 * MIB)
+    );
+    settings.capacity.gpus = GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 75)].into());
+    let pair = build(
+        &settings,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    let second = &pair.prediction.devices[1];
+    assert_eq!(second.free_bytes, 24_210 * MIB);
+    assert_eq!(second.available_bytes, (24_564 * 75 / 100 - 32) * MIB);
+    assert!(second.predicted_bytes <= second.available_bytes);
+    assert_ne!(pair.prediction.tensor_split, [20, 22]);
+    assert!(pair.prediction.context_tokens.unwrap() < 933_888);
+    assert!(pair.render().contains("24,564 MiB total"));
+}
+
+#[test]
 fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
     let directory = tempfile::tempdir().unwrap();
     let settings = Settings {
