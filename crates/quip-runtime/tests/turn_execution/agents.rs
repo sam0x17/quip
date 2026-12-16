@@ -23,6 +23,15 @@ pub(super) async fn list(client: &mut Client, parent_id: SessionId) -> Vec<Agent
     children
 }
 
+async fn child_name(client: &mut Client, session_id: SessionId) -> String {
+    let ServerResult::Session(session) = ask(client, ClientAction::GetSession { session_id }).await
+    else {
+        panic!("expected the child's chat");
+    };
+    assert!(!session.name.is_empty());
+    session.name
+}
+
 async fn inbox(client: &mut Client, session_id: SessionId) -> Vec<AgentInboxItem> {
     let ServerResult::AgentInbox(items) = ask(
         client,
@@ -1075,9 +1084,12 @@ async fn full_mailbox_refusal_reaches_the_model_as_text() {
     .await;
     let (mut call, body) = request(&listener).await;
     let refusal = known_refusal(&mut client, run.id).await;
+    let name = child_name(&mut client, child.id).await;
     assert_eq!(
         refusal,
-        "Not sent: Socrates has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them."
+        format!(
+            "Not sent: {name} has 256 unread messages (limit 256). They are delivered at its next turn. Send again after it reads them."
+        )
     );
     assert!(body["messages"].to_string().contains(&refusal));
     assert_eq!(mailbox(&mut client, child.id).await.accepted, 256);
@@ -1644,10 +1656,11 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
     let short = &question.to_string()[28..];
     match parent_turns.as_slice() {
         ["wait", "refused", "close"] => {
+            let name = child_name(&mut client, child.id).await;
             assert_eq!(
                 refusal.unwrap(),
                 format!(
-                    "Not waiting: answer question {short} from Socrates first. Socrates is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
+                    "Not waiting: answer question {short} from {name} first. {name} is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}.",
                     child.id
                 )
             );
@@ -1878,11 +1891,12 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
         }
     }
     let child_id = child.unwrap();
+    let name = child_name(&mut client, child_id).await;
     let (question, body) = notice.expect("the parent is woken to answer");
     let short = &question.to_string()[28..];
     assert!(
         body["messages"].to_string().contains(&format!(
-            "Question {short} from Socrates is still unanswered. Socrates is waiting for your answer, and you are waiting for Socrates, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."
+            "Question {short} from {name} is still unanswered. {name} is waiting for your answer, and you are waiting for {name}, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."
         )),
         "{configuration:?}: {body}"
     );

@@ -872,61 +872,97 @@ fn has_pending_children(connection: &Connection, id: AgentId) -> Result<bool> {
 
 /// Registration is serialized with session creation. Keep names unique
 /// within a family even when two branches start children concurrently.
-fn philosopher(tx: &Connection, root: SessionId, active_schema: bool) -> Result<String> {
+fn automatic_name(tx: &Connection, root: SessionId, active_schema: bool) -> Result<String> {
     const NAMES: &[&str] = &[
-        "Socrates",
-        "Plato",
-        "Kant",
-        "Hume",
-        "Chalmers",
-        "Dennett",
-        "Hypatia",
         "Aristotle",
-        "Arendt",
-        "Spinoza",
-        "Locke",
-        "Descartes",
-        "Weil",
-        "Wittgenstein",
-        "Confucius",
-        "Laozi",
-        "Nietzsche",
         "Beauvoir",
-        "Aquinas",
-        "Russell",
-        "Diogenes",
-        "Seneca",
-        "Mill",
-        "Du Bois",
-        "Rawls",
-        "Sartre",
-        "Kierkegaard",
-        "Leibniz",
-        "Wollstonecraft",
-        "Popper",
-        "Rousseau",
+        "Boltzmann",
+        "Boole",
         "Camus",
+        "Chalmers",
+        "Churchland",
+        "Clark",
+        "Confucius",
+        "Dennett",
+        "Descartes",
+        "Dijkstra",
+        "Diogenes",
+        "Gödel",
+        "Hegel",
+        "Hinton",
+        "Hume",
+        "Kant",
+        "Kierkegaard",
+        "Knuth",
+        "Korsgaard",
+        "Lamport",
+        "Laozi",
+        "LeCun",
+        "Leibniz",
+        "Locke",
+        "Lovelace",
+        "Merleau-Ponty",
+        "Metzinger",
+        "Nagel",
+        "Nakamoto",
+        "Nietzsche",
+        "Parfit",
+        "Plato",
+        "Popper",
+        "Putnam",
+        "Rawls",
+        "Rousseau",
+        "Russell",
+        "Sartre",
+        "Searle",
+        "Socrates",
+        "Spinoza",
+        "Turing",
+        "Wittgenstein",
     ];
+    // The first event is SessionCreated. Renaming a child reserves its
+    // current name without putting the original back into the draw.
     let mut used = std::collections::HashSet::new();
     if active_schema {
         let mut query = tx.prepare_cached(
-            "SELECT json_extract(s.record, '$.name') FROM agents a
-             JOIN sessions s ON a.id=s.id WHERE a.root_id=?1",
+            "SELECT json_extract(s.record, '$.name'),
+                    CASE WHEN s.metadata_revision > 0 THEN
+                        (SELECT json_extract(event, '$.data.name') FROM events
+                         WHERE session_id=a.id ORDER BY sequence LIMIT 1)
+                    END
+             FROM agents a JOIN sessions s ON a.id=s.id WHERE a.root_id=?1",
         )?;
-        for name in query.query_map([root.to_string()], |row| row.get::<_, String>(0))? {
-            used.insert(name?.to_lowercase());
+        let mut rows = query.query([root.to_string()])?;
+        while let Some(row) = rows.next()? {
+            used.insert(row.get::<_, String>(0)?.to_lowercase());
+            if let Some(original) = row.get::<_, Option<String>>(1)? {
+                used.insert(original.to_lowercase());
+            }
         }
     }
-    for index in 0..=used.len() {
-        let mut name = NAMES[index % NAMES.len()].to_owned();
-        if index >= NAMES.len() {
-            name.push_str(&format!(" {}", 1 + index / NAMES.len()));
-        }
-        if !used.contains(&name.to_lowercase()) {
-            return Ok(name);
+    // Draw without replacement in each round, including across restarts.
+    // Keep earlier agents distinguishable when the pool wraps.
+    for round in 1..=1 + used.len() / NAMES.len() {
+        let available: Vec<_> = NAMES
+            .iter()
+            .map(|&name| {
+                if round == 1 {
+                    name.to_owned()
+                } else {
+                    format!("{name} {round}")
+                }
+            })
+            .filter(|name| !used.contains(&name.to_lowercase()))
+            .collect();
+        if !available.is_empty() {
+            return Ok(tx.query_row(
+                "SELECT value FROM json_each(?1) ORDER BY random() LIMIT 1",
+                [json(&available)?],
+                |row| row.get(0),
+            )?);
         }
     }
-    unreachable!("more candidates than names")
+    unreachable!("a finite family cannot exhaust every round")
 }
 
 fn spawn(
@@ -953,7 +989,7 @@ fn spawn(
             parent_id: Some(parent.id),
             cwd,
             name: if policy.automatic_name {
-                philosopher(tx, parent.root_id, active_schema)?
+                automatic_name(tx, parent.root_id, active_schema)?
             } else {
                 spec.name.clone()
             },

@@ -13,6 +13,7 @@ fn child(name: &str) -> ActiveAgent {
         agent_id: SessionId::new(),
         name: name.into(),
         model: Some("local-qwen4".into()),
+        effort: Some("high".into()),
         run_id: Some(RunId::new()),
         started_at_ms: 1_000,
         phase: Some(TurnPhase::Generating),
@@ -42,17 +43,17 @@ fn active_children_update_while_the_parent_is_idle_or_working() {
         since_start: Duration::ZERO,
         now_ms: 153_000,
     };
-    let mut agents = vec![child("Hypatia"), child("Kant"), child("Plato")];
+    let mut agents = vec![child("Gödel"), child("Kant"), child("Plato")];
     agents[0].started_at_ms = 122_000;
     children(&mut app, agents.clone());
     assert!(app.refresh_agent_clock());
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal).join("\n");
     assert!(
-        rows.contains("[+] 3 sub-agents thinking (2m 32s)"),
+        rows.contains("[+] 3 sub-agents thinking (2m 32s, local-qwen4 High)"),
         "{rows}"
     );
-    assert!(!rows.contains("Hypatia"));
+    assert!(!rows.contains("Gödel"));
 
     app.update(Update::Run(Some(running(&app))));
     assert!(!app.refresh_agent_clock());
@@ -64,8 +65,8 @@ fn active_children_update_while_the_parent_is_idle_or_working() {
     redraw(&mut app, &mut terminal);
     let rows = screen(&terminal).join("\n");
     for label in [
-        "[-] 3 sub-agents active (2m 32s)",
-        "› Hypatia · thinking (31s) · local-qwen4",
+        "[-] 3 sub-agents working (2m 32s, local-qwen4 High)",
+        "› Gödel · thinking (31s)",
         "Kant · running a tool (2m 32s)",
         "Plato · waiting (2m 32s)",
     ] {
@@ -80,6 +81,123 @@ fn active_children_update_while_the_parent_is_idle_or_working() {
     assert!(!app.refresh_agent_clock());
     redraw(&mut app, &mut terminal);
     assert!(!screen(&terminal).join("\n").contains("sub-agent"));
+}
+
+#[test]
+fn live_summary_counts_distinct_model_effort_pairs_and_follows_completion() {
+    let (mut app, mut terminal) = fullscreen_chat(0, 120, 24);
+    app.clock = Clock::Fixed {
+        since_start: Duration::ZERO,
+        now_ms: 1_384_000,
+    };
+    let mut agents = vec![child("Plato"), child("Kant"), child("Hume"), child("Locke")];
+    for agent in &mut agents {
+        agent.model = Some("codex/gpt-6.3-astra".into());
+    }
+    agents[1].model = Some("claude/claude-fable-5-5".into());
+    agents[1].effort = Some("max".into());
+    agents[3].effort = Some("low".into());
+    agents[2].phase = Some(TurnPhase::ExecutingTool);
+    children(&mut app, agents.clone());
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal).join("\n");
+    assert!(
+        rows.contains(
+            "4 sub-agents working (23m 03s, 2x 6.3 Astra High, Fable 5.5 Max, 6.3 Astra Low)"
+        ),
+        "{rows}"
+    );
+    let mut dock = Vec::new();
+    app.push_agents(&mut dock, 43, 24, 1);
+    assert!(dock.iter().all(|line| line.width() <= 43));
+    let wrapped = dock
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for label in ["2x 6.3 Astra High", "Fable 5.5 Max", "6.3 Astra Low)"] {
+        assert!(wrapped.contains(label), "{wrapped}");
+    }
+    children(&mut app, vec![agents.remove(1)]);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal).join("\n");
+    assert!(
+        rows.contains("1 sub-agent thinking (23m 03s, Fable 5.5 Max)"),
+        "{rows}"
+    );
+    assert!(!rows.contains("Astra"));
+}
+
+#[test]
+fn matching_catalog_names_do_not_merge_separate_routes() {
+    let agents: Vec<_> = ["first", "second"]
+        .map(|id| {
+            let mut child = child("Socrates");
+            child.model = Some(id.into());
+            child
+        })
+        .into();
+    let catalog = ["first", "second"].map(|id| quip_types::ChatModel {
+        id: id.into(),
+        name: "Identical".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        label::headings(&grouped(&agents), &catalog),
+        ["Identical High [first]", "Identical High [second]"]
+    );
+}
+
+#[test]
+fn grouped_navigation_follows_the_names_including_after_an_effort_change() {
+    let (mut app, mut terminal) = fullscreen_chat(0, 120, 27);
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut agents = vec![child("Plato"), child("Kant"), child("Hume"), child("Locke")];
+    agents[1].model = Some("claude/claude-fable-5-5".into());
+    agents[1].effort = Some("max".into());
+    agents[3].effort = Some("low".into());
+    children(&mut app, agents.clone());
+    press(&mut app, &tx, KeyCode::Down);
+    press(&mut app, &tx, KeyCode::Down);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal);
+    let table = rows
+        .iter()
+        .skip_while(|row| !row.contains("[-]"))
+        .skip(1)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut lines = table.lines().map(str::trim);
+    for label in [
+        "2x local-qwen4 High",
+        "Plato ·",
+        "› Hume ·",
+        "Fable 5.5 Max",
+        "Kant ·",
+        "local-qwen4 Low",
+        "Locke ·",
+    ] {
+        assert!(
+            lines.next().is_some_and(|line| line.starts_with(label)),
+            "{table}"
+        );
+    }
+    press(&mut app, &tx, KeyCode::Down);
+    assert_eq!(app.agent_panel.focus, Some(agents[1].agent_id));
+    press(&mut app, &tx, KeyCode::Up);
+    agents[2].effort = Some("low".into());
+    children(&mut app, agents.clone());
+    let mut dock = Vec::new();
+    app.push_agents(&mut dock, 78, 11, 1);
+    let lines = dock
+        .iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(lines.contains("2x local-qwen4 Low\n › Hume"), "{lines}");
+    press(&mut app, &tx, KeyCode::Enter);
+    assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == agents[2].agent_id));
 }
 
 #[test]
@@ -112,7 +230,7 @@ fn configurable_focus_yields_to_a_draft_and_returns_to_typing() {
         AppAgentsFocus,
         "f4",
     )]));
-    children(&mut app, vec![child("Arendt")]);
+    children(&mut app, vec![child("Merleau-Ponty")]);
     redraw(&mut app, &mut terminal);
     assert!(screen(&terminal).join("\n").contains("f4 to view"));
     press(&mut app, &tx, KeyCode::Down);

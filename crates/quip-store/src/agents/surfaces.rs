@@ -232,6 +232,12 @@ impl Store {
                     'agent_id', a.id, 'name', substr(json_extract(s.record, '$.name'), 1, 80),
                     'model', substr(coalesce(json_extract(p.record, '$.model'),
                                              json_extract(a.record, '$.model')), 1, 128),
+                    'effort', substr(CASE json_extract(p.record, '$.agent_route.kind')
+                        WHEN 'external' THEN json_extract(p.record, '$.effort')
+                        WHEN 'local' THEN json_extract(p.record, '$.thinking')
+                        ELSE coalesce(json_extract(p.record, '$.effort'),
+                                      json_extract(p.record, '$.thinking'))
+                    END, 1, 32),
                     'state', coalesce(r.state, a.state), 'run_id', r.id,
                     'started_at_ms', coalesce(json_extract(r.record, '$.attempt_started_at'),
                                               json_extract(a.record, '$.updated_at')))

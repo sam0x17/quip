@@ -158,6 +158,9 @@ fn same_model_effort_uses_the_selected_local_grant_without_approving_a_provider_
     assert_eq!(preferences.thinking, Some(ReasoningLevel::Xhigh));
     assert_eq!(preferences.context_tokens, Some(131_072));
     assert_eq!(preferences.effort, None);
+    let view = f.policy.mail_view();
+    let summary = f.store.mailbox_summary(f.root, view, 3).unwrap();
+    assert_eq!(summary.active_agents[0].effort.as_deref(), Some("xhigh"));
 }
 
 #[test]
@@ -283,11 +286,14 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     f.policy.provider_wakes = true;
     let view = f.policy.mail_view();
     assert!(f.store.agent_can_dispatch(child.id, view).unwrap());
+    let summary = f.store.mailbox_summary(f.root, view, 2).unwrap();
+    assert_eq!(summary.active_agents[0].effort.as_deref(), Some("max"));
 
     // A switch made after the scheduler listed this child must prevent
     // the claim. A local route wins over an external-looking spelling.
     let mut preferences = f.store.chat_model_preferences(child.id).unwrap();
     preferences.model = Some("codex/local".into());
+    preferences.thinking = Some(ReasoningLevel::Low);
     preferences.agent_route = Some(Box::new(AgentModelRoute::Local {
         provider: "fixture".into(),
     }));
@@ -305,8 +311,11 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     }
     assert_eq!(f.store.get_agent(child.id).unwrap(), child);
     assert!(f.store.active_run(child.id).unwrap().is_none());
+    let summary = f.store.mailbox_summary(f.root, view, 4).unwrap();
+    assert_eq!(summary.active_agents[0].effort.as_deref(), Some("low"));
 
     preferences.model = Some("codex/fixture".into());
+    preferences.effort = Some("high".into());
     preferences.agent_route = Some(Box::new(AgentModelRoute::External {
         provider_id: ExternalProviderId::Codex,
         wire_model: "fixture".into(),
@@ -328,6 +337,7 @@ fn stopped_local_engine_rechecks_the_current_destination_at_claim() {
     };
     assert_eq!(row.agent_id, child.id);
     assert_eq!(row.model.as_deref(), Some("codex/fixture"));
+    assert_eq!(row.effort.as_deref(), Some("high"));
     assert_eq!(f.store.get_agent(child.id).unwrap().model, FABLE);
 }
 

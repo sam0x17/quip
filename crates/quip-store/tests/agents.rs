@@ -286,6 +286,89 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
     ));
 }
 
+const NAME_POOL_SIZE: usize = 45;
+
+#[test]
+fn automatic_names_exhaust_each_round_across_the_whole_family() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    f.policy.max_fan_out = NonZeroU16::new(100).unwrap();
+    f.policy.root_descendants = f.policy.max_fan_out;
+
+    // An explicitly named child keeps its spelling and reserves that name
+    // even for grandchildren on a different branch.
+    let mut request = child_request(root);
+    let AgentCommand::Spawn(spec) = &mut request.command else {
+        unreachable!()
+    };
+    let named = spec.id;
+    spec.name = "GÖDEL".into();
+    f.operation(AgentActor::User, &request).unwrap();
+    f.policy.automatic_name = true;
+    let first = f.spawn(root);
+    let mut names = std::collections::HashSet::from([
+        "Gödel".to_owned(),
+        f.store.get_session(first.id).unwrap().name,
+    ]);
+    for i in 2..NAME_POOL_SIZE {
+        let child = f.spawn(if i % 2 == 0 { root } else { first.id });
+        let name = f.store.get_session(child.id).unwrap().name;
+        assert!(!name.contains(' '), "{name}");
+        assert!(names.insert(name.clone()), "{name}");
+    }
+    assert_eq!(names.len(), NAME_POOL_SIZE);
+    for name in ["Hinton", "Merleau-Ponty", "LeCun"] {
+        assert!(names.contains(name), "{name}");
+    }
+    f.reopen();
+    assert_eq!(f.store.get_session(named).unwrap().name, "GÖDEL");
+    for _ in 0..NAME_POOL_SIZE {
+        let child = f.spawn(root);
+        let name = f.store.get_session(child.id).unwrap().name;
+        let base = name.strip_suffix(" 2").unwrap();
+        assert!(names.remove(base), "{name}");
+    }
+    assert!(names.is_empty());
+    let child = f.spawn(root);
+    assert!(f.store.get_session(child.id).unwrap().name.ends_with(" 3"));
+}
+
+#[test]
+fn replay_and_rename_do_not_return_an_automatic_name_to_the_pool() {
+    let mut f = Fixture::new();
+    f.policy.automatic_name = true;
+    let request = child_request(f.root);
+    let AgentCommand::Spawn(spec) = &request.command else {
+        unreachable!()
+    };
+    f.operation(AgentActor::User, &request).unwrap();
+    let original = f.store.get_session(spec.id).unwrap();
+    f.reopen();
+    let replay = f.operation(AgentActor::User, &request).unwrap();
+    assert_eq!(replay.disposition, CommandDisposition::Replayed);
+    assert_eq!(f.store.get_session(spec.id).unwrap().name, original.name);
+    f.store
+        .execute(
+            &CommandRequest::new(Command::RenameSession {
+                session_id: spec.id,
+                expected_revision: original.metadata_revision,
+                name: "Review".into(),
+            }),
+            3,
+        )
+        .unwrap();
+    for _ in 1..NAME_POOL_SIZE {
+        let next = f.spawn(f.root);
+        let name = f.store.get_session(next.id).unwrap().name;
+        assert_ne!(name, original.name);
+        assert!(!name.contains(' '));
+        f.operation(AgentActor::Controller, &change(&next, AgentState::Complete))
+            .unwrap();
+    }
+    let next = f.spawn(f.root);
+    assert!(f.store.get_session(next.id).unwrap().name.ends_with(" 2"));
+}
+
 #[test]
 fn a_spawned_child_runs_on_its_parents_selected_model() {
     let mut fixture = Fixture::new();

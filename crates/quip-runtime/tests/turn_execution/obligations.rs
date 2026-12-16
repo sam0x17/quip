@@ -291,7 +291,10 @@ async fn settlement_cycle_notifies_the_owner_then_escalates() {
     assert!(!from_child(&body));
     let text = texts(&body);
     assert!(
-        text.contains("Socrates has not answered question") && text.contains("after two notices"),
+        text.contains(&format!(
+            "{} has not answered question",
+            child_name(&mut client, middle.id).await
+        )) && text.contains("after two notices"),
         "{text}"
     );
     let told = newest_mail(&mut client, root.id).await;
@@ -666,13 +669,12 @@ async fn reply_capture_answers_with_the_final_text() {
     assert!(context.captured);
     assert_eq!(context.origin, AgentMailOrigin::Agent);
     let text = texts(&body);
+    let name = child_name(&mut client, child.id).await;
     assert!(
         text.contains(&format!(
-            "answer {} from {}, replying to {}, captured from {}'s final message",
+            "answer {} from {name} (your child agent), replying to {}, captured from {name}'s final message",
             &answer.item.mail.id.to_string()[28..],
-            "Socrates (your child agent)",
-            &question.to_string()[28..],
-            "Socrates"
+            &question.to_string()[28..]
         )),
         "{text}"
     );
@@ -696,8 +698,8 @@ async fn reply_capture_answers_with_the_final_text() {
 }
 
 /// A finished child answers its parent's waited-for question with `prose`
-/// in its answer run. Returns the answer the parent woke for.
-async fn finished_child_answers(prose: &str) -> AgentInboxItem {
+/// in its answer run. Returns the answer the parent woke for and the child's name.
+async fn finished_child_answers(prose: &str) -> (AgentInboxItem, String) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     // Leave room for both the incoming mail and the extra agent_result
@@ -768,11 +770,12 @@ async fn finished_child_answers(prose: &str) -> AgentInboxItem {
         assert_eq!(result[3]["summary"], RESULT);
         call = last;
     }
+    let name = child_name(&mut client, child.id).await;
     // A long answer may make the root compact its context before it replies.
     drop(client);
     daemon.stop().await;
     drop(call);
-    answer
+    (answer, name)
 }
 
 /// Long work reports can be read to the last byte, without repeating
@@ -799,7 +802,7 @@ async fn recover_a_long_child_report_in_pages() {
         panic!("expected one child")
     };
     assert_eq!(row.agent_id, child.id);
-    assert_eq!(row.name, "Socrates");
+    assert_eq!(row.name, child_name(&mut client, child.id).await);
     assert_eq!(row.state, AgentState::Running);
     assert!(row.run_id.is_some() && row.started_at_ms > 0);
     let report = format!("{}🦀 last finding", "Finding. ".repeat(1560));
@@ -873,7 +876,7 @@ async fn reply_capture_sends_a_long_answer_whole() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(prose.len() > 20_000);
-    let answer = finished_child_answers(&prose).await;
+    let (answer, _) = finished_child_answers(&prose).await;
     assert_eq!(answer.item.mail.body, prose);
 }
 
@@ -882,7 +885,7 @@ async fn reply_capture_sends_a_long_answer_whole() {
 #[tokio::test]
 async fn reply_capture_marks_an_answer_it_cut() {
     let prose = "The value is 42, as each measurement shows. ".repeat(2_000);
-    let answer = finished_child_answers(&prose).await;
+    let (answer, name) = finished_child_answers(&prose).await;
     let body = &answer.item.mail.body;
     assert!(body.len() <= 64 * 1024, "{}", body.len());
     let (kept, marker) = body.rsplit_once("\n\n").unwrap();
@@ -890,7 +893,7 @@ async fn reply_capture_marks_an_answer_it_cut() {
     assert_eq!(
         marker,
         format!(
-            "[Quip cut this answer after {} of its {} bytes, the most one message carries. Ask Socrates for the rest.]",
+            "[Quip cut this answer after {} of its {} bytes, the most one message carries. Ask {name} for the rest.]",
             kept.len(),
             prose.len()
         )

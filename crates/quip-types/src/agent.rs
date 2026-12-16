@@ -1120,6 +1120,9 @@ pub struct ActiveAgent {
     pub agent_id: AgentId,
     pub name: String,
     pub model: Option<String>,
+    /// Selected local thinking level or provider effort, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub run_id: Option<RunId>,
     pub started_at_ms: TimestampMs,
     pub phase: Option<TurnPhase>,

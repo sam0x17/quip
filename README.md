@@ -163,9 +163,11 @@ If Quip lost a tool result, send a message with **Enter** or use `/goal resume`.
 
 Use `/goal` on its own to check progress. Use `/goal pause`, `/goal resume` or `/goal clear` (also `/goal cancel`) to control the goal, and `/goal queue <objective>` to line up another one. A new objective entered with `/goal` while a goal runs also joins the queue. Expand a **Goal report** row to inspect the model's checks and limitations. Use `/goal help` for all controls. By default the daemon resumes eligible goals after a restart. You can change **Resume goals after restart** in `/settings`.
 
-Use `/agents` to see delegated tasks or send a reply. Quip gives unnamed agents a philosopher’s name. Coding agents use separate Git worktrees by default.
+Use `/agents` to see delegated tasks or send a reply. Quip draws names at random from a pool of 45 philosophers, scientists and computing pioneers. Each chat and its descendants share one pool, even after reopening. Once every name has been used, Quip reshuffles and adds a number, as in `Turing 2`. Coding agents use separate Git worktrees by default.
 
-The activity line shows the number of active children, what they’re doing and how long they’ve been working. Press **Down** with an empty draft or click **[+]** in fullscreen to expand it. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
+The activity line shows how many agents are working, their activity, elapsed time and each model and effort in use. When several models or efforts are active, a count like `2x 6.3 Astra High` means two agents share that choice. `Default` means the child has no explicit effort selected.
+
+Press **Down** with an empty draft or click **[+]** in fullscreen to see each agent’s name, activity and elapsed time grouped by model and effort. Choose an agent with the arrow keys and press **Enter** to open its timeline. Use `/agents parent` to return. Each chat keeps its own draft.
 
 To request an independent review, try “Ask Fable Max for a cold read of the plan.” The model must be available in `/model`. Agents are instructed to use a different model family only when you explicitly ask. With full access Quip skips the extra confirmation. With restricted access, use `/agents allow CODE` or `/agents deny CODE` in the parent chat when prompted. A decision applies to one request. If the selected model is unavailable, Quip won’t silently replace it.
 

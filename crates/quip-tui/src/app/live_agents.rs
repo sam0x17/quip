@@ -8,6 +8,8 @@ use ratatui::text::Line;
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
+mod label;
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) focus: Option<SessionId>,
@@ -95,6 +97,73 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
+/// Summary, rows and keyboard navigation use one order. Preserve first
+/// appearance across groups and mailbox order within each group.
+fn grouped(children: &[ActiveAgent]) -> Vec<Vec<&ActiveAgent>> {
+    let mut groups: Vec<Vec<&ActiveAgent>> = Vec::new();
+    for child in children {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| group[0].model == child.model && group[0].effort == child.effort)
+        {
+            group.push(child);
+        } else {
+            groups.push(vec![child]);
+        }
+    }
+    groups
+}
+
+impl Panel {
+    fn summary(
+        &mut self,
+        dock: &mut Vec<Line<'static>>,
+        width: usize,
+        available: usize,
+        mut summary: String,
+        groups: &[String],
+        hint: &str,
+    ) {
+        // Keep model/effort pairs together. Leave room for the editor and
+        // the selected child, even when every child has a different model.
+        let mut extra = available.saturating_sub(dock.len() + 8).min(3);
+        let columns = width.saturating_sub(3);
+        for (index, group) in groups.iter().enumerate() {
+            if summary.width() + group.width() + 3 <= columns {
+                summary.push_str(", ");
+                summary.push_str(group);
+            } else if extra > 0 {
+                summary.push(',');
+                self.row(dock, width, Target::Toggle, summary);
+                summary = truncate(group, columns.saturating_sub(1), "…");
+                extra -= 1;
+            } else {
+                let hidden = groups.len() - index;
+                let more = if hidden == 1 {
+                    ", +1 group".to_owned()
+                } else {
+                    format!(", +{hidden} groups")
+                };
+                if summary.width() + more.width() < columns {
+                    summary.push_str(&more);
+                } else {
+                    summary = truncate(
+                        &format!("{summary}, {group}"),
+                        columns.saturating_sub(1),
+                        "…",
+                    );
+                }
+                break;
+            }
+        }
+        summary.push(')');
+        if summary.width() + hint.width() <= columns {
+            summary.push_str(hint);
+        }
+        self.row(dock, width, Target::Toggle, summary);
+    }
+}
+
 impl App {
     fn active_agents(&self) -> &[ActiveAgent] {
         self.mailbox
@@ -176,21 +245,27 @@ impl App {
         for child in &children[1..] {
             oldest = oldest.min(child.started_at_ms);
             if phase != activity(child) {
-                phase = "active";
+                phase = "working";
             }
         }
         if count > 1 && phase == "running a tool" {
             phase = "running tools";
         }
-        let selected = children
+        let groups = grouped(children);
+        let selected = groups
             .iter()
+            .flatten()
             .position(|child| focus == Some(child.agent_id));
         let expanded = focus.is_some() && focus != parent;
         let marker = if expanded { "[-]" } else { "[+]" };
-        let summary = format!(
-            "{marker} {count} sub-agent{plural} {phase} ({})",
-            elapsed(oldest)
-        );
+        let catalog = self.models.state().map_or(&[][..], |s| s.models.as_slice());
+        let labels = label::headings(&groups, catalog);
+        let available = usize::from(height.saturating_sub(editor_lines));
+        let age = elapsed(oldest);
+        let mut summary = format!("{marker} {count} sub-agent{plural} {phase} ({age}");
+        if available <= dock.len() + 8 && summary.width() + labels[0].width() + 6 > width {
+            summary = format!("{marker} {count} agent{plural} ({age}");
+        }
         let hint = if let Some(index) = selected {
             format!(" · {}/{count}{open}{close}", index + 1)
         } else if expanded {
@@ -199,31 +274,58 @@ impl App {
             expand
         };
         self.agent_panel
-            .row(dock, width, Target::Toggle, summary + &hint);
+            .summary(dock, width, available, summary, &labels, &hint);
         if !expanded {
             return;
         }
-        let rows = usize::from(height.saturating_sub(editor_lines))
-            .saturating_sub(dock.len() + 6)
-            .clamp(1, 8);
-        let begin = selected.unwrap_or_default().saturating_sub(rows - 1);
-        for child in children.iter().skip(begin).take(rows) {
+        let rows = available.saturating_sub(dock.len() + 6).clamp(1, 10);
+        let children: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(index, group)| group.iter().map(move |child| (index, *child)))
+            .collect();
+        // Scroll by agent, reserving a heading at the top even when the
+        // preceding members of that group have scrolled out of view.
+        let mut begin = selected.unwrap_or_default();
+        let mut remaining = rows.saturating_sub(2);
+        while begin > 0 {
+            let cost = 1 + usize::from(children[begin - 1].0 != children[begin].0);
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            begin -= 1;
+        }
+        let end = dock.len() + rows;
+        let mut previous = None;
+        for &(index, child) in &children[begin..] {
+            if dock.len() >= end {
+                break;
+            }
+            if rows > 1 && previous != Some(index) {
+                if dock.len() + 1 >= end {
+                    break;
+                }
+                let heading = truncate(&format!("  {}", labels[index]), width, "…");
+                dock.push(Line::styled(heading, role("accent")));
+                previous = Some(index);
+            }
             let mut name = one_line(&child.name);
             if name.is_empty() {
                 name = agents::short(child.agent_id);
             }
             let name = truncate(&name, (width / 3).max(1), "…");
-            let mut label = format!(
+            let mut row = format!(
                 "{name} · {} ({})",
                 activity(child),
                 elapsed(child.started_at_ms)
             );
-            if let Some(model) = &child.model {
-                label.push_str(" · ");
-                label.push_str(&one_line(model));
+            if rows == 1 {
+                row.push_str(" · ");
+                row.push_str(&labels[index]);
             }
             self.agent_panel
-                .row(dock, width, Target::Chat(child.agent_id), label);
+                .row(dock, width, Target::Chat(child.agent_id), row);
         }
     }
 
@@ -313,7 +415,10 @@ impl App {
             Some(TuiSelectConfirm) => self.open_agent_chat(id, actions),
             Some(direction @ (TuiSelectUp | TuiSelectDown)) => {
                 let parent = self.agent_parent();
-                let children = self.active_agents();
+                let children: Vec<_> = grouped(self.active_agents())
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 let index = children.iter().position(|a| a.agent_id == id);
                 self.agent_panel.focus = if direction == TuiSelectDown {
                     let next = index.map_or(0, |i| i + 1);
