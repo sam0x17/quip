@@ -22,6 +22,10 @@ type Server = (
     Arc<LlamaGate>,
 );
 async fn servers() -> (Vec<Endpoint>, Vec<Server>) {
+    configured(SLOT, MODEL).await
+}
+
+async fn configured(window: u32, model: &str) -> (Vec<Endpoint>, Vec<Server>) {
     let mut endpoints = Vec::new();
     let mut held = Vec::new();
     for (idx, id) in FIXTURE_GPUS.iter().enumerate() {
@@ -46,6 +50,8 @@ async fn servers() -> (Vec<Endpoint>, Vec<Server>) {
             s.properties["total_slots"] = json!(1);
             s.slots = json!([{"id":0,"is_processing":false,"n_ctx":SLOT}]);
         });
+        harness.gate.loader.context_tokens = window;
+        harness.gate.loader.router.model_id = model.into();
         let gate = Arc::new(harness.gate);
         endpoints.push(
             Endpoint::new(
@@ -256,23 +262,43 @@ async fn only_a_fresh_approved_copy_can_restore_a_drained_card_while_a_sibling_a
             .is_err()
     );
     assert_eq!(group.queued(), 1);
-    let (mut stale, stale_servers) = servers().await;
-    let observed = std::cell::Cell::new(false);
+    let (mut early, early_servers) = servers().await;
     assert!(
         group
-            .rejoin(i, &retired, stale.remove(i), || !observed.replace(true))
+            .rejoin(i, &retired, early.remove(i), || true)
+            .await
+            .is_err()
+    );
+    assert_eq!(early_servers[i].0.load_requests(), 0);
+    held[i].3.slots.confirm_exit();
+    let (mut mismatch, invalid) = configured(SLOT / 2, MODEL).await;
+    assert!(
+        group
+            .rejoin(i, &retired, mismatch.remove(i), || true)
+            .await
+            .is_err()
+    );
+    assert_eq!(invalid[i].0.load_requests(), 0);
+    let (mut stale, stale_servers) = servers().await;
+    let observed = std::cell::Cell::new(0);
+    assert!(
+        group
+            .rejoin(i, &retired, stale.remove(i), || observed
+                .replace(observed.get() + 1)
+                < 2)
             .await
             .is_err()
     );
     assert_eq!(stale_servers[i].0.load_requests(), 1);
     assert_eq!(group.queued(), 1);
-    let (mut wrong, _wrong_servers) = servers().await;
+    let (mut wrong, wrong_servers) = servers().await;
     assert!(
         group
             .rejoin(i, &retired, wrong.remove(j), || true)
             .await
             .is_err()
     );
+    assert_eq!(wrong_servers[j].0.load_requests(), 0);
     assert_eq!(group.queued(), 1);
     let (mut fresh, replacements) = servers().await;
     group
@@ -300,4 +326,106 @@ async fn only_a_fresh_approved_copy_can_restore_a_drained_card_while_a_sibling_a
     );
     assert!(held[i].0.with(|s| s.chats.is_empty()));
     assert!(stale_servers[i].0.with(|s| s.chats.is_empty()));
+}
+
+#[tokio::test]
+async fn a_stale_budget_profile_or_worker_rejects_the_group_before_a_load() {
+    for (choice, cap, window, model) in [
+        (GpuChoice::Budgets(Default::default()), None, SLOT, MODEL),
+        (GpuChoice::All, Some(u64::from(SLOT - 1)), SLOT, MODEL),
+        (GpuChoice::All, None, SLOT / 2, MODEL),
+        (GpuChoice::All, None, SLOT, "different-model"),
+    ] {
+        let (profile, candidate) = Candidate::two_card_fixture();
+        let (endpoints, held) = configured(window, model).await;
+        assert!(
+            Group::bind(
+                endpoints,
+                &profile,
+                &candidate,
+                &CapacityPins::default(),
+                cap,
+                &choice
+            )
+            .await
+            .is_err()
+        );
+        assert!(held.iter().all(|server| server.0.load_requests() == 0));
+    }
+}
+
+#[tokio::test]
+async fn swapped_gpu_assignments_are_rejected_before_loading_either_member() {
+    let (profile, candidate) = Candidate::two_card_fixture();
+    let (mut endpoints, held) = servers().await;
+    endpoints.swap(0, 1);
+    assert!(
+        Group::bind(
+            endpoints,
+            &profile,
+            &candidate,
+            &CapacityPins::default(),
+            None,
+            &GpuChoice::All
+        )
+        .await
+        .is_err()
+    );
+    assert!(held.iter().all(|s| s.0.load_requests() == 0));
+}
+
+#[tokio::test]
+async fn cancelled_member_rejoins_only_after_exit_and_does_not_replay_its_stream() {
+    let (group, held) = pair().await;
+    let (i, first, one, hold_one) = acquire(&group).await;
+    let (j, second, two, hold_two) = acquire(&group).await;
+    one.pool().unwrap().begin(128, 64).unwrap();
+    two.pool().unwrap().begin(128, 64).unwrap();
+    let stream = first.stream(chat(A)).await.unwrap();
+    drop((stream, hold_one));
+    let retired = FixedPool::new(&held[i].3).unwrap();
+    let mut next = Box::pin(acquire(&group));
+    assert!(timeout(Duration::from_millis(20), &mut next).await.is_err());
+    assert_eq!(group.queued(), 1);
+    assert_eq!(retired.activity(None).0, 1);
+    let (mut early, cold) = servers().await;
+    assert!(
+        group
+            .rejoin(i, &retired, early.remove(i), || true)
+            .await
+            .is_err()
+    );
+    assert_eq!(cold[i].0.load_requests(), 0);
+    assert_eq!(retired.activity(None).0, 1);
+    held[i].3.slots.confirm_exit();
+    timeout(Duration::from_secs(2), async {
+        while held[i].3.activity.leases() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(retired.activity(None).0, 0);
+    assert_eq!(group.queued(), 1);
+    let (mut fresh, replacements) = servers().await;
+    group
+        .rejoin(i, &retired, fresh.remove(i), || true)
+        .await
+        .unwrap();
+    let (k, third, three, _hold) = timeout(Duration::from_secs(2), next).await.unwrap();
+    assert_eq!(k, i);
+    assert_eq!(group.queued(), 0);
+    three.pool().unwrap().begin(128, 64).unwrap();
+    let (left, right) = tokio::join!(second.complete(chat(B)), third.complete(chat(C)));
+    left.unwrap();
+    right.unwrap();
+    two.pool().unwrap().end(None);
+    three.pool().unwrap().end(None);
+    drop(hold_two);
+    assert_eq!(held[i].0.with(|s| s.chat_markers.clone()), ["123456789"]);
+    assert_eq!(held[j].0.with(|s| s.chat_markers.clone()), ["987654321"]);
+    assert_eq!(
+        replacements[i].0.with(|s| s.chat_markers.clone()),
+        ["222222222"]
+    );
 }

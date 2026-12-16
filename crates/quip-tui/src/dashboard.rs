@@ -280,9 +280,18 @@ impl Snapshot {
                 lines.push(Line::from("   Quip budget unavailable".dark_gray()));
             }
         }
-        if self.cards.is_empty() && !budgets.is_empty() {
+        let mut missing = budgets
+            .iter()
+            .filter(|budget| {
+                !self
+                    .cards
+                    .iter()
+                    .any(|card| card.device_id == budget.device_id)
+            })
+            .peekable();
+        if missing.peek().is_some() {
             lines.push(Line::from(" Cached GPU budgets".dark_gray()));
-            for budget in budgets {
+            for budget in missing {
                 lines.push(Line::from(format!(" {}", clean(&budget.label))));
                 lines.extend(budget_lines(budget, None, width));
             }
@@ -653,6 +662,19 @@ mod tests {
                 .iter()
                 .any(|line| line.to_string().contains("18.0 GiB"))
         );
+        snapshot.cards.pop();
+        let partial = snapshot
+            .lines(80, 0)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (live, cached) = partial.split_once(" Cached GPU budgets").unwrap();
+        assert!(live.contains("Quip budget off (0%)"));
+        assert!(!live.contains("18.0 GiB"));
+        assert!(cached.contains("18.0 GiB (75%)"));
+        assert!(!cached.contains("Quip budget off"));
+        assert_eq!(partial.matches("Quip budget ").count(), 2);
         snapshot.cards.clear();
         let text = snapshot
             .lines(80, 0)

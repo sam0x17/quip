@@ -8,7 +8,7 @@ use crate::{
     },
     engine::{
         pool::{
-            Request,
+            Layout, Plan, Request,
             workers::{Worker, Workers},
         },
         residency::Residency,
@@ -25,18 +25,25 @@ pub(in crate::engine) struct Endpoint {
 }
 
 impl Endpoint {
-    async fn checked(&self) -> Result<Worker, String> {
+    async fn check_placement(&self, expected: &[String]) -> Result<(), String> {
+        if self.pool.0.loader.bound_devices().await? != expected {
+            return Err("Worker is assigned to different GPUs.".into());
+        }
+        Ok(())
+    }
+
+    async fn checked(&self, expected: &[String]) -> Result<Worker, String> {
         let gate = &self.pool.0;
         gate.check_dispatch().await?;
         let checked = FixedSlots::bind(gate.clone())
             .await
             .map_err(|e| e.to_string())?;
-        let devices = gate.loader.bound_devices().await?;
+        self.check_placement(expected).await?;
         if checked.active().await.map_err(|e| e.to_string())? != 0 {
             return Err("A checked worker is already busy.".into());
         }
         Ok(Worker {
-            devices,
+            devices: expected.to_vec(),
             ledger: checked.binding.ledger.clone(),
         })
     }
@@ -73,6 +80,7 @@ impl Endpoint {
 
 pub(in crate::engine) struct Group {
     slots: Workers,
+    devices: Vec<Vec<String>>,
     endpoints: Mutex<Vec<Endpoint>>,
 }
 
@@ -90,11 +98,29 @@ impl Group {
         if endpoints.is_empty() || endpoints.len() != candidate.plan().copies.len() {
             return Err("Incorrect number of workers.".into());
         }
+        if !Workers::eligible(host, candidate, pins, cap, choice)
+            || candidate.evaluation().domains().count() != endpoints.len()
+        {
+            return Err("The verified worker layout is no longer eligible.".into());
+        }
         let mut listeners = std::collections::BTreeSet::new();
         let model = endpoints[0].provider.profile();
-        for (endpoint, spec) in endpoints.iter().zip(&candidate.plan().copies) {
+        for ((endpoint, spec), domain) in endpoints
+            .iter()
+            .zip(&candidate.plan().copies)
+            .zip(candidate.evaluation().domains())
+        {
             let profile = endpoint.provider.profile();
-            if profile.model != model.model
+            let loader = &endpoint.pool.0.loader;
+            let count = loader.fixed_count();
+            let tokens = u64::from(loader.context_tokens) * u64::from(spec.sequences);
+            if profile.model != host.model
+                || profile.model != loader.router.model_id
+                || count != Some(spec.sequences)
+                || spec.staged_sequences != spec.sequences
+                || !matches!(domain, Plan::Llama { devices, sequences, layout: Layout::Fixed, host_cache: false }
+                    if *sequences == usize::from(spec.sequences)
+                        && devices.iter().min().copied() == Some(tokens))
                 || profile.max_output_tokens != model.max_output_tokens
                 || spec.kv_cache != crate::capacity::elastic::KvCache::F16
                 || !listeners.insert(endpoint.pool.0.loader.router.control.address)
@@ -102,15 +128,25 @@ impl Group {
                 return Err("Worker identity or cache does not match this group.".into());
             }
         }
-        for endpoint in &endpoints {
+        let devices = candidate.gpu_groups();
+        if endpoints.len() != devices.len() {
+            return Err("Worker device count changed.".into());
+        }
+        // Check all assignments before the first load. Re-read each
+        // placement after loading, before the group can accept a grant.
+        for (endpoint, expected) in endpoints.iter().zip(devices) {
             leases.push(endpoint.pool.0.acquire()?);
-            workers.push(endpoint.checked().await?);
+            endpoint.check_placement(expected).await?;
+        }
+        for (endpoint, expected) in endpoints.iter().zip(devices) {
+            workers.push(endpoint.checked(expected).await?);
         }
         let slots = Workers::bind(host, candidate, pins, cap, choice, workers)
             .map_err(|_| "The loaded workers do not match the verified layout.")?;
         Ok(Self {
             slots,
             endpoints: Mutex::new(endpoints),
+            devices: devices.to_vec(),
         })
     }
 
@@ -128,8 +164,11 @@ impl Group {
             let endpoints = self.endpoints.lock().expect("worker group");
             endpoints.get(index).is_some_and(|old| {
                 Arc::ptr_eq(&old.pool.0, &retired.0)
+                    && retired.0.slots.exited.is_cancelled()
                     && retired.0.slots.closed()
                     && retired.0.activity.leases() == 0
+                    && fresh.pool.0.loader.context_tokens == old.pool.0.loader.context_tokens
+                    && fresh.pool.0.loader.fixed_count() == old.pool.0.loader.fixed_count()
                     && fresh.provider.profile().model == old.provider.profile().model
                     && fresh.provider.profile().max_output_tokens
                         == old.provider.profile().max_output_tokens
@@ -143,7 +182,12 @@ impl Group {
             return Err("The prior router has not been retired.".into());
         }
         let _lease = fresh.pool.0.acquire()?;
-        let worker = fresh.checked().await?;
+        let expected = &self.devices[index];
+        fresh.check_placement(expected).await?;
+        if !current() || !approved() {
+            return Err("The worker change is stale.".into());
+        }
+        let worker = fresh.checked(expected).await?;
         if !approved() || !current() {
             return Err("The worker change is stale.".into());
         }

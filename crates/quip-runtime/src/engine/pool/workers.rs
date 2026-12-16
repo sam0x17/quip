@@ -62,6 +62,25 @@ impl Drop for Workers {
 }
 
 impl Workers {
+    /// Check the selection before loading any worker and again at bind.
+    pub(in crate::engine) fn eligible(
+        profile: &CapacityProfile,
+        candidate: &Candidate,
+        pins: &CapacityPins,
+        cap: Option<u64>,
+        current: &GpuChoice,
+    ) -> bool {
+        let selection = select_for_demand(
+            profile,
+            std::slice::from_ref(candidate),
+            pins,
+            cap,
+            RootDemand::new(1),
+            current,
+        );
+        selection.candidate.is_some()
+    }
+
     /// Bind a simultaneous validation to this generation. Do not construct
     /// a group from separate single-worker measurements. The controller
     /// owns the matching process, model and staged configuration checks.
@@ -73,15 +92,9 @@ impl Workers {
         current: &GpuChoice,
         workers: Vec<Worker>,
     ) -> Result<Self, Refusal> {
-        let selection = select_for_demand(
-            profile,
-            std::slice::from_ref(candidate),
-            pins,
-            cap,
-            RootDemand::new(1),
-            current,
-        );
-        if selection.candidate.is_none() || workers.len() != candidate.gpu_groups().len() {
+        if !Self::eligible(profile, candidate, pins, cap, current)
+            || workers.len() != candidate.gpu_groups().len()
+        {
             return Err(Refusal::InvalidPlan);
         }
         let changed = Arc::new(Notify::new());

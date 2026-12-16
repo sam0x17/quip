@@ -30,6 +30,16 @@ struct Binding {
     ledger: Ledger,
 }
 
+impl Binding {
+    // Only called after the owner observed this router's entire group
+    // exit. No charge on a sibling or a later generation is affected.
+    fn settle_drains(&self) {
+        for drain in self.ledger.drains() {
+            self.ledger.confirm_idle(drain);
+        }
+    }
+}
+
 /// A clean idle unload may be followed by another worker in this router.
 /// An uncertain dispatch needs replacement of the entire router, since an
 /// outstanding HTTP request could otherwise reach a later worker.
@@ -39,6 +49,8 @@ pub(super) struct Bindings {
     refresh: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     closing: Cancellation,
+    // Distinct from closing, which also fires before the process exits.
+    pub(super) exited: Cancellation,
     retiring: AtomicBool,
     // Opt in only if the controller has an ordinary replacement plan.
     failed: OnceLock<Arc<AtomicBool>>,
@@ -58,6 +70,15 @@ impl Bindings {
         self.closed.store(true, Ordering::Release);
         self.closing.cancel();
         self.drain();
+    }
+
+    pub(super) fn confirm_exit(&self) {
+        self.close();
+        self.exited.cancel();
+        if let Some(worker) = self.current().as_ref() {
+            worker.settle_drains();
+        }
+        self.notify();
     }
 
     /// Stop new sends and wake waiters without retiring the whole router.

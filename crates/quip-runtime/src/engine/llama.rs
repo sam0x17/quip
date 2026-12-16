@@ -1064,12 +1064,29 @@ impl LlamaEngine {
         }
     }
 
+    // Call only after reaping our own router. Its workers inherit the
+    // process group. A missing listener alone cannot settle a cancelled
+    // stream, and an inconclusive group check must keep the old charge.
+    fn reaped(&self) {
+        self.close_gates();
+        if let Ok(raw) = i32::try_from(self.gate.pid)
+            && raw > 1
+            && let Some(pid) = Pid::from_raw(raw)
+            && rustix::process::test_kill_process_group(pid) == Err(rustix::io::Errno::SRCH)
+        {
+            for gate in self.gates.values() {
+                gate.slots.confirm_exit();
+            }
+        }
+    }
+
     pub async fn wait_for_exit(&mut self) -> Result<(), LlamaError> {
         let result = self.child.wait().await;
         self.close_gates();
         self.idle.clear();
         self.reports.clear();
         result?;
+        self.reaped();
         Ok(())
     }
 
@@ -1191,13 +1208,15 @@ impl LlamaEngine {
                 Ok(())
             }
             Err(_) => Err(LlamaError::ShutdownTimeout),
-        }
+        }?;
+        self.reaped();
+        Ok(())
     }
 
     fn running(&mut self) -> Result<bool, LlamaError> {
         let running = self.child.try_wait()?.is_none();
         if !running {
-            self.close_gates();
+            self.reaped();
         }
         Ok(running)
     }

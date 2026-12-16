@@ -1892,6 +1892,35 @@ pub(crate) mod linux {
     }
 
     #[tokio::test]
+    async fn a_router_exit_does_not_prove_that_its_workers_have_left() {
+        let root = private_temp();
+        let mut engine = launch_router(fixture(root.path())).await;
+        let mut worker = tokio::process::Command::new("/bin/cat")
+            .env_clear()
+            .process_group(i32::try_from(engine.pid()).unwrap())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = worker.stdin.take().unwrap();
+        engine.stop_owned().await.unwrap();
+        assert_eq!(engine.status().await.unwrap(), None);
+        assert!(worker.try_wait().unwrap().is_none());
+        assert!(!engine.gate.slots.exited.is_cancelled());
+        drop(input);
+        assert!(
+            timeout(Duration::from_secs(5), worker.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        engine.wait_for_exit().await.unwrap();
+        assert!(engine.gate.slots.exited.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn forced_engine_stop_reaps_the_owned_router_while_inference_is_admitted() {
         let root = private_temp();
         let config = fixture(root.path());

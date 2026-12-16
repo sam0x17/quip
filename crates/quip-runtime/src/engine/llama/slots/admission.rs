@@ -63,8 +63,17 @@ impl Drop for Lease {
         // Its fate is ambiguous until this router is retired. Never grant
         // an interrupted slot on the strength of a quiet sample.
         tokio::spawn(async move {
-            tokio::time::sleep(ORPHAN_AFTER).await;
-            worker.binding.ledger.activity();
+            tokio::select! {
+                () = worker.gate.slots.exited.cancelled() => worker.binding.settle_drains(),
+                () = tokio::time::sleep(ORPHAN_AFTER) => {
+                    worker.binding.ledger.activity();
+                    // A late stream drop may have followed the owner's
+                    // final scan. Expiry alone never releases that charge.
+                    if worker.gate.slots.exited.is_cancelled() {
+                        worker.binding.settle_drains();
+                    }
+                }
+            }
             drop((dispatch.residency, dispatch.engine));
             worker.gate.slots.notify();
         });

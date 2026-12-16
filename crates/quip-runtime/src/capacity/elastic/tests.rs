@@ -8,7 +8,7 @@ fn profile(backend: &str) -> CapacityProfile {
         host: "fixture".into(),
         backend: backend.into(),
         backend_revision: "one".into(),
-        model: "local".into(),
+        model: "local-qwen4".into(),
         weights: "test-tier".into(),
         instances: 1,
         ple_ssd_offload: false,
