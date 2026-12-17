@@ -89,15 +89,14 @@ fn check(read: &DetectedGpus) -> Result<(), String> {
         })
     {
         return Err(format!(
-            "{} cannot run the model ({}). Reopen /settings.",
+            "{} cannot run the model ({}). Reopen /model.",
             gpu.label(),
             gpu.reason.text()
         ));
     }
     if read.selection.launched().is_empty() {
         return Err(
-            "Choose at least one GPU this host can use. Reopen /settings to refresh the list."
-                .into(),
+            "Choose at least one GPU this host can use. Reopen /model to refresh the list.".into(),
         );
     }
     Ok(())

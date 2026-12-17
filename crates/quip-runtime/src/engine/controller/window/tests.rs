@@ -1564,6 +1564,10 @@ async fn tightening_an_unchanged_gpu_set_drains_only_active_answers() {
     assert!(routes.gpus.has_tickets());
     drop(ticket);
     assert!(!routes.gpus.has_tickets());
+    // The held route in this fixture has not acquired its provider permit.
+    // Count the extra requests behind the GPU handoff independently.
+    let queued = || routes.child_load(&fixture.model).unwrap().waiting;
+    let baseline = queued();
     let mut waiting: Vec<_> = (0..8).map(|_| fixture.request(false)).collect();
     routes.set_owners(24);
     bounded(async {
@@ -1572,9 +1576,14 @@ async fn tightening_an_unchanged_gpu_set_drains_only_active_answers() {
         }
     })
     .await;
+    assert_eq!(queued(), baseline + 8);
+    let other = routes.removals.claim("other-model");
+    assert_eq!(queued(), baseline + 8);
+    drop(other);
     let cancelled = waiting.pop().unwrap();
     cancelled.abort();
     assert!(cancelled.await.is_err());
+    assert_eq!(queued(), baseline + 7);
     bounded(watch.changed()).await;
     assert_eq!(routes.swap_check(), SwapCheck::Waiting);
     assert!(waiting.iter().all(|request| !request.is_finished()));
@@ -1600,6 +1609,7 @@ async fn tightening_an_unchanged_gpu_set_drains_only_active_answers() {
     for request in waiting {
         drop(ready(request, SINGLE_CONTEXT).await);
     }
+    assert_eq!(routes.child_load(&fixture.model).unwrap().waiting, 0);
     routes.set_owners(0);
     assert_eq!(routes.local_activity(), (0, 0));
     fixture.stop().await;

@@ -59,6 +59,8 @@ pub struct AgentMailReadArgs {
 #[serde(deny_unknown_fields)]
 pub struct AgentListArgs {
     #[serde(default)]
+    pub capacity: bool,
+    #[serde(default)]
     pub models: bool,
     pub after: Option<AgentId>,
     pub limit: Option<u32>,
@@ -226,8 +228,8 @@ impl ModelTool {
                 &["objective"],
             ),
             Self::List => schema(
-                "List direct children. Use after to continue. Set models=true to list available model IDs and efforts instead. Never look through private settings to find a model.",
-                json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}}),
+                "List direct children. Use after to continue. Set models=true to list available model IDs, efforts and child windows instead. Set capacity=true alone to check child windows and current local demand on your model. The count can change before a spawn. Never look through private settings to find a model.",
+                json!({"after": id(), "limit": {"type": "integer", "minimum": 1}, "models":{"type":"boolean"}, "capacity":{"type":"boolean"}}),
                 &[],
             ),
             Self::Send => schema(
@@ -552,6 +554,26 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_list_capacity_is_optional_and_typed() {
+        let tool = ModelTool::List;
+        assert_eq!(
+            tool.definition().parameters["properties"]["capacity"]["type"],
+            "boolean"
+        );
+        for (value, capacity, models) in [
+            (json!({}), false, false),
+            (json!({"capacity":true}), true, false),
+            (json!({"models":true}), false, true),
+        ] {
+            let CoordinatedCall::List(list) = tool.parse(value).unwrap() else {
+                panic!()
+            };
+            assert_eq!((list.capacity, list.models), (capacity, models));
+        }
+        assert!(tool.parse(json!({"capacity":"yes"})).is_err());
+    }
 
     #[test]
     fn spawn_exposes_model_effort_and_reason_but_no_approval_flag() {

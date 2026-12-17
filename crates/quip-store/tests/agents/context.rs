@@ -4,6 +4,7 @@ use quip_store::ContextGrantTable;
 
 fn windows() -> ContextGrantTable {
     ContextGrantTable::Ready {
+        fallback: false,
         offered: vec![32_768, 65_536, 84_992, 131_072, 170_496],
         default: 84_992,
         full: 170_496,
@@ -72,6 +73,7 @@ fn grants_ignore_parent_ceiling_preserve_other_preferences_and_reopen() {
         assert_eq!(
             child.context,
             Some(ContextGrant {
+                fallback: false,
                 requested: context.unwrap_or_default(),
                 window_tokens: Some(window)
             })
@@ -96,6 +98,7 @@ fn a_child_grant_cannot_trigger_a_reload_but_a_later_user_pin_can() {
     for context in [Full, Tokens(FULL_CONTEXT_TOKENS)] {
         let mut fixture = Fixture::new();
         fixture.policy.context_grants = Some(ContextGrantTable::Ready {
+            fallback: false,
             offered: vec![32_768, FULL_CONTEXT_TOKENS],
             default: 32_768,
             full: FULL_CONTEXT_TOKENS,
@@ -147,6 +150,27 @@ fn receipt_replays_original_grant_after_a_plan_change_and_rejects_changed_intent
 }
 
 #[test]
+fn full_window_warning_survives_measurement_and_legacy_grants_remain_readable() {
+    let mut fixture = Fixture::new();
+    let mut table = windows();
+    let ContextGrantTable::Ready { fallback, .. } = &mut table else {
+        unreachable!()
+    };
+    *fallback = true;
+    fixture.policy.context_grants = Some(table);
+    let request = request(fixture.root, Some(Full));
+    let original = start(&mut fixture, &request);
+    assert!(original.context.unwrap().fallback);
+    fixture.reopen();
+    fixture.policy.context_grants = Some(windows());
+    assert_eq!(start(&mut fixture, &request), original);
+    let legacy = serde_json::json!({"requested":"full","window_tokens":170496});
+    let grant: ContextGrant = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(!grant.fallback);
+    assert_eq!(serde_json::to_value(grant).unwrap(), legacy);
+}
+
+#[test]
 fn old_spawn_commands_and_records_omit_context() {
     let mut fixture = Fixture::new();
     let request = request(fixture.root, None);
@@ -174,6 +198,7 @@ fn stopped_engine_defers_full_and_automatic_to_first_use() {
         assert_eq!(
             child.context,
             Some(ContextGrant {
+                fallback: false,
                 requested: context,
                 window_tokens: None
             })

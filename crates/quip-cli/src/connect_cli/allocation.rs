@@ -500,6 +500,9 @@ mod tests {
     async fn remote_sliders_require_the_bound_config_even_with_a_matching_socket_and_stamp() {
         let (root, paths) = crate::fake_daemon::paths();
         drop(quip_runtime::StateGuard::acquire(&paths).unwrap());
+        // Resolve both sockets after the state directory exists. On macOS
+        // /tmp is a symlink and a newly created path now canonicalizes.
+        let paths = RuntimePaths::new(paths.state, paths.config).unwrap();
         let other = RuntimePaths::new(paths.state.clone(), root.path().join("other")).unwrap();
         assert_eq!(paths.socket(), other.socket());
         let settings = Settings {

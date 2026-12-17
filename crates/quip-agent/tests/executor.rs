@@ -1631,6 +1631,53 @@ async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count
     server.finish().await;
 }
 
+#[tokio::test]
+async fn verified_shell_cleanup_returns_observed_output_and_continues_without_replay() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "shell-1",
+            "bash",
+            json!({"command":"run benchmark", "timeout":300}),
+        ),
+        answer("I checked the output."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let helper = fixture.root.path().join("test-exec-helper");
+    // Leave one live descendant without any pipes. Its verified stop
+    // returns a warning even though the parent shell itself exited zero.
+    write_executable(
+        &helper,
+        "#!/bin/sh\n/bin/cat >/dev/null\necho run >> attempts\necho observed-count\nsleep 20 >/dev/null 2>&1 &\nexit 0\n",
+    );
+    fixture.executor.tool_context.exec_helper = helper;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("attempts")).unwrap(),
+        "run\n"
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].state, ToolState::Settled);
+    let receipt = tools[0].outcome.as_ref().unwrap();
+    assert!(receipt.is_error);
+    assert_eq!(receipt.structured_content["exit_code"], 0);
+    assert_eq!(receipt.structured_content["outcome_unknown"], false);
+    let requests = server.finish().await;
+    let next = requests[1]["messages"].to_string();
+    assert!(next.contains("observed-count"));
+    assert!(next.contains("check for partial effects"));
+}
+
 /// Writes an executable script through a child `sh`, so this process never
 /// holds it open for writing. A descriptor opened here would be copied into
 /// any process another test thread is starting at that moment, and Linux

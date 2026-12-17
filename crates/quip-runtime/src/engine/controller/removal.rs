@@ -19,7 +19,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Removals {
-    claims: Arc<Mutex<BTreeMap<String, usize>>>,
+    claims: Arc<Mutex<BTreeMap<String, Claims>>>,
     /// Chats told of each removed model, until it is served again.
     withdrawn: Mutex<BTreeMap<String, Notices>>,
     state: Option<PathBuf>,
@@ -82,17 +82,35 @@ impl Removals {
     }
 }
 
+#[derive(Default)]
+struct Claims {
+    total: usize,
+    waiting: u64,
+}
+
 pub(super) struct Claim {
-    claims: Arc<Mutex<BTreeMap<String, usize>>>,
+    waiting: bool,
+    claims: Arc<Mutex<BTreeMap<String, Claims>>>,
     id: String,
+}
+
+impl Claim {
+    /// Called under the generation lock, alongside slot assignment.
+    /// A retry ticket may keep the removal claim beyond that slot.
+    pub(super) fn assigned(&mut self) {
+        let mut claims = self.claims.lock().expect("model claims mutex");
+        claims.get_mut(&self.id).expect("model claim").waiting -= 1;
+        self.waiting = false;
+    }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut claims = self.claims.lock().expect("model claims mutex");
         let count = claims.get_mut(&self.id).expect("model claim");
-        *count -= 1;
-        if *count == 0 {
+        count.total -= 1;
+        count.waiting -= u64::from(self.waiting);
+        if count.total == 0 {
             claims.remove(&self.id);
         }
     }
@@ -102,11 +120,22 @@ impl Removals {
     /// Count a request from its first wait through release of its route.
     pub(super) fn claim(&self, id: &str) -> Claim {
         let mut claims = self.claims.lock().expect("model claims mutex");
-        *claims.entry(id.into()).or_default() += 1;
+        let count = claims.entry(id.into()).or_default();
+        count.total += 1;
+        count.waiting += 1;
         Claim {
+            waiting: true,
             claims: self.claims.clone(),
             id: id.into(),
         }
+    }
+
+    pub(super) fn waiting(&self, model: &str) -> u64 {
+        self.claims
+            .lock()
+            .expect("model claims mutex")
+            .get(model)
+            .map_or(0, |count| count.waiting)
     }
 
     pub(super) fn serving(&self, capacity: &GenerationCapacity) {

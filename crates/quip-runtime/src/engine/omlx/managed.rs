@@ -1043,6 +1043,17 @@ struct Slot {
     assigned: Arc<AtomicUsize>,
 }
 
+/// A read-only view of ordinary requests routed to one model. Do not expose
+/// session identities or count other models sharing the same engine.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ChildLoad {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_tokens: Option<u64>,
+    pub chats_at_once: u32,
+    pub running: u64,
+    pub waiting: u64,
+}
+
 /// One generation's routes: a slot for each alias it serves, and the
 /// residency that keeps one of its models loaded at a time.
 #[derive(Clone)]
@@ -1351,24 +1362,45 @@ impl ManagedInference {
             .clone()
     }
 
+    pub(crate) fn child_load(&self, model: &str) -> Option<ChildLoad> {
+        let count = self
+            .slots
+            .iter()
+            .filter(|slot| slot.model_id == model)
+            .count();
+        if count == 0 {
+            return None;
+        }
+        // Request a snapshot, so observation cannot grant work or expire a row.
+        let (running, waiting) = self.count_activity(false, Some(&mut Vec::new()), Some(model));
+        let chats_at_once = self.checked_sequences(model).unwrap_or(count as u32);
+        Some(ChildLoad {
+            pool_tokens: self.fixed_pool(model).and_then(FixedPool::shared_tokens),
+            chats_at_once,
+            running,
+            waiting,
+        })
+    }
+
     pub(crate) fn snapshot(&self, slots: &mut Vec<(SessionId, usize)>) -> (u64, u64) {
-        self.count_activity(false, Some(slots))
+        self.count_activity(false, Some(slots), None)
     }
 
     pub(crate) fn activity(&self) -> (u64, u64) {
-        self.count_activity(false, None)
+        self.count_activity(false, None, None)
     }
 
     // A drain may release its waiters on an orphan. A graceful stop must
     // protect the whole interval, including the handoff to the writer.
     pub(crate) fn stop_would_interrupt(&self) -> bool {
-        self.count_activity(true, None) != (0, 0)
+        self.count_activity(true, None, None) != (0, 0)
     }
 
     fn count_activity(
         &self,
         include_orphans: bool,
         mut slots: Option<&mut Vec<(SessionId, usize)>>,
+        model: Option<&str>,
     ) -> (u64, u64) {
         #[cfg(test)]
         if let Some(group) = &self.workers {
@@ -1376,21 +1408,24 @@ impl ManagedInference {
             let (active, _) = group.activity(slots);
             return (active, 0);
         }
-        self.slots.iter().fold((0, 0), |(active, queued), slot| {
-            let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
-            let (active_here, serving) = match (&slot.stores, &slot.fixed) {
-                (Some(gate), _) => gate.activity(include_orphans, slots.as_deref_mut()),
-                (_, Some(pool)) => pool.activity(slots.as_deref_mut()),
-                (None, None) => {
-                    let active = 1 - slot.permit.available_permits() as u64;
-                    (active, active)
-                }
-            };
-            (
-                active + active_here,
-                queued + assigned.saturating_sub(serving),
-            )
-        })
+        self.slots
+            .iter()
+            .filter(|slot| model.is_none_or(|id| id == slot.model_id))
+            .fold((0, 0), |(active, queued), slot| {
+                let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
+                let (active_here, serving) = match (&slot.stores, &slot.fixed) {
+                    (Some(gate), _) => gate.activity(include_orphans, slots.as_deref_mut()),
+                    (_, Some(pool)) => pool.activity(slots.as_deref_mut()),
+                    (None, None) => {
+                        let active = 1 - slot.permit.available_permits() as u64;
+                        (active, active)
+                    }
+                };
+                (
+                    active + active_here,
+                    queued + assigned.saturating_sub(serving),
+                )
+            })
     }
 
     #[cfg(test)]

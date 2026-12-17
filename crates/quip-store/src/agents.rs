@@ -282,6 +282,7 @@ pub enum AgentActor {
 #[derive(Clone, Debug)]
 pub enum ContextGrantTable {
     Ready {
+        fallback: bool,
         offered: Vec<u64>,
         default: u64,
         full: u64,
@@ -312,6 +313,7 @@ impl ContextGrantTable {
                 full,
                 minimum,
                 model_limit,
+                ..
             } if *minimum > 0 && minimum <= default && default <= full && full <= model_limit => {
                 match requested {
                     Default => (Some(*default), None),
@@ -345,6 +347,7 @@ impl ContextGrantTable {
         };
         Ok((
             ContextGrant {
+                fallback: requested == Full && matches!(self, Self::Ready { fallback: true, .. }),
                 requested,
                 window_tokens,
             },

@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- A chat continues after a shell exits and Quip verifies cleanup following
+  an inconclusive process check. The model sees the saved output and a
+  warning to check for partial effects before retrying.
+- Agents can check their model's child windows and request queue with
+  `agent_list` and `capacity=true`. Full-window spawns show the size the
+  child received.
 - On managed Linux GPUs, chats can share a model and reserve different
   context windows. Use **GPU Allocation** in `/model` to adjust each
   card's VRAM limit and preview how many 256K and 128K chats fit.

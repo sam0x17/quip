@@ -421,6 +421,15 @@ impl FixedPool {
         self.limits().1
     }
 
+    pub(in crate::engine) fn shared_tokens(&self) -> Option<u64> {
+        let current = self.0.slots.current();
+        if self.0.slots.closed.load(Ordering::Acquire) || !self.0.accepting.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        current.as_ref()?.ledger.shared_tokens()
+    }
+
     pub(in crate::engine) fn sequences(&self) -> u32 {
         self.limits().0
     }

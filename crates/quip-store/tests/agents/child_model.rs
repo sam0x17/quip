@@ -117,6 +117,7 @@ fn same_model_effort_uses_the_selected_local_grant_without_approving_a_provider_
     f.policy.context_by_model.insert(
         "local".into(),
         ContextGrantTable::Ready {
+            fallback: false,
             offered: vec![32_768, 131_072],
             default: 32_768,
             minimum: 32_768,
@@ -213,6 +214,7 @@ fn external_work_mail_and_interrupted_answers_use_the_persisted_selection() {
     assert_eq!(
         child.context,
         Some(ContextGrant {
+            fallback: false,
             requested: ContextRequest::Full,
             window_tokens: Some(1_000_000),
         })

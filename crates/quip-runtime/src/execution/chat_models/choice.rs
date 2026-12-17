@@ -1,6 +1,8 @@
 //! Agent selection uses the same snapshot as the model picker. Unlike model
 //! search, an ambiguous prefix cannot pick a winner on the user's behalf.
 
+mod capacity;
+
 use super::{ChatInference, ChatView};
 use crate::execution::external::{ClaudeState, codex::CodexState};
 use quip_types::{
@@ -22,6 +24,7 @@ impl ChatInference {
     /// Return only public catalog fields. In particular, the provider
     /// environment and endpoint are not part of this tool's response.
     pub(in crate::execution) fn child_models(&self) -> Vec<serde_json::Value> {
+        let grants = self.grants();
         self.view()
             .models
             .iter()
@@ -40,7 +43,8 @@ impl ChatInference {
                 serde_json::json!({
                     "model": row.id,
                     "efforts": levels,
-                    "context_tokens": row.context_tokens
+                    "context_tokens": row.context_tokens,
+                    "child_context": grants.windows(row)
                 })
             })
             .collect()
@@ -138,7 +142,7 @@ impl ChatInference {
 
     pub(in crate::execution) fn endpoint_grants(&self) -> quip_store::ContextGrantTable {
         self.context
-            .child_grants(None, self.context.effective(None))
+            .child_grants(None, self.context.effective(None), false)
     }
 
     pub(super) fn select_child(
@@ -613,6 +617,40 @@ mod tests {
         // Removing the inactive provider must leave the new selection usable.
         let local = inference(vec![chat_model("qwen", "oMLX", true)]);
         local.validate_first(&preferences).unwrap();
+    }
+
+    #[tokio::test]
+    async fn child_capacity_uses_provider_windows_and_keeps_external_models_out_of_local_counts() {
+        let home = tempfile::tempdir().unwrap();
+        let (chat, session) = fable_chat(home.path()).await;
+        let models = chat.child_models();
+        let fable = models
+            .iter()
+            .find(|row| row["model"] == "claude/claude-fable-5-1")
+            .unwrap();
+        assert_eq!(fable["child_context"]["default_window_tokens"], 400_000);
+        assert_eq!(fable["child_context"]["full_window_tokens"], 1_000_000);
+        let status = chat.child_capacity(session).await.unwrap();
+        assert_eq!(status["model"], "qwen");
+        assert_eq!(status["backend"], "endpoint");
+        assert!(status.get("chats_at_once").is_none());
+        assert_eq!(status["full_window_tokens"], 262_144);
+        let mut prefs = chat.preferences(session).await.unwrap();
+        let id = "claude/claude-fable-5-1";
+        chat.apply(&mut prefs, ChatModelChange::Model(id.into()))
+            .unwrap();
+        chat.journal
+            .call(move |store| store.set_chat_model_preferences(session, prefs, 1))
+            .await
+            .unwrap();
+        let external = chat.child_capacity(session).await.unwrap();
+        assert_eq!(external["backend"], "external");
+        assert_eq!(external["model"], id);
+        assert_eq!(external["default_window_tokens"], 400_000);
+        assert_eq!(external["full_window_tokens"], 1_000_000);
+        for key in ["chats_at_once", "pool_tokens", "running", "waiting"] {
+            assert!(external.get(key).is_none());
+        }
     }
 
     #[tokio::test]

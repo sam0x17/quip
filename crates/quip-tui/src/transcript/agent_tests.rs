@@ -364,6 +364,42 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
 /// AR-06: the child's model follows line 2 only when it is not the
 /// spawner's, from the recorded agent, or the arguments before a result.
 #[test]
+fn full_window_spawn_shows_the_saved_grant_or_a_deferred_window() {
+    let family = Family::new();
+    for (size, fallback, expected) in [
+        (Some(262_144), false, "256K window"),
+        (Some(262_144), true, "256K window"),
+        (Some(170_496), false, "170496 tokens"),
+        (None, false, "Window set on first request"),
+    ] {
+        let mut record: Value =
+            serde_json::from_str(&agent_record(family.reviewer, SPAWNER, "pending")).unwrap();
+        record["result"]["data"]["context"] = json!({"requested":"full","window_tokens":size});
+        if fallback {
+            record["result"]["data"]["context"]["fallback"] = json!(true);
+        }
+        let mut chat = Chat::default();
+        chat.user("Review the plan.")
+            .assistant(vec![call(
+                "s",
+                "agent_spawn",
+                json!({"name":"Reviewer","objective":REVIEW,"context":"full"}),
+            )])
+            .result("s", &record.to_string(), false);
+        let mut transcript = chat.transcript(Appearance::default(), &family.names);
+        let rows = shown(&mut transcript, 120, "⏺");
+        assert!(rows[1].contains(expected), "{rows:?}");
+        assert_eq!(
+            rows.iter()
+                .any(|row| row.contains("unmeasured window of 262144 tokens")),
+            fallback
+        );
+        let narrow = shown(&mut transcript, 47, "⏺");
+        assert_eq!(narrow.join(" ").contains("unmeasured"), fallback);
+    }
+}
+
+#[test]
 fn the_route_badge_shows_only_a_model_other_than_the_spawners() {
     let family = Family::new();
     let mut chat = Chat::default();

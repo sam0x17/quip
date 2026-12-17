@@ -888,6 +888,7 @@ impl ContextChoices {
         &self,
         cap: Option<u64>,
         model_limit: u64,
+        fallback: bool,
     ) -> quip_store::ContextGrantTable {
         let full = self.effective(cap).min(model_limit);
         let mut offered = self
@@ -906,6 +907,7 @@ impl ContextChoices {
             offered.push(full);
         }
         quip_store::ContextGrantTable::Ready {
+            fallback,
             minimum: offered.first().copied().unwrap_or_default(),
             default: full,
             full,
@@ -3902,6 +3904,36 @@ mod tests {
                 count(&config, 20_000);
                 check(&config, true);
             }
+        }
+
+        #[tokio::test]
+        async fn child_capacity_tracks_the_ordinary_model_without_waking_a_stopped_engine() {
+            let (journal, session) = journal_with_chat().await;
+            let (initial, capacity) = generation(None);
+            let routes = Arc::new(EngineRoutes::launched(initial, capacity));
+            let mut chat = inference(vec![]);
+            chat.managed = Some(routes.clone());
+            chat.journal = journal;
+            let status = chat.child_capacity(session).await.unwrap();
+            assert_eq!(status["model"], "qwen4-abliterated");
+            assert_eq!(status["default_window_tokens"], 262_144);
+            assert_eq!(status["full_window_tokens"], 262_144);
+            assert_eq!(status["chats_at_once"], 1);
+            assert_eq!(status["waiting"], 0);
+            assert_eq!(status["running"], 0);
+            assert_eq!(status["fallback"], true);
+            assert!(status["note"].as_str().unwrap().contains("quip probe"));
+            routes.stopped();
+            let stopped = chat.child_capacity(session).await.unwrap();
+            assert!(stopped["full_window_tokens"].is_null());
+            assert!(stopped.get("running").is_none());
+            assert!(stopped["note"].as_str().unwrap().contains("stopped"));
+            assert!(!routes.is_available());
+            let (replacement, capacity) = generation(Some(524_288));
+            routes.relaunch(replacement, capacity);
+            let measured = chat.child_capacity(session).await.unwrap();
+            assert_eq!(measured["full_window_tokens"], 524_288);
+            assert!(measured.get("fallback").is_none());
         }
 
         #[test]

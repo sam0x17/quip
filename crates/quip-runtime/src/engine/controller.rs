@@ -929,24 +929,37 @@ impl EngineRoutes {
 
     /// Use each model's dispatch limit for its child grants too.
     pub(crate) fn child_grants(&self, policy: &mut quip_store::AgentPolicy, default: Option<&str>) {
+        for (id, grants) in self.child_windows() {
+            if policy.context_grants.is_none() || default == Some(&id) {
+                policy.context_grants = Some(grants.clone());
+            }
+            policy.context_by_model.insert(id, grants);
+        }
+    }
+
+    pub(crate) fn child_windows(&self) -> Vec<(String, quip_store::ContextGrantTable)> {
         // A temporary profile serves one request. It must never change
         // the default inherited by a child, even during its launch.
         let capacity = self.capacity();
         let available = self.is_available();
-        for model in self.removals.listed(&capacity).iter() {
-            let (limits, choices) = capacity.of(&model.id);
-            let model_limit = limits.model_limit.unwrap_or(limits.configured);
-            let grants = if !available {
-                quip_store::ContextGrantTable::Stopped { model_limit }
-            } else {
-                let cap = self.health_cap(&capacity, &model.id);
-                choices.child_grants(cap, model_limit)
-            };
-            if policy.context_grants.is_none() || default == Some(&model.id) {
-                policy.context_grants = Some(grants.clone());
-            }
-            policy.context_by_model.insert(model.id.clone(), grants);
-        }
+        self.removals
+            .listed(&capacity)
+            .iter()
+            .map(|model| {
+                let (limits, choices) = capacity.of(&model.id);
+                let model_limit = limits.model_limit.unwrap_or(limits.configured);
+                let grants = if !available {
+                    quip_store::ContextGrantTable::Stopped { model_limit }
+                } else {
+                    let cap = self.health_cap(&capacity, &model.id);
+                    let fallback = model
+                        .local
+                        .is_some_and(|info| info.receipt == quip_types::LocalReceipt::Fallback);
+                    choices.child_grants(cap, model_limit, fallback)
+                };
+                (model.id.clone(), grants)
+            })
+            .collect()
     }
 
     /// Temporary windows never contribute to an ordinary model's cap.
@@ -1318,6 +1331,15 @@ impl EngineRoutes {
 
     /// Read only the published ordinary generation, including while
     /// inventory changes are pending. A stopped engine has no live limit.
+    pub(crate) fn child_load(&self, model: &str) -> Option<super::omlx::ChildLoad> {
+        let active = self.current.lock().expect("engine routes mutex");
+        let current = active.as_ref().filter(|current| !current.temporary)?;
+        let mut load = current.inference.child_load(model)?;
+        // Requests blocked by a pending GPU/profile change have no slot yet.
+        load.waiting += self.removals.waiting(model);
+        Some(load)
+    }
+
     pub(crate) fn pool_status(&self, model: &str) -> Option<PoolStatus> {
         let active = self.current.lock().expect("engine routes mutex");
         let current = active.as_ref().filter(|current| !current.temporary)?;
@@ -1653,7 +1675,7 @@ impl EngineRoutes {
         (session, run, private): (SessionId, Option<RunId>, bool),
         model: &str,
         requested: Option<u64>,
-        claim: removal::Claim,
+        mut claim: removal::Claim,
         select: impl FnOnce(&Generation, u64) -> Option<ManagedRoute>,
     ) -> Option<InferenceRoute> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1684,6 +1706,7 @@ impl EngineRoutes {
         }
         let window = choices.effective(requested).min(limit);
         let route = select(generation, window)?;
+        claim.assigned();
         let health_run = run;
         let run = run.map(|run| {
             generation

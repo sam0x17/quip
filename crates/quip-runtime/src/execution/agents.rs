@@ -836,6 +836,17 @@ impl CoordinatedTools for ModelCoordination {
                         )),
                     }
                 }
+                CoordinatedCall::List(args) if args.capacity => {
+                    if args.models || args.after.is_some() || args.limit.is_some() {
+                        return Err(ToolError::Refused("Use capacity=true by itself.".into()));
+                    }
+                    let capacity = self
+                        .inference
+                        .child_capacity(session)
+                        .await
+                        .map_err(ToolError::Refused)?;
+                    output(&serde_json::json!({ "capacity": capacity }))?
+                }
                 CoordinatedCall::List(args) if args.models => {
                     output(&self.inference.child_models())?
                 }

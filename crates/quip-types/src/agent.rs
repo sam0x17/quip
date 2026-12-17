@@ -54,6 +54,9 @@ impl From<ContextRequest> for String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextGrant {
+    /// The full window came from a fallback rather than a host measurement.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
     pub requested: ContextRequest,
     /// A stopped engine sizes the window on the first request.
     pub window_tokens: Option<u64>,

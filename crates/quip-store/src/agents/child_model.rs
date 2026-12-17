@@ -209,6 +209,7 @@ pub(super) fn resolve(
             ..Default::default()
         },
         context: window.map(|value| ContextGrant {
+            fallback: false,
             requested,
             window_tokens: Some(value),
         }),

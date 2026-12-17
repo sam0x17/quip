@@ -16,7 +16,7 @@ pub(crate) mod tests;
 pub(crate) use config::validate_preferences;
 pub use config::{OmlxConfig, PreparedOmlx, maximum_instances_for_memory};
 pub(crate) use config::{capacity_preset_digest, output_tokens};
-pub(crate) use managed::{ManagedInference, ManagedRoute, installed_models};
+pub(crate) use managed::{ChildLoad, ManagedInference, ManagedRoute, installed_models};
 pub use managed::{ManagedOmlxPlan, maximum_instances};
 pub use probe::{OmlxLoad, OmlxOracle};
 #[cfg(any(

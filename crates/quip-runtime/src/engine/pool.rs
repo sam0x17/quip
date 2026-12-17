@@ -694,6 +694,19 @@ impl Ledger {
         (state.accepting, status)
     }
 
+    /// A split cache stores the same tokens on each participating GPU.
+    /// Only the smallest usable budget counts, and fixed slots cannot pool it.
+    pub(in crate::engine) fn shared_tokens(&self) -> Option<u64> {
+        let state = self.lock();
+        match &state.plan {
+            Plan::Llama {
+                layout: Layout::Unified { .. },
+                ..
+            } if state.accepting => state.plan.window(0),
+            _ => None,
+        }
+    }
+
     pub fn activity(&self) -> Activity {
         let mut state = self.lock();
         state.expire(Instant::now());

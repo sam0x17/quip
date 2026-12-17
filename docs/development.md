@@ -1423,7 +1423,7 @@ support `quip settings set`.
 #### GPU memory limits
 
 On x86-64 Linux with managed llama.cpp, open `/model` and switch to
-**GPU Allocation** with Tab or a click. You can also open **GPU memory
+**GPU Allocation** with Tab or a click. Locally, you can also open **GPU memory
 limits** in `/settings`. Drag a slider or use Left and Right in steps of five
 percentage points. Use `-` and `+` for single points. A limit of 0%
 excludes that card. Keep at least one usable card enabled. The page
@@ -7659,6 +7659,21 @@ build that supports the latest schema the journal reached.
 
 ### Coordinated agents and agent mail
 
+Before spawning a child, the parent can call `agent_list` with
+`capacity=true` alone. The response describes default and full child
+windows on the parent's model. A stopped engine defers sizing until the
+first request. A managed engine reports running and waiting requests for
+that model. When a shared pool is loaded, the report includes its usable
+token budget and how many full windows can fit at once. A chat that uses
+a smaller window can leave room for another request. The numbers can
+change between listing and starting an agent. External providers report
+their own windows and omit local GPU counts.
+
+The normal child list keeps its existing format. With `models=true`, each
+model now reports its child windows under `child_context`. A full-window
+spawn shows the size in its timeline entry when available. If Quip used
+a fallback size, the saved entry says so even after a later measurement.
+
 Agent selection uses the current chat’s model catalog. The model can request
 the public IDs, effort levels and window limits with `agent_list` and
 `models=true`. The model, effort and context of a spawn are independent.
@@ -11023,6 +11038,13 @@ deadline. You can interrupt them. A model can set a positive `timeout` in
 seconds, including fractional values and durations above 120 seconds.
 Quip returns invalid shell arguments to the model for correction before
 starting the command. Limits on startup, output and cleanup still apply.
+
+After a foreground shell exits, Quip checks its process group. When an
+initial check was inconclusive or Quip stopped remaining background work,
+two matching final checks and complete output let the model continue.
+It receives the output, shell exit code and a warning to check for partial
+effects. Quip records a failed tool call even if the shell exited zero,
+so it cannot count as a passing goal check. Quip does not replay the command.
 
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified

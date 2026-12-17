@@ -167,7 +167,9 @@ async fn redirected_background_work_is_reported_as_interrupted() {
         .unwrap();
     assert!(result.is_error);
     assert_eq!(result.structured_content["background_interrupted"], true);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
+    assert_eq!(result.structured_content["outcome_unknown"], false);
+    assert_eq!(result.structured_content["output_complete"], true);
+    assert!(text(&result).contains("check for partial effects"));
     assert_eq!(result.structured_content["exit_code"], 0);
     release_after_cleanup(&fixture).await;
 }

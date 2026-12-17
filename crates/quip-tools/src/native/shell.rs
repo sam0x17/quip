@@ -52,6 +52,26 @@ struct CleanupReport {
     inspection_failed: bool,
 }
 
+impl CleanupReport {
+    /// A report is returned only after two matching snapshots show no
+    /// runnable group members. A signal during inspection can still have
+    /// interrupted work. Return that as a failed call the model can inspect.
+    fn exit_warning(&self, stop: Stop, output_complete: bool) -> Option<&'static str> {
+        if stop != Stop::Finished || !output_complete {
+            return None;
+        }
+        if self.background_interrupted {
+            Some("Background work remained after the shell exited. Quip stopped the process group.")
+        } else if self.inspection_failed {
+            Some(
+                "The shell exited. Quip verified that its process group stopped after an inconclusive check. Cleanup may have interrupted background work.",
+            )
+        } else {
+            None
+        }
+    }
+}
+
 impl OwnedProcess {
     pub(super) fn new(mut child: Child) -> io::Result<Self> {
         let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) else {
@@ -575,6 +595,7 @@ pub(super) async fn execute_gated(
         cleanup_failed,
         background_interrupted,
         group_inspection_failed,
+        exit_warning,
         drained,
         output_complete,
     } = running.settle(stop).await?;
@@ -599,7 +620,9 @@ pub(super) async fn execute_gated(
         && !cleanup_failed
         && drained
         && !group_inspection_failed;
+    let recovered = exit_warning.filter(|_| model_tool && shell_exited);
     let uncertain = !verified_stop
+        && recovered.is_none()
         && !cancelled_before_launch
         && (stop != Stop::Finished
             || cleanup_failed
@@ -629,7 +652,7 @@ pub(super) async fn execute_gated(
     let mut result = capture
         .finish(
             metadata,
-            !status.success() || uncertain || stop != Stop::Finished,
+            !status.success() || uncertain || recovered.is_some() || stop != Stop::Finished,
         )
         .map_err(|_| {
             ToolError::Uncertain(
@@ -661,11 +684,17 @@ pub(super) async fn execute_gated(
     if cleanup_failed {
         result.content.push(ContentBlock::text(CLEANUP_FAILED));
     }
-    if background_interrupted {
-        result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped; inspect partial effects before continuing."));
-    }
-    if group_inspection_failed && !verified_stop && !cancelled_group_stopped {
-        result.content.push(ContentBlock::text("The shell exited, but remaining process-group activity could not be verified. Inspect the recorded process identity before continuing."));
+    if let Some(warning) = recovered {
+        result.content.push(ContentBlock::text(format!(
+            "{warning} The shell exit code was {exit_code}. Use the captured output and check for partial effects or processes outside the group before retrying. Continue with the remaining work."
+        )));
+    } else {
+        if background_interrupted {
+            result.content.push(ContentBlock::text("Background work remained after the shell exited. Its owned process group was stopped. Check for partial effects before continuing."));
+        }
+        if group_inspection_failed && !verified_stop && !cancelled_group_stopped {
+            result.content.push(ContentBlock::text("The shell exited, but remaining process-group activity could not be verified. Inspect the recorded process identity before continuing."));
+        }
     }
     if !output_complete && stop != Stop::OutputLimit {
         result
@@ -724,6 +753,7 @@ struct Settled {
     cleanup_failed: bool,
     background_interrupted: bool,
     group_inspection_failed: bool,
+    exit_warning: Option<&'static str>,
     drained: bool,
     output_complete: bool,
 }
@@ -829,6 +859,10 @@ impl Running {
             .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
         let output_complete = drained && !self.capture.is_limited() && stop != Stop::CaptureFailed;
         Ok(Settled {
+            exit_warning: cleanup
+                .as_ref()
+                .ok()
+                .and_then(|report| report.exit_warning(stop, output_complete)),
             status,
             capture: self.capture,
             shell_exited: self.shell_exited,
@@ -1601,6 +1635,18 @@ mod tests {
             assert_eq!(calls.get(), 7);
             assert_eq!(report.inspection_failed, force || expire_inspection);
             assert!(!report.background_interrupted);
+            let stop = if force {
+                Stop::Cancelled
+            } else {
+                Stop::Finished
+            };
+            let note = report.exit_warning(stop, true);
+            assert_eq!(note.is_some(), expire_inspection);
+            if let Some(note) = note {
+                assert!(note.contains("inconclusive check"));
+            }
+            assert_eq!(report.exit_warning(stop, false), None);
+            assert_eq!(report.exit_warning(Stop::CaptureFailed, true), None);
         }
     }
 

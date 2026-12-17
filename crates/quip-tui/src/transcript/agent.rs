@@ -264,6 +264,7 @@ fn bounded(text: &str) -> String {
 pub(super) enum Receipt {
     /// The agent a spawn or interrupt left behind.
     Agent {
+        context: Option<quip_types::ContextGrant>,
         model: Option<String>,
         state: Option<AgentState>,
         workspace: Option<String>,
@@ -433,6 +434,9 @@ impl Receipt {
                 let data = result.get("data")?;
                 match result.get("kind")?.as_str()? {
                     "agent" => Some(Self::Agent {
+                        context: data
+                            .get("context")
+                            .and_then(|value| serde_json::from_value(value.clone()).ok()),
                         model: data
                             .get("model")
                             .and_then(Value::as_str)
@@ -965,6 +969,9 @@ fn spawn_block(rows: &mut Rows, width: u16, call: &CallView<'_>) {
     if let Some(badge) = badge(call, model.as_ref()) {
         optional.push(vec![styles.text(format!(" · {badge}"))]);
     }
+    if let Some(window) = full_window(call.receipt()) {
+        optional.push(vec![styles.text(format!(" · {window}"))]);
+    }
     optional.push(vec![styles.text(format!(" · {MANAGE}"))]);
     Fit {
         lead: vec![Span::styled("  ⎿  ", styles.mark)],
@@ -973,6 +980,51 @@ fn spawn_block(rows: &mut Rows, width: u16, call: &CallView<'_>) {
         ..Fit::default()
     }
     .push(rows, width);
+    window_notice(rows, width, call.receipt());
+}
+
+/// Read the actual grant from the saved receipt. A later plan change
+/// must not rewrite the window this child received.
+fn full_window(receipt: Option<&Receipt>) -> Option<String> {
+    let Receipt::Agent {
+        context: Some(grant),
+        ..
+    } = receipt?
+    else {
+        return None;
+    };
+    if grant.requested != quip_types::ContextRequest::Full {
+        return None;
+    }
+    Some(match grant.window_tokens {
+        Some(tokens) if tokens.is_multiple_of(1024) => format!("{}K window", tokens / 1024),
+        Some(tokens) => format!("{tokens} tokens"),
+        None => "Window set on first request".into(),
+    })
+}
+
+// Keep the warning visible even when there is no room for optional badges.
+fn fallback_notice(receipt: Option<&Receipt>) -> Option<String> {
+    let Receipt::Agent {
+        context: Some(grant),
+        ..
+    } = receipt?
+    else {
+        return None;
+    };
+    if !grant.fallback || grant.requested != quip_types::ContextRequest::Full {
+        return None;
+    }
+    let tokens = grant.window_tokens?;
+    Some(format!(
+        "Using an unmeasured window of {tokens} tokens. Run quip probe to measure this host."
+    ))
+}
+
+fn window_notice(rows: &mut Rows, width: u16, receipt: Option<&Receipt>) {
+    if let Some(text) = fallback_notice(receipt) {
+        rows.padded(&text, width, rows.theme.tool_output, Style::default(), true);
+    }
 }
 
 /// The route badge of a spawn: the child's model, as recorded or else as
@@ -1049,11 +1101,16 @@ fn launch_tree(rows: &mut Rows, width: u16, calls: &[CallView<'_>]) {
                         .iter()
                         .map(|badge| vec![styles.text(format!(" · {badge}"))]),
                 )
+                .chain(
+                    full_window(calls[index].receipt())
+                        .map(|window| vec![styles.text(format!(" · {window}"))]),
+                )
                 .collect(),
             tail_min: Some(MIN_OBJECTIVE),
             ..Fit::default()
         }
         .push(rows, width);
+        window_notice(rows, width, calls[index].receipt());
     }
 }
 
@@ -1394,7 +1451,11 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
             if let Some(permissions) = permissions {
                 asked.push(format!("Permissions: {}", permission_words(permissions)));
             }
+            if let Some(window) = full_window(receipt) {
+                done.push(window);
+            }
             done.push(format!("Started in the background · {MANAGE}"));
+            done.extend(fallback_notice(receipt));
         }
         Some(AgentCall::Send {
             recipient,

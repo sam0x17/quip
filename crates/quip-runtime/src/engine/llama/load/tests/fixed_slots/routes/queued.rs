@@ -416,6 +416,13 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
                 _ = &mut next => panic!("the pool is fully reserved"),
                 () = eventually("surplus queued", || worker.ledger().activity().queued == 1) => {}
             }
+            let load = routes.child_load(MODEL).unwrap();
+            assert_eq!(load.running, batch.len() as u64);
+            assert_eq!(load.waiting, 1);
+            assert_eq!(load.chats_at_once, 4);
+            assert_eq!(load.pool_tokens, Some(u64::from(TOTAL) - layout.margin()));
+            assert!(routes.child_load("other").is_none());
+            assert_eq!(worker.ledger().activity().queued, 1);
             if cancel {
                 drop(next);
                 assert_eq!(worker.ledger().activity().queued, 0);
