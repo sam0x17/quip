@@ -32,8 +32,20 @@ pub struct Workers {
 struct Queue {
     domains: Vec<Domain>,
     closed: bool,
+    // Only a supervisor retaining process ownership can promise a
+    // replacement when the last compatible ledger closes.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    members: Vec<Member>,
     waiting: BTreeMap<u64, Order>,
     next: u64,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Copy, PartialEq)]
+enum Member {
+    Ready,
+    Loading,
+    Owned,
 }
 
 struct Ticket<'a> {
@@ -157,6 +169,51 @@ impl Workers {
         self.queue.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) fn standby(&self) {
+        let mut queue = self.queue();
+        for domain in &queue.domains {
+            domain.worker.ledger.close();
+        }
+        queue.members = vec![Member::Ready; queue.domains.len()];
+    }
+
+    // All supervised domains have one interchangeable slot. Count
+    // warm idle slots and pending loads once, under the admission lock.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) fn claim_load(&self, index: usize) -> bool {
+        let mut queue = self.queue();
+        if queue.closed || queue.waiting.is_empty() || queue.members[index] != Member::Ready {
+            return false;
+        }
+        let mut available = 0;
+        let mut preferred = None;
+        for (i, (member, domain)) in queue.members.iter().zip(&queue.domains).enumerate() {
+            match member {
+                Member::Ready => {
+                    preferred = preferred.max(Some((domain.preference, std::cmp::Reverse(i))))
+                }
+                Member::Loading => available += 1,
+                Member::Owned => {
+                    let state = domain.worker.ledger.lock();
+                    if state.accepting && state.rows.is_empty() {
+                        available += 1;
+                    }
+                }
+            }
+        }
+        if available >= queue.waiting.len() || preferred.map(|(_, i)| i.0) != Some(index) {
+            return false;
+        }
+        queue.members[index] = Member::Loading;
+        true
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine) fn member_ready(&self, index: usize, ready: bool) {
+        self.queue().members[index] = if ready { Member::Ready } else { Member::Owned };
+    }
+
     pub fn queued(&self) -> usize {
         self.queue().waiting.len()
     }
@@ -166,6 +223,7 @@ impl Workers {
     pub fn close(&self) {
         let mut queue = self.queue();
         queue.closed = true;
+        self.changed.notify_waiters();
         for domain in &queue.domains {
             domain.worker.ledger.close();
         }
@@ -317,6 +375,11 @@ impl Workers {
         // All callers lock the queue first, then ledgers in plan order.
         // No ledger ever locks the queue. An idle signal only wakes tasks.
         let mut queue = self.queue();
+        if queue.closed {
+            return Err(Refusal::Draining);
+        }
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let recovering = !queue.members.is_empty();
         let Queue {
             waiting, domains, ..
         } = &mut *queue;
@@ -337,6 +400,10 @@ impl Workers {
             return Err(Refusal::ContextOverflow);
         }
         if !(0..states.len()).any(|i| allowed(i, req) && states[i].accepting) {
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            if recovering {
+                return Ok(None);
+            }
             return Err(Refusal::Draining);
         }
         let active = |order: &Order| {

@@ -446,6 +446,8 @@ pub(super) struct Loader {
     pub(super) router: Router,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(super) approval: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) independent_gpu: std::sync::OnceLock<String>,
     /// The router's process ID; its only child is the model's worker.
     router_pid: u32,
     pub(super) context_tokens: u32,
@@ -493,6 +495,8 @@ impl Loader {
             load_allowed: Default::default(),
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             approval: std::sync::OnceLock::new(),
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            independent_gpu: std::sync::OnceLock::new(),
             timing,
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
@@ -1101,6 +1105,14 @@ impl Loader {
                 "could not verify NVIDIA GPU admission".into(),
             ));
         };
+        // Admission and the final send must still concern the same
+        // physical card, even if the driver changed device indices.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(expected) = self.independent_gpu.get()
+            && !matches!(gpu.devices.as_slice(), [card] if !card.unlisted && card.uuid == *expected)
+        {
+            return Err(LoadError::ResidentLimit("The worker's GPU changed.".into()));
+        }
         dispatch.unreadable = 0;
         let mut need = need;
         let mut limit_wait = None;

@@ -102,6 +102,12 @@ waiting chat received its first output 14.60–15.10 seconds after
 cancellation. A separate chat recalled four markers in order with
 100,083 uncached input tokens. The other slot kept the same task and
 1,387 prompt tokens through the long request and a shorter one.
+
+After a 15-minute idle period on the same split layout, Quip released
+the model from both cards. The first response after reload began in
+3.94 seconds. Two chats progressed on separate slots and a third waited
+3.64 seconds. The test controller stopped before it confirmed the
+return to normal service. Separate checks verified restoration.
 The public Linux default remains one slot.
 
 The scheduler now prefers the last free slot that served a returning

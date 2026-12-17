@@ -111,7 +111,7 @@ fn markers(body: &Value) -> Vec<String> {
 
 /// The streamed answer to a recall request: the marker line and then the
 /// numbers from 1, one token each, until `max_tokens`.
-fn recall_stream(body: &Value, script: RecallScript) -> String {
+pub(super) fn recall_stream(body: &Value, script: RecallScript) -> String {
     let mut markers = markers(body);
     if script == RecallScript::Reorder && markers.len() >= 2 {
         markers.swap(0, 1);

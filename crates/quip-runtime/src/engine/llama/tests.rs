@@ -1265,6 +1265,9 @@ pub(crate) mod linux {
                 streams.push(incoming);
                 continue;
             }
+            let slot = fs::read_to_string("fixed-slot")
+                .ok()
+                .map(|text| text.parse::<u32>().unwrap());
             let state = fs::read_to_string("model-state").unwrap_or_else(|_| "unloaded".into());
             let (status, body) = if !authorized {
                 ("401 Unauthorized", "{}".to_owned())
@@ -1289,7 +1292,7 @@ pub(crate) mod linux {
                             "stages": ["text_model"], "current": "text_model", "value": 0.0,
                         }}),
                     );
-                    let child = if models.len() == 1 {
+                    let child = if models.len() == 1 && slot.is_none() {
                         std::process::Command::new("/bin/sleep").arg("600").spawn()
                     } else {
                         // Exit on pipe closure even if a switch assertion fails.
@@ -1312,6 +1315,37 @@ pub(crate) mod linux {
                     ("400 Bad Request", "{}".into())
                 }
             } else if method == "POST" && path == "/v1/chat/completions" {
+                if slot.is_some() && state == "loaded" {
+                    use crate::engine::llama::fake_router::{RecallScript, recall_stream};
+                    let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(request["id_slot"], 0);
+                    let mut sends = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("sends")
+                        .unwrap();
+                    writeln!(sends, "sent").unwrap();
+                    let reply = recall_stream(&request, RecallScript::Echo);
+                    let _ = write!(
+                        incoming,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    if Path::new("pause-stream").exists() {
+                        let (first, rest) = reply.split_once("\n\n").unwrap();
+                        let _ = write!(incoming, "{first}\n\n");
+                        let until = std::time::Instant::now() + Duration::from_secs(30);
+                        while Path::new("pause-stream").exists()
+                            && std::time::Instant::now() < until
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let _ = incoming.write_all(rest.as_bytes());
+                    } else {
+                        let _ = incoming.write_all(reply.as_bytes());
+                    }
+                    continue;
+                }
                 // Without autoload the router refuses an unloaded model.
                 if state == "unloaded"
                     || (models.len() > 1
@@ -1365,6 +1399,23 @@ pub(crate) mod linux {
                     })
                     .collect();
                 ("200 OK", serde_json::json!({"data": rows}).to_string())
+            } else if let Some(window) = slot
+                && path == format!("/props?model={resident}&autoload=false")
+            {
+                (
+                    "200 OK",
+                    serde_json::json!({"model_alias": resident, "total_slots":1,
+                    "endpoint_slots":true, "is_sleeping":false,
+                    "default_generation_settings":{"n_ctx":window}})
+                    .to_string(),
+                )
+            } else if let Some(window) = slot
+                && path == format!("/slots?model={resident}&autoload=false")
+            {
+                (
+                    "200 OK",
+                    serde_json::json!([{"id":0, "is_processing":false,"n_ctx":window}]).to_string(),
+                )
             } else if path == format!("/metrics?model={resident}&autoload=false") {
                 ("200 OK", fs::read_to_string("metrics").unwrap())
             } else {
@@ -1391,7 +1442,7 @@ pub(crate) mod linux {
     /// Replace `config`'s executable with a script that runs
     /// [`router_fixture_child`] for the staged models on the port the engine
     /// passes.
-    fn write_fixture_router(config: &LlamaConfig) {
+    pub(in crate::engine::llama) fn write_fixture_router(config: &LlamaConfig) {
         let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(

@@ -871,6 +871,17 @@ impl LlamaEngine {
         stores: BTreeMap<String, super::weight_removal::Serving>,
         worker: LinuxLayout,
     ) -> Result<Self, LlamaError> {
+        Self::launch_with_lease(config, device, others, stores, worker, None).await
+    }
+
+    async fn launch_with_lease(
+        config: LlamaConfig,
+        device: Option<GpuSet>,
+        others: Vec<LlamaConfig>,
+        stores: BTreeMap<String, super::weight_removal::Serving>,
+        worker: LinuxLayout,
+        lease: Option<Launch>,
+    ) -> Result<Self, LlamaError> {
         if stores.len() != 1 + others.len()
             || std::iter::once(&config)
                 .chain(&others)
@@ -897,9 +908,15 @@ impl LlamaEngine {
             pool,
             others: prepared,
             ..
-        } = config
-            .prepare_inventory(device.as_ref(), &others, worker)
-            .await?;
+        } = match lease {
+            Some(Launch::Probe(_)) => return Err(LlamaError::Invalid("invalid router lease")),
+            Some(launch) => config.prepare_models(device.as_ref(), launch, &others, worker)?,
+            None => {
+                config
+                    .prepare_inventory(device.as_ref(), &others, worker)
+                    .await?
+            }
+        };
         let Spawned {
             child,
             pid,

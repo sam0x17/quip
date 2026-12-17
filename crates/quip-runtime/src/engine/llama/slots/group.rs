@@ -1,4 +1,9 @@
 //! Exercise a checked group of independent routers before enabling automatic startup.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::engine) mod lease;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::engine) mod managed;
+
 use super::{FixedPool, FixedSlots};
 use crate::{
     capacity::{
@@ -81,7 +86,7 @@ impl Endpoint {
 pub(in crate::engine) struct Group {
     slots: Workers,
     devices: Vec<Vec<String>>,
-    endpoints: Mutex<Vec<Endpoint>>,
+    endpoints: Mutex<Vec<Option<Endpoint>>>,
 }
 
 impl Group {
@@ -145,7 +150,7 @@ impl Group {
             .map_err(|_| "The loaded workers do not match the verified layout.")?;
         Ok(Self {
             slots,
-            endpoints: Mutex::new(endpoints),
+            endpoints: Mutex::new(endpoints.into_iter().map(Some).collect()),
             devices: devices.to_vec(),
         })
     }
@@ -160,24 +165,42 @@ impl Group {
         fresh: Endpoint,
         approved: impl Fn() -> bool,
     ) -> Result<(), String> {
-        let current = || {
-            let endpoints = self.endpoints.lock().expect("worker group");
-            endpoints.get(index).is_some_and(|old| {
-                Arc::ptr_eq(&old.pool.0, &retired.0)
-                    && retired.0.slots.exited.is_cancelled()
-                    && retired.0.slots.closed()
-                    && retired.0.activity.leases() == 0
-                    && fresh.pool.0.loader.context_tokens == old.pool.0.loader.context_tokens
-                    && fresh.pool.0.loader.fixed_count() == old.pool.0.loader.fixed_count()
-                    && fresh.provider.profile().model == old.provider.profile().model
-                    && fresh.provider.profile().max_output_tokens
-                        == old.provider.profile().max_output_tokens
-                    && endpoints.iter().all(|other| {
-                        other.pool.0.loader.router.control.address
-                            != fresh.pool.0.loader.router.control.address
-                    })
-            })
+        self.attach(index, Some(retired), fresh, approved).await
+    }
+
+    async fn attach(
+        &self,
+        index: usize,
+        retired: Option<&FixedPool>,
+        fresh: Endpoint,
+        approved: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let matches = |endpoints: &[Option<Endpoint>]| {
+            let Some(old) = endpoints.get(index) else {
+                return false;
+            };
+            let ready = match (old, retired) {
+                (None, None) => true,
+                (Some(old), Some(retired)) => {
+                    Arc::ptr_eq(&old.pool.0, &retired.0)
+                        && retired.0.slots.exited.is_cancelled()
+                        && retired.0.slots.closed()
+                        && retired.0.activity.leases() == 0
+                        && fresh.pool.0.loader.context_tokens == old.pool.0.loader.context_tokens
+                        && fresh.pool.0.loader.fixed_count() == old.pool.0.loader.fixed_count()
+                        && fresh.provider.profile().model == old.provider.profile().model
+                        && fresh.provider.profile().max_output_tokens
+                            == old.provider.profile().max_output_tokens
+                }
+                _ => false,
+            };
+            ready
+                && endpoints.iter().flatten().all(|other| {
+                    other.pool.0.loader.router.control.address
+                        != fresh.pool.0.loader.router.control.address
+                })
         };
+        let current = || matches(&self.endpoints.lock().expect("worker group"));
         if !current() || !approved() {
             return Err("The prior router has not been retired.".into());
         }
@@ -192,19 +215,24 @@ impl Group {
             return Err("The worker change is stale.".into());
         }
         let mut endpoints = self.endpoints.lock().expect("worker group");
-        if !Arc::ptr_eq(&endpoints[index].pool.0, &retired.0)
-            || endpoints.iter().any(|other| {
-                other.pool.0.loader.router.control.address
-                    == fresh.pool.0.loader.router.control.address
-            })
-        {
+        if !matches(&endpoints) {
             return Err("The group changed during the load.".into());
         }
         self.slots
             .replace_idle(index, worker)
             .map_err(|_| "The replacement worker does not match the retired one.")?;
-        endpoints[index] = fresh;
+        endpoints[index] = Some(fresh);
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(in crate::engine::llama) fn current_gates(&self) -> Vec<Arc<super::LlamaGate>> {
+        self.endpoints
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|endpoint| endpoint.as_ref().unwrap().pool.0.clone())
+            .collect()
     }
 
     pub(in crate::engine) fn queued(&self) -> usize {
@@ -222,7 +250,9 @@ impl Group {
             .await
             .map_err(|err| format!("Worker admission failed ({err:?})."))?;
         let endpoints = self.endpoints.lock().expect("worker group");
-        let endpoint = &endpoints[index];
+        let endpoint = endpoints[index]
+            .as_ref()
+            .ok_or("Worker has no checked listener.")?;
         let (provider, gate) = endpoint.pool.assigned_route(
             endpoint.provider.clone(),
             endpoint.residency.clone(),
