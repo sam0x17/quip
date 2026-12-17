@@ -88,6 +88,10 @@ fn requests(directory: &Path, file: &str) -> usize {
 
 async fn exited(directory: &Path, count: usize) {
     drop(settled_engine_lease(directory).await.unwrap());
+    workers_exited(directory, count);
+}
+
+fn workers_exited(directory: &Path, count: usize) {
     let paths = guarded::generations(directory);
     assert_eq!(paths.len(), count);
     for work in paths {
@@ -506,4 +510,102 @@ async fn a_settings_change_while_listing_compute_jobs_prevents_dispatch() {
     );
     exited(&directory, 2).await;
     assert_eq!(requests(&directory, "sends"), 0);
+}
+
+#[tokio::test]
+async fn cancellation_keeps_both_leases_until_the_loader_read_finishes() {
+    use crate::engine::llama::engine_lease;
+    use tokio::sync::{Notify, oneshot};
+    let root = tempfile::tempdir().unwrap();
+    let (plan, store, _) = setup(root.path(), GpuChoice::All);
+    let directory = plan.state_dir.join("managed-llama");
+    let weights = std::fs::File::open(plan.verified_weights().unwrap().directory).unwrap();
+    let study = plan.study(&store.load().unwrap().stamp).unwrap();
+    let stop = Cancellation::default();
+    let (entered, seen) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    let pause = Mutex::new(Some(ReadPause { entered, release }));
+    let work = directory.clone();
+    let retired = Arc::new(Notify::new());
+    let kind = RouterKind::SurveyRead {
+        on_read: Arc::new(move || {
+            // Arm only the final memory sample, after both concurrent sends.
+            if requests(&work, "sends") == 4 {
+                let pause = pause.lock().unwrap().take().unwrap();
+                let _ = pause.entered.send(());
+                let _ = pause.release.blocking_recv();
+            }
+        }),
+        retired: retired.clone(),
+    };
+    let mut pending = Box::pin(study.survey(kind, stop.clone()));
+    tokio::select! {
+        _ = &mut pending => panic!("missing final loader read"),
+        result = timeout(Duration::from_secs(15), seen) => result.unwrap().unwrap(),
+    }
+    stop.cancel();
+    // On this single-threaded runtime the owner runs to its next await
+    // after signalling retirement. Keep the blocking thread paused.
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("returned with a live loader read"),
+        result = timeout(Duration::from_secs(10), retired.notified()) => result.unwrap(),
+    }
+    assert!(matches!(
+        engine_lease(&directory),
+        Err(LlamaError::PreviousEngineAlive)
+    ));
+    assert_eq!(
+        fs2::FileExt::try_lock_exclusive(&weights)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    workers_exited(&directory, 2);
+    resume.send(()).unwrap();
+    let err = timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("Calibration cancelled"), "{err}");
+    exited(&directory, 2).await;
+    fs2::FileExt::try_lock_exclusive(&weights).unwrap();
+    assert_eq!(requests(&directory, "sends"), 4);
+}
+
+#[tokio::test]
+async fn dispatch_checks_the_original_settings_after_a_successful_review() {
+    // After the overhead count, another count is required. After sizing,
+    // the last slot review is followed by the completion dispatch guard.
+    for count in [3, 1] {
+        let root = tempfile::tempdir().unwrap();
+        let (plan, store, _) = setup(root.path(), GpuChoice::All);
+        let directory = plan.state_dir.join("managed-llama");
+        let study = plan.study(&store.load().unwrap().stamp).unwrap();
+        let work = directory.clone();
+        let changed = Arc::new(std::sync::OnceLock::new());
+        let observed = changed.clone();
+        let kind = RouterKind::AfterReview(Arc::new(move || {
+            if requests(&work, "counts") == count {
+                observed.get_or_init(|| {
+                    assert_eq!(requests(&work, "sends"), 0);
+                    let entry = store.load().unwrap();
+                    let mut settings = entry.settings;
+                    settings.capacity.gpus = budgets(99);
+                    store.update(&entry.stamp, settings).unwrap();
+                });
+            }
+        }));
+        let result = timeout(
+            Duration::from_secs(15),
+            study.survey(kind, Cancellation::default()),
+        )
+        .await
+        .unwrap();
+        assert!(changed.get().is_some() && result.is_err());
+        exited(&directory, 2).await;
+        assert_eq!(requests(&directory, "counts"), count);
+        assert_eq!(requests(&directory, "sends"), 0);
+    }
 }

@@ -40,6 +40,7 @@ async fn timed(member: &mut Instrument, start: Instant) -> RuntimeResult<Interva
 
 struct Survey {
     study: Study,
+    settings_key: crate::settings::filesystem::FileKey,
     lease: GroupLease,
     reads: Arc<tokio::sync::RwLock<()>>,
     kind: RouterKind,
@@ -68,6 +69,11 @@ impl Study {
         let lease = GroupLease::acquire(&directory).await.map_err(state_error)?;
         let mut cancel = Cancel(Some(stop.clone()));
         let owner = Arc::new(Survey {
+            // Pin the file before cold() validates its contents and revision.
+            settings_key: self
+                .store
+                .file_key()
+                .ok_or_else(|| state_error("Missing calibration settings."))?,
             study: self,
             lease,
             reads: Arc::default(),
@@ -87,7 +93,10 @@ impl Study {
                 }
                 _ => unreachable!("at most two survey members"),
             }
-            // A cancelled check may still own a blocking inventory read.
+            if let RouterKind::SurveyRead { retired, .. } = &owner.kind {
+                retired.notify_one();
+            }
+            // A cancelled review or loader may still be reading the driver.
             // Let retirement proceed, but never report completion or give
             // up the leases while any of those reads are still running.
             drop(owner.reads.write().await);
@@ -103,11 +112,18 @@ impl Study {
 }
 
 impl Survey {
+    // Counts and completions can encode a large prompt after the last
+    // inventory review. Recheck the file identity at the provider's
+    // synchronous send guard and in the loader's approval checks.
+    fn approved(&self) -> bool {
+        !self.stop.is_cancelled() && self.study.store.file_key() == Some(self.settings_key)
+    }
+
     fn current(&self) -> RuntimeResult<()> {
         self.lease
             .check(&self.study.plan.state_dir.join("managed-llama"))
             .map_err(state_error)?;
-        if self.stop.is_cancelled() {
+        if !self.approved() {
             return Err(state_error("Calibration cancelled."));
         }
         Ok(())
@@ -184,11 +200,14 @@ impl Survey {
         self.check(pids).await?;
         let engine = engines.last().unwrap();
         let owner = Arc::downgrade(self);
-        let approved = Arc::new(move || owner.upgrade().is_some_and(|s| !s.stop.is_cancelled()));
+        let approved = Arc::new(move || owner.upgrade().is_some_and(|s| s.approved()));
         let instrument = tokio::select! {
             biased;
             () = self.stop.cancelled() => return Err(state_error("Calibration cancelled.")),
-            slot = Instrument::attach(engine, approved, MODEL, self.study.output, &self.study.keys[index], id) => slot?,
+            slot = Instrument::attach(
+                engine, approved, self.reads.clone(), MODEL, self.study.output,
+                &self.study.keys[index], id,
+            ) => slot?,
         };
         Ok((instrument, available))
     }
@@ -228,7 +247,13 @@ impl Survey {
                     let Some(owner) = weak.upgrade() else {
                         return false;
                     };
-                    owner.check(pids).await.is_ok()
+                    if owner.check(pids).await.is_err() {
+                        return false;
+                    }
+                    if let RouterKind::AfterReview(change) = &owner.kind {
+                        change();
+                    }
+                    true
                 }
             })?;
         }

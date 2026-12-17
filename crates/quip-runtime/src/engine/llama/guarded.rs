@@ -5,6 +5,11 @@ use super::*;
 pub(in crate::engine) enum RouterKind {
     Installed,
     Fixture,
+    AfterReview(Arc<dyn Fn() + Send + Sync>),
+    SurveyRead {
+        on_read: Arc<dyn Fn() + Send + Sync>,
+        retired: Arc<tokio::sync::Notify>,
+    },
     StallCount,
     StallSlot,
     FailSecond {
@@ -54,7 +59,14 @@ impl GroupLease {
                 .map(|d| d.uuid.as_str())
                 .collect::<Vec<_>>(),
         );
+        let on_read = match kind {
+            RouterKind::SurveyRead { on_read, .. } => Some(on_read.clone()),
+            _ => None,
+        };
         devices.read = Arc::new(move |_| {
+            if let Some(on_read) = &on_read {
+                on_read();
+            }
             Ok(gpu::GpuState {
                 available_ram_kib: 64 * 1024 * 1024,
                 devices: vec![gpu::DeviceState {
@@ -106,6 +118,12 @@ fn fixture_files(work: &Path, kind: &RouterKind, card: &str) -> io::Result<()> {
     }
     if matches!(kind, RouterKind::StallSlot) {
         fs::write(work.join("stall-slot"), [])?;
+        fs::write(work.join("recall-count"), [])?;
+    }
+    if matches!(
+        kind,
+        RouterKind::SurveyRead { .. } | RouterKind::AfterReview(_)
+    ) {
         fs::write(work.join("recall-count"), [])?;
     }
     if let RouterKind::SurveyFixture { pause_at } = kind {

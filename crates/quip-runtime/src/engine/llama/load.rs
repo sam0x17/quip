@@ -448,6 +448,8 @@ pub(super) struct Loader {
     pub(super) approval: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(super) independent_gpu: std::sync::OnceLock<String>,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) survey_reads: std::sync::OnceLock<Arc<tokio::sync::RwLock<()>>>,
     /// The router's process ID; its only child is the model's worker.
     router_pid: u32,
     pub(super) context_tokens: u32,
@@ -504,6 +506,8 @@ impl Loader {
             approval: std::sync::OnceLock::new(),
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             independent_gpu: std::sync::OnceLock::new(),
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            survey_reads: std::sync::OnceLock::new(),
             timing,
             clock: Arc::new(TokioClock),
             waiting: WaitStatus::default(),
@@ -723,10 +727,21 @@ impl Loader {
     async fn gpu_state(&self) -> Option<GpuState> {
         let read = self.offload.as_ref()?.gpu.clone();
         let router = self.router_pid;
-        let gpu = tokio::task::spawn_blocking(move || read(router))
-            .await
-            .ok()?
-            .ok()?;
+        // Register before queueing. Dropping the awaiter cannot stop a
+        // blocking driver call, so only the job may release its guard.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let guard = match self.survey_reads.get() {
+            Some(reads) => Some(reads.clone().read_owned().await),
+            None => None,
+        };
+        let gpu = tokio::task::spawn_blocking(move || {
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            let _guard = guard;
+            read(router)
+        })
+        .await
+        .ok()?
+        .ok()?;
         if gpu.limited() {
             self.limited.store(true, Ordering::Release);
         }

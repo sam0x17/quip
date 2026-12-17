@@ -46,11 +46,18 @@ impl Instrument {
     pub(in crate::engine) async fn attach(
         engine: &LlamaEngine,
         approved: Approval,
+        reads: Arc<tokio::sync::RwLock<()>>,
         model: &str,
         output: u32,
         key: &str,
         uuid: &str,
     ) -> crate::Result<Self> {
+        engine
+            .gate
+            .loader
+            .survey_reads
+            .set(reads)
+            .map_err(|_| state_error("Already assigned."))?;
         let policy = Policy {
             stop: Cancellation::default(),
             approved,
