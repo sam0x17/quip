@@ -676,8 +676,8 @@ fn runtime_error(error: quip_store::StoreError) -> RuntimeError {
     RuntimeError::State(error.to_string())
 }
 
-/// The job host of one run: a long `bash` call of the run detaches once
-/// mail that needs a reply waits for its chat.
+/// A work turn can request a background job directly. An ordinary long
+/// command also detaches when mail needs a reply.
 struct RunJobs {
     monitor: Arc<JobMonitor>,
     session: SessionId,
@@ -686,6 +686,10 @@ struct RunJobs {
 }
 
 impl JobHost for RunJobs {
+    fn allows_background_request(&self) -> bool {
+        true
+    }
+
     fn detach_after(&self) -> Duration {
         self.monitor.config.detach_after
     }

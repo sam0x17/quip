@@ -57,11 +57,20 @@ impl CleanupReport {
     /// runnable group members. A signal during inspection can still have
     /// interrupted work. Return that as a failed call the model can inspect.
     fn exit_warning(&self, stop: Stop, output_complete: bool) -> Option<&'static str> {
-        if stop != Stop::Finished || !output_complete {
+        if !output_complete {
+            return None;
+        }
+        self.cleanup_warning(stop)
+    }
+
+    fn cleanup_warning(&self, stop: Stop) -> Option<&'static str> {
+        if stop != Stop::Finished {
             return None;
         }
         if self.background_interrupted {
-            Some("Background work remained after the shell exited. Quip stopped the process group.")
+            Some(
+                "Background work remained after the shell exited. Quip stopped the process group. Check for partial effects. To run a job, use background=true and keep the command in the foreground inside the shell.",
+            )
         } else if self.inspection_failed {
             Some(
                 "The shell exited. Quip verified that its process group stopped after an inconclusive check. Cleanup may have interrupted background work.",
@@ -338,7 +347,7 @@ pub(super) async fn bash(
     }
     let (guarded, source) = match shell {
         Shell::User => (true, GateSource::User),
-        Shell::Agent { guarded } => (guarded, GateSource::Agent(&args.command)),
+        Shell::Agent { guarded } => (guarded, GateSource::Agent(&args)),
     };
     let frame =
         super::encode_exec_gate(&context.shell, &args.command, guarded).map_err(preflight_error)?;
@@ -347,7 +356,7 @@ pub(super) async fn bash(
 
 pub(super) enum GateSource<'a> {
     User,
-    Agent(&'a str),
+    Agent(&'a BashArgs),
     Git,
 }
 
@@ -361,9 +370,9 @@ pub(super) async fn execute_gated(
     source: GateSource<'_>,
 ) -> Result<ToolResult, ToolError> {
     let model_tool = !matches!(source, GateSource::User);
-    let detachable = match source {
-        GateSource::Agent(command) => Some(command),
-        GateSource::User | GateSource::Git => None,
+    let (detachable, background) = match source {
+        GateSource::Agent(args) => (Some(args.command.as_str()), args.background),
+        GateSource::User | GateSource::Git => (None, false),
     };
     // Until the gate receives a frame the helper has no command to execute.
     // A cancelled model invocation here is a known refusal. User shells
@@ -488,6 +497,10 @@ pub(super) async fn execute_gated(
         }
         Err(_) => Stop::BindFailed,
     };
+    // Later writes to the gate can also report BindFailed. Only here,
+    // before sending any part of a model command, do we know the helper
+    // never received it. User shells and Git have their own recovery.
+    let bind_failed_before_frame = detachable.is_some() && stop == Stop::BindFailed;
     if stop == Stop::Finished {
         // The observer may itself cancel the token and still return Ok in the
         // same poll. Do not release a command after that cancellation.
@@ -543,6 +556,9 @@ pub(super) async fn execute_gated(
     };
     if stop == Stop::Finished {
         let mut wanted: Option<JobFuture<'_, ()>> = host.as_ref().map(|host| {
+            if background && host.allows_background_request() {
+                return Box::pin(std::future::ready(())) as JobFuture<'_, ()>;
+            }
             let after = started + host.detach_after();
             Box::pin(async move {
                 sleep_until(after).await;
@@ -559,6 +575,16 @@ pub(super) async fn execute_gated(
                 )
                 .await;
             if stop != Stop::Detach {
+                break;
+            }
+            // The ready detach branch can race a cancellation or deadline.
+            // Honor a stop before handing ownership to the job monitor.
+            if cancellation.is_cancelled() {
+                stop = Stop::Cancelled;
+                break;
+            }
+            if execution_deadline.is_some_and(|end| Instant::now() >= end) {
+                stop = Stop::TimedOut;
                 break;
             }
             wanted = None;
@@ -592,13 +618,21 @@ pub(super) async fn execute_gated(
         status,
         capture,
         shell_exited,
-        cleanup_failed,
-        background_interrupted,
-        group_inspection_failed,
-        exit_warning,
+        cleanup,
         drained,
         output_complete,
     } = running.settle(stop).await?;
+    let cleanup_failed = cleanup.is_none();
+    let background_interrupted = stop == Stop::Finished
+        && cleanup
+            .as_ref()
+            .is_some_and(|report| report.background_interrupted);
+    let group_inspection_failed = cleanup
+        .as_ref()
+        .is_some_and(|report| report.inspection_failed);
+    let exit_warning = cleanup
+        .as_ref()
+        .and_then(|report| report.exit_warning(stop, output_complete));
     let exit_code = exit_code(status);
     // Quip chose to stop a command at its timeout or output limit. Forced
     // cleanup succeeds only after two equal snapshots show the leader exited
@@ -608,8 +642,10 @@ pub(super) async fn execute_gated(
     // holds them keeps the outcome unknown. A process that left the group and
     // redirected its output is beyond what Quip can see; the note says so, as
     // it does for a command that finished with such a process left behind.
-    let verified_stop =
-        matches!(stop, Stop::TimedOut | Stop::OutputLimit) && !cleanup_failed && drained;
+    let verified_stop = !cleanup_failed
+        && drained
+        && (matches!(stop, Stop::TimedOut | Stop::OutputLimit)
+            || (bind_failed_before_frame && output_complete));
     // Transient inspection errors before the verified final snapshots do
     // not change the eventual stop. Only the executor can establish that
     // this was a user's durable pause of the same attempt.
@@ -675,6 +711,7 @@ pub(super) async fn execute_gated(
         Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
         Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped; captured bytes are available. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
         Stop::OutputLimit => Some("Command stopped at its output capture limit; captured bytes are available, and external effects may require reconciliation.".to_owned()),
+        Stop::BindFailed if verified_stop => Some("Quip could not record the shell process. No command was started.".to_owned()),
         Stop::BindFailed => Some("The spawned process identity could not be recorded; its group was stopped before releasing the command.".to_owned()),
         Stop::CaptureFailed | Stop::Detach => Some("Shell output capture failed; external effects require reconciliation.".to_owned()),
     };
@@ -750,10 +787,7 @@ struct Settled {
     status: ExitStatus,
     capture: OutputCapture,
     shell_exited: bool,
-    cleanup_failed: bool,
-    background_interrupted: bool,
-    group_inspection_failed: bool,
-    exit_warning: Option<&'static str>,
+    cleanup: Option<CleanupReport>,
     drained: bool,
     output_complete: bool,
 }
@@ -832,17 +866,7 @@ impl Running {
     async fn settle(mut self, stop: Stop) -> Result<Settled, ToolError> {
         // Keep the unreaped group leader reserved until every signal is sent.
         let cleanup = self.process.kill_group(stop != Stop::Finished);
-        // A redirected background job can retain no pipe and outlive the leader.
-        // Cleaning it up is an interrupted effect, even if the leader exited zero.
-        let background_interrupted = stop == Stop::Finished
-            && cleanup
-                .as_ref()
-                .is_ok_and(|report| report.background_interrupted);
-        let group_inspection_failed = cleanup
-            .as_ref()
-            .is_ok_and(|report| report.inspection_failed);
-        let cleanup_failed = cleanup.is_err();
-        if cleanup_failed && !self.process.reaped {
+        if cleanup.is_err() && !self.process.reaped {
             let _ = self.process.child.kill();
         }
         let stderr_open = self.stderr_open;
@@ -859,16 +883,10 @@ impl Running {
             .map_err(|_| ToolError::Uncertain("could not reap the shell process".into()))?;
         let output_complete = drained && !self.capture.is_limited() && stop != Stop::CaptureFailed;
         Ok(Settled {
-            exit_warning: cleanup
-                .as_ref()
-                .ok()
-                .and_then(|report| report.exit_warning(stop, output_complete)),
+            cleanup: cleanup.ok(),
             status,
             capture: self.capture,
             shell_exited: self.shell_exited,
-            cleanup_failed,
-            background_interrupted,
-            group_inspection_failed,
             drained,
             output_complete,
         })
@@ -962,11 +980,13 @@ impl BackgroundJob {
         let mut notes = Vec::new();
         let (exit_code, mut capture) = match self.running.settle(stop).await {
             Ok(settled) => {
-                if settled.cleanup_failed {
-                    notes.push(CLEANUP_FAILED.to_owned());
-                }
-                if settled.background_interrupted {
-                    notes.push("Background work remained after the shell exited; its process group was stopped.".to_owned());
+                match settled.cleanup {
+                    None => notes.push(CLEANUP_FAILED.to_owned()),
+                    Some(report) => {
+                        if let Some(warning) = report.cleanup_warning(stop) {
+                            notes.push(warning.to_owned());
+                        }
+                    }
                 }
                 if !settled.drained {
                     notes.push(
@@ -1181,11 +1201,11 @@ impl SpooledJob {
         // Keep the unreaped group leader reserved until every signal is sent.
         let cleanup = self.process.kill_group(stop != Stop::Finished);
         match &cleanup {
-            Ok(report) if stop == Stop::Finished && report.background_interrupted => notes.push(
-                "Background work remained after the shell exited; its process group was stopped."
-                    .to_owned(),
-            ),
-            Ok(_) => {}
+            Ok(report) => {
+                if let Some(warning) = report.cleanup_warning(stop) {
+                    notes.push(warning.to_owned());
+                }
+            }
             Err(_) => {
                 notes.push(CLEANUP_FAILED.to_owned());
                 if !self.process.reaped {

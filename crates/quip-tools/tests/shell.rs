@@ -320,17 +320,29 @@ async fn release_after_cleanup(fixture: &Fixture) {
 
 #[tokio::test]
 async fn bind_failure_never_releases_the_command() {
-    let fixture = Fixture::new();
-    fixture.observer.fail.store(true, Ordering::SeqCst);
-    let result = fixture
-        .call("bash", json!({"command":"printf forbidden > forbidden"}))
-        .await
-        .unwrap();
-    assert!(result.is_error);
-    assert_eq!(result.structured_content["binding_failed"], true);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
-    assert!(!fixture.root.path().join("forbidden").exists());
-    assert_reaped(fixture.observer.processes.lock().unwrap()[0].pid);
+    for tools in [NativeTools::new(), NativeTools::new().with_shell_guard()] {
+        let fixture = Fixture::new();
+        fixture.observer.fail.store(true, Ordering::SeqCst);
+        let result = tools
+            .execute(
+                "bash",
+                json!({"command":"printf forbidden > forbidden"}),
+                &fixture.context,
+                Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.structured_content["binding_failed"], true);
+        assert_eq!(result.structured_content["cleanup_failed"], false);
+        assert_eq!(result.structured_content["output_complete"], true);
+        assert_eq!(result.structured_content["outcome_unknown"], false);
+        assert!(text(&result).contains("No command was started"));
+        assert!(!fixture.root.path().join("forbidden").exists());
+        let processes = fixture.observer.processes.lock().unwrap();
+        assert_eq!(processes.len(), 1);
+        assert_reaped(processes[0].pid);
+    }
 }
 
 struct HangingObserver {
@@ -371,23 +383,56 @@ async fn observer_cancellation_before_success_prevents_gate_release() {
     assert!(!fixture.root.path().join("forbidden").exists());
 }
 
-struct ReapingObserver;
+struct KillingObserver {
+    reap: bool,
+}
 
-impl ProcessObserver for ReapingObserver {
+impl ProcessObserver for KillingObserver {
     fn spawned(&self, identity: ProcessIdentity) -> ObserverFuture<'_> {
         Box::pin(async move {
             let pid = rustix::process::Pid::from_raw(i32::try_from(identity.pid).unwrap()).unwrap();
             rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).unwrap();
-            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
+            if self.reap {
+                rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
+            } else {
+                // Close the read end before the first write while leaving
+                // the helper owned by Quip for normal cleanup.
+                use rustix::process::{WaitId, WaitIdOptions, waitid};
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                )
+                .unwrap()
+                .unwrap();
+            }
             Ok(())
         })
     }
 }
 
 #[tokio::test]
+async fn gate_transfer_failure_after_binding_stays_unknown() {
+    let mut fixture = Fixture::new();
+    fixture.context.process_observer = Arc::new(KillingObserver { reap: false });
+    // A concurrent fork can briefly hold a copy of the reader. Send
+    // more than a pipe buffer so the transfer cannot appear successful.
+    let command = format!("printf bad > forbidden; #{}", "a".repeat(512 * 1024));
+    let result = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert_eq!(result.structured_content["binding_failed"], true);
+    assert_eq!(result.structured_content["cleanup_failed"], false);
+    assert_eq!(result.structured_content["outcome_unknown"], true);
+    assert!(!text(&result).contains("No command was started"));
+    assert!(!fixture.root.path().join("forbidden").exists());
+}
+
+#[tokio::test]
 async fn externally_reaped_process_loses_its_signaling_authority() {
     let mut fixture = Fixture::new();
-    fixture.context.process_observer = Arc::new(ReapingObserver);
+    fixture.context.process_observer = Arc::new(KillingObserver { reap: true });
     let result = fixture
         .call("bash", json!({"command":"printf bad > forbidden"}))
         .await;
@@ -991,6 +1036,7 @@ async fn guarded_background_cleanup_and_bind_failure_preserve_ownership() {
         .await
         .unwrap();
     assert_eq!(result.structured_content["binding_failed"], true);
+    assert_eq!(result.structured_content["outcome_unknown"], true);
     assert!(!fixture.root.path().join("ungated").exists());
 }
 
@@ -1083,6 +1129,10 @@ impl TestJobs {
 }
 
 impl quip_tools::JobHost for TestJobs {
+    fn allows_background_request(&self) -> bool {
+        true
+    }
+
     fn detach_after(&self) -> Duration {
         self.after
     }
@@ -1301,6 +1351,46 @@ async fn a_long_call_detaches_and_its_job_reports_the_exit() {
     assert_eq!(end.output, None);
     assert!(end.notes.is_empty(), "{:?}", end.notes);
     assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn background_request_without_capacity_waits_for_the_original_process_once() {
+    for supported in [false, true] {
+        let mut fixture = Fixture::new();
+        let jobs = TestJobs::new(Duration::from_secs(60), true);
+        if supported {
+            fixture.context.jobs = Some(jobs.clone());
+        }
+        let result = fixture
+            .call(
+                "bash",
+                json!({"command":"echo marker >> starts; sleep 0.1; echo done", "background":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content["exit_code"], 0);
+        assert_eq!(result.structured_content["outcome_unknown"], false);
+        assert_eq!(jobs.offered.load(Ordering::SeqCst), usize::from(supported));
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("starts")).unwrap(),
+            "marker\n"
+        );
+        assert_eq!(text(&result), "done\n");
+    }
+}
+
+#[tokio::test]
+async fn invalid_background_flag_never_starts_a_shell() {
+    let fixture = Fixture::new();
+    let result = fixture
+        .call(
+            "bash",
+            json!({"command":"touch forbidden", "background":"yes"}),
+        )
+        .await;
+    assert!(matches!(result, Err(ToolError::Refused(_))));
+    assert!(fixture.observer.processes.lock().unwrap().is_empty());
+    assert!(!fixture.root.path().join("forbidden").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

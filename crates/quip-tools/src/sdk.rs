@@ -83,6 +83,9 @@ pub struct BashArgs {
     pub command: String,
     /// Seconds, including fractional seconds. Omit to wait until completion or cancellation.
     pub timeout: Option<f64>,
+    /// Ask the runtime to supervise this call as a background job.
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

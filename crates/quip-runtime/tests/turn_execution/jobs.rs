@@ -738,6 +738,87 @@ async fn an_asker_with_a_running_job_still_awaits_its_answer() {
     daemon.stop().await;
 }
 
+/// A model can start a tracked job in a fresh chat without any incoming mail.
+#[tokio::test]
+async fn explicit_background_bash_detaches_without_mail_and_wakes_once() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = job_config(&fixture, &endpoint, (4, 4));
+    // The ordinary mail threshold is longer than the fixture's request bound.
+    config.jobs.detach_after = Duration::from_secs(60);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let gate = Gate::new(&fixture, "gate");
+    let starts = fixture.paths.state.with_file_name("starts");
+    let command = format!("echo start >> {}; {}", starts.display(), gate.build(0));
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, first) = requests.root().await;
+    let schema = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["function"]["name"] == "bash")
+        .unwrap();
+    assert_eq!(
+        schema["function"]["parameters"]["properties"]["background"]["type"],
+        "boolean"
+    );
+    let args = json!({"command": command, "background": true});
+    reply(&mut call, &tool("build", "bash", args)).await;
+
+    // The command cannot finish until the gate opens. Its tool call already has.
+    let (call, body) = requests.root().await;
+    let calls = invocations(&mut client, run.id).await;
+    assert_eq!(calls.len(), 1);
+    let job = detached(&mut client, &calls[0]).await;
+    assert_eq!(job.timeout_at, JobRecord::NO_TIMEOUT);
+    assert_eq!(job.command, command);
+    let messages = body["messages"].to_string();
+    assert!(messages.contains(JOB_DETACHED_NOTE));
+    assert!(messages.contains(&job.id.to_string()));
+    assert!(inbox(&mut client, root.id).await.is_empty());
+    close(&mut client, root.id, call, "The build is running.").await;
+
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, notice) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited { job: id, exit_code: Some(0), .. } if id == job.id),
+        "{event:?}"
+    );
+    assert!(notice.contains("building\nbuilt"), "{notice}");
+    let woken = active_run(&mut client, root.id).await;
+    assert_ne!(woken.id, run.id);
+    assert!(
+        run_origin(&mut client, woken.id)
+            .await
+            .unwrap()
+            .mail_started
+    );
+    close(&mut client, root.id, call, "Built.").await;
+    requests.none(Duration::from_millis(300)).await;
+    assert!(jobs(&mut client, Some(root.id)).await.is_empty());
+    assert_eq!(inbox(&mut client, root.id).await.len(), 1);
+    assert!(invocations(&mut client, woken.id).await.is_empty());
+    assert_eq!(fs::read_to_string(starts).unwrap(), "start\n");
+    let ServerResult::Runs(runs) = ask(
+        &mut client,
+        ClientAction::ListRuns {
+            session_id: Some(root.id),
+            after: None,
+            limit: 3,
+        },
+    )
+    .await
+    else {
+        panic!("expected run history");
+    };
+    assert_eq!(runs.len(), 2, "only the user turn and the exit wake");
+    assert!(runs.iter().all(|run| run.state == RunState::Completed));
+    daemon.stop().await;
+}
+
 /// A root's turn completes while its command runs in the background, and the
 /// exit starts the root's next turn.
 #[tokio::test]

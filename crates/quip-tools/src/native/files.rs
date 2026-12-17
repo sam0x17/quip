@@ -235,6 +235,19 @@ pub(super) use quip_types::image_media_type as image_type;
 const WRITE_DIFF_BYTES: u64 = 2 * 1024 * 1024;
 const WRITE_DIFF_LINES: usize = 65_536;
 
+// Only preflight failures are safe refusals. Even an error before the
+// rename in atomic_replace can follow a durable directory creation.
+pub(super) fn write_preflight_error(error: ToolError) -> ToolError {
+    let reason = match error {
+        ToolError::Invalid(reason) => reason,
+        ToolError::Io(error) => error.to_string(),
+        other => return other,
+    };
+    ToolError::Refused(format!(
+        "{reason}. No write was started. Check the destination and content before retrying."
+    ))
+}
+
 pub(crate) fn write(
     args: WriteArgs,
     ctx: &ToolContext,
@@ -243,11 +256,13 @@ pub(crate) fn write(
     let budget = FileBudget::new(cancel, ctx.limits.max_execution_time);
     budget.check()?;
     if args.content.len() as u64 > ctx.limits.max_file_bytes {
-        return Err(ToolError::Invalid(
+        return Err(write_preflight_error(ToolError::Invalid(
             "write exceeds the configured file limit".into(),
-        ));
+        )));
     }
-    let path = mutation_path(resolve_path(ctx, &args.path)?)?;
+    let path = resolve_path(ctx, &args.path)
+        .and_then(mutation_path)
+        .map_err(write_preflight_error)?;
     let bytes = args.content.as_bytes();
     let preview_limit = WRITE_DIFF_BYTES.min(ctx.limits.max_file_bytes);
     // Equal-length content is still compared for the goal's change evidence,

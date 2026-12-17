@@ -435,6 +435,9 @@ fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> St
         ),
         (JobState::Killed, _) if by_user => format!("The user killed your {name}."),
         (JobState::Killed, _) => format!("Your {name} was stopped."),
+        (_, Some(0)) if !notes.is_empty() => {
+            format!("Your {name} exited with code 0 but needs verification.")
+        }
         (_, Some(0)) => format!("Your {name} finished successfully (exit code 0)."),
         (_, Some(code)) => format!("Your {name} failed with exit code {code}."),
         (_, None) => format!(

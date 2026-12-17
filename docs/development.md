@@ -8075,7 +8075,13 @@ take. A live timer starts when the terminal observes the step. Completed
 steps use the duration recorded by the executor when available. Older
 messages without a measurement keep their original labels.
 
-A `bash` call that has run for 10 seconds moves to the background when mail
+A model can request a tracked job with `background: true` in a `bash` call.
+Quip offers that command to the job monitor as soon as it starts. Leave the
+command in the foreground inside its shell. Quip stops remaining group members
+when the shell exits, even if they used `nohup`. Long jobs can omit the timeout.
+Use `/ps` to see the chat's jobs and `/stop` to stop them.
+
+An ordinary `bash` call that has run for 10 seconds moves to the background when mail
 that needs a reply waits for its chat: a question, a redirect, or anything the
 user sent. Updates and status mail wait for the call to end. The call then
 settles with a known, provisional result: `"status": "detached"` with the job
@@ -11038,6 +11044,11 @@ deadline. You can interrupt them. A model can set a positive `timeout` in
 seconds, including fractional values and durations above 120 seconds.
 Quip returns invalid shell arguments to the model for correction before
 starting the command. Limits on startup, output and cleanup still apply.
+
+If a model's write fails input or destination validation before mutation,
+Quip sends the error back to the model. The same applies when recording the
+shell identity fails before Quip sends the command and cleanup is verified.
+Errors after an uncertain write or command transfer still require review.
 
 After a foreground shell exits, Quip checks its process group. When an
 initial check was inconclusive or Quip stopped remaining background work,

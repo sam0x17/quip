@@ -1485,6 +1485,53 @@ async fn invalid_context_blocks_pending_calls_before_any_model_or_native_executi
 }
 
 #[tokio::test]
+async fn rejected_write_returns_control_to_the_model_before_any_mutation() {
+    let server = FakeServer::start(vec![
+        tool_reply("bad", "write", json!({"path":"dest","content":"first"})),
+        tool_reply(
+            "good",
+            "write",
+            json!({"path":"dest/file","content":"second"}),
+        ),
+        answer("Saved."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let dest = fixture.root.path().join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(
+        std::fs::read_to_string(dest.join("file")).unwrap(),
+        "second"
+    );
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().all(|tool| tool.state == ToolState::Settled));
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|tool| tool.outcome.as_ref().unwrap().is_error)
+            .count(),
+        1
+    );
+    let requests = server.finish().await;
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("No write was started")
+    );
+}
+
+#[tokio::test]
 async fn repeated_provider_tool_ids_receive_distinct_durable_invocations() {
     let server = FakeServer::start(vec![
         tool_reply(

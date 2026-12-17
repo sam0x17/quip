@@ -37,6 +37,31 @@ async fn all_seven_tools_are_discoverable_and_unknown_input_is_rejected() {
 }
 
 #[tokio::test]
+async fn write_refusals_precede_directory_creation_or_replacement() {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_file_bytes = 4;
+    let kept = fixture.root.path().join("kept");
+    fs::write(&kept, "old").unwrap();
+    symlink("missing", fixture.root.path().join("broken")).unwrap();
+    for (input, reason) in [
+        (json!({"path":"new/child"}), "schema"),
+        (json!({"path":"new/child","content":"large"}), "limit"),
+        (json!({"path":"kept","content":"large"}), "limit"),
+        (json!({"path":".","content":"data"}), "regular file"),
+        (json!({"path":"broken","content":"data"}), "No write"),
+    ] {
+        let result = fixture.call("write", input).await;
+        assert!(
+            matches!(result,Err(ToolError::Refused(ref note)) if note.contains(reason) && note.contains("No write was started")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(kept).unwrap(), "old");
+    assert!(!fixture.root.path().join("new").exists());
+    assert!(!fixture.root.path().join("missing").exists());
+}
+
+#[tokio::test]
 async fn unicode_spaced_paths_and_line_ranges_preserve_bytes() {
     let fixture = Fixture::new();
     let name = "nested folder/café notes.txt";

@@ -10,6 +10,9 @@ journal format or the library APIs.
 
 ### Added
 
+- Models can start tracked background jobs directly. Quip delivers the
+  result to the chat when the job ends. A rejected file write or a verified
+  shell startup failure returns control to the model.
 - A chat continues after a shell exits and Quip verifies cleanup following
   an inconclusive process check. The model sees the saved output and a
   warning to check for partial effects before retrying.

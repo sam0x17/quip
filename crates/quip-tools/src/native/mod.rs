@@ -75,7 +75,13 @@ pub type JobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// settles, so the call's turn can go on. The runtime decides when a call
 /// should detach and owns the job afterwards.
 pub trait JobHost: Send + Sync {
-    /// How long a call runs before it may detach.
+    /// Whether the model may request immediate adoption. Other hosts keep
+    /// their own timing and readiness rules unless they opt in.
+    fn allows_background_request(&self) -> bool {
+        false
+    }
+
+    /// How long a call runs before it may detach automatically.
     fn detach_after(&self) -> Duration;
 
     /// Resolves once the call should detach. The shell waits for it only
@@ -242,6 +248,7 @@ impl NativeTools {
             crate::BashArgs {
                 command,
                 timeout: None,
+                background: false,
             },
             context,
             cancellation,
@@ -261,6 +268,7 @@ impl NativeTools {
     ) -> Result<ToolResult, ToolError> {
         context.validate().map_err(|error| match name {
             "bash" => shell::preflight_error(error),
+            "write" => files::write_preflight_error(error),
             _ => error,
         })?;
         // bash checks cancellation at admission and records a refusal if
@@ -276,7 +284,11 @@ impl NativeTools {
                 })?;
                 check_cancelled(&cancellation)?;
                 if name == "write" {
-                    files::write(parse(arguments)?, context, &cancellation)
+                    files::write(
+                        parse(arguments).map_err(files::write_preflight_error)?,
+                        context,
+                        &cancellation,
+                    )
                 } else {
                     files::edit(
                         parse(quip_types::normalize_edit_arguments(arguments))
@@ -334,8 +346,8 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Run a shell command with this chat's environment and working directory. Output is bounded; full captured output is available by blob reference. Optional timeout in seconds. Omit it to wait for completion.",
-            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0}}),
+            "Run a command in this chat's environment and working directory. Keep the command in the foreground inside the shell. For background work use background=true instead of nohup, disown or a trailing &: Quip stops remaining group members when the shell exits. A detached job reports its exit to this chat. If unavailable the call waits. Omit timeout for long jobs unless a deadline is required (seconds). Output is bounded, with full captured output available by blob reference.",
+            json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"}}),
             vec!["command"],
         ),
         (

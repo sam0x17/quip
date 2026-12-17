@@ -66,8 +66,9 @@ and reports `output_limit`, rather than claiming the captured prefix is complete
 
 Default limits are 50 KiB/2,000 lines inline, 64 MiB per artifact/file, 100,000
 search entries, 512 MiB aggregate searched bytes, 16 MiB of search paths, 1 MiB per
-searched line, and 120 seconds per operation. Limits are configurable through
-`ToolContext`; requested shell timeouts cannot exceed its configured maximum.
+searched line, and 120 seconds for file operations, search and shell startup.
+Limits are configurable through `ToolContext`. Shell execution waits indefinitely
+unless the caller supplies a positive timeout in seconds.
 Search results distinguish exhausted resource limits from a complete search with
 no matches.
 
@@ -84,8 +85,13 @@ Shell arguments request a non-login invocation.
 Cancellation, timeout, capture failure, observer failure, and dropping the execute
 future stop and reap the owned process. The group leader stays unreaped until
 cleanup confirms that the group has stopped, preventing PID reuse during cleanup.
-The runtime must be the sole reaper for these children. Background work
-remaining after the leader exits is stopped and reported as uncertain. A command
+The runtime must be the sole reaper for these children. Remaining members of
+the shell process group are stopped on exit. With complete capture and verified
+cleanup, a model call reports interrupted background work as a failed result
+and can continue. To run a command in the background, supply `background: true`
+and leave the command in the foreground inside its shell. A host can opt in to
+immediate job adoption. If it declines, the same command keeps running in the
+foreground. The original timeout follows the job. A command
 that deliberately creates another session can escape process-group ownership;
 this library is not an OS sandbox. A child in an uninterruptible kernel wait can
 delay synchronous cleanup even after SIGKILL.
