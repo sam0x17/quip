@@ -65,9 +65,9 @@ const COLUMNS: &str = "job_id, session_id, run_id, tool_id, command, pid, proces
      ended_at";
 
 impl Store {
-    /// Record a job as its call detaches, unless its session or its root
-    /// chat already runs as many jobs as `limits` allow. Returns whether it
-    /// was recorded; a job that was not stays in the foreground.
+    /// Record a job as its call detaches, subject to the run's pause state
+    /// and the session and root job limits. A refused job stays under the
+    /// foreground call's control.
     pub fn record_job(
         &mut self,
         job: &NewJob,
@@ -90,6 +90,11 @@ impl Store {
             return Err(StoreError::Conflict(
                 "only a started tool call of the job's run can detach".into(),
             ));
+        }
+        // A pause may commit after the shell checked cancellation but before
+        // this transaction. Once detached, the job would outlive that pause.
+        if run(&tx, job.run_id)?.pause_requested {
+            return Ok(false);
         }
         schema::activate_jobs(&tx, self.path.as_deref())?;
         let (in_session, in_root): (u32, u32) = tx.query_row(
@@ -128,9 +133,15 @@ impl Store {
         get_job(&self.connection, id)
     }
 
-    /// Jobs still running, oldest first: one session's, or every session's.
+    /// Up to 256 running jobs, oldest first, in one session or across sessions.
     pub fn running_jobs(&self, session_id: Option<SessionId>) -> Result<Vec<JobRecord>> {
         running_jobs(&self.connection, session_id)
+    }
+
+    /// Every running job, including those beyond the listing limit. The
+    /// monitor uses this set to decide which output spools it must keep.
+    pub fn running_jobs_for_recovery(&self) -> Result<Vec<JobRecord>> {
+        query_running_jobs(&self.connection, None, None)
     }
 
     /// A job of the session that is still running, if any.
@@ -188,6 +199,29 @@ impl Store {
         ending: &JobEnding,
         now: TimestampMs,
     ) -> Result<Option<JobRecord>> {
+        self.record_ending(id, ending, None, now)
+    }
+
+    /// Preserve a surviving capture even when a reboot lost the process.
+    /// The attachment is evidence only. Its presence says nothing about
+    /// the command's exit status or how much output it produced.
+    pub fn end_lost_job_with_output(
+        &mut self,
+        id: JobId,
+        reason: String,
+        output: BlobRef,
+        now: TimestampMs,
+    ) -> Result<Option<JobRecord>> {
+        self.record_ending(id, &JobEnding::Lost { reason }, Some(output), now)
+    }
+
+    fn record_ending(
+        &mut self,
+        id: JobId,
+        ending: &JobEnding,
+        recovered: Option<BlobRef>,
+        now: TimestampMs,
+    ) -> Result<Option<JobRecord>> {
         sql_integer(now)?;
         let limits = self.limits;
         let tx = self
@@ -231,11 +265,19 @@ impl Store {
             }
             JobEnding::Lost { reason } => {
                 job.state = JobState::Lost;
-                let body = format!(
+                job.output = recovered;
+                let mut body = format!(
                     "Your background command {} (job {id}) was lost when Quip restarted: {reason}, so its outcome is unknown. Check what it changed before you rely on it.",
                     quoted(&job.command)
                 );
-                (MailEvent::JobLost { job: id }, body, Vec::new())
+                if job.output.is_some() {
+                    body.push_str(" Recovered output is attached and may be incomplete.");
+                }
+                (
+                    MailEvent::JobLost { job: id },
+                    body,
+                    job.output.iter().cloned().collect(),
+                )
             }
         };
         job.ended_at = Some(now.max(job.started_at));
@@ -317,16 +359,26 @@ pub(crate) fn running_jobs(
     c: &Connection,
     session_id: Option<SessionId>,
 ) -> Result<Vec<JobRecord>> {
+    query_running_jobs(c, session_id, Some(LISTED))
+}
+
+fn query_running_jobs(
+    c: &Connection,
+    session_id: Option<SessionId>,
+    limit: Option<u32>,
+) -> Result<Vec<JobRecord>> {
     if !available(c)? {
         return Ok(Vec::new());
     }
+    // A negative SQLite LIMIT returns every matching row.
+    let limit = limit.map_or(-1, i64::from);
     let mut statement = c.prepare(&format!(
         "SELECT {COLUMNS} FROM tool_jobs
          WHERE state = 'running' AND (?1 IS NULL OR session_id = ?1)
          ORDER BY started_at, job_id LIMIT ?2"
     ))?;
     statement
-        .query_map(params![session_id.map(|id| id.to_string()), LISTED], record)?
+        .query_map(params![session_id.map(|id| id.to_string()), limit], record)?
         .map(|row| row?)
         .collect()
 }
@@ -449,13 +501,15 @@ fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> St
         text.push_str(note);
     }
     if tail.trim().is_empty() {
-        text.push_str("\nIt printed nothing.");
+        if notes.is_empty() && job.output.is_none() && job.exit_code.is_some() {
+            text.push_str("\nIt printed nothing.");
+        }
     } else {
-        text.push_str("\nThe end of its output:\n");
+        text.push_str("\nCaptured output:\n");
         text.push_str(tail.trim_end_matches('\n'));
     }
     if job.output.is_some() {
-        text.push_str("\nIts full output is attached.");
+        text.push_str("\nIts captured output is attached.");
     }
     text
 }

@@ -18,6 +18,7 @@
 //! stream latency matters.
 
 use super::*;
+use quip_agent::redact::SecretRedactor;
 use quip_store::{JobEnding, JobLimits, NewJob, Store};
 use quip_tools::{
     ArtifactSink, BackgroundJob, JOB_TAIL_BYTES, JobEnd, JobFuture, JobHost, Spool, SpooledJob,
@@ -144,12 +145,14 @@ impl JobMonitor {
         self: &Arc<Self>,
         session: SessionId,
         run: RunId,
+        secrets: Arc<SecretRedactor>,
         place: JobPlace,
     ) -> Arc<dyn JobHost> {
         Arc::new(RunJobs {
             monitor: self.clone(),
             session,
             run,
+            secrets,
             place,
         })
     }
@@ -193,7 +196,7 @@ impl JobMonitor {
             .journal
             .call(|store| {
                 store
-                    .running_jobs(None)?
+                    .running_jobs_for_recovery()?
                     .into_iter()
                     .map(|job| {
                         let place = job_place(store, job.session_id)?;
@@ -205,17 +208,21 @@ impl JobMonitor {
             .map_err(runtime_error)?;
         self.remove_stale_spools(&jobs);
         for (job, place) in jobs {
-            let spooled = self.spool_path(job.id).exists();
+            // Only definite absence identifies a job without a spool.
+            let spooled = match self.spool_path(job.id).try_exists() {
+                Ok(present) => present,
+                Err(error) => !missing_spool(&error),
+            };
             let reason = match process::liveness(&job.process) {
                 // A transient inspection error is not evidence that a command
                 // has left its workspace. Keep watching until we know.
                 Liveness::Running | Liveness::Unknown(_) => {
-                    self.reattach(job, place);
+                    self.reattach(job, place, spooled);
                     continue;
                 }
                 // Its output tells how it went, without its exit code.
                 Liveness::Exited | Liveness::Reused if spooled => {
-                    self.reattach(job, place);
+                    self.reattach(job, place, spooled);
                     continue;
                 }
                 Liveness::Exited | Liveness::Reused => {
@@ -230,7 +237,7 @@ impl JobMonitor {
                 None,
                 move |_, release, _, monitor| async move {
                     monitor
-                        .report(job.id, JobEnding::Lost { reason }, &release)
+                        .report(job.id, JobEnding::Lost { reason }, spooled, &release)
                         .await;
                 },
             );
@@ -353,6 +360,7 @@ impl JobMonitor {
         session: SessionId,
         run: RunId,
         place: JobPlace,
+        secrets: Arc<SecretRedactor>,
         mut job: BackgroundJob,
     ) -> std::result::Result<String, BackgroundJob> {
         if self.stopping.load(Ordering::SeqCst) {
@@ -370,7 +378,7 @@ impl JobMonitor {
             session_id: session,
             run_id: run,
             tool_id: ToolInvocationId::new(),
-            command: job.command().to_owned(),
+            command: secrets.redact(job.command()).into_owned(),
             process: process.clone(),
             started_at: now.saturating_sub(job.elapsed().as_millis() as u64),
             timeout_at,
@@ -401,17 +409,31 @@ impl JobMonitor {
             },
             Err(_) => Detached::Piped(Box::new(job)),
         };
+        let spooled = matches!(job, Detached::Spooled(_));
         self.track(
             id,
             session,
             Some(place),
-            |kill, release, by_user, monitor| async move {
+            move |kill, release, by_user, monitor| async move {
                 let handle = tokio::runtime::Handle::current();
                 // A job's whole life runs on a blocking thread: its cleanup
                 // blocks while it inspects and signals the process group.
                 let released = release.clone();
                 let end = tokio::task::spawn_blocking(move || {
-                    handle.block_on(job.finish(kill, released))
+                    let mut end = handle.block_on(job.finish(kill, released))?;
+                    // Use the launch snapshot and refresh provider credentials
+                    // before either the structured event or its body is saved.
+                    let incomplete = !end.notes.is_empty();
+                    filter_tail(
+                        &secrets,
+                        &mut end.tail,
+                        end.output.is_some() || incomplete,
+                        incomplete || end.killed || end.timed_out,
+                    );
+                    for note in &mut end.notes {
+                        secrets.redact_string(note);
+                    }
+                    Some(end)
                 })
                 .await;
                 let ending = match end {
@@ -430,7 +452,7 @@ impl JobMonitor {
                         reason: "Quip stopped watching it".into(),
                     },
                 };
-                monitor.report(id, ending, &release).await;
+                monitor.report(id, ending, spooled, &release).await;
             },
         );
         Ok(id.to_string())
@@ -441,11 +463,11 @@ impl JobMonitor {
     /// output is spooled, its timeout or output limit passes, or it is
     /// killed. Its exit code is not observable; its output is read from the
     /// spool, which a job from before spooling lacks.
-    fn reattach(self: &Arc<Self>, job: JobRecord, place: JobPlace) {
+    fn reattach(self: &Arc<Self>, job: JobRecord, place: JobPlace, expected: bool) {
         let poll = self.config.poll;
         let (id, session) = (job.id, job.session_id);
         let path = self.spool_path(id);
-        let (artifacts, limit) = (self.artifacts.clone(), self.output_limit);
+        let limit = self.output_limit;
         let group = quip_tools::track_tool_job(&job.process);
         self.track(
             id,
@@ -453,16 +475,13 @@ impl JobMonitor {
             Some(place),
             move |kill, release, by_user, monitor| async move {
                 let _group = group;
-                let spool = Spool::open(&path).ok();
-                let spooled = |spool: &Option<Spool>| {
-                    spool
-                        .as_ref()
-                        .is_none_or(|spool| spool.complete().unwrap_or(true))
+                let mut spool = None;
+                let ended = || {
+                    matches!(
+                        process::liveness(&job.process),
+                        Liveness::Exited | Liveness::Reused | Liveness::Rebooted
+                    )
                 };
-                let ended = || matches!(
-                    process::liveness(&job.process),
-                    Liveness::Exited | Liveness::Reused | Liveness::Rebooted
-                );
                 let mut notes = Vec::new();
                 let (timed_out, killed) = loop {
                     let cancelled = tokio::select! {
@@ -471,13 +490,18 @@ impl JobMonitor {
                         () = kill.cancelled() => true,
                         () = tokio::time::sleep(poll) => false,
                     };
-                    if ended() && spooled(&spool) {
+                    let drained = poll_spool(&path, &mut spool);
+                    if ended() && drained {
                         break (false, false);
                     }
-                    let expired = !cancelled && job.timeout_at != JobRecord::NO_TIMEOUT && crate::now_ms() >= job.timeout_at;
-                    if !cancelled && !expired && !spool
-                        .as_ref()
-                        .is_some_and(|spool| spool.len().is_ok_and(|length| length >= limit))
+                    let expired = !cancelled
+                        && job.timeout_at != JobRecord::NO_TIMEOUT
+                        && crate::now_ms() >= job.timeout_at;
+                    if !cancelled
+                        && !expired
+                        && !spool
+                            .as_ref()
+                            .is_some_and(|spool| spool.len().is_ok_and(|length| length >= limit))
                     {
                         continue;
                     }
@@ -486,47 +510,45 @@ impl JobMonitor {
                     // exit must never release the workspace to another writer.
                     let sent = process::kill_group(&job.process).is_ok_and(|sent| sent);
                     if !sent {
-                        if let Some(tracked) = monitor.jobs.lock().expect("job table").get_mut(&id) {
+                        if let Some(tracked) = monitor.jobs.lock().expect("job table").get_mut(&id)
+                        {
                             tracked.stop_failed = true;
                         }
                         notes.push("Quip could not signal the recorded process group.".to_owned());
                     }
-                    while !ended() || (!sent && !spooled(&spool)) {
+                    while !ended() || (!sent && !poll_spool(&path, &mut spool)) {
                         tokio::select! {
                             () = release.cancelled() => return,
                             () = tokio::time::sleep(poll) => {}
                         }
                     }
-                    if !cancelled && !expired {
-                        notes.push(if sent {
-                            "The command reached its output capture limit and its process group was stopped.".to_owned()
-                        } else {
-                            "The command reached its output capture limit.".to_owned()
-                        });
+                    if !cancelled && !expired && sent {
+                        notes.push("Quip stopped the group at the output limit.".to_owned());
                     }
                     break (sent && expired, sent && cancelled);
                 };
                 for _ in 0..25 {
-                    if spooled(&spool) {
+                    if poll_spool(&path, &mut spool) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                let output = match spool {
-                    Some(mut spool) => spool.output(&*artifacts, limit, JOB_TAIL_BYTES),
-                    None => SpooledOutput::default(),
-                };
-                notes.extend(output.notes);
+                if spool.is_none() {
+                    notes.push("The output spool was unavailable.".to_owned());
+                }
+                let has_spool = expected || spool.is_some();
+                drop(spool);
+                notes.push("Quip could not verify output capture across the restart.".to_owned());
                 let ending = JobEnding::Exited {
                     exit_code: None,
                     timed_out,
                     killed,
                     by_user: killed && by_user.load(Ordering::SeqCst),
-                    tail: output.tail,
-                    output: output.output,
+                    tail: String::new(),
+                    output: None,
                     notes,
                 };
-                monitor.report(job.id, ending, &release).await;
+                monitor.report(job.id, ending, has_spool, &release).await;
             },
         );
     }
@@ -573,19 +595,73 @@ impl JobMonitor {
     /// its disk is full: the job then stays tracked and running, and the
     /// record is tried again until it is made or `release` is cancelled, when
     /// the next daemon finds the job's process gone and reports it.
-    async fn report(&self, id: JobId, ending: JobEnding, release: &Cancellation) {
+    async fn report(&self, id: JobId, ending: JobEnding, has_spool: bool, release: &Cancellation) {
         let recorded = retry(release, RECORD_RETRY, || {
-            let ending = ending.clone();
+            let mut ending = ending.clone();
             async move {
+                // A reboot can leave a valid capture without a process.
+                // A live job may also have failed to store a long capture.
+                // Retry publication before deleting the only copy.
+                let needs_spool = match &ending {
+                    JobEnding::Lost { .. } => true,
+                    JobEnding::Exited { output, notes, .. } => {
+                        output.is_none() && !notes.is_empty()
+                    }
+                };
+                let mut recovered = None;
+                // A failed spool setup keeps output in the pipe. Never
+                // reopen or remove a path that such a job did not own.
+                if has_spool && needs_spool {
+                    let path = self.spool_path(id);
+                    let artifacts = self.artifacts.clone();
+                    let limit = self.output_limit;
+                    let Ok(Some(saved)) =
+                        tokio::task::spawn_blocking(move || save_spool(&path, &*artifacts, limit))
+                            .await
+                    else {
+                        return false;
+                    };
+                    match &mut ending {
+                        JobEnding::Lost { .. } => recovered = saved.output,
+                        JobEnding::Exited {
+                            output,
+                            notes,
+                            exit_code,
+                            ..
+                        } => {
+                            *output = saved.output;
+                            if output.is_some() && exit_code.is_none() {
+                                notes.push(
+                                    "Quip withheld the output preview after restarting.".to_owned(),
+                                );
+                            }
+                            for note in saved.notes {
+                                if !notes.contains(&note) {
+                                    notes.push(note);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.journal
-                    .call(move |store| store.end_job(id, &ending, crate::now_ms()))
+                    .call(move |store| {
+                        let now = crate::now_ms();
+                        match (ending, recovered) {
+                            (JobEnding::Lost { reason }, Some(output)) => {
+                                store.end_lost_job_with_output(id, reason, output, now)
+                            }
+                            (ending, _) => store.end_job(id, &ending, now),
+                        }
+                    })
                     .await
                     .is_ok()
             }
         })
         .await;
         if recorded {
-            let _ = std::fs::remove_file(self.spool_path(id));
+            if has_spool {
+                let _ = std::fs::remove_file(self.spool_path(id));
+            }
             // The job holds its directory no longer; the scheduler starts
             // what waited for it, and the turn the notice wakes.
             if let Some(tracked) = self.jobs.lock().expect("job table").get_mut(&id) {
@@ -595,6 +671,44 @@ impl JobMonitor {
             self.signal.notify_one();
         }
     }
+}
+
+fn missing_spool(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// An exhausted file descriptor table is temporary. Retry the open and
+/// lock check while still polling cancellation and the original deadline.
+fn poll_spool(path: &std::path::Path, spool: &mut Option<Spool>) -> bool {
+    let reader = match spool {
+        Some(reader) => reader,
+        None => match Spool::open(path) {
+            Ok(reader) => spool.insert(reader),
+            Err(error) => return missing_spool(&error),
+        },
+    };
+    reader.complete().unwrap_or(false)
+}
+
+/// Store even short captures as attachments. A restart lost the original
+/// credential set, so never put raw bytes into recovered mail. A missing
+/// file is normal for a piped job. Other storage failures need a retry.
+fn save_spool(
+    path: &std::path::Path,
+    artifacts: &dyn ArtifactSink,
+    limit: u64,
+) -> Option<SpooledOutput> {
+    let mut spool = match Spool::open(path) {
+        Ok(spool) => spool,
+        Err(e) if missing_spool(&e) => return Some(SpooledOutput::default()),
+        Err(_) => return None,
+    };
+    let empty = spool.is_empty().ok()?;
+    let saved = spool.output(artifacts, limit, 0);
+    (empty || saved.output.is_some()).then_some(saved)
 }
 
 /// Create `directory`, readable by its owner only, unless it exists.
@@ -682,10 +796,26 @@ struct RunJobs {
     monitor: Arc<JobMonitor>,
     session: SessionId,
     run: RunId,
+    secrets: Arc<SecretRedactor>,
     place: JobPlace,
 }
 
+// Replacing a short value with a long variable name can grow a preview
+// beyond the original byte limit. Cut only after filtering.
+fn filter_tail(secrets: &SecretRedactor, text: &mut String, cut_start: bool, cut_end: bool) {
+    let filtered = secrets.redact_excerpt(text, cut_start, cut_end);
+    let mut start = filtered.len().saturating_sub(JOB_TAIL_BYTES);
+    while !filtered.is_char_boundary(start) {
+        start += 1;
+    }
+    *text = filtered[start..].to_owned();
+}
+
 impl JobHost for RunJobs {
+    fn filter_preview(&self, text: &mut String, cut_start: bool) {
+        filter_tail(&self.secrets, text, cut_start, true);
+    }
+
     fn allows_background_request(&self) -> bool {
         true
     }
@@ -715,10 +845,13 @@ impl JobHost for RunJobs {
         &self,
         job: BackgroundJob,
     ) -> JobFuture<'_, std::result::Result<String, BackgroundJob>> {
-        Box::pin(
-            self.monitor
-                .adopt(self.session, self.run, self.place.clone(), job),
-        )
+        Box::pin(self.monitor.adopt(
+            self.session,
+            self.run,
+            self.place.clone(),
+            self.secrets.clone(),
+            job,
+        ))
     }
 }
 
@@ -726,6 +859,57 @@ impl JobHost for RunJobs {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_temporary_open_failure_does_not_discard_a_recovered_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.out");
+        let mut reader = None;
+        assert!(poll_spool(&path, &mut reader));
+        assert!(reader.is_none());
+        // A self-referencing link fails open even for a privileged test.
+        std::os::unix::fs::symlink("test.out", &path).unwrap();
+        assert!(!poll_spool(&path, &mut reader));
+        assert!(reader.is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "saved bytes").unwrap();
+        assert!(poll_spool(&path, &mut reader));
+        assert_eq!(reader.unwrap().len().unwrap(), 11);
+    }
+
+    #[test]
+    fn a_failed_attachment_save_keeps_the_spool_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("test.out");
+        let blobs = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let artifacts = StoredArtifacts(Arc::new(blobs));
+        assert!(
+            save_spool(&path, &artifacts, 4096)
+                .unwrap()
+                .output
+                .is_none()
+        );
+        std::fs::write(&path, "saved bytes").unwrap();
+        let store = dir.path().join("blobs");
+        // Block this blob's destination in the pinned store directory.
+        let reference = BlobStore::in_memory()
+            .put(&b"saved bytes"[..], "application/octet-stream", 4096)
+            .unwrap();
+        let blocked = store.join(&reference.sha256);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(save_spool(&path, &artifacts, 4096).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved bytes");
+        std::fs::remove_dir(&blocked).unwrap();
+        let output = save_spool(&path, &artifacts, 4096).unwrap();
+        assert!(output.tail.is_empty());
+        let reference = output.output.unwrap();
+        assert_eq!(
+            std::fs::read(store.join(reference.sha256)).unwrap(),
+            b"saved bytes"
+        );
+    }
 
     #[tokio::test]
     async fn a_refused_record_is_retried_until_it_is_made_or_released() {

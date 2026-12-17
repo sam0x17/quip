@@ -1683,6 +1683,7 @@ impl Supervisor {
             tool_context.jobs = Some(self.jobs.host(
                 run.session_id,
                 run.id,
+                secrets.clone(),
                 jobs::JobPlace {
                     directory: directory.clone(),
                     shared_writer,

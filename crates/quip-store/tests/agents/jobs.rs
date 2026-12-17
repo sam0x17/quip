@@ -47,6 +47,109 @@ fn job(fixture: &Fixture, lease: RunLease, tool: ToolInvocationId) -> NewJob {
 }
 
 #[test]
+fn a_pause_recorded_after_process_binding_prevents_detachment() {
+    for stop in [false, true] {
+        let mut fixture = Fixture::new();
+        let lease = fixture.run(fixture.root, fixture.branch);
+        let id = started_bash(&mut fixture, lease, "foreground");
+        let pending = job(&fixture, lease, id);
+        let pause = if stop {
+            Command::RequestRunStopPause { lease }
+        } else {
+            Command::RequestRunPause { lease }
+        };
+        for command in [
+            Command::BindToolProcess {
+                lease,
+                id,
+                process: pending.process.clone(),
+            },
+            pause,
+        ] {
+            fixture
+                .store
+                .execute(&CommandRequest::new(command), 4)
+                .unwrap();
+        }
+
+        let before = version(&fixture);
+        let adopted = fixture
+            .store
+            .record_job(&pending, JobLimits::default(), 5)
+            .unwrap();
+        assert!(!adopted);
+        assert_eq!(version(&fixture), before);
+        assert!(fixture.store.get_job(pending.id).unwrap().is_none());
+        let tool = fixture.store.get_tool(id).unwrap();
+        assert_eq!(tool.state, ToolState::Started);
+        assert_eq!(tool.process, Some(pending.process));
+    }
+}
+
+#[test]
+fn recovery_includes_running_jobs_beyond_the_listing_limit() {
+    let mut fixture = Fixture::new();
+    let lease = fixture.run(fixture.root, fixture.branch);
+    let limits = JobLimits {
+        per_session: 257,
+        per_root: 257,
+    };
+    let mut expected = Vec::new();
+    for index in 0..257 {
+        let tool = started_bash(&mut fixture, lease, &format!("job-{index}"));
+        let mut detached = job(&fixture, lease, tool);
+        detached.started_at += index;
+        let now = detached.started_at + 1;
+        assert!(fixture.store.record_job(&detached, limits, now).unwrap());
+        expected.push(detached.id);
+    }
+
+    fixture.reopen();
+    let recovered = fixture.store.running_jobs_for_recovery().unwrap();
+    let ids = recovered.iter().map(|job| job.id).collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+    for session in [None, Some(fixture.root)] {
+        let listed = fixture.store.running_jobs(session).unwrap();
+        assert_eq!(listed.as_slice(), &recovered[..256]);
+    }
+}
+
+#[test]
+fn lost_job_keeps_surviving_output_without_claiming_an_exit() {
+    let mut fixture = Fixture::new();
+    let lease = fixture.run(fixture.root, fixture.branch);
+    let tool = started_bash(&mut fixture, lease, "lost");
+    let detached = job(&fixture, lease, tool);
+    assert!(
+        fixture
+            .store
+            .record_job(&detached, JobLimits::default(), 4)
+            .unwrap()
+    );
+    let output = fixture
+        .blobs
+        .put(&b"recovered bytes"[..], "text/plain", 64)
+        .unwrap();
+    for _ in 0..2 {
+        let ended = fixture
+            .store
+            .end_lost_job_with_output(detached.id, "computer restarted".into(), output.clone(), 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.state, JobState::Lost);
+        assert_eq!(ended.exit_code, None);
+        assert_eq!(ended.output.as_ref(), Some(&output));
+    }
+    fixture.reopen();
+    let inbox = fixture.store.read_agent_inbox(fixture.root, 0, 10).unwrap();
+    assert_eq!(inbox.len(), 1);
+    let mail = &inbox[0].item.mail;
+    assert_eq!(mail.attachments, [output]);
+    assert!(mail.body.contains("outcome is unknown"));
+    assert!(!mail.body.contains("recovered bytes"));
+}
+
+#[test]
 fn running_count_includes_jobs_beyond_the_summary_preview() {
     let mut fixture = Fixture::new();
     let lease = fixture.run(fixture.root, fixture.branch);
@@ -162,7 +265,7 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     let body = &notice.item.mail.body;
     assert!(body.contains("failed with exit code 101"), "{body}");
     assert!(body.contains("error: oops"), "{body}");
-    assert!(body.contains("full output is attached"), "{body}");
+    assert!(body.contains("captured output is attached"), "{body}");
     let context = notice.context.as_ref().unwrap();
     assert!(!context.quiet, "a job's end wakes its chat");
     assert_eq!(

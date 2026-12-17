@@ -81,6 +81,10 @@ pub trait JobHost: Send + Sync {
         false
     }
 
+    /// Filter a provisional preview before the shell quotes it as JSON.
+    /// The command can still be writing, including part of a credential.
+    fn filter_preview(&self, _text: &mut String, _cut_start: bool) {}
+
     /// How long a call runs before it may detach automatically.
     fn detach_after(&self) -> Duration;
 

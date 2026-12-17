@@ -5,9 +5,8 @@
 //! holds no end of the pipe, so the command keeps writing while the daemon
 //! restarts, as it does at every update, and the daemon that watches the job
 //! reads the end of its output from the file. The spooler holds a shared
-//! lock on the file for as long as it runs; the file is complete once that
-//! lock is free, which is when every process that shared the command's
-//! output has closed it.
+//! lock on the file for as long as it runs. A free lock means the spooler
+//! stopped writing. Only its parent can check the helper's exit status.
 
 use super::ArtifactSink;
 use quip_types::BlobRef;
@@ -28,12 +27,16 @@ use tokio::process::{Child, Command};
 /// The internal command a job's spooler runs as.
 pub const JOB_SPOOL_COMMAND: &str = "__job-spool";
 
+pub(super) const CAPTURE_LIMIT_NOTE: &str =
+    "The command reached its output capture limit. Its saved output may be incomplete.";
+
 /// Internal process entry point of `quip __job-spool LIMIT`.
 ///
 /// Copies standard input to standard output, a spool file opened for
 /// appending, until end of file. Once the file holds `limit` bytes it keeps
 /// reading and drops the rest, so the writer never meets a closed pipe; the
-/// daemon that watches the job stops it at that limit.
+/// daemon that watches the job stops it at that limit. Report write errors
+/// only after draining the pipe so a failed capture cannot break a writer.
 pub fn run_job_spool(limit: u64) -> io::Result<()> {
     let input = io::stdin().as_fd().try_clone_to_owned()?;
     // A pipe that an async reader handed over may still be non-blocking.
@@ -41,24 +44,19 @@ pub fn run_job_spool(limit: u64) -> io::Result<()> {
     let mut input = File::from(input);
     let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let mut buffer = vec![0_u8; 64 * 1024];
-    let mut writable = true;
+    let mut saved = Ok(());
     loop {
         let count = match input.read(&mut buffer) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return saved,
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        if !writable {
-            continue;
-        }
-        // A full disk or a vanished file stops the copy, not the reading.
-        let kept = match output.metadata() {
-            Ok(metadata) => limit.saturating_sub(metadata.len()).min(count as u64) as usize,
-            Err(_) => 0,
-        };
-        if kept > 0 && output.write_all(&buffer[..kept]).is_err() {
-            writable = false;
+        if saved.is_ok() {
+            saved = output.metadata().and_then(|metadata| {
+                let kept = limit.saturating_sub(metadata.len()).min(count as u64) as usize;
+                output.write_all(&buffer[..kept])
+            });
         }
     }
 }
@@ -177,8 +175,8 @@ impl Spool {
         Ok(self.len()? == 0)
     }
 
-    /// Whether no spooler writes to it any more: the command, and every
-    /// process that shared its output, closed it.
+    /// Whether the spooler has released its lock. A failed spooler also
+    /// releases its lock, so this alone cannot establish a successful copy.
     pub fn complete(&self) -> io::Result<bool> {
         match flock(&self.file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {
@@ -190,8 +188,9 @@ impl Spool {
         }
     }
 
-    /// Its newest `tail_bytes`, and all of it, up to `limit` bytes, stored
-    /// in `artifacts` when that tail leaves some out.
+    /// Its captured prefix, up to `limit` bytes, and the newest `tail_bytes`
+    /// of that prefix. Store the prefix in `artifacts` when the tail leaves
+    /// some out or the capture reached its limit.
     pub fn output(
         &mut self,
         artifacts: &dyn ArtifactSink,
@@ -199,6 +198,12 @@ impl Spool {
         tail_bytes: usize,
     ) -> SpooledOutput {
         let mut report = SpooledOutput::default();
+        if !matches!(self.complete(), Ok(true)) {
+            report.notes.push(
+                "Quip could not confirm the end of the output. The saved output may be incomplete."
+                    .to_owned(),
+            );
+        }
         let length = match self.len() {
             Ok(length) => length,
             Err(error) => {
@@ -209,12 +214,20 @@ impl Spool {
             }
         };
         report.limited = length >= limit;
+        // A short-lived command can finish before the first limit poll.
+        // The helper drains excess bytes, so even an exact fit is ambiguous.
+        if report.limited {
+            report.notes.push(CAPTURE_LIMIT_NOTE.to_owned());
+        }
+        // The limit may have changed across a restart. Bound the preview
+        // and the attachment to the same snapshot even if a writer remains.
+        let length = length.min(limit);
         let skip = length.saturating_sub(tail_bytes as u64);
         let mut bytes = Vec::with_capacity(tail_bytes);
         let read = self
             .file
             .seek(SeekFrom::Start(skip))
-            .and_then(|_| (&self.file).take(tail_bytes as u64).read_to_end(&mut bytes));
+            .and_then(|_| (&self.file).take(length - skip).read_to_end(&mut bytes));
         if let Err(error) = read {
             report
                 .notes
@@ -242,7 +255,7 @@ impl Spool {
                 .and_then(|_| {
                     artifacts.store(
                         "application/octet-stream",
-                        &mut (&self.file).take(limit),
+                        &mut (&self.file).take(length),
                         limit,
                     )
                 });
@@ -304,6 +317,7 @@ mod tests {
         let whole = spool.output(&kept, 1024, 64);
         assert_eq!(whole.tail, "aé".repeat(4));
         assert_eq!((whole.output, whole.limited), (None, false));
+        assert!(whole.notes.is_empty());
         // A tail that starts inside a character starts after it, and the
         // whole output is stored.
         let cut = spool.output(&kept, 1024, 4);
@@ -313,6 +327,32 @@ mod tests {
         // At its limit the spool is marked so.
         let limited = spool.output(&kept, 12, 64);
         assert!(limited.limited && limited.output.is_some());
+        assert_eq!(limited.notes, [CAPTURE_LIMIT_NOTE]);
+        // A new daemon may read the same file with a lower capture limit.
+        let smaller = Spool::open(&path).unwrap().output(&kept, 6, 5);
+        assert_eq!(smaller.notes, [CAPTURE_LIMIT_NOTE]);
+        assert_eq!(smaller.tail, "éaé");
+        assert_eq!(kept.0.lock().unwrap().last().unwrap(), "aéaé".as_bytes());
+    }
+
+    #[test]
+    fn a_reader_warns_while_the_spooler_still_holds_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("job.out");
+        let mut writer = File::create(&path).unwrap();
+        flock(&writer, FlockOperation::LockShared).unwrap();
+        writer.write_all(b"first").unwrap();
+        let kept = Kept::default();
+        let mut spool = Spool::open(&path).unwrap();
+        let partial = spool.output(&kept, 1024, 16);
+        assert!(!partial.limited);
+        assert_eq!(partial.tail, "first");
+        assert!(partial.notes.iter().any(|note| note.contains("incomplete")));
+        writer.write_all(b" second").unwrap();
+        flock(&writer, FlockOperation::Unlock).unwrap();
+        let complete = spool.output(&kept, 1024, 16);
+        assert!(complete.notes.is_empty());
+        assert_eq!(complete.tail, "first second");
     }
 
     /// A process that another thread starts while a spool is set up holds a

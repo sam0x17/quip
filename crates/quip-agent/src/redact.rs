@@ -99,6 +99,17 @@ impl SecretRedactor {
         self.current().redact_values(text)
     }
 
+    /// A job's output can start in the middle of a credential or end
+    /// while more bytes are still arriving.
+    pub fn redact_excerpt<'a>(
+        &self,
+        text: &'a str,
+        cut_start: bool,
+        cut_end: bool,
+    ) -> Cow<'a, str> {
+        self.current().redact_excerpt(text, cut_start, cut_end)
+    }
+
     /// Redacts text in place.
     pub fn redact_string(&self, text: &mut String) {
         replace(&self.current(), text);

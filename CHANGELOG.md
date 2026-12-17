@@ -1125,6 +1125,10 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Background jobs filter known credentials from output previews and exit
+  notices. After a restart, captured output stays in a separate attachment.
+  Quip reports incomplete captures, recovers jobs beyond the first 256 and
+  honors pauses recorded before a command moves to the background.
 - Reopening a large chat shows the newest messages while Quip counts
   older messages and other branches in the background. Other chats can
   read and write between pages of that count. The `/session` command

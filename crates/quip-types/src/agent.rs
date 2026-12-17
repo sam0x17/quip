@@ -708,8 +708,8 @@ pub enum MailEvent {
     },
     /// A background command the recipient's `bash` call detached into
     /// ended. `exit_code` is `None` when it could not be observed, as after
-    /// a restart. `tail` is the end of its output; `output`, when present,
-    /// is all of it.
+    /// a restart. `tail` is a filtered preview, empty after reattachment.
+    /// `output` references the captured bytes when stored separately.
     JobExited {
         job: JobId,
         exit_code: Option<i32>,
@@ -1268,7 +1268,7 @@ pub struct JobRecord {
     pub state: JobState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    /// All of its output, when the exit report's tail omits some.
+    /// Captured output saved separately, possibly incomplete after interruption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

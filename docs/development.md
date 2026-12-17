@@ -8090,8 +8090,11 @@ turn goes on and reads the mail in its next model request. The command keeps
 any explicit timeout across detachment and daemon restarts. When the
 command ends, Quip sends its chat a status message about itself, such as
 ``Your background command `cargo build` (job ...) failed with exit code
-101.`` with the end of its output, and the whole output attached when that end
-omits some. The message wakes the chat like any other mail. While a job runs,
+101.`` The chat's credential filter runs before Quip quotes the provisional
+output or saves the completion notice. The preview shows up to 2 KiB. Longer
+captures are attached separately. If the spool reaches its byte limit or
+capture fails, the notice warns that some output may be missing. The
+message wakes the chat like any other mail. While a job runs,
 an agent whose turn ends waits, with the reason `background command running`,
 instead of completing, or `awaiting answer` while a question it asked is
 open; a root chat's turn completes; and a goal waits for the
@@ -8146,7 +8149,9 @@ chat you paused with Escape holds that notice with its other mail, under
 and `/jobs kill JOB` stops one, named by those 8 characters or the whole ID;
 its chat hears that you killed it. `quip run jobs [--session SESSION_ID]` and
 `quip run jobs --kill JOB` do the same from the CLI. Escape does not stop a
-background job. Cancelling an agent or deleting a chat kills its jobs.
+background job. If the journal records the pause before the job detaches,
+the foreground command stays subject to that pause. Cancelling an agent
+or deleting a chat kills its jobs.
 
 When a call detaches, its command's standard output and error, which share one
 pipe, go to a small spooler process, `quip __job-spool`, that appends them to
@@ -8155,11 +8160,15 @@ holds no end of that pipe, so a command keeps writing while the daemon stops,
 as it does at every update. A daemon that stops leaves its jobs and their
 spoolers running, and the next daemon re-attaches each job by its recorded
 process identity, polls whether it still runs, and reads its output from the
-spool, also for a job that ended while no daemon ran. It cannot see such a
-job's exit code, so the exit notice says the exit code is unknown and quotes
-the end of the output. A job whose process is gone after a restart and that has
-no spool, as when the machine restarted, is reported as lost, with its outcome
-unknown. The spool is deleted once the job's end is recorded; it holds at most
+spool, also for a job that ended while no daemon ran. Recovery covers every
+running job, including those beyond the 256 shown in a listing. The new
+daemon cannot see the exit code or reconstruct the original credential
+filter. The notice reports an unknown exit code and omits the preview.
+Quip keeps captured output as a separate attachment, even for short commands.
+Quip reports a lost job if the computer rebooted or the process disappeared
+without a spool. Any surviving output is attached as partial evidence.
+If attachment storage fails, Quip retries before deleting the spool.
+The spool is deleted once the job's end is recorded. It holds at most
 the call's output capture limit, at which the job is stopped. Should the
 spooler fail to start, the daemon reads the pipe itself, and a command that
 writes after that daemon stops dies of SIGPIPE.

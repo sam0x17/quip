@@ -595,7 +595,8 @@ pub(super) async fn execute_gated(
                     "a command without a job host asked to detach".into(),
                 ));
             };
-            let output_so_far = running.capture.tail(JOB_TAIL_BYTES);
+            let mut output_so_far = running.capture.tail(JOB_TAIL_BYTES);
+            let cut_start = running.capture.omits(output_so_far.len());
             let pid = identity.pid;
             let job = BackgroundJob {
                 running,
@@ -607,7 +608,10 @@ pub(super) async fn execute_gated(
                 helper: context.exec_helper.clone(),
             };
             match host.adopt(job).await {
-                Ok(job) => return Ok(detached(job, pid, output_so_far, started)),
+                Ok(job) => {
+                    host.filter_preview(&mut output_so_far, cut_start);
+                    return Ok(detached(job, pid, output_so_far, started));
+                }
                 // Over a limit, the command finishes in the foreground.
                 Err(job) => running = job.running,
             }
@@ -990,7 +994,7 @@ impl BackgroundJob {
                 }
                 if !settled.drained {
                     notes.push(
-                        "A process outside the stopped group may still hold the output pipes."
+                        "Output capture was incomplete. Another process may still hold the output pipes."
                             .to_owned(),
                     );
                 }
@@ -1001,15 +1005,13 @@ impl BackgroundJob {
                 (None, None)
             }
         };
-        match stop {
-            Stop::OutputLimit => notes.push(
-                "The command reached its output capture limit and its process group was stopped."
-                    .to_owned(),
-            ),
-            Stop::CaptureFailed => {
-                notes.push("Output capture failed and the process group was stopped.".to_owned())
-            }
-            _ => {}
+        // A cancellation or timeout can win the race with output waiting
+        // in the pipe. The final drain can still exceed the limit.
+        if stop == Stop::OutputLimit || capture.as_ref().is_some_and(OutputCapture::is_limited) {
+            notes.push(super::spool::CAPTURE_LIMIT_NOTE.to_owned());
+        }
+        if stop == Stop::CaptureFailed {
+            notes.push("Quip could not verify the process or save all its output.".to_owned());
         }
         let tail = capture
             .as_ref()
@@ -1232,20 +1234,16 @@ impl SpooledJob {
                 None
             }
         };
-        match stop {
-            Stop::OutputLimit => notes.push(
-                "The command reached its output capture limit and its process group was stopped."
-                    .to_owned(),
-            ),
-            Stop::CaptureFailed => notes.push(
-                "Its output or process could not be followed, and its process group was stopped."
-                    .to_owned(),
-            ),
-            _ => {}
+        if stop == Stop::CaptureFailed {
+            notes.push("Quip could not verify the process or save all its output.".to_owned());
         }
         let output = self
             .spool
             .output(&*self.artifacts, self.limit, JOB_TAIL_BYTES);
+        if stop == Stop::OutputLimit && !output.limited {
+            // The final read failed or the file shrank since the limit poll.
+            notes.push(super::spool::CAPTURE_LIMIT_NOTE.to_owned());
+        }
         notes.extend(output.notes);
         Some(JobEnd {
             exit_code,

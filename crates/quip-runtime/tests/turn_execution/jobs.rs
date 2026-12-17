@@ -288,7 +288,16 @@ async fn job_notice(client: &mut Client, session: SessionId, body: &Value) -> (M
     let item = newest_mail(client, session).await;
     assert_eq!(item.item.mail.kind, MailKind::Status, "{item:?}");
     assert_eq!((item.item.mail.from, item.item.mail.to), (session, session));
-    assert_model_mail(body, &item.item.mail.body, AgentMailOrigin::System);
+    // The model sees attachment references after the body. Check the
+    // complete envelope, including that no bytes were inlined there.
+    let mut shown = item.item.mail.body.clone();
+    for reference in &item.item.mail.attachments {
+        shown.push_str(&format!(
+            "\nAttachment: {}, {} bytes, sha256 {}",
+            reference.media_type, reference.byte_length, reference.sha256
+        ));
+    }
+    assert_model_mail(body, &shown, AgentMailOrigin::System);
     let event = item.context.unwrap().event.unwrap();
     (event, item.item.mail.body)
 }
@@ -738,6 +747,105 @@ async fn an_asker_with_a_running_job_still_awaits_its_answer() {
     daemon.stop().await;
 }
 
+/// Exercise both a provisional, JSON-quoted result and the later mail.
+/// The quote in the value forces filtering before the preview is escaped.
+#[tokio::test]
+async fn detached_previews_and_exit_mail_filter_the_launch_credentials() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let token = "fixture-secret-\"quoted";
+    let root = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("SHELL".into(), "/bin/sh".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("JOB_API_TOKEN".into(), token.into()),
+            ],
+        )
+        .await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    let command = format!(
+        "echo before $JOB_API_TOKEN; read go < {}; echo after $JOB_API_TOKEN",
+        gate.0.display()
+    );
+    reply(&mut call, &bash("filter", &command)).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (call, body) = requests.root().await;
+    let job = detached(&mut client, &build).await;
+    let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
+    // A slow shell may still be starting at the moment of adoption.
+    let shown = outcome.structured_content["output_so_far"]
+        .as_str()
+        .unwrap();
+    assert!(shown.is_empty() || shown == "before <redacted:JOB_API_TOKEN>\n");
+    assert!(
+        !serde_json::to_string(&outcome)
+            .unwrap()
+            .contains("fixture-secret-")
+    );
+    assert!(!body.to_string().contains("fixture-secret-"));
+    close(&mut client, root.id, call, "Waiting for completion.").await;
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, text) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited {job: id, tail, ..} if id == job.id
+        && tail == "before <redacted:JOB_API_TOKEN>\nafter <redacted:JOB_API_TOKEN>\n")
+    );
+    assert!(text.contains("after <redacted:JOB_API_TOKEN>"));
+    assert!(!body.to_string().contains("fixture-secret-"));
+    close(&mut client, root.id, call, "Done.").await;
+    daemon.stop().await;
+}
+
+/// A file in place of the spool directory forces the monitor to read
+/// from the pipe. Cleanup warnings still wake the chat exactly once.
+#[tokio::test]
+async fn a_piped_job_with_a_cleanup_warning_does_not_wait_for_a_spool() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let path = fixture.paths.state.join("jobs");
+    fs::write(&path, "unavailable").unwrap();
+    let root = fixture.session(&mut client).await;
+    let gate = Gate::new(&fixture, "gate");
+    let mut requests = Requests::new(&listener);
+    let run = start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    let command = format!(
+        "read go < {}; sleep 30 </dev/null >/dev/null 2>&1 & echo ended",
+        gate.0.display()
+    );
+    let args = json!({"command": command, "background": true});
+    reply(&mut call, &tool("piped", "bash", args)).await;
+    let (call, _) = requests.root().await;
+    let calls = invocations(&mut client, run.id).await;
+    let job = detached(&mut client, &calls[0]).await;
+    close(&mut client, root.id, call, "Waiting for completion.").await;
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, notice) = job_notice(&mut client, root.id, &body).await;
+    assert!(
+        matches!(event, MailEvent::JobExited {job: id, output: None, tail, ..} if id == job.id && tail == "ended\n")
+    );
+    assert!(notice.contains("needs verification"), "{notice}");
+    close(&mut client, root.id, call, "Noted.").await;
+    assert!(jobs(&mut client, None).await.is_empty());
+    assert_eq!(fs::read_to_string(path).unwrap(), "unavailable");
+    daemon.stop().await;
+}
+
 /// A model can start a tracked job in a fresh chat without any incoming mail.
 #[tokio::test]
 async fn explicit_background_bash_detaches_without_mail_and_wakes_once() {
@@ -1010,12 +1118,21 @@ async fn detached_job_timeout_is_a_known_failure() {
     let (daemon, mut client) = fixture
         .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
         .await;
-    let root = fixture.session(&mut client).await;
+    let root = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("SHELL".into(), "/bin/sh".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("JOB_API_TOKEN".into(), "fixture-cut-secret".into()),
+            ],
+        )
+        .await;
     let child = super::answers::finished_child(&mut client, &listener, root.id).await;
     let mut requests = Requests::new(&listener);
     start_turn(&mut client, &root).await;
     let (mut call, _) = requests.root().await;
-    const SLOW: &str = "echo started; sleep 30";
+    const SLOW: &str = "echo started; printf %.11s $JOB_API_TOKEN; sleep 30";
     // The call must still run when the test sees it start and when the mail
     // detaches it, each a step with the fixture's bound, so its timeout is
     // as long as one such bound. The timeout's length is not what the test
@@ -1043,7 +1160,7 @@ async fn detached_job_timeout_is_a_known_failure() {
         matches!(
             &event,
             MailEvent::JobExited { job: id, timed_out: true, killed_by_user: false, tail, .. }
-                if *id == job.id && tail.contains("started")
+                if *id == job.id && tail == "started\n<redacted>"
         ),
         "{event:?}"
     );
@@ -1933,6 +2050,24 @@ fn spool(fixture: &Fixture, id: JobId) -> PathBuf {
     fixture.paths.state.join("jobs").join(format!("{id}.out"))
 }
 
+/// A new daemon cannot reconstruct the original credential filter. Keep
+/// every captured byte, including a short result, out of the mail itself.
+fn recovered_output(fixture: &Fixture, event: &MailEvent, text: &str) -> String {
+    let MailEvent::JobExited {
+        tail,
+        output: Some(reference),
+        ..
+    } = event
+    else {
+        panic!("missing recovered job output");
+    };
+    assert!(tail.is_empty());
+    assert!(text.contains("withheld the output preview"));
+    assert!(text.ends_with("Its captured output is attached."));
+    assert!(!text.contains("It printed nothing."));
+    fs::read_to_string(fixture.paths.state.join("blobs").join(&reference.sha256)).unwrap()
+}
+
 /// A graceful restart leaves jobs running. The next daemon re-attaches a job
 /// that still runs and reports one that ended meanwhile without a spool, as
 /// a job from before spooling did, as lost, whose outcome is unknown;
@@ -2015,10 +2150,7 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
         text.contains("ended. Its exit code is unknown: Quip restarted while it ran."),
         "{text}"
     );
-    assert!(
-        text.ends_with("\nThe end of its output:\nbuilding"),
-        "{text}"
-    );
+    assert_eq!(recovered_output(&fixture, &event, &text), "building\n");
     close(&mut client, root.id, call, "Noted.").await;
     assert!(jobs(&mut client, None).await.is_empty());
     assert!(!spool(&fixture, survives.id).exists());
@@ -2116,7 +2248,16 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
         .await;
     let gate = Gate::new(&fixture, "gate");
     let stop = fixture.paths.state.with_file_name("stop");
-    let root = fixture.session(&mut client).await;
+    let root = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("SHELL".into(), "/bin/sh".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("JOB_API_TOKEN".into(), "restart-test-value".into()),
+            ],
+        )
+        .await;
     let child = super::answers::finished_child(&mut client, &listener, root.id).await;
     let mut requests = Requests::new(&listener);
     start_turn(&mut client, &root).await;
@@ -2130,7 +2271,8 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
     user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
     let (mut call, _) = requests.root().await;
     let chatty = detached(&mut client, &build).await;
-    reply(&mut call, &bash("early", &gate.build(0))).await;
+    let command = format!("read go < {}; echo $JOB_API_TOKEN", gate.0.display());
+    reply(&mut call, &bash("early", &command)).await;
     let (_, build) = running_bash(&mut client, root.id).await;
     user_mail(
         &mut client,
@@ -2179,10 +2321,11 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
         matches!(event, MailEvent::JobExited { job, exit_code: None, timed_out: false, .. } if job == early.id),
         "{event:?}"
     );
-    assert!(
-        text.ends_with("\nThe end of its output:\nbuilding\nbuilt"),
-        "{text}"
+    assert_eq!(
+        recovered_output(&fixture, &event, &text),
+        "restart-test-value\n"
     );
+    assert!(!body.to_string().contains("restart-test-value"));
     close(&mut client, root.id, call, "Noted.").await;
     let running = jobs(&mut client, None).await;
     assert_eq!(running.len(), 1);
@@ -2196,7 +2339,7 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
         matches!(event, MailEvent::JobExited { job, exit_code: None, timed_out: false, .. } if job == chatty.id),
         "{event:?}"
     );
-    assert!(text.ends_with("tick\ntick\nfinished"), "{text}");
+    assert!(recovered_output(&fixture, &event, &text).ends_with("tick\ntick\nfinished\n"));
     close(&mut client, root.id, call, "Noted.").await;
     assert!(jobs(&mut client, None).await.is_empty());
     assert!(!spool(&fixture, chatty.id).exists());

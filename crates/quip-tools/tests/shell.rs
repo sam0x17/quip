@@ -1296,6 +1296,95 @@ fn the_spooler_keeps_its_limit_and_reads_to_the_end() {
     assert_eq!(fs::read(&path).unwrap(), b"xxxxxxxxxx");
 }
 
+#[test]
+fn the_spooler_reports_a_failed_write_after_draining_the_pipe() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("job.out");
+    fs::write(&path, "prefix").unwrap();
+    // A read-only output descriptor fails the first write on both platforms.
+    let mut spooler = std::process::Command::new(env!("CARGO_BIN_EXE_quip-tools-exec-helper"))
+        .args([quip_tools::JOB_SPOOL_COMMAND, "1024"])
+        .stdin(Stdio::piped())
+        .stdout(fs::File::open(&path).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = spooler.stdin.take().unwrap();
+    for _ in 0..256 {
+        input.write_all(&[b'x'; 8192]).unwrap();
+    }
+    drop(input);
+    assert!(!spooler.wait().unwrap().success());
+    assert_eq!(fs::read(path).unwrap(), b"prefix");
+}
+
+/// Let both the shell and the spooler finish before starting the monitor.
+/// The final report must retain the limit warning even on a clean exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_job_that_fills_its_capture_warns_and_keeps_the_prefix() {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+    for spooled in [true, false] {
+        let mut fixture = Fixture::new();
+        fixture.context.limits.max_artifact_bytes = 128;
+        fixture.context.limits.max_inline_bytes = 128;
+        let jobs = TestJobs::once_printed(&mut fixture, Duration::from_millis(10), "start");
+        let gate = fifo(&fixture);
+        let command = "printf start; read line < gate; printf '%0256d' 0";
+        let result = fixture
+            .call("bash", json!({"command": command}))
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content["status"], "detached");
+        let job = jobs.take();
+        let pid = job.identity().pid;
+        let path = fixture.root.path().join("fast.out");
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::task::spawn_blocking(move || fs::write(gate, "go\n"))
+                .await
+                .unwrap()
+                .unwrap();
+            let shell = Pid::from_raw(pid as i32).unwrap();
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            while waitid(WaitId::Pid(shell), options).unwrap().is_none()
+                || spooled && !quip_tools::Spool::open(&path).unwrap().complete().unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let end = if spooled {
+            let job = job.spool(&path).map_err(|(_, error)| error).unwrap();
+            ready.await.unwrap();
+            job.finish(Cancellation::new(), Cancellation::new()).await
+        } else {
+            ready.await.unwrap();
+            job.finish(Cancellation::new(), Cancellation::new()).await
+        }
+        .unwrap();
+        assert_reaped(pid);
+        assert_eq!(end.exit_code, Some(0));
+        assert!(!end.killed && !end.timed_out);
+        let prefix = format!("start{}", "0".repeat(123));
+        assert_eq!(end.tail, prefix);
+        assert_eq!(
+            fixture.artifacts.bytes(end.output.as_ref().unwrap()),
+            prefix.as_bytes()
+        );
+        assert_eq!(
+            end.notes
+                .iter()
+                .filter(|note| note.contains("capture limit"))
+                .count(),
+            1,
+            "{:?}",
+            end.notes
+        );
+    }
+}
+
 fn fifo(fixture: &Fixture) -> std::path::PathBuf {
     let path = fixture.root.path().join("gate");
     let status = std::process::Command::new("mkfifo")

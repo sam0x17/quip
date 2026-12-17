@@ -360,6 +360,76 @@ impl KnownSecrets {
         self.redact_known(text)
     }
 
+    /// Redact a bounded excerpt of tool output. When either edge was cut,
+    /// also hide fragments of known credentials there. Match on the raw
+    /// text, before escaping it for a structured tool result.
+    pub fn redact_excerpt<'a>(
+        &self,
+        text: &'a str,
+        cut_start: bool,
+        cut_end: bool,
+    ) -> Cow<'a, str> {
+        let redacted = self.redact_values(text);
+        if self.values.is_empty()
+            || !(cut_start || cut_end)
+            || redacted.chars().take(MIN_CUT_CHARS).count() < MIN_CUT_CHARS
+        {
+            return redacted;
+        }
+        // A cut inside a multibyte character leaves a trailing replacement
+        // character in a lossy preview. Match up to the last intact byte.
+        let intact = if cut_end {
+            redacted.trim_end_matches(char::REPLACEMENT_CHARACTER)
+        } else {
+            &redacted
+        };
+        let mut left = 0;
+        let mut right = redacted.len();
+        for value in &self.values {
+            if cut_start && cut_end && !intact.is_empty() && value.contains(intact) {
+                return Cow::Borrowed(REDACTED);
+            }
+            if cut_start {
+                // A proper suffix of a credential at the beginning.
+                for (offset, _) in value.char_indices().rev().skip(MIN_CUT_CHARS - 1) {
+                    let fragment = &value[offset..];
+                    if offset == 0 || fragment.len() > redacted.len() {
+                        break;
+                    }
+                    if fragment.len() > left && redacted.starts_with(fragment) {
+                        left = fragment.len();
+                    }
+                }
+            }
+            if cut_end {
+                // A proper prefix of a credential at the end.
+                for (end, _) in value.char_indices().skip(MIN_CUT_CHARS) {
+                    if end > intact.len() {
+                        break;
+                    }
+                    if intact.len() - end < right && intact.ends_with(&value[..end]) {
+                        right = intact.len() - end;
+                    }
+                }
+            }
+        }
+        if left >= right {
+            return Cow::Borrowed(REDACTED);
+        }
+        if left == 0 && right == redacted.len() {
+            return redacted;
+        }
+        let mut out = String::new();
+        if left != 0 {
+            out.push_str(REDACTED);
+        }
+        out.push_str(&redacted[left..right]);
+        if right < redacted.len() {
+            out.push_str(REDACTED);
+        }
+        Cow::Owned(out)
+    }
+
     fn redact_known<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let Some(matcher) = &self.matcher else {
             return Cow::Borrowed(text);
@@ -528,6 +598,27 @@ mod tests {
         for text in ["sk-short", "ghp_short", "AKIA1234", "eyJabc.def.ghi"] {
             assert_eq!(secrets.redact(text), text);
         }
+    }
+
+    #[test]
+    fn output_excerpts_hide_known_values_and_both_cut_edges() {
+        let secrets = KnownSecrets::from_vars([("API_TOKEN", "café-long-秘密1234")]);
+        let text = "秘密1234 ok café-long-秘密1234 café";
+        assert_eq!(
+            secrets.redact_excerpt(text, true, true),
+            "<redacted> ok <redacted:API_TOKEN> <redacted>"
+        );
+        assert_eq!(
+            secrets.redact_excerpt(text, false, false),
+            "秘密1234 ok <redacted:API_TOKEN> café"
+        );
+        assert_eq!(secrets.redact_excerpt("long-秘密", true, true), REDACTED);
+        assert_eq!(secrets.redact_excerpt("123", true, true), "123");
+        assert_eq!(secrets.redact_excerpt("café", false, true), REDACTED);
+        assert_eq!(secrets.redact_excerpt("1234", true, false), REDACTED);
+        let cut = String::from_utf8_lossy(b"ok caf\xc3\xa9-long-\xe7");
+        assert_eq!(secrets.redact_excerpt(&cut, false, true), "ok <redacted>");
+        assert_eq!(secrets.redact_excerpt(&cut, false, false), cut);
     }
 
     #[test]
