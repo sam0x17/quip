@@ -155,7 +155,7 @@ impl<O: Oracle + Send> RecallSession<O> {
         } else {
             &self.spec
         };
-        let check = || self.oracle.check_gpu_choice();
+        let check = || std::future::ready(self.oracle.check_gpu_choice());
         let calibration = match (mode, self.calibration) {
             (RecallMode::Benchmark, Some(calibration)) => calibration,
             _ => {

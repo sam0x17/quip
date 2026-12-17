@@ -3,6 +3,7 @@
 //! Only a separate replay of the measured allocation can produce a selection.
 //! Run on a blocking thread in the isolated installation, before either load.
 pub(in crate::engine) mod guarded;
+pub(in crate::engine) mod survey;
 
 use super::*;
 use crate::{

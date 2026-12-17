@@ -2915,6 +2915,50 @@ mod fixed_slots {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[tokio::test]
+    async fn calibration_memory_tracks_each_unexpected_worker_until_exit() {
+        use std::{os::unix::fs::symlink, process::Stdio};
+        for count in 1..=2 {
+            let mut harness = loaded().await;
+            let mut children = Vec::new();
+            harness.gate.loader.router_pid = std::process::id();
+            for _ in 0..count {
+                let child = tokio::process::Command::new("/bin/cat")
+                    .env_clear()
+                    .process_group(0)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let pid = child.id().unwrap();
+                harness.fake.with(|state| {
+                    let root = &state.proc.as_ref().unwrap().root;
+                    symlink(format!("/proc/{pid}"), root.join(pid.to_string())).unwrap();
+                });
+                children.push(child);
+            }
+            let gate = Arc::new(harness.gate);
+            let _pool = FixedPool::new(&gate).unwrap();
+            let worker = gate.loader.state.lock().await.worker.unwrap();
+            assert!(gate.slots.workers_gone());
+            assert!(
+                gate.loader
+                    .probe_memory(worker, &gate.slots)
+                    .await
+                    .is_none()
+            );
+            gate.slots.close();
+            while let Some(mut child) = children.pop() {
+                assert!(!gate.slots.workers_gone());
+                drop(child.stdin.take());
+                assert!(child.wait().await.unwrap().success());
+            }
+            assert!(gate.slots.workers_gone());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
     async fn later_worker_checks_track_a_replacement_outside_the_router_group() {
         use std::{os::unix::fs::symlink, process::Stdio};
 

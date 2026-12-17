@@ -1,5 +1,6 @@
 //! Sparse verified files, synthetic host and memory measurements. No model load.
 mod guarded;
+mod survey;
 
 use super::{super::paired::Study, *};
 use crate::capacity::{
@@ -36,7 +37,11 @@ struct ReadPause {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
-struct Reader(Mutex<FakeGpus>, Mutex<Option<ReadPause>>);
+struct Reader(
+    Mutex<FakeGpus>,
+    Mutex<Option<ReadPause>>,
+    Mutex<Option<ReadPause>>,
+);
 
 impl GpuInventory for Reader {
     fn devices(&self) -> io::Result<Vec<GpuDevice>> {
@@ -57,6 +62,11 @@ impl GpuInventory for Reader {
         self.0.lock().unwrap().usage()
     }
     fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+        let pause = self.2.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.blocking_recv();
+        }
         self.0.lock().unwrap().compute_apps()
     }
 }
@@ -68,7 +78,11 @@ fn setup(root: &Path, choice: GpuChoice) -> (ManagedLlamaPlan, SettingsStore, Ar
         unreachable!()
     };
     linux.cpu = Some("fixture cpu".into());
-    let reader = Arc::new(Reader(Mutex::new(inventory()), Mutex::new(None)));
+    let reader = Arc::new(Reader(
+        Mutex::new(inventory()),
+        Mutex::new(None),
+        Mutex::new(None),
+    ));
     plan.settings.capacity.gpus = choice.clone();
     let store = SettingsStore::open(&plan.config_dir).unwrap();
     plan.settings = store.initialize(plan.settings).unwrap().settings;

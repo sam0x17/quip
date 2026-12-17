@@ -40,11 +40,18 @@ impl Binding {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+type SurveyReview = Box<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
 /// A clean idle unload may be followed by another worker in this router.
 /// An uncertain dispatch needs replacement of the entire router, since an
 /// outstanding HTTP request could otherwise reach a later worker.
 #[derive(Default)]
 pub(super) struct Bindings {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    survey: OnceLock<SurveyReview>,
     current: Mutex<Option<Arc<Binding>>>,
     // Idle unload discards the ledger. Keep the worker exit checks
     // independent of both the ledger and the router's process group.
@@ -470,6 +477,14 @@ impl FixedSlots {
         };
         let active = self.active().await?;
         if active & (1 << slot) != 0 {
+            return Err(LlamaError::Busy);
+        }
+        // A slow slot check can outlive a physical allocation decision.
+        // The normal synchronous guard still runs before the send marker.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(review) = self.gate.slots.survey.get()
+            && !review().await
+        {
             return Err(LlamaError::Busy);
         }
         if active == 0 && self.binding.identity.count == 2 {

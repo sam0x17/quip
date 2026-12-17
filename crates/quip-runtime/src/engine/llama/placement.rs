@@ -671,11 +671,43 @@ pub(super) struct Worker {
     start: u64,
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::engine) struct WorkerExit(std::os::fd::OwnedFd);
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl WorkerExit {
+    pub(in crate::engine) async fn wait(&self) {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        // No blocking waits or detached tasks. An error or hangup
+        // fences the experiment just like a readable exit descriptor.
+        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        while matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 impl Worker {
     // A new start time proves that the old worker has gone. Missing or
     // unreadable metadata on its own cannot confirm exit.
     pub(super) fn replaced(self, proc_root: &Path) -> bool {
         find_start(proc_root, self.pid).is_some_and(|start| start != self.start)
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn exit_signal(self) -> io::Result<WorkerExit> {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let pid = i32::try_from(self.pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| io::Error::other("Invalid calibration worker."))?;
+        let fd = pidfd_open(pid, PidfdFlags::empty())?;
+        // Opening first closes the PID reuse race. Readiness includes
+        // workers that have exited but are still waiting to be reaped.
+        if find_start(Path::new("/proc"), self.pid) != Some(self.start) {
+            return Err(io::Error::other("The calibration worker changed."));
+        }
+        Ok(WorkerExit(fd))
     }
 
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

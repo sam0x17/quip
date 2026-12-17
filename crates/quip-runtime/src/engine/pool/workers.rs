@@ -762,3 +762,63 @@ impl Workers {
         Ok(())
     }
 }
+
+// A single, nonrenewable reservation for the private calibration. Use
+// the checked worker's real ledger. Neither a Candidate nor a queue that
+// can accept further assignments is returned to the caller.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Worker {
+    pub(in crate::engine) fn reserve_probe(
+        self,
+        card: crate::engine::llama::ProbeCard<'_>,
+    ) -> Result<(SessionId, Reservation, impl Send + use<>), Refusal> {
+        let uuid = card.uuid();
+        let changed = Arc::new(Notify::new());
+        {
+            let mut state = self.ledger.lock();
+            if self.devices != [uuid]
+                || uuid.is_empty()
+                || state.next != 0
+                || !matches!(&state.plan, Plan::Llama {
+                    devices, sequences: 1, layout: Layout::Fixed, host_cache: false
+                } if devices == &[ROOT_WINDOW])
+                || !state.accepting
+                || state.group.is_some()
+                || !state.waiting.is_empty()
+                || !state.rows.is_empty()
+            {
+                return Err(Refusal::InvalidPlan);
+            }
+            state.group = Some(Arc::downgrade(&changed));
+        }
+        let queue = Workers {
+            changed: changed.clone(),
+            queue: Mutex::new(Queue {
+                domains: vec![Domain {
+                    worker: self,
+                    role: Role::Main,
+                    preference: 0,
+                }],
+                waiters: Arc::new(Mutex::new(Waiters {
+                    changed: Some(changed),
+                    ..Waiters::default()
+                })),
+                ..Queue::default()
+            }),
+            child_window: 0,
+        };
+        let session = SessionId::new();
+        let ticket = queue.enqueue(
+            Request {
+                session,
+                root: session,
+                copy: 0,
+                tokens: ROOT_WINDOW,
+                exclusive: true,
+            },
+            ROOT_WINDOW,
+        )?;
+        let (_, reservation) = queue.try_grant(&ticket)?.ok_or(Refusal::Draining)?;
+        Ok((session, reservation, queue))
+    }
+}

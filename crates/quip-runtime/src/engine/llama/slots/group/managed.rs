@@ -1,5 +1,7 @@
 //! One owner per independent router. No process handle passes through
 //! the request queue. Abandoning a request cannot abort replacement.
+pub(in crate::engine) mod survey;
+
 use super::{lease::LaunchFailure, *};
 use crate::{
     capacity::elastic::{KvCache, ROOT_WINDOW, Role},

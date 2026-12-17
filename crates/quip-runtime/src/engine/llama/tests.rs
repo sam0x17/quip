@@ -1273,8 +1273,19 @@ pub(crate) mod linux {
                     .unwrap();
                 writeln!(f, "{no_store} {skip_cache}").unwrap();
             };
+            let stall = |flag: &str| {
+                if Path::new(flag).exists() {
+                    fs::remove_file(flag).unwrap();
+                    fs::write("pause-stream", []).unwrap();
+                    let until = std::time::Instant::now() + Duration::from_secs(30);
+                    while Path::new("pause-stream").exists() && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
             if method == "POST" && path == "/v1/chat/completions/input_tokens" {
                 record("counts");
+                stall("stall-count");
             }
             if authorized && method == "GET" && path == "/models/sse" {
                 write!(
@@ -1345,7 +1356,7 @@ pub(crate) mod linux {
                     let words = |v: &serde_json::Value| {
                         v.as_str().map_or(0, |text| text.split_whitespace().count())
                     };
-                    let tokens: usize = request["messages"]
+                    let mut tokens: usize = request["messages"]
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -1357,6 +1368,10 @@ pub(crate) mod linux {
                             }
                         })
                         .sum();
+                    // Use the recall stream's own accounting for the survey.
+                    if Path::new("recall-count").exists() {
+                        tokens = super::super::fake_router::prompt_tokens(&request) as usize;
+                    }
                     (
                         "200 OK",
                         serde_json::json!({"object":"response.input_tokens","input_tokens":tokens})
@@ -1383,16 +1398,33 @@ pub(crate) mod linux {
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         reply.len()
                     );
-                    if Path::new("pause-stream").exists() {
+                    let pause_here = fs::read_to_string("pause-at").is_ok_and(|index| {
+                        index
+                            == fs::read_to_string("sends")
+                                .unwrap()
+                                .lines()
+                                .count()
+                                .to_string()
+                    });
+                    if pause_here || Path::new("pause-stream").exists() {
                         let (first, rest) = reply.split_once("\n\n").unwrap();
-                        let _ = write!(incoming, "{first}\n\n");
+                        if write!(incoming, "{first}\n\n").is_err() {
+                            continue;
+                        }
+                        if pause_here {
+                            // The test cannot release this reply before the
+                            // first frame has been written successfully.
+                            fs::write("pause-stream", []).unwrap();
+                        }
                         let until = std::time::Instant::now() + Duration::from_secs(30);
                         while Path::new("pause-stream").exists()
                             && std::time::Instant::now() < until
                         {
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        let _ = incoming.write_all(rest.as_bytes());
+                        if !Path::new("truncate-stream").exists() {
+                            let _ = incoming.write_all(rest.as_bytes());
+                        }
                     } else {
                         let _ = incoming.write_all(reply.as_bytes());
                     }
@@ -1464,6 +1496,9 @@ pub(crate) mod linux {
             } else if let Some(window) = slot
                 && path == format!("/slots?model={resident}&autoload=false")
             {
+                if Path::new("counts").exists() && !Path::new("sends").exists() {
+                    stall("stall-slot");
+                }
                 (
                     "200 OK",
                     serde_json::json!([{"id":0, "is_processing":false,"n_ctx":window}]).to_string(),

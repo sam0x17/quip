@@ -24,7 +24,10 @@ pub(super) use slots::group::{DispatchError, Group, Handoff, Registration};
 pub(super) use slots::group::{
     cards::Cards,
     lease::{GroupLease, LaunchFailure},
-    managed::{Managed as ManagedWorkers, Selection as WorkerSelection},
+    managed::{
+        Managed as ManagedWorkers, Selection as WorkerSelection,
+        survey::{Instrument, ProbeCard},
+    },
 };
 mod load;
 mod placement;

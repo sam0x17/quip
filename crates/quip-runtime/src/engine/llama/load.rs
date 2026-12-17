@@ -1566,3 +1566,41 @@ pub(super) enum LoadRequest {
     /// The router was briefly unreachable; read the state again.
     Retry,
 }
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Loader {
+    // The report describes one allocation on CUDA0 in this worker's
+    // restricted view. It is not an estimate of peak process memory.
+    pub(super) async fn probe_memory(
+        &self,
+        worker: Worker,
+        slots: &super::slots::Bindings,
+    ) -> Option<crate::capacity::ProbeDeviceMemory> {
+        let placement = self.placement()?;
+        let scan = slots.discovery()?;
+        if placement.discover(self.router_pid, Some(scan)).await != Some(worker) {
+            return None;
+        }
+        let report = placement.current_report().await?;
+        if !report.matches_pool(&self.pool.as_ref()?.context_bytes) {
+            return None;
+        }
+        let row = report.devices.first()?;
+        let state = self.gpu_state().await?;
+        let [gpu] = state.devices.as_slice() else {
+            return None;
+        };
+        if gpu.unlisted || !gpu.foreign.is_empty() || self.independent_gpu.get() != Some(&gpu.uuid)
+        {
+            return None;
+        }
+        Some(crate::capacity::ProbeDeviceMemory {
+            cuda_index: 0,
+            model: Some(row.model),
+            context: row.context,
+            compute: row.compute,
+            worker_mib: gpu.worker_mib(worker.pid),
+            free_mib: Some(gpu.free_mib),
+        })
+    }
+}

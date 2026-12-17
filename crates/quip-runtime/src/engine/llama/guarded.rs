@@ -5,6 +5,16 @@ use super::*;
 pub(in crate::engine) enum RouterKind {
     Installed,
     Fixture,
+    StallCount,
+    StallSlot,
+    FailSecond {
+        routers: Arc<std::sync::Mutex<Vec<u32>>>,
+        delayed: usize,
+        child: u32,
+    },
+    SurveyFixture {
+        pause_at: Option<usize>,
+    },
     FailAfterStart(Arc<std::sync::Mutex<Vec<u32>>>),
 }
 
@@ -58,19 +68,53 @@ impl GroupLease {
         });
         let engine = self.launch(config, devices).await?;
         // Even an error after starting must go back through the owner.
+        if let RouterKind::FailSecond {
+            routers,
+            delayed,
+            child,
+        } = kind
+        {
+            let mut recorded = routers.lock().unwrap();
+            if recorded.len() == *delayed {
+                engine
+                    .gate
+                    .slots
+                    .discovery()
+                    .unwrap()
+                    .remember(placement::Worker::observed_child(*child));
+            }
+            recorded.push(engine.pid());
+            if recorded.len() == 2 {
+                return Err(LaunchFailure::started(LlamaError::GpuUnavailable, engine));
+            }
+        }
         if let RouterKind::FailAfterStart(pids) = kind {
             pids.lock().unwrap().push(engine.pid());
             return Err(LaunchFailure::started(LlamaError::GpuUnavailable, engine));
         }
-        if let Err(error) = fixture_files(&work) {
+        if let Err(error) = fixture_files(&work, kind, id) {
             return Err(LaunchFailure::started(error.into(), engine));
         }
         Ok(engine)
     }
 }
 
-fn fixture_files(work: &Path) -> io::Result<()> {
+fn fixture_files(work: &Path, kind: &RouterKind, card: &str) -> io::Result<()> {
     use crate::capacity::elastic::ROOT_WINDOW;
+    if matches!(kind, RouterKind::StallCount) {
+        fs::write(work.join("stall-count"), [])?;
+    }
+    if matches!(kind, RouterKind::StallSlot) {
+        fs::write(work.join("stall-slot"), [])?;
+        fs::write(work.join("recall-count"), [])?;
+    }
+    if let RouterKind::SurveyFixture { pause_at } = kind {
+        fs::write(work.join("recall-count"), [])?;
+        if let Some(index) = pause_at {
+            fs::write(work.join("card"), card)?;
+            fs::write(work.join("pause-at"), index.to_string())?;
+        }
+    }
     let mut memory = fake_router::full_offload_memory();
     memory["n_ctx"] = serde_json::json!(ROOT_WINDOW);
     memory["devices"][0]["context"] = serde_json::json!(3_421_601_792_u64);

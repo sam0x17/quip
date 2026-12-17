@@ -199,7 +199,7 @@ async fn stale_grants_are_rejected_before_dispatch_and_the_whole_pair_is_fenced(
     }
 }
 
-fn generations(directory: &Path) -> Vec<PathBuf> {
+pub(super) fn generations(directory: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(directory)
         .unwrap()
         .map(|e| e.unwrap().path())
