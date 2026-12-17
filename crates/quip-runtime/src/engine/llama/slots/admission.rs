@@ -88,6 +88,13 @@ fn expired() -> ModelError {
 }
 
 impl FixedPool {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn check_listener(&self) {
+        if self.0.loader.independent_gpu.get().is_some() && !(self.0.owned)() {
+            self.0.slots.failed_check();
+        }
+    }
+
     pub(in crate::engine) fn route(
         &self,
         provider: OpenAiProvider,
@@ -175,7 +182,16 @@ impl InferenceGate for Route {
             tokio::select! {
                 biased;
                 () = self.worker.0.slots.closing.cancelled() => Err("the llama.cpp slot pool closed".into()),
-                result = self.admit() => result,
+                result = self.admit() => {
+                    // The listener may vanish before the supervisor observes
+                    // process exit. Fence an independent member before exposing
+                    // its failure to an unsent caller.
+                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                    if result.is_err() {
+                        self.worker.check_listener();
+                    }
+                    result
+                },
             }
         })
     }
@@ -324,7 +340,12 @@ impl PoolAdmission for Route {
         dispatch.pending = Some(
             prepared
                 .with_worker_check(async move {
-                    worker.check(slot).await.map_err(|err| match err {
+                    let check = worker.check(slot).await;
+                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                    if check.is_err() {
+                        FixedPool(worker.gate.clone()).check_listener();
+                    }
+                    check.map_err(|err| match err {
                         super::LlamaError::Admission(reason) => {
                             ModelError::new(ErrorKind::Backend, reason)
                         }

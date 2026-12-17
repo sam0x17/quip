@@ -71,6 +71,9 @@ enum Stored {
     Newer,
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) type Writers = std::sync::Arc<tokio::sync::Mutex<std::fs::File>>;
+
 /// The last full load of one preset and context on each GPU of the launch,
 /// read once when the engine starts and replaced after each full load.
 pub(super) struct ExpectedVram {
@@ -79,6 +82,8 @@ pub(super) struct ExpectedVram {
     keys: Vec<String>,
     context_tokens: u32,
     last: Mutex<Option<Vec<FullLoad>>>,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    writers: std::sync::OnceLock<std::sync::Weak<tokio::sync::Mutex<std::fs::File>>>,
 }
 
 impl ExpectedVram {
@@ -95,7 +100,16 @@ impl ExpectedVram {
             keys,
             context_tokens,
             last: Mutex::new(last),
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            writers: Default::default(),
         }
+    }
+
+    // Keep a lease only during the write. Retained references to an old
+    // endpoint must neither hold a generation open nor write after it ends.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn share_writes(&self, writers: &Writers) {
+        assert!(self.writers.set(std::sync::Arc::downgrade(writers)).is_ok());
     }
 
     /// The last full load on each GPU, in CUDA order.
@@ -133,7 +147,22 @@ impl ExpectedVram {
             records
         };
         let directory = self.directory.clone();
-        let written = tokio::task::spawn_blocking(move || write(&directory, records)).await;
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let writers = match self.writers.get() {
+            Some(group) => match group.upgrade() {
+                Some(lock) => Some(lock),
+                None => return,
+            },
+            None => None,
+        };
+        let written = tokio::task::spawn_blocking(move || {
+            // The caller can be cancelled during a cold load. The writer
+            // owns the shared lock through the whole read and replacement.
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            let _writer = writers.as_ref().map(|lock| lock.blocking_lock());
+            write(&directory, records)
+        })
+        .await;
         if let Ok(Err(error)) | Err(error) = written.map_err(|error| error.to_string()) {
             eprintln!("quip: could not record the llama.cpp worker's GPU memory: {error}");
         }

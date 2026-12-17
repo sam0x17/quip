@@ -671,6 +671,22 @@ pub(super) struct Worker {
     start: u64,
 }
 
+impl Worker {
+    // A new start time proves that the old worker has gone. Missing or
+    // unreadable metadata on its own cannot confirm exit.
+    pub(super) fn replaced(self, proc_root: &Path) -> bool {
+        find_start(proc_root, self.pid).is_some_and(|start| start != self.start)
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn observed_child(pid: u32) -> Self {
+        Self {
+            pid,
+            start: find_start(Path::new("/proc"), pid).unwrap(),
+        }
+    }
+}
+
 /// The router's only child process, from `/proc/<pid>/stat`. The production
 /// router starts no measure or download children, so any other count leaves
 /// the worker unknown.

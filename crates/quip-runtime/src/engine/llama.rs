@@ -726,7 +726,13 @@ impl InferenceGate for LlamaGate {
         if !self.accepting.load(Ordering::Acquire) || !(self.owned)() {
             return Err("the managed llama.cpp listener is unavailable".into());
         }
-        Ok(Box::new((guard, self.activity.lease())))
+        let lease = self.activity.lease();
+        // Ownership checks may block. If closure crossed the check,
+        // discard this lease before returning it to the caller.
+        if !self.accepting.load(Ordering::Acquire) {
+            return Err("llama.cpp is stopping".into());
+        }
+        Ok(Box::new((guard, lease)))
     }
 
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
@@ -880,7 +886,7 @@ impl LlamaEngine {
         others: Vec<LlamaConfig>,
         stores: BTreeMap<String, super::weight_removal::Serving>,
         worker: LinuxLayout,
-        lease: Option<Launch>,
+        lease: Option<(Launch, &mut Option<Box<Self>>)>,
     ) -> Result<Self, LlamaError> {
         if stores.len() != 1 + others.len()
             || std::iter::once(&config)
@@ -896,6 +902,9 @@ impl LlamaEngine {
             .chain(&others)
             .map(|worker| worker.host_floor(device.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
+        // A shared lease permits further launches. A failed startup must
+        // return its entire process handle to that lease's owner.
+        let (launch, failed) = lease.unzip();
         let Prepared {
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             primary_digest,
@@ -908,7 +917,7 @@ impl LlamaEngine {
             pool,
             others: prepared,
             ..
-        } = match lease {
+        } = match launch {
             Some(Launch::Probe(_)) => return Err(LlamaError::Invalid("invalid router lease")),
             Some(launch) => config.prepare_models(device.as_ref(), launch, &others, worker)?,
             None => {
@@ -1022,7 +1031,11 @@ impl LlamaEngine {
             .await
             .unwrap_or(Err(LlamaError::StartupTimeout));
         if let Err(error) = ready {
-            engine.terminate(true).await?;
+            if let Some(failed) = failed {
+                *failed = Some(Box::new(engine));
+            } else {
+                engine.terminate(true).await?;
+            }
             return Err(error);
         }
         for (router, gate, reports) in workers {
@@ -1081,15 +1094,16 @@ impl LlamaEngine {
         }
     }
 
-    // Call only after reaping our own router. Its workers inherit the
-    // process group. A missing listener alone cannot settle a cancelled
-    // stream, and an inconclusive group check must keep the old charge.
+    // Call only after reaping our own router. Check every observed slot
+    // worker separately in case it left the inherited process group.
+    // Inconclusive checks keep the old charge for the next poll.
     fn reaped(&self) {
         self.close_gates();
         if let Ok(raw) = i32::try_from(self.gate.pid)
             && raw > 1
             && let Some(pid) = Pid::from_raw(raw)
             && rustix::process::test_kill_process_group(pid) == Err(rustix::io::Errno::SRCH)
+            && self.gates.values().all(|gate| gate.slots.workers_gone())
         {
             for gate in self.gates.values() {
                 gate.slots.confirm_exit();

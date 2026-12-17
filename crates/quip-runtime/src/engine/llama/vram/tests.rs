@@ -434,3 +434,59 @@ fn the_digest_separates_its_parts() {
     assert_ne!(digest(&["ab", "c"]), digest(&["a", "bc"]));
     assert_eq!(digest(&["ab", "c"]), digest(&["ab", "c"]));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn cancelling_simultaneous_writers_keeps_both_records_and_the_lease_until_commit() {
+    use crate::engine::llama::{LlamaError, engine_lease};
+    use std::{sync::Arc, time::Duration};
+    use tokio::time::timeout;
+
+    let root = private_temp();
+    let lock = engine_lease(root.path()).unwrap();
+    let writers = Arc::new(tokio::sync::Mutex::new(lock));
+    let held = writers.lock().await;
+    let a = ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 1);
+    let b = ExpectedVram::open(root.path(), "preset-b".into(), CONTEXT, 1);
+    let stale = ExpectedVram::open(root.path(), "expired".into(), CONTEXT, 1);
+    for expected in [&a, &b, &stale] {
+        expected.share_writes(&writers);
+    }
+    let other = FullLoad {
+        free_after_mib: 2000,
+        ..LOAD
+    };
+    {
+        let mut one = Box::pin(a.record(vec![LOAD]));
+        let mut two = Box::pin(b.record(vec![other]));
+        tokio::select! {biased;
+            () = &mut one => panic!("writer escaped the lock"),
+            () = &mut two => panic!("writer escaped the lock"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(Arc::strong_count(&writers), 3);
+    }
+    assert_eq!(Arc::strong_count(&writers), 3);
+    assert!(matches!(
+        engine_lease(root.path()),
+        Err(LlamaError::PreviousEngineAlive)
+    ));
+    drop(held);
+    drop(writers);
+    let _next = timeout(Duration::from_secs(5), async {
+        loop {
+            match engine_lease(root.path()) {
+                Ok(lock) => break lock,
+                Err(LlamaError::PreviousEngineAlive) => tokio::task::yield_now().await,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stale.record(vec![LOAD]).await;
+    let last = |id: &str| ExpectedVram::open(root.path(), id.into(), CONTEXT, 1).last();
+    assert_eq!(last(PRESET), Some(vec![LOAD]));
+    assert_eq!(last("preset-b"), Some(vec![other]));
+    assert_eq!(last("expired"), None);
+}

@@ -2,6 +2,19 @@
 
 The RTX 4090 profile is available through `quip setup --linux-candidate`. On December 9, 2026, both Q3_K_M variants were qualified on the RTX 4090 up to a 184,320-token context, with every layer resident on the GPU. Agent, vision, reasoning, long-context and idle-release checks passed at that context. Q4_K_M would not fit on the GPU. Quip now asks llama.cpp for every layer on the GPU with its fit logic off, so a model and context that do not fit fail to load instead of moving tensors to the CPU, and it checks placement after each load ([GPU placement](#gpu-placement)). The runtime catalog entry stays unqualified until the shipped context is decided. The [RTX 4090 qualification](#rtx-4090-qualification) section gives the results.
 
+For a single 24 GiB RTX 4090, the repeatable limit with the ordinary
+Q3_K_M profile was **180,224 tokens (176K)**. The later [managed
+check](#gpu-switching-and-recovery) at 184,320 missed the memory reserve.
+Each card tested separately at 176K kept about 1.2 GiB free. The
+[earlier measurement](#rtx-4090-qualification) at 131,072 tokens (128K)
+left 2,522 MiB free. Quip targets 128K per independent worker to allow
+for variations in memory use. The ordinary build still runs one slot.
+
+The separate [1M profile](progress.md#on-demand-context-checks)
+uses a quantized cache, the CPU image projector and at least 70 GiB
+of available host memory on a single card. On a cold chat with
+1,015,379 input tokens, the first output took 16 minutes 26 seconds.
+
 Use **llama.cpp as the first qualification candidate** on the shared RTX 4090 host. It has dedicated support for the exact Qwen4 architecture, matching-source GGUF families for both configured variants, and lazy loading of the large PLE embedding table. vLLM remains a possible alternative, but its current official NVIDIA recipe does not establish a 24 GiB configuration. This is a candidate choice, not release-backend selection.
 
 The machine was busy during the read-only probe: 11,294 MiB of 24,564 MiB VRAM used, 58% GPU utilization, and 24,424,252 KiB available system RAM. Those are observations, not reservations or permission to start another GPU workload. Connection details remain in ignored local configuration.

@@ -3,6 +3,7 @@
 pub(in crate::engine) mod lease;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::engine) mod managed;
+pub(in crate::engine) mod priority;
 
 use super::{FixedPool, FixedSlots};
 use crate::{
@@ -82,6 +83,8 @@ impl Endpoint {
         })
     }
 }
+
+type Assignment = (usize, OpenAiProvider, Arc<dyn InferenceGate>);
 
 pub(in crate::engine) struct Group {
     slots: Workers,
@@ -243,12 +246,21 @@ impl Group {
         &self,
         request: Request,
         window: u64,
-    ) -> Result<(usize, OpenAiProvider, Arc<dyn InferenceGate>), String> {
+    ) -> Result<Assignment, String> {
         let (index, grant) = self
             .slots
             .acquire_window(request, window)
             .await
             .map_err(|err| format!("Worker admission failed ({err:?})."))?;
+        self.assignment(index, grant, request.session)
+    }
+
+    fn assignment(
+        &self,
+        index: usize,
+        grant: crate::engine::pool::Reservation,
+        session: quip_types::SessionId,
+    ) -> Result<Assignment, String> {
         let endpoints = self.endpoints.lock().expect("worker group");
         let endpoint = endpoints[index]
             .as_ref()
@@ -256,7 +268,7 @@ impl Group {
         let (provider, gate) = endpoint.pool.assigned_route(
             endpoint.provider.clone(),
             endpoint.residency.clone(),
-            request.session,
+            session,
             endpoint.pool.0.loader.router.model_id.clone(),
             Some(grant),
         );

@@ -46,6 +46,9 @@ impl Binding {
 #[derive(Default)]
 pub(super) struct Bindings {
     current: Mutex<Option<Arc<Binding>>>,
+    // Idle unload discards the ledger. Keep the worker exit checks
+    // independent of both the ledger and the router's process group.
+    workers: Mutex<Vec<Worker>>,
     refresh: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     closing: Cancellation,
@@ -58,6 +61,41 @@ pub(super) struct Bindings {
 }
 
 impl Bindings {
+    fn absent(worker: Worker) -> bool {
+        use rustix::process::{Pid, test_kill_process};
+
+        // Probe without signalling. Reparenting leaves the start time
+        // unchanged, so a surviving worker still prevents replacement.
+        i32::try_from(worker.pid)
+            .ok()
+            .filter(|&raw| raw > 1)
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| {
+                test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                    || worker.replaced(std::path::Path::new("/proc"))
+            })
+    }
+
+    pub(super) fn remember_worker(&self, worker: Worker) {
+        let mut workers = self.workers.lock().expect("worker exit checks");
+        if !workers.contains(&worker) {
+            workers.retain(|&old| !Self::absent(old));
+            workers.push(worker);
+        }
+    }
+
+    pub(super) fn workers_gone(&self) -> bool {
+        let mut workers = self.workers.lock().expect("worker exit checks");
+        workers.retain(|&worker| !Self::absent(worker));
+        workers.is_empty()
+    }
+
+    async fn checked_worker(&self, gate: &LlamaGate) -> Result<Identity, LlamaError> {
+        let identity = gate.loader.fixed_worker().await?;
+        self.remember_worker(identity.worker);
+        Ok(identity)
+    }
+
     fn current(&self) -> std::sync::MutexGuard<'_, Option<Arc<Binding>>> {
         self.current.lock().expect("fixed worker mutex")
     }
@@ -91,10 +129,13 @@ impl Bindings {
     /// A dispatch may have reloaded a model on the same router. Close
     /// the old ledger before any more callers enter its queue.
     pub(super) async fn after_load(&self, gate: &LlamaGate) {
-        let Some(previous) = self.current().clone() else {
+        let previous = self.current().clone();
+        // The supervised first load can be withdrawn before slot binding.
+        if previous.is_none() && !self.recoverable() {
             return;
-        };
-        if let Ok(Ok(identity)) = timeout(CONTROL_TIMEOUT, gate.loader.fixed_worker()).await
+        }
+        if let Ok(Ok(identity)) = timeout(CONTROL_TIMEOUT, self.checked_worker(gate)).await
+            && let Some(previous) = previous
             && identity != previous.identity
         {
             previous.ledger.close();
@@ -463,7 +504,7 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError>
         if router.state().await? != ModelState::Loaded {
             return Err(LlamaError::InvalidStatus);
         }
-        let identity = gate.loader.fixed_worker().await?;
+        let identity = gate.slots.checked_worker(gate).await?;
         let id = &router.model_id;
         // The slot list and request gauges are separate reads. A
         // sibling can start or finish between them. Only that mismatch
@@ -489,7 +530,7 @@ async fn observe(gate: &LlamaGate) -> Result<(Identity, SlotStatus), LlamaError>
             }
             check()?;
             if router.state().await? != ModelState::Loaded
-                || gate.loader.fixed_worker().await? != identity
+                || gate.slots.checked_worker(gate).await? != identity
             {
                 return Err(LlamaError::InvalidStatus);
             }

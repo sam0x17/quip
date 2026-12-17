@@ -479,6 +479,13 @@ pub(super) struct Loader {
 }
 
 impl Loader {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn share_writes(&self, writers: &super::vram::Writers) {
+        if let Some(gpu) = &self.offload {
+            gpu.expected.share_writes(writers);
+        }
+    }
+
     pub fn new(
         router: Router,
         router_pid: u32,

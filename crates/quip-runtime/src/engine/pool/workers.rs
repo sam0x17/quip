@@ -8,6 +8,9 @@ use crate::capacity::{
 };
 use tokio::sync::Notify;
 
+#[cfg(test)]
+pub(in crate::engine) mod tests;
+
 /// A worker after loading and checking its fixed slots. Device order is
 /// significant for a split. Use the same ledger as its provider guard.
 pub struct Worker {
@@ -48,9 +51,57 @@ enum Member {
     Owned,
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Queue {
+    fn demand(&self) -> usize {
+        let idle = self
+            .domains
+            .iter()
+            .zip(&self.members)
+            .filter(|(domain, member)| {
+                if **member != Member::Owned {
+                    return false;
+                }
+                let state = domain.worker.ledger.lock();
+                state.accepting && state.rows.is_empty()
+            })
+            .count();
+        self.waiting.len().saturating_sub(idle)
+    }
+}
+
 struct Ticket<'a> {
     workers: &'a Workers,
     order: Order,
+}
+
+/// A single owner keeps this queue identity through each proven refusal.
+/// Worker reservations still get fresh, ledger-local ticket numbers.
+#[cfg(test)]
+pub(in crate::engine) struct Rank<'a>(Ticket<'a>);
+
+#[cfg(test)]
+impl Rank<'_> {
+    pub(in crate::engine) fn session(&self) -> SessionId {
+        self.0.order.request.session
+    }
+
+    /// Re-enter before the old assignment is dropped. Retain the original
+    /// family, window, exclusivity and backfill deadline. Dropping the rank
+    /// removes this wait even if its owner never polls the retry.
+    pub(in crate::engine) fn requeue(self) -> Option<Self> {
+        let Ticket { workers, order } = &self.0;
+        {
+            let mut queue = workers.queue();
+            if queue.closed {
+                return None;
+            }
+            let previous = queue.waiting.insert(order.ticket, *order);
+            debug_assert!(previous.is_none());
+        }
+        workers.changed.notify_waiters();
+        Some(self)
+    }
 }
 
 impl Drop for Ticket<'_> {
@@ -186,23 +237,22 @@ impl Workers {
         if queue.closed || queue.waiting.is_empty() || queue.members[index] != Member::Ready {
             return false;
         }
-        let mut available = 0;
+        let mut loading = 0;
         let mut preferred = None;
         for (i, (member, domain)) in queue.members.iter().zip(&queue.domains).enumerate() {
             match member {
                 Member::Ready => {
-                    preferred = preferred.max(Some((domain.preference, std::cmp::Reverse(i))))
-                }
-                Member::Loading => available += 1,
-                Member::Owned => {
-                    let state = domain.worker.ledger.lock();
-                    if state.accepting && state.rows.is_empty() {
-                        available += 1;
+                    // An earlier unsent grant may outlive its process.
+                    // It must leave the old ledger before a new launch.
+                    if domain.worker.ledger.lock().rows.is_empty() {
+                        preferred = preferred.max(Some((domain.preference, std::cmp::Reverse(i))));
                     }
                 }
+                Member::Loading => loading += 1,
+                Member::Owned => {}
             }
         }
-        if available >= queue.waiting.len() || preferred.map(|(_, i)| i.0) != Some(index) {
+        if loading >= queue.demand() || preferred.map(|(_, i)| i.0) != Some(index) {
             return false;
         }
         queue.members[index] = Member::Loading;
@@ -241,6 +291,14 @@ impl Workers {
     ) -> Result<(), Refusal> {
         let mut queue = self.queue();
         if queue.closed {
+            return Err(Refusal::Draining);
+        }
+        // The caller checked demand before loading. Commit only if
+        // there is still work after concurrent arrivals and cancellations.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if !queue.members.is_empty()
+            && (queue.members.get(index) != Some(&Member::Loading) || queue.demand() == 0)
+        {
             return Err(Refusal::Draining);
         }
         let prior = &mut queue
@@ -285,6 +343,10 @@ impl Workers {
             fresh.group = Some(Arc::downgrade(&self.changed));
         }
         *prior = worker;
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(member) = queue.members.get_mut(index) {
+            *member = Member::Owned;
+        }
         self.changed.notify_waiters();
         Ok(())
     }
@@ -299,9 +361,34 @@ impl Workers {
     /// prompt. A child keeps its own, separately bounded reservation.
     pub async fn acquire_window(
         &self,
-        mut request: Request,
+        request: Request,
         root_window: u64,
     ) -> Result<(usize, Reservation), Refusal> {
+        let ticket = self.enqueue(request, root_window)?;
+        self.wait(&ticket).await
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn rank(
+        &self,
+        request: Request,
+        root_window: u64,
+    ) -> Result<Rank<'_>, Refusal> {
+        self.enqueue(request, root_window).map(Rank)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) async fn wait_ranked(
+        &self,
+        rank: &Rank<'_>,
+    ) -> Result<(usize, Reservation), Refusal> {
+        if !std::ptr::eq(self, rank.0.workers) {
+            return Err(Refusal::InvalidPlan);
+        }
+        self.wait(&rank.0).await
+    }
+
+    fn enqueue(&self, mut request: Request, root_window: u64) -> Result<Ticket<'_>, Refusal> {
         if request.copy != 0 {
             return Err(Refusal::UnknownCopy);
         }
@@ -313,27 +400,34 @@ impl Workers {
         if request.root == request.session {
             request.tokens = request.tokens.max(ROOT_WINDOW).max(root_window);
         }
-        let ticket = {
-            let mut queue = self.queue();
-            let ticket = queue.next;
-            queue.next = ticket.checked_add(1).ok_or(Refusal::Draining)?;
-            let order = Order {
-                ticket,
-                rank: ticket,
-                since: Instant::now(),
-                request,
-            };
-            queue.waiting.insert(ticket, order);
-            Ticket {
-                workers: self,
-                order,
-            }
+        let mut queue = self.queue();
+        // Every supervised member has exactly one 128K slot. Do
+        // not publish a ticket that none can ever serve.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if !queue.members.is_empty() && request.tokens > ROOT_WINDOW {
+            return Err(Refusal::ContextOverflow);
+        }
+        let ticket = queue.next;
+        queue.next = ticket.checked_add(1).ok_or(Refusal::Draining)?;
+        let order = Order {
+            ticket,
+            rank: ticket,
+            since: Instant::now(),
+            request,
         };
+        queue.waiting.insert(ticket, order);
+        Ok(Ticket {
+            workers: self,
+            order,
+        })
+    }
+
+    async fn wait(&self, ticket: &Ticket<'_>) -> Result<(usize, Reservation), Refusal> {
         loop {
             let change = self.changed.notified();
             tokio::pin!(change);
             change.as_mut().enable();
-            if let Some(grant) = self.try_grant(&ticket)? {
+            if let Some(grant) = self.try_grant(ticket)? {
                 self.changed.notify_waiters();
                 return Ok(grant);
             }

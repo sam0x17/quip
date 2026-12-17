@@ -1971,6 +1971,74 @@ pub(crate) mod linux {
         assert!(engine.gate.slots.exited.is_cancelled());
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn idle_unload_does_not_forget_a_worker_outside_the_router_group() {
+        let root = private_temp();
+        let mut config = fixture(root.path());
+        config.context_tokens = 131_072;
+        config.output_tokens = 8192;
+        config.idle_timeout_seconds = 0;
+        write_fixture_router(&config);
+        let files = config.working_directory.clone();
+        let lease = slots::group::lease::GroupLease::acquire(files.parent().unwrap())
+            .await
+            .unwrap();
+        let mut engine = lease.launch(config, device(idle_gpu())).await.unwrap();
+        let mut memory = fake_router::full_offload_memory();
+        memory["n_ctx"] = serde_json::json!(131_072);
+        memory["devices"][0]["context"] = serde_json::json!(3_421_601_792_u64);
+        fs::write(files.join("memory"), memory.to_string()).unwrap();
+        fs::write(files.join("fixed-slot"), "131072").unwrap();
+        fs::write(
+            files.join("metrics"),
+            "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
+        )
+        .unwrap();
+        let gate = engine.gate.clone();
+        let pool = FixedPool::new(&gate).unwrap();
+        pool.recover_on_failure(Arc::new(AtomicBool::new(false)));
+        let held = gate.acquire().unwrap();
+        gate.check_dispatch().await.unwrap();
+        assert!(!gate.slots.workers_gone());
+        let slots = FixedSlots::bind(gate.clone()).await.unwrap();
+        drop(held);
+
+        // Stand in for an observed worker that changed groups. Keep it a
+        // direct child of the test so even a failed assertion cannot orphan it.
+        let mut escaped = tokio::process::Command::new("/bin/cat")
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = escaped.stdin.take().unwrap();
+        gate.slots
+            .remember_worker(crate::engine::llama::placement::Worker::observed_child(
+                escaped.id().unwrap(),
+            ));
+        assert_eq!(
+            gate.activity.release(&gate.loader.router).await.unwrap(),
+            idle::Release::Unloaded
+        );
+        assert!(!slots.ledger().admission_status().0);
+        engine.stop_owned().await.unwrap();
+        assert!(escaped.try_wait().unwrap().is_none());
+        assert!(!gate.slots.exited.is_cancelled());
+        drop(input);
+        assert!(
+            timeout(Duration::from_secs(5), escaped.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+        engine.wait_for_exit().await.unwrap();
+        assert!(gate.slots.exited.is_cancelled());
+    }
+
     #[tokio::test]
     async fn forced_engine_stop_reaps_the_owned_router_while_inference_is_admitted() {
         let root = private_temp();

@@ -1,12 +1,10 @@
 use super::*;
-use crate::engine::{
-    llama::{
-        GpuRead, GpuSet, LinuxLayout, LlamaConfig, LlamaEngine, LlamaError, engine_lease, gpu,
-        slots::group::lease::GroupLease,
-        slots::group::managed::{Managed, Selection},
-        tests::{device, fixture, linux::write_fixture_router},
-    },
-    weight_removal::Serving,
+use crate::engine::llama::{
+    GpuRead, GpuSet, LinuxLayout, LlamaConfig, LlamaEngine, LlamaError, engine_lease, gpu,
+    settled_engine_lease,
+    slots::group::lease::GroupLease,
+    slots::group::managed::{Managed, Selection},
+    tests::{device, fixture, linux::write_fixture_router},
 };
 use std::{
     fs,
@@ -24,6 +22,7 @@ fn config(root: &Path, index: usize) -> (LlamaConfig, GpuSet) {
     config.idle_timeout_seconds = 0;
     write_fixture_router(&config);
     let changed = config.working_directory.join("changed-card");
+    let busy = config.working_directory.join("busy-card");
     let read: GpuRead = Arc::new(move |_| {
         Ok(gpu::GpuState {
             available_ram_kib: 64 * 1024 * 1024,
@@ -32,6 +31,15 @@ fn config(root: &Path, index: usize) -> (LlamaConfig, GpuSet) {
                 index: Some(index as u32),
                 free_mib: 24066,
                 total_mib: Some(24564),
+                foreign: if busy.exists() {
+                    vec![gpu::ComputeApp {
+                        pid: 48_213,
+                        name: Some("fixture".into()),
+                        used_mib: Some(1024),
+                    }]
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             }],
         })
@@ -60,10 +68,13 @@ async fn staged_keys() -> Vec<String> {
 }
 
 async fn launch(lease: &GroupLease, root: &Path, index: usize) -> LlamaEngine {
-    let (config, devices) = config(root, index);
+    launch_idle(lease, root, index, 0).await
+}
+async fn launch_idle(lease: &GroupLease, root: &Path, index: usize, seconds: u32) -> LlamaEngine {
+    let (mut config, devices) = config(root, index);
+    config.idle_timeout_seconds = seconds;
     let files = config.working_directory.clone();
-    let store = Serving::acquire(config.weights.parent().unwrap()).unwrap();
-    let engine = lease.launch(config, devices, store).await.unwrap();
+    let engine = lease.launch(config, devices).await.unwrap();
     let mut memory = full_offload_memory();
     memory["n_ctx"] = json!(SLOT);
     memory["devices"][0]["context"] = json!(3_421_601_792_u64);
@@ -112,7 +123,7 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
                 let name = match (number, index) {
                     (0, 1) => "right",
                     (1, 0) => "left",
-                    (2, 1) => return Err("temporarily unavailable".into()),
+                    (2, 1) => return Err(LlamaError::GpuUnavailable.into()),
                     (3, 1) => "replaced",
                     _ => panic!("unexpected worker launch"),
                 };
@@ -183,7 +194,7 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
         .await
         .unwrap();
     assert!(gates[j].slots.exited.is_cancelled());
-    assert!(engine_lease(root.path()).is_ok());
+    drop(settled_engine_lease(root.path()).await.unwrap());
     for member in ["left", "right", "replaced"] {
         assert_eq!(send_count(root.path(), member), 1);
     }
@@ -295,7 +306,8 @@ async fn two_retired_members_keep_the_waiter_until_replacement_and_reap_a_revoke
     timeout(Duration::from_secs(10), managed.shutdown())
         .await
         .unwrap();
-    assert!(engine_lease(root.path()).is_ok());
+    drop(settled_engine_lease(root.path()).await.unwrap());
+    assert!(gates.iter().all(|gate| gate.slots.exited.is_cancelled()));
     for name in ["new-0", "new-1"] {
         assert_eq!(send_count(root.path(), name), 0);
     }
@@ -326,7 +338,7 @@ async fn first_card_failure_uses_the_other_card_and_rechecks_its_identity_before
             async move {
                 if index == 1 {
                     fs::write(path.join("failed"), b"").unwrap();
-                    return Err("unavailable".into());
+                    return Err(LlamaError::GpuUnavailable.into());
                 }
                 assert!(path.join("failed").exists());
                 Ok(launch(&lease, &path.join("healthy"), index).await)
@@ -345,6 +357,452 @@ async fn first_card_failure_uses_the_other_card_and_rechecks_its_identity_before
     timeout(Duration::from_secs(10), managed.shutdown())
         .await
         .unwrap();
-    assert!(engine_lease(root.path()).is_ok());
+    drop(settled_engine_lease(root.path()).await.unwrap());
     assert_eq!(send_count(root.path(), "healthy"), 0);
+}
+
+#[tokio::test]
+async fn a_surviving_member_holds_the_engine_lock_without_its_controller() {
+    let root = private_temp();
+    let lease = GroupLease::acquire(root.path()).await.unwrap();
+    let mut first = launch(&lease, &root.path().join("one"), 1).await;
+    let mut second = launch(&lease, &root.path().join("two"), 0).await;
+    drop(lease);
+    assert!(matches!(
+        engine_lease(root.path()),
+        Err(LlamaError::PreviousEngineAlive)
+    ));
+    first.stop_owned().await.unwrap();
+    assert!(matches!(
+        engine_lease(root.path()),
+        Err(LlamaError::PreviousEngineAlive)
+    ));
+    second.stop_owned().await.unwrap();
+    drop(settled_engine_lease(root.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn failed_start_keeps_the_card_until_its_group_exits_but_releases_the_waiter() {
+    use tokio::time::sleep;
+    let root = private_temp();
+    let (host, candidate) = Candidate::two_card_fixture();
+    let lease = Arc::new(GroupLease::acquire(root.path()).await.unwrap());
+    let digests = staged_keys().await;
+    let next = root.path().to_path_buf();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = starts.clone();
+    let managed = Managed::start(
+        Selection {
+            host: &host,
+            candidate: &candidate,
+            pins: &CapacityPins::default(),
+            cap: None,
+            choice: &GpuChoice::All,
+            digests: &digests,
+            output: 8192,
+        },
+        Arc::new(|| true),
+        move |index| {
+            let path = next.clone();
+            let lease = lease.clone();
+            let count = count.clone();
+            async move {
+                if index==0 {
+                    return Ok(launch(&lease, &path.join("peer"), index).await);
+                }
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let (config, devices) = config(&path.join("startup"), index);
+                    crate::test_support::write_executable(&config.executable,
+                        "#!/bin/sh\necho $$ > leader\nwhile [ ! -e fail ]; do sleep 0.02; done\nexit 1\n");
+                    return lease.launch(config, devices).await;
+                }
+                Ok(launch(&lease, &path.join("retry"), index).await)
+            }
+        },
+    ).unwrap();
+    let first = tokio::spawn({
+        let group = managed.group.clone();
+        async move { acquire(&group).await }
+    });
+    let generation = root.path().join("startup.generation");
+    let leader: i32 = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(generation.join("leader"))
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(leader > 1);
+    let mut linger = tokio::process::Command::new("/bin/cat")
+        .env_clear()
+        .process_group(leader)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = linger.stdin.take().unwrap();
+    fs::write(generation.join("fail"), b"").unwrap();
+    let (i, provider, gate, hold) = timeout(Duration::from_secs(8), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(i, 0);
+    gate.pool().unwrap().begin(128, 64).unwrap();
+    assert!(
+        provider
+            .complete(chat(A))
+            .await
+            .unwrap()
+            .text
+            .contains("123456789")
+    );
+    let mut second = Box::pin(acquire(&managed.group));
+    assert!(
+        timeout(Duration::from_millis(1500), &mut second)
+            .await
+            .is_err()
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert!(linger.try_wait().unwrap().is_none());
+    drop(input);
+    assert!(
+        timeout(Duration::from_secs(5), linger.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let peer = timeout(Duration::from_secs(10), second).await.unwrap();
+    assert_eq!(peer.0, 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    drop(peer);
+    gate.pool().unwrap().end(None);
+    drop(hold);
+    timeout(Duration::from_secs(10), managed.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(send_count(root.path(), "peer"), 1);
+    drop(settled_engine_lease(root.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_busy_warm_member_releases_an_unsent_request_for_its_peer() {
+    let root = private_temp();
+    let (host, candidate) = Candidate::two_card_fixture();
+    let lease = Arc::new(GroupLease::acquire(root.path()).await.unwrap());
+    let digests = staged_keys().await;
+    let next = root.path().to_path_buf();
+    let starts = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let managed = Managed::start(
+        Selection {
+            host: &host,
+            candidate: &candidate,
+            pins: &CapacityPins::default(),
+            cap: None,
+            choice: &GpuChoice::All,
+            digests: &digests,
+            output: 8192,
+        },
+        Arc::new(|| true),
+        move |index| {
+            let lease = lease.clone();
+            let n = starts[index].fetch_add(1, Ordering::SeqCst);
+            let path = next.join(format!("member-{index}-{n}"));
+            async move { Ok(launch(&lease, &path, index).await) }
+        },
+    )
+    .unwrap();
+    let group = &managed.group;
+    let one = acquire(group).await;
+    let two = acquire(group).await;
+    assert_eq!((one.0, two.0), (1, 0));
+    drop((one, two));
+    let req = Request {
+        tokens: 512,
+        ..request()
+    };
+    let (i, before, gate, attempt) = group.route_ranked(req, u64::from(SLOT)).await.unwrap();
+    gate.pool().unwrap().prepare(req.root, false);
+    let hold = gate.acquire().unwrap();
+    let busy = format!("member-{i}-0");
+    fs::write(
+        root.path().join(format!("{busy}.generation/busy-card")),
+        b"",
+    )
+    .unwrap();
+    assert!(
+        timeout(Duration::from_secs(4), gate.check_dispatch())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let retry = attempt
+        .before_send()
+        .expect("unsent grant on a retiring member");
+    assert_eq!(group.queued(), 1);
+    drop((hold, gate, before));
+    assert_eq!(send_count(root.path(), &busy), 0);
+    let (j, provider, gate, attempt) = timeout(Duration::from_secs(4), group.route_retry(retry))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(i, j);
+    assert_eq!(group.queued(), 0);
+    gate.pool().unwrap().prepare(req.root, false);
+    let hold = gate.acquire().unwrap();
+    gate.check_dispatch().await.unwrap();
+    gate.pool().unwrap().begin(128, 64).unwrap();
+    assert!(
+        provider
+            .complete(chat(C))
+            .await
+            .unwrap()
+            .text
+            .contains("222222222")
+    );
+    gate.pool().unwrap().end(None);
+    assert!(attempt.refused().is_none());
+    drop(hold);
+    timeout(Duration::from_secs(10), managed.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(send_count(root.path(), &busy), 0);
+    assert_eq!(send_count(root.path(), &format!("member-{j}-0")), 1);
+    drop(settled_engine_lease(root.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn idle_unload_retires_a_single_copy_and_the_next_turn_starts_one_fresh_worker() {
+    let root = private_temp();
+    let (host, candidate) = Candidate::two_card_fixture();
+    let lease = Arc::new(GroupLease::acquire(root.path()).await.unwrap());
+    let digests = staged_keys().await;
+    let next = root.path().to_path_buf();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = starts.clone();
+    let (send, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let managed = Managed::start(
+        Selection {
+            host: &host,
+            candidate: &candidate,
+            pins: &CapacityPins::default(),
+            cap: None,
+            choice: &GpuChoice::All,
+            digests: &digests,
+            output: 8192,
+        },
+        Arc::new(|| true),
+        move |index| {
+            let lease = lease.clone();
+            let name = format!("idle-{}", count.fetch_add(1, Ordering::SeqCst));
+            let path = next.join(name);
+            let send = send.clone();
+            async move {
+                let engine = launch_idle(&lease, &path, index, 1).await;
+                send.send(engine.gate.clone()).unwrap();
+                Ok(engine)
+            }
+        },
+    )
+    .unwrap();
+    for n in 0..2 {
+        let (i, provider, gate, hold) = timeout(Duration::from_secs(8), acquire(&managed.group))
+            .await
+            .unwrap();
+        assert_eq!(i, 1);
+        let worker = started.recv().await.unwrap();
+        gate.pool().unwrap().begin(128, 64).unwrap();
+        assert!(
+            provider
+                .complete(chat(A))
+                .await
+                .unwrap()
+                .text
+                .contains("123456789")
+        );
+        gate.pool().unwrap().end(None);
+        drop(hold);
+        if n == 0 {
+            timeout(Duration::from_secs(8), worker.slots.exited.cancelled())
+                .await
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(root.path().join("idle-0.generation/unloads")).unwrap(),
+                "unload\n"
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                engine_lease(root.path()),
+                Err(LlamaError::PreviousEngineAlive)
+            ));
+        }
+    }
+    timeout(Duration::from_secs(10), managed.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(send_count(root.path(), "idle-0"), 1);
+    assert_eq!(send_count(root.path(), "idle-1"), 1);
+    drop(settled_engine_lease(root.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn cancelling_the_only_cold_waiter_reaps_the_router_without_loading_a_model() {
+    use tokio::sync::Notify;
+    let root = private_temp();
+    let (host, candidate) = Candidate::two_card_fixture();
+    let lease = Arc::new(GroupLease::acquire(root.path()).await.unwrap());
+    let digests = staged_keys().await;
+    let next = root.path().to_path_buf();
+    let (send, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let signal = release.clone();
+    let managed = Managed::start(
+        Selection {
+            host: &host,
+            candidate: &candidate,
+            pins: &CapacityPins::default(),
+            cap: None,
+            choice: &GpuChoice::All,
+            digests: &digests,
+            output: 8192,
+        },
+        Arc::new(|| true),
+        move |index| {
+            let lease = lease.clone();
+            let path = next.join("cancel");
+            let send = send.clone();
+            let signal = signal.clone();
+            async move {
+                let engine = launch(&lease, &path, index).await;
+                send.send(engine.gate.clone()).unwrap();
+                signal.notified().await;
+                Ok(engine)
+            }
+        },
+    )
+    .unwrap();
+    let mut queued = Box::pin(acquire(&managed.group));
+    let worker = tokio::select! {
+        _ = &mut queued => panic!("router published before launch"),
+        started = timeout(Duration::from_secs(8),started.recv()) => started.unwrap().unwrap(),
+    };
+    assert_eq!(managed.group.queued(), 1);
+    drop(queued);
+    assert_eq!(managed.group.queued(), 0);
+    release.notify_one();
+    timeout(Duration::from_secs(6), worker.slots.exited.cancelled())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(6), managed.shutdown())
+        .await
+        .unwrap();
+    assert!(!root.path().join("cancel.generation/model-pid").exists());
+    assert_eq!(send_count(root.path(), "cancel"), 0);
+    drop(settled_engine_lease(root.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn losing_a_router_after_the_grant_does_not_lose_the_unsent_request() {
+    lost_router(false).await;
+}
+
+#[tokio::test]
+async fn losing_a_router_after_preparation_keeps_the_ticket_only_on_refusal() {
+    lost_router(true).await;
+}
+
+async fn lost_router(prepared: bool) {
+    use rustix::process::{Pid, Signal, kill_process};
+    let root = private_temp();
+    let (host, candidate) = Candidate::two_card_fixture();
+    let digests = staged_keys().await;
+    let lease = Arc::new(GroupLease::acquire(root.path()).await.unwrap());
+    let next = root.path().to_path_buf();
+    let managed = Managed::start(
+        Selection {
+            host: &host,
+            candidate: &candidate,
+            pins: &CapacityPins::default(),
+            cap: None,
+            choice: &GpuChoice::All,
+            digests: &digests,
+            output: 8192,
+        },
+        Arc::new(|| true),
+        move |index| {
+            let lease = lease.clone();
+            let path = next.join(format!("router-{index}"));
+            async move { Ok(launch(&lease, &path, index).await) }
+        },
+    )
+    .unwrap();
+    let group = &managed.group;
+    let first = acquire(group).await;
+    let second = acquire(group).await;
+    drop((first, second));
+    let req = Request {
+        tokens: 512,
+        ..request()
+    };
+    let (i, before, gate, attempt) = group.route_ranked(req, u64::from(SLOT)).await.unwrap();
+    gate.pool().unwrap().prepare(req.root, false);
+    let hold = gate.acquire().unwrap();
+    if prepared {
+        gate.check_dispatch().await.unwrap();
+        gate.pool().unwrap().begin(128, 64).unwrap();
+    }
+    let failed = group.current_gates()[i].clone();
+    let pid = Pid::from_raw(i32::try_from(failed.pid).unwrap()).unwrap();
+    assert!((failed.owned)());
+    kill_process(pid, Signal::KILL).unwrap();
+    timeout(Duration::from_secs(4), async {
+        while !failed.slots.closed() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retry = if prepared {
+        assert!(gate.reassign_before_send().is_none());
+        assert!(gate.reassign_refused().is_none());
+        assert!(before.complete(chat(C)).await.is_err());
+        attempt.refused()
+    } else {
+        assert!(gate.check_dispatch().await.is_err());
+        assert!(gate.reassign_refused().is_none());
+        attempt.before_send()
+    }
+    .expect("a lost router must redirect its unsent grant");
+    assert_eq!(group.queued(), 1);
+    drop((hold, gate, before));
+    assert_eq!(send_count(root.path(), &format!("router-{i}")), 0);
+    let (j, provider, gate, attempt) = timeout(Duration::from_secs(4), group.route_retry(retry))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(i, j);
+    assert_eq!(group.queued(), 0);
+    gate.pool().unwrap().prepare(req.root, false);
+    let hold = gate.acquire().unwrap();
+    gate.check_dispatch().await.unwrap();
+    gate.pool().unwrap().begin(128, 64).unwrap();
+    let answer = provider.complete(chat(C)).await.unwrap();
+    assert!(answer.text.contains("222222222"));
+    assert!(gate.reassign_before_send().is_none());
+    assert!(gate.reassign_refused().is_none());
+    gate.pool().unwrap().end(None);
+    assert!(attempt.refused().is_none());
+    drop(hold);
+    timeout(Duration::from_secs(10), managed.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(send_count(root.path(), &format!("router-{j}")), 1);
+    drop(settled_engine_lease(root.path()).await.unwrap());
 }

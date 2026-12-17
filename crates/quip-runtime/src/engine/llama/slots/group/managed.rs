@@ -1,6 +1,6 @@
 //! One owner per independent router. No process handle passes through
 //! the request queue. Abandoning a request cannot abort replacement.
-use super::*;
+use super::{lease::LaunchFailure, *};
 use crate::{
     capacity::elastic::{KvCache, ROOT_WINDOW, Role},
     engine::{llama::LlamaEngine, pool::Ledger},
@@ -47,7 +47,7 @@ impl Managed {
     ) -> Result<Self, String>
     where
         F: Fn(usize) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<LlamaEngine, String>> + Send,
+        Fut: Future<Output = Result<LlamaEngine, LaunchFailure>> + Send,
     {
         let Selection {
             host,
@@ -132,8 +132,16 @@ impl Managed {
     pub(in crate::engine) async fn shutdown(mut self) {
         self.group.slots.close();
         self.stop.cancel();
+        // Always join the surviving owners, including after a sibling
+        // panicked. Dropping their handles would detach live routers.
+        let mut failure = None;
         for handle in self.owners.drain(..) {
-            handle.await.expect("worker supervisor");
+            if let Err(error) = handle.await {
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            panic!("worker supervisor failed: {error}");
         }
     }
 }
@@ -213,7 +221,7 @@ struct Owner {
 }
 
 impl Owner {
-    async fn run<Fut: Future<Output = Result<LlamaEngine, String>>>(
+    async fn run<Fut: Future<Output = Result<LlamaEngine, LaunchFailure>>>(
         &self,
         launch: impl Fn() -> Fut,
     ) {
@@ -229,23 +237,46 @@ impl Owner {
             }
             // Never abort the launch future. If approval changed or
             // demand disappeared, reap the new process before reuse.
-            if let Ok(mut engine) = launch().await {
-                let result = self.attach(&engine, prior.as_ref()).await;
-                slots.member_ready(self.index, false);
-                if result.is_ok() {
-                    let pool = FixedPool::new(&engine.gate).expect("checked router");
-                    self.monitor(&mut engine, &pool).await;
-                    retire(&mut engine).await;
-                    prior = Some(pool);
-                    delay = RETRY;
-                    slots.member_ready(self.index, true);
-                    continue;
+            match launch().await {
+                Err(failure) => {
+                    // Let a peer take the ticket immediately, but keep this
+                    // card quarantined until its entire process group exits.
+                    slots.member_ready(self.index, false);
+                    if let Some(mut failed) = failure.engine {
+                        retire(&mut failed).await;
+                    }
                 }
-                retire(&mut engine).await;
+                Ok(mut engine) => {
+                    let result = self.attach(&engine, prior.as_ref()).await;
+                    slots.member_ready(self.index, false);
+                    if result.is_ok() {
+                        let pool = FixedPool::new(&engine.gate).expect("checked router");
+                        let since = tokio::time::Instant::now();
+                        let failed = self.monitor(&mut engine, &pool).await;
+                        if since.elapsed() >= Duration::from_secs(30) {
+                            delay = RETRY;
+                        }
+                        retire(&mut engine).await;
+                        prior = Some(pool);
+                        // Back off after a crash even when startup passed.
+                        // Healthy idle unloads can reload immediately.
+                        if !failed {
+                            delay = RETRY;
+                            slots.member_ready(self.index, true);
+                            continue;
+                        }
+                    } else {
+                        let cancelled = self.group.queued() == 0;
+                        retire(&mut engine).await;
+                        if cancelled {
+                            slots.member_ready(self.index, true);
+                            continue;
+                        }
+                    }
+                }
             }
             // A failed start must not prevent another card taking work
             // while this one cools down.
-            slots.member_ready(self.index, false);
             tokio::select! {
                 () = self.policy.stop.cancelled() => break,
                 () = sleep(delay) => {}
@@ -253,8 +284,6 @@ impl Owner {
             delay = (delay * 2).min(Duration::from_secs(30));
             slots.member_ready(self.index, true);
         }
-        slots.close();
-        self.policy.stop.cancel();
     }
 
     async fn attach(&self, engine: &LlamaEngine, prior: Option<&FixedPool>) -> Result<(), String> {
@@ -282,10 +311,11 @@ impl Owner {
         }
     }
 
-    async fn monitor(&self, engine: &mut LlamaEngine, pool: &FixedPool) {
+    // True when this member needs a delay before another launch.
+    async fn monitor(&self, engine: &mut LlamaEngine, pool: &FixedPool) -> bool {
         while self.policy.current()
             && !pool.0.slots.closed()
-            && matches!(engine.running(), Ok(true))
+            && engine.gpu_wait().is_none()
             && pool
                 .0
                 .slots
@@ -294,14 +324,41 @@ impl Owner {
                 .is_some_and(|binding| binding.ledger.admission_status().0)
         {
             tokio::select! {
+                // running() would close the ledger before setting the
+                // redirect flag. Publish the failure first so a grant
+                // waiting for dispatch can still prove it was unsent.
+                exit = engine.child.wait() => {
+                    pool.0.slots.failed_check();
+                    if exit.is_ok() {
+                        engine.reaped();
+                    }
+                    return true;
+                }
                 () = pool.0.slots.closing.cancelled() => break,
                 () = self.policy.stop.cancelled() => break,
                 () = sleep(POLL) => {}
             }
         }
-        if !self.policy.current() {
+        // A waiter can lose GPU availability between a warm grant
+        // and its first send. Fence this member and wake it for the
+        // existing unsent-only reassignment checks.
+        if self.policy.current() {
+            let failure = pool.0.slots.closed() || engine.gpu_wait().is_some();
+            pool.0.slots.failed_check();
+            failure
+        } else {
             self.group.slots.close();
             self.policy.stop.cancel();
+            false
         }
+    }
+}
+
+// A panicking supervisor cannot keep its promises to waiters. Close
+// admission across this generation even if the task never returns.
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.group.slots.close();
+        self.policy.stop.cancel();
     }
 }

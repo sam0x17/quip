@@ -1337,6 +1337,7 @@ async fn the_worker_is_the_routers_only_child_with_its_start_time() {
     );
     assert_eq!(check.rss_file(worker).await, Some(580_000 * 1024));
 
+    assert!(!worker.replaced(root.path()));
     // A reused PID is a different process.
     process(
         root.path(),
@@ -1346,6 +1347,10 @@ async fn the_worker_is_the_routers_only_child_with_its_start_time() {
         "Name:\tllama-server\nRssFile:\t  1 kB\n",
     );
     assert_eq!(check.rss_file(worker).await, None);
+    assert!(worker.replaced(root.path()));
+    fs::write(root.path().join("11/stat"), "unknown").unwrap();
+    assert!(!worker.replaced(root.path()));
+    process(root.path(), 11, 10, 501, "");
     // Two children leave the worker unknown.
     process(root.path(), 13, 10, 700, "Name:\tllama-server\n");
     assert_eq!(check.worker(10).await, None);
