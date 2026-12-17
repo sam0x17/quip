@@ -239,7 +239,8 @@ impl Executor {
                 // A model that refuses even the smallest chunk blocks the
                 // turn with its own refusal, which says why.
                 let failure = match error {
-                    CompactionError::CapacityExhausted { .. } => {
+                    CompactionError::CapacityExhausted { .. }
+                    | CompactionError::TruncatedSummary => {
                         ExecutorError::Context(error.to_string())
                     }
                     _ => ExecutorError::Invariant(error.to_string()),

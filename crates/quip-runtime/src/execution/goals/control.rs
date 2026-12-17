@@ -203,7 +203,7 @@ pub(crate) fn apply_at(
                     }
                     if let GoalCommand::Resume { retry_item } = &operation {
                         record =
-                            retry_model_output(tx, blobs, record, &mut goal, *retry_item, now)?;
+                            retry_model_failure(tx, blobs, record, &mut goal, *retry_item, now)?;
                     }
                     if let GoalUserCommand::StopAfterTool { lease, .. } = command {
                         // The executor observes the halt between calls. Do not
@@ -388,9 +388,9 @@ fn reconcile_goal(
     Ok(record)
 }
 
-/// Output cutoffs and empty replies were saved as generic dependencies. Only an
+/// Answer and summary failures were saved as generic dependencies. Only an
 /// explicit retry of the matching goal and run can release that dependency.
-fn retry_model_output(
+fn retry_model_failure(
     tx: &mut GoalTransaction<'_>,
     blobs: &BlobStore,
     record: GoalRecord,
@@ -409,9 +409,7 @@ fn retry_model_output(
                         detail,
                         ..
                     },
-            } if retry_item.is_none_or(|id| item.id == id)
-                && matches!(detail.as_str(), OUTPUT_LIMIT | EMPTY_ANSWER) =>
-            {
+            } if retry_item.is_none_or(|id| item.id == id) && retryable_failure(detail) => {
                 Some((item, detail.as_str()))
             }
             _ => None,
@@ -423,10 +421,10 @@ fn retry_model_output(
         || goal.attempt().is_some()
         || !match tx.active_run(record.session_id)? {
             Some(run) => {
-                retryable_output(&run, RunState::Blocked) == Some(reason)
+                retry_reason(&run, RunState::Blocked) == Some(reason)
                     && tx.goal_owns_run(record.id, run.id)?
             }
-            None => yielded_output(tx, &record)?.as_deref() == Some(reason),
+            None => yielded_reason(tx, &record)?.as_deref() == Some(reason),
         }
     {
         return Ok(record);

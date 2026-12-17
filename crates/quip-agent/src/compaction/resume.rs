@@ -32,19 +32,19 @@ pub(super) struct Prefix {
 }
 
 // A refusal can occur *after* a local capacity or length retry. Repeating
-// that chunk must preserve its smaller input or larger output allowance.
+// that chunk must preserve its smaller input, prompt and output allowance.
 pub(super) struct Pending {
     pub(super) limit: usize,
-    pub(super) output: u64,
+    pub(super) shorten: bool,
     pub(super) attempts: usize,
     digest: [u8; 32],
 }
 
 impl Prefix {
-    pub(super) fn refused(&mut self, limit: usize, output: u64, attempts: usize, chunk: &str) {
+    pub(super) fn refused(&mut self, limit: usize, shorten: bool, attempts: usize, chunk: &str) {
         self.pending = Some(Pending {
             limit,
-            output,
+            shorten,
             attempts,
             digest: Sha256::digest(chunk.as_bytes()).into(),
         });

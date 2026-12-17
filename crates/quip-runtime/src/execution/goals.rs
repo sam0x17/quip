@@ -13,6 +13,7 @@ use super::*;
 pub(crate) use archive::archive_session;
 use control::{close_run, promote, require_owner};
 pub(crate) use permissions::{GoalSettings, LastCeiling};
+use quip_agent::compaction::SUMMARY_LENGTH_LIMIT;
 use quip_agent::goals::{
     AttemptDirective, Authority, BlockReason, Criterion, CriterionId, DependencyId, Digest, Goal,
     GoalCommand, GoalCriteria, GoalError, GoalEvent, GoalOwner, GoalStatus, PauseReason,
@@ -835,6 +836,7 @@ fn blocked_reason(goal: &Goal, block: &quip_agent::goals::GoalBlock) -> String {
     {
         match detail.as_str() {
             OUTPUT_LIMIT => return "The model reached its output length limit. Use /goal resume to retry in smaller steps.".into(),
+            LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT => return "The model ran out of space while summarizing. Use /goal resume to retry compaction.".into(),
             EMPTY_ANSWER => return "The model returned no answer or tool calls after retries. Use /goal resume to try again.".into(),
             _ => {}
         }
@@ -888,6 +890,9 @@ fn blocked_on(goal: &Goal) -> Option<String> {
                 },
         } => match detail.as_str() {
             OUTPUT_LIMIT => Some("output limit · /goal resume".into()),
+            LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT => {
+                Some("summary cut off · /goal resume".into())
+            }
             EMPTY_ANSWER => Some("empty reply · /goal resume".into()),
             _ => None,
         },
@@ -931,22 +936,35 @@ const OUTPUT_LIMIT: &str = "Truncated: model output reached its length limit";
 const EMPTY_ANSWER: &str =
     "context is not valid for this request: provider returned no answer or tool calls";
 
-fn retryable_output(run: &Run, expected: RunState) -> Option<&str> {
+// Before summaries were split on length the executor saved this exact error.
+// Preserve it for existing blocked goals without retrying other invariants.
+const LEGACY_SUMMARY_LIMIT: &str =
+    "executor invariant: summary remained truncated after the permitted output retry";
+
+fn answer_cutoff(reason: &str) -> bool {
+    matches!(reason, OUTPUT_LIMIT | EMPTY_ANSWER)
+}
+
+fn retryable_failure(reason: &str) -> bool {
+    answer_cutoff(reason) || matches!(reason, LEGACY_SUMMARY_LIMIT | SUMMARY_LENGTH_LIMIT)
+}
+
+fn retry_reason(run: &Run, expected: RunState) -> Option<&str> {
     run.reason
         .as_deref()
-        .filter(|reason| run.state == expected && matches!(*reason, OUTPUT_LIMIT | EMPTY_ANSWER))
+        .filter(|reason| run.state == expected && retryable_failure(reason))
 }
 
 /// A user prompt ended the old turn, but not its goal. Only the latest
 /// settled attempt of this very goal on this branch can supply the reason.
-fn yielded_output(tx: &GoalTransaction<'_>, goal: &GoalRecord) -> StoreResult<Option<String>> {
+fn yielded_reason(tx: &GoalTransaction<'_>, goal: &GoalRecord) -> StoreResult<Option<String>> {
     let branch = tx.get_session(goal.session_id)?.active_branch;
     Ok(tx
         .last_settled_goal_run(goal.id)?
         .filter(|run| {
             run.session_id == goal.session_id
                 && run.branch_id == branch
-                && retryable_output(run, RunState::Cancelled).is_some()
+                && retry_reason(run, RunState::Cancelled).is_some()
         })
         .and_then(|run| run.reason))
 }
@@ -986,9 +1004,10 @@ fn claim(
                 .ok_or_else(|| StoreError::Conflict("goal is no longer runnable".into()))?;
             let session = tx.get_session(record.session_id)?;
             let trigger = tx.take_agent_wake(session.id)?;
+            // A summary retry keeps the normal answer budget and steering.
             let mut retry_output = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
-                retry_output = retryable_output(&run, RunState::Blocked).is_some();
+                retry_output = retry_reason(&run, RunState::Blocked).is_some_and(answer_cutoff);
                 if !tx.goal_owns_run(record.id, run.id)? {
                     return Err(StoreError::Busy(
                         "another turn already owns this chat".into(),
@@ -999,7 +1018,9 @@ fn claim(
                     expected_epoch: run.epoch,
                 }
             } else if tx.goal_started_on_branch(id, session.active_branch)? {
-                retry_output = yielded_output(tx, &record)?.is_some();
+                retry_output = yielded_reason(tx, &record)?
+                    .as_deref()
+                    .is_some_and(answer_cutoff);
                 Command::BeginGoalContinuation {
                     id: RunId::new(),
                     goal_id: id,

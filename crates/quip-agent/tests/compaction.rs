@@ -1566,7 +1566,9 @@ async fn truncation_retries_same_source_once_with_larger_actual_profile_output()
         CompactionError::TruncatedSummary
     );
     assert_eq!(provider.requests.len(), 2);
-    let mut provider = Scripted::new([Ok(short)]);
+    // The cap is already reached. A more concise rewrite still has a
+    // chance to fit, with exactly the same output allowance.
+    let mut provider = Scripted::new([Ok(short), Ok(SummaryResponse::text("short"))]);
     assert_eq!(
         prepare_checkpoint(
             manual(
@@ -1577,11 +1579,13 @@ async fn truncation_retries_same_source_once_with_larger_actual_profile_output()
             &Cancellation::default()
         )
         .await
-        .unwrap_err(),
-        CompactionError::TruncatedSummary
+        .unwrap()
+        .summary,
+        "short"
     );
     assert_eq!(provider.requests[0].2, 800);
-    assert_eq!(provider.requests.len(), 1);
+    assert_eq!(provider.requests[1].2, 800);
+    assert_eq!(provider.requests.len(), 2);
 }
 
 #[tokio::test]
@@ -3223,4 +3227,97 @@ async fn pressure_retries_the_exact_chunk_after_both_size_and_length_recovery() 
     assert_eq!(provider.outputs, [small, small, big, big, small]);
     assert_eq!(result.requests, 5);
     assert_eq!(result.chunks, 2);
+}
+
+#[tokio::test]
+async fn repeated_truncation_splits_only_the_unfinished_segment() {
+    let history = projection(vec![Message::text(Role::User, "💡".repeat(2_100))]);
+    let plan = manual(&history, retry_policy());
+    let source = transcript(plan.messages_to_summarize());
+    let length = SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![ContentBlock::text("discard this")],
+    };
+    let mut provider = Scripted::new([
+        Ok(SummaryResponse::text("prior")),
+        Ok(length.clone()),
+        Ok(length),
+        Ok(SummaryResponse::text("middle")),
+        Ok(SummaryResponse::text("complete")),
+    ]);
+    let result = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(result.summary, "complete");
+    assert_eq!((result.chunks, result.requests), (3, 5));
+    let calls = provider.requests;
+    assert_eq!(calls[1].0, calls[2].0);
+    assert!(calls[3].0.len() < calls[2].0.len());
+    assert_eq!(
+        calls.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
+        ["", "prior", "prior", "prior", "middle"]
+    );
+    assert_eq!(
+        format!("{}{}{}", calls[0].0, calls[3].0, calls[4].0),
+        source
+    );
+    assert_eq!(result.summarized_bytes as usize, source.len());
+}
+
+#[tokio::test]
+async fn truncation_at_the_minimum_segment_stops_without_a_checkpoint() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(5_000))]);
+    let mut provider = Scripted::new(std::iter::repeat_n(
+        Ok(SummaryResponse {
+            finish: SummaryFinish::Length,
+            content: vec![],
+        }),
+        5,
+    ));
+    let failure = prepare_checkpoint(
+        manual(&history, retry_policy()),
+        &mut provider,
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure, CompactionError::TruncatedSummary);
+    assert_eq!(
+        provider
+            .requests
+            .iter()
+            .map(|c| c.0.len())
+            .collect::<Vec<_>>(),
+        [4096, 4096, 2048, 1024, 512]
+    );
+}
+
+#[tokio::test]
+async fn pressure_after_repeated_truncation_preserves_the_split() {
+    let history = projection(vec![Message::text(Role::User, "x".repeat(5_000))]);
+    let plan = || manual(&history, retry_policy());
+    let length = SummaryResponse {
+        finish: SummaryFinish::Length,
+        content: vec![],
+    };
+    let mut provider = RetrySummary {
+        resume: SummaryRetry::default(),
+        calls: Vec::new(),
+        outputs: Vec::new(),
+        responses: VecDeque::from([Ok(length.clone()), Ok(length), pressure()]),
+    };
+    let token = Cancellation::default();
+    assert!(matches!(
+        prepare_checkpoint(plan(), &mut provider, &token).await,
+        Err(CompactionError::Provider(
+            SummaryFailure::PoolExhausted { .. }
+        ))
+    ));
+    let result = prepare_checkpoint(plan(), &mut provider, &token)
+        .await
+        .unwrap();
+    assert_eq!(provider.calls[2].0.len(), 2048);
+    assert_eq!(provider.calls[2], provider.calls[3]);
+    assert_eq!(provider.outputs[2], provider.outputs[3]);
+    assert_eq!((result.chunks, result.requests), (2, 5));
 }

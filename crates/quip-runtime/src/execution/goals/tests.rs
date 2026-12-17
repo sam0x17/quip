@@ -1925,3 +1925,110 @@ fn interrupted_answer(started: bool) {
         }
     }
 }
+
+#[test]
+fn a_goal_blocked_by_a_truncated_summary_can_resume_after_restart() {
+    let current = quip_agent::executor::ExecutorError::Context(
+        quip_agent::compaction::CompactionError::TruncatedSummary.to_string(),
+    )
+    .to_string();
+    assert_eq!(current, SUMMARY_LENGTH_LIMIT);
+    for reason in [
+        "executor invariant: summary remained truncated after the permitted output retry",
+        current.as_str(),
+    ] {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut store = Store::open(&path).unwrap();
+        let blobs = BlobStore::open(directory.path().join("blobs")).unwrap();
+        let (session, goal) = create_goal(&mut store, &blobs, directory.path());
+        let mut fixture = Fixture {
+            _directory: directory,
+            store,
+            blobs,
+            session,
+            goal,
+        };
+        let run = fixture.claim();
+        let lease = run.lease();
+        let id = ToolInvocationId::new();
+        fixture.execute(Command::PrepareTool {
+            lease,
+            id,
+            call_id: id.to_string(),
+            name: "edit".into(),
+            arguments: serde_json::json!({}),
+            effect: EffectKind::Mutating,
+        });
+        fixture.execute(Command::StartTool { lease, id });
+        fixture.execute(Command::SettleTool {
+            lease,
+            id,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text("Done.")],
+                is_error: false,
+                structured_content: serde_json::Value::Null,
+            },
+        });
+        fixture.execute(Command::SetRunState {
+            lease,
+            state: RunState::Blocked,
+            reason: Some(reason.into()),
+        });
+        fixture.settle(&run, true);
+        let held = fixture.view();
+        assert_eq!(held.record.checkpoint.status, GoalStatusKind::Blocked);
+        assert!(held.reason.as_deref().unwrap().contains("/goal resume"));
+        let tool = fixture.store.get_tool(id).unwrap();
+        drop(fixture.store);
+        fixture.store = Store::open(&path).unwrap();
+        assert_eq!(fixture.view(), held);
+        assert_eq!(fixture.store.next_goal_wake().unwrap(), None);
+        fixture.control(
+            GoalUserCommand::Resume {
+                target: target(&held),
+                retry_item: None,
+            },
+            true,
+        );
+        let record = fixture.store.get_goal(goal).unwrap();
+        let (resumed, turn, _) = claim(&mut fixture.store, &fixture.blobs, &record)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, lease.run_id);
+        assert_eq!(resumed.epoch, lease.epoch + 2);
+        assert!(!turn.retry_output);
+        assert_eq!(fixture.store.get_tool(id).unwrap(), tool);
+    }
+}
+
+#[test]
+fn a_similar_error_cannot_release_a_goal_dependency() {
+    let mut fixture = Fixture::new();
+    let run = fixture.claim();
+    fixture.execute(Command::SetRunState {
+        lease: run.lease(),
+        state: RunState::Blocked,
+        reason: Some(format!("{LEGACY_SUMMARY_LIMIT} (unexpected failure)")),
+    });
+    fixture.settle(&run, true);
+    let held = fixture.view();
+    let result = control::apply(
+        &mut fixture.store,
+        &fixture.blobs,
+        &GoalRequest {
+            id: CommandId::new(),
+            session_id: fixture.session,
+            command: GoalUserCommand::Resume {
+                target: target(&held),
+                retry_item: None,
+            },
+        },
+        true,
+    );
+    assert!(result.is_err());
+    assert_eq!(fixture.view(), held);
+}

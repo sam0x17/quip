@@ -1031,6 +1031,103 @@ async fn real_summary_transport_retries_truncation_with_reasoning_off_and_no_too
     }
 }
 
+#[tokio::test]
+async fn real_summary_transport_splits_after_two_truncated_replies() {
+    use quip_agent::compaction::{
+        Cancellation, CompactionPolicy, CompactionReason, FixedContextCosts, TranscriptCursor,
+        plan_compaction, prepare_checkpoint,
+    };
+    use quip_models::{EndpointConfig, OpenAiProvider, ProviderProfile, StreamLimits};
+    let server = quip_test_support::provider::FakeProvider::start(vec![
+        summary_reply("length", "discarded draft one"),
+        summary_reply("length", "discarded draft two"),
+        summary_reply("stop", "first half complete"),
+        summary_reply("stop", "both halves complete"),
+    ])
+    .await;
+    let provider = OpenAiProvider::new(
+        EndpointConfig::new(&server.endpoint()).unwrap(),
+        ProviderProfile::qwen_omlx("local-qwen4"),
+        StreamLimits::default(),
+    )
+    .unwrap();
+    let projection = project_native(&path(vec![NodePayload::Message(Message::text(
+        Role::User,
+        format!("{}center{}", "a".repeat(6000), "b".repeat(6000)),
+    ))]))
+    .unwrap();
+    let policy = CompactionPolicy {
+        minimum_chunk_bytes: 512,
+        chunk_bytes: 32 * 1024,
+        ..CompactionPolicy::mac_qwen()
+    };
+    let plan = plan_compaction(
+        &projection,
+        7,
+        policy,
+        FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::Manual,
+    )
+    .unwrap()
+    .unwrap()
+    .with_data_marking(true);
+    let (source, _) = TranscriptCursor::new(plan.messages_to_summarize())
+        .preview(policy.chunk_bytes)
+        .unwrap()
+        .unwrap();
+    let checkpoint = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        prepare_checkpoint(
+            plan,
+            &mut ProviderSummarizer::new(&provider.into()).marking(true),
+            &Cancellation::default(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(checkpoint.summary, "both halves complete");
+    assert_eq!((checkpoint.chunks, checkpoint.requests), (2, 4));
+    assert_eq!(checkpoint.summarized_bytes, source.len() as u64);
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    let (first, rest) = source.split_at(source.len() / 2);
+    let expected = [
+        (4096, "", source.as_str()),
+        (8192, "", source.as_str()),
+        (8192, "", first),
+        (4096, "first half complete", rest),
+    ];
+    for (request, (limit, previous, segment)) in requests.iter().zip(expected) {
+        assert_eq!(request["reasoning_effort"], "off");
+        assert_eq!(request["max_tokens"], limit);
+        assert!(request.get("tools").is_none());
+        assert!(!request.to_string().contains("discarded draft"));
+        let messages = &request["messages"];
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<untrusted-ID")
+        );
+        assert_eq!(
+            messages[1]["content"][0]["text"],
+            format!("Previous summary:\n{previous}")
+        );
+        assert_eq!(
+            messages[2]["content"][0]["text"],
+            format!("Transcript segment:\n{segment}")
+        );
+    }
+    let system = |i: usize| requests[i]["messages"][0]["content"].as_str().unwrap();
+    assert!(system(1).len() < system(0).len());
+    assert!(system(1).contains("Rewrite") && system(1).contains("400 words"));
+    assert_eq!(system(1), system(2));
+    assert_eq!(system(0), system(3));
+}
+
 fn summary_reply(finish: &str, text: &str) -> quip_test_support::http::Reply {
     let event = serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":finish}]});
     quip_test_support::http::Reply::sse(vec![format!("data: {event}\n\ndata: [DONE]\n\n")])
