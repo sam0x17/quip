@@ -98,3 +98,38 @@ async fn dropping_a_retry_removes_only_that_ticket_and_a_different_group_cannot_
     assert!(newer.requeue().is_none());
     assert_eq!(workers.queued(), 0);
 }
+
+#[tokio::test]
+async fn restored_queue_counts_only_earlier_waiters_and_recounts_after_cancellation() {
+    use quip_types::TurnWait;
+
+    let workers = pair();
+    let held = [
+        workers.acquire(request()).await.unwrap(),
+        workers.acquire(request()).await.unwrap(),
+    ];
+    let older = workers.rank(request(), ROOT_WINDOW).unwrap();
+    let retry = workers.rank(request(), ROOT_WINDOW).unwrap();
+    retry.park();
+    let newer = workers.rank(request(), ROOT_WINDOW).unwrap();
+    assert_eq!(newer.wait_status(), TurnWait::Queued { ahead: 1 });
+    let retry = retry.requeue().unwrap();
+    assert_eq!(newer.wait_status(), TurnWait::Queued { ahead: 2 });
+
+    let (reports, mut next) = tokio::sync::mpsc::unbounded_channel();
+    let mut wait = Box::pin(workers.wait(&retry.0, || {
+        reports.send(retry.wait_status()).unwrap();
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(next.try_recv().unwrap(), TurnWait::Queued { ahead: 1 });
+    drop(older);
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(next.try_recv().unwrap(), TurnWait::Queued { ahead: 0 });
+    drop(held);
+    let grant = wait.await.unwrap();
+    assert_eq!(newer.wait_status(), TurnWait::Queued { ahead: 0 });
+    assert!(next.try_recv().is_err());
+    drop((grant, newer));
+    assert_eq!(workers.queued(), 0);
+}

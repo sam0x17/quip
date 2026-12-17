@@ -97,10 +97,6 @@ impl Bindings {
         (!self.closed.load(Ordering::Acquire)).then(|| Discovery(self.workers.clone()))
     }
 
-    pub(super) fn remember_worker(&self, worker: Worker) {
-        Discovery(self.workers.clone()).remember(worker);
-    }
-
     pub(super) fn workers_gone(&self) -> bool {
         let mut workers = self.workers.lock().expect("worker exit checks");
         workers.retain(|&worker| !Self::absent(worker));
@@ -108,9 +104,10 @@ impl Bindings {
     }
 
     async fn checked_worker(&self, gate: &LlamaGate) -> Result<Identity, LlamaError> {
-        let identity = gate.loader.fixed_worker().await?;
-        self.remember_worker(identity.worker);
-        Ok(identity)
+        // A replacement can fail the identity check or outlive a cancelled
+        // check. Track it during discovery, before comparing it to the load.
+        let scan = self.discovery().ok_or(LlamaError::Busy)?;
+        gate.loader.fixed_worker(scan).await
     }
 
     fn current(&self) -> std::sync::MutexGuard<'_, Option<Arc<Binding>>> {

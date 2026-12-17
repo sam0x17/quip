@@ -105,6 +105,9 @@ impl Installation {
             .tempdir_in(&self.config)?;
         let root = build.path();
         let mut command = build_command(&self.cargo, root, &cache.path, revision);
+        development_profile(&mut command, self.cargo.profile.as_deref(), |key| {
+            std::env::var_os(key).is_some()
+        });
         workspace_wrapper(
             &mut command,
             root,
@@ -245,13 +248,26 @@ impl BuildTarget {
             return Ok(None);
         }
         let lock = private_file(&config.join(LOCK), 0, build)?;
-        lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Quip source build cache is in use",
-            ),
-            TryLockError::Error(error) => error,
-        })?;
+        // An unrelated fork can hold a copy of a just-closed descriptor
+        // until exec. Allow that handoff to finish, but never queue a clean
+        // behind an ongoing build.
+        let mut retries = 10;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if retries > 0 => {
+                    retries -= 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Quip source build cache is in use",
+                    ));
+                }
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
         let target = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == io::ErrorKind::NotFound && build => {
@@ -358,6 +374,27 @@ fn isolate_executable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The workspace tunes packaged binaries for size. For frequent main
+/// updates, use Cargo's default release parallelism and skip cross-crate
+/// link-time optimization. Keep the release optimization level and strip
+/// settings, along with any explicit profile overrides from the caller.
+fn development_profile(
+    command: &mut Command,
+    profile: Option<&str>,
+    configured: impl Fn(&str) -> bool,
+) {
+    if matches!(profile, None | Some("release")) {
+        for (key, value) in [
+            ("CARGO_PROFILE_RELEASE_LTO", "false"),
+            ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16"),
+        ] {
+            if !configured(key) {
+                command.env(key, value);
+            }
+        }
+    }
+}
+
 /// Cargo can treat two Git checkouts with the same package versions as
 /// fresh even when their sources differ. Cargo includes the workspace
 /// wrapper's path in artifact hashes for workspace members only. Give the
@@ -403,13 +440,28 @@ async fn verify_revision(
 ) -> io::Result<()> {
     let short = &validate_revision(revision)?[..12];
     let version = semver::Version::parse(version).map_err(|_| stale_build())?;
-    let mut command = Command::new(executable);
-    command.current_dir(root).arg("--version");
-    let output = run(command, "quip --version", Some(Duration::from_secs(15))).await?;
+    let output = version_output(executable, root).await?;
     if output != format!("quip {version} ({short})\n").as_bytes() {
         return Err(stale_build());
     }
     Ok(())
+}
+
+// On Linux, a concurrent fork can briefly retain a writable descriptor
+// for the newly created file until exec. Retry only a refused spawn.
+async fn version_output(executable: &Path, root: &Path) -> io::Result<Vec<u8>> {
+    let mut retries = 10;
+    loop {
+        let mut command = Command::new(executable);
+        command.current_dir(root).arg("--version");
+        match run(command, "quip --version", Some(Duration::from_secs(15))).await {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy && retries > 0 => {
+                retries -= 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Build `revision` into a fresh Cargo install root. Only compiler output
@@ -633,11 +685,41 @@ mod tests {
     }
 
     #[test]
+    fn git_update_uses_parallel_release_defaults_and_respects_custom_profiles() {
+        fn overrides(profile: Option<&str>, configured: &str) -> Vec<(String, String)> {
+            let mut command = Command::new("cargo");
+            development_profile(&mut command, profile, |name| name == configured);
+            command
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_str().unwrap().to_owned(),
+                        v.unwrap().to_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        }
+        let defaults = overrides(None, "");
+        assert_eq!(defaults, overrides(Some("release"), ""));
+        assert_eq!(
+            defaults,
+            [
+                ("CARGO_PROFILE_RELEASE_CODEGEN_UNITS".into(), "16".into()),
+                ("CARGO_PROFILE_RELEASE_LTO".into(), "false".into()),
+            ]
+        );
+        assert_eq!(overrides(None, &defaults[0].0), defaults[1..]);
+        assert_eq!(overrides(None, &defaults[1].0), defaults[..1]);
+        assert!(overrides(Some("production"), "").is_empty());
+        assert!(overrides(Some("dev"), "").is_empty());
+    }
+
+    #[test]
     fn workspace_cache_key_changes_with_the_revision_and_keeps_compiler_arguments() {
         let (_root, config) = config();
         let inner = config.join("custom compiler wrapper ' $");
-        fs::write(&inner, "#!/bin/sh\nprintf 'wrapped: '\nexec \"$@\"\n").unwrap();
-        fs::set_permissions(&inner, Permissions::from_mode(0o700)).unwrap();
+        symlink("/bin/sh", &inner).unwrap();
         let mut paths = Vec::new();
         for (revision, inherited, expected) in [
             (OLD, None, "one two|$three"),
@@ -652,15 +734,22 @@ mod tests {
                 Some(path.as_os_str())
             )));
             assert!(environment.contains(&(std::ffi::OsStr::new("QUIP_BUILD_COMMIT"), None)));
-            let output = std::process::Command::new(&path)
-                .envs(
-                    environment
-                        .into_iter()
-                        .filter_map(|(k, v)| v.map(|v| (k, v))),
-                )
-                .args(["printf", "%s|%s", "one two", "$three"])
-                .output()
-                .unwrap();
+            // Read the script with its interpreter. Other test threads may
+            // still have a writable descriptor between fork and exec.
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
+            assert!(fs::read(&path).unwrap().starts_with(b"#!/bin/sh\n"));
+            let mut shell = std::process::Command::new("/bin/sh");
+            shell.arg(&path).envs(
+                environment
+                    .into_iter()
+                    .filter_map(|(k, v)| v.map(|v| (k, v))),
+            );
+            if revision == OLD {
+                shell.args(["printf", "%s|%s"]);
+            } else {
+                shell.args(["-c", r#"printf 'wrapped: %s|%s' "$1" "$2""#, "compiler"]);
+            }
+            let output = shell.args(["one two", "$three"]).output().unwrap();
             assert!(output.status.success());
             assert_eq!(output.stdout, expected.as_bytes());
             paths.push(path);

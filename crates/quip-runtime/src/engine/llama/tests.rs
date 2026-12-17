@@ -2015,10 +2015,9 @@ pub(crate) mod linux {
             .spawn()
             .unwrap();
         let input = escaped.stdin.take().unwrap();
-        gate.slots
-            .remember_worker(crate::engine::llama::placement::Worker::observed_child(
-                escaped.id().unwrap(),
-            ));
+        gate.slots.discovery().unwrap().remember(
+            crate::engine::llama::placement::Worker::observed_child(escaped.id().unwrap()),
+        );
         assert_eq!(
             gate.activity.release(&gate.loader.router).await.unwrap(),
             idle::Release::Unloaded

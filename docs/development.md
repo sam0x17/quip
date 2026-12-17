@@ -2241,6 +2241,12 @@ Updates from the official Git repository reuse Cargo build output in
 `~/.quip/target` (under `QUIP_CONFIG_HOME` when set). Each revision still
 gets a fresh install directory and a separate Cargo workspace wrapper.
 Cargo recompiles Quip's own crates while reusing unchanged dependencies.
+For the release profile, Git updates use Cargo's default 16 codegen units
+and turn off cross-crate link-time optimization to shorten rebuilds. This
+can increase the size of the executable. To keep the workspace's settings,
+run `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_LTO=thin quip update`.
+These environment variables also take precedence over profile values in Cargo
+configuration files. Custom profile names retain their original settings.
 Before staging the executable Quip compares the full commit in Cargo's
 receipt and the short commit printed by the new binary with the requested
 revision. The crates.io updater uses its own build directories.

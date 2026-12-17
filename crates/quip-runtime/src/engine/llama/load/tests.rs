@@ -2913,6 +2913,66 @@ mod fixed_slots {
         assert_eq!(harness.fake.load_requests(), 1);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn later_worker_checks_track_a_replacement_outside_the_router_group() {
+        use std::{os::unix::fs::symlink, process::Stdio};
+
+        for capped in [false, true] {
+            let mut harness = loaded().await;
+            // Only the replacement appears as our child in this private
+            // process list. Keep its real start time and separate group.
+            let mut child = tokio::process::Command::new("/bin/cat")
+                .env_clear()
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            harness.gate.loader.router_pid = std::process::id();
+            harness.fake.with(|state| {
+                let root = &state.proc.as_ref().unwrap().root;
+                symlink(format!("/proc/{pid}"), root.join(pid.to_string())).unwrap();
+                if capped {
+                    state.more_gpus[0].limit_mib = Some(WORKER_MIB);
+                }
+            });
+            let gate = Arc::new(harness.gate);
+            let _pool = FixedPool::new(&gate).unwrap();
+            let lease = gate.acquire().unwrap();
+            assert!(gate.slots.workers_gone());
+            if capped {
+                let worker = gate.loader.state.lock().await.worker.unwrap();
+                assert!(matches!(
+                    gate.loader.fixed_dispatch(&gate, worker).await,
+                    Err(LlamaError::Admission(_))
+                ));
+            } else {
+                assert!(matches!(
+                    FixedSlots::bind(gate.clone()).await,
+                    Err(LlamaError::InvalidStatus)
+                ));
+            }
+            drop(lease);
+            if capped {
+                await_retirement(&gate, &harness.fake).await;
+            }
+            gate.slots.close();
+            assert!(!gate.slots.workers_gone(), "capped={capped}");
+            drop(child.stdin.take());
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
+            assert!(gate.slots.workers_gone());
+        }
+    }
+
     #[tokio::test]
     async fn a_worker_change_invalidates_a_pending_idle_sample() {
         let harness = loaded().await;

@@ -88,6 +88,16 @@ impl Rank {
         self.0.order.request.session
     }
 
+    /// Count earlier tickets in the current queue. A parked retry rejoins
+    /// at its old rank, potentially ahead of several newer requests.
+    fn wait_status(&self) -> quip_types::TurnWait {
+        let queue = self.0.queue.lock().unwrap_or_else(|err| err.into_inner());
+        let ahead = queue.waiting.range(..self.0.order.ticket).count();
+        quip_types::TurnWait::Queued {
+            ahead: u32::try_from(ahead).unwrap_or(u32::MAX),
+        }
+    }
+
     pub(in crate::engine) fn park(&self) {
         self.0.withdraw();
     }
@@ -392,7 +402,7 @@ impl Workers {
         root_window: u64,
     ) -> Result<(usize, Reservation), Refusal> {
         let ticket = self.enqueue(request, root_window)?;
-        self.wait(&ticket).await
+        self.wait(&ticket, || {}).await
     }
 
     #[cfg(test)]
@@ -412,7 +422,10 @@ impl Workers {
         if !Arc::ptr_eq(&self.queue, &rank.0.queue) {
             return Err(Refusal::InvalidPlan);
         }
-        self.wait(&rank.0).await
+        self.wait(&rank.0, || {
+            quip_agent::executor::name_route_wait(rank.wait_status())
+        })
+        .await
     }
 
     fn enqueue(&self, mut request: Request, root_window: u64) -> Result<Ticket, Refusal> {
@@ -450,7 +463,11 @@ impl Workers {
         })
     }
 
-    async fn wait(&self, ticket: &Ticket) -> Result<(usize, Reservation), Refusal> {
+    async fn wait(
+        &self,
+        ticket: &Ticket,
+        mut on_wait: impl FnMut(),
+    ) -> Result<(usize, Reservation), Refusal> {
         loop {
             let change = self.changed.notified();
             tokio::pin!(change);
@@ -459,6 +476,7 @@ impl Workers {
                 self.changed.notify_waiters();
                 return Ok(grant);
             }
+            on_wait();
             // An abandoned stream may be the last event in this group.
             // A waiter owns its deadline even without a status reader or
             // a drain monitor. Expiry flags uncertainty, never frees a slot.

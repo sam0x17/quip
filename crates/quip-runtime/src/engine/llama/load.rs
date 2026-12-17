@@ -231,9 +231,9 @@ const UNREADABLE_READINGS: u32 = 12;
 /// cannot fix a worker whose own retained allocation is too large.
 const LOW_RESERVE_READINGS: u8 = 3;
 
-enum Target {
+enum Target<'a> {
     Load,
-    Resident(Option<Worker>),
+    Resident(&'a Activity, Option<Worker>),
 }
 
 /// How the GPU answered one admission check.
@@ -576,7 +576,12 @@ impl Loader {
             self.check_approval().map_err(LlamaError::Admission)?;
             let sampled = self.clock.now();
             let message = match self
-                .admit(None, Target::Resident(Some(worker)), None, &mut dispatch)
+                .admit(
+                    None,
+                    Target::Resident(activity, Some(worker)),
+                    None,
+                    &mut dispatch,
+                )
                 .await
             {
                 Err(error @ LoadError::ResidentLimit(_)) => {
@@ -617,7 +622,7 @@ impl Loader {
         match self
             .admit(
                 None,
-                Target::Resident(Some(worker)),
+                Target::Resident(activity, Some(worker)),
                 None,
                 &mut Dispatch::default(),
             )
@@ -667,7 +672,10 @@ impl Loader {
 
     /// Use the exact worker whose full load was checked. A new server
     /// process, including one with the same PID, has different slots.
-    pub(super) async fn fixed_worker(&self) -> Result<super::slots::Identity, LlamaError> {
+    pub(super) async fn fixed_worker(
+        &self,
+        scan: super::slots::Discovery,
+    ) -> Result<super::slots::Identity, LlamaError> {
         let offload = self
             .offload
             .as_ref()
@@ -684,10 +692,9 @@ impl Loader {
         let state = self.state.lock().await;
         let worker = state.worker.ok_or(LlamaError::InvalidStatus)?;
         if state.failure.is_some()
-            || self
-                .placement()
-                .ok_or(LlamaError::InvalidStatus)?
-                .worker(self.router_pid)
+            || offload
+                .placement
+                .discover(self.router_pid, Some(scan))
                 .await
                 != Some(worker)
         {
@@ -730,6 +737,7 @@ impl Loader {
     /// worker start time again after reading the process list.
     async fn capped_worker<'a>(
         &self,
+        activity: &Activity,
         gpu: Option<&'a GpuState>,
         worker: Option<Worker>,
     ) -> Result<Option<(&'a GpuState, u32)>, LoadError> {
@@ -749,7 +757,11 @@ impl Loader {
             .as_ref()
             .map_or(1, |split| split.devices.len());
         if gpu.devices.len() != count
-            || offload.placement.worker(self.router_pid).await != Some(worker)
+            || offload
+                .placement
+                .discover(self.router_pid, activity.discovery())
+                .await
+                != Some(worker)
         {
             return Err(unverifiable());
         }
@@ -908,7 +920,7 @@ impl Loader {
                     // compute job.
                     let full_window =
                         u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS;
-                    let target = Target::Resident(state.worker);
+                    let target = Target::Resident(activity, state.worker);
                     return Ok(match self.admit(None, target, None, dispatch).await? {
                         Admit::Wait(message) => Pass::Wait(message),
                         Admit::Go(gpu) => {
@@ -1084,7 +1096,7 @@ impl Loader {
     async fn admit(
         &self,
         need: Option<LoadNeed>,
-        target: Target,
+        target: Target<'_>,
         failure: Option<&Failure>,
         dispatch: &mut Dispatch,
     ) -> Result<Admit, LoadError> {
@@ -1123,11 +1135,11 @@ impl Loader {
         dispatch.unreadable = 0;
         let mut need = need;
         let mut limit_wait = None;
-        if let Target::Resident(worker) = target {
+        if let Target::Resident(activity, worker) = target {
             // A sibling can borrow the fixed pool's reserve briefly.
             // Its existing final check retries that condition only.
             let reserve = if self.pool.is_some() { 0 } else { RESERVE_MIB };
-            if let Some((gpu, pid)) = self.capped_worker(Some(&gpu), worker).await? {
+            if let Some((gpu, pid)) = self.capped_worker(activity, Some(&gpu), worker).await? {
                 gpu.check_resident_limits(pid, reserve)
                     .map_err(LoadError::ResidentLimit)?;
             }
@@ -1350,7 +1362,7 @@ impl Loader {
         // activity. A real cap overrun always retires this worker.
         let reserve = if self.pool.is_some() { 0 } else { RESERVE_MIB };
         let budget = self
-            .capped_worker(gpu.as_ref(), worker)
+            .capped_worker(activity, gpu.as_ref(), worker)
             .await?
             .map_or(Ok(()), |(gpu, pid)| gpu.check_resident_limits(pid, reserve));
         if budget.is_err() {

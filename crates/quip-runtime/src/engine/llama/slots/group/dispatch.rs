@@ -4,8 +4,8 @@ use super::{
     *,
 };
 use crate::capacity::elastic::ROOT_WINDOW;
-use quip_agent::executor::{PoolAdmission, RouteTurn, name_route_wait};
-use quip_types::{SessionId, TurnWait};
+use quip_agent::executor::{PoolAdmission, RouteTurn};
+use quip_types::SessionId;
 use std::pin::Pin;
 
 struct Pending {
@@ -88,9 +88,6 @@ impl Group {
             exclusive: turn.exclusive,
         };
         let pending = turn.take::<Pending>();
-        name_route_wait(TurnWait::Queued {
-            ahead: self.queued().saturating_sub(usize::from(pending.is_some())) as _,
-        });
         let (_, provider, gate, attempt) = if let Some(ticket) = pending {
             if ticket.request != request {
                 return Err("The queued request changed before reassignment.".into());
