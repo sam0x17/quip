@@ -26,7 +26,7 @@ struct Domain {
 
 /// Admissions for one verified group of resident Linux workers.
 pub struct Workers {
-    queue: Arc<Mutex<Queue>>,
+    queue: Mutex<Queue>,
     changed: Arc<Notify>,
     child_window: u64,
 }
@@ -39,6 +39,18 @@ struct Queue {
     // replacement when the last compatible ledger closes.
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     members: Vec<Member>,
+    waiters: Arc<Mutex<Waiters>>,
+    #[cfg(test)]
+    handed_off: Option<std::sync::Weak<Mutex<Waiters>>>,
+    #[cfg(test)]
+    inherited: bool,
+}
+
+// Only these orders and their clock can move between compatible groups.
+// A ticket never retains a worker, its lease or its local reservation.
+#[derive(Default)]
+struct Waiters {
+    changed: Option<Arc<Notify>>,
     waiting: BTreeMap<u64, Order>,
     next: u64,
 }
@@ -53,7 +65,7 @@ enum Member {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 impl Queue {
-    fn demand(&self) -> usize {
+    fn demand(&self, waiting: usize) -> usize {
         let idle = self
             .domains
             .iter()
@@ -66,14 +78,18 @@ impl Queue {
                 state.accepting && state.rows.is_empty()
             })
             .count();
-        self.waiting.len().saturating_sub(idle)
+        waiting.saturating_sub(idle)
+    }
+}
+
+impl Queue {
+    fn orders(&self) -> MutexGuard<'_, Waiters> {
+        self.waiters.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
 struct Ticket {
-    // Own the queue identity, never the worker group or its shutdown.
-    queue: Arc<Mutex<Queue>>,
-    changed: Arc<Notify>,
+    waiters: Arc<Mutex<Waiters>>,
     order: Order,
 }
 
@@ -91,8 +107,8 @@ impl Rank {
     /// Count earlier tickets in the current queue. A parked retry rejoins
     /// at its old rank, potentially ahead of several newer requests.
     fn wait_status(&self) -> quip_types::TurnWait {
-        let queue = self.0.queue.lock().unwrap_or_else(|err| err.into_inner());
-        let ahead = queue.waiting.range(..self.0.order.ticket).count();
+        let waiters = self.0.orders();
+        let ahead = waiters.waiting.range(..self.0.order.ticket).count();
         quip_types::TurnWait::Queued {
             ahead: u32::try_from(ahead).unwrap_or(u32::MAX),
         }
@@ -106,19 +122,14 @@ impl Rank {
     /// family, window, exclusivity and backfill deadline. Dropping the rank
     /// removes this wait even if its owner never polls the retry.
     pub(in crate::engine) fn requeue(self) -> Option<Self> {
-        let Ticket {
-            queue,
-            changed,
-            order,
-        } = &self.0;
-        {
-            let mut queue = queue.lock().unwrap_or_else(|err| err.into_inner());
-            if queue.closed {
-                return None;
-            }
-            let previous = queue.waiting.insert(order.ticket, *order);
+        let changed = {
+            let mut waiters = self.0.orders();
+            let changed = waiters.changed.clone()?;
+            let order = self.0.order;
+            let previous = waiters.waiting.insert(order.ticket, order);
             debug_assert!(previous.is_none());
-        }
+            changed
+        };
         changed.notify_waiters();
         Some(self)
     }
@@ -131,16 +142,20 @@ impl Drop for Ticket {
 }
 
 impl Ticket {
+    fn orders(&self) -> MutexGuard<'_, Waiters> {
+        self.waiters.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     fn withdraw(&self) {
-        if self
-            .queue
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .waiting
-            .remove(&self.order.ticket)
-            .is_some()
-        {
-            self.changed.notify_waiters();
+        let changed = {
+            let mut waiters = self.orders();
+            if waiters.waiting.remove(&self.order.ticket).is_none() {
+                return;
+            }
+            waiters.changed.clone()
+        };
+        if let Some(changed) = changed {
+            changed.notify_waiters();
         }
     }
 }
@@ -234,10 +249,14 @@ impl Workers {
             })
             .collect();
         Ok(Self {
-            queue: Arc::new(Mutex::new(Queue {
+            queue: Mutex::new(Queue {
                 domains,
+                waiters: Arc::new(Mutex::new(Waiters {
+                    changed: Some(changed.clone()),
+                    ..Waiters::default()
+                })),
                 ..Queue::default()
-            })),
+            }),
             changed,
             child_window: candidate.evaluation().child_window,
         })
@@ -260,8 +279,11 @@ impl Workers {
     // warm idle slots and pending loads once, under the admission lock.
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(in crate::engine) fn claim_load(&self, index: usize) -> bool {
-        let mut queue = self.queue();
-        if queue.closed || queue.waiting.is_empty() || queue.members[index] != Member::Ready {
+        let queue = &mut *self.queue();
+        // A cancellation can take the order lock without the group lock.
+        // Hold both from the demand check through the load claim.
+        let orders = queue.waiters.lock().unwrap_or_else(|err| err.into_inner());
+        if queue.closed || orders.waiting.is_empty() || queue.members[index] != Member::Ready {
             return false;
         }
         let mut loading = 0;
@@ -279,7 +301,9 @@ impl Workers {
                 Member::Owned => {}
             }
         }
-        if loading >= queue.demand() || preferred.map(|(_, i)| i.0) != Some(index) {
+        if loading >= queue.demand(orders.waiting.len())
+            || preferred.map(|(_, i)| i.0) != Some(index)
+        {
             return false;
         }
         queue.members[index] = Member::Loading;
@@ -302,7 +326,7 @@ impl Workers {
     }
 
     pub fn queued(&self) -> usize {
-        self.queue().waiting.len()
+        self.queue().orders().waiting.len()
     }
 
     /// A closed generation refuses all still-unsent work. Running streams
@@ -310,6 +334,7 @@ impl Workers {
     pub fn close(&self) {
         let mut queue = self.queue();
         queue.closed = true;
+        queue.orders().changed = None;
         self.changed.notify_waiters();
         for domain in &queue.domains {
             domain.worker.ledger.close();
@@ -326,15 +351,18 @@ impl Workers {
         index: usize,
         worker: Worker,
     ) -> Result<(), Refusal> {
-        let mut queue = self.queue();
+        let queue = &mut *self.queue();
         if queue.closed {
             return Err(Refusal::Draining);
         }
         // The caller checked demand before loading. Commit only if
         // there is still work after concurrent arrivals and cancellations.
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let orders = queue.waiters.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         if !queue.members.is_empty()
-            && (queue.members.get(index) != Some(&Member::Loading) || queue.demand() == 0)
+            && (queue.members.get(index) != Some(&Member::Loading)
+                || queue.demand(orders.waiting.len()) == 0)
         {
             return Err(Refusal::Draining);
         }
@@ -419,9 +447,6 @@ impl Workers {
         &self,
         rank: &Rank,
     ) -> Result<(usize, Reservation), Refusal> {
-        if !Arc::ptr_eq(&self.queue, &rank.0.queue) {
-            return Err(Refusal::InvalidPlan);
-        }
         self.wait(&rank.0, || {
             quip_agent::executor::name_route_wait(rank.wait_status())
         })
@@ -440,25 +465,28 @@ impl Workers {
         if request.root == request.session {
             request.tokens = request.tokens.max(ROOT_WINDOW).max(root_window);
         }
-        let mut queue = self.queue();
+        let queue = self.queue();
+        if queue.closed {
+            return Err(Refusal::Draining);
+        }
         // Every supervised member has exactly one 128K slot. Do
         // not publish a ticket that none can ever serve.
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         if !queue.members.is_empty() && request.tokens > ROOT_WINDOW {
             return Err(Refusal::ContextOverflow);
         }
-        let ticket = queue.next;
-        queue.next = ticket.checked_add(1).ok_or(Refusal::Draining)?;
+        let mut waiters = queue.orders();
+        let ticket = waiters.next;
+        waiters.next = ticket.checked_add(1).ok_or(Refusal::Draining)?;
         let order = Order {
             ticket,
             rank: ticket,
             since: Instant::now(),
             request,
         };
-        queue.waiting.insert(ticket, order);
+        waiters.waiting.insert(ticket, order);
         Ok(Ticket {
-            queue: self.queue.clone(),
-            changed: self.changed.clone(),
+            waiters: queue.waiters.clone(),
             order,
         })
     }
@@ -512,17 +540,29 @@ impl Workers {
     }
 
     fn try_grant(&self, ticket: &Ticket) -> Result<Option<(usize, Reservation)>, Refusal> {
-        // All callers lock the queue first, then ledgers in plan order.
-        // No ledger ever locks the queue. An idle signal only wakes tasks.
-        let mut queue = self.queue();
+        // The group lock comes first. Only ticket order and cancellation
+        // can bypass it. Neither needs a ledger lock or the group lock.
+        let queue = self.queue();
+        if !Arc::ptr_eq(&queue.waiters, &ticket.waiters) {
+            // A retired owner recognizes only its own outgoing waiters.
+            #[cfg(test)]
+            if queue
+                .handed_off
+                .as_ref()
+                .is_some_and(|old| old.ptr_eq(&Arc::downgrade(&ticket.waiters)))
+            {
+                return Err(Refusal::Draining);
+            }
+            return Err(Refusal::InvalidPlan);
+        }
         if queue.closed {
             return Err(Refusal::Draining);
         }
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         let recovering = !queue.members.is_empty();
-        let Queue {
-            waiting, domains, ..
-        } = &mut *queue;
+        let domains = &queue.domains;
+        let mut orders = queue.orders();
+        let waiting = &mut orders.waiting;
         let mut states: Vec<_> = domains.iter().map(|d| d.worker.ledger.lock()).collect();
         let allowed = |index: usize, req: Request| {
             let role = domains[index].role;
@@ -625,5 +665,100 @@ impl Workers {
                 summary: SummaryRetry::default(),
             },
         )))
+    }
+}
+
+/// Ownership of a waiting set while the old processes are being reaped.
+/// Abandoning a handoff closes it even for parked, unpolled retries.
+#[cfg(test)]
+pub(in crate::engine) struct Transfer {
+    orders: Option<Arc<Mutex<Waiters>>>,
+    child_window: u64,
+}
+
+#[cfg(test)]
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if let Some(orders) = self.orders.take() {
+            orders.lock().unwrap_or_else(|err| err.into_inner()).changed = None;
+        }
+    }
+}
+
+#[cfg(test)]
+impl Queue {
+    // Independent admission only. An ordinary split or a different role
+    // would need its own check for every outstanding and parked request.
+    fn idle_independent(&self) -> bool {
+        !self.closed
+            && !self.domains.is_empty()
+            && self.domains.iter().all(|domain| {
+                let state = domain.worker.ledger.lock();
+                domain.role == Role::Any
+                    && state.rows.is_empty()
+                    && state.waiting.is_empty()
+                    && matches!(&state.plan,
+                        Plan::Llama { devices, sequences: 1, layout: Layout::Fixed, host_cache: false }
+                        if devices.as_slice() == [ROOT_WINDOW])
+            })
+    }
+
+    fn ready_for_orders(&self) -> bool {
+        // Supervised groups start with closed placeholder ledgers. An
+        // unsupervised group must have a live ledger for every worker.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if !self.members.is_empty() {
+            return self.members.iter().all(|member| *member == Member::Ready);
+        }
+        self.domains
+            .iter()
+            .all(|domain| domain.worker.ledger.lock().accepting)
+    }
+}
+
+#[cfg(test)]
+impl Workers {
+    /// Close the generation and take its orders only at an idle boundary.
+    /// A concurrent grant wins or loses under the same lock. Even an
+    /// unpublished grant prevents a handoff until its row is released.
+    pub(in crate::engine) fn handoff(&self) -> Option<Transfer> {
+        let mut queue = self.queue();
+        if !queue.idle_independent() {
+            return None;
+        }
+        queue.closed = true;
+        let orders = std::mem::take(&mut queue.waiters);
+        queue.handed_off = Some(Arc::downgrade(&orders));
+        for domain in &queue.domains {
+            domain.worker.ledger.close();
+        }
+        self.changed.notify_waiters();
+        Some(Transfer {
+            orders: Some(orders),
+            child_window: self.child_window,
+        })
+    }
+
+    pub(in crate::engine) fn handed_off(&self) -> bool {
+        self.queue().handed_off.is_some()
+    }
+
+    /// Install the original ordering before publishing this fresh group.
+    /// All admission, grants and stream receipts use its own ledgers.
+    pub(in crate::engine) fn adopt(&self, mut transfer: Transfer) -> Result<(), Refusal> {
+        let mut queue = self.queue();
+        if self.child_window != transfer.child_window
+            || queue.inherited
+            || queue.orders().next != 0
+            || !queue.idle_independent()
+            || !queue.ready_for_orders()
+        {
+            return Err(Refusal::InvalidPlan);
+        }
+        queue.waiters = transfer.orders.take().expect("owned transfer");
+        queue.inherited = true;
+        queue.orders().changed = Some(self.changed.clone());
+        self.changed.notify_waiters();
+        Ok(())
     }
 }

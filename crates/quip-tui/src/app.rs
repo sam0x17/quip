@@ -280,6 +280,7 @@ async fn run_client(
     app.apply_theme();
     let mut events = EventStream::new();
     let mut schedule = schedule::Schedule::default();
+    let mut title_at = None;
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut git_tick = tokio::time::interval(git::WATCH_INTERVAL);
@@ -312,6 +313,11 @@ async fn run_client(
             schedule::input_ready,
         );
         tokio::select! {
+            _ = sleep_until(title_at), if title_at.is_some() => {
+                let (title, next) = app.title_frame();
+                terminal.set_title(title)?;
+                title_at = next;
+            }
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
             _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
                 frames.receive(Cause::Tick, dirty);
@@ -446,7 +452,9 @@ async fn run_client(
                     if exit { break; }
                     frames.receive(Cause::Palette, dirty);
                     dirty |= app.take_palette(&mut probe);
-                    terminal.set_title(app.window_title())?;
+                    let (title, next) = app.title_frame();
+                    terminal.set_title(title)?;
+                    title_at = next;
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
@@ -482,7 +490,9 @@ async fn run_client(
                 if exit { break; }
                 frames.receive(Cause::Palette, dirty);
                 dirty |= app.take_palette(&mut probe);
-                terminal.set_title(app.window_title())?;
+                let (title, next) = app.title_frame();
+                terminal.set_title(title)?;
+                title_at = next;
                 app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     schedule.drew(Instant::now());
                     if layout == TerminalMode::Regular {

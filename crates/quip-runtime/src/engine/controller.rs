@@ -33,6 +33,8 @@ use tokio::{
 };
 
 mod gpu_switch;
+#[cfg(test)]
+mod independent;
 mod probe;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod rejoin;
@@ -1531,69 +1533,18 @@ impl EngineRoutes {
             );
         }
         #[cfg(test)]
-        {
-            // Never hold either the generation transition or the window
-            // queue while a worker loads. Withdrawal must be able to wake us.
-            let independent = {
-                let routes = self.current.lock().expect("engine routes mutex");
-                routes.as_ref().and_then(|generation| {
-                    let group = generation.inference.workers.clone()?;
-                    let (_, choices) = generation.capacity.of(model);
-                    Some((
-                        group,
-                        generation.activity.clone(),
-                        choices.effective(None),
-                        generation
-                            .capacity
-                            .other_health(model)
-                            .unwrap_or(&self.health)
-                            .clone(),
-                    ))
-                })
+        if let Some(workers) = self.worker_source(model) {
+            // Register under the transition lock. Keep only the order and
+            // removal claim while waiting for a worker or a replacement.
+            let wait = match workers.register(session, private, model, requested, _request) {
+                Ok(wait) => wait,
+                Err(reason) => return Routing::Blocked(reason),
             };
-            if let Some((group, activity, limit, health)) = independent {
-                if group.model != model {
-                    return Routing::Blocked("The requested model has no matching worker.".into());
-                }
-                let window = requested.unwrap_or(limit);
-                let too_large = || {
-                    Routing::Blocked(format!(
-                        "This chat needs a worker with at least {window} context tokens. Its saved window is unchanged."
-                    ))
-                };
-                if window > limit {
-                    return too_large();
-                }
-                drop(transition);
-                drop(turn);
-                let result = tokio::select! {
-                    biased;
-                    () = activity.revoked.cancelled() => return None.into(),
-                    () = health.wait_until_too_large(model, window) => return too_large(),
-                    result = group.dispatch(session, _request, window) => result,
-                };
-                let (provider, gate) = match result {
-                    Ok(pair) => pair,
-                    Err(reason) => return Routing::Blocked(reason),
-                };
-                let route = self.assign_route(
-                    (session, run, private),
-                    model,
-                    requested,
-                    claim,
-                    |generation| {
-                        Arc::ptr_eq(&activity, &generation.activity)
-                            .then(|| ManagedRoute::worker(provider, gate))
-                    },
-                );
-                if route.is_none()
-                    && health.tracks(model)
-                    && health.cap().is_some_and(|cap| window > cap)
-                {
-                    return too_large();
-                }
-                return route.into();
-            }
+            drop(transition);
+            drop(turn);
+            return self
+                .assign_worker(wait, (session, run, private), model, claim)
+                .await;
         }
         let mut route = self.route_current(session, run, private, model, requested, claim);
         // When the current generation already supports 1M, a later

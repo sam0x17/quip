@@ -1338,11 +1338,9 @@ impl Transcript {
     }
 }
 
-/// What live rows show besides their calls, by call ID: the spinner frame
-/// of each, and how long the call that is executing has run. A call that
+/// Elapsed time by call ID for an executing tool. A call that
 /// waits behind it, or that the model is still streaming, has no time.
 pub(crate) struct Live<'a> {
-    pub(crate) spinner: &'a dyn Fn(Option<&str>) -> char,
     pub(crate) elapsed: &'a dyn Fn(&str) -> Option<Duration>,
 }
 
@@ -1354,7 +1352,6 @@ impl Transcript {
     /// later spawn of its message is pending is its launch block, or its
     /// box, until the tree they share is drawn. Returns whether it drew a
     /// row.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn live_call(
         &self,
         rows: &mut Rows,
@@ -1362,7 +1359,6 @@ impl Transcript {
         view: &CallView<'_>,
         row: Option<Item>,
         spaced: bool,
-        spinner: char,
         elapsed: Option<Duration>,
     ) -> bool {
         let open = row
@@ -1376,7 +1372,7 @@ impl Transcript {
             if view.result.is_some() {
                 agent::rows(rows, width, std::slice::from_ref(view));
             } else {
-                compact::live(rows, width, view, spinner, elapsed);
+                compact::live(rows, width, view, elapsed);
             }
             if let Some(row) = row {
                 rows.region(start..rows.pushed, false, row, false);
@@ -1434,22 +1430,14 @@ impl Transcript {
                 node: call.node,
                 section: call.section,
             };
-            // A settled spawn waiting for its tree has no spinner or time.
+            // A settled spawn waiting for its tree has no running timer.
             let id = view.preview.id.as_deref().filter(|_| view.result.is_none());
             // A live row follows the blank row that spaces it.
             if let Some(id) = id {
                 starts.push((id.to_owned(), rows.pushed + usize::from(spaced)));
             }
             let elapsed = id.and_then(live.elapsed);
-            ends_with_row = self.live_call(
-                &mut rows,
-                width,
-                &view,
-                Some(row),
-                spaced,
-                (live.spinner)(id),
-                elapsed,
-            );
+            ends_with_row = self.live_call(&mut rows, width, &view, Some(row), spaced, elapsed);
             spaced = !ends_with_row;
         }
         let rendered = rows.into_rendered();

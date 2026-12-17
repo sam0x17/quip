@@ -46,15 +46,15 @@ fn parent_title_animates_until_the_last_active_child_leaves() {
     };
     children(&mut app, vec![agent.clone(), child("Plato")]);
     let first = app.window_title();
-    assert_eq!(first, format!("{} {name}", app.spinner()));
+    assert_eq!(first, format!("⠋ {name}"));
     app.clock = Clock::Fixed {
-        since_start: Duration::from_secs(1),
+        since_start: Duration::from_millis(1_100),
         now_ms: 2_000,
     };
     children(&mut app, vec![agent]);
     assert!(app.refresh_agent_clock());
     assert_ne!(app.window_title(), first);
-    assert_eq!(app.window_title(), format!("{} {name}", app.spinner()));
+    assert_eq!(app.window_title(), format!("⠙ {name}"));
     children(&mut app, Vec::new());
     assert!(!app.refresh_agent_clock());
     assert_eq!(app.window_title(), name);

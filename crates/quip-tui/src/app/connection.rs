@@ -1,7 +1,7 @@
 //! The progress row while the daemon does not answer, and while a turn waits
 //! before its model request: the state, how long it has lasted, and what the
 //! user can do, as `Updating Quip to 1e0240e8… (9s)` or `Queued (2
-//! ahead)… (5s · escape to interrupt)`.
+//! ahead)… (5s • esc to interrupt)`.
 
 use super::App;
 use crate::network::ConnectionView;
@@ -129,12 +129,9 @@ impl App {
         {
             use super::{models::grouped, probe::clock};
             let age = self.clock.now_ms().saturating_sub(input.updated_at) / 1000;
-            let hint = self
-                .keymap
-                .hints
-                .instruction(crate::keymap::Action::AppInterrupt, "interrupt");
+            let progress = |label: &str| self.turn_label(label, None, width);
             if input.processed == input.total {
-                return Some(format!("Prompt read · waiting for reply{hint}"));
+                return Some(progress("Prompt read · waiting for reply"));
             }
             let percent = u128::from(input.processed) * 100 / u128::from(input.total);
             let timing = if age >= 15 {
@@ -151,17 +148,19 @@ impl App {
             use unicode_width::UnicodeWidthStr;
             let done = grouped(input.processed);
             let total = grouped(input.total);
-            let full = format!("Reading prompt {percent}%{timing} · {done} / {total} tokens{hint}");
+            let full = progress(&format!(
+                "Reading prompt {percent}%{timing} · {done} / {total} tokens"
+            ));
             // Leave three columns for the spinner and its surrounding spaces.
             let fits = |line: &str| line.width() + 3 <= usize::from(width);
             if fits(&full) {
                 return Some(full);
             }
-            let compact = format!("Prompt {percent}%{timing} · {done}/{total}{hint}");
+            let compact = progress(&format!("Prompt {percent}%{timing} · {done}/{total}"));
             if fits(&compact) {
                 return Some(compact);
             }
-            return Some(format!("Prompt {percent}%{timing}{hint}"));
+            return Some(progress(&format!("Prompt {percent}%{timing}")));
         }
         let wait = preview.wait?;
         let label = match wait {
@@ -177,12 +176,7 @@ impl App {
             .wait_seen
             .0
             .map_or_else(|| "0s".to_owned(), |(_, since)| self.since(since));
-        Some(
-            match self.keymap.text(crate::keymap::Action::AppInterrupt) {
-                "" => format!("{label}… ({elapsed})"),
-                key => format!("{label}… ({elapsed} · {key} to interrupt)"),
-            },
-        )
+        Some(self.turn_label(&format!("{label}…"), Some(&elapsed), width))
     }
 }
 
@@ -485,6 +479,11 @@ mod tests {
             updated_at: NOW,
         });
         app.update(Update::Preview(preview));
+        assert!(
+            app.wait_progress(140)
+                .unwrap()
+                .ends_with("(esc to interrupt, ctrl+d to close without stopping)")
+        );
         for (age, timing) in [(0, "ETA 0:30"), (18_000, "no new tokens for 0:18")] {
             app.clock = Clock::Fixed {
                 since_start: Duration::ZERO,
@@ -497,7 +496,7 @@ mod tests {
                 .find(|row| row.contains(timing))
                 .unwrap();
             assert!(
-                line.contains("98%") && line.contains("escape to interrupt)"),
+                line.contains("98%") && line.contains("esc to interrupt)"),
                 "{line}"
             );
             if age == 0 {
@@ -553,7 +552,11 @@ mod tests {
         app.update(Update::Preview(preview));
         assert_eq!(
             app.wait_progress(100).unwrap(),
-            "Queued (2 ahead)… (0s · escape to interrupt)"
+            "Queued (2 ahead)… (0s • esc to interrupt, ctrl+d to close without stopping)"
+        );
+        assert_eq!(
+            app.wait_progress(60).unwrap(),
+            "Queued (2 ahead)… (0s • esc to interrupt)"
         );
         // The position moves; the wait keeps its start.
         app.clock = Clock::Fixed {
@@ -566,12 +569,12 @@ mod tests {
         )));
         assert_eq!(
             app.wait_progress(100).unwrap(),
-            "Queued… (5s · escape to interrupt)"
+            "Queued… (5s • esc to interrupt, ctrl+d to close without stopping)"
         );
         app.update(Update::Preview(preview_with(&app, Some(TurnWait::Model))));
         assert_eq!(
             app.wait_progress(100).unwrap(),
-            "Loading the model… (0s · escape to interrupt)"
+            "Loading the model… (0s • esc to interrupt, ctrl+d to close without stopping)"
         );
         // The path line names the model the chat waits for.
         app.model = Some("qwen4-standard".into());
@@ -580,14 +583,14 @@ mod tests {
         app.update(Update::GpuWait(Some("GPU 0 is in use by pid 4242".into())));
         assert_eq!(
             app.wait_progress(100).unwrap(),
-            "Waiting for the GPU… (0s · escape to interrupt)"
+            "Waiting for the GPU… (0s • esc to interrupt, ctrl+d to close without stopping)"
         );
         let dock = document(&mut app);
         assert!(!dock.contains(" • loading "), "{dock}");
         app.update(Update::Preview(preview_with(&app, Some(TurnWait::Engine))));
         assert_eq!(
             app.wait_progress(100).unwrap(),
-            "Waiting for the engine… (0s · escape to interrupt)"
+            "Waiting for the engine… (0s • esc to interrupt, ctrl+d to close without stopping)"
         );
         let dock = document(&mut app);
         assert!(dock.contains("Waiting for the engine… (0s"), "{dock}");
@@ -597,7 +600,7 @@ mod tests {
         )));
         assert_eq!(
             app.wait_progress(100).unwrap(),
-            "Checking Codex compatibility… (0s · escape to interrupt)"
+            "Checking Codex compatibility… (0s • esc to interrupt, ctrl+d to close without stopping)"
         );
         assert!(document(&mut app).contains("Checking Codex compatibility…"));
         app.update(Update::Preview(preview_with(&app, None)));

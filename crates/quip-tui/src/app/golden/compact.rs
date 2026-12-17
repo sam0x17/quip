@@ -440,7 +440,7 @@ fn live_screens_match_their_goldens() {
             since_start: Duration::from_millis(12_300),
             now_ms,
         };
-        let styles = goldens.check("compact-live-01-running", &mut app, width, height);
+        goldens.check("compact-live-01-running", &mut app, width, height);
         let screen = screen_text(&mut app, width, height);
         let turn = screen
             .iter()
@@ -454,11 +454,12 @@ fn live_screens_match_their_goldens() {
         };
         assert_eq!(count("Thinking..."), 1, "{screen:#?}");
         assert_eq!(
-            count("⠸ Running wc -l data/sample.csv · 12s"),
+            count("Running wc -l data/sample.csv · 12s"),
             1,
             "{screen:#?}"
         );
-        assert!(styles.contains("fg=#e45be2"), "the spinner's accent role");
+        assert_eq!(count("⠸ Working"), 1, "{screen:#?}");
+        assert_eq!(count("⠸"), 1, "{screen:#?}");
 
         let released = &all[..COUNT + 2];
         app.update(Update::History {
@@ -562,7 +563,7 @@ pub(super) fn run_count(app: &mut App) {
     }));
 }
 
-/// In regular mode, a live row's spinner and time change on every frame
+/// In regular mode, a live row's time advances
 /// only while the row is on the screen. Once rows after it push it into
 /// scrollback, where a change would take a full reprint on every frame, it
 /// keeps the frame and time it was last drawn with.
@@ -715,7 +716,7 @@ fn at(app: &mut App, millis: u64) {
 }
 
 /// Only the call that is executing has an elapsed time. The calls waiting
-/// behind it keep their spinner and present-tense verb, without a time,
+/// behind it keep their present-tense verb, without a time,
 /// until they start.
 #[test]
 fn only_the_executing_call_counts_its_time() {
@@ -733,9 +734,9 @@ fn only_the_executing_call_counts_its_time() {
     assert_eq!(
         rows,
         [
-            " ⠴ Running cargo test · 5s",
-            " ⠴ Reading src/file_0.rs",
-            " ⠴ Reading src/file_1.rs",
+            " Running cargo test · 5s",
+            " Reading src/file_0.rs",
+            " Reading src/file_1.rs",
         ],
         "{screen:#?}"
     );
@@ -769,12 +770,10 @@ fn only_the_executing_call_counts_its_time() {
     );
 }
 
-/// In regular mode, each live row in scrollback keeps the spinner frame
-/// and time it was last drawn with, and only those: the rows still on the
-/// screen move, without a full reprint, while the command that is running
-/// stays where scrollback holds it.
+/// A running command in scrollback keeps its last timer. Queued
+/// reads on screen have no timer and stay still across activity frames.
 #[test]
-fn regular_mode_keeps_only_the_live_rows_in_scrollback_still() {
+fn queued_tools_stay_still_while_the_activity_line_animates() {
     let _palette = TestPalette::Dark.install();
     let mut app = queued(12);
     app.fullscreen = false;
@@ -805,16 +804,13 @@ fn regular_mode_keeps_only_the_live_rows_in_scrollback_still() {
         );
         (plan, rows[command].clone(), rows[last].clone())
     };
-    let (_, command, mut last) = draw(&mut app, 0);
-    let mut moved = 0;
+    let (_, command, last) = draw(&mut app, 0);
     for millis in (1..=60).map(|step| step * 90) {
         let (plan, still, now) = draw(&mut app, millis);
         assert_ne!(plan, InlinePlan::Full, "at {millis} ms");
         assert_eq!(still, command, "at {millis} ms");
-        moved += usize::from(now != last);
-        last = now;
+        assert_eq!(now, last, "at {millis} ms");
     }
-    assert!(moved > 40, "the rows on screen move: {moved} of 60 frames");
 }
 
 /// TX-12 (design 3.13): in regular mode, Ctrl+O first fetches the patch of

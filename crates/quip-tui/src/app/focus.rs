@@ -19,7 +19,7 @@
 //! output has since pushed above it keeps focus, and toggling it reprints
 //! once: like Ctrl+O, the toggle first fetches the diffs it shows. Leaving
 //! it, or moving off it, takes no reprint: the rows of it in scrollback keep
-//! the highlight, as a live row there keeps its spinner frame, until a full
+//! the highlight, as a live row there keeps its displayed time, until a full
 //! reprint for another reason draws them again (design 3.13).
 
 use super::{App, Screen, patches::Change};

@@ -1207,11 +1207,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
 fn with_live(transcript: &mut Transcript, width: u16) -> Vec<String> {
     let rows = text(transcript, width);
     let since = |_: &str| Some(Duration::from_secs(3));
-    let spinner = |_: Option<&str>| '⠋';
-    let live = Live {
-        spinner: &spinner,
-        elapsed: &since,
-    };
+    let live = Live { elapsed: &since };
     let overlay: Vec<String> = transcript
         .live_rows(width, &live)
         .iter()
@@ -1299,7 +1295,7 @@ fn pending_agent_calls_are_live_rows() {
         transcript.set_live(true);
         assert_eq!(
             with_live(&mut transcript, 120).last().map(String::as_str),
-            Some(format!(" ⠋ {words} · 3s").as_str()),
+            Some(format!(" {words} · 3s").as_str()),
         );
         transcript.set_visibility(false, true);
         let rows = with_live(&mut transcript, 120);
@@ -1801,7 +1797,7 @@ fn a_settled_spawn_waits_with_the_live_calls_for_its_tree() {
         [
             format!(" ⏺ Reviewer({REVIEW})"),
             "   ⎿  Started in the background · /agents to manage".to_owned(),
-            " ⠋ Starting Tester… · 3s".to_owned(),
+            " Starting Tester… · 3s".to_owned(),
         ]
     );
     assert_eq!(transcript.live_calls(), ["s1", "s2"]);
@@ -1823,7 +1819,7 @@ fn a_settled_spawn_waits_with_the_live_calls_for_its_tree() {
         "{rows:#?}"
     );
     assert!(
-        rows.contains(&" ⠋ Starting Tester… · 3s".to_owned()),
+        rows.contains(&" Starting Tester… · 3s".to_owned()),
         "{rows:#?}"
     );
     // Under Ctrl+O both are boxes.

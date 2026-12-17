@@ -29,7 +29,7 @@ Run `quip doctor` to check the installation.
 
 ## Highlights
 
-- **Daemon-owned chats.** The daemon owns every accepted turn. Detach with a double Ctrl-C, close the terminal, and reattach later with `quip resume`.
+- **Daemon-owned chats.** The daemon owns every accepted turn. Use `/close` to leave saved work running and reattach later with `quip resume`.
 - **Goals and agents.** `/goal` keeps working toward an objective across turns. Delegated agents ask and answer questions over agent mail, and coding agents use separate Git worktrees by default.
 - **Built-in tools.** File, search and shell tools are built in, and search runs in Rust without `fd` or `ripgrep`. Each chat can have its own Lightpanda browser and the MCP servers you configure, over stdio or Streamable HTTP.
 - **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
@@ -145,7 +145,7 @@ While Quip works, press **Enter** to steer it after the current response and any
 
 The **Working** line shows elapsed time and the number of background terminals. Use `/ps` to list this chat's jobs and `/stop` to stop them. Click **[+]** in fullscreen to see a change and **[-]** to collapse it. From the keyboard, press **Alt+O**, move with the arrow keys, and press **Enter** to toggle a row. **Esc** returns to the editor.
 
-Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Use `/close` to detach and leave saved work running. To pause the work and close, press Ctrl-C twice within half a second.
+Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Press Ctrl-D with an empty message box or type `/close` to disconnect and leave saved work running. To pause the work and close, press Ctrl-C twice within half a second.
 
 ### Goals and agents
 
@@ -206,7 +206,7 @@ quip connect workstation --new --dir '~/work/my project' --chat 'design review'
 
 Quote paths starting with `~` so the remote machine expands them. A directory alone opens its most recent chat or creates a new one there. A chat name must match exactly. When names repeat, supply the directory or use the full session ID.
 
-The remote account runs tools and keeps the chat. Your terminal handles the mouse, clipboard and file attachments locally. Anything you attach travels to the remote daemon over SSH. If the connection drops, keep the terminal open. Quip retains your draft and reconnects to the same chat. Press **F6** during an outage if SSH needs you to sign in again. Interrupted uploads retry with the original data. After a retry, press **Enter** again to send. Use `/close` to disconnect and `quip connect --new` to start another chat. Run Quip directly on the host for `/anon`, `/settings`, `/permissions`, `/move` and environment changes.
+The remote account runs tools and keeps the chat. Your terminal handles the mouse, clipboard and file attachments locally. Anything you attach travels to the remote daemon over SSH. If the connection drops, keep the terminal open. Quip retains your draft and reconnects to the same chat. Press **F6** during an outage if SSH needs you to sign in again. Interrupted uploads retry with the original data. After a retry, press **Enter** again to send. Press Ctrl-D with an empty message box or type `/close` to disconnect. Use `quip connect --new` to start another chat. Run Quip directly on the host for `/anon`, `/settings`, `/permissions`, `/move` and environment changes.
 
 ### Chat flags
 

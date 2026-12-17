@@ -23,18 +23,53 @@ impl App {
             .or(self.run_seen_at);
         let seconds = since.map_or(0, |start| self.clock.now_ms().saturating_sub(start) / 1000);
         let elapsed = Self::elapsed_label(seconds);
-        let key = match self.keymap.text(AppInterrupt) {
+        self.turn_label("Working", Some(&elapsed), width)
+    }
+
+    pub(in crate::app) fn turn_label(
+        &self,
+        label: &str,
+        elapsed: Option<&str>,
+        width: u16,
+    ) -> String {
+        let status = |controls: &str| match (elapsed, controls.is_empty()) {
+            (Some(time), false) => format!("{label} ({time} • {controls})"),
+            (Some(time), true) => format!("{label} ({time})"),
+            (None, false) => format!("{label} ({controls})"),
+            (None, true) => label.to_owned(),
+        };
+        // A dialog can replace the editor while the turn continues behind it.
+        if self.dialog_open() || self.search.is_some() || self.restoring_inputs {
+            return status("");
+        }
+        let interrupt = match self.keymap.text(AppInterrupt) {
             "escape" => "esc",
             other => other,
         };
-        let available = usize::from(width.saturating_sub(3));
-        if !key.is_empty() {
-            let full = format!("Working ({elapsed} • {key} to interrupt)");
-            if full.width() <= available {
-                return full;
+        let mut controls = String::new();
+        if !interrupt.is_empty() {
+            controls = format!("{interrupt} to interrupt");
+        }
+        let exit = self.keymap.text(AppExit);
+        if !self.anonymous.active()
+            && self.editor.is_empty()
+            && self.attachments.is_empty()
+            && !exit.is_empty()
+        {
+            let separator = if controls.is_empty() { "" } else { ", " };
+            let both = status(&format!(
+                "{controls}{separator}{exit} to close without stopping"
+            ));
+            // Leave room for the editor rule, so a hint never moves the draft.
+            if both.width() + 8 <= usize::from(width) {
+                return both;
             }
         }
-        format!("Working ({elapsed})")
+        let short = status(&controls);
+        if elapsed.is_none() || short.width() + 3 <= usize::from(width) {
+            return short;
+        }
+        status("")
     }
 
     /// Return a decorated top rule when the status fits on the editor.
@@ -170,7 +205,9 @@ mod tests {
             app.update(Update::Run(Some(run.clone())));
             assert_eq!(
                 app.working_label(120),
-                format!("Working ({expected} • esc to interrupt)")
+                format!(
+                    "Working ({expected} • esc to interrupt, ctrl+d to close without stopping)"
+                )
             );
             run.state = RunState::Waiting;
         }
@@ -183,7 +220,10 @@ mod tests {
             now_ms: 103_569_000,
         };
         app.update(Update::Run(Some(run)));
-        assert_eq!(app.working_label(120), "Working (5s • esc to interrupt)");
+        assert_eq!(
+            app.working_label(120),
+            "Working (5s • esc to interrupt, ctrl+d to close without stopping)"
+        );
     }
 
     #[test]
@@ -195,11 +235,11 @@ mod tests {
         }));
         let mut dock = Vec::new();
         let rule = app
-            .layout_progress(&mut dock, Some(("accent", app.working_label(120))), 120)
+            .layout_progress(&mut dock, Some(("accent", app.working_label(160))), 160)
             .unwrap();
-        assert_eq!(rule.width(), 120);
+        assert_eq!(rule.width(), 160);
         assert!(dock.is_empty());
-        assert!(rule.to_string().contains("Working (0s • esc to interrupt) · 3 background terminals running · /ps to view · /stop to close"));
+        assert!(rule.to_string().contains("Working (0s • esc to interrupt, ctrl+d to close without stopping) · 3 background terminals running · /ps to view · /stop to close"));
         dock.clear();
         assert!(
             app.layout_progress(&mut dock, Some(("accent", app.working_label(80))), 80)
@@ -219,5 +259,30 @@ mod tests {
         app.mailbox = None;
         assert!(app.layout_progress(&mut dock, None, 80).is_none());
         assert!(dock.is_empty());
+    }
+
+    #[test]
+    fn detach_hint_follows_the_local_keymap_and_only_appears_when_available() {
+        let mut app = attached();
+        let mac = crate::keymap::Platform {
+            darwin: true,
+            ..Default::default()
+        };
+        app.set_keymap(crate::keymap::Keymap::defaults(mac));
+        assert_eq!(
+            app.working_label(80),
+            "Working (0s • esc to interrupt, ctrl+d to close without stopping)"
+        );
+        assert_eq!(app.working_label(48), "Working (0s • esc to interrupt)");
+        app.editor.set_text("draft").unwrap();
+        assert!(!app.working_label(100).contains("to close"));
+        app.editor.set_text("").unwrap();
+        app.set_keymap(crate::keymap::Keymap::test_bindings(&[(AppExit, "f2")]));
+        assert!(
+            app.working_label(100)
+                .contains("f2 to close without stopping")
+        );
+        app.set_keymap(crate::keymap::Keymap::test_bindings(&[(AppExit, "")]));
+        assert!(!app.working_label(100).contains("to close"));
     }
 }

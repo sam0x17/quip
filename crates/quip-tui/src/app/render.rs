@@ -806,8 +806,8 @@ impl App {
         let at = self.transcript.live_row().unwrap_or(cached).min(cached);
         let now = self.clock.since(self.started);
         // In regular mode, a live row the last draw left in scrollback keeps
-        // the spinner frame and time it was drawn with: a change there would
-        // take a full reprint on every frame. Rows still on the screen move.
+        // its last elapsed time. Updating it would
+        // take a full reprint on every frame. Visible timers keep advancing.
         let still: HashMap<String, Duration> = if self.fullscreen {
             HashMap::new()
         } else {
@@ -818,12 +818,8 @@ impl App {
                 .collect()
         };
         let time = |id: Option<&str>| id.and_then(|id| still.get(id).copied()).unwrap_or(now);
-        let spinner = |id: Option<&str>| spinner_at(time(id));
         let elapsed = |id: &str| self.steps.tool(id, time(Some(id)));
-        let live = Live {
-            spinner: &spinner,
-            elapsed: &elapsed,
-        };
+        let live = Live { elapsed: &elapsed };
         let overlay = self.transcript.live_rows(width, &live);
         let shift = overlay.len();
         let mut document = DocumentView::new(lines, self.transcript.shared_rows(), at, overlay);
@@ -1424,7 +1420,7 @@ impl App {
     }
 
     pub(super) fn spinner(&self) -> char {
-        spinner_at(self.clock.since(self.started))
+        spinner_at(self.clock.since(self.started), 80)
     }
 
     /// The tool calls of the reply streaming below the transcript, or `None`
@@ -2059,11 +2055,10 @@ pub(super) fn visible_status(status: &str) -> bool {
     )
 }
 
-/// Quip's spinner frame `elapsed` after the app started: one frame per
-/// 80 ms.
-fn spinner_at(elapsed: Duration) -> char {
+/// The title and the activity line share the same animation at different speeds.
+pub(super) fn spinner_at(elapsed: Duration, frame_ms: u128) -> char {
     const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    FRAMES[(elapsed.as_millis() / 80) as usize % FRAMES.len()]
+    FRAMES[(elapsed.as_millis() / frame_ms) as usize % FRAMES.len()]
 }
 
 fn rule(width: u16, style: Style) -> Line<'static> {

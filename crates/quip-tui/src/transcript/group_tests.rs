@@ -1909,15 +1909,11 @@ fn a_change_draws_only_the_pieces_it_changes() {
 }
 
 /// The rows of the last `rows` call with the live calls in place, drawn
-/// with the first spinner frame when each call has run `elapsed`.
+/// when each call has run `elapsed`.
 fn with_live(transcript: &mut Transcript, width: u16, elapsed: Duration) -> Vec<String> {
     let rows = text(transcript, width);
     let since = |_: &str| Some(elapsed);
-    let spinner = |_: Option<&str>| '⠋';
-    let live = Live {
-        spinner: &spinner,
-        elapsed: &since,
-    };
+    let live = Live { elapsed: &since };
     let overlay: Vec<String> = transcript
         .live_rows(width, &live)
         .iter()
@@ -1965,7 +1961,7 @@ fn running() -> Chat {
 }
 
 /// TX-04 (design 3.6): while a run is live, a call that has not settled is
-/// a live row after the cached rows, with the spinner, the verb in the
+/// a live row after the cached rows, with the verb in the
 /// present tense and its elapsed time. The run's hidden thinking shows
 /// once, as a pending call ends a run. On release the call joins the row
 /// above it and the thinking is absorbed.
@@ -1988,7 +1984,7 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
             "",
             " Thinking...",
             "",
-            " ⠋ Running cargo test · 12s",
+            " Running cargo test · 12s",
         ]
     );
     // The cached rows stop before the call, which is drawn on every frame.
@@ -2004,11 +2000,11 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
             "cargo test",
             Duration::from_millis(999)
         ),
-        [" ⠋ Running cargo test"]
+        [" Running cargo test"]
     );
     assert_eq!(
         shown_live(&mut transcript, 80, "cargo test", Duration::from_secs(65)),
-        [" ⠋ Running cargo test · 1m 5s"]
+        [" Running cargo test · 1m 5s"]
     );
 
     // On release the call joins the read's row, and the thinking is
@@ -2101,17 +2097,36 @@ fn live_rows_name_each_kind_in_the_present_tense() {
         rows,
         [
             " Read README.md",
-            " ⠋ Reading src/lib.rs",
-            " ⠋ Searching /TODO/ in src",
-            " ⠋ Listing crates",
-            " ⠋ Writing NOTES.md…",
-            " ⠋ Editing src/calc.py…",
-            " ⠋ Calling mcp__github__get_issue number=42",
-            " ⠋ Checking agents",
+            " Reading src/lib.rs",
+            " Searching /TODO/ in src",
+            " Listing crates",
+            " Writing NOTES.md…",
+            " Editing src/calc.py…",
+            " Calling mcp__github__get_issue number=42",
+            " Checking agents",
             "",
             " Tool output: collapsed",
         ]
     );
+}
+
+#[test]
+fn writing_keeps_the_path_and_timer_without_a_second_spinner() {
+    let mut chat = Chat::default();
+    chat.user("Go.").assistant(vec![
+        thinking("Checking the file."),
+        call(
+            "w1",
+            "write",
+            serde_json::json!({ "path": "NOTES.md", "content": "private draft" }),
+        ),
+    ]);
+    let mut transcript = chat.transcript(Appearance::default());
+    transcript.set_live(true);
+    for seconds in [2, 3] {
+        let rows = shown_live(&mut transcript, 80, "Writing", Duration::from_secs(seconds));
+        assert_eq!(rows, [format!(" Writing NOTES.md… · {seconds}s")]);
+    }
 }
 
 /// A live row never wraps, and drops parts in the order of 3.3: the target
@@ -2131,25 +2146,30 @@ fn narrow_live_rows_cut_the_target_then_drop_the_time() {
     let mut transcript = chat.transcript(Appearance::default());
     transcript.set_live(true);
     let rows = |transcript: &mut Transcript, width| {
-        shown_live(transcript, width, "⠋", Duration::from_secs(42))
+        shown_live(transcript, width, "Running", Duration::from_secs(42))
     };
     assert_eq!(
         rows(&mut transcript, 60),
         [
-            " ⠋ Running cargo test --workspace --all-features · 42s",
-            " ⠋ Editing crates/quip-tui/src/transcript/compact.rs… · 42s",
+            " Running cargo test --workspace --all-features · 42s",
+            " Editing crates/quip-tui/src/transcript/compact.rs… · 42s",
         ]
     );
     assert_eq!(
         rows(&mut transcript, 40),
         [
-            " ⠋ Running cargo test --workspac… · 42s",
-            " ⠋ Editing crates/quip-tui/src/… · 42s",
+            " Running cargo test --workspace… · 42s",
+            " Editing crates/quip-tui/src/tr… · 42s",
         ]
     );
     assert_eq!(
         rows(&mut transcript, 24),
-        [" ⠋ Running cargo test…", " ⠋ Editing crates/qui…"]
+        [" Running cargo t… · 42s", " Editing crates/… · 42s"]
+    );
+    assert!(
+        rows(&mut transcript, 20)
+            .iter()
+            .all(|line| !line.contains("42s"))
     );
     for width in [40, 30, 20, 12] {
         for row in rows(&mut transcript, width) {
@@ -2183,7 +2203,7 @@ fn a_click_opens_a_live_row_into_its_pending_box() {
     );
     click_live(&mut transcript, "$ cargo test");
     let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
-    assert_eq!(rows[rows.len() - 1..], [" ⠋ Running cargo test · 3s"]);
+    assert_eq!(rows[rows.len() - 1..], [" Running cargo test · 3s"]);
     // A row before the live calls still opens.
     click_live(&mut transcript, "Read src/lib.rs");
     let rows = with_live(&mut transcript, 80, Duration::from_secs(3));
@@ -2384,12 +2404,8 @@ fn a_running_call_links_its_path() {
     transcript.set_links(true, Some("/work"), None);
     transcript.set_live(true);
     transcript.rows(80);
-    let spinner = |_: Option<&str>| '⠋';
     let since = |_: &str| None;
-    let live = Live {
-        spinner: &spinner,
-        elapsed: &since,
-    };
+    let live = Live { elapsed: &since };
     let rows: Vec<String> = transcript
         .live_rows(80, &live)
         .iter()
@@ -2401,7 +2417,7 @@ fn a_running_call_links_its_path() {
         .position(|row| row.contains("Reading /etc/hosts"))
         .unwrap_or_else(|| panic!("{rows:#?}"));
     let links = sources[row].links.as_deref().unwrap();
-    let start = rows[row].find("/etc/hosts").unwrap() - "⠋".len() + 1;
+    let start = rows[row].find("/etc/hosts").unwrap();
     assert_eq!(
         (usize::from(links[0].start), usize::from(links[0].end)),
         (start, start + "/etc/hosts".len())
@@ -2666,10 +2682,7 @@ fn a_proposal_never_comes_from_streaming_or_replaces_an_error_or_saved_patch() {
     chat.user("Update.")
         .assistant(vec![call("e", "edit", proposed_edit())]);
     let mut transcript = chat.transcript(Appearance::full());
-    let live = Live {
-        spinner: &|_| ' ',
-        elapsed: &|_| None,
-    };
+    let live = Live { elapsed: &|_| None };
     // Even a complete JSON object can still be part of a streaming reply.
     let (stream, _, _) =
         transcript.tool_preview_rows("edit", &proposed_edit().to_string(), 80, false, &live, "e");
@@ -2767,10 +2780,7 @@ fn source_colors_keep_the_live_write_hint_and_expand_the_original_text() {
     )]);
     let mut transcript = chat.transcript(Appearance::full());
     transcript.set_live(true);
-    let live = Live {
-        spinner: &|_| '⠋',
-        elapsed: &|_| None,
-    };
+    let live = Live { elapsed: &|_| None };
     for expanded in [false, true] {
         transcript.set_visibility(true, expanded);
         transcript.rows(80);

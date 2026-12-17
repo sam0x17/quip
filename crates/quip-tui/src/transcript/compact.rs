@@ -127,17 +127,10 @@ pub(super) fn change(rows: &mut Rows, width: u16, calls: &[CallView<'_>], open: 
     row.push(rows, width, Some(open));
 }
 
-/// A call that has not settled (design 3.6): the spinner, the call's verb
-/// in the present tense with its target, and how long the call has run once
-/// that is a second. An edit or write ends with `…`, since what it writes
-/// is not shown.
-pub(super) fn live(
-    rows: &mut Rows,
-    width: u16,
-    call: &CallView<'_>,
-    spinner: char,
-    elapsed: Option<Duration>,
-) {
+/// Show the current action, target and elapsed time. Edits and writes
+/// end in an ellipsis because their content stays hidden. The status
+/// line carries the animation for all live calls.
+pub(super) fn live(rows: &mut Rows, width: u16, call: &CallView<'_>, elapsed: Option<Duration>) {
     let kind = call.kind();
     let changes = matches!(kind, ToolKind::Edit | ToolKind::Write);
     let target = call.target().or_else(|| {
@@ -155,7 +148,6 @@ pub(super) fn live(
             Some(name) => Row::target(&verb, Some(name)),
             None => Row::new(vec![Phrase::text(&verb)]),
         };
-        row.spinner = Some(spinner);
         row.ellipsis = kind == ToolKind::Spawn;
         row.elapsed = elapsed.and_then(running);
         row.push(rows, width, None);
@@ -184,7 +176,6 @@ pub(super) fn live(
         Some(target) => Row::target(verb, Some(target)).with_path(call),
         None => Row::new(vec![Phrase::text(unnamed)]),
     };
-    row.spinner = Some(spinner);
     row.ellipsis = changes;
     row.elapsed = elapsed.and_then(running);
     row.push(rows, width, None);
@@ -450,8 +441,6 @@ struct Row {
     time: Option<String>,
     diff: Option<Diff>,
     mark: Option<String>,
-    /// A live row's spinner frame, before the phrase.
-    spinner: Option<char>,
     /// A live row's `…` after its target, for what is not shown.
     ellipsis: bool,
     /// How long a live row's call has run, which goes with the time.
@@ -471,7 +460,6 @@ impl Row {
             time: None,
             diff: None,
             mark: None,
-            spinner: None,
             ellipsis: false,
             elapsed: None,
             path: None,
@@ -567,10 +555,7 @@ impl Row {
         let uncut = uncut?;
         let target = rows.file_link(path)?;
         let words = |phrase: &[Phrase]| phrase.iter().map(|part| part.text.width()).sum::<usize>();
-        let start = self
-            .spinner
-            .map_or(0, |spinner| spinner.to_string().width() + 1)
-            + words(phrase);
+        let start = words(phrase);
         let (shown, whole) = match &self.target {
             Some(shown) => (shown.width(), shown == uncut),
             // The phrase holds the target since they were cut together.
@@ -619,10 +604,6 @@ impl Row {
         let style = theme.tool_output;
         let bold = style.add_modifier(Modifier::BOLD);
         let mut spans: Vec<Span<'static>> = Vec::new();
-        if let Some(spinner) = self.spinner {
-            spans.push(Span::styled(spinner.to_string(), theme.accent));
-            spans.push(Span::styled(" ", style));
-        }
         spans.extend(
             self.phrase
                 .iter()

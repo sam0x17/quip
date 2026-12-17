@@ -32,8 +32,8 @@ cursor hidden
 32 3..65 bold
 35 0..2 fg=i5
 35 3..4 fg=i5
-35 5..36 dim
-35 36..120 fg=i5
+35 5..70 dim
+35 70..120 fg=i5
 36 0..1 reversed
 37 0..120 fg=i5
 38 0..120 dim

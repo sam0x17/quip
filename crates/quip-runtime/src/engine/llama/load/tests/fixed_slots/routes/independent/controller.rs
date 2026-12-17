@@ -385,3 +385,195 @@ async fn lower_health_ceiling_refuses_pending_and_prepared_worker_windows() {
         let _lease = admit(&smaller).await;
     }
 }
+
+#[tokio::test]
+async fn a_worker_handoff_waits_for_grants_and_preserves_unassigned_requests() {
+    let (old, held) = pair().await;
+    let old = Arc::new(old);
+    let routes = launch(old.clone(), &held[0]);
+    let first = route(&routes).await;
+    let active = admit(&first).await;
+    pool(&first).begin(128, 64).unwrap();
+    let reserved = route(&routes).await;
+    let mut original = Box::pin(route(&routes));
+    let mut cancelled = Box::pin(route(&routes));
+    for waiting in [&mut original, &mut cancelled] {
+        assert!(timeout(Duration::from_millis(25), waiting).await.is_err());
+    }
+    assert_eq!(old.queued(), 2);
+    assert!(
+        !routes
+            .replace_workers(&old, async || panic!("active answer"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        first
+            .provider
+            .complete(chat(A))
+            .await
+            .unwrap()
+            .text
+            .contains("123456789")
+    );
+    pool(&first).end(None);
+    drop((first, active));
+    assert!(
+        !routes
+            .replace_workers(&old, async || panic!("unsent grant"))
+            .await
+            .unwrap()
+    );
+    drop(reserved);
+
+    let (next, fresh) = pair().await;
+    let next = Arc::new(next);
+    let capacity = Arc::new(GenerationCapacity::new(&execution(
+        &fresh[0].3,
+        &fresh[0].0,
+    )));
+    let replace = routes.replace_workers(&old, async || {
+        assert!(old.handed_off());
+        drop(cancelled);
+        // A waiter can see withdrawal before the new generation is published.
+        assert!(
+            timeout(Duration::from_millis(25), &mut original)
+                .await
+                .is_err()
+        );
+        Ok((next.clone(), capacity))
+    });
+    assert!(
+        timeout(Duration::from_secs(2), replace)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(next.queued(), 1);
+    let mut later = Box::pin(route(&routes));
+    assert!(
+        timeout(Duration::from_millis(25), &mut later)
+            .await
+            .is_err()
+    );
+    let grant = timeout(Duration::from_secs(2), original).await.unwrap();
+    let permit = admit(&grant).await;
+    pool(&grant).begin(128, 64).unwrap();
+    assert!(
+        grant
+            .provider
+            .complete(chat(B))
+            .await
+            .unwrap()
+            .text
+            .contains("987654321")
+    );
+    pool(&grant).end(None);
+    drop((grant, permit));
+    drop(timeout(Duration::from_secs(2), later).await.unwrap());
+    assert_eq!(next.queued(), 0);
+    assert_eq!(routes.requested_activity().0, (0, 0));
+    for (servers, text) in [(&held, "123456789"), (&fresh, "987654321")] {
+        servers[1].0.with(|s| assert_eq!(s.chat_markers, [text]));
+        servers[0].0.with(|s| assert!(s.chat_markers.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn unsuccessful_worker_replacement_cannot_replay_on_an_unrelated_launch() {
+    for cancel in [false, true] {
+        let (old, held) = pair().await;
+        let old = Arc::new(old);
+        let routes = launch(old.clone(), &held[0]);
+        let grants = [route(&routes).await, route(&routes).await];
+        let mut wait = Box::pin(routes.routing(SessionId::new(), None, true, MODEL, None));
+        assert!(timeout(Duration::from_millis(25), &mut wait).await.is_err());
+        assert_eq!(old.queued(), 1);
+        drop(grants);
+        if cancel {
+            let swap = routes.replace_workers(&old, async || std::future::pending().await);
+            assert!(timeout(Duration::from_millis(25), swap).await.is_err());
+        } else {
+            let swap = routes.replace_workers(&old, async || Err("rebuild failed".into()));
+            assert_eq!(swap.await.unwrap_err(), "rebuild failed");
+        }
+        assert!(old.handed_off());
+        let (other, held_new) = pair().await;
+        let other = Arc::new(other);
+        let capacity = Arc::new(GenerationCapacity::new(&execution(
+            &held_new[0].3,
+            &held_new[0].0,
+        )));
+        routes.relaunch(ManagedInference::independent(other.clone()), capacity);
+        assert!(matches!(
+            timeout(Duration::from_secs(2), wait).await.unwrap(),
+            Routing::Blocked(_)
+        ));
+        assert_eq!(other.queued(), 0);
+        assert!(
+            held.iter()
+                .chain(held_new.iter())
+                .all(|r| r.0.with(|s| s.chats.is_empty()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_successor_checks_the_original_window_even_when_an_automatic_limit_shrinks() {
+    let (old, held) = pair().await;
+    let old = Arc::new(old);
+    let routes = launch(old.clone(), &held[0]);
+    let busy = [route(&routes).await, route(&routes).await];
+    let mut original = Box::pin(routes.routing(SessionId::new(), None, false, MODEL, None));
+    let mut smaller = Box::pin(routes.routing(SessionId::new(), None, true, MODEL, Some(32_768)));
+    assert!(
+        timeout(Duration::from_millis(25), &mut original)
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(25), &mut smaller)
+            .await
+            .is_err()
+    );
+    assert_eq!(old.queued(), 2);
+    drop(busy);
+    let (new, fresh) = pair().await;
+    let new = Arc::new(new);
+    let endpoint = EndpointConfig::new(&format!(
+        "http://{}/v1/chat/completions",
+        fresh[0].0.address
+    ))
+    .unwrap()
+    .with_api_key(KEY);
+    let config = ExecutionConfig::llama_with_endpoint(
+        endpoint,
+        MODEL,
+        "/fixture/quip-exec".into(),
+        65_536,
+        8192,
+    )
+    .unwrap();
+    let profile = Arc::new(GenerationCapacity::new(&config));
+    assert!(
+        routes
+            .replace_workers(&old, async || Ok((new.clone(), profile)))
+            .await
+            .unwrap()
+    );
+    assert!(
+        matches!(timeout(Duration::from_secs(2), original).await.unwrap(),Routing::Blocked(reason) if reason.contains(&SLOT.to_string()))
+    );
+    let Routing::Ready(selected) = timeout(Duration::from_secs(2), smaller).await.unwrap() else {
+        panic!("eligible worker request lost")
+    };
+    assert_eq!(selected.context_tokens, Some(32_768));
+    assert_eq!(new.queued(), 0);
+    drop(selected);
+    assert!(
+        fresh
+            .iter()
+            .chain(held.iter())
+            .all(|r| r.0.with(|s| s.chats.is_empty()))
+    );
+}

@@ -15,7 +15,9 @@ pub(super) use slots::FixedPool;
 #[cfg(test)]
 use slots::FixedSlots;
 #[cfg(test)]
-pub(super) use slots::group::Group;
+pub(super) use slots::group::{DispatchError, Group, Handoff, Registration};
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) use slots::group::{cards::Cards, managed::Selection as WorkerSelection};
 mod load;
 mod placement;
 mod probe;
@@ -842,7 +844,7 @@ impl LlamaEngine {
     pub(super) fn matches_primary(&self, layout: LinuxLayout, digest: &str) -> bool {
         // The ordinary worker has no fixed pool, even on a split.
         let count = layout.sequences();
-        let expected = (count > 1).then_some(count);
+        let expected = (layout.layout == Layout::Fixed || count > 1).then_some(count);
         self.gate.loader.fixed_count() == expected && self.primary_digest == digest
     }
 
@@ -1636,6 +1638,52 @@ impl LlamaConfig {
 
 #[cfg(test)]
 impl LlamaConfig {
+    /// Rehearse the exact independent slot before starting either router.
+    /// Keep the measured preset, file lengths and load floor on the same
+    /// staging path as a real launch. No links, process or settings writes.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn independent_minimum_mib(&self, expected: &str) -> Result<u64, LlamaError> {
+        let device = GpuSet::launched_on(self.gpu_reading.as_deref())?;
+        let [card] = device.gpus.as_slice() else {
+            return Err(LlamaError::GpuUnavailable);
+        };
+        let worker = LinuxLayout::new(1, Layout::Fixed, KvCache::F16)
+            .map_err(|_| LlamaError::Invalid("invalid independent worker layout"))?;
+        let section = staging::Section::for_model(worker, true);
+        let mut inventory = staging::Inventory::default();
+        let prepared = inventory.add_section(
+            self,
+            Some(&device),
+            &self.validated_layout(Some(&device))?,
+            section,
+        )?;
+        let key = primary_digest(
+            worker,
+            self.context_tokens,
+            &prepared.preset_digest,
+            &inventory.primary_text(),
+            &section.arguments(&ROUTER_ARGUMENTS),
+        );
+        let budget = prepared
+            .pool
+            .ok_or(LlamaError::Invalid("missing independent GPU budget"))?;
+        let [need] = budget.free_mib.as_slice() else {
+            return Err(LlamaError::GpuUnavailable);
+        };
+        // The driver already deducts other GPU usage from free memory.
+        // The reserve counts against free memory only, never the user cap.
+        if key != expected
+            || card
+                .limit_mib
+                .is_some_and(|limit| *need > limit.saturating_add(budget.reserve_mib))
+        {
+            return Err(LlamaError::Invalid(
+                "independent worker preset or GPU budget changed",
+            ));
+        }
+        Ok(*need)
+    }
+
     /// Stage this generation for a CPU router without starting it, and
     /// return its preset.
     pub(crate) fn staged_preset(&self) -> String {

@@ -412,7 +412,7 @@ mod tests {
             assert_eq!(
                 progress_text(&mut app),
                 Some(format!(
-                    " ⠋ Working ({}s • esc to interrupt)",
+                    " ⠋ Working ({}s • esc to interrupt, ctrl+d to close without stopping)",
                     elapsed / 1000
                 )),
                 "at +{elapsed} ms"
@@ -433,7 +433,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with(" Working (2s • esc to interrupt)")
+                .ends_with(" Working (2s • esc to interrupt, ctrl+d to close without stopping)")
         );
         // A clock behind the daemon's shows the whole delay.
         app.clock = at(SCHEDULED_AT - 5_000);
@@ -476,7 +476,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Working (0s • esc to interrupt)")
+                .ends_with("Working (0s • esc to interrupt, ctrl+d to close without stopping)")
         );
         let requesting = Run {
             model_retry: retry(
@@ -491,7 +491,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Working (0s • esc to interrupt)")
+                .ends_with("Working (0s • esc to interrupt, ctrl+d to close without stopping)")
         );
         // A waiting run without a scheduled retry is still working.
         app.update(Update::Run(Some(Run {
@@ -501,7 +501,7 @@ mod tests {
         assert!(
             progress_text(&mut app)
                 .unwrap()
-                .ends_with("Working (0s • esc to interrupt)")
+                .ends_with("Working (0s • esc to interrupt, ctrl+d to close without stopping)")
         );
 
         app.update(Update::Run(Some(run.clone())));
@@ -1002,7 +1002,7 @@ mod tests {
                 // clearing the stream first.
                 TurnPhase::Compacting => ("Auto-compacting... (escape to cancel)", partial),
                 TurnPhase::WaitingForModel => (
-                    "Queued (2 ahead)… (0s · escape to interrupt)",
+                    "Queued (2 ahead)… (0s • esc to interrupt, ctrl+d to close without stopping)",
                     TurnPreview {
                         text: String::new(),
                         wait: Some(quip_types::TurnWait::Queued { ahead: 2 }),
@@ -1011,7 +1011,7 @@ mod tests {
                 ),
                 // A call whose effect is uncertain saves a note to reconcile.
                 _ => (
-                    "Working (0s • esc to interrupt)",
+                    "Working (0s • esc to interrupt, ctrl+d to close without stopping)",
                     TurnPreview {
                         text: String::new(),
                         tools: vec![tool.clone()],

@@ -61,6 +61,17 @@ pub(in crate::engine) struct Retry {
 }
 
 impl Retry {
+    pub(super) fn resume(self) -> Result<(Rank, Box<dyn Send>), String> {
+        let rank = if self.parked {
+            self.rank
+                .requeue()
+                .ok_or("The worker queue closed during a settings hold.")?
+        } else {
+            self.rank
+        };
+        Ok((rank, self.proof))
+    }
+
     pub(super) fn park(&mut self) {
         self.rank.park();
         self.parked = true;
@@ -105,16 +116,9 @@ impl Group {
     /// Drop the old lease, gate and provider before awaiting reassignment.
     /// The new worker always receives the exact original request.
     pub(in crate::engine) async fn route_retry(&self, retry: Retry) -> Result<RankedRoute, String> {
-        let rank = if retry.parked {
-            retry
-                .rank
-                .requeue()
-                .ok_or("The worker queue closed during a settings hold.")?
-        } else {
-            retry.rank
-        };
+        let (rank, proof) = retry.resume()?;
         let result = self.assign_ranked(rank).await;
-        drop(retry.proof);
+        drop(proof);
         result
     }
 
@@ -124,6 +128,15 @@ impl Group {
             .wait_ranked(&rank)
             .await
             .map_err(|err| format!("Worker admission failed ({err:?})."))?;
+        self.finish_ranked(index, grant, rank)
+    }
+
+    pub(super) fn finish_ranked(
+        &self,
+        index: usize,
+        grant: crate::engine::pool::Reservation,
+        rank: Rank,
+    ) -> Result<RankedRoute, String> {
         let (index, provider, gate) = self.assignment(index, grant, rank.session())?;
         let gate: Arc<dyn InferenceGate> = Arc::new(SingleUse {
             gate,

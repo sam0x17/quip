@@ -806,9 +806,11 @@ fn mcp_entered_during_a_turn_takes_the_editors_place_and_leaves_the_turn_alone()
             &rule(60),
         ]
     );
+    assert!(dock[1].ends_with("Working (0s)"), "{dock:#?}");
     assert!(
-        dock[1].ends_with("Working (0s • esc to interrupt)"),
-        "{dock:#?}"
+        app.inline_document(120, 40)
+            .iter()
+            .any(|row| row.to_string().trim_end().ends_with("Working (0s)"))
     );
     // Typing and pasting reach neither the editor nor the turn, and Escape
     // closes the manager without pausing the turn.

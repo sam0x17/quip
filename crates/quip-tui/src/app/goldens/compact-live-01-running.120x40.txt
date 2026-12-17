@@ -31,9 +31,9 @@
 
  Thinking...
 
- ⠸ Running wc -l data/sample.csv · 12s
+ Running wc -l data/sample.csv · 12s
 
-── ⠸ Working (0s • esc to interrupt) ───────────────────────────────────────────────────────────────────────────────────
+── ⠸ Working (0s • esc to interrupt, ctrl+d to close without stopping) ─────────────────────────────────────────────────
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

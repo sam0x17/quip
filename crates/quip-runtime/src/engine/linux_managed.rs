@@ -235,6 +235,8 @@ impl LaunchedGpus {
 
 mod budgets;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod paired;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod publication;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod recovery;
@@ -1487,6 +1489,8 @@ impl LaunchedGpus {
 mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     mod fixed_pair;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod paired;
     use super::*;
     use crate::capacity::CapacityTarget;
     use std::os::unix::fs::DirBuilderExt;

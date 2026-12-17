@@ -1320,6 +1320,27 @@ fn shift_left_edits_only_the_displayed_last_message_when_the_editor_is_empty() {
 }
 
 #[test]
+fn ctrl_d_detaches_without_interrupting_a_saved_turn_on_linux_and_mac() {
+    for darwin in [false, true] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = goal_chat(quip_types::GoalStatusKind::Running);
+        let run = app.run.clone();
+        let goal = app.goal.clone();
+        app.set_keymap(Keymap::defaults(Platform {
+            darwin,
+            ..Default::default()
+        }));
+        app.editor.set_text("unsent").unwrap();
+        assert!(!app.key(ctrl('d'), &tx));
+        app.editor.set_text("").unwrap();
+        assert!(app.key(ctrl('d'), &tx));
+        assert_eq!(app.run, run);
+        assert_eq!(app.goal, goal);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn close_is_a_local_command_even_during_saved_work() {
     let (tx, mut rx) = mpsc::channel(8);
     assert!(completion::is_builtin("close"));

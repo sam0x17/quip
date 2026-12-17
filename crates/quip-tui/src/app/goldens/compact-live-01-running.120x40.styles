@@ -39,12 +39,11 @@ cursor hidden
 27 0..120 bg=#19294c
 29 1..18 fg=#9d9d9d
 31 1..12 fg=#969696 italic
-33 1..2 fg=#e45be2
-33 2..38 fg=#9d9d9d
+33 1..36 fg=#9d9d9d
 35 0..2 fg=#d51dd4
 35 3..4 fg=#e45be2
-35 5..36 fg=#9d9d9d
-35 36..120 fg=#d51dd4
+35 5..70 fg=#9d9d9d
+35 70..120 fg=#d51dd4
 36 0..1 reversed
 37 0..120 fg=#d51dd4
 38 0..120 fg=#7f7f7f

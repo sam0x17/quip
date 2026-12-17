@@ -1092,17 +1092,14 @@ impl Transcript {
 
     /// Draw again what changed since the last frame `width` columns wide,
     /// so that [`Transcript::drawn`] holds every click and key so far. The
-    /// live calls are drawn without spinner frames or times, which change
+    /// live calls are drawn without elapsed times, which change
     /// no row's place.
     pub(crate) fn refresh(&mut self, width: u16) {
         if width == 0 || self.cached_width == Some(width) {
             return;
         }
         self.rows(width);
-        let live = Live {
-            spinner: &|_| ' ',
-            elapsed: &|_| None,
-        };
+        let live = Live { elapsed: &|_| None };
         self.live_rows(width, &live);
     }
 
@@ -1345,7 +1342,6 @@ impl Transcript {
             &call,
             None,
             spaced,
-            (live.spinner)(Some(call_id)),
             (live.elapsed)(call_id),
         );
         let finished = rows.finish_with_marks(width.max(1));
@@ -1353,7 +1349,7 @@ impl Transcript {
     }
 
     /// The calls of the window's last message that have not settled while
-    /// a run is live, drawn on every frame for the spinner and the elapsed
+    /// a run is live, drawn on every frame for the elapsed
     /// times. They go at transcript row [`Transcript::live_row`] of the last
     /// `rows` call, which must be for the same `width`, and clicks count
     /// rows with them in place.

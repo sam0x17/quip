@@ -2,6 +2,7 @@
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::engine) mod cards;
 mod dispatch;
+pub(in crate::engine) use dispatch::{DispatchError, Handoff, Registration};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::engine) mod lease;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
