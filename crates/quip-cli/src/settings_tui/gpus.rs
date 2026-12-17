@@ -26,7 +26,11 @@ pub(super) fn supported(settings: &Settings) -> bool {
 }
 
 pub(super) fn draft(settings: &Settings) -> Option<GpuDraft> {
-    supported(settings).then(|| match &settings.capacity.gpus {
+    supported(settings).then(|| from_choice(&settings.capacity.gpus))
+}
+
+pub(crate) fn from_choice(choice: &GpuChoice) -> GpuDraft {
+    match choice {
         GpuChoice::All => GpuDraft::All,
         GpuChoice::Listed(ids) => {
             let mut sorted = ids.clone();
@@ -34,10 +38,10 @@ pub(super) fn draft(settings: &Settings) -> Option<GpuDraft> {
             GpuDraft::Listed(sorted)
         }
         GpuChoice::Budgets(limits) => GpuDraft::Budgets(limits.clone()),
-    })
+    }
 }
 
-fn choice(edit: &GpuDraft) -> GpuChoice {
+pub(crate) fn choice(edit: &GpuDraft) -> GpuChoice {
     match edit {
         GpuDraft::All => GpuChoice::All,
         GpuDraft::Listed(ids) => GpuChoice::listed(ids),
@@ -101,12 +105,12 @@ fn check(read: &DetectedGpus) -> Result<(), String> {
 
 /// A device can disappear or change compute mode between opening the
 /// editor and saving. Refuse an unusable choice before the first write.
-pub(super) async fn validate(paths: &RuntimePaths, settings: &Settings) -> Result<(), String> {
+pub(crate) async fn validate(paths: &RuntimePaths, settings: &Settings) -> Result<(), String> {
     let (_, read) = detect(paths, settings).await?;
     check(&read)
 }
 
-pub(super) fn inventory(paths: RuntimePaths, settings: Settings) -> Option<GpuFuture> {
+pub(crate) fn inventory(paths: RuntimePaths, settings: Settings) -> Option<GpuFuture> {
     if !supported(&settings) {
         return None;
     }

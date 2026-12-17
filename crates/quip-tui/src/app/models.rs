@@ -148,6 +148,8 @@ pub(super) struct Modal {
     /// The GPU draft is separate from the chat's model and effort edits.
     allocation: Option<Box<super::settings::Modal>>,
     remote_allocation: bool,
+    remote_read: Option<tokio::sync::oneshot::Receiver<Result<crate::settings::Snapshot, String>>>,
+    remote_error: Option<String>,
     search: Editor,
     selected: usize,
     /// Preserve a deliberate choice when a catalog read finishes mid-search.
@@ -831,6 +833,8 @@ impl App {
             mode,
             allocation: None,
             remote_allocation: false,
+            remote_read: None,
+            remote_error: None,
             search: Editor::new(),
             selected: 0,
             navigated: false,

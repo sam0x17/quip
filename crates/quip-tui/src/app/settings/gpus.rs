@@ -20,6 +20,7 @@ pub(super) struct Panel {
     inventory: Inventory,
     choice: GpuDraft,
     estimate: Option<GpuCapacity>,
+    pricing: Option<oneshot::Receiver<GpuCapacity>>,
     edited: bool,
     sliders: Vec<Slider>,
     dragging: Option<Slider>,
@@ -149,6 +150,7 @@ impl Panel {
             inventory: Inventory::Reading(receiver),
             choice,
             estimate: None,
+            pricing: None,
             edited: false,
             sliders: Vec::new(),
             dragging: None,
@@ -156,10 +158,28 @@ impl Panel {
     }
 
     pub(super) fn reading(&self) -> bool {
-        matches!(self.inventory, Inventory::Reading(_))
+        self.pricing.is_some() || matches!(self.inventory, Inventory::Reading(_))
+    }
+
+    fn reprice(&mut self, request: crate::settings::GpuEstimate) {
+        let (mut tx, rx) = oneshot::channel();
+        // Replacing the receiver cancels stale estimates, including a drag
+        // that is still waiting for the slider to settle.
+        self.pricing = Some(rx);
+        self.estimate = Some(GpuCapacity {
+            note: "Estimating fit on the remote host…".into(),
+        });
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = tx.closed() => {},
+                answer = request => { let _ = tx.send(answer); }
+            }
+        });
     }
 
     fn refresh(&mut self, model: &str) {
+        self.pricing = None;
         self.estimate = match &self.inventory {
             Inventory::Ready(view) => Some((view.capacity)(&self.choice, model)),
             _ => None,
@@ -367,6 +387,17 @@ impl Modal {
         let Some(panel) = self.gpus.as_mut() else {
             return false;
         };
+        if let Some(pricing) = &mut panel.pricing {
+            panel.estimate = Some(match pricing.try_recv() {
+                Ok(estimate) => estimate,
+                Err(oneshot::error::TryRecvError::Empty) => return false,
+                Err(oneshot::error::TryRecvError::Closed) => GpuCapacity {
+                    note: "Remote estimate unavailable.".into(),
+                },
+            });
+            panel.pricing = None;
+            return true;
+        }
         let Inventory::Reading(receiver) = &mut panel.inventory else {
             return false;
         };
@@ -490,7 +521,11 @@ impl Modal {
             Ok(choice) => {
                 panel.choice = choice;
                 panel.edited = true;
-                panel.refresh(self.draft.model_alias.as_deref().unwrap_or_default());
+                if let Some(job) = self.session.estimate_gpus(&panel.choice) {
+                    panel.reprice(job);
+                } else {
+                    panel.refresh(self.draft.model_alias.as_deref().unwrap_or_default());
+                }
             }
             Err(error) => self.error = Some(error),
         }
@@ -503,5 +538,31 @@ impl Modal {
             self.draft.gpus = Some(panel.choice.clone());
         }
         self.show(Mode::Main);
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_slider_position_cancels_the_old_remote_estimate() {
+        let mut panel = Panel::new(GpuDraft::All, Box::pin(async { Err("offline".into()) }));
+        let (mut old, stale) = oneshot::channel::<GpuCapacity>();
+        panel.reprice(Box::pin(async move { stale.await.unwrap() }));
+        panel.reprice(Box::pin(async {
+            GpuCapacity {
+                note: "1 × 128K".into(),
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            old.closed().await;
+            assert_eq!(
+                panel.pricing.take().unwrap().await.unwrap().note,
+                "1 × 128K"
+            );
+        })
+        .await
+        .unwrap();
     }
 }

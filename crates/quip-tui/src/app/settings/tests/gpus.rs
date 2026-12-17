@@ -346,7 +346,7 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use tokio::sync::mpsc;
 
-    for save in [false, true] {
+    for (remote, save) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut host, _) = measured_modal();
         host.overview.backend.mode = BackendMode::ManagedLlamaCpp;
         host.initial.gpus = Some(GpuDraft::All);
@@ -361,10 +361,28 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
         });
         *session.inventory.lock().unwrap() = Some(Box::pin(async move { Ok(inventory) }));
         let mut app = attached();
-        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
-        app.apply_startup_settings(host.open(&paths));
-        app.paths = Some(paths);
-        app.settings_source = Some(Arc::new(host));
+        let mut paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        paths.remote = remote;
+        app.paths = Some(paths.clone());
+        if remote {
+            app.probe.status = Some(quip_types::CapacityStatus {
+                backend: quip_types::EngineBackend::LlamaCpp,
+                probe_model: None,
+                current: None,
+                run: None,
+                work: None,
+                other_health: Default::default(),
+                health: None,
+                auto_probe: Default::default(),
+            });
+            app.remote_gpus = Some(Arc::new(move || {
+                let snapshot = host.open(&paths);
+                Box::pin(async move { snapshot })
+            }));
+        } else {
+            app.apply_startup_settings(host.open(&paths));
+            app.settings_source = Some(Arc::new(host));
+        }
         let state = model_state(&app);
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(16);
@@ -394,7 +412,8 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
         assert!(draw(&mut app).contains("[Select Model]"));
         click(&mut app, "GPU Allocation", 0);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while app.settings.as_ref().unwrap().gpu_panel().reading() {
+            while app.loading_remote_gpus() || app.settings.as_ref().unwrap().gpu_panel().reading()
+            {
                 tokio::task::yield_now().await;
                 app.poll_settings(&actions);
             }

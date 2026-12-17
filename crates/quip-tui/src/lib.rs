@@ -156,6 +156,7 @@ pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> 
         None,
         Presentation::default(),
         None,
+        None,
     )
     .await
 }
@@ -186,6 +187,17 @@ pub async fn run_connected_with_login(
     terminal: Option<TerminalMode>,
     login: Option<SshLogin>,
 ) -> Result<(), TuiError> {
+    run_connected_with_gpus(paths, session, terminal, login, None).await
+}
+
+/// Attach with an optional host-scoped GPU editor, independent of local preferences.
+pub async fn run_connected_with_gpus(
+    paths: RuntimePaths,
+    session: Option<SessionId>,
+    terminal: Option<TerminalMode>,
+    login: Option<SshLogin>,
+    gpus: Option<Arc<settings::GpuOpen>>,
+) -> Result<(), TuiError> {
     let mode = LaunchMode::Resume {
         session,
         initial_prompt: None,
@@ -197,6 +209,7 @@ pub async fn run_connected_with_login(
         None,
         Presentation::default(),
         login,
+        gpus,
     )
     .await
 }
@@ -212,7 +225,16 @@ pub async fn run_with_settings(
     source: Arc<dyn settings::Source>,
     presentation: Presentation,
 ) -> Result<(), TuiError> {
-    app::run(paths, launch, terminal, Some(source), presentation, None).await
+    app::run(
+        paths,
+        launch,
+        terminal,
+        Some(source),
+        presentation,
+        None,
+        None,
+    )
+    .await
 }
 
 /// What a terminal launch says when it could not reach the daemon, or

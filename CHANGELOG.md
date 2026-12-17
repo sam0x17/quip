@@ -13,6 +13,7 @@ journal format or the library APIs.
 - On managed Linux GPUs, chats can share a model and reserve different
   context windows. Use **GPU Allocation** in `/model` to adjust each
   card's VRAM limit and preview how many 256K and 128K chats fit.
+  Over `quip connect`, the sliders control the remote host's GPUs.
 
 - Shell commands can wait for completion or use a timeout longer than
   two minutes. When an edit cannot find the exact text, Quip asks the

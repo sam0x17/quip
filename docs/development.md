@@ -1435,8 +1435,12 @@ windows at those limits. It fills 256K windows first, then adds 128K
 windows where they fit. The second estimate uses only 128K windows.
 For a per-chat ceiling below 256K, only the smaller windows count.
 The preview changes as you adjust a slider. Save to apply the limits.
-When connected over SSH with `quip connect`, this tab shows the remote
-host's current allocation. Edit the limits on that host.
+With `quip connect`, the remote host calculates the estimate and saves
+the limits. The client uses the same authenticated SSH connection. If the
+remote settings changed while you were editing, reopen `/model` to see
+the latest limits. If SSH disconnects during a save, Quip leaves the
+change unconfirmed. Check the limits after reconnecting before retrying.
+An older remote installation can still show its GPUs in read-only mode.
 
 For example, to leave at least a quarter of GPU 0 outside Quip's budget
 and allow GPU 1 to use all available VRAM, run

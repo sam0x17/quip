@@ -106,6 +106,7 @@ pub(crate) async fn run(
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     presentation: crate::Presentation,
     login: Option<crate::SshLogin>,
+    remote_gpus: Option<Arc<crate::settings::GpuOpen>>,
 ) -> Result<(), TuiError> {
     // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
     let _trace = quip_runtime::perf_trace::start("tui");
@@ -131,6 +132,7 @@ pub(crate) async fn run(
             settings_source.clone(),
             presentation.clone(),
             login.as_ref(),
+            remote_gpus.clone(),
         ))
         .await?
         else {
@@ -157,6 +159,7 @@ async fn run_client(
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     presentation: crate::Presentation,
     login: Option<&crate::SshLogin>,
+    remote_gpus: Option<Arc<crate::settings::GpuOpen>>,
 ) -> Result<Option<LaunchMode>, TuiError> {
     // An update or restart of the user service leaves no daemon for a
     // while; the chat waits for the next one, saying what it waits for,
@@ -214,6 +217,7 @@ async fn run_client(
         fresh: fresh::State::launch(opening),
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
+        remote_gpus,
         ssh_keybindings: login.map(|ssh| ssh.keybindings_dir.clone()),
         ssh_tip: !paths.is_remote()
             && ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"]
@@ -723,6 +727,7 @@ struct App {
     ssh_tip: bool,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     gpu_settings: bool,
+    remote_gpus: Option<Arc<crate::settings::GpuOpen>>,
     settings: Option<settings::Modal>,
     /// The `/mcp` manager and the server messages it keeps for the chat.
     mcp: mcp::Manager,
@@ -952,6 +957,7 @@ impl Default for App {
             ssh_tip: false,
             settings_source: None,
             gpu_settings: false,
+            remote_gpus: None,
             settings: None,
             mcp: mcp::Manager::default(),
             reload: None,
@@ -1225,11 +1231,14 @@ impl App {
         self.settings
             .as_ref()
             .is_some_and(|modal| modal.polling(attached))
+            || self.loading_remote_gpus()
             || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        let polled = self.poll_preference_writes(actions) | self.poll_permissions(actions);
+        let polled = self.poll_preference_writes(actions)
+            | self.poll_permissions(actions)
+            | self.poll_remote_gpus();
         let Some(modal) = self.settings.as_mut() else {
             return polled;
         };

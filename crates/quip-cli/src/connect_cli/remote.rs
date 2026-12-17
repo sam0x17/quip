@@ -16,6 +16,11 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
     if input.len() > HANDSHAKE_BYTES {
         return Err("SSH chat selection exceeds the input limit".into());
     }
+    // A settings operation never resolves or opens a chat. Older hosts
+    // reject this envelope because Selection denies unknown fields.
+    if let Ok(packet) = serde_json::from_slice::<super::allocation::Packet>(&input) {
+        return super::allocation::serve(paths, packet).await;
+    }
     let selection: Selection = serde_json::from_slice(&input)?;
     selection.validate()?;
     let socket = paths.socket();

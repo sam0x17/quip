@@ -1,6 +1,6 @@
 //! Settings persistence and service activation for the terminal settings editor.
 
-mod gpus;
+pub(crate) mod gpus;
 mod live;
 #[cfg(test)]
 mod live_tests;

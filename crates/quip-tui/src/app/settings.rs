@@ -403,6 +403,14 @@ impl Modal {
         paths: &RuntimePaths,
         profile: Option<&DisplayProfile>,
     ) -> Result<Self, String> {
+        Self::from_snapshot(source.open(paths)?, paths, profile)
+    }
+
+    pub(in crate::app) fn from_snapshot(
+        snapshot: Snapshot,
+        paths: &RuntimePaths,
+        profile: Option<&DisplayProfile>,
+    ) -> Result<Self, String> {
         let Snapshot {
             draft,
             models,
@@ -414,7 +422,7 @@ impl Modal {
             theme_paths: _,
             preferences,
             overview,
-        } = source.open(paths)?;
+        } = snapshot;
         Ok(Self {
             allocation: false,
             path: paths.config.join("settings.toml"),

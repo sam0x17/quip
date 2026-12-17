@@ -638,7 +638,18 @@ pub struct Preferences {
     pub default_project_trust: quip_types::DefaultProjectTrust,
 }
 
+/// A connected terminal can edit only GPU limits through this channel.
+/// The host retains its own settings and offers a fresh snapshot on open.
+pub type GpuOpen = dyn Fn() -> GpuSnapshotFuture + Send + Sync;
+pub type GpuSnapshotFuture = Pin<Box<dyn Future<Output = Result<Snapshot, String>> + Send>>;
+pub type GpuEstimate = Pin<Box<dyn Future<Output = GpuCapacity> + Send>>;
+
 pub trait Session: Send + Sync {
+    /// A remote edit needs the other machine to price the new choice.
+    fn estimate_gpus(&self, _choice: &GpuDraft) -> Option<GpuEstimate> {
+        None
+    }
+
     /// Begin the editor's inventory read against this exact saved
     /// revision. Opening the startup snapshot alone makes no request.
     fn gpus(&self) -> Option<GpuFuture> {

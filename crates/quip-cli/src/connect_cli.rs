@@ -1,6 +1,7 @@
 //! The terminal and its input devices stay local. SSH forwards one
 //! private Unix socket. Replacing SSH leaves the worker, its selected
 //! session, pending command IDs and editor untouched.
+mod allocation;
 mod remote;
 #[cfg(test)]
 mod tests;
@@ -557,13 +558,14 @@ pub(super) async fn run(
         let mut install = options.forward(&control, &local, &endpoint.socket)?;
         forward.install(&mut install, &local).await?;
         forward.ready(&paths, endpoint.session).await?;
-        Ok::<_, Box<dyn std::error::Error>>((endpoint.session, install))
+        Ok::<_, Box<dyn std::error::Error>>((endpoint, install))
     };
-    let (session, install) = tokio::select! {
+    let (endpoint, install) = tokio::select! {
         _ = tokio::signal::ctrl_c() => return Ok(()),
         result = timeout(STARTUP_TIMEOUT, startup) => result.map_err(|_| "SSH is connected but remote Quip did not respond in time.")??,
     };
     crate::update_cli::on_launch(local_paths);
+    let gpu_control = control.clone();
     let bridge = Tunnel {
         quiet: options.login(&control, false),
         interactive,
@@ -578,7 +580,10 @@ pub(super) async fn run(
         request,
         keybindings_dir: local_paths.config.clone(),
     };
-    let outcome = quip_tui::run_connected_with_login(paths, session, mode, Some(login)).await;
+    let gpus = allocation::host(options, gpu_control, endpoint.socket);
+    let outcome =
+        quip_tui::run_connected_with_gpus(paths, endpoint.session, mode, Some(login), Some(gpus))
+            .await;
     let _ = stop.send(());
     tunnel.await?;
     root.close()?;

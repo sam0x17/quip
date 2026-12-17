@@ -97,12 +97,29 @@ impl App {
             }
             return;
         }
-        if modal.remote_allocation || self.paths.as_ref().is_some_and(|paths| paths.is_remote()) {
-            modal.remote_allocation = !modal.remote_allocation;
-            return;
-        }
         if let Some(draft) = modal.allocation.take() {
             self.settings = Some(*draft);
+            return;
+        }
+        if modal.remote_allocation {
+            modal.remote_read = None;
+            modal.remote_error = None;
+            modal.remote_allocation = false;
+            return;
+        }
+        if self.paths.as_ref().is_some_and(|paths| paths.is_remote()) {
+            modal.remote_allocation = true;
+            if let Some(open) = self.remote_gpus.as_deref() {
+                let (mut tx, rx) = tokio::sync::oneshot::channel();
+                modal.remote_read = Some(rx);
+                let read = open();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = tx.closed() => {},
+                        result = read => { let _ = tx.send(result); },
+                    }
+                });
+            }
             return;
         }
         // Use the settings host's current revision, validation and save
@@ -168,6 +185,50 @@ impl App {
         false
     }
 
+    pub(in crate::app) fn loading_remote_gpus(&self) -> bool {
+        self.models
+            .modal
+            .as_ref()
+            .is_some_and(|modal| modal.remote_read.is_some())
+    }
+
+    pub(in crate::app) fn poll_remote_gpus(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(modal) = self.models.modal.as_mut() else {
+            return false;
+        };
+        let Some(read) = &mut modal.remote_read else {
+            return false;
+        };
+        let result = match read.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => Err("Remote GPU check interrupted.".into()),
+            Ok(result) => result,
+        };
+        modal.remote_read = None;
+        let editor = result.and_then(|snapshot| {
+            let paths = self
+                .paths
+                .as_ref()
+                .filter(|p| p.is_remote())
+                .ok_or("Remote host disconnected.")?;
+            let mut editor =
+                crate::app::settings::Modal::from_snapshot(snapshot, paths, self.profile.as_ref())?;
+            if !editor.open_allocation() {
+                return Err("GPU allocation is unavailable on this host.".into());
+            }
+            Ok(editor)
+        });
+        match editor {
+            Ok(editor) => {
+                modal.remote_allocation = false;
+                self.settings = Some(editor);
+            }
+            Err(message) => modal.remote_error = Some(message),
+        }
+        true
+    }
+
     pub(super) fn remote_allocation_rows(&self, width: u16) -> Vec<Line<'static>> {
         let mut rows = vec![
             Line::raw(""),
@@ -192,9 +253,21 @@ impl App {
                 super::grouped(current.context_tokens)
             ));
         }
-        add(
-            "This connection is read-only for GPU settings. Run /model on the remote host to adjust its VRAM limits.",
-        );
+        if self.loading_remote_gpus() {
+            add("Reading GPU limits from the remote host…");
+        } else {
+            if let Some(error) = self
+                .models
+                .modal
+                .as_ref()
+                .and_then(|modal| modal.remote_error.as_deref())
+            {
+                add(&crate::app::safe_text(error));
+            }
+            add(
+                "This connection is read-only for GPU settings. Run /model on the remote host to adjust its VRAM limits.",
+            );
+        }
         add(&format!(
             "{} back to model",
             self.keymap.compact_cancel("esc")

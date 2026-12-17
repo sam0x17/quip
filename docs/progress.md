@@ -118,8 +118,9 @@ The new mixed layouts still need hardware verification.
 
 In `/model`, the **GPU Allocation** tab previews concurrent chats under
 the proposed per-card limits. Saving those limits leaves the chat's
-model selection unchanged. The remote view shows the GPU selection
-without changing settings on either machine.
+model selection unchanged. Connected terminals use the same editor. The
+remote host calculates the preview and checks the settings revision
+and available cards again before saving its own GPU limits.
 
 The scheduler now prefers the last free slot that served a returning
 chat. It checks prompt counts on the next worker observation before
