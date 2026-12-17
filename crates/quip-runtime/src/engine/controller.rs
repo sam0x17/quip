@@ -1,6 +1,6 @@
 use super::{
     ManagedEngine, ManagedLlamaPlan,
-    omlx::{ManagedInference, ManagedOmlxPlan},
+    omlx::{ManagedInference, ManagedOmlxPlan, ManagedRoute},
     residency::SWITCH_MAX_WAIT,
     state_error,
 };
@@ -15,7 +15,7 @@ use crate::{
     execution::{GenerationCapacity, protocol},
     settings::filesystem::Directory,
 };
-use quip_agent::executor::{InferenceGate, InferenceRoute, Routing, name_route_wait};
+use quip_agent::executor::{InferenceGate, InferenceRoute, RouteTurn, Routing, name_route_wait};
 use quip_models::{EndpointConfig, ErrorKind, ModelError};
 use quip_tools::native::Cancellation;
 use quip_types::*;
@@ -406,6 +406,8 @@ pub(crate) enum SwapEnd {
 struct HealthGate {
     gate: Arc<dyn InferenceGate>,
     health: Option<Arc<HealthMonitor>>,
+    #[cfg(test)]
+    promised: Option<u64>,
     activity: Arc<GenerationActivity>,
     run: Option<RunId>,
     order: Option<gpu_switch::DispatchOrder>,
@@ -415,6 +417,16 @@ struct HealthGate {
 
 impl HealthGate {
     fn check_redirect(&self) -> std::result::Result<(), String> {
+        #[cfg(test)]
+        if let Some(window) = self.promised
+            && self
+                .health
+                .as_ref()
+                .and_then(|h| h.cap())
+                .is_some_and(|cap| cap < window)
+        {
+            return Err("The worker can no longer serve this context window.".into());
+        }
         let Some(order) = &self.order else {
             return Ok(());
         };
@@ -435,6 +447,21 @@ impl HealthGate {
         provider: quip_models::OpenAiProvider,
     ) -> quip_models::OpenAiProvider {
         if self.order.is_none() {
+            #[cfg(test)]
+            if self.promised.is_some() {
+                let gate = Arc::downgrade(self);
+                return provider.with_llama_dispatch_guard(
+                    move || {
+                        gate.upgrade()
+                            .ok_or_else(|| {
+                                ModelError::new(ErrorKind::Cancelled, "The worker route expired.")
+                            })?
+                            .check_redirect()
+                            .map_err(|reason| ModelError::new(ErrorKind::Cancelled, reason))
+                    },
+                    std::future::pending,
+                );
+            }
             return provider;
         }
         let gate = Arc::downgrade(self);
@@ -470,6 +497,10 @@ impl HealthGate {
 }
 
 impl InferenceGate for HealthGate {
+    fn needs_fresh_assignment(&self) -> bool {
+        self.gate.needs_fresh_assignment()
+    }
+
     fn pool(&self) -> Option<&dyn quip_agent::executor::PoolAdmission> {
         self.gate.pool()
     }
@@ -1267,7 +1298,7 @@ impl EngineRoutes {
 
     /// Join live requests to slots without touching admission or cache
     /// affinity. Release the activity lock before inspecting any ledger.
-    fn requested_activity(&self) -> ((u64, u64), Vec<EngineAssignment>) {
+    pub(in crate::engine) fn requested_activity(&self) -> ((u64, u64), Vec<EngineAssignment>) {
         let current = self.current.lock().expect("engine routes mutex");
         let waiting = self.windows.waiters();
         let Some(generation) = current.as_ref() else {
@@ -1345,6 +1376,7 @@ impl EngineRoutes {
     /// start, such a request is refused with why, until the swap is tried
     /// again. Without a generation, the request is refused as the engine
     /// is disabled.
+    #[cfg(test)]
     pub(crate) async fn routing(
         &self,
         session: SessionId,
@@ -1353,10 +1385,30 @@ impl EngineRoutes {
         model: &str,
         requested: Option<u64>,
     ) -> Routing {
+        self.routing_turn(
+            session,
+            run,
+            private,
+            model,
+            requested,
+            RouteTurn::new(session, false),
+        )
+        .await
+    }
+
+    pub(crate) async fn routing_turn(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+        model: &str,
+        requested: Option<u64>,
+        turn: RouteTurn,
+    ) -> Routing {
         tokio::select! {
             biased;
             reason = self.gpus.refused() => Routing::Blocked(reason),
-            route = self.route_waiting(session, run, private, model, requested) => route,
+            route = self.route_waiting(session, run, private, model, requested, turn) => route,
         }
     }
 
@@ -1367,6 +1419,7 @@ impl EngineRoutes {
         private: bool,
         model: &str,
         requested: Option<u64>,
+        _request: RouteTurn,
     ) -> Routing {
         // Hold the claim across both queues and the whole assignment,
         // including a handoff to the dedicated 1M worker.
@@ -1477,6 +1530,55 @@ impl EngineRoutes {
                 "The 1M window is unavailable. Run quip probe --full-context or select a smaller context in /model.".into(),
             );
         }
+        #[cfg(test)]
+        {
+            // Never hold either the generation transition or the window
+            // queue while a worker loads. Withdrawal must be able to wake us.
+            let independent = {
+                let routes = self.current.lock().expect("engine routes mutex");
+                routes.as_ref().and_then(|generation| {
+                    let group = generation.inference.workers.clone()?;
+                    let (_, choices) = generation.capacity.of(model);
+                    Some((
+                        group,
+                        generation.activity.clone(),
+                        choices.effective(None),
+                        self.health_cap(&generation.capacity, model),
+                    ))
+                })
+            };
+            if let Some((group, activity, limit, cap)) = independent {
+                if group.model != model {
+                    return Routing::Blocked("The requested model has no matching worker.".into());
+                }
+                if requested.unwrap_or(limit) > cap.unwrap_or(limit).min(limit) {
+                    return Routing::Blocked("The saved context needs a larger worker.".into());
+                }
+                drop(transition);
+                drop(turn);
+                let result = tokio::select! {
+                    biased;
+                    () = activity.revoked.cancelled() => return None.into(),
+                    result = group.dispatch(session, _request, requested.unwrap_or(limit)) => result,
+                };
+                let (provider, gate) = match result {
+                    Ok(pair) => pair,
+                    Err(reason) => return Routing::Blocked(reason),
+                };
+                return self
+                    .assign_route(
+                        (session, run, private),
+                        model,
+                        requested,
+                        claim,
+                        |generation| {
+                            Arc::ptr_eq(&activity, &generation.activity)
+                                .then(|| ManagedRoute::worker(provider, gate))
+                        },
+                    )
+                    .into();
+            }
+        }
         let mut route = self.route_current(session, run, private, model, requested, claim);
         // When the current generation already supports 1M, a later
         // request on another alias could take a slot first. Keep the
@@ -1517,6 +1619,31 @@ impl EngineRoutes {
         requested: Option<u64>,
         claim: removal::Claim,
     ) -> Option<InferenceRoute> {
+        self.assign_route(
+            (session, run, private),
+            model,
+            requested,
+            claim,
+            |generation| {
+                generation.inference.route_window(
+                    session,
+                    model,
+                    requested == Some(FULL_CONTEXT_TOKENS),
+                )
+            },
+        )
+    }
+
+    // All backends publish the assignment and the generation's admission
+    // checks together. A stale worker cannot bind to a replacement generation.
+    fn assign_route(
+        &self,
+        (session, run, private): (SessionId, Option<RunId>, bool),
+        model: &str,
+        requested: Option<u64>,
+        claim: removal::Claim,
+        select: impl FnOnce(&Generation) -> Option<ManagedRoute>,
+    ) -> Option<InferenceRoute> {
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         // The thread can be descheduled after the admission check.
         // An elapsed deadline must wake an unsent route immediately.
@@ -1524,9 +1651,7 @@ impl EngineRoutes {
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let full_context = requested == Some(FULL_CONTEXT_TOKENS);
-        let route = generation
-            .inference
-            .route_window(session, model, full_context)?;
+        let route = select(generation)?;
         let health_run = run;
         let run = run.map(|run| {
             generation
@@ -1561,8 +1686,20 @@ impl EngineRoutes {
         };
         let cap = health.as_ref().and_then(|monitor| monitor.cap());
         let limit = choices.effective(cap);
+        #[cfg(test)]
+        let promised = generation
+            .inference
+            .workers
+            .as_ref()
+            .map(|_| requested.unwrap_or_else(|| choices.effective(None)));
+        #[cfg(test)]
+        if promised.is_some_and(|window| window > limit) {
+            return None;
+        }
         let claim = Arc::new(claim);
         let gate = Arc::new(HealthGate {
+            #[cfg(test)]
+            promised,
             claim: claim.clone(),
             gate: route.gate,
             health,

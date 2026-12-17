@@ -14,7 +14,8 @@ use quip_agent::{
     compaction::{self, ConfiguredPrompt, ContextOverrides, FixedContextCosts, SystemTokenCache},
     context::SystemState,
     executor::{
-        InferenceFuture, InferenceRoute, InferenceRouter, Routing, coordinated_tool_definitions,
+        InferenceFuture, InferenceRoute, InferenceRouter, RouteTurn, Routing,
+        coordinated_tool_definitions,
     },
     redact::SecretRedactor,
 };
@@ -1980,6 +1981,16 @@ fn batch_error() -> ProtocolError {
 
 impl InferenceRouter for ChatInference {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_> {
+        self.route_turn(session, run, private, RouteTurn::new(session, false))
+    }
+
+    fn route_turn(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+        turn: RouteTurn,
+    ) -> InferenceFuture<'_> {
         Box::pin(async move {
             let preferences = self
                 .journal
@@ -2072,7 +2083,14 @@ impl InferenceRouter for ChatInference {
             let mut route = match &self.managed {
                 Some(managed) => {
                     match managed
-                        .routing(session, run, private, &model.id, preferences.context_tokens)
+                        .routing_turn(
+                            session,
+                            run,
+                            private,
+                            &model.id,
+                            preferences.context_tokens,
+                            turn,
+                        )
                         .await
                     {
                         Routing::Ready(route) => *route,

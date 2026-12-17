@@ -80,7 +80,7 @@ impl MacCopy {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub root: SessionId,
     pub session: SessionId,
@@ -170,6 +170,18 @@ pub(crate) struct Position {
     summary: SummaryRetry,
     ledger: std::sync::Weak<Mutex<State>>,
     order: Order,
+}
+
+impl Position {
+    fn matches(&self, ledger: &Ledger, request: Request) -> bool {
+        let prior = self.order.request;
+        request.exclusive
+            && self.ledger.ptr_eq(&Arc::downgrade(&ledger.0))
+            && prior.root == request.root
+            && prior.session == request.session
+            && prior.copy == request.copy
+            && prior.tokens == request.tokens
+    }
 }
 
 struct Waiting {
@@ -678,6 +690,17 @@ impl Ledger {
         state.close();
     }
 
+    // An idle unload normally needs no redirect. The independent queue
+    // can already have granted a slot before the caller takes its lease.
+    // Close and check that race under the very same dispatch lock.
+    pub(in crate::engine) fn unloaded_fixed(&self, retiring: &AtomicBool) {
+        let mut state = self.lock();
+        if state.accepting && !state.rows.is_empty() {
+            retiring.store(true, Ordering::Release);
+        }
+        state.close();
+    }
+
     /// First stop admission, then let accepted streams finish. Waiting
     /// callers re-route on the replacement generation with no tokens held.
     pub fn close(&self) {
@@ -828,15 +851,7 @@ impl Ledger {
             state.validate(request)?;
             let now = Instant::now();
             state.expire(now);
-            let previous = previous.filter(|pos| {
-                let prior = pos.order.request;
-                request.exclusive
-                    && pos.ledger.ptr_eq(&Arc::downgrade(&self.0))
-                    && prior.root == request.root
-                    && prior.session == request.session
-                    && prior.copy == request.copy
-                    && prior.tokens == request.tokens
-            });
+            let previous = previous.filter(|pos| pos.matches(self, request));
             let order = Order {
                 ticket: state.next,
                 rank: previous.as_ref().map_or(state.next, |pos| pos.order.rank),
@@ -905,6 +920,12 @@ impl Reservation {
             && held.copy == request.copy
             && held.tokens <= request.tokens
             && self.ledger.lock().accepting
+    }
+
+    pub(crate) fn resume_summary(&mut self, position: &Position) {
+        if position.matches(&self.ledger, self.order.request) {
+            self.summary = position.summary.clone();
+        }
     }
 
     pub(crate) fn position(&self) -> Position {

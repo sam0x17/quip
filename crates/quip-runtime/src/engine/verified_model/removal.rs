@@ -24,6 +24,11 @@ fn invalid() -> io::Error {
 pub(crate) struct Serving(std::sync::Arc<File>);
 
 impl Serving {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn holds_directory(&self, directory: &Path) -> io::Result<bool> {
+        Ok(Inode::of(&self.0.metadata()?) == Inode::of(&directory.metadata()?))
+    }
+
     pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
         let directory = File::from(rustix::fs::open(
             path.canonicalize()?,

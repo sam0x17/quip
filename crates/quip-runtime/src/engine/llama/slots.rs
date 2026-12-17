@@ -3,7 +3,7 @@
 
 mod admission;
 #[cfg(test)]
-pub(super) mod group;
+pub(in crate::engine) mod group;
 
 use super::{CONTROL_TIMEOUT, LlamaEngine, LlamaError, LlamaGate, ModelState, placement::Worker};
 use crate::engine::pool::{Layout, Ledger, Plan, Position, Refusal, Request, Reservation};
@@ -126,6 +126,14 @@ impl Bindings {
         }
     }
 
+    fn superseded(&self, worker: &Binding) {
+        if self.recoverable() && !self.closed.load(Ordering::Acquire) {
+            worker.ledger.unloaded_fixed(&self.retiring);
+        } else {
+            worker.ledger.close();
+        }
+    }
+
     /// A dispatch may have reloaded a model on the same router. Close
     /// the old ledger before any more callers enter its queue.
     pub(super) async fn after_load(&self, gate: &LlamaGate) {
@@ -138,7 +146,7 @@ impl Bindings {
             && let Some(previous) = previous
             && identity != previous.identity
         {
-            previous.ledger.close();
+            self.superseded(&previous);
         }
     }
 
@@ -193,13 +201,15 @@ impl Bindings {
             if self.closed.load(Ordering::Acquire) {
                 return;
             }
-            failed.store(true, Ordering::Release);
-            self.closed.store(true, Ordering::Release);
+            // A held but unsent grant must see the redirect before
+            // either closure or failure becomes visible to the caller.
             if let Some(worker) = current.as_ref() {
                 worker.ledger.retire_fixed(&self.retiring);
             } else {
                 self.retiring.store(true, Ordering::Release);
             }
+            self.closed.store(true, Ordering::Release);
+            failed.store(true, Ordering::Release);
         }
         self.closing.cancel();
         if let Some((_, retiring)) = self.wake.get() {
@@ -225,7 +235,7 @@ impl Bindings {
             }
             // Close before inspecting outstanding grants. Late checks,
             // queued callers and prepared sends are all fenced by close.
-            worker.ledger.close();
+            self.superseded(worker);
             let activity = worker.ledger.activity();
             if !activity.drained() || activity.orphaned > 0 {
                 return Err(LlamaError::Busy);
@@ -252,7 +262,7 @@ impl Bindings {
     pub(super) fn unloaded(&self) {
         let mut current = self.current();
         if let Some(worker) = current.as_ref() {
-            worker.ledger.close();
+            self.superseded(worker);
             let activity = worker.ledger.activity();
             if activity.drained() && activity.orphaned == 0 {
                 *current = None;
@@ -284,7 +294,7 @@ impl FixedPool {
         self.0.loader.router.model_id == alias && Arc::ptr_eq(&staged, gate)
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(test)]
     pub(in crate::engine) fn recover_on_failure(&self, failed: Arc<AtomicBool>) {
         self.0
             .slots
@@ -457,7 +467,7 @@ impl FixedSlots {
     pub(super) async fn active(&self) -> Result<u16, LlamaError> {
         let (identity, slots) = observe_checked(&self.gate).await?;
         if identity != self.binding.identity {
-            self.binding.ledger.close();
+            self.gate.slots.superseded(&self.binding);
             return Err(LlamaError::InvalidStatus);
         }
         Ok(slots.active)

@@ -26,7 +26,7 @@ struct Domain {
 
 /// Admissions for one verified group of resident Linux workers.
 pub struct Workers {
-    queue: Mutex<Queue>,
+    queue: Arc<Mutex<Queue>>,
     changed: Arc<Notify>,
     child_window: u64,
 }
@@ -70,18 +70,20 @@ impl Queue {
     }
 }
 
-struct Ticket<'a> {
-    workers: &'a Workers,
+struct Ticket {
+    // Own the queue identity, never the worker group or its shutdown.
+    queue: Arc<Mutex<Queue>>,
+    changed: Arc<Notify>,
     order: Order,
 }
 
 /// A single owner keeps this queue identity through each proven refusal.
 /// Worker reservations still get fresh, ledger-local ticket numbers.
 #[cfg(test)]
-pub(in crate::engine) struct Rank<'a>(Ticket<'a>);
+pub(in crate::engine) struct Rank(Ticket);
 
 #[cfg(test)]
-impl Rank<'_> {
+impl Rank {
     pub(in crate::engine) fn session(&self) -> SessionId {
         self.0.order.request.session
     }
@@ -90,30 +92,35 @@ impl Rank<'_> {
     /// family, window, exclusivity and backfill deadline. Dropping the rank
     /// removes this wait even if its owner never polls the retry.
     pub(in crate::engine) fn requeue(self) -> Option<Self> {
-        let Ticket { workers, order } = &self.0;
+        let Ticket {
+            queue,
+            changed,
+            order,
+        } = &self.0;
         {
-            let mut queue = workers.queue();
+            let mut queue = queue.lock().unwrap_or_else(|err| err.into_inner());
             if queue.closed {
                 return None;
             }
             let previous = queue.waiting.insert(order.ticket, *order);
             debug_assert!(previous.is_none());
         }
-        workers.changed.notify_waiters();
+        changed.notify_waiters();
         Some(self)
     }
 }
 
-impl Drop for Ticket<'_> {
+impl Drop for Ticket {
     fn drop(&mut self) {
         if self
-            .workers
-            .queue()
+            .queue
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
             .waiting
             .remove(&self.order.ticket)
             .is_some()
         {
-            self.workers.changed.notify_waiters();
+            self.changed.notify_waiters();
         }
     }
 }
@@ -207,10 +214,10 @@ impl Workers {
             })
             .collect();
         Ok(Self {
-            queue: Mutex::new(Queue {
+            queue: Arc::new(Mutex::new(Queue {
                 domains,
                 ..Queue::default()
-            }),
+            })),
             changed,
             child_window: candidate.evaluation().child_window,
         })
@@ -262,6 +269,16 @@ impl Workers {
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(in crate::engine) fn member_ready(&self, index: usize, ready: bool) {
         self.queue().members[index] = if ready { Member::Ready } else { Member::Owned };
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn available_members(&self) -> u32 {
+        let queue = self.queue();
+        queue
+            .domains
+            .iter()
+            .filter(|item| item.worker.ledger.lock().accepting)
+            .count() as u32
     }
 
     pub fn queued(&self) -> usize {
@@ -373,22 +390,22 @@ impl Workers {
         &self,
         request: Request,
         root_window: u64,
-    ) -> Result<Rank<'_>, Refusal> {
+    ) -> Result<Rank, Refusal> {
         self.enqueue(request, root_window).map(Rank)
     }
 
     #[cfg(test)]
     pub(in crate::engine) async fn wait_ranked(
         &self,
-        rank: &Rank<'_>,
+        rank: &Rank,
     ) -> Result<(usize, Reservation), Refusal> {
-        if !std::ptr::eq(self, rank.0.workers) {
+        if !Arc::ptr_eq(&self.queue, &rank.0.queue) {
             return Err(Refusal::InvalidPlan);
         }
         self.wait(&rank.0).await
     }
 
-    fn enqueue(&self, mut request: Request, root_window: u64) -> Result<Ticket<'_>, Refusal> {
+    fn enqueue(&self, mut request: Request, root_window: u64) -> Result<Ticket, Refusal> {
         if request.copy != 0 {
             return Err(Refusal::UnknownCopy);
         }
@@ -417,12 +434,13 @@ impl Workers {
         };
         queue.waiting.insert(ticket, order);
         Ok(Ticket {
-            workers: self,
+            queue: self.queue.clone(),
+            changed: self.changed.clone(),
             order,
         })
     }
 
-    async fn wait(&self, ticket: &Ticket<'_>) -> Result<(usize, Reservation), Refusal> {
+    async fn wait(&self, ticket: &Ticket) -> Result<(usize, Reservation), Refusal> {
         loop {
             let change = self.changed.notified();
             tokio::pin!(change);
@@ -465,7 +483,7 @@ impl Workers {
         }
     }
 
-    fn try_grant(&self, ticket: &Ticket<'_>) -> Result<Option<(usize, Reservation)>, Refusal> {
+    fn try_grant(&self, ticket: &Ticket) -> Result<Option<(usize, Reservation)>, Refusal> {
         // All callers lock the queue first, then ledgers in plan order.
         // No ledger ever locks the queue. An idle signal only wakes tasks.
         let mut queue = self.queue();

@@ -72,7 +72,50 @@ enum Stored {
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) type Writers = std::sync::Arc<tokio::sync::Mutex<std::fs::File>>;
+pub(super) type Writers = std::sync::Arc<WriteOrder>;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) struct WriteOrder {
+    _lease: std::fs::File,
+    next: std::sync::atomic::AtomicU64,
+    last: tokio::sync::Mutex<std::collections::BTreeMap<(String, u32), u64>>,
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl WriteOrder {
+    pub(super) fn new(lease: std::fs::File) -> Writers {
+        std::sync::Arc::new(Self {
+            _lease: lease,
+            next: Default::default(),
+            last: Default::default(),
+        })
+    }
+
+    // Number measurements before starting a blocking task. Those tasks
+    // may run in reverse order, even within one wall-clock millisecond.
+    fn sequence(&self) -> u64 {
+        self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn commit(&self, sequence: u64, directory: &Path, records: Vec<Record>) -> Result<(), String> {
+        let keys = records
+            .iter()
+            .map(|r| (r.preset.clone(), r.context_tokens))
+            .collect::<Vec<_>>();
+        let mut last = self.last.blocking_lock();
+        if keys
+            .iter()
+            .any(|key| last.get(key).is_some_and(|&seen| seen >= sequence))
+        {
+            return Ok(());
+        }
+        write(directory, records)?;
+        for key in keys {
+            last.insert(key, sequence);
+        }
+        Ok(())
+    }
+}
 
 /// The last full load of one preset and context on each GPU of the launch,
 /// read once when the engine starts and replaced after each full load.
@@ -83,7 +126,7 @@ pub(super) struct ExpectedVram {
     context_tokens: u32,
     last: Mutex<Option<Vec<FullLoad>>>,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    writers: std::sync::OnceLock<std::sync::Weak<tokio::sync::Mutex<std::fs::File>>>,
+    writers: std::sync::OnceLock<std::sync::Weak<WriteOrder>>,
 }
 
 impl ExpectedVram {
@@ -150,7 +193,7 @@ impl ExpectedVram {
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         let writers = match self.writers.get() {
             Some(group) => match group.upgrade() {
-                Some(lock) => Some(lock),
+                Some(lock) => Some((lock.sequence(), lock)),
                 None => return,
             },
             None => None,
@@ -159,7 +202,9 @@ impl ExpectedVram {
             // The caller can be cancelled during a cold load. The writer
             // owns the shared lock through the whole read and replacement.
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-            let _writer = writers.as_ref().map(|lock| lock.blocking_lock());
+            if let Some((sequence, writers)) = writers {
+                return writers.commit(sequence, &directory, records);
+            }
             write(&directory, records)
         })
         .await;

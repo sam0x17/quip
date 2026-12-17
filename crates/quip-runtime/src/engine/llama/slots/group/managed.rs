@@ -26,14 +26,34 @@ type Approval = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub(in crate::engine) struct Managed {
     pub group: Arc<Group>,
-    stop: Cancellation,
-    owners: Vec<JoinHandle<()>>,
+    owners: tokio::sync::Mutex<Owners>,
+}
+
+struct Owners {
+    pending: Vec<JoinHandle<()>>,
+    failure: Option<tokio::task::JoinError>,
+}
+
+impl Owners {
+    async fn join(&mut self) -> Result<(), &tokio::task::JoinError> {
+        // Keep both the handle being awaited and any earlier panic in
+        // the owner until all routers exit. A timed-out caller can rejoin.
+        while let Some(handle) = self.pending.last_mut() {
+            if let Err(error) = handle.await {
+                self.failure.get_or_insert(error);
+            }
+            self.pending.pop();
+        }
+        match &self.failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Drop for Managed {
     fn drop(&mut self) {
-        self.group.slots.close();
-        self.stop.cancel();
+        self.revoke();
     }
 }
 
@@ -96,13 +116,14 @@ impl Managed {
             .map_err(|_| "The worker selection is no longer eligible.")?;
         slots.standby();
         let group = Arc::new(Group {
+            model: host.model.clone(),
             slots,
+            stop: Cancellation::default(),
             devices: devices.to_vec(),
             endpoints: Mutex::new((0..count).map(|_| None).collect()),
         });
-        let stop = Cancellation::default();
         let policy = Policy {
-            stop: stop.clone(),
+            stop: group.stop.clone(),
             approved,
             output,
             model: host.model.clone(),
@@ -124,23 +145,22 @@ impl Managed {
             .collect();
         Ok(Self {
             group,
-            stop,
-            owners,
+            owners: tokio::sync::Mutex::new(Owners {
+                pending: owners,
+                failure: None,
+            }),
         })
     }
 
-    pub(in crate::engine) async fn shutdown(mut self) {
-        self.group.slots.close();
-        self.stop.cancel();
-        // Always join the surviving owners, including after a sibling
-        // panicked. Dropping their handles would detach live routers.
-        let mut failure = None;
-        for handle in self.owners.drain(..) {
-            if let Err(error) = handle.await {
-                failure.get_or_insert(error);
-            }
-        }
-        if let Some(error) = failure {
+    /// Call synchronously when replacing the approved selection. A
+    /// callback alone cannot fence a send that already checked approval.
+    pub(in crate::engine) fn revoke(&self) {
+        self.group.revoke();
+    }
+
+    pub(in crate::engine) async fn shutdown(&self) {
+        self.revoke();
+        if let Err(error) = self.owners.lock().await.join().await {
             panic!("worker supervisor failed: {error}");
         }
     }
@@ -347,8 +367,7 @@ impl Owner {
             pool.0.slots.failed_check();
             failure
         } else {
-            self.group.slots.close();
-            self.policy.stop.cancel();
+            self.group.revoke();
             false
         }
     }
@@ -358,7 +377,39 @@ impl Owner {
 // admission across this generation even if the task never returns.
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.group.slots.close();
-        self.policy.stop.cancel();
+        self.group.revoke();
     }
+}
+
+#[tokio::test]
+async fn interrupted_join_keeps_the_other_owner_and_the_first_failure() {
+    use tokio::time::timeout;
+    let (finish, done) = tokio::sync::oneshot::channel();
+    let slow = tokio::spawn(async move { done.await.unwrap() });
+    let failed = tokio::spawn(std::future::pending::<()>());
+    failed.abort();
+    let mut owners = Owners {
+        pending: vec![slow, failed],
+        failure: None,
+    };
+    assert!(
+        timeout(Duration::from_secs(2), async {
+            while !owners.pending.last().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    );
+    assert!(
+        timeout(Duration::from_millis(10), owners.join())
+            .await
+            .is_err()
+    );
+    assert!(owners.failure.as_ref().unwrap().is_cancelled());
+    assert_eq!(owners.pending.len(), 1);
+    finish.send(()).unwrap();
+    assert!(owners.join().await.unwrap_err().is_cancelled());
+    assert!(owners.pending.is_empty());
+    assert!(owners.join().await.unwrap_err().is_cancelled());
 }

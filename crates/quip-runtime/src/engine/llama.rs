@@ -14,6 +14,8 @@ mod slots;
 pub(super) use slots::FixedPool;
 #[cfg(test)]
 use slots::FixedSlots;
+#[cfg(test)]
+pub(super) use slots::group::Group;
 mod load;
 mod placement;
 mod probe;

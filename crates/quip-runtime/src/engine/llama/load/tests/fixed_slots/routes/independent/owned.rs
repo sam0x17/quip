@@ -133,34 +133,70 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
     )
     .unwrap();
     let group = &managed.group;
-    assert!(group.route(request(), 262_144).await.is_err());
+    let config = ExecutionConfig::llama_with_endpoint(
+        EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").unwrap(),
+        MODEL,
+        "/fixture/quip-exec".into(),
+        u64::from(SLOT),
+        8192,
+    )
+    .unwrap();
+    let routes = EngineRoutes::launched(
+        ManagedInference::independent(group.clone()),
+        Arc::new(GenerationCapacity::new(&config)),
+    );
+    assert!(
+        routes
+            .route_model(SessionId::new(), None, false, MODEL, Some(262_144))
+            .await
+            .is_none()
+    );
     assert_eq!(starts.load(Ordering::SeqCst), 0);
-    let (i, first, one, hold_one) = acquire(group).await;
+    let acquire = || async {
+        let run = RunId::new();
+        let route = route_for(&routes, SessionId::new(), Some(run)).await;
+        let lease = admit(&route).await;
+        let index = routes
+            .requested_activity()
+            .1
+            .iter()
+            .find(|row| row.run == run)
+            .unwrap()
+            .slot
+            .unwrap();
+        (index, route, lease)
+    };
+    let (i, one, hold_one) = timeout(Duration::from_secs(9), acquire()).await.unwrap();
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert!(!root.path().join("left").exists());
-    let (j, second, two, hold_two) = acquire(group).await;
+    assert_eq!(routes.agent_sequences(), 1);
+    let (j, two, hold_two) = timeout(Duration::from_secs(9), acquire()).await.unwrap();
     let gates = group.current_gates();
     assert_eq!((i, j), (1, 0));
-    one.pool().unwrap().begin(128, 64).unwrap();
-    two.pool().unwrap().begin(128, 64).unwrap();
-    let stream = first.stream(chat(A)).await.unwrap();
+    assert_eq!(routes.agent_sequences(), 2);
+    pool(&one).begin(128, 64).unwrap();
+    pool(&two).begin(128, 64).unwrap();
+    let stream = one.provider.stream(chat(A)).await.unwrap();
     let paused = root.path().join("left.generation/pause-stream");
     fs::write(&paused, b"").unwrap();
-    let mut continuing = second.stream(chat(B)).await.unwrap();
+    let mut continuing = two.provider.stream(chat(B)).await.unwrap();
     let Some(quip_models::ModelEvent::Text(first_delta)) = continuing.next_event().await.unwrap()
     else {
         panic!("expected an initial delta")
     };
     assert!(first_delta.contains("987654321"));
-    let mut waiting = Box::pin(acquire(group));
+    let mut waiting = Box::pin(acquire());
     assert!(
         timeout(Duration::from_millis(25), &mut waiting)
             .await
             .is_err()
     );
-    drop((stream, hold_one));
-    let (k, third, three, hold_three) = timeout(Duration::from_secs(9), waiting).await.unwrap();
+    assert_eq!(routes.requested_activity().0, (2, 1));
+    drop((stream, hold_one, one));
+    assert_eq!(routes.agent_sequences(), 1);
+    let (k, three, hold_three) = timeout(Duration::from_secs(9), waiting).await.unwrap();
     assert_eq!(k, i);
+    assert_eq!(routes.agent_sequences(), 2);
     assert!(matches!(
         engine_lease(root.path()),
         Err(LlamaError::PreviousEngineAlive)
@@ -168,17 +204,32 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
     assert!(gates[i].slots.exited.is_cancelled());
     assert!(!gates[j].slots.closed());
     assert_eq!(starts.load(Ordering::SeqCst), 4);
-    three.pool().unwrap().begin(128, 64).unwrap();
+    pool(&three).begin(128, 64).unwrap();
     assert!(
-        third
+        three
+            .provider
             .complete(chat(C))
             .await
             .unwrap()
             .text
             .contains("222222222")
     );
-    three.pool().unwrap().end(None);
-    drop(hold_three);
+    pool(&three).end(None);
+    drop((hold_three, three));
+    // A cancelled join may neither interrupt the healthy answer nor
+    // abandon the worker or free the shared engine lease early.
+    assert!(
+        timeout(Duration::from_millis(35), managed.shutdown())
+            .await
+            .is_err()
+    );
+    assert!(!gates[j].slots.exited.is_cancelled());
+    assert!(matches!(
+        engine_lease(root.path()),
+        Err(LlamaError::PreviousEngineAlive)
+    ));
+    assert_eq!(group.checked_workers(), 0);
+    assert!(group.route(request(), u64::from(SLOT)).await.is_err());
     fs::remove_file(&paused).unwrap();
     let mut finished = false;
     while let Some(event) = continuing.next_event().await.unwrap() {
@@ -188,8 +239,10 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
     }
     assert!(finished);
     drop(continuing);
-    two.pool().unwrap().end(None);
-    drop(hold_two);
+    pool(&two).end(None);
+    drop((hold_two, two));
+    assert_eq!(routes.requested_activity().0, (0, 0));
+    routes.stopped();
     timeout(Duration::from_secs(15), managed.shutdown())
         .await
         .unwrap();
@@ -293,7 +346,12 @@ async fn two_retired_members_keep_the_waiter_until_replacement_and_reap_a_revoke
         .await
         .unwrap();
     gate.pool().unwrap().begin(128, 64).unwrap();
-    approved.store(false, Ordering::SeqCst);
+    // Leave the earlier approval callback returning true to prove that
+    // the synchronous cutoff alone fences both the prepared send and
+    // the replacement still awaiting publication.
+    managed.revoke();
+    assert_eq!(group.checked_workers(), 0);
+    assert!(approved.load(Ordering::SeqCst));
     release.notify_one();
     assert!(provider.complete(chat(A)).await.is_err());
     assert!(
@@ -805,4 +863,25 @@ async fn lost_router(prepared: bool) {
         .unwrap();
     assert_eq!(send_count(root.path(), &format!("router-{j}")), 1);
     drop(settled_engine_lease(root.path()).await.unwrap());
+}
+
+#[tokio::test]
+async fn an_independent_router_refuses_files_outside_its_model_lock() {
+    let root = private_temp();
+    let lease = GroupLease::acquire(root.path()).await.unwrap();
+    for member in 0..2 {
+        let (config, devices) = config(&root.path().join(format!("router-{member}")), member);
+        let original = if member == 0 {
+            &config.projector
+        } else {
+            &config.weights
+        };
+        let outside = root.path().join(format!("outside-{member}.gguf"));
+        fs::rename(original, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, original).unwrap();
+        let work = config.working_directory.clone();
+        assert!(lease.launch(config, devices).await.is_err());
+        assert!(fs::symlink_metadata(work.join("weights")).is_err());
+        assert!(fs::symlink_metadata(work.join("projector.gguf")).is_err());
+    }
 }

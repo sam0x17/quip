@@ -2,6 +2,8 @@
 //! supplies router generations and model replies. The agent scheduler and
 //! slot ledger own the queue.
 
+mod independent;
+
 use super::*;
 use crate::{
     Client, EnvironmentStore, RuntimePaths, ServeOptions, engine::llama::fake_router::PendingChat,
@@ -241,7 +243,10 @@ fn status_mail(chat: &PendingChat) -> impl Iterator<Item = &str> {
         })
 }
 
-async fn occupy(requests: &mut mpsc::UnboundedReceiver<PendingChat>) -> (PendingChat, PendingChat) {
+async fn occupy(
+    requests: &mut mpsc::UnboundedReceiver<PendingChat>,
+    independent: bool,
+) -> (PendingChat, PendingChat) {
     let initial = requests.recv().await.unwrap();
     assert!(
         initial.request["tools"]
@@ -271,7 +276,12 @@ async fn occupy(requests: &mut mpsc::UnboundedReceiver<PendingChat>) -> (Pending
     assert!(status_mail(&parent_call).next().is_none());
     let parent_slot = parent_call.request["id_slot"].as_u64().unwrap();
     assert!(parent_slot < 2);
-    assert_eq!(active.request["id_slot"].as_u64(), Some(1 - parent_slot));
+    if independent {
+        assert_eq!(parent_slot, 0);
+        assert_eq!(active.request["id_slot"].as_u64(), Some(0));
+    } else {
+        assert_eq!(active.request["id_slot"].as_u64(), Some(1 - parent_slot));
+    }
     assert!(active.request["messages"].to_string().contains(B));
     (parent_call, active)
 }
@@ -416,7 +426,7 @@ async fn exercise(action: Action) {
     let parent = root(&mut client, &paths).await;
     let other = root(&mut client, &paths).await;
     let parent_run = start(&mut client, &parent, A).await;
-    let (parent_call, active) = occupy(&mut requests).await;
+    let (parent_call, active) = occupy(&mut requests, false).await;
     let agents = children(&mut client, parent.id).await;
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].root_id, parent.id);

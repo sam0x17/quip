@@ -1,3 +1,4 @@
+mod controller;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod owned;
 
@@ -68,7 +69,7 @@ async fn configured(window: u32, model: &str) -> (Vec<Endpoint>, Vec<Server>) {
     }
     (endpoints, held)
 }
-async fn pair() -> (Group, Vec<Server>) {
+pub(super) async fn pair() -> (Group, Vec<Server>) {
     let (profile, candidate) = Candidate::two_card_fixture();
     let (endpoints, held) = servers().await;
     let group = Group::bind(

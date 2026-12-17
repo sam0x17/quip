@@ -4,8 +4,8 @@ use quip_agent::{
     compaction::{self, CompactionReason},
     context::{ContextEstimator, LocalEstimator},
     executor::{
-        ImageSizes, InferenceRouter, LoadedContext, Routing, SystemCount, blocked_image_costs,
-        context_costs, load_context, measure_system_costs,
+        ImageSizes, InferenceRouter, LoadedContext, RouteTurn, Routing, SystemCount,
+        blocked_image_costs, context_costs, load_context, measure_system_costs,
     },
 };
 use quip_store::Store;
@@ -375,7 +375,10 @@ impl Supervisor {
         let kind = request.span_kind();
         let started = std::time::Instant::now();
         let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
+            let root = journal.call(move |store| store.get_session(session).map(|session| session.root_id))
+                .await.map_err(store_error)?;
             let mut priority = None;
+            let mut turn = None;
             let mut pool_retries = 0;
             let mut pool_retry = None;
             let mut backoff: Option<(std::time::Duration, Cancellation)> = None;
@@ -407,10 +410,13 @@ impl Supervisor {
                 if let SummarySource::Unchanged(result) = source {
                     return Ok(result);
                 }
+                // The previous ticket owns a position in the same queue. A
+                // new request behind it would wait for itself indefinitely.
+                let turn = RouteTurn::for_request(&mut turn, priority.is_some(), root, pool_retry.is_some());
                 let route = tokio::select! {
                     biased;
                     _ = token.cancelled() => return Err(summary_cancelled()),
-                    route = inference.route(session, None, private) => match route.map_err(store_error)? {
+                    route = inference.route_turn(session, None, private, turn) => match route.map_err(store_error)? {
                         Routing::Ready(route) => *route,
                         Routing::Blocked(reason) => return Err(protocol(ErrorCode::Busy, reason)),
                     },
@@ -451,8 +457,6 @@ impl Supervisor {
                 let admission = quip_agent::executor::RouteAdmission::new(&permit, gate.as_deref());
                 let pool = admission.pool();
                 if let Some(pool) = pool {
-                    let root = journal.call(move |store| store.get_session(session).map(|session| session.root_id))
-                        .await.map_err(store_error)?;
                     if let Some(prior) = &pool_retry {
                         pool.prepare_retry(root, prior);
                     } else {

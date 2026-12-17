@@ -444,8 +444,8 @@ async fn cancelling_simultaneous_writers_keeps_both_records_and_the_lease_until_
 
     let root = private_temp();
     let lock = engine_lease(root.path()).unwrap();
-    let writers = Arc::new(tokio::sync::Mutex::new(lock));
-    let held = writers.lock().await;
+    let writers = WriteOrder::new(lock);
+    let held = writers.last.lock().await;
     let a = ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 1);
     let b = ExpectedVram::open(root.path(), "preset-b".into(), CONTEXT, 1);
     let stale = ExpectedVram::open(root.path(), "expired".into(), CONTEXT, 1);
@@ -489,4 +489,31 @@ async fn cancelling_simultaneous_writers_keeps_both_records_and_the_lease_until_
     assert_eq!(last(PRESET), Some(vec![LOAD]));
     assert_eq!(last("preset-b"), Some(vec![other]));
     assert_eq!(last("expired"), None);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_delayed_writer_cannot_replace_a_newer_measurement_of_the_same_preset() {
+    let root = private_temp();
+    let writers = WriteOrder::new(crate::engine::llama::engine_lease(root.path()).unwrap());
+    let first = writers.sequence();
+    let second = writers.sequence();
+    let record = |worker_mib| Record {
+        preset: PRESET.into(),
+        context_tokens: CONTEXT,
+        worker_mib,
+        free_after_mib: LOAD.free_after_mib,
+        recorded_at_ms: crate::now_ms(),
+    };
+    let stale = record(LOAD.worker_mib - 1024);
+    let newer = Record {
+        worker_mib: LOAD.worker_mib,
+        ..stale.clone()
+    };
+    writers.commit(second, root.path(), vec![newer]).unwrap();
+    writers.commit(first, root.path(), vec![stale]).unwrap();
+    assert_eq!(
+        ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 1).last(),
+        Some(vec![LOAD])
+    );
 }

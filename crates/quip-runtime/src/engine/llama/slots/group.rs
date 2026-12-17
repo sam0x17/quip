@@ -1,4 +1,5 @@
 //! Exercise a checked group of independent routers before enabling automatic startup.
+mod dispatch;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::engine) mod lease;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -87,7 +88,9 @@ impl Endpoint {
 type Assignment = (usize, OpenAiProvider, Arc<dyn InferenceGate>);
 
 pub(in crate::engine) struct Group {
+    pub(in crate::engine) model: String,
     slots: Workers,
+    stop: quip_tools::native::Cancellation,
     devices: Vec<Vec<String>>,
     endpoints: Mutex<Vec<Option<Endpoint>>>,
 }
@@ -152,7 +155,9 @@ impl Group {
         let slots = Workers::bind(host, candidate, pins, cap, choice, workers)
             .map_err(|_| "The loaded workers do not match the verified layout.")?;
         Ok(Self {
+            model: host.model.clone(),
             slots,
+            stop: Default::default(),
             endpoints: Mutex::new(endpoints.into_iter().map(Some).collect()),
             devices: devices.to_vec(),
         })

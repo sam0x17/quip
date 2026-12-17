@@ -232,13 +232,18 @@ impl Route {
             exclusive,
         };
         let reservation = if let Some(assigned) = &self.assigned {
-            let grant = assigned
+            let mut grant = assigned
                 .lock()
                 .expect("assigned slot")
                 .take()
                 .ok_or("This assignment was already used.")?;
-            if position.is_some() || !grant.assigned_to(&worker.binding.ledger, request) {
+            if !grant.assigned_to(&worker.binding.ledger, request) {
                 return Err("The selected slot no longer matches this request.".into());
+            }
+            // The group already ranked this exclusive retry. Never use
+            // the old worker's ticket to admit a different reservation.
+            if let Some(position) = position {
+                grant.resume_summary(&position);
             }
             worker
                 .check(grant.slot())

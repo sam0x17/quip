@@ -1281,6 +1281,9 @@ impl Loader {
         };
         let placement = &offload.placement;
         let worker = placement.worker(self.router_pid).await;
+        if let Some(worker) = worker {
+            activity.observed(worker);
+        }
         if worker.is_some() && state.worker == worker {
             return Ok(());
         }

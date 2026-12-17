@@ -301,6 +301,12 @@ pub trait InferenceGate: Send + Sync {
         None
     }
 
+    /// After a settings hold the original permit has been released.
+    /// A single-use assignment must obtain a new grant before continuing.
+    fn needs_fresh_assignment(&self) -> bool {
+        false
+    }
+
     /// Resolves only while a dispatch still waiting for the model must
     /// release its route. Never polled once inference has started.
     fn reroute(&self) -> Reroute<'_> {
@@ -404,8 +410,66 @@ impl From<Option<InferenceRoute>> for Routing {
 pub type InferenceFuture<'a> =
     Pin<Box<dyn Future<Output = quip_store::Result<Routing>> + Send + 'a>>;
 
+/// One request's family and queue position while routing. An unsent
+/// request keeps the same position across a change of worker. A separate
+/// request, even for the same session and run, has no way to claim it.
+#[derive(Clone)]
+pub struct RouteTurn {
+    pub root: SessionId,
+    pub exclusive: bool,
+    position: Arc<std::sync::Mutex<PoolRetry>>,
+}
+
+impl RouteTurn {
+    pub fn new(root: SessionId, exclusive: bool) -> Self {
+        Self {
+            root,
+            exclusive,
+            position: Arc::default(),
+        }
+    }
+
+    /// Only an unsent reassignment has a live position to reclaim.
+    /// A capacity retry starts a fresh, exclusive admission instead.
+    pub fn for_request(
+        current: &mut Option<Self>,
+        reclaim: bool,
+        root: SessionId,
+        exclusive: bool,
+    ) -> Self {
+        if !reclaim {
+            *current = None;
+        }
+        current
+            .get_or_insert_with(|| Self::new(root, exclusive))
+            .clone()
+    }
+
+    /// Only the executor's reassignment ticket owns the wait. If the
+    /// ticket is cancelled the router must lose it immediately too.
+    pub fn remember<T: Send + Sync + 'static>(&self, ticket: &Arc<T>) {
+        *self.position.lock().expect("route position") = PoolRetry::new(Arc::downgrade(ticket));
+    }
+
+    pub fn take<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        std::mem::take(&mut *self.position.lock().expect("route position"))
+            .position::<std::sync::Weak<T>>()?
+            .upgrade()
+    }
+}
+
 pub trait InferenceRouter: Send + Sync {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_>;
+
+    fn route_turn(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+        _turn: RouteTurn,
+    ) -> InferenceFuture<'_> {
+        self.route(session, run, private)
+    }
 }
 
 /// How one execution runs, beyond its lease and cancellation.
@@ -763,6 +827,7 @@ impl Executor {
         let mut pool_retry: Option<PoolRetry> = None;
         let mut projection_cache = None;
         let mut priority = None;
+        let mut route_turn = None;
         'request: loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -1027,6 +1092,12 @@ impl Executor {
             // A boundary pause that arrives while the request waits for the
             // engine or a slot stops it there, before it stages mail it would
             // not answer.
+            let turn = RouteTurn::for_request(
+                &mut route_turn,
+                priority.is_some(),
+                session.root_id,
+                pool_retry.is_some(),
+            );
             let route = match &self.inference_router {
                 Some(router) => tokio::select! {
                     biased;
@@ -1036,7 +1107,7 @@ impl Executor {
                     _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     route = waits::routed(
                         progress,
-                        router.route(run.session_id, Some(run.id), self.private),
+                        router.route_turn(run.session_id, Some(run.id), self.private, turn),
                     ) => {
                         match route? {
                             Routing::Ready(route) => Some(route),
@@ -1322,6 +1393,7 @@ impl Executor {
                             .await?
                         {
                             hold::Readmission::Admitted(permit) => permit,
+                            hold::Readmission::Refresh => continue 'request,
                             hold::Readmission::Ended(outcome) => return Ok(outcome),
                             hold::Readmission::Rerouted(ticket) => {
                                 priority = Some(ticket);

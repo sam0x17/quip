@@ -37,6 +37,7 @@ pub(super) type Permit<'a> = (
 
 pub(super) enum Readmission<'a> {
     Admitted(Permit<'a>),
+    Refresh,
     Rerouted(Box<dyn Send>),
     Ended(TurnOutcome),
 }
@@ -196,6 +197,9 @@ impl Executor {
             break;
         }
         progress.phase(TurnPhase::WaitingForModel);
+        if gate.is_some_and(InferenceGate::needs_fresh_assignment) {
+            return Ok(Readmission::Refresh);
+        }
         let engine = match gate.map(InferenceGate::acquire).transpose() {
             Ok(engine) => engine,
             Err(_) if cancellation.is_cancelled() => {

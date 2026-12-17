@@ -27,6 +27,7 @@ fn route(switch: &Arc<GpuSwitch>, owner: Owner) -> Arc<HealthGate> {
     Arc::new(HealthGate {
         gate: Arc::new(Admitted),
         health: None,
+        promised: None,
         activity: Arc::default(),
         run: owner.1,
         order: switch.order(owner),

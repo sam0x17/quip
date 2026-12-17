@@ -1047,6 +1047,8 @@ struct Slot {
 /// residency that keeps one of its models loaded at a time.
 #[derive(Clone)]
 pub(crate) struct ManagedInference {
+    #[cfg(test)]
+    pub(in crate::engine) workers: Option<Arc<crate::engine::llama::Group>>,
     slots: Arc<[Slot]>,
     residency: Arc<Residency>,
 }
@@ -1060,6 +1062,22 @@ pub(crate) struct ManagedRoute {
 
 pub(crate) struct SlotAssignment(Arc<AtomicUsize>);
 
+#[cfg(test)]
+impl ManagedRoute {
+    pub(in crate::engine) fn worker(
+        provider: OpenAiProvider,
+        gate: Arc<dyn InferenceGate>,
+    ) -> Self {
+        // The group's ledger owns the reservation before this route is returned.
+        Self {
+            provider,
+            gate,
+            permit: Arc::new(Semaphore::new(0)),
+            assignment: SlotAssignment(Arc::new(AtomicUsize::new(1))),
+        }
+    }
+}
+
 impl Drop for SlotAssignment {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
@@ -1067,6 +1085,16 @@ impl Drop for SlotAssignment {
 }
 
 impl ManagedInference {
+    #[cfg(test)]
+    pub(in crate::engine) fn independent(group: Arc<crate::engine::llama::Group>) -> Self {
+        Self {
+            // There must never be a fallback listener on a group generation.
+            slots: Arc::from([]),
+            workers: Some(group),
+            residency: Residency::new(Arc::new(NoUnload), None),
+        }
+    }
+
     /// The routes of an oMLX generation whose first alias `first` reaches.
     /// Each slot serves the catalog model its alias was staged for, with
     /// that model's output limit. With `idle`, the engine unloads a model
@@ -1117,6 +1145,8 @@ impl ManagedInference {
         }
         let unloader = admission.unloader().map_err(engine_error)?;
         Ok(Self {
+            #[cfg(test)]
+            workers: None,
             slots: slots.into(),
             residency: Residency::new(Arc::new(unloader), idle),
         })
@@ -1131,6 +1161,8 @@ impl ManagedInference {
         idle: Option<Duration>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            workers: None,
             slots: Arc::from([Slot {
                 fixed: None,
                 model_id: provider.profile().model.clone(),
@@ -1176,6 +1208,8 @@ impl ManagedInference {
     /// supplies the router's unloader through `with_residency`.
     pub(crate) fn serving(slots: Vec<(&str, OpenAiProvider, Arc<dyn InferenceGate>)>) -> Self {
         Self {
+            #[cfg(test)]
+            workers: None,
             slots: slots
                 .into_iter()
                 .map(|(model, provider, gate)| Slot {
@@ -1238,6 +1272,10 @@ impl ManagedInference {
     }
 
     pub(in crate::engine) fn close_fixed(&self) {
+        #[cfg(test)]
+        if let Some(group) = &self.workers {
+            group.close();
+        }
         for pool in self.slots.iter().filter_map(|slot| slot.fixed.as_ref()) {
             pool.close();
         }
@@ -1287,6 +1325,10 @@ impl ManagedInference {
     /// Only a checked pool can grant more than one sequence per instance.
     /// Other installed models never add slots.
     pub(crate) fn checked_sequences(&self, model: &str) -> Option<u32> {
+        #[cfg(test)]
+        if let Some(group) = &self.workers {
+            return (group.model == model).then(|| group.checked_workers().max(1));
+        }
         if let Some(pool) = self.fixed_pool(model) {
             return Some(pool.sequences());
         }
@@ -1328,6 +1370,12 @@ impl ManagedInference {
         include_orphans: bool,
         mut slots: Option<&mut Vec<(SessionId, usize)>>,
     ) -> (u64, u64) {
+        #[cfg(test)]
+        if let Some(group) = &self.workers {
+            // The controller already counts requests waiting for a route.
+            let (active, _) = group.activity(slots);
+            return (active, 0);
+        }
         self.slots.iter().fold((0, 0), |(active, queued), slot| {
             let assigned = slot.assigned.load(Ordering::Relaxed) as u64;
             let (active_here, serving) = match (&slot.stores, &slot.fixed) {
@@ -1356,6 +1404,9 @@ impl ManagedInference {
         model_id: &str,
         exclusive: bool,
     ) -> Option<ManagedRoute> {
+        if self.slots.is_empty() {
+            return None;
+        }
         // Stable preference preserves the common single-chat prefix cache. When
         // it is occupied, distribute otherwise concurrent runs across slots.
         let start = (session.0.as_u128() % self.slots.len() as u128) as usize;

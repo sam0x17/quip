@@ -50,7 +50,7 @@ impl GroupLease {
     pub(in crate::engine) async fn acquire(directory: &Path) -> Result<Self, LlamaError> {
         let directory = directory.canonicalize()?;
         let file = settled_engine_lease(&directory).await?;
-        let writes = std::sync::Arc::new(tokio::sync::Mutex::new(file.try_clone()?));
+        let writes = super::super::super::vram::WriteOrder::new(file.try_clone()?);
         Ok(Self {
             directory,
             file,
@@ -74,7 +74,7 @@ impl GroupLease {
 
     async fn start(
         &self,
-        config: LlamaConfig,
+        mut config: LlamaConfig,
         device: GpuSet,
         failed: &mut Option<Box<LlamaEngine>>,
     ) -> Result<LlamaEngine, LlamaError> {
@@ -94,13 +94,28 @@ impl GroupLease {
         };
         let layout = LinuxLayout::new(1, Layout::Fixed, KvCache::F16)
             .map_err(|_| LlamaError::Invalid("invalid independent worker layout"))?;
-        // The inherited lock must cover this model's directory.
-        let store = Serving::acquire(
-            config
-                .weights
-                .parent()
-                .ok_or(LlamaError::Invalid("missing model directory"))?,
-        )?;
+        // Staging resolves both files. Acquire the lock on the same
+        // directory and pass the resolved files through to staging.
+        config.weights = config.weights.canonicalize()?;
+        config.projector = config.projector.canonicalize()?;
+        let directory = config
+            .weights
+            .parent()
+            .ok_or(LlamaError::Invalid("missing model directory"))?;
+        if config.projector.parent() != Some(directory) {
+            return Err(LlamaError::Invalid(
+                "independent worker files must share a model directory",
+            ));
+        }
+        let store = Serving::acquire(directory)?;
+        if config.weights.canonicalize()? != config.weights
+            || config.projector.canonicalize()? != config.projector
+            || !store.holds_directory(directory)?
+        {
+            return Err(LlamaError::Invalid(
+                "model directory changed during worker launch",
+            ));
+        }
         let stores = BTreeMap::from([(config.model_id.clone(), store)]);
         let engine = LlamaEngine::launch_with_lease(
             config,

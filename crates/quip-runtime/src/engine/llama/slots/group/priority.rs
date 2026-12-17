@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-type RankedRoute<'a> = (usize, OpenAiProvider, Arc<dyn InferenceGate>, Attempt<'a>);
+type RankedRoute = (usize, OpenAiProvider, Arc<dyn InferenceGate>, Attempt);
 
 /// A completed or interrupted attempt must never obtain a new empty
 /// lease and use that to claim that its earlier dispatch was unsent.
@@ -47,32 +47,32 @@ impl InferenceGate for SingleUse {
 
 /// The caller keeps this alongside the route. It must not keep the
 /// original reservation alive after the route itself has been dropped.
-pub(in crate::engine) struct Attempt<'a> {
+pub(in crate::engine) struct Attempt {
     gate: Weak<dyn InferenceGate>,
-    rank: Rank<'a>,
+    rank: Rank,
 }
 
 /// Created only for a proven refusal. Dropping this object cancels the
 /// wait even before route_retry gets its first poll.
-pub(in crate::engine) struct Retry<'a> {
-    rank: Rank<'a>,
+pub(in crate::engine) struct Retry {
+    rank: Rank,
     proof: Box<dyn Send>,
 }
 
-impl<'a> Attempt<'a> {
+impl Attempt {
     /// Use immediately after a failed admission check, with its lease held.
-    pub(in crate::engine) fn before_send(self) -> Option<Retry<'a>> {
+    pub(in crate::engine) fn before_send(self) -> Option<Retry> {
         let proof = self.gate.upgrade()?.reassign_before_send()?;
         self.retry(proof)
     }
 
     /// A prepared request needs its own positive refusal from the provider.
-    pub(in crate::engine) fn refused(self) -> Option<Retry<'a>> {
+    pub(in crate::engine) fn refused(self) -> Option<Retry> {
         let proof = self.gate.upgrade()?.reassign_refused()?;
         self.retry(proof)
     }
 
-    fn retry(self, proof: Box<dyn Send>) -> Option<Retry<'a>> {
+    pub(super) fn retry(self, proof: Box<dyn Send>) -> Option<Retry> {
         Some(Retry {
             rank: self.rank.requeue()?,
             proof,
@@ -85,7 +85,7 @@ impl Group {
         &self,
         request: Request,
         window: u64,
-    ) -> Result<RankedRoute<'_>, String> {
+    ) -> Result<RankedRoute, String> {
         let rank = self
             .slots
             .rank(request, window)
@@ -95,16 +95,13 @@ impl Group {
 
     /// Drop the old lease, gate and provider before awaiting reassignment.
     /// The new worker always receives the exact original request.
-    pub(in crate::engine) async fn route_retry<'a>(
-        &'a self,
-        retry: Retry<'a>,
-    ) -> Result<RankedRoute<'a>, String> {
+    pub(in crate::engine) async fn route_retry(&self, retry: Retry) -> Result<RankedRoute, String> {
         let result = self.assign_ranked(retry.rank).await;
         drop(retry.proof);
         result
     }
 
-    async fn assign_ranked<'a>(&'a self, rank: Rank<'a>) -> Result<RankedRoute<'a>, String> {
+    async fn assign_ranked(&self, rank: Rank) -> Result<RankedRoute, String> {
         let (index, grant) = self
             .slots
             .wait_ranked(&rank)
@@ -153,7 +150,9 @@ mod tests {
 
     fn group() -> Group {
         Group {
+            model: "fixture".into(),
             slots: pair(),
+            stop: Default::default(),
             endpoints: Mutex::new(vec![None, None]),
             devices: vec![],
         }
