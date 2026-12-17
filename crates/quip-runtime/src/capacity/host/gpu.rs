@@ -39,6 +39,13 @@ pub trait GpuInventory: Send + Sync {
     /// Best-effort fields: compute mode, MIG mode, whether the GPU drives a
     /// display, and its `nvidia-smi` index and PCI bus ID.
     fn details(&self) -> io::Result<Vec<GpuDetails>>;
+    /// Host memory available for graph inputs and checkpoints at launch.
+    fn available_ram_kib(&self) -> Option<u64> {
+        super::linux::LinuxRoot::system()
+            .meminfo()
+            .ok()?
+            .available_kib
+    }
     /// Each GPU's free memory.
     fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>>;
     /// Each GPU's free memory and utilization, read together.
@@ -410,6 +417,10 @@ pub(crate) mod tests {
     }
 
     impl GpuInventory for FakeGpus {
+        fn available_ram_kib(&self) -> Option<u64> {
+            Some(64 * 1024 * 1024)
+        }
+
         fn devices(&self) -> io::Result<Vec<GpuDevice>> {
             match self.devices_error {
                 Some(kind) => Err(io::Error::new(kind, "scripted device query failure")),

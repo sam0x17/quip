@@ -216,6 +216,8 @@ struct LoadState {
 /// One dispatch's progress through its GPU wait.
 #[derive(Default)]
 struct Dispatch {
+    /// A recoverable cold worker can give way to a smaller allocation.
+    cold_short: Option<u8>,
     /// The dispatch has waited at least once.
     waited: bool,
     /// Consecutive GPU readings that failed while it waited.
@@ -257,6 +259,8 @@ const MAX_LOAD_REQUESTS: u32 = 2;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub(super) enum LoadError {
+    #[error("GPU memory changed. Retrying with a smaller allocation.")]
+    SmallerPool,
     #[error("the managed llama.cpp listener is unavailable")]
     ListenerUnavailable,
     #[error(
@@ -319,7 +323,7 @@ pub(super) struct Offload {
 /// What each GPU of a split launch holds, which sizes each GPU's need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SplitLoad {
-    /// Set only by a staged fixed, multi-sequence model section.
+    /// Number of physical slots on a staged multi-sequence worker.
     pub fixed_slots: Option<u8>,
     /// The weights' layer layout the split divides.
     pub layout: LayerLayout,
@@ -335,12 +339,22 @@ pub(super) struct SplitLoad {
 /// one staged model section. The ordinary single-slot path has no pool.
 #[derive(Clone, Debug)]
 pub(super) struct PoolBudget {
+    pub slots: u8,
+    pub shared_pool: Option<u32>,
     pub context_bytes: Vec<u64>,
     pub free_mib: Vec<u64>,
     pub reserve_mib: u64,
 }
 
 impl PoolBudget {
+    pub(super) fn checkpoint_bytes(&self) -> u64 {
+        if self.slots > 1 {
+            (u64::from(self.slots) * 8 * 631 * (1 << 20)).div_ceil(10)
+        } else {
+            0
+        }
+    }
+
     /// The forecast admits a cold load. Only the current reading can
     /// establish that every card still has its reserve after loading.
     /// A short reading alone does not disqualify this worker.
@@ -351,7 +365,7 @@ impl PoolBudget {
     ) -> Result<(), LoadError> {
         let Some(gpu) = gpu.filter(|gpu| gpu.devices.len() == self.free_mib.len()) else {
             return Err(LoadError::Host(
-                "Could not verify free memory on every GPU of the fixed-slot worker.".into(),
+                "Could not verify free memory on every GPU of the worker.".into(),
             ));
         };
         if let Some(device) = gpu
@@ -360,7 +374,7 @@ impl PoolBudget {
             .find(|device| device.free_mib < self.reserve_mib)
         {
             let message = format!(
-                "The fixed-slot worker needs {} MiB free on each GPU after loading. Only {} MiB remain on {}.",
+                "The worker needs {} MiB free on each GPU after loading. Only {} MiB remain on {}.",
                 grouped(self.reserve_mib),
                 grouped(device.free_mib),
                 device.label()
@@ -604,6 +618,10 @@ impl Loader {
                             short += 1;
                             if short >= LOW_RESERVE_READINGS {
                                 Box::pin(gate.slots.confirm_pressure(gate, worker)).await;
+                                if gate.slots.recoverable() && !gate.slots.closed() {
+                                    short = 0;
+                                    continue;
+                                }
                                 return Err(LlamaError::Admission(reason.to_string()));
                             }
                             reason.to_string()
@@ -662,6 +680,10 @@ impl Loader {
         self.router.model_id.clone()
     }
 
+    pub(super) fn shared_pool(&self) -> Option<u64> {
+        self.pool.as_ref()?.shared_pool.map(u64::from)
+    }
+
     pub(super) fn fixed_count(&self) -> Option<u8> {
         let offload = self.offload.as_ref()?;
         match &offload.split {
@@ -670,7 +692,7 @@ impl Loader {
                 .pool
                 .as_ref()
                 .filter(|pool| pool.context_bytes.len() == 1 && pool.free_mib.len() == 1)
-                .map(|_| 1),
+                .map(|pool| pool.slots),
         }
     }
 
@@ -687,7 +709,7 @@ impl Loader {
             .ok_or(LlamaError::InvalidStatus)?;
         let count = self.fixed_count().ok_or(LlamaError::InvalidStatus)?;
         let devices = match &offload.split {
-            None if count == 1 => 1,
+            None if count == 1 || self.shared_pool().is_some() => 1,
             Some(split) if (2..=16).contains(&count) && split.devices.len() >= 2 => {
                 split.devices.len()
             }
@@ -708,6 +730,7 @@ impl Loader {
             worker,
             count: usize::from(count),
             window: u64::from(self.context_tokens),
+            shared_pool: self.shared_pool(),
             devices,
         })
     }
@@ -795,7 +818,10 @@ impl Loader {
     ) -> Result<(), LoadError> {
         let _dispatch = self.dispatch.lock().await;
         let _waiting = Waiting(&self.waiting);
-        let mut dispatch = Dispatch::default();
+        let mut dispatch = Dispatch {
+            cold_short: recover_pair.then_some(0),
+            ..Dispatch::default()
+        };
         let mut wait: Option<GpuWait<'_>> = None;
         let mut low = None;
         loop {
@@ -879,7 +905,7 @@ impl Loader {
     ) -> Result<Pass, LoadError> {
         let fixed_pool = match self.fixed_count() {
             Some(_) => Some(self.pool.as_ref().ok_or_else(|| {
-                LoadError::Host("The fixed-slot worker has no staged memory budget.".into())
+                LoadError::Host("The worker has no staged memory budget.".into())
             })?),
             None => None,
         };
@@ -1097,9 +1123,59 @@ impl Loader {
             Some(Offload {
                 split: Some(split), ..
             }) if loading => split.host_bytes.div_ceil(1024),
+            Some(_) if loading => self
+                .pool
+                .as_ref()
+                .map_or(0, |pool| pool.checkpoint_bytes().div_ceil(1024)),
             _ => 0,
         };
         MINIMUM_AVAILABLE_RAM_KIB + inputs
+    }
+
+    fn ordinary_fits_instead(&self, gpu: &GpuState, need: Option<&LoadNeed>) -> bool {
+        let Some((pool, need)) = self.pool.as_ref().zip(need) else {
+            return false;
+        };
+        if pool.slots < 2
+            || need.mib.len() != gpu.devices.len()
+            || gpu.busy()
+            || gpu.devices.iter().any(|card| card.unlisted)
+        {
+            return false;
+        }
+        if gpu.available_ram_kib >= self.minimum_ram_kib(true)
+            && gpu.devices.iter().zip(&need.mib).all(|(gpu, need)| {
+                gpu.free_mib >= *need
+                    && gpu
+                        .limit_mib
+                        .is_none_or(|limit| *need <= limit.saturating_add(pool.reserve_mib))
+            })
+        {
+            return false;
+        }
+        let Some(offload) = &self.offload else {
+            return false;
+        };
+        let Some(model) = offload.estimate else {
+            return false;
+        };
+        let context = u64::from(self.context_tokens);
+        let ordinary = LoadNeed {
+            context_tokens: self.context_tokens,
+            mib: forecast_mib(&model, context, offload.split.as_ref()),
+            source: NeedSource::Estimated,
+        };
+        let inputs = offload.split.as_ref().map_or(0, |_| {
+            crate::capacity::plan::PIPELINE_MODE.host_bytes(context)
+        });
+        matches!(
+            admission(
+                gpu,
+                Some(&ordinary),
+                MINIMUM_AVAILABLE_RAM_KIB + inputs.div_ceil(1024)
+            ),
+            Admission::Admit
+        ) && matches!(gpu.load_limit_wait(&ordinary.mib, RESERVE_MIB), Ok(None))
     }
 
     /// Check the dispatch against the GPU. `target` says whether it loads
@@ -1120,6 +1196,9 @@ impl Loader {
         }
         let loading = matches!(target, Target::Load);
         let Some(gpu) = self.gpu_state().await else {
+            if let Some(count) = &mut dispatch.cold_short {
+                *count = 0;
+            }
             if !loading && self.limited.load(Ordering::Acquire) {
                 return Err(LoadError::ResidentLimit(
                     "Could not verify the worker's GPU memory use.".into(),
@@ -1150,6 +1229,20 @@ impl Loader {
         dispatch.unreadable = 0;
         let mut need = need;
         let mut limit_wait = None;
+        if let Some(count) = &mut dispatch.cold_short {
+            // Only reduce a cold allocation after consecutive readings on
+            // which the ordinary worker could run on these same devices.
+            if loading && self.ordinary_fits_instead(&gpu, need.as_ref()) {
+                *count += 1;
+                if *count >= LOW_RESERVE_READINGS {
+                    return Err(LoadError::SmallerPool);
+                }
+                return Ok(Admit::Wait(
+                    "Waiting for enough memory for parallel chats.".into(),
+                ));
+            }
+            *count = 0;
+        }
         if let Target::Resident(activity, worker) = target {
             // A sibling can borrow the fixed pool's reserve briefly.
             // Its existing final check retries that condition only.

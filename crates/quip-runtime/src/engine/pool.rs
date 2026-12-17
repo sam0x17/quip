@@ -216,16 +216,15 @@ struct Row {
     /// without a dispatch and a subsequent grant may reuse the same slot.
     prepared: std::sync::Weak<()>,
     growth: bool,
+    // An older grant cannot certify a later reduction in concurrency.
+    after_pressure: bool,
 }
 
-/// One reduced pair may recover in place. No additional memory is
-/// allocated and both fixed slots still need the normal dispatch checks.
-struct PairPressure {
+/// Recover one checked sequence at a time within the same allocation.
+struct SlotPressure {
     delay: Duration,
     after: Instant,
     clean: Option<Instant>,
-    // Only a new grant after the refusal can establish solo progress.
-    solo: Option<u64>,
 }
 
 struct State {
@@ -237,7 +236,7 @@ struct State {
     /// A pressure refusal on checked fixed rows can limit simultaneous
     /// grants in this generation. The per-chat window never shrinks.
     row_cap: Option<usize>,
-    pair_pressure: Option<PairPressure>,
+    slot_pressure: Option<SlotPressure>,
     /// A cross-worker queue waits for a slot on any eligible ledger.
     group: Option<std::sync::Weak<tokio::sync::Notify>>,
     waiting: BTreeMap<u64, Waiting>,
@@ -245,6 +244,29 @@ struct State {
 }
 
 impl Plan {
+    /// A split worker needs space on every device for the same tokens.
+    /// Cache precision affects how many fit, not the token margin itself.
+    pub(in crate::engine) fn shared_llama(
+        devices: usize,
+        sequences: usize,
+        pool: u64,
+    ) -> Result<Self, Refusal> {
+        let layout = crate::capacity::plan::LinuxLayout::shared(
+            u8::try_from(sequences).map_err(|_| Refusal::InvalidPlan)?,
+            Default::default(),
+            u32::try_from(pool).map_err(|_| Refusal::InvalidPlan)?,
+        )
+        .map_err(|_| Refusal::InvalidPlan)?;
+        Ok(Self::Llama {
+            devices: vec![pool; devices],
+            sequences,
+            layout: Layout::Unified {
+                margin: layout.margin(),
+            },
+            host_cache: false,
+        })
+    }
+
     fn validate(&self) -> Result<Vec<CopyState>, Refusal> {
         let copy = |n| {
             if !(1..=MAX_SEQUENCES).contains(&n) {
@@ -439,7 +461,7 @@ impl State {
     fn pressure(&mut self, copy: usize, overlap: bool) {
         // A lone refusal cannot establish contention, but invalidates
         // a recovery already in progress. Keep the caller's error kind.
-        if !overlap && (self.row_cap != Some(1) || self.pair_pressure.is_none()) {
+        if !overlap && (self.row_cap.is_none() || self.slot_pressure.is_none()) {
             return;
         }
         if self
@@ -452,32 +474,40 @@ impl State {
         // Round the initial 5% reduction down to whole rows. On another
         // miss, retain at most 90% of occupancy, with one row usable.
         let slots = self.copies[copy].slots.len();
-        let cap = self
-            .row_cap
-            .map_or(slots * 95 / 100, |cap| cap.min(self.rows.len() * 90 / 100));
-        self.row_cap = Some(cap.max(1));
-        if matches!(
-            self.plan,
-            Plan::Llama {
-                layout: Layout::Fixed,
-                sequences: 2,
-                ..
+        if overlap {
+            let mut cap = self
+                .row_cap
+                .map_or(slots * 95 / 100, |cap| cap.min(self.rows.len() * 90 / 100));
+            // A shared pool can run out with two large chats even though
+            // several physical sequences remain available.
+            if matches!(
+                self.plan,
+                Plan::Llama {
+                    layout: Layout::Unified { .. },
+                    ..
+                }
+            ) {
+                cap = cap.min(self.rows.len().saturating_sub(1));
             }
-        ) {
+            self.row_cap = Some(cap.max(1));
+        }
+        if matches!(self.plan, Plan::Llama { sequences: 2.., .. }) {
             let now = Instant::now();
             let delay = self
-                .pair_pressure
+                .slot_pressure
                 .as_ref()
                 .filter(|last| now.saturating_duration_since(last.after) < Duration::from_secs(300))
                 .map_or(Duration::from_secs(15), |last| {
                     (last.delay * 2).min(Duration::from_secs(300))
                 });
-            self.pair_pressure = Some(PairPressure {
+            self.slot_pressure = Some(SlotPressure {
                 delay,
                 after: now + delay,
                 clean: None,
-                solo: None,
             });
+            for row in self.rows.values_mut() {
+                row.after_pressure = false;
+            }
         }
     }
 
@@ -531,11 +561,6 @@ impl State {
         let ticket = order.ticket;
         let index = order.request.copy;
         let growth = !self.rows.is_empty();
-        if self.row_cap == Some(1)
-            && let Some(recovery) = &mut self.pair_pressure
-        {
-            recovery.solo = Some(ticket);
-        }
         for row in self.rows.values_mut() {
             row.growth |= row.order.request.copy == index;
         }
@@ -549,6 +574,7 @@ impl State {
                 count_overlap: None,
                 prepared: std::sync::Weak::new(),
                 growth,
+                after_pressure: self.row_cap.is_some(),
             },
         );
     }
@@ -580,15 +606,27 @@ impl State {
 pub struct Ledger(Arc<Mutex<State>>);
 
 impl Ledger {
-    /// Restore a previously verified pair only after a successful solo
+    /// Restore one previously verified slot only after a successful new
     /// completion, a cooldown and a *later* live placement and slot check.
     /// A status reader or elapsed time alone cannot schedule any work.
-    pub(crate) fn checked_pair(&self, started: Instant) {
+    pub(crate) fn checked_slots(&self, started: Instant, mut active: u16) {
         let mut state = self.lock();
-        if state.accepting
-            && state.row_cap == Some(1)
+        if active != 0 {
+            // A busy pool need not drain completely to restore a slot.
+            // Only verified streams on this ledger can account for active rows.
+            for row in state
+                .rows
+                .values()
+                .filter(|r| matches!(r.phase, Phase::Streaming))
+            {
+                active &= !(1 << row.slot);
+            }
+        }
+        if active == 0
+            && state.accepting
+            && let Some(cap) = state.row_cap
             && state
-                .pair_pressure
+                .slot_pressure
                 .as_ref()
                 .is_some_and(|p| started >= p.after && p.clean.is_some_and(|at| started >= at))
             && !state
@@ -596,7 +634,14 @@ impl Ledger {
                 .values()
                 .any(|row| matches!(row.phase, Phase::Draining(_) | Phase::Orphaned))
         {
-            state.row_cap = None;
+            state.row_cap = (cap + 1 < state.copies[0].slots.len()).then_some(cap + 1);
+            if let Some(recovery) = &mut state.slot_pressure {
+                recovery.clean = None;
+                recovery.after = started + recovery.delay;
+            }
+            for row in state.rows.values_mut() {
+                row.after_pressure = false;
+            }
             state.grant(Instant::now());
         }
     }
@@ -618,7 +663,7 @@ impl Ledger {
             next: 0,
             accepting: true,
             row_cap: None,
-            pair_pressure: None,
+            slot_pressure: None,
             group: None,
             waiting: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -1079,7 +1124,7 @@ impl Reservation {
         overlap
     }
 
-    /// Bind one completion after counting on a checked fixed worker.
+    /// Bind one completion after counting on a checked llama.cpp worker.
     /// The route holds the reservation across all summary chunks and the
     /// generation. Dropping this handle before dispatch leaves no drain.
     pub fn prepare_fixed(&mut self, prompt: u64, output: u64) -> Result<LlamaSlot, ModelError> {
@@ -1089,7 +1134,7 @@ impl Reservation {
         if !matches!(
             state.plan,
             Plan::Llama {
-                layout: Layout::Fixed,
+                layout: Layout::Fixed | Layout::Unified { margin: 1.. },
                 host_cache: false,
                 sequences,
                 ..
@@ -1097,7 +1142,7 @@ impl Reservation {
         ) {
             return Err(ModelError::new(
                 ErrorKind::InvalidRequest,
-                "the route requires fixed llama.cpp slots",
+                "the route requires checked llama.cpp slots",
             ));
         }
         if output == 0
@@ -1209,13 +1254,8 @@ impl Reservation {
         debug_assert!(matches!(row.phase, Phase::Streaming));
         row.phase = next;
         let overlap = std::mem::take(&mut row.overlap);
-        if matches!(
-            state.plan,
-            Plan::Llama {
-                layout: Layout::Fixed,
-                ..
-            }
-        ) {
+        let after_pressure = row.after_pressure;
+        if matches!(state.plan, Plan::Llama { .. }) {
             // The row stays reserved through compaction. Update the hint
             // before dropping it can hand this slot to a waiting chat.
             state.copies[self.order.request.copy].slots[self.slot] = Cache {
@@ -1226,10 +1266,7 @@ impl Reservation {
         }
         if error == Some(ErrorKind::MemoryAdmission) {
             state.pressure(self.order.request.copy, overlap);
-        } else if state.row_cap == Some(1)
-            && let Some(recovery) = &mut state.pair_pressure
-            && recovery.solo == Some(self.order.ticket)
-        {
+        } else if after_pressure && let Some(recovery) = &mut state.slot_pressure {
             recovery.clean = error.is_none().then(Instant::now);
         }
         overlap

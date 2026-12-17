@@ -271,6 +271,7 @@ impl AppearanceRow {
 }
 
 pub(super) struct Modal {
+    pub(super) allocation: bool,
     tab: Tab,
     tab_hits: Vec<(usize, std::ops::Range<usize>, Tab)>,
     inspection: tabs::Inspection,
@@ -415,6 +416,7 @@ impl Modal {
             overview,
         } = source.open(paths)?;
         Ok(Self {
+            allocation: false,
             path: paths.config.join("settings.toml"),
             shown: Shown::new(&preferences, draft.appearance.hide_thinking),
             interface: Default::default(),
@@ -869,11 +871,17 @@ impl Modal {
             return Effect::Stay;
         }
         if cancel {
-            if matches!(self.mode, Mode::Main) {
+            if self.allocation || matches!(self.mode, Mode::Main) {
                 return Effect::Close;
             }
             self.back();
             return Effect::Stay;
+        }
+        if self.allocation
+            && action.is_none()
+            && keymap.matches(crate::keymap::Action::AppModelsSave, &key)
+        {
+            return self.apply_allocation();
         }
         if let Mode::Edit(edit) = &mut self.mode {
             if super::input::dialog_key(&mut edit.editor, key, keymap, edit.field.single_line()) {
@@ -1075,6 +1083,7 @@ impl Modal {
             Mode::InstanceChange(_) => self.confirm_instances(),
             Mode::Memory => self.select_memory(),
             Mode::MemoryChange(_) => self.confirm_memory(),
+            Mode::Gpus if self.allocation => return self.apply_allocation(),
             Mode::Gpus => self.leave_gpus(),
             Mode::Appearance => match APPEARANCE_ROWS[self.selected] {
                 // The preset row goes from compact to full and back; custom
@@ -1830,7 +1839,18 @@ impl Modal {
                 options: change_choices(),
                 note: None,
             },
-            Mode::Gpus => self.gpu_panel().page(),
+            Mode::Gpus => {
+                let mut page = self.gpu_panel().page(self.allocation);
+                if self.allocation
+                    && let Some(model) = &self.draft.model_alias
+                {
+                    page.context.insert(
+                        0,
+                        format!("Limits apply to all chats. Capacity preview for {model}."),
+                    );
+                }
+                page
+            }
             Mode::Memory => page(MEMORY_TITLE, self.memory_options()),
             Mode::MemoryChange(candidate) => ListPage {
                 title: MEMORY_TITLE.into(),
@@ -2027,13 +2047,17 @@ impl Modal {
                         options,
                         note,
                     } = self.list_page().expect("a list mode has a page");
-                    push_text(
-                        &mut rows,
-                        &title,
-                        " ",
-                        width,
-                        accent.add_modifier(Modifier::BOLD),
-                    );
+                    if self.allocation {
+                        rows.push(super::models::allocation::header(width, true, keys).0);
+                    } else {
+                        push_text(
+                            &mut rows,
+                            &title,
+                            " ",
+                            width,
+                            accent.add_modifier(Modifier::BOLD),
+                        );
+                    }
                     if matches!(self.mode, Mode::Main) {
                         self.tab_hits = self.tab.render(&mut rows, width, accent, muted, keys);
                     }
@@ -2049,7 +2073,17 @@ impl Modal {
                     } else {
                         "back"
                     };
-                    let footer = if selection_is_checkbox {
+                    let footer = if self.allocation {
+                        hint(
+                            &[
+                                (&navigation, "move"),
+                                ("space", "toggle"),
+                                (keys.text(crate::keymap::Action::AppModelsSave), "save"),
+                                (short_cancel, "discard"),
+                            ],
+                            muted,
+                        )
+                    } else if selection_is_checkbox {
                         hint(
                             &[
                                 (&navigation, "move"),

@@ -15,6 +15,7 @@ pub(super) enum Recovery {
         failed: Arc<AtomicBool>,
         backoff: Duration,
         since: Instant,
+        constrained: bool,
     },
     Single {
         // A newly chosen worker has no deadline until publication.
@@ -32,8 +33,13 @@ impl Recovery {
                 return last.clone();
             }
             Some(Self::Single { backoff, .. }) => *backoff,
-            Some(Self::Parallel { backoff, since, .. })
-                if now.saturating_duration_since(*since) < Duration::from_secs(300) =>
+            Some(Self::Parallel {
+                backoff,
+                since,
+                constrained,
+                ..
+            }) if *constrained
+                || now.saturating_duration_since(*since) < Duration::from_secs(300) =>
             {
                 *backoff
             }
@@ -52,9 +58,37 @@ impl Recovery {
                 failed: Arc::default(),
                 backoff,
                 since: now,
+                constrained: false,
             }
         }
     }
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        match self {
+            Self::Single { retry_at, .. } => *retry_at,
+            Self::Parallel {
+                constrained: true,
+                since,
+                backoff,
+                ..
+            } => Some(*since + *backoff),
+            Self::Parallel { .. } => None,
+        }
+    }
+
+    /// Retry smaller pools too. No active answer is interrupted to grow one.
+    pub(super) fn constrained(mut self) -> Self {
+        if let Self::Parallel {
+            constrained,
+            backoff,
+            ..
+        } = &mut self
+        {
+            *constrained = true;
+            *backoff = (*backoff * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
+        }
+        self
+    }
+
     pub(super) fn published(&mut self, now: Instant) {
         match self {
             Self::Parallel { since, .. } => *since = now,
@@ -71,4 +105,55 @@ impl Recovery {
             _ => None,
         }
     }
+}
+
+#[test]
+fn cooldown_tracks_published_service_across_repeated_failures() {
+    let mut now = Instant::now();
+    let mut parallel = Recovery::choose(None, false, now);
+    for seconds in [30, 60, 120, 240, 300, 300] {
+        let failed = parallel.signal().unwrap();
+        failed.store(true, Ordering::Release);
+        let mut solo = Recovery::choose(Some(&parallel), false, now);
+        assert!(matches!(solo, Recovery::Single { retry_at: None, .. }));
+
+        // A slow cold start must consume none of the service interval.
+        now += Duration::from_secs(310);
+        solo.published(now);
+        let due = now + Duration::from_secs(seconds);
+        let refresh = due - Duration::from_millis(1);
+        let mut solo = Recovery::choose(Some(&solo), false, refresh);
+        solo.published(refresh);
+        assert!(matches!(solo, Recovery::Single { retry_at: Some(at), .. } if at == due));
+
+        let mut next = Recovery::choose(Some(&solo), false, due);
+        assert!(!next.signal().unwrap().load(Ordering::Acquire));
+        // The stability interval also starts when the worker is published.
+        now = due + Duration::from_secs(310);
+        next.published(now);
+        parallel = next;
+    }
+    now += Duration::from_secs(300);
+    parallel.signal().unwrap().store(true, Ordering::Release);
+    let mut solo = Recovery::choose(Some(&parallel), false, now);
+    solo.published(now);
+    assert!(
+        matches!(solo, Recovery::Single { retry_at: Some(at), .. } if at == now + Duration::from_secs(30))
+    );
+}
+
+#[test]
+fn transient_memory_pressure_does_not_pin_a_smaller_pool() {
+    let now = Instant::now();
+    let mut one = Recovery::choose(None, true, now);
+    one.published(now);
+    let next = one.retry_at().unwrap();
+    let mut reduced = Recovery::choose(Some(&one), false, next).constrained();
+    assert!(reduced.signal().is_some());
+    reduced.published(next);
+    let retry = reduced.retry_at().unwrap();
+    assert_eq!(retry - next, Duration::from_secs(60));
+    let normal = Recovery::choose(Some(&reduced), false, retry);
+    assert!(normal.signal().is_some());
+    assert_eq!(normal.retry_at(), None);
 }

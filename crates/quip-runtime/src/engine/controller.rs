@@ -551,6 +551,12 @@ impl InferenceGate for HealthGate {
             let check = self.gate.check_dispatch().await;
             self.check_redirect()?;
             check?;
+            // A compaction can make many model calls before its checkpoint.
+            // Only a queued assignment should yield for optional growth.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(order) = &self.order {
+                order.admitted();
+            }
             if let Some(run) = self.run
                 && let Some(row) = self
                     .activity
@@ -1076,7 +1082,7 @@ impl EngineRoutes {
         // A paired worker that failed verification can try again at a
         // drained request boundary. Inventory, GPU and window changes
         // keep their existing priority. Never stall an active answer.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if !self.temporary_window()
             && let Some(check) = self.pair_retry_check()
         {
@@ -1112,7 +1118,7 @@ impl EngineRoutes {
 
     // The single-worker cooldown and a subsequent busy or failed
     // replacement both have to expire before we can try again.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn single_until(&self) -> Option<Instant> {
         let at = self.gpus.retry_pair()?;
         let deferred = self.inventory().retry_at;
@@ -1122,7 +1128,7 @@ impl EngineRoutes {
     // A pending GPU edit owns the next safe boundary. A busy
     // preparation on either path still gives the solo worker time
     // to serve. A probe and the dedicated window own their drains.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn solo_boundary(&self) -> Option<Instant> {
         let at = self.single_until()?;
         if self.dispatch_closed() || self.temporary_window() || self.window_check().is_some() {
@@ -1131,7 +1137,7 @@ impl EngineRoutes {
         Some(self.gpus.device_retry().map_or(at, |later| at.max(later)))
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn pair_retry_check(&self) -> Option<SwapCheck> {
         let at = self.single_until()?;
         if Instant::now() < at {
@@ -1154,11 +1160,19 @@ impl EngineRoutes {
     /// Whether a swap gains anything now: a request waits for an added
     /// model, or no model is loaded, so no chat reloads its model for it.
     fn swap_wanted(&self) -> bool {
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        // A reduced pool may fail before its next growth attempt. Replace
+        // it as soon as the drain and any failed-swap backoff allow.
+        if self.retiring_fixed() {
+            return self
+                .inventory()
+                .retry_at
+                .is_none_or(|at| Instant::now() >= at);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(check) = self.pair_retry_check() {
             return check == SwapCheck::Due;
         }
-        self.retiring_fixed() || self.inventory().waiters > 0 || self.resident().is_none()
+        self.inventory().waiters > 0 || self.resident().is_none()
     }
 
     /// The swap's generation did not start for `reason`, and the engine
@@ -1486,7 +1500,7 @@ impl EngineRoutes {
                 // Keep incoming assignments outside the draining solo
                 // generation. A backend can defer the swap without changing
                 // generations, in which case promptly resume solo work.
-                #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if self.solo_boundary().is_some_and(|at| Instant::now() >= at) {
                     name_route_wait(TurnWait::Queued { ahead: 0 });
                     drop(transition);
@@ -1621,11 +1635,12 @@ impl EngineRoutes {
             model,
             requested,
             claim,
-            |generation| {
-                generation.inference.route_window(
+            |generation, window| {
+                generation.inference.route_context(
                     session,
                     model,
                     requested == Some(FULL_CONTEXT_TOKENS),
+                    Some(window),
                 )
             },
         )
@@ -1639,16 +1654,36 @@ impl EngineRoutes {
         model: &str,
         requested: Option<u64>,
         claim: removal::Claim,
-        select: impl FnOnce(&Generation) -> Option<ManagedRoute>,
+        select: impl FnOnce(&Generation, u64) -> Option<ManagedRoute>,
     ) -> Option<InferenceRoute> {
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         // The thread can be descheduled after the admission check.
         // An elapsed deadline must wake an unsent route immediately.
         let recheck_at = self.solo_boundary();
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let full_context = requested == Some(FULL_CONTEXT_TOKENS);
-        let route = select(generation)?;
+        // A request can lower only its own model's ceiling.
+        let (_, choices) = generation.capacity.of(model);
+        let health = if generation.temporary {
+            None
+        } else {
+            self.model_health(&generation.capacity, model).cloned()
+        };
+        let cap = health.as_ref().and_then(|monitor| monitor.cap());
+        let limit = choices.effective(cap);
+        #[cfg(test)]
+        let promised = generation
+            .inference
+            .workers
+            .as_ref()
+            .map(|_| requested.unwrap_or_else(|| choices.effective(None)));
+        #[cfg(test)]
+        if promised.is_some_and(|window| window > limit) {
+            return None;
+        }
+        let window = choices.effective(requested).min(limit);
+        let route = select(generation, window)?;
         let health_run = run;
         let run = run.map(|run| {
             generation
@@ -1674,25 +1709,6 @@ impl EngineRoutes {
         } else {
             route.provider
         };
-        // A request can lower only its own model's ceiling.
-        let (_, choices) = generation.capacity.of(model);
-        let health = if generation.temporary {
-            None
-        } else {
-            self.model_health(&generation.capacity, model).cloned()
-        };
-        let cap = health.as_ref().and_then(|monitor| monitor.cap());
-        let limit = choices.effective(cap);
-        #[cfg(test)]
-        let promised = generation
-            .inference
-            .workers
-            .as_ref()
-            .map(|_| requested.unwrap_or_else(|| choices.effective(None)));
-        #[cfg(test)]
-        if promised.is_some_and(|window| window > limit) {
-            return None;
-        }
         let claim = Arc::new(claim);
         let gate = Arc::new(HealthGate {
             #[cfg(test)]
@@ -1704,9 +1720,9 @@ impl EngineRoutes {
             run: health_run,
             order: {
                 let order = self.gpus.order((session, health_run));
-                #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let order = order.map(|mut order| {
-                    order.recheck_at = recheck_at;
+                    order.recheck_at = Mutex::new(recheck_at);
                     order
                 });
                 order
@@ -1719,7 +1735,7 @@ impl EngineRoutes {
             permit: route.permit,
             gate: Some(gate),
             reasoning: None,
-            context_tokens: Some(choices.effective(requested).min(limit)),
+            context_tokens: Some(window),
             context_limit: Some(limit),
             model: None,
             policy: None,
@@ -1792,7 +1808,7 @@ fn record_applied(paths: &RuntimePaths, routes: &EngineRoutes, config: &mut Exec
 /// A process with a pending measurement is private until the exact
 /// reviewed inputs are accepted. Do not publish even a diagnostic
 /// for a rejected launch. A failed stop keeps its process handle.
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn accept_inventory(
     paths: &RuntimePaths,
     process: &mut Option<ManagedEngine>,
@@ -1841,7 +1857,7 @@ impl EngineController {
             .ok_or_else(|| state_error("private engine state directory is missing"))?;
         let inhibited = read_intent(&directory)?.is_inhibited();
         // Even an inhibited restart previews the next worker's receipts.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if matches!(&plan, EnginePlan::Llama(_)) {
             crate::capacity::ReceiptGuard::before_launch(&paths.state).map_err(state_error)?;
         }
@@ -1895,7 +1911,7 @@ impl EngineController {
         routes.removals.restore(&directory, &capacity);
         let routes = Arc::new(routes);
         if process.is_some() {
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             let _guard = match accept_inventory(paths, &mut process) {
                 Ok(guard) => guard,
                 Err(error) => {
@@ -2107,7 +2123,7 @@ impl EngineController {
         // generation does not start.
         let previous = routes.served_ids();
         let devices = routes.gpus.ordinary();
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut devices = devices;
         let (added, next, failures) = {
             let inventory = routes.inventory();
@@ -2184,7 +2200,7 @@ impl EngineController {
                 }
                 Err(_) if routes.swap_stop_requested() => continue,
                 Err(error) if failure.is_none() => {
-                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     {
                         devices = devices.map(|previous| previous.after_failed_launch());
                     }
@@ -2425,7 +2441,7 @@ impl Managed {
         // arrived while the cold router started. GpuSwitch::published
         // snapshots the newer choice before routes are made available.
         // It holds new work until a compatible worker is ready.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let _guard = accept_inventory(paths, &mut self.process)?;
         let capacity = Arc::new(GenerationCapacity::with_health(
             config,

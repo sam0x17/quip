@@ -245,6 +245,54 @@ async fn a_lost_reply_does_not_authorize_reassignment_after_an_edit() {
     .unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn admitted_summary_chunks_keep_their_assignment_across_a_growth_deadline() {
+    timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let switch = Arc::new(GpuSwitch::default());
+        switch.state().ordinary = Some(budget_tests::launch());
+        let manual = route(&switch, (SessionId::new(), None));
+        let queued = route(&switch, (SessionId::new(), None));
+        let at = Instant::now() + Duration::from_millis(250);
+        for gate in [&manual, &queued] {
+            *gate.order.as_ref().unwrap().recheck_at.lock().unwrap() = Some(at);
+        }
+        manual.check_dispatch().await.unwrap();
+        let backend = manual.protect(provider(&listener)).into();
+        let mut summary = ProviderSummarizer::new(&backend);
+        for segment in ["first", "second"] {
+            let chunk = summary.summarize(compaction::SummaryRequest {
+                system_prompt: compaction::SUMMARY_SYSTEM,
+                previous_summary: "",
+                transcript_segment: segment,
+                focus: None,
+                max_output_tokens: 64,
+                context_window: 262144,
+                estimated_input_tokens: compaction::estimate_text(segment),
+                reasoning: SummaryReasoning::Off,
+                tools: &[],
+            });
+            let serve = async {
+                let socket = received(&listener, "/generate").await;
+                if segment == "first" {
+                    tokio::time::sleep_until(at).await;
+                }
+                reply(socket, "text/event-stream", RESPONSE).await;
+            };
+            let (done, ()) = tokio::join!(chunk, serve);
+            assert!(done.is_ok());
+        }
+        assert!(manual.reassign_refused().is_none());
+        assert!(queued.check_dispatch().await.is_err());
+        assert!(queued.reassign_before_send().is_some());
+        exclude(&switch);
+        assert!(manual.check_dispatch().await.is_err());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn counts_and_summary_chunks_check_the_assignment_after_admission() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1174,7 +1174,7 @@ impl ProbeHost for DaemonHost {
             return Err("the probe could not verify the GPUs for this measurement".into());
         }
         let result = self.launch_production().await;
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if result.is_err() {
             self.previous_gpus = self
                 .previous_gpus

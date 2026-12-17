@@ -131,7 +131,7 @@ impl EngineRoutes {
                 Ok((provider, gate)) => {
                     // A granted row prevents handoff even before publication.
                     let route =
-                        self.assign_route(owner, model, Some(window), claim, |generation| {
+                        self.assign_route(owner, model, Some(window), claim, |generation, _| {
                             Arc::ptr_eq(&source.activity, &generation.activity)
                                 .then(|| ManagedRoute::worker(provider, gate))
                         });

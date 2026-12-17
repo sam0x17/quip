@@ -1,18 +1,22 @@
 //! The controller accepts the entire worker inventory at publication.
 //! Until that point a stopped launch must leave measurements untouched.
 use super::{CapacityTarget, validations::Earlier};
-use crate::capacity::{HostFact, ReceiptGuard, elastic::pair_check::Reviewed};
+#[cfg(test)]
+use crate::capacity::elastic::pair_check::Reviewed;
+use crate::capacity::{HostFact, ReceiptGuard};
 use std::{io, path::Path};
 
 pub(in crate::engine) struct Pending {
     pub(in crate::engine) measurements: Vec<(CapacityTarget, Earlier)>,
     pub(super) facts: Vec<HostFact>,
+    #[cfg(test)]
     pub(in crate::engine) review: Option<Reviewed>,
 }
 
 impl Pending {
     pub(super) fn check(&self, state: &Path) -> io::Result<ReceiptGuard> {
         let guard = ReceiptGuard::acquire(state)?;
+        #[cfg(test)]
         if self.review.as_ref().is_some_and(|r| !r.approval(state)()) {
             return Err(io::Error::other(
                 "the pair review changed before publication",

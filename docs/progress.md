@@ -108,7 +108,18 @@ the model from both cards. The first response after reload began in
 3.94 seconds. Two chats progressed on separate slots and a third waited
 3.64 seconds. The test controller stopped before it confirmed the
 return to normal service. Separate checks verified restoration.
-The public Linux default remains one slot.
+The Linux launcher now sizes a shared cache for the primary model when
+the selected cards have room. In simulated launches, changing the
+available memory on a pair of 24 GiB cards changed the allocation from
+five 128K windows to four, then to single-request service. A 256K chat
+reserves twice as much space as a 128K chat. With only one window, five
+ready chats rotated through two full rounds in the scheduler test.
+The new mixed layouts still need hardware verification.
+
+In `/model`, the **GPU Allocation** tab previews concurrent chats under
+the proposed per-card limits. Saving those limits leaves the chat's
+model selection unchanged. The remote view shows the GPU selection
+without changing settings on either machine.
 
 The scheduler now prefers the last free slot that served a returning
 chat. It checks prompt counts on the next worker observation before
@@ -165,7 +176,7 @@ tools and manual and automatic compaction show durations in the transcript.
 The terminal title uses the chat name with a spinner during work.
 The picker reads each chat's badges in one snapshot. Automatic limits on
 a Mac can use checked slots and fall back as memory pressure increases.
-Linux still uses one managed slot. In tests, two requests with the
+On Linux, two requests with the
 same output limit keep separate slots through compaction. An interrupted
 request with an uncertain outcome retires the worker, since status
 checks can miss a request waiting behind another answer. A request

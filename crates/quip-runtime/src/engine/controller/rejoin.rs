@@ -440,16 +440,19 @@ async fn a_late_receipt_or_revocation_reaps_the_unpublished_generation() {
             .await
             .unwrap();
         managed.process = Some(worker);
-        let Some(ManagedEngine::Llama(process)) = managed.process.as_ref() else {
+        let Some(ManagedEngine::Llama(process)) = managed.process.as_mut() else {
             unreachable!()
         };
         let pid = process.pid();
-        let pending = process.pending_pair.as_ref().unwrap();
+        let pending = process.pending_pair.as_mut().unwrap();
         assert_eq!(pending.measurements.len(), 2);
         assert!(pending.review.is_some());
         let mut changed = receipt.clone();
         changed.measured_at_ms += 1;
         if action == 1 {
+            // Automatic selection also rejects a stale companion receipt
+            // at publication, without an independent replay approval.
+            pending.review = None;
             changed.profile = pending.measurements[1].0.profile.clone();
         }
         let mut guard = None;
@@ -594,6 +597,38 @@ async fn retire_pair(controller: &mut EngineController, paths: &RuntimePaths) ->
     process.fixed_pools().next().unwrap().reject_for_test();
     swap(controller, paths, first).await;
     generation(controller, false)
+}
+
+#[tokio::test]
+async fn retirement_does_not_wait_for_a_smaller_pools_growth_timer() {
+    timeout(Duration::from_secs(20), async {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let (mut controller, paths, _) = paired(&dir, Workers::default()).await;
+        let routes = controller.routes().unwrap();
+        routes.gpus.constrain_for_test();
+        let growth = routes.gpus.retry_pair().unwrap();
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        let first = generation(&mut controller, true);
+        let ManagedEngine::Llama(process) = controller.process().unwrap() else {
+            unreachable!()
+        };
+        process.fixed_pools().next().unwrap().reject_for_test();
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        routes.inventory().retry_at = Some(growth);
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        assert!(!routes.swap_wanted());
+        routes.inventory().retry_at = None;
+        swap(&mut controller, &paths, first).await;
+        assert!(growth > Instant::now());
+        generation(&mut controller, false);
+        controller
+            .command(&paths, EngineCommand::Stop { force: false })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

@@ -66,8 +66,17 @@ impl Section {
         keys
     }
 
-    /// A fixed layout stages the entire pool as ctx-size. The per-chat
-    /// limit and output budget still apply to a single slot.
+    /// A chat window no longer identifies the physical allocation when
+    /// several slots draw from a unified cache.
+    pub(super) fn allocation_key(self, preset: String) -> String {
+        match self.worker.shared_pool() {
+            Some(total) => vram::digest(&["unified-pool-v1", &preset, &total.to_string()]),
+            None => preset,
+        }
+    }
+
+    /// The preset always takes the total allocation. A unified worker
+    /// charges different chat windows against this pool at admission.
     fn context(
         self,
         model: &LlamaConfig,
@@ -87,28 +96,41 @@ impl Section {
         // separate from the ordinary full-offload proposal.
         if compute != Compute::FullOffload
             || model.kv_cache != KvCache::F16
-            || (layout.gpus < 2 && !single)
+            || (layout.gpus < 2
+                && !single
+                && self.worker != LinuxLayout::default()
+                && self.worker.shared_pool().is_none())
             || layout.pipeline != PipelineMode::Off
-            || (self.worker.sequences() > 1 && self.worker.layout != Layout::Fixed)
+            || (self.worker.shared_pool().is_some()
+                != (self.worker.sequences() > 1 && self.worker.layout == Layout::Shared))
         {
-            return Err(LlamaError::Invalid("unsupported fixed-slot worker"));
+            return Err(LlamaError::Invalid("unsupported worker layout"));
         }
         if self.worker == LinuxLayout::default() {
             return Ok(model.context_tokens);
         }
         let slot = u64::from(model.context_tokens);
-        let pool = slot * u64::from(self.worker.sequences());
+        let pool = match self.worker.shared_pool() {
+            Some(tokens) => {
+                let pool = u64::from(tokens);
+                if pool > model.model_limit || pool < slot + self.worker.margin() {
+                    return Err(LlamaError::Invalid("unsafe unified KV window"));
+                }
+                pool
+            }
+            None => slot * u64::from(self.worker.sequences()),
+        };
         if !(MINIMUM_CONTEXT..=model.model_limit.min(quip_types::FULL_CONTEXT_TOKENS))
             .contains(&slot)
             || model.output_tokens == 0
             || model.output_tokens >= model.context_tokens
-            || !slot.is_multiple_of(256)
+            || (self.worker.shared_pool().is_none() && !slot.is_multiple_of(256))
             || !pool.is_multiple_of(GRANULARITY)
         {
-            return Err(LlamaError::Invalid("invalid fixed-slot window"));
+            return Err(LlamaError::Invalid("invalid chat window or KV pool"));
         }
         // At most 16 slots of at most the model context.
-        u32::try_from(pool).map_err(|_| LlamaError::Invalid("fixed-slot pool is too large"))
+        u32::try_from(pool).map_err(|_| LlamaError::Invalid("KV pool is too large"))
     }
 
     /// A distinct cache or several slots need their own load floor and
@@ -120,9 +142,7 @@ impl Section {
         layout: &GpuLayout,
         pool: u32,
     ) -> Result<Option<load::PoolBudget>, LlamaError> {
-        use crate::capacity::plan::{
-            GPU_CREEP_BYTES, MIB, Q8Estimate, QWEN4_B13085_OVERHEAD, SplitEstimate,
-        };
+        use crate::capacity::plan::{MIB, QWEN4_B13085_OVERHEAD};
 
         let slots = self.worker.sequences();
         let q8 = self.worker.kv_cache == KvCache::Q8;
@@ -151,6 +171,8 @@ impl Section {
             let reserve = self.worker.reserve();
             let free = estimate.predict(window) + 90 * MIB + reserve;
             return Ok(Some(load::PoolBudget {
+                slots: 1,
+                shared_pool: None,
                 context_bytes: vec![
                     66_158_592 + 10 * estimate.overhead.kv_bytes_per_attention_block * window,
                 ],
@@ -158,35 +180,35 @@ impl Section {
                 reserve_mib: reserve / MIB,
             }));
         }
-        // The context allocations below describe only Qwen4 Q3_K_M on
-        // b13085 with five attention blocks per card, in CUDA order.
-        let layers = layout
-            .layer_layout
-            .as_ref()
-            .ok_or(LlamaError::Invalid("missing split layer layout"))?;
-        if model.overhead != Some(QWEN4_B13085_OVERHEAD)
-            || model.placement.gpu_bytes != 17_157_345_792
-            || model.placement.projector_bytes != 899_263_424
-            || layers.allocated_bytes() != model.placement.gpu_bytes
-            || layers.allocated_blocks != 40
-            || device
-                .is_none_or(|set| set.gpus.len() != 2 || set.gpus.iter().any(|gpu| !gpu.qualified))
-            || layout.gpus != 2
-            || layout.counts != [20, 22]
-            || layout.blocks != [0..20, 20..40]
-            || layout.loads.len() != 2
-            || layout.loads.iter().any(|load| load.attention_blocks != 5)
+        if device.is_none_or(|set| {
+            set.gpus.len() != layout.gpus || set.gpus.iter().any(|gpu| !gpu.qualified)
+        }) || model.overhead != Some(QWEN4_B13085_OVERHEAD)
         {
             return Err(LlamaError::Invalid("unsupported split cache geometry"));
         }
+        self.cache_budget(model.placement, layout, pool).map(Some)
+    }
 
+    fn cache_budget(
+        self,
+        weights: WeightPlacement,
+        layout: &GpuLayout,
+        pool: u32,
+    ) -> Result<load::PoolBudget, LlamaError> {
+        use crate::capacity::plan::{
+            GPU_CREEP_BYTES, MIB, Q8Estimate, QWEN4_B13085_OVERHEAD, SplitEstimate,
+        };
+        let slots = self.worker.sequences();
+        let q8 = self.worker.kv_cache == KvCache::Q8;
         // Keep the conservative compute fit, 63.1 MiB per extra slot on
         // each card, and 90 MiB of growth above predicted worker usage.
         const GROWTH: u64 = 90 * MIB;
+        const EXTRA_STATE: u64 = (631 * MIB).div_ceil(10);
+        const EXTRA_COMPUTE: u64 = 911;
         let estimate = SplitEstimate::new(
             self.worker,
-            (631 * MIB).div_ceil(10),
-            911,
+            EXTRA_STATE,
+            EXTRA_COMPUTE,
             GROWTH - GPU_CREEP_BYTES,
             q8.then_some(Q8Estimate {
                 kv_per_block_token: placement::Q8_BLOCK_TOKEN,
@@ -195,36 +217,134 @@ impl Section {
         )
         .map_err(|_| LlamaError::Invalid("missing split cache estimate"))?;
         let vram = VramModel {
-            weights_bytes: model.placement.gpu_bytes,
-            projector_bytes: model.placement.projector_bytes,
+            weights_bytes: weights.gpu_bytes,
+            projector_bytes: weights.projector_bytes,
             overhead: QWEN4_B13085_OVERHEAD,
         };
         let pool = u64::from(pool);
         let reserve = self.worker.reserve();
-        let rotations = if q8 { 5 * placement::Q8_BLOCK_FIXED } else { 0 };
-        let free_mib = (0..2)
-            .map(|i| {
-                vram.predict_device_for(layers, &layout.loads[i], pool, estimate)
-                    .saturating_add(rotations + GROWTH + reserve)
-                    .div_ceil(MIB)
-            })
-            .collect();
-
-        // Compare actual cache bytes separately from the forecast. The
-        // worker charges KV per pool token, recurrent state per sequence
-        // and Q8 rotations and padding once on each device.
-        let kv = 5 * if q8 {
+        if layout.gpus == 1 {
+            if self.worker.shared_pool().is_none()
+                || q8
+                || weights.gpu_bytes != 17_157_345_792
+                || weights.projector_bytes != 899_263_424
+            {
+                return Err(LlamaError::Invalid("unsupported single GPU cache geometry"));
+            }
+            // No split. The ordinary estimate includes one sequence and
+            // all ten attention blocks. Add the remaining states and compute.
+            let extra = (u64::from(slots) - 1) * (EXTRA_STATE + EXTRA_COMPUTE * pool);
+            let free = vram.predict(pool) + extra + GROWTH + reserve;
+            return Ok(load::PoolBudget {
+                slots,
+                shared_pool: self.worker.shared_pool(),
+                context_bytes: vec![
+                    recurrent_bytes(0..40, 10)? * u64::from(slots)
+                        + 10 * vram.overhead.kv_bytes_per_attention_block * pool,
+                ],
+                free_mib: vec![free.div_ceil(MIB)],
+                reserve_mib: reserve / MIB,
+            });
+        }
+        let layers = layout
+            .layer_layout
+            .as_ref()
+            .ok_or(LlamaError::Invalid("missing split layer layout"))?;
+        if layers.allocated_bytes() != weights.gpu_bytes
+            || layers.allocated_blocks != 40
+            || layout.gpus < 2
+            || layout.loads.len() != layout.gpus
+            || layout.blocks.len() != layout.gpus
+            || layout.pipeline != PipelineMode::Off
+            || layout.loads.iter().map(|l| l.attention_blocks).sum::<u32>() != 10
+            || (self.worker.shared_pool().is_none()
+                && (layout.counts != [20, 22]
+                    || weights.gpu_bytes != 17_157_345_792
+                    || weights.projector_bytes != 899_263_424
+                    || layout.blocks != [0..20, 20..40]
+                    || layout.loads.iter().any(|load| load.attention_blocks != 5)))
+        {
+            return Err(LlamaError::Invalid("unsupported split cache geometry"));
+        }
+        let per_block = if q8 {
             placement::Q8_BLOCK_TOKEN
         } else {
             vram.overhead.kv_bytes_per_attention_block
         };
-        let context_bytes = [33_226_752_u64, 32_931_840]
-            .map(|recurrent| recurrent * u64::from(slots) + pool * kv + rotations);
-        Ok(Some(load::PoolBudget {
-            context_bytes: context_bytes.to_vec(),
+        let mut free_mib = Vec::with_capacity(layout.gpus);
+        let mut context_bytes = Vec::with_capacity(layout.gpus);
+        for (range, load) in layout.blocks.iter().zip(&layout.loads) {
+            let attention = u64::from(load.attention_blocks);
+            let rotations = if q8 {
+                attention * placement::Q8_BLOCK_FIXED
+            } else {
+                0
+            };
+            free_mib.push(
+                vram.predict_device_for(layers, load, pool, estimate)
+                    .saturating_add(rotations + GROWTH + reserve)
+                    .div_ceil(MIB),
+            );
+            let state = recurrent_bytes(range.clone(), attention)?;
+            context_bytes.push(state * u64::from(slots) + pool * per_block * attention + rotations);
+        }
+        Ok(load::PoolBudget {
+            slots,
+            shared_pool: self.worker.shared_pool(),
+            context_bytes,
             free_mib,
             reserve_mib: reserve / MIB,
-        }))
+        })
+    }
+}
+
+// Qwen4 b13085 stores state on each non-attention block. The PLE
+// convolution state follows block 1, even when only block 0 is on CUDA0.
+fn recurrent_bytes(range: std::ops::Range<u32>, attention: u64) -> Result<u64, LlamaError> {
+    let recurrent = u64::from(range.end.saturating_sub(range.start))
+        .checked_sub(attention)
+        .ok_or(LlamaError::Invalid("invalid split block counts"))?;
+    Ok(recurrent * 2_195_456 + u64::from(range.contains(&1)) * 294_912)
+}
+
+impl GpuLayout {
+    /// Preview the same allocation as staging, using physical totals and
+    /// the proposed per-device caps. Live free memory can reduce this.
+    pub(crate) fn packing(
+        &self,
+        weights: WeightPlacement,
+        cards: &crate::capacity::host::GpuSetFacts,
+        window: u64,
+        maximum: u64,
+    ) -> Option<u8> {
+        let (shape, ()) = crate::capacity::plan::fit_shared(window, maximum, |shape| {
+            let budget = Section::for_model(shape, true)
+                .cache_budget(weights, self, shape.shared_pool()?)
+                .ok()?;
+            if cards.used.len() != budget.free_mib.len()
+                || cards.memory_total_mib.len() != cards.used.len()
+            {
+                return None;
+            }
+            for ((uuid, total), need) in cards
+                .used
+                .iter()
+                .zip(&cards.memory_total_mib)
+                .zip(budget.free_mib)
+            {
+                if need > (*total)?
+                    || cards
+                        .limits
+                        .as_ref()
+                        .and_then(|c| c.limit_mib(uuid, *total))
+                        .is_some_and(|cap| need > cap.saturating_add(budget.reserve_mib))
+                {
+                    return None;
+                }
+            }
+            Some(())
+        })?;
+        Some(shape.sequences())
     }
 }
 
@@ -236,7 +356,7 @@ pub(super) struct Inventory {
 
 impl Inventory {
     /// Capture the exact section before any companion is appended.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn primary_text(&self) -> String {
         debug_assert_eq!(self.links.len(), 2);
         self.text.clone()
@@ -388,8 +508,7 @@ impl Inventory {
             load.fixed_slots = Some(section.worker.sequences());
             let slots = u64::from(section.worker.sequences());
             let inputs = layout.pipeline.host_bytes(slots * u64::from(context));
-            let checkpoints = (slots * 8 * 631 * (1 << 20)).div_ceil(10);
-            load.host_bytes = inputs + checkpoints;
+            load.host_bytes = inputs + pool.as_ref().expect("multi-slot budget").checkpoint_bytes();
         }
         Ok(PreparedModel {
             preset_digest,
@@ -475,6 +594,42 @@ mod tests {
         device, directory, fixture, private_temp, two_gpus, unreadable_gpu,
     };
     use std::slice::from_ref;
+
+    #[test]
+    fn recurrent_state_follows_layer_one_across_an_uneven_split() {
+        let first = recurrent_bytes(0..1, 0).unwrap();
+        let second = recurrent_bytes(1..20, 5).unwrap();
+        let third = recurrent_bytes(20..40, 5).unwrap();
+        assert_eq!(first, 2_195_456);
+        assert_eq!(first + second, 33_226_752);
+        assert_eq!(third, 32_931_840);
+        assert_eq!(first + second + third, recurrent_bytes(0..40, 10).unwrap());
+        assert!(recurrent_bytes(0..1, 2).is_err());
+    }
+
+    #[test]
+    fn large_single_card_can_stage_multiple_windows_without_splitting() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        model.context_tokens = 262_144;
+        let devices = device(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let worker = LinuxLayout::shared(4, KvCache::F16, 528_384).unwrap();
+        let staged = Inventory::default()
+            .add_section(
+                &model,
+                Some(&devices),
+                &layout,
+                Section::for_model(worker, true),
+            )
+            .unwrap();
+        assert!(staged.split.is_none());
+        let pool = staged.pool.unwrap();
+        assert_eq!(pool.slots, 4);
+        assert_eq!(pool.context_bytes, [66_158_592 * 4 + 25_600u64 * 528_384]);
+        assert_eq!(pool.free_mib.len(), 1);
+        assert!(pool.free_mib[0] > 24_564 && pool.free_mib[0] < 48 * 1024);
+    }
 
     fn pair(root: &Path) -> (LlamaConfig, LlamaConfig) {
         let first = fixture(root);
@@ -699,6 +854,156 @@ mod tests {
                 baseline = Some(records);
             }
         }
+    }
+
+    #[test]
+    fn unified_slots_stage_and_price_one_physical_pool_across_four_chats() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        model.context_tokens = 262_144;
+        model.output_tokens = 32_768;
+        let devices = two_gpus(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let mut keys = BTreeSet::new();
+        for tokens in [528_384, 770_048] {
+            let worker = LinuxLayout::shared(4, KvCache::F16, tokens).unwrap();
+            let section = Section::for_model(worker, true);
+            let mut inventory = Inventory::default();
+            let staged = inventory
+                .add_section(&model, Some(&devices), &layout, section)
+                .unwrap();
+            assert!(keys.insert(staged.preset_digest));
+            assert!(
+                inventory
+                    .text
+                    .contains(&format!("ctx-size = {tokens}\npredict = 32768\n"))
+            );
+            assert!(
+                inventory
+                    .text
+                    .contains("parallel = 4\ncache-ram = 0\nkv-unified = true\n")
+            );
+            assert!(!section.arguments(&ROUTER_ARGUMENTS).contains(&"--parallel"));
+            assert_eq!(worker.margin(), 2048);
+            let budget = staged.pool.unwrap();
+            let split = staged.split.unwrap();
+            assert_eq!(split.fixed_slots, Some(4));
+            assert_eq!(budget.shared_pool, Some(tokens));
+            assert_eq!(budget.reserve_mib, 1088);
+            let physical = u64::from(tokens);
+            let bytes = physical * 12_800;
+            assert_eq!(
+                budget.context_bytes,
+                [4 * 33_226_752 + bytes, 4 * 32_931_840 + bytes]
+            );
+            assert_eq!(
+                budget.need(model.context_tokens, None).context_tokens,
+                262_144
+            );
+            assert_eq!(
+                split.host_bytes,
+                layout.pipeline.host_bytes(4 * physical)
+                    + (4 * 8 * 631 * 1_048_576_u64).div_ceil(10)
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn unified_forecast_matches_the_actual_staged_primary_and_honors_each_gpu_cap() {
+        let temp = private_temp();
+        let (mut model, other) = pair(temp.path());
+        model.context_tokens = 262_144;
+        let worker = LinuxLayout::shared(4, KvCache::F16, 528_384).unwrap();
+        let mut devices = two_gpus(unreadable_gpu());
+        let (key, free, host) = model.shared_fit_on(worker, &devices).unwrap();
+        assert!(
+            fs::read_dir(&model.working_directory)
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let staged = model
+            .prepare_inventory(Some(&devices), from_ref(&other), worker)
+            .await
+            .unwrap();
+        assert_eq!(staged.primary_digest, key);
+        assert_eq!(staged.split.unwrap().host_bytes, host);
+        let budget = staged.pool.unwrap();
+        assert_eq!(budget.free_mib, free);
+        assert!(staged.others[0].pool.is_none());
+        for (index, need) in free.iter().enumerate() {
+            let cap = *need - budget.reserve_mib;
+            devices.gpus[index].limit_mib = Some(cap - 1);
+            // The split can move layers off the constrained card. If
+            // that works the new budget must still honor the reduced cap.
+            if let Ok((new_key, repriced, _)) = model.shared_fit_on(worker, &devices) {
+                assert_ne!(new_key, key);
+                assert!(repriced[index] < *need);
+            }
+            devices.gpus[index].limit_mib = Some(1);
+            assert!(model.shared_fit_on(worker, &devices).is_err());
+            devices.gpus[index].limit_mib = None;
+        }
+    }
+
+    #[tokio::test]
+    async fn single_card_shared_primary_keeps_its_ordinary_companion() {
+        let temp = private_temp();
+        let (mut model, other) = pair(temp.path());
+        model.context_tokens = 65_536;
+        let devices = device(unreadable_gpu());
+        let worker = LinuxLayout::shared(2, KvCache::F16, 135_168).unwrap();
+        let staged = model
+            .prepare_inventory(Some(&devices), from_ref(&other), worker)
+            .await
+            .unwrap();
+        assert_eq!(staged.pool.unwrap().slots, 2);
+        assert!(staged.others[0].pool.is_none());
+        let ini = fs::read_to_string(model.working_directory.join("models.ini")).unwrap();
+        let (primary, companion) = ini.split_once("[qwen4-standard]").unwrap();
+        assert!(primary.contains("parallel = 2\n"));
+        assert!(companion.contains("parallel = 1\n"));
+    }
+
+    #[test]
+    fn unified_worker_requires_a_chat_window_plus_the_safety_margin() {
+        let temp = private_temp();
+        let mut model = fixture(temp.path());
+        let devices = two_gpus(unreadable_gpu());
+        let layout = model.validated_layout(Some(&devices)).unwrap();
+        let worker = LinuxLayout::shared(4, KvCache::F16, 262_144).unwrap();
+        let section = Section::for_model(worker, true);
+        model.context_tokens = 262_144;
+        assert!(
+            section
+                .context(&model, Compute::FullOffload, &layout)
+                .is_err()
+        );
+        model.context_tokens -= 2048;
+        assert_eq!(
+            section
+                .context(&model, Compute::FullOffload, &layout)
+                .unwrap(),
+            262_144
+        );
+        assert!(
+            section
+                .context(&model, Compute::PartialOffload, &layout)
+                .is_err()
+        );
+        // On unified workers only the physical cache needs alignment.
+        model.context_tokens = 200_001;
+        assert_eq!(
+            section
+                .context(&model, Compute::FullOffload, &layout)
+                .unwrap(),
+            262_144
+        );
+        for tokens in [0, 131_072, 528_385, 1_052_672] {
+            assert!(LinuxLayout::shared(4, KvCache::F16, tokens).is_err());
+        }
+        assert!(LinuxLayout::shared(1, KvCache::F16, 528_384).is_err());
     }
 
     #[test]

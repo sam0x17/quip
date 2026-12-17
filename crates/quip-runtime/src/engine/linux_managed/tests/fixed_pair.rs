@@ -1006,3 +1006,116 @@ async fn interrupted_inventory_restores_all_aliases_before_a_restarted_worker_ca
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn automatic_placement_uses_the_actual_free_memory_of_each_card() {
+    use crate::capacity::host::gpu::{
+        GpuFreeMemory,
+        tests::{FIRST, SECOND, indexed},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (plan, paths) = fixture(root.path());
+    for (generation, (first_free, second_free, expected)) in [
+        (24_564, 24_564, 5),
+        (21_500, 21_500, 4),
+        (24_564, 2_000, 1),
+        (1_000, 24_564, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut inventory = two_rtx_4090s();
+        inventory.details = Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]);
+        inventory.free = vec![
+            GpuFreeMemory {
+                uuid: SECOND.into(),
+                free_mib: Some(second_free),
+            },
+            GpuFreeMemory {
+                uuid: FIRST.into(),
+                free_mib: Some(first_free),
+            },
+        ];
+        let plan = plan.clone().with_inventory(Arc::new(inventory));
+        let runtime = private(root.path().join(format!("auto-{generation}")));
+        let mut work = PathBuf::new();
+        let (config, mut engine) = plan
+            .start_with(
+                &paths,
+                false,
+                None,
+                None,
+                |first, others, stores, worker| {
+                    work = first.working_directory.clone();
+                    assert_eq!(
+                        worker.sequences(),
+                        expected,
+                        "available {first_free}, {second_free}"
+                    );
+                    launch_fixture_worker(first, others, stores, runtime, worker)
+                },
+            )
+            .await
+            .unwrap();
+        let preset = std::fs::read_to_string(work.join("models.ini")).unwrap();
+        assert_eq!(config.capacity.limit, 262_144);
+        assert_eq!(engine.fixed_pools().count(), usize::from(expected > 1));
+        if expected > 1 {
+            assert!(preset.contains(&format!("parallel = {expected}\n")));
+            assert!(preset.contains("kv-unified = true\n"));
+            assert!(preset.contains(&format!(
+                "ctx-size = {}\n",
+                u64::from(expected) * 131_072 + 4096
+            )));
+        }
+        drop(config);
+        engine.stop_owned().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn early_parallel_exit_retries_once_on_the_same_cards_and_context() {
+    use crate::capacity::host::gpu::{
+        GpuFreeMemory,
+        tests::{FIRST, SECOND},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (plan, paths) = fixture(root.path());
+    let mut inventory = two_rtx_4090s();
+    inventory.free = [FIRST, SECOND]
+        .map(|uuid| GpuFreeMemory {
+            uuid: uuid.into(),
+            free_mib: Some(24_564),
+        })
+        .into();
+    let plan = plan.with_inventory(Arc::new(inventory));
+    let mut attempts = Vec::new();
+    let (config, mut engine) = plan
+        .start_recovering(
+            &paths,
+            false,
+            None,
+            None,
+            |first, others, stores, worker| {
+                assert_eq!(first.context_tokens, 262_144);
+                attempts.push(worker.sequences());
+                let dir = private(root.path().join(format!("trial-{}", attempts.len())));
+                async move {
+                    if worker.sequences() > 1 {
+                        return Err(LlamaError::StartupExit);
+                    }
+                    launch_fixture_worker(first, others, stores, dir, worker).await
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(attempts, [5, 1]);
+    let devices = engine.launched_on.as_mut().unwrap();
+    assert_eq!(devices.used.len(), 2);
+    assert!(devices.retry_at().is_none());
+    devices.published(tokio::time::Instant::now());
+    assert!(devices.retry_at().is_some());
+    drop(config);
+    engine.stop_owned().await.unwrap();
+}

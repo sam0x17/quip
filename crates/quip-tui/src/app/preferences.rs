@@ -135,6 +135,7 @@ impl App {
     pub(super) fn apply_startup_settings(&mut self, snapshot: Result<Snapshot, String>) {
         match snapshot {
             Ok(snapshot) => {
+                self.gpu_settings = snapshot.draft.gpus.is_some();
                 self.apply_appearance(snapshot.draft.appearance);
                 self.preferences.quiet_startup = snapshot.preferences.ui.quiet_startup;
                 self.apply_ui(snapshot.preferences.ui);

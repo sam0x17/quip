@@ -328,3 +328,80 @@ fn budgets_use_physical_vram_keep_absent_ids_and_normalize_full_limits() {
         assert_eq!(settings.capacity.gpus, GpuChoice::listed([FIRST]));
     }
 }
+
+#[test]
+fn unqualified_cards_do_not_advertise_shared_windows() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = settings();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.allow_unqualified_gpu = true;
+    let model = managed.model.clone();
+    let mut read = devices(GpuChoice::All, false);
+    for gpu in &mut read.devices {
+        gpu.name = "NVIDIA GeForce RTX 3090".into();
+    }
+    read.selection = LLAMA_GPU.select_all(
+        &read.devices,
+        read.details.as_deref(),
+        managed.gpu_options(),
+        &GpuChoice::All,
+    );
+    assert_eq!(read.selection.launched().len(), 2);
+    assert!(
+        read.selection
+            .launched()
+            .iter()
+            .all(|card| card.unqualified)
+    );
+    let inventory = view(paths, settings, host(), read, None);
+    let plan = (inventory.capacity)(&GpuDraft::All, &model);
+    assert!(plan.note.contains("tokens"), "{}", plan.note);
+    assert!(!plan.note.contains("Estimated fit"), "{}", plan.note);
+}
+
+#[test]
+fn preview_reprices_each_slider_and_obeys_the_per_chat_ceiling() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = settings();
+    let model = settings.execution.managed_model().unwrap().to_owned();
+    let inventory = view(
+        paths.clone(),
+        settings.clone(),
+        host(),
+        devices(GpuChoice::All, false),
+        None,
+    );
+    let all = (inventory.capacity)(&GpuDraft::All, &model);
+    assert!(
+        all.note.contains("2 × 256K + 1 × 128K or 5 × 128K"),
+        "{}",
+        all.note
+    );
+    let medium = (inventory.capacity)(
+        &GpuDraft::Budgets([(FIRST.into(), 75), (SECOND.into(), 75)].into()),
+        &model,
+    );
+    assert!(
+        medium.note.contains("1 × 256K + 1 × 128K"),
+        "{}",
+        medium.note
+    );
+    let one = (inventory.capacity)(&GpuDraft::Listed(vec![SECOND.into()]), &model);
+    assert!(one.note.contains("1 × 128K"), "{}", one.note);
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.context_tokens = Some(131_072);
+    let inventory = view(
+        paths,
+        settings,
+        host(),
+        devices(GpuChoice::All, false),
+        None,
+    );
+    let pinned = (inventory.capacity)(&GpuDraft::All, &model);
+    assert!(pinned.note.contains("5 × 128K"), "{}", pinned.note);
+    assert!(!pinned.note.contains("256K"), "{}", pinned.note);
+}

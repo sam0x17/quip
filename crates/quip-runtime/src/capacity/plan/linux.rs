@@ -10,6 +10,7 @@ use crate::capacity::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinuxLayout {
     sequences: u8,
+    shared_pool: Option<u32>,
     pub layout: Layout,
     pub kv_cache: KvCache,
 }
@@ -18,6 +19,7 @@ impl Default for LinuxLayout {
     fn default() -> Self {
         Self {
             sequences: 1,
+            shared_pool: None,
             layout: Layout::Shared,
             kv_cache: KvCache::F16,
         }
@@ -31,9 +33,30 @@ impl LinuxLayout {
         }
         Ok(Self {
             sequences,
+            shared_pool: None,
             layout,
             kv_cache,
         })
+    }
+
+    /// Bind a unified worker to its physical pool before launch. The
+    /// context advertised to any individual chat remains separate.
+    pub fn shared(sequences: u8, cache: KvCache, pool_tokens: u32) -> Result<Self, String> {
+        let mut layout = Self::new(sequences, Layout::Shared, cache)?;
+        let pool = u64::from(pool_tokens);
+        if sequences < 2
+            || !pool.is_multiple_of(GRANULARITY)
+            || pool > quip_types::FULL_CONTEXT_TOKENS
+            || pool < MINIMUM_CONTEXT * u64::from(sequences) + layout.margin()
+        {
+            return Err("invalid unified KV pool".into());
+        }
+        layout.shared_pool = Some(pool_tokens);
+        Ok(layout)
+    }
+
+    pub fn shared_pool(self) -> Option<u32> {
+        self.shared_pool
     }
 
     pub fn sequences(self) -> u8 {
@@ -45,10 +68,11 @@ impl LinuxLayout {
     /// and prevent comparing a subset of the GPUs.
     pub fn load_digest(self) -> String {
         let fields = (self.sequences, self.layout, self.kv_cache);
-        digest(&[
-            "llama-worker-load-v1",
-            &serde_json::to_string(&fields).expect("layout serializes"),
-        ])
+        let shape = serde_json::to_string(&fields).expect("layout serializes");
+        match self.shared_pool {
+            Some(tokens) => digest(&["llama-unified-load-v1", &shape, &tokens.to_string()]),
+            None => digest(&["llama-worker-load-v1", &shape]),
+        }
     }
 
     pub(crate) fn reserve(self) -> u64 {
@@ -95,6 +119,41 @@ impl LinuxLayout {
         }
         (tokens.saturating_sub(self.margin()) / n >= MINIMUM_CONTEXT).then_some(tokens)
     }
+}
+
+/// Try the largest useful pool first. Leave room for metadata and
+/// alignment in addition to the full windows we promise at admission.
+pub(crate) fn fit_shared<T>(
+    window: u64,
+    maximum: u64,
+    mut price: impl FnMut(LinuxLayout) -> Option<T>,
+) -> Option<(LinuxLayout, T)> {
+    let unit = window.min(crate::capacity::elastic::ROOT_WINDOW);
+    if unit < MINIMUM_CONTEXT {
+        return None;
+    }
+    let limit = maximum.min(quip_types::FULL_CONTEXT_TOKENS);
+    for count in (2..=16u8).rev() {
+        let tokens = u64::from(count) * unit;
+        if tokens < window {
+            break;
+        }
+        let shape = LinuxLayout::new(
+            count,
+            crate::capacity::elastic::Layout::Shared,
+            KvCache::F16,
+        )
+        .ok()?;
+        let physical = (tokens + shape.margin()).next_multiple_of(GRANULARITY);
+        if physical > limit {
+            continue;
+        }
+        let shape = LinuxLayout::shared(count, KvCache::F16, u32::try_from(physical).ok()?).ok()?;
+        if let Some(key) = price(shape) {
+            return Some((shape, key));
+        }
+    }
+    None
 }
 
 /// Extra costs above the one-sequence f16 estimate, in bytes per GPU.

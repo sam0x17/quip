@@ -283,7 +283,7 @@ impl GpuSwitch {
         state.saved = Some(plan.saved_choice());
         // Start a new recovery interval after recording the launch and
         // reading the saved choice, just before publishing the routes.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(devices) = &mut engine.launched_on {
             devices.published(Instant::now());
         }
@@ -358,12 +358,12 @@ impl GpuSwitch {
         self.state().priority_owner().is_some()
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn retry_pair(&self) -> Option<Instant> {
         self.state().ordinary.as_ref()?.retry_at()
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn device_retry(&self) -> Option<Instant> {
         let state = self.state();
         state.ready()?;
@@ -574,7 +574,7 @@ impl EngineRoutes {
             || *self.dispatch.owners.borrow() <= self.windows.waiters() as usize;
         // While recovering, all new assignments wait outside this
         // generation. A parent can stay alive across the switch.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let idle = idle || self.solo_boundary().is_some_and(|at| Instant::now() >= at);
         Some(if !deferred && idle && self.local_activity() == (0, 0) {
             SwapCheck::Due
@@ -771,7 +771,7 @@ impl Managed {
                 routes.incompatible_restore(target, &format!("Could not switch GPUs. {error}"))
             );
         }
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let previous = previous.after_failed_launch();
         routes.gpus.state().switching = Some(previous.labels.clone());
         match self
@@ -827,17 +827,23 @@ pub(super) struct DispatchOrder {
     switch: Arc<GpuSwitch>,
     serial: u64,
     owner: Owner,
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-    pub(super) recheck_at: Option<Instant>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) recheck_at: Mutex<Option<Instant>>,
 }
 
 impl DispatchOrder {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn admitted(&self) {
+        // Keep the GPU settings and retirement checks on every exchange.
+        *self.recheck_at.lock().expect("growth deadline") = None;
+    }
+
     fn recovery(&self) -> Option<Instant> {
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            self.recheck_at
+            *self.recheck_at.lock().expect("growth deadline")
         }
-        #[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
             None
         }
@@ -896,8 +902,8 @@ impl DispatchOrder {
         let mut events = self.switch.events.subscribe();
         // Only pre-dispatch waits poll this future. A due pair check
         // preserves queue order exactly like a pending device switch.
-        let recovery = self.recovery();
         loop {
+            let recovery = self.recovery();
             if let Some(ticket) = self.redirect_for(recovery.is_some_and(|at| Instant::now() >= at))
             {
                 return ticket;
@@ -928,8 +934,8 @@ impl GpuSwitch {
             switch: self.clone(),
             serial: state.serial,
             owner,
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-            recheck_at: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            recheck_at: Mutex::default(),
         })
     }
 
@@ -973,6 +979,10 @@ impl EngineRoutes {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 impl GpuSwitch {
+    pub(super) fn constrain_for_test(&self) {
+        self.state().ordinary.as_mut().unwrap().constrain_for_test();
+    }
+
     pub(super) fn expire_for_test(&self, pending: bool) {
         let mut state = self.state();
         let current = state.ordinary.as_mut().unwrap();

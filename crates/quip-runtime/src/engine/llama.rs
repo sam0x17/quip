@@ -12,6 +12,8 @@ mod guarded;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use guarded::RouterKind;
 mod gpu;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) const MINIMUM_POOL_RAM_KIB: u64 = gpu::MINIMUM_AVAILABLE_RAM_KIB;
 mod idle;
 mod inventory;
 mod slots;
@@ -613,7 +615,7 @@ struct PreparedModel {
 
 /// A staged generation, ready to start.
 struct Prepared {
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     primary_digest: String,
     command: Command,
     api_key: String,
@@ -686,9 +688,9 @@ pub enum LlamaError {
 }
 
 pub struct LlamaEngine {
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     primary_digest: String,
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) pending_pair: Option<Box<super::linux_managed::publication::Pending>>,
     pub(super) launched_on: Option<super::linux_managed::LaunchedGpus>,
     pub(crate) stores: BTreeMap<String, super::weight_removal::Serving>,
@@ -762,7 +764,7 @@ impl InferenceGate for LlamaGate {
             // it is busy. Token counts and generation both follow this check,
             // and the router never loads the model on its own, so no request
             // reaches a worker whose placement is unchecked.
-            if let Err(error) = self
+            while let Err(error) = self
                 .loader
                 .ensure_loaded(&self.activity, self.slots.recoverable())
                 .await
@@ -771,8 +773,18 @@ impl InferenceGate for LlamaGate {
                 match &error {
                     LoadError::PoolReserve { worker, .. } => {
                         Box::pin(self.slots.confirm_pressure(self, *worker)).await;
+                        if self.slots.recoverable()
+                            && !self.slots.closed()
+                            && self.accepting.load(Ordering::Acquire)
+                            && (self.owned)()
+                        {
+                            // A sibling was busy or the reserve recovered. Repeat
+                            // admission for this same unsent request.
+                            continue;
+                        }
                     }
-                    LoadError::Placement { .. }
+                    LoadError::SmallerPool
+                    | LoadError::Placement { .. }
                     | LoadError::Failed { .. }
                     | LoadError::InvalidStatus { .. }
                     | LoadError::Refused { .. }
@@ -851,12 +863,14 @@ impl LlamaEngine {
 
     // The live slot ledger has no bound worker yet. Check the count used
     // to construct it along with the settings actually staged for it.
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn matches_primary(&self, layout: LinuxLayout, digest: &str) -> bool {
         // The ordinary worker has no fixed pool, even on a split.
         let count = layout.sequences();
         let expected = (layout.layout == Layout::Fixed || count > 1).then_some(count);
-        self.gate.loader.fixed_count() == expected && self.primary_digest == digest
+        self.gate.loader.fixed_count() == expected
+            && self.gate.loader.shared_pool() == layout.shared_pool().map(u64::from)
+            && self.primary_digest == digest
     }
 
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
@@ -921,7 +935,7 @@ impl LlamaEngine {
         // return its entire process handle to that lease's owner.
         let (launch, failed) = lease.unzip();
         let Prepared {
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             primary_digest,
             command,
             api_key,
@@ -1025,7 +1039,7 @@ impl LlamaEngine {
             workers.push((router, gate, reports));
         }
         let mut engine = Self {
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             primary_digest,
             child,
             gate: gates[&config.model_id].clone(),
@@ -1035,7 +1049,7 @@ impl LlamaEngine {
             endpoint,
             stopping: false,
             idle: Vec::new(),
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             pending_pair: None,
             launched_on: None,
             stores,
@@ -1357,6 +1371,57 @@ async fn wait_for_router(
 }
 
 impl LlamaConfig {
+    /// Price the exact primary section without creating links or starting a
+    /// router. Return its digest, the required free MiB in CUDA order and
+    /// the split's additional host bytes above the ordinary memory floor.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn shared_fit(
+        &self,
+        worker: LinuxLayout,
+    ) -> Result<(String, Vec<u64>, u64), LlamaError> {
+        let device = GpuSet::launched_on(self.gpu_reading.as_deref())?;
+        self.shared_fit_on(worker, &device)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn shared_fit_on(
+        &self,
+        worker: LinuxLayout,
+        device: &GpuSet,
+    ) -> Result<(String, Vec<u64>, u64), LlamaError> {
+        if worker.shared_pool().is_none() {
+            return Err(LlamaError::Invalid("missing unified KV capacity"));
+        }
+        let section = staging::Section::for_model(worker, true);
+        let mut inventory = staging::Inventory::default();
+        let staged = inventory.add_section(
+            self,
+            Some(device),
+            &self.validated_layout(Some(device))?,
+            section,
+        )?;
+        let key = primary_digest(
+            worker,
+            self.context_tokens,
+            &staged.preset_digest,
+            &inventory.primary_text(),
+            &section.arguments(&ROUTER_ARGUMENTS),
+        );
+        let budget = staged
+            .pool
+            .ok_or(LlamaError::Invalid("missing shared worker budget"))?;
+        if device.gpus.iter().zip(&budget.free_mib).any(|(gpu, need)| {
+            gpu.limit_mib
+                .is_some_and(|cap| *need > cap.saturating_add(budget.reserve_mib))
+        }) {
+            return Err(LlamaError::Invalid("shared worker exceeds a GPU budget"));
+        }
+        let host = staged
+            .split
+            .map_or_else(|| budget.checkpoint_bytes(), |split| split.host_bytes);
+        Ok((key, budget.free_mib, host))
+    }
+
     /// Stage the production router's generation under the engine lease of
     /// its parent directory. Production may have stopped for a probe that
     /// just ended, so taking the lease waits for that holder to let it go.
@@ -1552,7 +1617,7 @@ impl LlamaConfig {
             split,
             pool,
         } = inventory.add_section(self, device, &layout, primary)?;
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let primary_text = inventory.primary_text();
         let others = others
             .iter()
@@ -1600,7 +1665,7 @@ impl LlamaConfig {
         let mut entropy = [0_u8; 32];
         File::open("/dev/urandom")?.read_exact(&mut entropy)?;
         let key: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let primary_digest = primary_digest(
             worker,
             self.context_tokens,
@@ -1632,7 +1697,7 @@ impl LlamaConfig {
             .process_group(0)
             .kill_on_drop(true);
         Ok(Prepared {
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             primary_digest,
             command,
             api_key: key,
@@ -1847,8 +1912,8 @@ fn capacity_digest_for(
     ])
 }
 
-/// Everything apart from the context and output sizes that changes what the
-/// worker allocates, which keys the VRAM records.
+/// The VRAM key covers the worker allocation, including the physical
+/// size of any unified pool. Per-chat context is tracked separately.
 struct PresetKey<'a> {
     backend: &'a str,
     /// The GPUs' UUIDs joined with `,` in CUDA order, which is one UUID on
@@ -1879,7 +1944,7 @@ impl PresetKey<'_> {
             .map(|(name, length)| format!("{name} {length}"))
             .collect::<Vec<_>>()
             .join("\n");
-        vram::digest(&[
+        self.section.allocation_key(vram::digest(&[
             "quip-llama-preset-v2",
             self.backend,
             self.device.map_or("cpu", |(uuid, _)| uuid),
@@ -1889,14 +1954,14 @@ impl PresetKey<'_> {
             &self.section.arguments(self.router_arguments).join(" "),
             &placement,
             &files,
-        ])
+        ]))
     }
 }
 
 /// The worker key binds the backend, ordered devices and driver, file
 /// names and lengths, and placement. The exact preset text also commits
-/// to the total pool and output, deliberately omitted from the VRAM key.
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+/// to the total pool and output, including the per-chat prediction cap.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn primary_digest(
     worker: LinuxLayout,
     window: u32,
@@ -1916,7 +1981,7 @@ fn primary_digest(
 
 /// Derive this from the pinned catalog and reviewed GPU set. The staged
 /// worker derives its key from the files and devices it actually uses.
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn reviewed_primary_digest(
     model_id: &str,
     files: quip_models::catalog::LinuxModelFiles,
@@ -1930,7 +1995,9 @@ pub(crate) fn reviewed_primary_digest(
     let mut preset = PresetText::new(
         model_id,
         files.weights,
-        window.checked_mul(u32::from(worker.sequences()))?,
+        worker
+            .shared_pool()
+            .or_else(|| window.checked_mul(u32::from(worker.sequences())))?,
         output,
         Compute::FullOffload,
         layout,

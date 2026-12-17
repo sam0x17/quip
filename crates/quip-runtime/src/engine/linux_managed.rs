@@ -167,7 +167,7 @@ pub(super) struct LaunchedGpus {
     pub probe_receipt: Option<String>,
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub reviewed: Option<Arc<crate::capacity::elastic::pair_check::Reviewed>>,
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     recovery: Option<Box<Recovery>>,
     /// Set only on an actual launch. A candidate has no measured limits yet.
     pub limit: Option<u64>,
@@ -193,7 +193,7 @@ impl LaunchedGpus {
             probe_receipt: None,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             reviewed: None,
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             recovery: None,
             limit: None,
             snapshot: None,
@@ -206,19 +206,19 @@ impl LaunchedGpus {
         self.profile.clone_from(profile);
         self.limit = Some(limit);
         self.probe_receipt = None;
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            self.reviewed = None;
+            #[cfg(test)]
+            {
+                self.reviewed = None;
+            }
             self.recovery = None;
         }
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn retry_at(&self) -> Option<tokio::time::Instant> {
-        match self.recovery.as_deref() {
-            Some(Recovery::Single { retry_at, .. }) => *retry_at,
-            _ => None,
-        }
+        self.recovery.as_deref()?.retry_at()
     }
 
     fn check_measurement(&self, applied: Option<&AppliedCapacity>) -> RuntimeResult<()> {
@@ -236,11 +236,13 @@ impl LaunchedGpus {
 mod budgets;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod paired;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod parallel;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) mod publication;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod recovery;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use recovery::Recovery;
 mod inventory;
 use inventory::{OtherModel, Stores};
@@ -249,12 +251,12 @@ use inventory::{OtherModel, Stores};
 /// launch. Ordinary launch errors and uncertain shutdowns propagate.
 enum Startup {
     Running(Box<(ExecutionConfig, LlamaEngine)>),
-    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Restore(Box<Rejected>),
 }
 
 impl Startup {
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     fn finish(self) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
         match self {
             Self::Running(started) => Ok(*started),
@@ -264,7 +266,7 @@ impl Startup {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct Rejected {
     previous: LaunchedGpus,
     measurement: (CapacityTarget, validations::Earlier),
@@ -783,14 +785,14 @@ impl ManagedLlamaPlan {
             full,
             expected,
             only,
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             None,
             &mut launch,
         ))
         .await?
         {
             Startup::Running(engine) => Ok(*engine),
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Startup::Restore(rejected) => Box::pin(self.start_once(
                 paths,
                 false,
@@ -838,7 +840,7 @@ impl ManagedLlamaPlan {
         full: bool,
         expected: Option<&LaunchedGpus>,
         only: Option<&[String]>,
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))] retry: Option<&Rejected>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] retry: Option<&Rejected>,
         launch: impl FnOnce(LlamaConfig, Vec<LlamaConfig>, Stores, LinuxLayout) -> Started,
     ) -> RuntimeResult<Startup>
     where
@@ -850,7 +852,7 @@ impl ManagedLlamaPlan {
             ));
         }
         // Resolve even an ordinary fallback from the last complete inventory.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         crate::capacity::ReceiptGuard::before_launch(&paths.state).map_err(super::state_error)?;
         let lease = self.lease_store()?;
         let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
@@ -911,11 +913,9 @@ impl ManagedLlamaPlan {
                 ));
             }
         }
-        // Keep the ordinary snapshot for applying a probe or restoring the
-        // previous GPU selection. A pair check is a separate, revocable
-        // permission to stage more slots at the same per-request ceiling.
-        // Resolve it again at replacement, even on the same devices.
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        // Keep the ordinary per-chat capacity for fallback. Physical
+        // cache space is sized independently for this GPU inventory.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(rejected) = retry
             && resolution.as_ref() != Some(&rejected.measurement)
         {
@@ -923,28 +923,33 @@ impl ManagedLlamaPlan {
                 "the measurement changed before the ordinary retry",
             ));
         }
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-        let limits = self.launch_limits(&capacity);
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-        let check_pair = |gpus: &LaunchGpus| {
-            self.reviewed_pair.as_deref().and_then(|expected| {
-                let (target, earlier) = resolution.as_ref()?;
-                let (window, output) = limits;
-                crate::capacity::elastic::pair_check::verified_worker(
-                    &paths.state,
-                    expected,
-                    &gpus.host,
-                    gpus.reading.as_deref()?,
-                    target,
-                    earlier,
-                    (window, output),
-                )
-            })
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let config_for = |reading| {
+            self.launch_config(
+                (environment.executable(), environment.library_directory()),
+                &weights,
+                &capacity,
+                work.clone(),
+                reading,
+            )
         };
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-        let candidate = check_pair(&gpus);
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-        let recovery = candidate.as_ref().map(|_| {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let candidate = if let Some(resolved) = &resolution
+            && !self.settings.capacity.allow_partial_offload
+        {
+            self.parallel(
+                &gpus,
+                weights.tier,
+                config_for(gpus.reading.clone()),
+                resolved,
+                None,
+            )
+            .await
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let recovery = candidate.as_ref().map(|candidate| {
             let previous = expected.and_then(|d| d.recovery.as_deref());
             // Window and probe restores must bring back the pinned solo
             // layout even if the timer elapsed during the interruption.
@@ -956,18 +961,24 @@ impl ManagedLlamaPlan {
             {
                 return solo.clone();
             }
-            Recovery::choose(previous, retry.is_some(), tokio::time::Instant::now())
+            let solo = retry.is_some() || candidate.layout.sequences() == 1;
+            let recovery = Recovery::choose(previous, solo, tokio::time::Instant::now());
+            if candidate.constrained {
+                recovery.constrained()
+            } else {
+                recovery
+            }
         });
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let signal = recovery.as_ref().and_then(Recovery::signal);
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let reviewed = candidate.as_ref().filter(|_| signal.is_some());
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let worker = reviewed
             .as_ref()
             .map(|item| item.layout)
             .unwrap_or_default();
-        #[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let worker = LinuxLayout::default();
         let mut router = self.launch_config(
             (environment.executable(), environment.library_directory()),
@@ -1012,14 +1023,32 @@ impl ManagedLlamaPlan {
             stores.insert(other.id().to_owned(), other.lease.clone());
             workers.push(worker);
         }
-        let mut engine = launch(router, workers, stores, worker)
-            .await
-            .map_err(super::state_error)?;
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let result = launch(router, workers, stores, worker).await;
+        // These errors are returned after the launcher reaps the child.
+        // Never start a replacement after an uncertain shutdown or lease error.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Err(LlamaError::StartupExit | LlamaError::StartupTimeout | LlamaError::InvalidStatus) =
+            &result
+            && let Some(candidate) = reviewed
+        {
+            let mut previous =
+                devices.ok_or_else(|| super::state_error("missing GPU selection"))?;
+            previous.recovery = expected.and_then(|d| d.recovery.clone());
+            previous.probe_receipt = launched
+                .as_ref()
+                .and_then(|record| record.receipt_digest.clone());
+            return Ok(Startup::Restore(Box::new(Rejected {
+                previous,
+                measurement: resolution.expect("parallel capacity"),
+                ordinary_digest: candidate.ordinary_digest.clone(),
+            })));
+        }
+        let mut engine = result.map_err(super::state_error)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let checked = candidate.is_some()
             || retry.is_some()
             || (!full && expected.is_some_and(|snapshot| snapshot.recovery.is_some()));
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if checked {
             // An awaited launch can overlap a change of device inventory
             // or a new receipt. Read the same choice, never a pending edit.
@@ -1069,7 +1098,17 @@ impl ManagedLlamaPlan {
             }
             if let Some(review) = reviewed
                 && (!engine.matches_primary(review.layout, &review.primary_digest)
-                    || check_pair(&fresh).as_ref() != Some(review))
+                    || self
+                        .parallel(
+                            &fresh,
+                            weights.tier,
+                            config_for(fresh.reading.clone()),
+                            resolution.as_ref().expect("parallel capacity"),
+                            Some(review.layout),
+                        )
+                        .await
+                        .as_ref()
+                        != Some(review))
             {
                 // No route has been published. Reap the owned process before
                 // another launch can acquire its port, storage and model leases.
@@ -1132,12 +1171,14 @@ impl ManagedLlamaPlan {
             let mut fixed = engine.fixed_pools();
             match (worker.sequences(), fixed.next(), fixed.next()) {
                 (1, None, None) => {}
-                (2, Some(pool), None) if pool.matches(self.catalog.id, &engine.gate()) => {
-                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                (2.., Some(pool), None) if pool.matches(self.catalog.id, &engine.gate()) => {
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     if let Some(signal) = signal {
                         pool.recover_on_failure(signal.clone());
-                        let review = reviewed.expect("recovery requires an approved pair");
-                        pool.require_approval(review.approval(&paths.state));
+                        #[cfg(test)]
+                        if let Some(review) = reviewed.and_then(|c| c.review.as_ref()) {
+                            pool.require_approval(review.approval(&paths.state));
+                        }
                     }
                     inference = inference.with_fixed_pool(pool)?;
                 }
@@ -1157,9 +1198,9 @@ impl ManagedLlamaPlan {
         // A checked inventory must be accepted together. A second lock
         // acquisition for each alias would allow a probe or removal between
         // the last review and the first write. Never await while locked.
-        #[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let checked = false;
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if checked {
             let pending = Box::new(publication::Pending {
                 measurements: std::iter::once(
@@ -1168,7 +1209,8 @@ impl ManagedLlamaPlan {
                 .chain(others.iter().map(|o| (o.target.clone(), o.earlier.clone())))
                 .collect(),
                 facts: gpus.host.fingerprint_facts(),
-                review: reviewed.cloned(),
+                #[cfg(test)]
+                review: reviewed.and_then(|c| c.review.clone()),
             });
             // Check now to avoid handing off a known stale launch, but
             // defer all writes until the controller accepts this router.
@@ -1197,9 +1239,12 @@ impl ManagedLlamaPlan {
                 );
             }
         }
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(actual) = &mut devices {
-            actual.reviewed = reviewed.cloned().map(Arc::new);
+            #[cfg(test)]
+            {
+                actual.reviewed = reviewed.and_then(|c| c.review.clone()).map(Arc::new);
+            }
             actual.recovery = recovery.map(Box::new);
         }
         if let Some(actual) = &mut devices {
@@ -1480,7 +1525,7 @@ impl ManagedLlamaPlan {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl LaunchedGpus {
     // Only touch the private rollback snapshot. A new solo interval
     // starts at publication, even if restoring the router takes a while.
@@ -1497,6 +1542,13 @@ impl LaunchedGpus {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn constrain_for_test(&mut self) {
+        let recovery = self.recovery.take().unwrap();
+        self.recovery = Some(Box::new((*recovery).constrained()));
+    }
+
+    #[cfg(test)]
     pub(super) fn expire_for_test(&mut self) {
         let Some(Recovery::Single { retry_at, .. }) = self.recovery.as_deref_mut() else {
             panic!("solo cooldown")

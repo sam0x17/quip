@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- On managed Linux GPUs, chats can share a model and reserve different
+  context windows. Use **GPU Allocation** in `/model` to adjust each
+  card's VRAM limit and preview how many 256K and 128K chats fit.
+
 - Shell commands can wait for completion or use a timeout longer than
   two minutes. When an edit cannot find the exact text, Quip asks the
   model to read the file and retry. Quip can also recover a saved chat

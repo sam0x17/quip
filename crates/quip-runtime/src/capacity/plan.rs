@@ -35,6 +35,7 @@ pub use instances::{
     QWEN4_MAC_INSTANCE_ESTIMATE, instance_context, mac_budget, plan_linux_instances,
     plan_linux_instances_for, plan_mac_instances,
 };
+pub(crate) use linux::fit_shared;
 pub use linux::{LinuxLayout, Q8Estimate, SplitEstimate};
 pub use memory::{
     MemoryModeCost, QWEN4_SSD_PLE_ESTIMATE, SSD_PLE_SLOWDOWN_PERCENT, memory_mode_costs,

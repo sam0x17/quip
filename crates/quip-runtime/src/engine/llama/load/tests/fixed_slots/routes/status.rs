@@ -352,13 +352,19 @@ async fn recovery_needs_a_fresh_short_reading_on_an_idle_pair() {
         let next = route(&routes).await;
         let admission = next.gate.as_ref().unwrap();
         let lease = admission.acquire().unwrap();
-        if busy {
+        let sibling = if busy {
+            let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+            let mut grant = worker.ledger().acquire(request()).await.unwrap();
+            grant.dispatched();
             harness.fake.with(|s| {
                 s.processing = 1;
-                s.slots[0]["is_processing"] = json!(true);
-                s.slots[0]["id_task"] = json!(44);
+                s.slots[grant.slot()]["is_processing"] = json!(true);
+                s.slots[grant.slot()]["id_task"] = json!(44);
             });
-        }
+            Some(grant)
+        } else {
+            None
+        };
         let mut wait = admission.check_dispatch();
         for tick in 1..LOW_RESERVE_READINGS {
             tokio::select! {
@@ -367,30 +373,72 @@ async fn recovery_needs_a_fresh_short_reading_on_an_idle_pair() {
             }
             harness.clock.advance(timing().gpu_poll);
         }
-        assert!(
-            timeout(Duration::from_secs(5), wait)
-                .await
-                .unwrap()
-                .is_err()
-        );
-        assert_eq!(
-            reads.load(Ordering::Relaxed),
-            usize::from(LOW_RESERVE_READINGS) + usize::from(!busy)
-        );
+        timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reads.load(Ordering::Relaxed) > usize::from(LOW_RESERVE_READINGS));
         assert!(!failed.load(Ordering::Acquire));
         assert!(admission.reassign_before_send().is_none());
-        drop((lease, next));
         harness.fake.with(|s| {
             s.processing = 0;
             s.slots = idle();
         });
-        let fresh = route(&routes).await;
-        let _held = admit(&fresh).await;
-        pool(&fresh).begin(128, 64).unwrap();
-        fresh.provider.complete(chat(C)).await.unwrap();
-        pool(&fresh).end(None);
+        if let Some(mut grant) = sibling {
+            grant.stream_ended(None);
+        }
+        pool(&next).begin(128, 64).unwrap();
+        next.provider.complete(chat(C)).await.unwrap();
+        pool(&next).end(None);
+        drop(lease);
         assert_eq!(harness.fake.with(|s| s.chat_markers.clone()), ["222222222"]);
         assert_eq!(harness.fake.load_requests(), 1);
         assert_eq!(harness.fake.unload_requests(), 0);
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn an_oversized_cold_pool_can_redirect_before_loading_but_never_around_foreign_work() {
+    let mut harness = staged().await;
+    let pool = harness.gate.loader.pool.as_mut().unwrap();
+    pool.free_mib[1] = 23_000;
+    let gpu = &mut harness.gate.loader.offload.as_mut().unwrap().gpu;
+    let read = gpu.clone();
+    let competing = Arc::new(AtomicBool::new(true));
+    let foreign = competing.clone();
+    *gpu = Arc::new(move |pid| {
+        let mut state = read(pid)?;
+        state.devices[1].free_mib = 21_500;
+        if foreign.load(Ordering::Acquire) {
+            state.devices[0].foreign = python(120);
+        }
+        Ok(state)
+    });
+    let (gate, _, failed) = revocable(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let next = route(&routes).await;
+    let admission = next.gate.as_ref().unwrap();
+    let _lease = admission.acquire().unwrap();
+    let mut wait = admission.check_dispatch();
+    for tick in 1..2 * LOW_RESERVE_READINGS {
+        tokio::select! {
+            result = &mut wait => panic!("premature admission: {result:?}"),
+            () = harness.clock.slept(usize::from(tick)) => {}
+        }
+        assert!(!failed.load(Ordering::Acquire));
+        if tick == LOW_RESERVE_READINGS {
+            competing.store(false, Ordering::Release);
+        }
+        harness.clock.advance(timing().gpu_poll);
+    }
+    let error = timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("smaller allocation"), "{error}");
+    assert!(failed.load(Ordering::Acquire));
+    assert!(admission.reassign_before_send().is_some());
+    assert_eq!(harness.fake.load_requests(), 0);
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
 }

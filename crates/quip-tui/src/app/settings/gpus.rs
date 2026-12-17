@@ -1,6 +1,6 @@
 //! GPU limits stay in the settings draft until the user saves it.
 
-use super::{ListPage, Modal, Mode, checkbox};
+use super::{Effect, ListPage, Modal, Mode, checkbox};
 use crate::settings::{
     GpuAvailability, GpuCapacity, GpuDraft, GpuFuture, GpuInventoryView, GpuRow,
 };
@@ -230,7 +230,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn page(&self) -> ListPage {
+    pub(super) fn page(&self, allocation: bool) -> ListPage {
         let mut page = ListPage {
             title: TITLE.into(),
             context: Vec::new(),
@@ -239,9 +239,12 @@ impl Panel {
         };
         match &self.inventory {
             Inventory::Reading(_) => page.context.push("Reading GPUs…".into()),
-            Inventory::Failed(error) => page.context.push(format!(
-                "Could not read GPUs ({error}). Reopen /settings to retry."
-            )),
+            Inventory::Failed(error) => {
+                let command = if allocation { "/model" } else { "/settings" };
+                page.context.push(format!(
+                    "Could not read GPUs ({error}). Reopen {command} to retry."
+                ));
+            }
             Inventory::Ready(view) => {
                 page.context.push(
                     "Set each card’s VRAM limit. 0% disables it. Changes apply when idle.".into(),
@@ -285,7 +288,7 @@ impl Panel {
                     checkbox(&text, on)
                 }));
                 page.note = self.estimate.as_ref().map(|estimate| {
-                    if self.edited {
+                    if self.edited && !allocation {
                         format!("{} {}", self.save_note(&view.rows), estimate.note)
                     } else {
                         estimate.note.clone()
@@ -293,7 +296,12 @@ impl Panel {
                 });
             }
         }
-        page.options.push("Back to settings".into());
+        let last = match (allocation, self.edited) {
+            (false, _) => "Back to settings",
+            (true, false) => "Back to model",
+            (true, true) => "Save GPU allocation",
+        };
+        page.options.push(last.into());
         page
     }
 
@@ -325,6 +333,25 @@ impl Panel {
 }
 
 impl Modal {
+    pub(in crate::app) fn open_allocation(&mut self) -> bool {
+        if self.gpus.is_none() {
+            return false;
+        }
+        self.allocation = true;
+        self.open_gpus();
+        true
+    }
+
+    pub(super) fn apply_allocation(&mut self) -> Effect {
+        let panel = self.gpu_panel();
+        if !panel.edited || self.original.gpus.as_ref() == Some(&panel.choice) {
+            return Effect::Close;
+        }
+        self.draft.gpus = Some(panel.choice.clone());
+        self.save();
+        Effect::Stay
+    }
+
     pub(super) fn gpu_panel(&self) -> &Panel {
         self.gpus.as_ref().expect("GPU page needs a managed engine")
     }

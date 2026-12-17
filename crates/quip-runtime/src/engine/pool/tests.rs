@@ -1087,19 +1087,19 @@ async fn a_checked_pair_recovers_the_spare_slot_only_after_a_clean_request() {
     let mut waiting = Box::pin(pair.acquire(request(262_144)));
     assert!(poll(&mut waiting).is_pending());
     let stale = Instant::now();
-    pair.checked_pair(stale + Duration::from_secs(600));
+    pair.checked_slots(stale + Duration::from_secs(600), 0);
     // A pre-existing sibling's successful finish cannot clear pressure.
     assert!(poll(&mut waiting).is_pending());
     solo.dispatched();
     assert!(!solo.stream_ended(Some(ErrorKind::Backend)));
-    pair.checked_pair(stale + Duration::from_secs(600));
+    pair.checked_slots(stale + Duration::from_secs(600), 0);
     assert!(poll(&mut waiting).is_pending());
     solo.dispatched();
     assert!(!solo.stream_ended(None));
-    pair.checked_pair(stale);
-    pair.checked_pair(Instant::now() + Duration::from_secs(5));
+    pair.checked_slots(stale, 0);
+    pair.checked_slots(Instant::now() + Duration::from_secs(5), 0);
     assert!(poll(&mut waiting).is_pending());
-    pair.checked_pair(Instant::now() + Duration::from_secs(16));
+    pair.checked_slots(Instant::now() + Duration::from_secs(16), 0);
     let mut fresh = granted(&mut waiting);
     assert_ne!(fresh.slot(), solo.slot());
     assert_eq!(pair.pool_status().max_requests, None);
@@ -1115,10 +1115,10 @@ async fn a_checked_pair_recovers_the_spare_slot_only_after_a_clean_request() {
     let mut next = pair.acquire(request(262_144)).await.unwrap();
     next.dispatched();
     next.stream_ended(None);
-    pair.checked_pair(Instant::now() + Duration::from_secs(16));
+    pair.checked_slots(Instant::now() + Duration::from_secs(16), 0);
     assert_eq!(pair.pool_status().max_requests, Some(1));
     pair.close();
-    pair.checked_pair(Instant::now() + Duration::from_secs(600));
+    pair.checked_slots(Instant::now() + Duration::from_secs(600), 0);
     assert_eq!(pair.admission_status().1.max_requests, Some(1));
     assert!(!pair.admission_status().0);
 }
@@ -1141,7 +1141,7 @@ async fn a_solo_memory_refusal_restarts_pair_recovery_without_claiming_overlap()
         b.stream_ended(None);
         drop((a, b));
         let mut solo = pair.acquire(request(262_144)).await.unwrap();
-        pair.lock().pair_pressure.as_mut().unwrap().after = Instant::now();
+        pair.lock().slot_pressure.as_mut().unwrap().after = Instant::now();
         if counting {
             solo.begin_count();
             assert!(!solo.end_count(true));
@@ -1155,9 +1155,9 @@ async fn a_solo_memory_refusal_restarts_pair_recovery_without_claiming_overlap()
         next.stream_ended(None);
         let mut waiting = Box::pin(pair.acquire(request(262_144)));
         assert!(poll(&mut waiting).is_pending());
-        pair.checked_pair(Instant::now());
+        pair.checked_slots(Instant::now(), 0);
         assert!(poll(&mut waiting).is_pending());
-        pair.checked_pair(Instant::now() + Duration::from_secs(31));
+        pair.checked_slots(Instant::now() + Duration::from_secs(31), 0);
         drop(granted(&mut waiting));
     }
 }
@@ -1217,4 +1217,152 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
     }
     assert_eq!(ledger.activity().in_flight, 1);
     drop(granted(&mut next));
+}
+
+#[tokio::test]
+async fn shared_admission_keeps_the_margin_and_the_exact_window_on_retry() {
+    let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
+    let usable = 528_384 - 2_048;
+    assert_eq!(ledger.lock().plan.window(0), Some(usable));
+    let mut original = request(131_072);
+    let mut held = ledger.acquire(original).await.unwrap();
+    let sibling = ledger
+        .acquire(request(usable - original.tokens))
+        .await
+        .unwrap();
+    let mut surplus = Box::pin(ledger.acquire(request(1)));
+    assert!(poll(&mut surplus).is_pending());
+    drop(held.prepare_fixed(130_048, 1024).unwrap());
+    assert!(held.prepare_fixed(130_049, 1024).is_err());
+    let position = held.position();
+    original.exclusive = true;
+    assert!(position.matches(&ledger, original));
+    assert!(!position.matches(
+        &ledger,
+        Request {
+            tokens: 262_144,
+            ..original
+        }
+    ));
+    drop(held);
+    let other = granted(&mut surplus);
+    let mut retry = Box::pin(ledger.acquire_at(original, Some(position), None));
+    assert!(poll(&mut retry).is_pending());
+    let mut later = Box::pin(ledger.acquire(request(1)));
+    assert!(poll(&mut later).is_pending());
+    drop((sibling, other));
+    let mut alone = granted(&mut retry);
+    assert!(poll(&mut later).is_pending());
+    assert!(alone.prepare_fixed(original.tokens, 1).is_err());
+    drop(alone);
+    drop(granted(&mut later));
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn shared_pressure_reduces_new_grants_and_recovers_one_slot_per_clean_check() {
+    let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
+    let mut a = ledger.acquire(request(262_144)).await.unwrap();
+    let mut b = ledger.acquire(request(262_144)).await.unwrap();
+    a.dispatched();
+    b.dispatched();
+    assert!(a.stream_ended(Some(ErrorKind::MemoryAdmission)));
+    assert_eq!(ledger.pool_status().max_requests, Some(1));
+    assert!(b.stream_ended(None));
+    drop((a, b));
+    let mut now = Instant::now() + Duration::from_secs(60);
+    for expected in [Some(2), Some(3), None] {
+        // Neither a prior sibling's completion nor the preceding level's
+        // successful request can recover another slot.
+        let before = ledger.pool_status().max_requests;
+        ledger.checked_slots(now, 0);
+        assert_eq!(ledger.pool_status().max_requests, before);
+        let mut clean = ledger.acquire(request(131_072)).await.unwrap();
+        clean.dispatched();
+        assert!(!clean.stream_ended(None));
+        drop(clean);
+        ledger.checked_slots(now, 0);
+        assert_eq!(ledger.pool_status().max_requests, expected);
+        now += Duration::from_secs(60);
+    }
+}
+
+#[tokio::test]
+async fn shared_cancellation_drains_sent_work_until_confirmed_exit() {
+    let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
+    let mut sent = ledger.acquire(request(262_144)).await.unwrap();
+    let sibling = ledger.acquire(request(262_144)).await.unwrap();
+    sent.dispatched();
+    let mut waiting = Box::pin(ledger.acquire(request(131_072)));
+    assert!(poll(&mut waiting).is_pending());
+    let retiring = AtomicBool::new(false);
+    assert!(sent.release_fixed(&retiring));
+    assert!(retiring.load(Ordering::Acquire));
+    assert!(matches!(
+        poll(&mut waiting),
+        Poll::Ready(Err(Refusal::Draining))
+    ));
+    assert_eq!(ledger.activity().draining, 1);
+    drop(sibling);
+    assert!(!ledger.activity().drained());
+    ledger.confirm_idle(ledger.drains()[0]);
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn five_ready_chats_rotate_through_one_window_without_holding_it_between_calls() {
+    let window = 262_144;
+    let ledger = Ledger::new(Plan::shared_llama(2, 2, 266_240).unwrap()).unwrap();
+    let chats = std::array::from_fn::<_, 5, _>(|_| request(window));
+    let mut queue = std::collections::VecDeque::new();
+    let mut active = ledger.acquire(chats[0]).await.unwrap();
+    for chat in &chats[1..] {
+        let mut wait = Box::pin(ledger.acquire(*chat));
+        assert!(poll(&mut wait).is_pending());
+        queue.push_back(wait);
+    }
+    for turn in 0..10 {
+        assert_eq!(active.order.request.session, chats[turn % 5].session);
+        assert_eq!(ledger.activity().in_flight, 1);
+        if turn < 5 {
+            let mut again = Box::pin(ledger.acquire(chats[turn]));
+            assert!(poll(&mut again).is_pending());
+            queue.push_back(again);
+        }
+        drop(active);
+        let Some(mut next) = queue.pop_front() else {
+            assert_eq!(turn, 9);
+            break;
+        };
+        active = granted(&mut next);
+        assert!(queue.iter_mut().all(|wait| poll(wait).is_pending()));
+    }
+    assert!(ledger.activity().drained());
+}
+
+#[tokio::test]
+async fn checked_streams_allow_a_busy_shared_pool_to_recover() {
+    let ledger = Ledger::new(Plan::shared_llama(2, 4, 528_384).unwrap()).unwrap();
+    let mut failed = ledger.acquire(request(131_072)).await.unwrap();
+    let mut active = ledger.acquire(request(131_072)).await.unwrap();
+    let mut old = ledger.acquire(request(131_072)).await.unwrap();
+    failed.dispatched();
+    active.dispatched();
+    old.dispatched();
+    assert!(failed.stream_ended(Some(ErrorKind::MemoryAdmission)));
+    assert_eq!(ledger.pool_status().max_requests, Some(2));
+    drop(failed);
+    old.stream_ended(None);
+    drop(old);
+    let mut clean = ledger.acquire(request(131_072)).await.unwrap();
+    clean.dispatched();
+    clean.stream_ended(None);
+    drop(clean);
+    let now = Instant::now() + Duration::from_secs(60);
+    let known = 1 << active.slot();
+    ledger.checked_slots(now, known | 1 << 15);
+    assert_eq!(ledger.pool_status().max_requests, Some(2));
+    ledger.checked_slots(now, known);
+    assert_eq!(ledger.pool_status().max_requests, Some(3));
+    active.stream_ended(None);
 }

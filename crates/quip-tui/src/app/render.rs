@@ -77,6 +77,7 @@ pub(super) struct TranscriptView {
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+    pub model_tab: Option<(u16, std::ops::Range<usize>)>,
     /// The document rows that hold the transcript.
     pub transcript: std::ops::Range<usize>,
     /// The document rows of the loaded-resources listing below the startup
@@ -382,6 +383,7 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        self.view.model_tab = None;
         self.view.composer = None;
         self.view.composer_dock = None;
         self.agent_panel.clear_hits();
@@ -591,12 +593,13 @@ impl App {
                     .map(|line| clip_line(line, usize::from(width))),
             );
             dock.push(rule(width, border));
+            self.locate_allocation_tab(width, height, dock.len());
             dock.extend(self.footer(width));
             return Surface {
                 document,
                 prompts,
                 dock,
-                cursor: Some((cursor.0, cursor.1.saturating_add(2))),
+                cursor: (!self.allocation_open()).then_some((cursor.0, cursor.1.saturating_add(2))),
             };
         }
         if let Some(modal) = &mut self.settings {
@@ -613,6 +616,9 @@ impl App {
             dock.push(rule(width, border));
             // Two footer rows follow the dock; two rows precede the modal body.
             modal.body_origin = i64::from(height) - dock.len() as i64;
+            if modal.allocation && !modal.pending() {
+                self.locate_allocation_tab(width, height, dock.len());
+            }
             dock.extend(self.footer(width));
             return Surface {
                 document,

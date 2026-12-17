@@ -1398,11 +1398,22 @@ impl ManagedInference {
         self.route_window(session, model_id, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn route_window(
         &self,
         session: SessionId,
         model_id: &str,
         exclusive: bool,
+    ) -> Option<ManagedRoute> {
+        self.route_context(session, model_id, exclusive, None)
+    }
+
+    pub(crate) fn route_context(
+        &self,
+        session: SessionId,
+        model_id: &str,
+        exclusive: bool,
+        requested: Option<u64>,
     ) -> Option<ManagedRoute> {
         if self.slots.is_empty() {
             return None;
@@ -1427,6 +1438,7 @@ impl ManagedInference {
                 self.residency.clone(),
                 session,
                 slot.model_id.clone(),
+                requested,
             );
             return Some(ManagedRoute {
                 provider,

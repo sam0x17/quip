@@ -50,6 +50,8 @@ const QUEUE_BUSY: &str = "Client queue is busy; try again shortly.";
 /// What the terminal reads itself on `/reload`, off the UI thread: the
 /// keybinding file, the saved settings and the theme files.
 pub(crate) struct ClientLoad {
+    /// Whether the newly loaded engine supports a local GPU settings draft.
+    gpu_settings: Option<bool>,
     /// The saved appearance with its theme setting, or `None` when the
     /// settings could not be read, which keeps the current one.
     pub(crate) appearance: Option<Appearance>,
@@ -95,6 +97,9 @@ impl ClientLoad {
     /// read, and the presentation files `loaded` with them.
     pub(crate) fn new(settings: Option<Snapshot>, loaded: presentation::Loaded) -> Self {
         Self {
+            gpu_settings: settings
+                .as_ref()
+                .map(|settings| settings.draft.gpus.is_some()),
             ui: settings.as_ref().map(|settings| settings.preferences.ui),
             appearance: settings.map(|settings| settings.draft.appearance),
             resources: presentation_resources(&loaded),
@@ -410,6 +415,9 @@ impl App {
         }
         if let Some(client) = client {
             let client = *client;
+            if let Some(enabled) = client.gpu_settings {
+                self.gpu_settings = enabled;
+            }
             if let Some(appearance) = &client.appearance
                 && self.saved_hide_thinking != Some(appearance.hide_thinking)
             {

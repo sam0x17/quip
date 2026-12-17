@@ -1,4 +1,4 @@
-//! Verify a staged fixed pool against the owned, already-loaded worker.
+//! Verify a staged sequence pool against the owned, already-loaded worker.
 //! No discovery, load, worker replacement or fallback on this path.
 
 mod admission;
@@ -22,7 +22,16 @@ pub(super) struct Identity {
     pub worker: Worker,
     pub count: usize,
     pub window: u64,
+    pub shared_pool: Option<u64>,
     pub devices: usize,
+}
+
+impl Identity {
+    /// A unified worker reports its entire KV pool, including slack, for
+    /// each sequence. Admission enforces the smaller per-chat ceiling.
+    fn backend_window(self) -> u64 {
+        self.shared_pool.unwrap_or(self.window)
+    }
 }
 
 struct Binding {
@@ -265,14 +274,17 @@ impl Bindings {
         if active != 0 {
             return Err(LlamaError::Busy);
         }
-        let pool = identity.window * identity.count as u64;
-        let ledger = Ledger::new(Plan::Llama {
-            devices: vec![pool; identity.devices],
-            sequences: identity.count,
-            layout: Layout::Fixed,
-            host_cache: false,
-        })
-        .map_err(|_| LlamaError::InvalidStatus)?;
+        let plan = match identity.shared_pool {
+            Some(pool) => Plan::shared_llama(identity.devices, identity.count, pool)
+                .map_err(|_| LlamaError::InvalidStatus)?,
+            None => Plan::Llama {
+                devices: vec![identity.window * identity.count as u64; identity.devices],
+                sequences: identity.count,
+                layout: Layout::Fixed,
+                host_cache: false,
+            },
+        };
+        let ledger = Ledger::new(plan).map_err(|_| LlamaError::InvalidStatus)?;
         let binding = Arc::new(Binding { identity, ledger });
         *current = Some(binding.clone());
         Ok(binding)
@@ -315,7 +327,7 @@ impl FixedPool {
         self.0.loader.router.model_id == alias && Arc::ptr_eq(&staged, gate)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(in crate::engine) fn recover_on_failure(&self, failed: Arc<AtomicBool>) {
         self.0
             .slots
@@ -448,6 +460,9 @@ impl FixedSlots {
         request: Request,
         position: Option<Position>,
     ) -> Result<Reservation, LlamaError> {
+        if request.tokens > self.binding.identity.window {
+            return Err(LlamaError::Invalid("request exceeds the chat window"));
+        }
         let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
         let grant = self
             .binding
@@ -457,7 +472,7 @@ impl FixedSlots {
             .map_err(|error| match error {
                 Refusal::Draining => LlamaError::Busy,
                 Refusal::ContextOverflow => {
-                    LlamaError::Invalid("request exceeds the fixed slot window")
+                    LlamaError::Invalid("request exceeds the llama.cpp slot window")
                 }
                 Refusal::InvalidPlan | Refusal::UnknownCopy => LlamaError::InvalidStatus,
             })?;
@@ -487,8 +502,10 @@ impl FixedSlots {
         {
             return Err(LlamaError::Busy);
         }
-        if active == 0 && self.binding.identity.count == 2 {
-            self.binding.ledger.checked_pair(started.into_std());
+        if self.binding.identity.count >= 2 {
+            self.binding
+                .ledger
+                .checked_slots(started.into_std(), active);
         }
         Ok(())
     }
@@ -602,7 +619,7 @@ fn check_properties(bytes: &[u8], model: &str, identity: Identity) -> Result<(),
         || !p.endpoint_slots
         || p.is_sleeping
         || p.total_slots != identity.count
-        || p.default_generation_settings.n_ctx != identity.window
+        || p.default_generation_settings.n_ctx != identity.backend_window()
     {
         return Err(LlamaError::InvalidStatus);
     }
@@ -633,7 +650,7 @@ fn active_slots(bytes: &[u8], identity: Identity) -> Result<SlotStatus, LlamaErr
     for (id, row) in rows.into_iter().enumerate() {
         // The pinned server emits slots in index order. An idle slot
         // may omit the task entirely or retain its previous task ID.
-        if row.id != id || row.n_ctx != identity.window {
+        if row.id != id || row.n_ctx != identity.backend_window() {
             return Err(LlamaError::InvalidStatus);
         }
         if row.is_processing {
@@ -646,7 +663,7 @@ fn active_slots(bytes: &[u8], identity: Identity) -> Result<SlotStatus, LlamaErr
         // eviction. Active slots have no stable prefix measurement.
         prefixes.push(
             row.n_prompt_tokens
-                .filter(|&n| !row.is_processing && n <= identity.window),
+                .filter(|&n| !row.is_processing && n <= identity.backend_window()),
         );
     }
     Ok(SlotStatus { active, prefixes })

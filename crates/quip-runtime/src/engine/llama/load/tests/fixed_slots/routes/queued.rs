@@ -319,3 +319,124 @@ async fn a_confirmed_empty_prefix_changes_the_next_slot_choice() {
     drop((lease, third));
     assert!(routes.is_idle());
 }
+
+#[tokio::test]
+async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
+    use crate::capacity::plan::LinuxLayout;
+    use crate::engine::llama::{
+        staging::{Inventory, Section},
+        tests::{fixture, two_gpus, unreadable_gpu},
+    };
+
+    const LARGE: u32 = 262_144;
+    const SMALL: u32 = 131_072;
+    const TOTAL: u32 = 2 * LARGE + 4096;
+    let root = private_temp();
+    let mut model = fixture(root.path());
+    model.context_tokens = LARGE;
+    let devices = two_gpus(unreadable_gpu());
+    let layout = LinuxLayout::shared(4, KvCache::F16, TOTAL).unwrap();
+    let prepared = Inventory::default()
+        .add_section(
+            &model,
+            Some(&devices),
+            &model.validated_layout(Some(&devices)).unwrap(),
+            Section::for_model(layout, true),
+        )
+        .unwrap();
+    let mut harness = Harness::split(LARGE).await;
+    harness.gate.loader.offload.as_mut().unwrap().split = prepared.split;
+    let mut memory = split_memory(&[20, 22], u64::from(TOTAL), 1);
+    for (i, bytes) in prepared
+        .pool
+        .as_ref()
+        .unwrap()
+        .context_bytes
+        .iter()
+        .enumerate()
+    {
+        memory["devices"][i]["context"] = json!(bytes);
+    }
+    harness.gate.loader = harness.gate.loader.with_pool(prepared.pool);
+    harness.fake.with(|state| {
+        state.memory = Some(memory);
+        state.properties = properties_for(TOTAL);
+        state.properties["total_slots"] = json!(4);
+        state.slots = Value::Array(
+            (0..4)
+                .map(|id| json!({"id":id, "is_processing":false, "n_ctx":TOTAL}))
+                .collect(),
+        );
+    });
+    timeout(Duration::from_secs(5), harness.dispatch())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+    assert!(
+        worker
+            .reserve(Request {
+                tokens: u64::from(LARGE) + 1,
+                ..request()
+            })
+            .await
+            .is_err()
+    );
+    let window = async |window: u32| {
+        let session = SessionId::new();
+        let route = routes
+            .route_model(session, None, false, MODEL, Some(u64::from(window)))
+            .await
+            .unwrap();
+        assert_eq!(route.context_tokens, Some(u64::from(window)));
+        pool(&route).prepare(session, false);
+        route
+    };
+    for batch in [&[LARGE, LARGE][..], &[SMALL; 4], &[LARGE, SMALL, SMALL]] {
+        let mut held = Vec::new();
+        for &tokens in batch {
+            let chat = window(tokens).await;
+            let lease = timeout(Duration::from_secs(5), admit(&chat)).await.unwrap();
+            let limit = u64::from(tokens);
+            assert_eq!(
+                pool(&chat).begin(limit, 1).unwrap_err().kind,
+                ErrorKind::ContextOverflow
+            );
+            pool(&chat).begin(limit - 64, 64).unwrap();
+            held.push((chat, lease));
+        }
+        assert_eq!(worker.ledger().activity().in_flight, batch.len());
+        let surplus = window(SMALL).await;
+        for cancel in [true, false] {
+            let mut next = Box::pin(admit(&surplus));
+            tokio::select! {
+                _ = &mut next => panic!("the pool is fully reserved"),
+                () = eventually("surplus queued", || worker.ledger().activity().queued == 1) => {}
+            }
+            if cancel {
+                drop(next);
+                assert_eq!(worker.ledger().activity().queued, 0);
+            } else {
+                // The prepared request never crossed its send marker.
+                drop(held.pop().unwrap());
+                drop(timeout(Duration::from_secs(5), next).await.unwrap());
+            }
+        }
+        drop((held, surplus));
+        assert!(worker.ledger().activity().drained());
+        assert!(routes.is_idle());
+    }
+    harness
+        .fake
+        .with(|state| state.slots[1]["n_ctx"] = json!(LARGE));
+    assert!(worker.active().await.is_err());
+    harness.fake.with(|state| {
+        state.slots[1]["n_ctx"] = json!(TOTAL);
+        state.properties["default_generation_settings"]["n_ctx"] = json!(LARGE);
+    });
+    assert!(worker.active().await.is_err());
+    assert_eq!(harness.fake.load_requests(), 1);
+}

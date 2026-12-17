@@ -199,7 +199,13 @@ impl Fixture {
                     let _permit = gate.acquire().await.unwrap();
                     if fails {
                         launch_failing_router(config, runtime).await
-                    } else if !others.is_empty() {
+                    } else if !others.is_empty()
+                        || config
+                            .gpu_reading
+                            .as_ref()
+                            .is_some_and(|reading| reading.selection.launched().len() > 1)
+                    {
+                        // Keep the selected split and its GPU identity on the fixture router.
                         launch_fixture_inventory(config, others, stores, runtime).await
                     } else {
                         launch_fixture_router(config, runtime).await

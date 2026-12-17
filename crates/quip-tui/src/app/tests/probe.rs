@@ -1805,3 +1805,41 @@ fn a_probe_retry_keeps_the_current_prompt_and_the_previous_limit_distinct() {
         }
     }
 }
+
+#[test]
+fn remote_model_allocation_shows_only_the_connected_hosts_capacity() {
+    let mut app = attached();
+    let mut paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+    paths.remote = true;
+    app.paths = Some(paths);
+    let mut state = model_state(&app);
+    state.preferences.scoped_models = vec!["qwen-abliterated".into()];
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    capacity(&mut app, status(None));
+    app.command("/model", &actions);
+    assert!(!panel_text(&app, 90).contains("GPU Allocation"));
+    let mut current = status(None);
+    current.backend = EngineBackend::LlamaCpp;
+    current.current.as_mut().unwrap().gpus = vec!["GPU 1".into(), "GPU 0".into()];
+    capacity(&mut app, current);
+    assert!(panel_text(&app, 90).contains("shift+tab to show all"));
+    app.key(key(KeyCode::BackTab, KeyModifiers::SHIFT), &actions);
+    assert!(panel_text(&app, 90).contains("qwen-standard"));
+    press(&mut app, &actions, KeyCode::Tab);
+    let text = drawn_screen(&mut app, 90, 35);
+    for expected in [
+        "[GPU Allocation]",
+        "GPU 1, GPU 0",
+        "262,144 tokens",
+        "read-only",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    press(&mut app, &actions, KeyCode::Left);
+    app.key(key(KeyCode::Char('s'), KeyModifiers::CONTROL), &actions);
+    assert!(app.settings.is_none());
+    press(&mut app, &actions, KeyCode::Esc);
+    assert!(panel_text(&app, 90).contains("[Select Model]"));
+    assert!(sent(&mut messages).is_empty());
+}

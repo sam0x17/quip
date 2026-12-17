@@ -23,6 +23,7 @@ struct Route {
     residency: Arc<Residency>,
     session: SessionId,
     model: String,
+    tokens: u64,
     request: Mutex<(SessionId, bool, Option<Position>)>,
     state: Arc<Mutex<State>>,
 }
@@ -103,10 +104,12 @@ impl FixedPool {
         residency: Arc<Residency>,
         session: SessionId,
         model: String,
+        requested: Option<u64>,
     ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
-        self.assigned_route(provider, residency, session, model, None)
+        self.bind_route(provider, residency, session, model, requested, None)
     }
 
+    #[cfg(test)]
     pub(super) fn assigned_route(
         &self,
         provider: OpenAiProvider,
@@ -115,12 +118,33 @@ impl FixedPool {
         model: String,
         assigned: Option<Reservation>,
     ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
+        self.bind_route(provider, residency, session, model, None, assigned)
+    }
+
+    fn bind_route(
+        &self,
+        provider: OpenAiProvider,
+        residency: Arc<Residency>,
+        session: SessionId,
+        model: String,
+        requested: Option<u64>,
+        assigned: Option<Reservation>,
+    ) -> (OpenAiProvider, Arc<dyn InferenceGate>) {
+        // A fixed partition is never available to a sibling. A shared
+        // worker reserves the chat's own ceiling across all its streams.
+        let limit = u64::from(self.0.loader.context_tokens);
+        let tokens = if self.0.loader.shared_pool().is_some() {
+            requested.unwrap_or(limit).min(limit)
+        } else {
+            limit
+        };
         let gate = Arc::new(Route {
             worker: self.clone(),
             assigned: assigned.map(|grant| Mutex::new(Some(grant))),
             residency,
             session,
             model,
+            tokens,
             request: Mutex::new((session, false, None)),
             state: Arc::default(),
         });
@@ -281,7 +305,7 @@ impl Route {
             root,
             session: self.session,
             copy: 0,
-            tokens: worker.binding.identity.window,
+            tokens: self.tokens,
             exclusive,
         };
         let reservation = if let Some(assigned) = &self.assigned {

@@ -339,3 +339,111 @@ async fn the_saved_choice_and_actual_engine_have_separate_status() {
     refresh(&mut modal).await;
     assert!(option(&modal, MainRow::Gpus).contains("switch failed"));
 }
+
+#[tokio::test]
+async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits() {
+    use crate::app::tests::{attached, chat_model_update, drawn_screen, model_state};
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use tokio::sync::mpsc;
+
+    for save in [false, true] {
+        let (mut host, _) = measured_modal();
+        host.overview.backend.mode = BackendMode::ManagedLlamaCpp;
+        host.initial.gpus = Some(GpuDraft::All);
+        let session = host.session.clone();
+        let mut inventory = view(false);
+        inventory.capacity = Box::new(|draft, _| GpuCapacity {
+            note: match draft {
+                GpuDraft::All => "Estimated fit: 2 × 256K + 1 × 128K.",
+                _ => "Estimated fit: 1 × 256K + 1 × 128K.",
+            }
+            .into(),
+        });
+        *session.inventory.lock().unwrap() = Some(Box::pin(async move { Ok(inventory) }));
+        let mut app = attached();
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        app.apply_startup_settings(host.open(&paths));
+        app.paths = Some(paths);
+        app.settings_source = Some(Arc::new(host));
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(16);
+        app.command("/model", &actions);
+        app.paste_model_search("standard");
+        let draw = |app: &mut crate::app::App| drawn_screen(app, 105, 38);
+        let click = |app: &mut crate::app::App, text: &str, offset: u16| {
+            let frame = draw(app);
+            let (x, y) = frame
+                .lines()
+                .enumerate()
+                .find_map(|(y, row)| {
+                    let (prefix, _) = row.split_once(text)?;
+                    Some((prefix.width() as u16, y as u16))
+                })
+                .unwrap_or_else(|| panic!("Missing {text} in {frame}"));
+            assert!(app.mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x + offset,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &actions
+            ));
+        };
+        assert!(draw(&mut app).contains("[Select Model]"));
+        click(&mut app, "GPU Allocation", 0);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while app.settings.as_ref().unwrap().gpu_panel().reading() {
+                tokio::task::yield_now().await;
+                app.poll_settings(&actions);
+            }
+        })
+        .await
+        .unwrap();
+        let screen = draw(&mut app);
+        assert!(screen.contains("[GPU Allocation]"), "{screen}");
+        assert!(
+            screen.contains("Capacity preview for qwen4-abliterated"),
+            "{screen}"
+        );
+        assert!(screen.contains("2 × 256K + 1 × 128K"), "{screen}");
+        let mut expected = app.settings.as_ref().unwrap().original.clone();
+        click(&mut app, "GPU 1  ━", "GPU 1  ".len() as u16 + 10);
+        app.key(key(KeyCode::Left), &actions);
+        assert!(draw(&mut app).contains("45%"));
+        click(&mut app, "Select Model", 0);
+        assert!(draw(&mut app).contains("> standard"));
+        assert!(session.saved.lock().unwrap().is_empty());
+        app.key(key(KeyCode::Tab), &actions);
+        let screen = draw(&mut app);
+        assert!(screen.contains("45%"), "{screen}");
+        assert!(screen.contains("1 × 256K + 1 × 128K"), "{screen}");
+        if save {
+            app.key(
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                &actions,
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while app.settings.is_some() {
+                    tokio::task::yield_now().await;
+                    app.poll_settings(&actions);
+                }
+            })
+            .await
+            .unwrap();
+            expected.gpus = Some(GpuDraft::Budgets(
+                [("id0".into(), 100), ("id1".into(), 45)].into(),
+            ));
+            assert!(*session.saved.lock().unwrap() == [Some(expected)]);
+        } else {
+            app.key(key(KeyCode::Esc), &actions);
+            assert!(session.saved.lock().unwrap().is_empty());
+        }
+        assert!(draw(&mut app).contains("> standard"));
+        assert!(session.probed.lock().unwrap().is_empty());
+        while let Ok(message) = messages.try_recv() {
+            assert!(!matches!(message, crate::network::Action::SetChatModels(_)));
+        }
+    }
+}

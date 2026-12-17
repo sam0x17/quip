@@ -1422,12 +1422,21 @@ support `quip settings set`.
 
 #### GPU memory limits
 
-On x86-64 Linux with managed llama.cpp, open **GPU memory limits** in
-`/settings`. Drag a slider or use Left and Right in steps of five
+On x86-64 Linux with managed llama.cpp, open `/model` and switch to
+**GPU Allocation** with Tab or a click. You can also open **GPU memory
+limits** in `/settings`. Drag a slider or use Left and Right in steps of five
 percentage points. Use `-` and `+` for single points. A limit of 0%
 excludes that card. Keep at least one usable card enabled. The page
 shows the corresponding memory budget and whether new cards will join
 automatically.
+
+The preview estimates the largest mix of concurrent 256K and 128K
+windows at those limits. It fills 256K windows first, then adds 128K
+windows where they fit. The second estimate uses only 128K windows.
+For a per-chat ceiling below 256K, only the smaller windows count.
+The preview changes as you adjust a slider. Save to apply the limits.
+When connected over SSH with `quip connect`, this tab shows the remote
+host's current allocation. Edit the limits on that host.
 
 For example, to leave at least a quarter of GPU 0 outside Quip's budget
 and allow GPU 1 to use all available VRAM, run
@@ -4524,9 +4533,22 @@ doctor` and other clients without a daemon list the installed models the
 same way.
 
 On Linux the managed llama.cpp router stages a private preset section for
-each verified GGUF pair. Each model has one slot and its own context,
-output limit, placement check and VRAM estimates. All workers use the same
-GPU selection. The router starts with every model unloaded. Before switching,
+each verified GGUF pair. Each model has its own context, output limit,
+placement check and VRAM estimates. All workers use the same GPU selection.
+The primary model can serve multiple chats on a shared KV cache when
+the installed model and GPU budgets support it. Other models keep one
+slot each. A request reserves its chat's context window until it finishes.
+For example, a pool with 512K usable tokens fits two 256K requests or a
+256K request and two 128K requests. Waiting chats take turns at request
+boundaries. Quip releases the reservation between requests and unloads
+unused weights after the configured idle timeout.
+
+The launcher checks the free memory of each participating GPU and the
+host. If the full pool will not fit, Quip tries smaller pools and can
+serve one request at a time. It checks again at a safe request boundary
+after a delay of 30 seconds, increasing to five minutes for repeated
+shortages. An active answer keeps its slot during recovery.
+The router starts with every model unloaded. Before switching,
 Quip checks for work, unloads the current worker and waits for confirmation
 that it has exited. Active work or an unverified response holds up the switch.
 A probe and a dedicated 1M launch still stage one model, using only that

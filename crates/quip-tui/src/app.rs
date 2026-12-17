@@ -722,6 +722,7 @@ struct App {
     paths: Option<RuntimePaths>,
     ssh_tip: bool,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    gpu_settings: bool,
     settings: Option<settings::Modal>,
     /// The `/mcp` manager and the server messages it keeps for the chat.
     mcp: mcp::Manager,
@@ -950,6 +951,7 @@ impl Default for App {
             paths: None,
             ssh_tip: false,
             settings_source: None,
+            gpu_settings: false,
             settings: None,
             mcp: mcp::Manager::default(),
             reload: None,
@@ -1592,6 +1594,12 @@ impl App {
         actions: &mpsc::Sender<Action>,
     ) -> bool {
         use crossterm::event::MouseButton;
+        if self.screen != Screen::Picker
+            && mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.click_allocation_tab(mouse.column, mouse.row)
+        {
+            return true;
+        }
         if let Some(modal) = self
             .settings
             .as_mut()

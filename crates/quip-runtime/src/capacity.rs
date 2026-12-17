@@ -254,6 +254,62 @@ pub struct CapacityTarget {
 pub struct GpuPreview {
     pub target: CapacityTarget,
     pub insufficient_budget: bool,
+    tier: GgufTier,
+    estimated: Option<u64>,
+}
+
+/// Estimated concurrent chat windows at the selected VRAM limits. The
+/// 128K-only alternative can differ from a 256K slot on a serial worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuPacking {
+    pub large: u8,
+    pub small: u8,
+    pub small_only: u8,
+}
+
+impl GpuPreview {
+    /// Apply the same per-chat limit and split as launch. Do not read the
+    /// driver here. Free memory can reduce concurrency at load time.
+    pub fn packing(&self, capacity: &ContextCapacity) -> Option<GpuPacking> {
+        use crate::engine::llama::{GpuLayout, WeightPlacement};
+        let window = capacity.limit;
+        let small = elastic::ROOT_WINDOW;
+        let large = small * 2;
+        let set = self.target.gpus.known()?;
+        if set.used.is_empty() || window < small || self.target.allow_partial_offload {
+            return None;
+        }
+        if capacity.measured.is_none()
+            && (self.insufficient_budget || self.estimated.is_none_or(|limit| limit < window))
+        {
+            return None;
+        }
+        let entry = quip_models::catalog::catalog_entry(&self.target.profile.model)?;
+        let linux = entry.linux_candidate;
+        let files = self.tier.files;
+        if plan::OverheadEstimate::find(linux.gguf_architecture, linux.backend_source_revision)
+            == Some(plan::QWEN4_B13085_OVERHEAD)
+            && let Ok(layout) = GpuLayout::for_tier(entry, files, &set.split_devices()?)
+            && let Some(units) = layout.packing(
+                WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+                set,
+                window,
+                self.target.model_limit?,
+            )
+        {
+            let pairs = if window >= large { units / 2 } else { 0 };
+            return Some(GpuPacking {
+                large: pairs,
+                small: units - 2 * pairs,
+                small_only: units,
+            });
+        }
+        Some(GpuPacking {
+            large: u8::from(window >= large),
+            small: u8::from(window < large),
+            small_only: 1,
+        })
+    }
 }
 
 impl CapacityTarget {
@@ -529,7 +585,7 @@ impl CapacityTarget {
             model_limit: Some(model_limit),
             automatic: managed.context_tokens.is_none(),
             fallback,
-            // One router drives one GPU with one slot.
+            // Profile instances count model copies, independent of the chat slots.
             instances: InstancePolicy::Automatic { max: 1 },
             allow_partial_offload,
             gpus,
@@ -537,6 +593,8 @@ impl CapacityTarget {
         Some(GpuPreview {
             target,
             insufficient_budget,
+            tier,
+            estimated,
         })
     }
 
@@ -1418,7 +1476,7 @@ impl ReceiptGuard {
             directory,
             _lock: lock,
         };
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         guard.recover_inventory()?;
         Ok(guard)
     }

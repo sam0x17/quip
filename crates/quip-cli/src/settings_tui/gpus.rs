@@ -5,7 +5,7 @@ use super::connect;
 use quip_runtime::{
     ExecutionSettings, RuntimePaths, Settings,
     capacity::{
-        CapacityTarget, ContextCapacity, HostFact, IgnoredReceipt, grouped,
+        CapacityTarget, ContextCapacity, GpuPacking, HostFact, IgnoredReceipt, grouped,
         host::{
             DetectedGpus, Exclusion, GpuChoice, GpuFacts, GpuSetFacts, HostFacts, LLAMA_GPU,
             NvidiaSmi,
@@ -237,7 +237,7 @@ fn view(
         });
     let hardware_probe = match resolve(&paths, &settings, &host, read.facts()) {
         None => "no usable GPU choice".into(),
-        Some((limit, _)) => match limit.measured {
+        Some((limit, _, _)) => match limit.measured {
             Some(measured) => format!(
                 "measured {}, {} tokens",
                 utc_date(measured.at_ms),
@@ -273,12 +273,19 @@ fn view(
                     note: "Select a GPU this host can use.".into(),
                 };
             }
-            let limit = resolve(
+            let mut limit = resolve(
                 &paths,
                 &desired,
                 &host,
                 GpuSetFacts::for_choice(&selection, &desired.capacity.gpus),
             );
+            // GPU facts retain memory limits but drop the qualification
+            // flag. The managed launcher serves unqualified devices serially.
+            if selection.launched().iter().any(|gpu| gpu.unqualified)
+                && let Some((_, _, packing)) = &mut limit
+            {
+                *packing = None;
+            }
             estimate(limit)
         }),
     }
@@ -291,7 +298,7 @@ fn resolve(
     settings: &Settings,
     host: &HostFacts,
     set: GpuSetFacts,
-) -> Option<(ContextCapacity, bool)> {
+) -> Option<(ContextCapacity, bool, Option<GpuPacking>)> {
     if set.used.is_empty() {
         return None;
     }
@@ -301,14 +308,21 @@ fn resolve(
         .target
         .resolve_earlier(&paths.state, &host.fingerprint_facts())
         .1;
-    Some((capacity, preview.insufficient_budget))
+    let packing = preview.packing(&capacity);
+    Some((capacity, preview.insufficient_budget, packing))
 }
 
-fn estimate(limit: Option<(ContextCapacity, bool)>) -> GpuCapacity {
-    let Some((limit, insufficient)) = limit else {
+fn estimate(limit: Option<(ContextCapacity, bool, Option<GpuPacking>)>) -> GpuCapacity {
+    let Some((limit, insufficient, packing)) = limit else {
         return GpuCapacity {
             note: "No capacity estimate for this model.".into(),
         };
+    };
+    let with_packing = |detail: String| GpuCapacity {
+        note: match packing {
+            Some(plan) => format!("{}  {detail}", packing_note(plan)),
+            None => detail,
+        },
     };
     if let Some(measured) = limit.measured {
         let mut note = format!(
@@ -322,7 +336,7 @@ fn estimate(limit: Option<(ContextCapacity, bool)>) -> GpuCapacity {
                 grouped(limit.limit)
             ));
         }
-        return GpuCapacity { note };
+        return with_packing(note);
     }
     if insufficient {
         return GpuCapacity {
@@ -337,8 +351,19 @@ fn estimate(limit: Option<(ContextCapacity, bool)>) -> GpuCapacity {
             floor.gpus
         ));
     }
-    GpuCapacity {
-        note: format!("Quip estimates {provisional} for this choice."),
+    with_packing(format!("Quip estimates {provisional} for this choice."))
+}
+
+fn packing_note(plan: GpuPacking) -> String {
+    let mix = match (plan.large, plan.small) {
+        (0, n) => format!("{n} × 128K"),
+        (n, 0) => format!("{n} × 256K"),
+        (a, b) => format!("{a} × 256K + {b} × 128K"),
+    };
+    if plan.large > 0 && plan.small_only > 1 {
+        format!("Estimated fit: {mix} or {} × 128K.", plan.small_only)
+    } else {
+        format!("Estimated fit: {mix}.")
     }
 }
 

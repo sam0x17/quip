@@ -8,6 +8,8 @@
 //! in `/settings` on that level. Enter on a curated model that is not
 //! installed opens the install screens of [`install`]. Ctrl+S on a managed
 //! model applies the panel and opens that model in the settings picker.
+//! On hosts with GPU controls, Tab opens GPU Allocation and Shift+Tab
+//! switches the model list between the full catalog and the chat's scope.
 
 use super::{App, input::dialog_key, probe::compaction_trigger, render::format_tokens};
 use crate::keymap::{
@@ -52,6 +54,7 @@ use crate::palette::role;
 #[cfg(test)]
 use tests::role;
 
+pub(super) mod allocation;
 pub(super) mod install;
 mod removal;
 
@@ -142,6 +145,9 @@ pub(super) enum Request {
 
 pub(super) struct Modal {
     mode: Mode,
+    /// The GPU draft is separate from the chat's model and effort edits.
+    allocation: Option<Box<super::settings::Modal>>,
+    remote_allocation: bool,
     search: Editor,
     selected: usize,
     /// Preserve a deliberate choice when a catalog read finishes mid-search.
@@ -172,6 +178,13 @@ enum Focus {
     List,
     Effort,
     Context,
+}
+
+#[derive(Clone, Copy)]
+struct PanelOptions {
+    probing: bool,
+    memory: Option<quip_types::MemoryMode>,
+    allocation: bool,
 }
 
 /// Drafts for the unified panel. Nothing is saved until Enter, and a row the
@@ -816,6 +829,8 @@ impl App {
         self.input.menu.close();
         let mut modal = Modal {
             mode,
+            allocation: None,
+            remote_allocation: false,
             search: Editor::new(),
             selected: 0,
             navigated: false,
@@ -1201,6 +1216,22 @@ impl App {
     }
 
     pub(super) fn model_key(&mut self, key: KeyEvent, actions: &mpsc::Sender<Action>) {
+        if self.allocation_key(key, actions) {
+            return;
+        }
+        let mut key = key;
+        if self.has_allocation_tab()
+            && key.code == KeyCode::BackTab
+            && matches!(self.models.modal.as_ref().map(|m| &m.mode), Some(Mode::Panel(p)) if p.focus == Focus::List)
+            && self.keymap.first_match(order::SELECT, &key).is_none()
+            && self
+                .models
+                .state
+                .as_ref()
+                .is_some_and(|state| !state.preferences.scoped_models.is_empty())
+        {
+            key.code = KeyCode::Tab;
+        }
         let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) else {
             return;
         };
@@ -1259,17 +1290,29 @@ impl App {
     ) -> Option<(Vec<Line<'static>>, (u16, u16))> {
         let modal = self.models.modal.as_ref()?;
         let state = self.models.state.as_ref()?;
+        if self.settings.as_ref().is_some_and(|modal| modal.allocation) {
+            return None;
+        }
+        if modal.remote_allocation {
+            return Some((self.remote_allocation_rows(width), (0, 0)));
+        }
         Some(modal.rows(
             state,
             width,
             height,
-            self.models.probing,
-            self.models.memory,
+            PanelOptions {
+                probing: self.models.probing,
+                memory: self.models.memory,
+                allocation: self.has_allocation_tab(),
+            },
             &self.keymap,
         ))
     }
 
     pub(super) fn paste_model_search(&mut self, text: &str) {
+        if self.allocation_open() {
+            return;
+        }
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state)
             && !text.contains(['\r', '\n'])
             && modal.search.insert(text).is_ok()
@@ -2217,8 +2260,7 @@ impl Modal {
         state: &ChatModelState,
         width: u16,
         height: u16,
-        probing: bool,
-        memory: Option<quip_types::MemoryMode>,
+        options: PanelOptions,
         keymap: &Keymap,
     ) -> (Vec<Line<'static>>, (u16, u16)) {
         let panel = match &self.mode {
@@ -2234,16 +2276,20 @@ impl Modal {
         let catalog = self.highlighted_catalog(state);
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => {
+                let scope_key = if options.allocation {
+                    "shift+tab"
+                } else {
+                    "tab"
+                };
                 (
                     "Select Model",
                     if panel.scoped {
-                        "Scoped models · tab to show all"
+                        format!("Scoped models · {scope_key} to show all")
                     } else if !state.preferences.scoped_models.is_empty() {
-                        "All models · tab for scoped models"
+                        format!("All models · {scope_key} for scoped models")
                     } else {
-                        "Models available from this daemon"
-                    }
-                    .to_owned(),
+                        "Models available from this daemon".into()
+                    },
                     {
                         let hint = |prefix, confirm| {
                             super::dialog::compact_selector_hint(keymap, prefix, confirm)
@@ -2274,7 +2320,7 @@ impl Modal {
                             }
                             Focus::List if catalog.is_some() => hint("", "copy command"),
                             Focus::List => self.apply_hint(state, keymap),
-                            Focus::Context if local_context && probing => hint("probing…", "apply"),
+                            Focus::Context if local_context && options.probing => hint("probing…", "apply"),
                             Focus::Context
                                 if local_context
                                     && keymap.matches(AppModelsSave, &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)) =>
@@ -2345,7 +2391,11 @@ impl Modal {
         let view = self.search.display(width.saturating_sub(3).max(1), 1);
         let mut rows = vec![
             Line::raw(""),
-            Line::styled(format!(" {title}"), accent),
+            if options.allocation {
+                allocation::header(width, false, keymap).0
+            } else {
+                Line::styled(format!(" {title}"), accent)
+            },
             Line::styled(format!(" {context}"), muted),
             Line::raw(format!(
                 "> {}",
@@ -2473,8 +2523,7 @@ impl Modal {
             if !compact {
                 rows.push(Line::raw(""));
             }
-            let controls =
-                self.panel_rows(panel, state, width, (probing, memory), &mut rows, keymap);
+            let controls = self.panel_rows(panel, state, width, options, &mut rows, keymap);
             // The dock clips from the top. Keep the model and both controls
             // on screen even if local memory notes or provider advice wrap.
             // Reserve the borders, hint and two footer rows. The blank
@@ -2500,7 +2549,11 @@ impl Modal {
         panel: &Panel,
         state: &ChatModelState,
         width: u16,
-        (probing, memory): (bool, Option<quip_types::MemoryMode>),
+        PanelOptions {
+            probing,
+            memory,
+            allocation,
+        }: PanelOptions,
         rows: &mut Vec<Line<'static>>,
         keymap: &Keymap,
     ) -> usize {
@@ -2540,6 +2593,7 @@ impl Modal {
                 let adjustable = options.len() > 1 && catalog.is_none();
                 let shortcut = if adjustable
                     && panel.focus == Focus::List
+                    && !allocation
                     && state.preferences.scoped_models.is_empty()
                     && !keymap.matches(
                         TuiSelectCancel,
