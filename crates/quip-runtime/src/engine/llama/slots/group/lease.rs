@@ -46,7 +46,30 @@ impl From<LlamaError> for LaunchFailure {
     }
 }
 
+impl LaunchFailure {
+    pub(in crate::engine::llama) fn started(error: LlamaError, engine: LlamaEngine) -> Self {
+        Self {
+            error,
+            engine: Some(Box::new(engine)),
+        }
+    }
+}
+
 impl GroupLease {
+    pub(in crate::engine) fn check(&self, directory: &Path) -> Result<(), LlamaError> {
+        let held = self.file.metadata()?;
+        let current = fs::symlink_metadata(self.directory.join("engine.lock"))?;
+        if !current.is_file()
+            || (held.dev(), held.ino()) != (current.dev(), current.ino())
+            || directory.canonicalize()? != self.directory
+        {
+            return Err(LlamaError::Invalid(
+                "engine lease changed during worker launch",
+            ));
+        }
+        Ok(())
+    }
+
     pub(in crate::engine) async fn acquire(directory: &Path) -> Result<Self, LlamaError> {
         let directory = directory.canonicalize()?;
         let file = settled_engine_lease(&directory).await?;
@@ -78,16 +101,7 @@ impl GroupLease {
         device: GpuSet,
         failed: &mut Option<Box<LlamaEngine>>,
     ) -> Result<LlamaEngine, LlamaError> {
-        let held = self.file.metadata()?;
-        let current = fs::symlink_metadata(self.directory.join("engine.lock"))?;
-        if !current.is_file()
-            || (held.dev(), held.ino()) != (current.dev(), current.ino())
-            || config.production_lease_directory()? != self.directory
-        {
-            return Err(LlamaError::Invalid(
-                "engine lease changed during worker launch",
-            ));
-        }
+        self.check(&config.production_lease_directory()?)?;
         let launch = Launch::Production {
             lease_directory: self.directory.clone(),
             lease: self.file.try_clone()?,

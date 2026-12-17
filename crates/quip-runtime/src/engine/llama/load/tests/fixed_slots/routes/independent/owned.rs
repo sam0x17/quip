@@ -999,3 +999,188 @@ fn a_replacement_refuses_stale_or_ambiguous_cards_and_never_widens_the_choice() 
         assert!(cards.member(&fresh, 1).is_err());
     }
 }
+
+async fn managed_routes(root: &Path) -> (Managed, EngineRoutes) {
+    let (host, candidate) = Candidate::two_card_fixture();
+    let lease = Arc::new(GroupLease::acquire(root).await.unwrap());
+    let next = root.to_path_buf();
+    let managed = Managed::start(
+        Selection {
+            host: &host,
+            candidate: &candidate,
+            pins: &CapacityPins::default(),
+            cap: None,
+            choice: &GpuChoice::All,
+            digests: &staged_keys().await,
+            output: 8192,
+        },
+        Arc::new(|| true),
+        move |index| {
+            let lease = lease.clone();
+            let path = next.join(format!("worker-{index}"));
+            async move { Ok(launch(&lease, &path, index).await) }
+        },
+    )
+    .unwrap();
+    let config = ExecutionConfig::llama_with_endpoint(
+        EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").unwrap(),
+        MODEL,
+        "/fixture/quip-exec".into(),
+        u64::from(SLOT),
+        8192,
+    )
+    .unwrap();
+    let routes = EngineRoutes::launched(
+        ManagedInference::independent(managed.group.clone()),
+        Arc::new(GenerationCapacity::new(&config)),
+    );
+    (managed, routes)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fence {
+    DropLease,
+    Revoke,
+    LowerWindow,
+}
+
+async fn refused_count(ordered: bool, fence: Fence) {
+    use crate::capacity::{
+        AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, health::CapacityErrorKind,
+    };
+    let root = private_temp();
+    let (managed, routes) = managed_routes(root.path()).await;
+    if ordered {
+        routes.enable_dispatch_order();
+    }
+    routes.health().launched(
+        &AppliedCapacity {
+            schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+            applied_at_ms: crate::now_ms(),
+            backend: "llama.cpp".into(),
+            model: MODEL.into(),
+            receipt_digest: None,
+            context_tokens: u64::from(SLOT),
+            instances: 2,
+            automatic: true,
+            reason: "fixture".into(),
+            gpus: vec![],
+            models: vec![],
+        },
+        None,
+    );
+    let session = SessionId::new();
+    let route = timeout(
+        Duration::from_secs(9),
+        routes.route_model(session, None, true, MODEL, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    pool(&route).prepare(session, false);
+    let lease = admit(&route).await;
+    let counts = root.path().join("worker-1.generation/counts");
+    let clone = route.provider.clone();
+    pool(&route).begin_count();
+    assert_eq!(
+        route
+            .provider
+            .count_tokens(&chat(A))
+            .await
+            .unwrap()
+            .input_tokens,
+        8
+    );
+    pool(&route).end_count(None);
+    assert_eq!(fs::read_to_string(&counts).unwrap(), "true true\n");
+    let mut held = Some(lease);
+    match fence {
+        Fence::DropLease => drop(held.take()),
+        Fence::Revoke => managed.revoke(),
+        Fence::LowerWindow => {
+            for _ in 0..2 {
+                routes
+                    .health()
+                    .capacity_error(65_536, CapacityErrorKind::MemoryAdmission, None);
+            }
+            assert!(routes.health().cap().unwrap() < u64::from(SLOT));
+        }
+    }
+    let result = clone.count_tokens(&chat(A)).await;
+    let sent = fs::read_to_string(&counts).unwrap();
+    drop((held, route));
+    routes.stopped();
+    managed.shutdown().await;
+    assert_eq!(sent, "true true\n", "{fence:?}, ordered {ordered}");
+    assert_eq!(result.unwrap_err().kind, quip_models::ErrorKind::Cancelled);
+}
+
+#[tokio::test]
+async fn controller_count_preserves_the_worker_lease_guard() {
+    refused_count(false, Fence::DropLease).await;
+}
+
+#[tokio::test]
+async fn controller_count_preserves_worker_revocation() {
+    refused_count(false, Fence::Revoke).await;
+}
+
+#[tokio::test]
+async fn ordered_controller_count_preserves_the_worker_lease_guard() {
+    refused_count(true, Fence::DropLease).await;
+}
+
+#[tokio::test]
+async fn ordered_controller_count_preserves_worker_revocation() {
+    refused_count(true, Fence::Revoke).await;
+}
+
+#[tokio::test]
+async fn both_controller_count_paths_keep_the_promised_window_check() {
+    for ordered in [false, true] {
+        refused_count(ordered, Fence::LowerWindow).await;
+    }
+}
+
+#[tokio::test]
+async fn a_gpu_change_interrupts_a_pending_check_under_the_worker_guard() {
+    use quip_models::{LlamaSlot, ModelProvider};
+    let root = private_temp();
+    let (managed, routes) = managed_routes(root.path()).await;
+    routes.enable_dispatch_order();
+    let selected = route(&routes).await;
+    let hold = admit(&selected).await;
+    let ModelProvider::OpenAiChat(provider) = selected.provider.clone() else {
+        unreachable!()
+    };
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let signal = waiting.clone();
+    let delayed = provider.with_llama_slot_dispatch(move || {
+        let signal = signal.clone();
+        Ok(
+            LlamaSlot::new(0, 64, || panic!("unexpected send")).with_worker_check(async move {
+                signal.notify_one();
+                std::future::pending().await
+            }),
+        )
+    });
+    let mut pending = Box::pin(delayed.stream(chat(A)));
+    tokio::select! {
+        ()=waiting.notified()=>{},
+        _=&mut pending=>panic!("worker must be waiting"),
+        _=tokio::time::sleep(Duration::from_secs(3))=>panic!("worker check never started")
+    }
+    routes.tighten_dispatch_order();
+    let error = timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, quip_models::ErrorKind::Cancelled);
+    let gate = selected.gate.as_ref().unwrap();
+    assert!(gate.reassign_refused().is_some());
+    assert!(gate.reassign_refused().is_none());
+    drop((hold, selected));
+    routes.stopped();
+    managed.shutdown().await;
+    assert_eq!(send_count(root.path(), "worker-1"), 0);
+}

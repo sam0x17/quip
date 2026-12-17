@@ -7,6 +7,10 @@
 
 #[cfg(test)]
 mod fake_router;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod guarded;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) use guarded::RouterKind;
 mod gpu;
 mod idle;
 mod inventory;
@@ -17,7 +21,11 @@ use slots::FixedSlots;
 #[cfg(test)]
 pub(super) use slots::group::{DispatchError, Group, Handoff, Registration};
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use slots::group::{cards::Cards, managed::Selection as WorkerSelection};
+pub(super) use slots::group::{
+    cards::Cards,
+    lease::{GroupLease, LaunchFailure},
+    managed::{Managed as ManagedWorkers, Selection as WorkerSelection},
+};
 mod load;
 mod placement;
 mod probe;

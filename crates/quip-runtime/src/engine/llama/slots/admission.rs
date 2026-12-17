@@ -37,6 +37,8 @@ struct Dispatch {
     worker: FixedSlots,
     reservation: Reservation,
     pending: Option<LlamaSlot>,
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    checking: std::sync::Weak<()>,
     refused: Arc<std::sync::atomic::AtomicBool>,
     residency: Admission,
     engine: Box<dyn Send>,
@@ -132,7 +134,58 @@ impl FixedPool {
                 .and_then(|dispatch| dispatch.pending.take())
                 .ok_or_else(expired)
         });
+        // The token counter skips the slot callback. All managed
+        // independent sends need the same live grant, including counts.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let provider = if gate.assigned.is_some() && self.0.loader.independent_gpu.get().is_some() {
+            gate.protect(provider)
+        } else {
+            provider
+        };
         (provider, gate)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Route {
+    fn protect(self: &Arc<Self>, provider: OpenAiProvider) -> OpenAiProvider {
+        let route = Arc::downgrade(self);
+        provider.with_llama_dispatch_guard(
+            move || {
+                let cancelled =
+                    || ModelError::new(ErrorKind::Cancelled, "The worker assignment expired.");
+                let route = route.upgrade().ok_or_else(cancelled)?;
+                let gate = &route.worker.0;
+                route.worker.check_listener();
+                let approved = gate.loader.check_approval().is_ok();
+                let state = route.state.lock().expect("fixed slot lease");
+                let dispatch = state.dispatch.as_ref().ok_or_else(cancelled)?;
+                if approved
+                    && state.lease.is_some()
+                    && gate.accepting.load(Ordering::Acquire)
+                    && !gate.slots.closed()
+                    && gate.slots.current().as_ref().is_some_and(|binding| {
+                        Arc::ptr_eq(binding, &dispatch.worker.binding)
+                            && binding.ledger.admission_status().0
+                    })
+                {
+                    return Ok(());
+                }
+                // A provider guard refusal precedes the slot's own
+                // refusal callback. Preserve that proof only while the
+                // very preparation taken by the provider is still alive,
+                // permanently fenced, and has not crossed its send marker.
+                if route.worker.retiring()
+                    && dispatch.pending.is_none()
+                    && dispatch.checking.upgrade().is_some()
+                    && !dispatch.reservation.streaming()
+                {
+                    dispatch.refused.store(true, Ordering::Release);
+                }
+                Err(cancelled())
+            },
+            std::future::pending,
+        )
     }
 }
 
@@ -271,6 +324,8 @@ impl Route {
             residency,
             engine,
             pending: None,
+            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+            checking: Default::default(),
             refused: Arc::default(),
         });
         Ok(())
@@ -342,6 +397,12 @@ impl PoolAdmission for Route {
                     refused.store(true, Ordering::Release);
                 }
             })?;
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let checking = {
+            let checking = Arc::new(());
+            dispatch.checking = Arc::downgrade(&checking);
+            checking
+        };
         dispatch.pending = Some(
             prepared
                 .with_worker_check(async move {
@@ -357,7 +418,11 @@ impl PoolAdmission for Route {
                         _ => expired(),
                     })
                 })
-                .on_refusal(move || refused.store(true, Ordering::Release)),
+                .on_refusal(move || {
+                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                    drop(checking);
+                    refused.store(true, Ordering::Release)
+                }),
         );
         Ok(())
     }

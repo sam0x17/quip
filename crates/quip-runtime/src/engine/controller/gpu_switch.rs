@@ -935,6 +935,18 @@ impl GpuSwitch {
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl EngineRoutes {
+    pub(in crate::engine) fn enable_dispatch_order(&self) {
+        self.gpus.state().ordinary = Some(budget_tests::launch());
+    }
+    pub(in crate::engine) fn tighten_dispatch_order(&self) {
+        use crate::capacity::host::gpu::tests::SECOND;
+        assert!(self.gpus.state().needs_read(&GpuChoice::listed([SECOND])));
+        self.gpus.wake();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 impl GpuSwitch {
     pub(super) fn expire_for_test(&self, pending: bool) {
         let mut state = self.state();

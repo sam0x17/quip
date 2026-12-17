@@ -210,6 +210,32 @@ struct DispatchGuard {
     interrupted: Box<dyn Fn() -> Interrupted + Send + Sync>,
 }
 
+impl DispatchGuard {
+    /// Preserve a worker's authorization when a controller adds its own
+    /// policy. The outer guard can redirect an unsent request before the
+    /// worker check, and either policy may interrupt a pending check.
+    fn wrap(self, inner: Arc<Self>) -> Self {
+        let stop = inner.clone();
+        Self {
+            check: Box::new(move || {
+                (self.check)()?;
+                (inner.check)()
+            }),
+            interrupted: Box::new(move || {
+                let outer = (self.interrupted)();
+                let inner = (stop.interrupted)();
+                Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        error = outer => error,
+                        error = inner => error,
+                    }
+                })
+            }),
+        }
+    }
+}
+
 struct SlotBinding {
     model: String,
     take: Box<dyn Fn() -> Result<LlamaSlot> + Send + Sync>,
@@ -338,7 +364,8 @@ impl OpenAiProvider {
 
     /// Bind a managed route's current GPU assignment to each send, including
     /// counts and summary chunks. Only the unsent worker check is interruptible.
-    /// A refusal here always precedes the slot marker and the HTTP request.
+    /// Each additional guard must approve the request. A refusal here
+    /// always precedes the slot marker and the HTTP request.
     pub fn with_llama_dispatch_guard<F>(
         mut self,
         check: impl Fn() -> Result<()> + Send + Sync + 'static,
@@ -347,9 +374,13 @@ impl OpenAiProvider {
     where
         F: Future<Output = ModelError> + Send + 'static,
     {
-        self.dispatch_guard = Some(Arc::new(DispatchGuard {
+        let guard = DispatchGuard {
             check: Box::new(check),
             interrupted: Box::new(move || Box::pin(interrupted())),
+        };
+        self.dispatch_guard = Some(Arc::new(match self.dispatch_guard.take() {
+            Some(inner) => guard.wrap(inner),
+            None => guard,
         }));
         self
     }

@@ -2,6 +2,8 @@
 //! The first measurement needs the actual presets before there are rates.
 //! Only a separate replay of the measured allocation can produce a selection.
 //! Run on a blocking thread in the isolated installation, before either load.
+pub(in crate::engine) mod guarded;
+
 use super::*;
 use crate::{
     capacity::{
@@ -113,7 +115,15 @@ impl ManagedLlamaPlan {
         }
         let (host, inventory) = self.study_inventory()?;
         let facts = inventory.facts();
-        let groups: Vec<_> = facts.used.iter().map(|id| vec![id.clone()]).collect();
+        // Only interchangeable 4090s qualify here. Pin the preferred
+        // secondary card first, before deriving any presets, fits or
+        // digests. A measured layout must keep that order on replay.
+        let mut devices = inventory.selection.launched().iter().collect::<Vec<_>>();
+        devices.sort_by_key(|card| std::cmp::Reverse(card.details.as_ref().and_then(|d| d.index)));
+        let groups: Vec<_> = devices
+            .into_iter()
+            .map(|card| vec![card.device.uuid.clone()])
+            .collect();
         let cards =
             Cards::new(&inventory, &self.settings.capacity.gpus, &groups).map_err(state_error)?;
         let linux = host
@@ -237,6 +247,16 @@ impl Study {
         data: &Measurements,
         demand: RootDemand,
     ) -> RuntimeResult<([LlamaConfig; 2], Checked<'_>)> {
+        let (cold, checked) = self.evaluate(fit, data, demand)?;
+        Ok((self.finish(cold.configs)?, checked))
+    }
+
+    fn evaluate(
+        &self,
+        fit: [GpuMemory; 2],
+        data: &Measurements,
+        demand: RootDemand,
+    ) -> RuntimeResult<(Cold, Checked<'_>)> {
         if data.validated_window != ROOT_WINDOW {
             return Err(state_error("Expected simultaneous 128K measurements."));
         }
@@ -276,7 +296,7 @@ impl Study {
             candidate,
             cap: cold.cap,
         };
-        Ok((self.finish(cold.configs)?, checked))
+        Ok((cold, checked))
     }
 
     fn finish(&self, configs: [LlamaConfig; 2]) -> RuntimeResult<[LlamaConfig; 2]> {
@@ -287,16 +307,18 @@ impl Study {
         Ok(configs)
     }
 
-    fn cold(&self) -> RuntimeResult<Cold> {
+    // Recheck identity, installation and health without treating an
+    // active sibling as an idle card or requiring its memory to be free.
+    fn reviewed(&self) -> RuntimeResult<(Arc<DetectedGpus>, Option<u64>)> {
         let plan = &self.plan;
         plan.check_settings(&self.store, &self.stamp)?;
         ReceiptGuard::before_launch(&plan.state_dir)?;
         let (host, fresh) = plan.study_inventory()?;
-        let free = plan.inventory.free_memory()?;
-        // A cold study cannot infer ownership of another process. A sibling
-        // that is already live needs separate replacement accounting.
-        if host != self.host || free.len() != 2 || !plan.inventory.compute_apps()?.is_empty() {
-            return Err(state_error("The study needs both reviewed GPUs idle."));
+        if host != self.host {
+            return Err(state_error("The reviewed host changed."));
+        }
+        for index in 0..2 {
+            self.cards.member(&fresh, index).map_err(state_error)?;
         }
         let stored = read_health(&plan.state_dir, "llama.cpp", MODEL)?;
         let cap = stored
@@ -316,34 +338,59 @@ impl Study {
         {
             return Err(state_error("The installation changed during the study."));
         }
-        let member = |index| {
-            let reading = self.cards.member(&fresh, index).map_err(state_error)?;
-            let device = &reading.selection.launched()[0].device;
-            let free_mib = free
-                .iter()
-                .find(|r| r.uuid.eq_ignore_ascii_case(&device.uuid))
-                .and_then(|r| r.free_mib)
-                .filter(|&mib| device.memory_total_mib.is_some_and(|total| mib <= total))
-                .ok_or_else(|| state_error("Missing GPU memory reading."))?;
-            let work = plan
-                .state_dir
-                .join("managed-llama")
-                .join(format!("generation-{}", quip_types::CommandId::new()));
-            let config = plan.launch_config(
-                (environment.executable(), environment.library_directory()),
-                &weights,
-                &ContextCapacity::configured(ROOT_WINDOW),
-                work,
-                Some(reading),
-            );
-            let need = config
-                .independent_minimum_mib(&self.keys[index])
-                .map_err(state_error)?;
-            if config.output_tokens != self.output || need > free_mib {
-                return Err(state_error("The worker does not fit this GPU."));
-            }
-            Ok((config, free_mib * MIB))
-        };
+        plan.check_settings(&self.store, &self.stamp)?;
+        Ok((fresh, cap))
+    }
+
+    fn member(
+        &self,
+        fresh: &DetectedGpus,
+        index: usize,
+        free: &[crate::capacity::host::gpu::GpuFreeMemory],
+    ) -> RuntimeResult<(LlamaConfig, u64)> {
+        let reading = self.cards.member(fresh, index).map_err(state_error)?;
+        let device = &reading.selection.launched()[0].device;
+        let mut rows = free
+            .iter()
+            .filter(|r| r.uuid.eq_ignore_ascii_case(&device.uuid));
+        let free_mib = rows
+            .next()
+            .and_then(|r| r.free_mib)
+            .filter(|&mib| {
+                rows.next().is_none() && device.memory_total_mib.is_some_and(|total| mib <= total)
+            })
+            .ok_or_else(|| state_error("Missing or ambiguous GPU memory reading."))?;
+        let work = self
+            .plan
+            .state_dir
+            .join("managed-llama")
+            .join(format!("generation-{}", quip_types::CommandId::new()));
+        let config = self.plan.launch_config(
+            (
+                self.environment.executable(),
+                self.environment.library_directory(),
+            ),
+            &self.weights,
+            &ContextCapacity::configured(ROOT_WINDOW),
+            work,
+            Some(reading),
+        );
+        let need = config
+            .independent_minimum_mib(&self.keys[index])
+            .map_err(state_error)?;
+        if config.output_tokens != self.output || need > free_mib {
+            return Err(state_error("The worker does not fit this GPU."));
+        }
+        Ok((config, free_mib * MIB))
+    }
+
+    fn cold(&self) -> RuntimeResult<Cold> {
+        let (fresh, cap) = self.reviewed()?;
+        let free = self.plan.inventory.free_memory()?;
+        if free.len() != 2 || !self.plan.inventory.compute_apps()?.is_empty() {
+            return Err(state_error("The study needs both reviewed GPUs idle."));
+        }
+        let member = |index| self.member(&fresh, index, &free);
         let (first, a) = member(0)?;
         let (second, b) = member(1)?;
         Ok(Cold {

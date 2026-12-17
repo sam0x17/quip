@@ -1,4 +1,6 @@
 //! Sparse verified files, synthetic host and memory measurements. No model load.
+mod guarded;
+
 use super::{super::paired::Study, *};
 use crate::capacity::{
     ReceiptLookup,
@@ -29,10 +31,20 @@ fn inventory() -> FakeGpus {
     }
 }
 
-struct Reader(Mutex<FakeGpus>);
+struct ReadPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct Reader(Mutex<FakeGpus>, Mutex<Option<ReadPause>>);
 
 impl GpuInventory for Reader {
     fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+        let pause = self.1.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.release.blocking_recv();
+        }
         self.0.lock().unwrap().devices()
     }
     fn details(&self) -> io::Result<Vec<GpuDetails>> {
@@ -56,7 +68,7 @@ fn setup(root: &Path, choice: GpuChoice) -> (ManagedLlamaPlan, SettingsStore, Ar
         unreachable!()
     };
     linux.cpu = Some("fixture cpu".into());
-    let reader = Arc::new(Reader(Mutex::new(inventory())));
+    let reader = Arc::new(Reader(Mutex::new(inventory()), Mutex::new(None)));
     plan.settings.capacity.gpus = choice.clone();
     let store = SettingsStore::open(&plan.config_dir).unwrap();
     plan.settings = store.initialize(plan.settings).unwrap().settings;

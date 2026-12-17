@@ -1240,6 +1240,8 @@ pub(crate) mod linux {
             let method = line.split_whitespace().next().unwrap_or("").to_owned();
             let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
             let mut authorized = false;
+            let mut no_store = false;
+            let mut skip_cache = false;
             let mut length = 0;
             loop {
                 line.clear();
@@ -1249,6 +1251,10 @@ pub(crate) mod linux {
                 if let Some((name, value)) = line.split_once(':') {
                     if name.eq_ignore_ascii_case("authorization") {
                         authorized = value.trim() == expected;
+                    } else if name.eq_ignore_ascii_case("cache-control") {
+                        no_store = value.trim() == "no-store";
+                    } else if name.eq_ignore_ascii_case("x-omlx-cache-store") {
+                        skip_cache = value.trim() == "off";
                     } else if name.eq_ignore_ascii_case("content-length") {
                         length = value.trim().parse().unwrap();
                     }
@@ -1256,6 +1262,20 @@ pub(crate) mod linux {
             }
             let mut payload = vec![0; length];
             std::io::Read::read_exact(&mut request, &mut payload).unwrap();
+            // Only record counts of requests and the cache flags. Record
+            // arrivals even when a stale request could not be authorized.
+            let record = |file: &str| {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(file)
+                    .unwrap();
+                writeln!(f, "{no_store} {skip_cache}").unwrap();
+            };
+            if method == "POST" && path == "/v1/chat/completions/input_tokens" {
+                record("counts");
+            }
             if authorized && method == "GET" && path == "/models/sse" {
                 write!(
                     incoming,
@@ -1314,8 +1334,40 @@ pub(crate) mod linux {
                 } else {
                     ("400 Bad Request", "{}".into())
                 }
+            } else if method == "POST" && path == "/v1/chat/completions/input_tokens" {
+                let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                if slot.is_some()
+                    && state == "loaded"
+                    && request["model"] == resident
+                    && request.get("id_slot").is_none()
+                {
+                    // The fixture's text tokenizer counts whitespace-delimited words.
+                    let words = |v: &serde_json::Value| {
+                        v.as_str().map_or(0, |text| text.split_whitespace().count())
+                    };
+                    let tokens: usize = request["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            let content = &message["content"];
+                            match content.as_array() {
+                                Some(parts) => parts.iter().map(|part| words(&part["text"])).sum(),
+                                None => words(content),
+                            }
+                        })
+                        .sum();
+                    (
+                        "200 OK",
+                        serde_json::json!({"object":"response.input_tokens","input_tokens":tokens})
+                            .to_string(),
+                    )
+                } else {
+                    ("400 Bad Request", "{}".into())
+                }
             } else if method == "POST" && path == "/v1/chat/completions" {
                 if slot.is_some() && state == "loaded" {
+                    record("completion-flags");
                     use crate::engine::llama::fake_router::{RecallScript, recall_stream};
                     let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
                     assert_eq!(request["id_slot"], 0);
