@@ -164,6 +164,13 @@ fn settle_change(
                     | SwapEnd::GpusChanged
                     | SwapEnd::WindowChanged,
                 ) => {}
+                Err(error)
+                    if controller
+                        .routes()
+                        .is_some_and(|routes| routes.is_available()) =>
+                {
+                    eprintln!("quip: could not change the managed engine profile: {error}");
+                }
                 Err(error) => eprintln!(
                     "quip: could not change the managed engine profile: \
                      {error}. Run `quip engine start` to retry."

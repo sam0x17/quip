@@ -114,19 +114,23 @@ async fn exercise(approve_again: bool) {
         unreachable!()
     };
     process.fixed_pools().next().unwrap().reject_for_test();
+    // The later, explicitly refused assignment returns first. A newcomer
+    // reaches the route queue before either prior owner can get back.
+    assert!(fixed.check_dispatch().await.is_err());
+    let fixed_ticket = fixed.reassign_before_send().unwrap();
+    drop((unsent_lease, unsent));
     let ticket = redirect.await;
     pending(&mut waiting).await;
     drop(waiting);
     drop((queued_lease, queued));
-    assert!(fixed.check_dispatch().await.is_err());
-    let fixed_ticket = fixed.reassign_before_send().unwrap();
-    drop((unsent_lease, unsent));
 
-    let mut other = Box::pin(routes.route_model(session, run, false, OTHER, None));
+    let mut newcomer = Box::pin(routes.route_model(SessionId::new(), None, false, OTHER, None));
     let mut primary =
         Box::pin(routes.route_model(primary_session, primary_run, false, PRIMARY, None));
-    pending(&mut other).await;
+    let mut other = Box::pin(routes.route_model(session, run, false, OTHER, None));
+    pending(&mut newcomer).await;
     pending(&mut primary).await;
+    pending(&mut other).await;
     assert_eq!(routes.local_activity(), (1, 0));
     assert_eq!(routes.swap_check(), SwapCheck::Waiting);
     assert!(!revoked.is_cancelled());
@@ -148,9 +152,14 @@ async fn exercise(approve_again: bool) {
     let deadline = routes.gpus.retry_pair().unwrap();
     assert!(deadline > Instant::now());
     assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    pending(&mut newcomer).await;
+    pending(&mut primary).await;
     let other = other.await.unwrap();
+    drop(ticket);
+    pending(&mut newcomer).await;
     let primary = primary.await.unwrap();
-    drop((ticket, fixed_ticket));
+    drop(fixed_ticket);
+    drop(newcomer.await.unwrap());
     assert_eq!(routes.local_activity(), (0, 2));
     for route in [&other, &primary] {
         assert_eq!(route.context_tokens, Some(262_144));
@@ -488,6 +497,95 @@ async fn a_late_receipt_or_revocation_reaps_the_unpublished_generation() {
         .unwrap();
 }
 
+#[derive(Clone, Copy)]
+enum Cancel {
+    Neither,
+    Window,
+    Ordinary,
+}
+
+async fn pending_window(cancel: Cancel) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let (mut controller, paths, _) = paired(&dir, Workers::default()).await;
+    let routes = controller.routes().unwrap();
+    let first = generation(&mut controller, true);
+    let session = SessionId::new();
+    let run = Some(RunId::new());
+    let ordinary = || routes.route_model(session, run, false, PRIMARY, None);
+    let assignment = ordinary().await.unwrap();
+
+    // Hold the real window queue head while its dedicated profile waits
+    // for the older, still unsent assignment to release the pair.
+    let head = routes.windows.enter().await;
+    let window = routes.windows.request(
+        SessionId::new(),
+        Some(RunId::new()),
+        false,
+        PRIMARY,
+        routes.removals.claim(PRIMARY),
+    );
+    let ManagedEngine::Llama(process) = controller.process().unwrap() else {
+        unreachable!()
+    };
+    process.fixed_pools().next().unwrap().reject_for_test();
+    let ticket = assignment.gate.as_ref().unwrap().reroute().await;
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    drop(assignment);
+    let mut retry = Box::pin(ordinary());
+    pending(&mut retry).await;
+
+    let window = if matches!(cancel, Cancel::Window) {
+        drop((window, head));
+        None
+    } else {
+        Some((window, head))
+    };
+    if matches!(cancel, Cancel::Ordinary) {
+        drop((retry, ticket));
+    } else {
+        assert_eq!(routes.local_activity(), (0, 0));
+        swap(&mut controller, &paths, first).await;
+        generation(&mut controller, false);
+        let route = retry.await.unwrap();
+        drop(ticket);
+        assert_eq!(route.context_tokens, Some(262_144));
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        drop(route);
+    }
+    assert!(!routes.gpus.has_tickets());
+    if let Some((window, head)) = window {
+        // The fixture lacks a dedicated measurement. Reach the normal
+        // validation refusal instead of hanging or losing the request.
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        controller.begin_swap();
+        let result = controller.swap_inventory(&paths).await;
+        controller.ended_swap();
+        assert!(matches!(result.unwrap(), SwapEnd::Unchanged));
+        assert!(matches!(window.await.unwrap(), Routing::Blocked(_)));
+        drop(head);
+    }
+    if matches!(cancel, Cancel::Ordinary) {
+        swap(&mut controller, &paths, first).await;
+    }
+    assert_eq!(routes.window_check(), None);
+    controller
+        .command(&paths, EngineCommand::Stop { force: false })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retirement_precedes_later_window_unless_the_older_request_leaves() {
+    timeout(Duration::from_secs(20), async {
+        for cancel in [Cancel::Neither, Cancel::Ordinary, Cancel::Window] {
+            pending_window(cancel).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn retire_pair(controller: &mut EngineController, paths: &RuntimePaths) -> u32 {
     let first = generation(controller, true);
     let ManagedEngine::Llama(process) = controller.process().unwrap() else {
@@ -496,6 +594,93 @@ async fn retire_pair(controller: &mut EngineController, paths: &RuntimePaths) ->
     process.fixed_pools().next().unwrap().reject_for_test();
     swap(controller, paths, first).await;
     generation(controller, false)
+}
+
+#[tokio::test]
+async fn a_failed_retirement_waits_before_rechecking_the_same_worker() {
+    timeout(Duration::from_secs(20), async {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let (mut controller, paths, _) = paired(&dir, Workers::default()).await;
+        let routes = controller.routes().unwrap();
+        let first = generation(&mut controller, true);
+        let ManagedEngine::Llama(process) = controller.process().unwrap() else {
+            unreachable!()
+        };
+        process.fixed_pools().next().unwrap().reject_for_test();
+        let mut waiting =
+            Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, None));
+        pending(&mut waiting).await;
+        let cwd = std::fs::canonicalize(format!("/proc/{first}/cwd")).unwrap();
+        assert!(cwd.starts_with(&dir));
+        let state = cwd.join("model-state");
+        std::fs::write(&state, "invalid").unwrap();
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        let before = Instant::now();
+        controller.begin_swap();
+        let result = controller.swap_inventory(&paths).await;
+        controller.ended_swap();
+        assert!(result.is_err());
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        let retry = routes.inventory().retry_at.unwrap();
+        assert!(retry >= before + SWAP_RETRY);
+        assert_eq!(generation(&mut controller, true), first);
+        std::fs::remove_file(state).unwrap();
+        pending(&mut waiting).await;
+        sleep_until(retry).await;
+        pending(&mut waiting).await;
+        // The full service interval must remain when startup finishes.
+        let published = Arc::new(std::sync::OnceLock::new());
+        let clock = published.clone();
+        let record = Box::new(move || clock.set(Instant::now()).unwrap());
+        BEFORE_PUBLISH
+            .scope(record, swap(&mut controller, &paths, first))
+            .await;
+        assert!(
+            routes.gpus.retry_pair().unwrap()
+                >= *published.get().unwrap() + Duration::from_secs(30)
+        );
+        let new = waiting.await.unwrap();
+        assert_eq!(new.context_tokens, Some(262_144));
+        assert_ne!(generation(&mut controller, false), first);
+        drop(new);
+        controller
+            .command(&paths, EngineCommand::Stop { force: false })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn deferring_a_stop_does_not_extend_a_launch_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let (mut controller, paths, _) = paired(&dir, Workers::default()).await;
+    let routes = controller.routes().unwrap();
+    let mut added = routes.capacity().models[0].clone();
+    added.id = "new-model".into();
+    let model = added.id.clone();
+    routes.swap_failed(vec![added.clone()], None, "launch failed".into(), 0);
+    let deadline = routes.inventory().retry_at;
+    routes.defer_swap("busy".into());
+    assert!(routes.refusal(&model).is_some());
+    assert_eq!(routes.inventory().retry_at, deadline);
+    assert_eq!(routes.inventory().launch_failure(deadline.unwrap()), None);
+    routes.inventory().failure_pause = Duration::ZERO;
+    routes.swap_failed(vec![added], None, "expired".into(), 1);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(routes.refusal(&model).is_none());
+    routes.defer_swap("status unavailable".into());
+    assert!(routes.refusal(&model).is_none());
+    assert!(routes.waits_for_next(&model));
+    assert_eq!(routes.inventory().failures, 2);
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    controller
+        .command(&paths, EngineCommand::Stop { force: false })
+        .await
+        .unwrap();
 }
 
 async fn recovery_boundary(case: u8) {
@@ -923,4 +1108,67 @@ async fn late_stop_preempts_both_publication_points() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_late_retirement_during_probe_drain_keeps_the_unsent_request() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let workers = Workers::default();
+    let (mut controller, paths, _) = paired(&dir, workers.clone()).await;
+    let routes = controller.routes().unwrap();
+    let first = generation(&mut controller, true);
+    let ManagedEngine::Llama(process) = controller.process().unwrap() else {
+        unreachable!()
+    };
+    let pool = process.fixed_pools().next().unwrap();
+    let session = SessionId::new();
+    let run = Some(RunId::new());
+    let ordinary = || routes.route_model(session, run, false, PRIMARY, None);
+    let assignment = ordinary().await.unwrap();
+    let gate = assignment.gate.as_ref().unwrap();
+    let lease = gate.acquire().unwrap();
+
+    let script = ProbeScript::new(None);
+    script.release();
+    controller.script_probes(script.clone());
+    let request = CapacityProbeRequest {
+        start: CapacityStart::RequestBoundary,
+        ..Default::default()
+    };
+    let Ok((handle, mut transition)) = controller.begin_probe(&paths, request).await else {
+        panic!("expected a probe transition");
+    };
+    // Stop at the drain, after the probe's initial admission checks.
+    pending(&mut transition).await;
+    assert_eq!(handle.run().phase, CapacityPhase::Stopping);
+    assert!(!routes.gpus.has_tickets());
+    pool.reject_for_test();
+    let ticket = gate.reroute().await;
+    drop((lease, assignment));
+    assert!(routes.gpus.has_tickets());
+    assert_eq!(routes.local_activity(), (0, 0));
+    let mut retry = Box::pin(ordinary());
+    pending(&mut retry).await;
+
+    let (mut controller, end) = timeout(Duration::from_secs(10), transition).await.unwrap();
+    controller.ended_probe(&end);
+    assert_eq!(end.run.phase, CapacityPhase::Deferred);
+    assert!(script.trigger().is_none());
+    assert_eq!(generation(&mut controller, true), first);
+    pending(&mut retry).await;
+    swap(&mut controller, &paths, first).await;
+    let solo = generation(&mut controller, false);
+    assert_eq!(*workers.lock().unwrap(), [(2, first), (1, solo)]);
+    let route = timeout(Duration::from_secs(2), retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(route.context_tokens, Some(262_144));
+    drop((ticket, route));
+    assert!(!routes.gpus.has_tickets());
+    controller
+        .command(&paths, EngineCommand::Stop { force: false })
+        .await
+        .unwrap();
 }

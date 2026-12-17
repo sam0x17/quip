@@ -216,7 +216,7 @@ impl LaunchedGpus {
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn retry_at(&self) -> Option<tokio::time::Instant> {
         match self.recovery.as_deref() {
-            Some(Recovery::Single { retry_at, .. }) => Some(*retry_at),
+            Some(Recovery::Single { retry_at, .. }) => *retry_at,
             _ => None,
         }
     }
@@ -946,12 +946,17 @@ impl ManagedLlamaPlan {
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         let recovery = candidate.as_ref().map(|_| {
             let previous = expected.and_then(|d| d.recovery.as_deref());
-            let rollback = only.is_some() && matches!(previous, Some(Recovery::Single { .. }));
-            Recovery::choose(
-                previous,
-                retry.is_some() || rollback,
-                tokio::time::Instant::now(),
-            )
+            // Window and probe restores must bring back the pinned solo
+            // layout even if the timer elapsed during the interruption.
+            // Leave that retry due for the ordinary transition, which has
+            // its own rollback if the pair fails to launch.
+            if only.is_some()
+                && retry.is_none()
+                && let Some(solo @ Recovery::Single { .. }) = previous
+            {
+                return solo.clone();
+            }
+            Recovery::choose(previous, retry.is_some(), tokio::time::Instant::now())
         });
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         let signal = recovery.as_ref().and_then(Recovery::signal);
@@ -1477,11 +1482,26 @@ impl ManagedLlamaPlan {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 impl LaunchedGpus {
+    // Only touch the private rollback snapshot. A new solo interval
+    // starts at publication, even if restoring the router takes a while.
+    pub(super) fn after_failed_launch(mut self) -> Self {
+        if let Some(last @ Recovery::Single { .. }) = self.recovery.as_deref_mut() {
+            *last = Recovery::choose(Some(last), true, tokio::time::Instant::now());
+        }
+        self
+    }
+
+    pub(super) fn published(&mut self, now: tokio::time::Instant) {
+        if let Some(recovery) = self.recovery.as_deref_mut() {
+            recovery.published(now);
+        }
+    }
+
     pub(super) fn expire_for_test(&mut self) {
         let Some(Recovery::Single { retry_at, .. }) = self.recovery.as_deref_mut() else {
             panic!("solo cooldown")
         };
-        *retry_at = tokio::time::Instant::now();
+        *retry_at = Some(tokio::time::Instant::now());
     }
 }
 

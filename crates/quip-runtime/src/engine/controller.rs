@@ -292,9 +292,9 @@ struct Inventory {
     retry_at: Option<Instant>,
     /// Why the last swap was deferred, which the daemon's log says once.
     deferred: Option<String>,
-    /// Why the last swap's generation did not start. Until `retry_at`, a
-    /// request for an added model is refused with it.
-    failed: Option<String>,
+    /// A failed launch refuses the added models for its own pause. Later
+    /// deferrals of the stop check must not renew that refusal.
+    failed: Option<(String, Instant)>,
     /// The swaps in a row whose generation did not start, which double the
     /// pause before the next.
     failures: u32,
@@ -321,6 +321,20 @@ impl Inventory {
             swap_wait: SWITCH_MAX_WAIT,
             drain_wait: SWITCH_MAX_WAIT,
             failure_pause: SWAP_FAILED_PAUSE,
+        }
+    }
+
+    fn launch_failure(&self, now: Instant) -> Option<(&str, Duration)> {
+        let (reason, until) = self.failed.as_ref()?;
+        (now < *until).then(|| (reason.as_str(), *until - now))
+    }
+
+    fn defer(&mut self) {
+        let now = Instant::now();
+        let retry_at = now + SWAP_RETRY;
+        self.retry_at = Some(self.retry_at.map_or(retry_at, |at| at.max(retry_at)));
+        if let Some(since) = &mut self.wanted_since {
+            *since = now;
         }
     }
 
@@ -418,6 +432,22 @@ struct HealthGate {
 }
 
 impl HealthGate {
+    // The caller must already have proof of a non-send. The ticket
+    // preserves the old assignment order even if the GPU choice and
+    // worker count have not changed yet.
+    fn retirement_ticket(&self, proof: Box<dyn Send>) -> Box<dyn Send> {
+        // Independently assigned workers retain their own family rank
+        // in the proof. They must never wait behind a second queue.
+        #[cfg(test)]
+        if self.promised.is_some() {
+            return proof;
+        }
+        match &self.order {
+            Some(order) => Box::new((proof, order.preserve())),
+            None => proof,
+        }
+    }
+
     fn check_redirect(&self) -> std::result::Result<(), String> {
         #[cfg(test)]
         if let Some(window) = self.promised
@@ -541,7 +571,11 @@ impl InferenceGate for HealthGate {
             .lock()
             .expect("GPU redirect")
             .take()
-            .or_else(|| self.gate.reassign_before_send())?;
+            .or_else(|| {
+                self.gate
+                    .reassign_before_send()
+                    .map(|proof| self.retirement_ticket(proof))
+            })?;
         Some(Box::new((ticket, self.claim.clone())))
     }
 
@@ -553,7 +587,11 @@ impl InferenceGate for HealthGate {
             .lock()
             .expect("GPU redirect")
             .take()
-            .or_else(|| self.gate.reassign_refused())?;
+            .or_else(|| {
+                self.gate
+                    .reassign_refused()
+                    .map(|proof| self.retirement_ticket(proof))
+            })?;
         Some(Box::new((ticket, self.claim.clone())))
     }
 
@@ -571,7 +609,7 @@ impl InferenceGate for HealthGate {
             let ticket = tokio::select! {
                 biased;
                 ticket = switch => ticket,
-                () = self.activity.retiring.cancelled() => Box::new(()) as Box<dyn Send>,
+                () = self.activity.retiring.cancelled() => self.retirement_ticket(Box::new(())),
             };
             Box::new((ticket, self.claim.clone())) as Box<dyn Send>
         })
@@ -598,7 +636,7 @@ impl InferenceGate for HealthGate {
 /// How often a probe's drain looks at local inference again.
 const IDLE_POLL: Duration = Duration::from_millis(100);
 
-/// How long after the engine refused a swap as busy it is tried again.
+/// Time before retrying a deferred swap, including a failed stop check.
 const SWAP_RETRY: Duration = Duration::from_secs(5);
 
 /// A cancelled stream has already exceeded the ledger's drain bound.
@@ -739,10 +777,7 @@ impl EngineRoutes {
     /// A probe owns the controller while draining. Give it back when
     /// a waiting chat needs a profile switch to finish its turn.
     fn drain_ready(&self) -> bool {
-        self.is_idle()
-            || self.window_check().is_some()
-            || self.gpus.pending()
-            || self.retiring_fixed()
+        self.is_idle() || self.probe_conflict().is_some()
     }
 
     async fn idle(&self) {
@@ -1146,9 +1181,10 @@ impl EngineRoutes {
             .min(SWAP_FAILED_PAUSE_MAX);
         inventory.added = added;
         inventory.next = next;
-        inventory.failed = Some(reason);
+        let retry_at = Instant::now() + pause;
+        inventory.failed = Some((reason, retry_at));
         inventory.failures = failures + 1;
-        inventory.retry_at = Some(Instant::now() + pause);
+        inventory.retry_at = Some(retry_at);
         pause
     }
 
@@ -1157,8 +1193,7 @@ impl EngineRoutes {
     /// before it is tried again has not passed.
     fn refusal(&self, model: &str) -> Option<String> {
         let inventory = self.inventory();
-        let reason = inventory.failed.as_ref()?;
-        let left = inventory.retry_at?.checked_duration_since(Instant::now())?;
+        let (reason, left) = inventory.launch_failure(Instant::now())?;
         if !inventory.added.iter().any(|row| row.id == model) {
             return None;
         }
@@ -1184,14 +1219,9 @@ impl EngineRoutes {
     /// new reason once.
     fn defer_swap(&self, reason: String) -> SwapEnd {
         let mut inventory = self.inventory();
-        inventory.retry_at = Some(Instant::now() + SWAP_RETRY);
-        if let Some(since) = &mut inventory.wanted_since {
-            *since = Instant::now();
-        }
+        inventory.defer();
         if inventory.deferred.as_ref() != Some(&reason) {
-            eprintln!(
-                "quip: the engine waits to add the models installed since it launched: {reason}"
-            );
+            eprintln!("quip: the engine will retry the pending profile change: {reason}");
             inventory.deferred = Some(reason);
         }
         SwapEnd::Deferred
@@ -1834,7 +1864,7 @@ impl EngineController {
         let health = Arc::new(HealthMonitor::new(&paths.state));
         let mut plan = plan;
         plan.observe_health(&health);
-        let (mut config, process) = if inhibited {
+        let (mut config, mut process) = if inhibited {
             (plan.next_execution(paths, None).await?, None)
         } else {
             match plan.launch(paths).await {
@@ -1864,8 +1894,6 @@ impl EngineController {
         let mut routes = EngineRoutes::new(capacity.clone(), health);
         routes.removals.restore(&directory, &capacity);
         let routes = Arc::new(routes);
-        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-        let mut process = process;
         if process.is_some() {
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             let _guard = match accept_inventory(paths, &mut process) {
@@ -1875,8 +1903,8 @@ impl EngineController {
                     return Err(error);
                 }
             };
-            routes.gpus.published(process.as_ref(), &plan);
             record_applied(paths, &routes, &mut config);
+            routes.gpus.published(process.as_mut(), &plan);
             routes.publish(
                 config
                     .managed_inference
@@ -2079,6 +2107,8 @@ impl EngineController {
         // generation does not start.
         let previous = routes.served_ids();
         let devices = routes.gpus.ordinary();
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let mut devices = devices;
         let (added, next, failures) = {
             let inventory = routes.inventory();
             (
@@ -2093,15 +2123,13 @@ impl EngineController {
             Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Busy => {
                 return Ok(routes.defer_swap(error.message));
             }
-            #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-            Err(error) if routes.single_until().is_some() => {
-                // A failed status check did not stop or replace anything.
-                // Keep the existing ownership checks on each dispatch,
-                // and surface the error rather than spin the swap loop.
-                routes.defer_swap(error.to_string());
+            Err(error) => {
+                // The old generation is still published. A retiring pool
+                // must keep its queue closed, even before a replacement
+                // has started the single-worker cooldown.
+                routes.inventory().defer();
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         // The last stop check can span a settings edit. Leave this
         // generation and its queue intact for the GPU transition.
@@ -2155,7 +2183,13 @@ impl EngineController {
                     return Err(error);
                 }
                 Err(_) if routes.swap_stop_requested() => continue,
-                Err(error) if failure.is_none() => failure = Some(error),
+                Err(error) if failure.is_none() => {
+                    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+                    {
+                        devices = devices.map(|previous| previous.after_failed_launch());
+                    }
+                    failure = Some(error);
+                }
                 Err(error) => {
                     routes.revoke();
                     managed.show_next_capacity(paths).await;
@@ -2393,14 +2427,14 @@ impl Managed {
         // It holds new work until a compatible worker is ready.
         #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
         let _guard = accept_inventory(paths, &mut self.process)?;
-        self.routes
-            .gpus
-            .published(self.process.as_ref(), self.plan.as_ref());
         let capacity = Arc::new(GenerationCapacity::with_health(
             config,
             Some(&self.routes.health),
         ));
         record_applied(paths, &self.routes, config);
+        self.routes
+            .gpus
+            .published(self.process.as_mut(), self.plan.as_ref());
         self.routes.publish_generation(
             config
                 .managed_inference

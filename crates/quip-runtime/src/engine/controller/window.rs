@@ -23,7 +23,10 @@ pub(super) struct Windows {
     waiters: AtomicU64,
     pub(super) switching: AtomicBool,
     pub(super) stale: AtomicBool,
-    pending: Mutex<Option<Request>>,
+    /// Only the semaphore head can enter normally. An older unsent
+    /// assignment can return ahead of it on a GPU ticket. Such a request
+    /// has already passed the priority check under the transition lock.
+    pending: Mutex<Vec<Request>>,
     retry: Mutex<Option<Instant>>,
     restore_by: Mutex<Option<Instant>>,
 }
@@ -90,7 +93,9 @@ impl Windows {
         claim: removal::Claim,
     ) -> oneshot::Receiver<Routing> {
         let (reply, receive) = oneshot::channel();
-        let replaced = self.pending.lock().expect("window queue").replace(Request {
+        let mut pending = self.pending.lock().expect("window queue");
+        pending.retain(|request| !request.reply.is_closed());
+        pending.push(Request {
             session,
             run,
             private,
@@ -98,27 +103,29 @@ impl Windows {
             claim,
             reply,
         });
-        debug_assert!(replaced.is_none_or(|request| request.reply.is_closed()));
         receive
     }
 
     pub(super) fn cancel_pending(&self) {
-        self.pending.lock().expect("window queue").take();
+        self.pending.lock().expect("window queue").clear();
+        self.reset_deadlines();
+    }
+
+    fn reset_deadlines(&self) {
         *self.retry.lock().expect("window retry") = None;
         *self.restore_by.lock().expect("window restoration") = None;
     }
 
-    fn pending(&self) -> Option<(SessionId, Option<RunId>)> {
-        let mut pending = self.pending.lock().expect("window queue");
-        if pending
-            .as_ref()
-            .is_some_and(|request| request.reply.is_closed())
-        {
-            pending.take();
+    fn put_back(&self, request: Option<Request>) {
+        if let Some(request) = request.filter(|request| !request.reply.is_closed()) {
+            self.pending.lock().expect("window queue").push(request);
         }
-        pending
-            .as_ref()
-            .map(|request| (request.session, request.run))
+    }
+
+    pub(super) fn pending(&self) -> Option<(SessionId, Option<RunId>)> {
+        let mut pending = self.pending.lock().expect("window queue");
+        pending.retain(|request| !request.reply.is_closed());
+        pending.last().map(|request| (request.session, request.run))
     }
 }
 
@@ -210,6 +217,13 @@ impl EngineRoutes {
         if !self.temporary_window() {
             let owner = self.windows.pending()?;
             if self.gpus.ahead(owner) {
+                // An older unsent request may need another generation
+                // before it can reclaim its place. Let the normal swap
+                // check run for retirement or an installation it awaits.
+                // Keep the receiver queued through that transition.
+                if self.retiring_fixed() || self.inventory().waiters > 0 {
+                    return None;
+                }
                 return Some(SwapCheck::Waiting);
             }
         } else if self.gpus.reading_limit() {
@@ -275,18 +289,33 @@ impl Managed {
                 // The temporary worker exited on its own. Its route
                 // has now been released, and waiters still need a wake.
                 routes.current.lock().expect("engine routes mutex").take();
-                routes.windows.cancel_pending();
+                routes.windows.reset_deadlines();
                 return self.restore_window(paths, true).await;
             }
             routes.windows.cancel_pending();
             return Ok(SwapEnd::Unchanged);
+        };
+        // Claim only the selected request before awaiting the stop check.
+        // A watcher can prune a cancelled sender during that wait. Popping
+        // afterwards could start or fail a different chat on its behalf.
+        // Restoration never claims the next ordinary request.
+        let pending = if restore {
+            None
+        } else {
+            let mut queue = routes.windows.pending.lock().expect("window queue");
+            let Some(request) = queue.last() else {
+                return Ok(SwapEnd::Unchanged);
+            };
+            if request.reply.is_closed() || routes.gpus.ahead((request.session, request.run)) {
+                return Ok(SwapEnd::Unchanged);
+            }
+            queue.pop()
         };
         // The ordinary generation may still be draining an abandoned
         // stream after its last healthy assignment finished. Release the
         // head of the FIFO without interrupting that generation or marking
         // the measured profile stale.
         if !restore && routes.has_orphaned_rows() {
-            let pending = routes.windows.pending.lock().expect("window queue").take();
             if let Some(request) = pending {
                 let _ = request.reply.send(Routing::Blocked(format!(
                     "Cannot open the 1M window. {ORPHANED_DRAIN}"
@@ -317,25 +346,22 @@ impl Managed {
             match process.prepare_stop().await {
                 Ok(permit) => Some(permit),
                 Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Busy => {
+                    routes.windows.put_back(pending);
                     *routes.windows.retry.lock().expect("window retry") =
                         Some(Instant::now() + SWAP_RETRY);
                     return Ok(SwapEnd::Deferred);
                 }
                 Err(error) => {
-                    routes.windows.cancel_pending();
                     *routes.windows.retry.lock().expect("window retry") =
                         Some(Instant::now() + SWAP_RETRY);
                     return Err(error);
                 }
             }
         };
-        if routes.swap_stop_requested() {
+        if routes.swap_stop_requested() || (!restore && !routes.gpus.window_allowed(&self.plan)) {
+            routes.windows.put_back(pending);
             return Ok(SwapEnd::Unchanged);
         }
-        if !restore && !routes.gpus.window_allowed(&self.plan) {
-            return Ok(SwapEnd::Unchanged);
-        }
-        let pending = routes.windows.pending.lock().expect("window queue").take();
         let request = match pending {
             Some(waiting) if waiting.reply.is_closed() => return Ok(SwapEnd::Unchanged),
             Some(waiting) => {
@@ -354,7 +380,7 @@ impl Managed {
                 }
                 let valid = self.plan.still_valid(paths, ordinary.as_ref()).await;
                 if !routes.gpus.window_allowed(&self.plan) {
-                    *routes.windows.pending.lock().expect("window queue") = Some(waiting);
+                    routes.windows.put_back(Some(waiting));
                     return Ok(SwapEnd::Unchanged);
                 }
                 if !valid {
@@ -377,7 +403,7 @@ impl Managed {
         // There are no assignments. Earlier runs in retry backoff must
         // survive this planned reload.
         routes.current.lock().expect("engine routes mutex").take();
-        routes.windows.cancel_pending();
+        routes.windows.reset_deadlines();
         let stopped = match permit {
             Some(permit) => process.stop_prepared(permit).await.is_ok(),
             None => false,

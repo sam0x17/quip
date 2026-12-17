@@ -1044,6 +1044,42 @@ impl Managed {
     }
 }
 
+impl EngineRoutes {
+    // The probe owns the transition lock. A chat waiting for a new
+    // worker cannot make progress until the probe yields the controller.
+    pub(super) fn probe_conflict(&self) -> Option<&'static str> {
+        if self.retiring_fixed() {
+            return Some("Quip is replacing the local worker. Retry the probe after it restarts.");
+        }
+        if self.gpus.pending() && !self.is_idle() {
+            return Some("A chat is waiting for a GPU change. Retry the probe after it finishes.");
+        }
+        // Even after a switch or rollback, a turn can still be preparing
+        // to reclaim its place. Stopping production would revoke its ticket.
+        if self.gpus.has_tickets() {
+            return Some(
+                "A chat is resuming after a GPU change. Retry the probe after it finishes.",
+            );
+        }
+        // A pending window may be yielding to an installation or a GPU
+        // change. It still needs its receiver, even when no swap is due.
+        if self.temporary_window() || self.windows.pending().is_some() {
+            return Some("A chat needs the 1M profile. Retry the probe after it finishes.");
+        }
+        if self.inventory().waiters > 0 {
+            return Some("A chat is waiting for a new model. Retry the probe after it loads.");
+        }
+        None
+    }
+
+    fn check_probe_stop(&self) -> Result<(), ProductionError> {
+        match self.probe_conflict() {
+            Some(reason) => Err(ProductionError::Busy(reason.into())),
+            None => Ok(()),
+        }
+    }
+}
+
 impl ProbeHost for DaemonHost {
     async fn drained(&mut self) {
         let routes = self.routes();
@@ -1068,31 +1104,15 @@ impl ProbeHost for DaemonHost {
     }
 
     async fn stop_production(&mut self) -> Result<(), ProductionError> {
-        let (wait, cancel) = (self.wait, self.cancel.clone());
+        let (wait, cancel, policy) = (self.wait, self.cancel.clone(), self.policy);
         let managed = self.managed();
         let routes = managed.routes.clone();
-        // The controller cannot reload the engine for a queued turn
-        // while this probe holds it. Recheck under the transition lock.
-        if routes.retiring_fixed() {
+        routes.check_probe_stop()?;
+        // A waiter can cancel while the probe acquires the transition
+        // lock. Its departure does not give us a turn boundary.
+        if policy != CapacityStart::RequestBoundary && !routes.is_idle() {
             return Err(ProductionError::Busy(
-                "Quip is replacing the local worker. Retry the probe after it restarts.".into(),
-            ));
-        }
-        if routes.gpus.pending() && !routes.is_idle() {
-            return Err(ProductionError::Busy(
-                "A chat is waiting for a GPU change. Retry the probe after it finishes.".into(),
-            ));
-        }
-        // Even after a switch or rollback, a turn can still be preparing
-        // to reclaim its place. Stopping production would revoke its ticket.
-        if routes.gpus.has_tickets() {
-            return Err(ProductionError::Busy(
-                "A chat is resuming after a GPU change. Retry the probe after it finishes.".into(),
-            ));
-        }
-        if routes.window_check().is_some() {
-            return Err(ProductionError::Busy(
-                "A chat needs the 1M profile. Retry the probe after it finishes.".into(),
+                "A turn is still active. Retry the probe after it finishes.".into(),
             ));
         }
         if managed.process.is_none() {
@@ -1117,6 +1137,9 @@ impl ProbeHost for DaemonHost {
                 () = tokio::time::sleep(IDLE_POLL) => {}
             }
         }
+        // An unsent assignment may return a priority ticket as it
+        // releases the final lease. Revoking it would lose the chat.
+        routes.check_probe_stop()?;
         let process = managed.process.as_mut().expect("running production engine");
         let permit = match process.prepare_stop().await {
             Ok(permit) => permit,
@@ -1128,6 +1151,8 @@ impl ProbeHost for DaemonHost {
             }
             Err(error) => return Err(ProductionError::Failed(error.to_string())),
         };
+        // Status and listener checks also yield to other tasks.
+        routes.check_probe_stop()?;
         routes.revoke();
         if let Err(error) = process.stop_prepared(permit).await {
             // Whatever is left of it must not hold the lease for the probe.
@@ -1148,7 +1173,15 @@ impl ProbeHost for DaemonHost {
         } else if matches!(self.managed().plan.as_ref(), EnginePlan::Llama(_)) {
             return Err("the probe could not verify the GPUs for this measurement".into());
         }
-        self.launch_production().await
+        let result = self.launch_production().await;
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if result.is_err() {
+            self.previous_gpus = self
+                .previous_gpus
+                .take()
+                .map(LaunchedGpus::after_failed_launch);
+        }
+        result
     }
 
     async fn launch_production(&mut self) -> Result<(), String> {

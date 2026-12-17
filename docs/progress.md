@@ -173,7 +173,21 @@ still waiting for admission can switch workers before sending its
 prompt. In tests, waiting requests check each GPU again after admission
 and before sending. A worker that retires during preparation can return
 an unsent request to the queue. A submitted request never takes this
-path. Probes yield while the worker retires. Additional layouts still need managed hardware tests.
+path. Probes yield even when a worker retires while the probe waits
+for running requests to finish.
+
+If the worker status check fails before replacement, Quip waits at
+least five seconds before retrying with the same inventory. The delay
+cannot renew an expired refusal for a newly installed model. In Linux
+tests, queued requests keep their order through retirement even when a
+newer request reaches the replacement first. If an older request now
+needs a dedicated window, the next chat keeps its place in the queue.
+Cancelling a window during a worker check cannot transfer that check
+to another chat. Capacity probes yield to chats waiting for a new model
+or a dedicated window, including while GPU limits change.
+The single-slot interval starts when Quip publishes the replacement.
+These tests use simulated workers. Additional layouts still need
+managed hardware tests.
 
 Quip can install [conversation transfer skills](interchange.md) for
 Claude Code and Codex. Those skills stay out of Quip's own catalog.

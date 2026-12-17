@@ -271,7 +271,7 @@ impl GpuSwitch {
         }
     }
 
-    pub(super) fn published(&self, process: Option<&ManagedEngine>, plan: &EnginePlan) {
+    pub(super) fn published(&self, process: Option<&mut ManagedEngine>, plan: &EnginePlan) {
         let Some(ManagedEngine::Llama(engine)) = process else {
             return;
         };
@@ -281,6 +281,12 @@ impl GpuSwitch {
         let mut state = self.state();
         state.reader = Some(plan.gpu_choice.clone());
         state.saved = Some(plan.saved_choice());
+        // Start a new recovery interval after recording the launch and
+        // reading the saved choice, just before publishing the routes.
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        if let Some(devices) = &mut engine.launched_on {
+            devices.published(Instant::now());
+        }
         state.ordinary = engine.launched_on.clone();
         state.revision += 1;
         // Restoring the current GPUs does not consume a different saved
@@ -765,6 +771,8 @@ impl Managed {
                 routes.incompatible_restore(target, &format!("Could not switch GPUs. {error}"))
             );
         }
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let previous = previous.after_failed_launch();
         routes.gpus.state().switching = Some(previous.labels.clone());
         match self
             .launch_gpu_generation(paths, &served, Some(&previous))
@@ -810,7 +818,7 @@ impl Drop for Ticket {
         self.switch
             .state()
             .tickets
-            .retain(|(id, ..)| *id != self.serial);
+            .retain(|(_, _, ticket)| !std::ptr::eq(ticket.as_ptr(), self));
         self.switch.wake();
     }
 }
@@ -854,9 +862,26 @@ impl DispatchOrder {
         if !recheck_due && !state.redirecting() {
             return None;
         }
-        // The slot normally serializes these calls. A held dispatch may
-        // re-enter admission out of order.
+        Some(Box::new(self.ticket(&mut state)))
+    }
+
+    pub(super) fn preserve(&self) -> Arc<Ticket> {
+        self.ticket(&mut self.switch.state())
+    }
+
+    fn ticket(&self, state: &mut State) -> Arc<Ticket> {
+        // A retiring worker and a concurrent settings change can return
+        // the same assignment. Keep a single priority until its last
+        // owner releases it, even if another ticket is being dropped.
         let index = state.tickets.partition_point(|(id, ..)| *id < self.serial);
+        if let Some((serial, _, prior)) = state.tickets.get(index)
+            && *serial == self.serial
+        {
+            if let Some(existing) = prior.upgrade() {
+                return existing;
+            }
+            state.tickets.remove(index);
+        }
         let ticket = Arc::new(Ticket {
             switch: self.switch.clone(),
             serial: self.serial,
@@ -864,7 +889,7 @@ impl DispatchOrder {
         state
             .tickets
             .insert(index, (self.serial, self.owner, Arc::downgrade(&ticket)));
-        Some(Box::new(ticket))
+        ticket
     }
 
     pub(super) async fn reroute(&self) -> Box<dyn Send> {

@@ -1749,3 +1749,294 @@ async fn a_budget_increase_takes_a_request_boundary_under_continuous_demand() {
     routes.set_owners(0);
     fixture.stop().await;
 }
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_late_retirement_ticket_can_request_a_window_without_displacing_the_head() {
+    for (cancel_old, cancel_head) in [(false, false), (true, false), (false, true)] {
+        let mut fixture = Fixture::start().await;
+        let routes = fixture.routes.clone();
+        let owner = SessionId::new();
+        // Capture the order of an unsent assignment. Its model preferences
+        // can change before it re-enters the queue on the replacement.
+        let order = routes.gpus.order((owner, None)).unwrap();
+        let head = fixture.request(true);
+        bounded(routes.wanted()).await;
+        let original = routes.windows.pending().unwrap();
+        let ticket = order.preserve();
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        let model = fixture.model.clone();
+        let retry = tokio::spawn({
+            let routes = routes.clone();
+            async move {
+                routes
+                    .routing(owner, None, false, &model, Some(FULL_CONTEXT_TOKENS))
+                    .await
+            }
+        });
+        bounded(async {
+            while routes.windows.pending() == Some(original) && !retry.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(routes.windows.pending(), Some((owner, None)));
+        assert!(!head.is_finished());
+        let head = if cancel_head {
+            head.abort();
+            assert!(matches!(head.await, Err(error) if error.is_cancelled()));
+            None
+        } else {
+            Some(head)
+        };
+        if cancel_old {
+            retry.abort();
+            assert!(matches!(retry.await, Err(error) if error.is_cancelled()));
+            drop(ticket);
+        } else {
+            fixture.swap().await.unwrap();
+            let active = ready(retry, FULL_CONTEXT_TOKENS).await;
+            drop(ticket);
+            assert!(head.as_ref().is_none_or(|next| !next.is_finished()));
+            drop(active);
+            fixture.swap().await.unwrap();
+            assert!(!routes.temporary_window());
+        }
+        if let Some(head) = head {
+            assert_eq!(routes.windows.pending(), Some(original));
+            fixture.swap().await.unwrap();
+            drop(ready(head, FULL_CONTEXT_TOKENS).await);
+            fixture.swap().await.unwrap();
+        }
+        assert!(routes.windows.pending().is_none());
+        assert!(!routes.temporary_window());
+        assert!(!routes.stop_would_interrupt());
+        fixture.stop().await;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_pending_model_upgrade_can_drain_ahead_of_a_later_dedicated_window() {
+    for cancel in [true, false] {
+        let mut fixture = Fixture::start().await;
+        let routes = fixture.routes.clone();
+        let owner = SessionId::new();
+        let order = routes.gpus.order((owner, None)).unwrap();
+        let head = fixture.request(true);
+        bounded(routes.wanted()).await;
+        let original = routes.windows.pending().unwrap();
+        let ticket = order.preserve();
+        let mut addition = routes.capacity().models[0].clone();
+        addition.id = "added-model".to_owned();
+        routes.inventory().added.push(addition.clone());
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        let retry = tokio::spawn({
+            let routes = routes.clone();
+            let model = addition.id.clone();
+            async move { routes.routing(owner, None, false, &model, None).await }
+        });
+        bounded(routes.wanted()).await;
+        assert_eq!(routes.inventory().waiters, 1);
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        assert_eq!(routes.windows.pending(), Some(original));
+        if cancel {
+            retry.abort();
+            assert!(matches!(retry.await, Err(error) if error.is_cancelled()));
+        } else {
+            routes.swap_failed(vec![addition], None, "launch failed".into(), 0);
+            routes.generations.send_modify(|n| *n += 1);
+            assert!(matches!(bounded(retry).await.unwrap(), Routing::Blocked(_)));
+        }
+        assert_eq!(routes.inventory().waiters, 0);
+        drop(ticket);
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        fixture.swap().await.unwrap();
+        drop(ready(head, FULL_CONTEXT_TOKENS).await);
+        fixture.swap().await.unwrap();
+        fixture.stop().await;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_probe_yields_to_a_chat_waiting_for_an_installed_model() {
+    for start in [CapacityStart::Idle, CapacityStart::TurnBoundary] {
+        check_probe_with_waiting_chat(start).await;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_probe_yields_to_a_window_while_a_lower_gpu_limit_is_being_read() {
+    check_probe_with_waiting_chat(CapacityStart::RequestBoundary).await;
+}
+
+#[cfg(target_arch = "x86_64")]
+async fn check_probe_with_waiting_chat(start: CapacityStart) {
+    let mut fixture = Fixture::start_on(None, true).await;
+    fixture.install_other().await;
+    let routes = fixture.routes.clone();
+    let waiting = tokio::spawn({
+        let routes = routes.clone();
+        async move {
+            routes
+                .routing(SessionId::new(), None, false, "qwen4-standard", None)
+                .await
+        }
+    });
+    bounded(async {
+        while routes.inventory().waiters == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let window = if start == CapacityStart::RequestBoundary {
+        let head = fixture.request(true);
+        bounded(async {
+            while routes.windows.pending().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let mut watch = fixture.controller.gpu_watch().unwrap();
+        fixture.lower_budget();
+        bounded(watch.changed()).await;
+        assert!(routes.gpus.reading_limit() && !routes.gpus.pending());
+        assert!(routes.window_check().is_none());
+        Some(head)
+    } else {
+        None
+    };
+    routes.set_owners(1 + usize::from(window.is_some()));
+    let before = fixture.status().await.process_id.unwrap();
+    let script = ProbeScript::new(None);
+    script.release();
+    fixture.controller.script_probes(script.clone());
+    let request = CapacityProbeRequest {
+        start,
+        ..Default::default()
+    };
+    let Ok((_handle, transition)) = fixture
+        .controller
+        .begin_probe(&fixture.paths, request)
+        .await
+    else {
+        panic!("expected a probe transition");
+    };
+    let (controller, end) = tokio::time::timeout(Duration::from_secs(5), transition)
+        .await
+        .expect("a probe cannot drain a turn waiting on its controller");
+    fixture.controller = controller;
+    fixture.controller.ended_probe(&end);
+    assert_eq!(end.run.phase, CapacityPhase::Deferred);
+    assert!(script.trigger().is_none());
+    assert_eq!(fixture.status().await.process_id, Some(before));
+    assert!(!routes.dispatch_closed());
+    if let Some(head) = window {
+        assert!(routes.windows.pending().is_some());
+        head.abort();
+        assert!(matches!(head.await, Err(error) if error.is_cancelled()));
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+    } else {
+        fixture.swap().await.unwrap();
+        assert!(matches!(bounded(waiting).await.unwrap(), Routing::Ready(_)));
+    }
+    routes.set_owners(0);
+    assert_eq!(routes.inventory().waiters, 0);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_cancelled_window_cannot_hand_its_stop_check_to_a_later_chat() {
+    let mut fixture = Fixture::start().await;
+    let routes = fixture.routes.clone();
+    let owner = SessionId::new();
+    let first = routes.gpus.order((owner, None)).unwrap();
+    let second = routes.gpus.order((SessionId::new(), None)).unwrap();
+    let head = fixture.request(true);
+    bounded(routes.wanted()).await;
+    let original = routes.windows.pending().unwrap();
+    let first = first.preserve();
+    let second = second.preserve();
+    let retry = tokio::spawn({
+        let routes = routes.clone();
+        let model = fixture.model.clone();
+        async move {
+            routes
+                .routing(owner, None, false, &model, Some(FULL_CONTEXT_TOKENS))
+                .await
+        }
+    });
+    bounded(routes.wanted()).await;
+    assert_eq!(routes.windows.pending(), Some((owner, None)));
+    let result = {
+        let mut swap = std::pin::pin!(fixture.swap());
+        // Let the transition start checking the current process.
+        tokio::select! {
+            biased;
+            _ = &mut swap => panic!("expected an asynchronous stop check"),
+            () = std::future::ready(()) => {}
+        }
+        retry.abort();
+        assert!(matches!(retry.await, Err(error) if error.is_cancelled()));
+        drop(first);
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        assert_eq!(routes.windows.pending(), Some(original));
+        swap.await.unwrap()
+    };
+    assert!(matches!(result, SwapEnd::Unchanged));
+    assert_eq!(routes.windows.pending(), Some(original));
+    assert!(!head.is_finished());
+    drop(second);
+    fixture.swap().await.unwrap();
+    drop(ready(head, FULL_CONTEXT_TOKENS).await);
+    fixture.swap().await.unwrap();
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_cancelled_waiter_cannot_turn_a_drain_into_a_probe_during_another_turn() {
+    let mut fixture = Fixture::start().await;
+    let routes = fixture.routes.clone();
+    let waiting = fixture.request(true);
+    bounded(routes.wanted()).await;
+    routes.set_owners(2);
+    let hold = routes.transition.lock().await;
+    let script = ProbeScript::new(None);
+    script.release();
+    fixture.controller.script_probes(script.clone());
+    let request = CapacityProbeRequest {
+        start: CapacityStart::Idle,
+        ..Default::default()
+    };
+    let Ok((_handle, transition)) = fixture
+        .controller
+        .begin_probe(&fixture.paths, request)
+        .await
+    else {
+        panic!("expected a probe transition");
+    };
+    let cancel = async {
+        while !routes.dispatch_closed() {
+            tokio::task::yield_now().await;
+        }
+        // Only the chat that prompted the probe to yield goes away.
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+        routes.set_owners(1);
+        assert!(!routes.drain_ready());
+        drop(hold);
+    };
+    let ((controller, end), ()) = bounded(async { tokio::join!(transition, cancel) }).await;
+    fixture.controller = controller;
+    fixture.controller.ended_probe(&end);
+    assert_eq!(end.run.phase, CapacityPhase::Deferred);
+    assert!(script.trigger().is_none());
+    assert!(!routes.dispatch_closed());
+    routes.set_owners(0);
+    fixture.stop().await;
+}

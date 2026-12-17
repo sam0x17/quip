@@ -36,6 +36,51 @@ fn route(switch: &Arc<GpuSwitch>, owner: Owner) -> Arc<HealthGate> {
     })
 }
 
+#[tokio::test]
+async fn retirement_preserves_a_proven_refusal_behind_a_cancellable_head() {
+    struct Refused(std::sync::atomic::AtomicBool);
+    impl InferenceGate for Refused {
+        fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
+            Ok(Box::new(()))
+        }
+
+        fn reassign_refused(&self) -> Option<Box<dyn Send>> {
+            self.0
+                .swap(false, Ordering::AcqRel)
+                .then(|| Box::new(()) as _)
+        }
+    }
+
+    let switch = Arc::new(GpuSwitch::default());
+    switch.state().ordinary = Some(budget_tests::launch());
+    let older = (SessionId::new(), Some(RunId::new()));
+    let younger = (SessionId::new(), None);
+    let first = route(&switch, older);
+    let mut second = route(&switch, younger);
+    Arc::get_mut(&mut second).unwrap().gate = Arc::new(Refused(true.into()));
+    first.activity.retiring.cancel();
+    second.activity.retiring.cancel();
+    // Retirement is never enough to classify a missing response.
+    assert!(first.reassign_refused().is_none());
+    let tail = second.reassign_refused().unwrap();
+    assert!(second.reassign_refused().is_none());
+    let head = first.reroute().await;
+    // A concurrent GPU edit must share the same ticket for this route.
+    exclude(&switch);
+    let same = first.reroute().await;
+    assert_eq!(switch.state().tickets.len(), 2);
+    assert!(!switch.state().needs_read(&GpuChoice::All));
+    switch.wake();
+    assert!(switch.ahead(younger));
+    drop(head);
+    assert!(switch.ahead(younger));
+    drop(same);
+    assert!(!switch.ahead(younger));
+    assert!(switch.ahead(older));
+    drop(tail);
+    assert!(!switch.has_tickets());
+}
+
 fn provider(listener: &TcpListener) -> OpenAiProvider {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let config = EndpointConfig::new(&format!("{url}/generate"))
@@ -187,6 +232,7 @@ async fn a_lost_reply_does_not_authorize_reassignment_after_an_edit() {
         let answer = tokio::spawn(async move { active.stream(request()).await });
         let stream = received(&listener, "/generate").await;
         exclude(&switch);
+        gate.activity.retiring.cancel();
         drop(stream);
         assert_eq!(
             answer.await.unwrap().unwrap_err().kind,

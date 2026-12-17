@@ -743,6 +743,16 @@ async fn changed_host_or_companion_prevents_both_launches_from_publishing_old_me
 
 #[tokio::test]
 async fn a_failed_pair_runs_one_slot_until_a_fresh_review_at_a_safe_boundary() {
+    failed_pair(false).await;
+}
+
+#[tokio::test]
+async fn a_pinned_restore_keeps_the_solo_deadline_and_rechecks_at_expiry() {
+    failed_pair(true).await;
+}
+
+async fn failed_pair(pinned: bool) {
+    let served = [PRIMARY.to_owned()];
     let root = tempfile::tempdir().unwrap();
     let (mut plan, paths) = fixture(root.path());
     let receipt = measure_on(&plan, 262_144);
@@ -757,7 +767,33 @@ async fn a_failed_pair_runs_one_slot_until_a_fresh_review_at_a_safe_boundary() {
             let Some(Recovery::Single { retry_at, .. }) = previous.recovery.as_deref_mut() else {
                 panic!()
             };
-            *retry_at = tokio::time::Instant::now();
+            *retry_at = Some(tokio::time::Instant::now());
+        }
+        if pinned && index == 3 {
+            // Restoration has no earlier worker to roll back to. Even after
+            // expiry, restore the known solo layout first and leave the
+            // pair retry due for the ordinary inventory transition.
+            let runtime = private(root.path().join("expired-restore"));
+            let prior = snapshot.as_ref().unwrap().retry_at().unwrap();
+            let (config, mut engine) = plan
+                .start_with(
+                    &paths,
+                    false,
+                    snapshot.as_ref(),
+                    Some(&served),
+                    |first, others, stores, layout| {
+                        assert_eq!(layout.sequences(), 1);
+                        launch_fixture_worker(first, others, stores, runtime, layout)
+                    },
+                )
+                .await
+                .unwrap();
+            snapshot = engine.launched_on.clone();
+            let current = snapshot.as_mut().unwrap();
+            current.published(tokio::time::Instant::now());
+            assert_eq!(current.retry_at(), Some(prior));
+            drop(config);
+            engine.stop(false).await.unwrap();
         }
         if index == 5 {
             let stem = crate::capacity::profile_file_stem("llama.cpp", PRIMARY);
@@ -769,7 +805,7 @@ async fn a_failed_pair_runs_one_slot_until_a_fresh_review_at_a_safe_boundary() {
                 &paths,
                 false,
                 snapshot.as_ref(),
-                None,
+                (pinned && index == 2).then_some(served.as_slice()),
                 |first, others, stores, layout| {
                     assert_eq!(layout.sequences(), slots);
                     assert_eq!(
@@ -782,8 +818,11 @@ async fn a_failed_pair_runs_one_slot_until_a_fresh_review_at_a_safe_boundary() {
             .await
             .unwrap();
         assert_eq!(config.capacity.limit, 262_144);
+        let previous = snapshot.as_ref().and_then(LaunchedGpus::retry_at);
         snapshot = engine.launched_on.clone();
-        let current = snapshot.as_ref().unwrap();
+        let current = snapshot.as_mut().unwrap();
+        let published = tokio::time::Instant::now();
+        current.published(published);
         assert_eq!(current.reviewed.is_some(), slots == 2);
         match current.recovery.as_deref() {
             Some(Recovery::Parallel { failed, .. }) => {
@@ -816,8 +855,12 @@ async fn a_failed_pair_runs_one_slot_until_a_fresh_review_at_a_safe_boundary() {
             Some(Recovery::Single { retry_at, backoff }) => {
                 let expected = if index == 4 { 60 } else { 30 };
                 assert_eq!(*backoff, std::time::Duration::from_secs(expected));
-                assert!(*retry_at > tokio::time::Instant::now());
-                assert!(current.retry_at().is_some());
+                if index == 2 {
+                    assert_eq!(*retry_at, previous);
+                } else {
+                    assert_eq!(*retry_at, Some(published + *backoff));
+                }
+                assert!(current.retry_at().unwrap() > tokio::time::Instant::now());
             }
             None => assert_eq!(index, 5),
         }

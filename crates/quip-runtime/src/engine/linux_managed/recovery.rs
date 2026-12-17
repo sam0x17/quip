@@ -17,7 +17,8 @@ pub(super) enum Recovery {
         since: Instant,
     },
     Single {
-        retry_at: Instant,
+        // A newly chosen worker has no deadline until publication.
+        retry_at: Option<Instant>,
         backoff: Duration,
     },
 }
@@ -25,7 +26,9 @@ pub(super) enum Recovery {
 impl Recovery {
     pub(super) fn choose(previous: Option<&Self>, fallback: bool, now: Instant) -> Self {
         let backoff = match previous {
-            Some(last @ Self::Single { retry_at, .. }) if !fallback && now < *retry_at => {
+            Some(last @ Self::Single { retry_at, .. })
+                if !fallback && retry_at.is_none_or(|at| now < at) =>
+            {
                 return last.clone();
             }
             Some(Self::Single { backoff, .. }) => *backoff,
@@ -41,7 +44,7 @@ impl Recovery {
         {
             let backoff = (backoff * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
             Self::Single {
-                retry_at: now + backoff,
+                retry_at: None,
                 backoff,
             }
         } else {
@@ -52,6 +55,16 @@ impl Recovery {
             }
         }
     }
+    pub(super) fn published(&mut self, now: Instant) {
+        match self {
+            Self::Parallel { since, .. } => *since = now,
+            Self::Single { retry_at, backoff } => {
+                // An unrelated refresh can carry a running cooldown.
+                retry_at.get_or_insert(now + *backoff);
+            }
+        }
+    }
+
     pub(super) fn signal(&self) -> Option<&Arc<AtomicBool>> {
         match self {
             Self::Parallel { failed, .. } => Some(failed),
