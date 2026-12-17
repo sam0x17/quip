@@ -191,11 +191,16 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
             .unwrap();
         (index, route, lease)
     };
-    let (i, one, hold_one) = timeout(Duration::from_secs(9), acquire()).await.unwrap();
+    // Each acquisition can cold-start a router on a busy host. The
+    // replacement also retires a cancelled worker, fails its first
+    // launch and backs off twice. Keep the deadline below the healthy
+    // peer's 30-second pause so it cannot free a slot to pass the test.
+    let launch_timeout = Duration::from_secs(20);
+    let (i, one, hold_one) = timeout(launch_timeout, acquire()).await.unwrap();
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert!(!root.path().join("left").exists());
     assert_eq!(routes.agent_sequences(), 1);
-    let (j, two, hold_two) = timeout(Duration::from_secs(9), acquire()).await.unwrap();
+    let (j, two, hold_two) = timeout(launch_timeout, acquire()).await.unwrap();
     let gates = group.current_gates();
     assert_eq!((i, j), (1, 0));
     assert_eq!(routes.agent_sequences(), 2);
@@ -219,7 +224,13 @@ async fn owned_routers_replace_cancelled_member_without_resending_or_interruptin
     assert_eq!(routes.requested_activity().0, (2, 1));
     drop((stream, hold_one, one));
     assert_eq!(routes.agent_sequences(), 1);
-    let (k, three, hold_three) = timeout(Duration::from_secs(9), waiting).await.unwrap();
+    let (k, three, hold_three) = timeout(launch_timeout, waiting).await.unwrap_or_else(|_| {
+        panic!(
+            "replacement timed out after {} launches, {} queued",
+            starts.load(Ordering::SeqCst),
+            group.queued()
+        )
+    });
     assert_eq!(k, i);
     assert_eq!(routes.agent_sequences(), 2);
     assert!(matches!(
