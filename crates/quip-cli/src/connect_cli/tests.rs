@@ -265,24 +265,20 @@ cat
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     for supported in [false, true] {
-        let mut child = std::process::Command::new("/bin/sh")
+        // An unsupported CLI can exit before the parent gets to write.
+        // Keep the selection readable from the start of the help check.
+        let (input, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"selection\n").unwrap();
+        drop(writer);
+        let reply = std::process::Command::new("/bin/sh")
             .args(["-c", OPEN])
             .env_clear()
             .env("HOME", home.path())
             .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
             .env("SUPPORT", if supported { "yes" } else { "no" })
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stdin(input)
+            .output()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"selection\n")
-            .unwrap();
-        let reply = child.wait_with_output().unwrap();
         if supported {
             assert!(reply.status.success());
             assert_eq!(reply.stdout, b"invoked __connect\nselection\n");
