@@ -103,7 +103,7 @@ To track the latest development build instead of crates.io releases, install fro
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup
 ```
 
-The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
+The Git install checks for updates automatically when you open a terminal chat. A successful SSH connection also checks both installations, each with its own settings. Quip reuses Cargo build output in `~/.quip/target`. Run `quip clean` to free that space. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
 Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
 
@@ -195,7 +195,7 @@ In `/settings`, use **Tab** to reach **Prompt & skills**. Inspect the system pro
 
 ### Connecting over SSH
 
-Use `quip connect workstation` to pick a remote chat. Replace `workstation` with an SSH config alias or `user@host`. Both computers need compatible Quip versions. The remote daemon must be running. Check that SSH can log in without prompts and allows Unix socket forwarding.
+Use `quip connect workstation` to pick a remote chat. Replace `workstation` with an SSH config alias or `user@host`. Both computers need compatible Quip versions. The remote daemon must be running. SSH must allow Unix socket forwarding. Follow OpenSSH’s usual prompts for host keys, passwords, passphrases or a security key.
 
 ```sh
 quip connect workstation --chat 'release checklist'
@@ -206,7 +206,7 @@ quip connect workstation --new --dir '~/work/my project' --chat 'design review'
 
 Quote paths starting with `~` so the remote machine expands them. A directory alone opens its most recent chat or creates a new one there. A chat name must match exactly. When names repeat, supply the directory or use the full session ID.
 
-The remote account runs tools and keeps the chat. Your terminal handles the mouse, clipboard and file attachments locally. Anything you attach travels to the remote daemon over SSH. If the connection drops, keep the terminal open. Quip retains your draft and reconnects to the same chat. Paste again if an upload fails. Use `/close` to disconnect and `quip connect --new` to start another chat. Run Quip directly on the host for `/anon`, `/settings`, `/permissions`, `/move` and environment changes.
+The remote account runs tools and keeps the chat. Your terminal handles the mouse, clipboard and file attachments locally. Anything you attach travels to the remote daemon over SSH. If the connection drops, keep the terminal open. Quip retains your draft and reconnects to the same chat. Press **F6** during an outage if SSH needs you to sign in again. Interrupted uploads retry with the original data. After a retry, press **Enter** again to send. Use `/close` to disconnect and `quip connect --new` to start another chat. Run Quip directly on the host for `/anon`, `/settings`, `/permissions`, `/move` and environment changes.
 
 ### Chat flags
 

@@ -155,6 +155,7 @@ pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> 
         Some(TerminalMode::Fullscreen),
         None,
         Presentation::default(),
+        None,
     )
     .await
 }
@@ -166,11 +167,38 @@ pub async fn run_connected(
     session: Option<SessionId>,
     terminal: Option<TerminalMode>,
 ) -> Result<(), TuiError> {
+    run_connected_with_login(paths, session, terminal, None).await
+}
+
+/// Requests a foreground SSH login. The supervisor signals when OpenSSH
+/// has released the terminal. Credentials never pass through this channel.
+pub struct SshLogin {
+    pub request: tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
+    /// Read only the local terminal's keybindings here. The socket and
+    /// daemon settings remain isolated from the local installation.
+    pub keybindings_dir: PathBuf,
+}
+
+/// Attach to a remote chat with optional interactive reauthentication.
+pub async fn run_connected_with_login(
+    paths: RuntimePaths,
+    session: Option<SessionId>,
+    terminal: Option<TerminalMode>,
+    login: Option<SshLogin>,
+) -> Result<(), TuiError> {
     let mode = LaunchMode::Resume {
         session,
         initial_prompt: None,
     };
-    app::run(paths, mode.into(), terminal, None, Presentation::default()).await
+    app::run(
+        paths,
+        mode.into(),
+        terminal,
+        None,
+        Presentation::default(),
+        login,
+    )
+    .await
 }
 
 /// Run chat with a provider for global settings and this run's theme
@@ -184,7 +212,7 @@ pub async fn run_with_settings(
     source: Arc<dyn settings::Source>,
     presentation: Presentation,
 ) -> Result<(), TuiError> {
-    app::run(paths, launch, terminal, Some(source), presentation).await
+    app::run(paths, launch, terminal, Some(source), presentation, None).await
 }
 
 /// What a terminal launch says when it could not reach the daemon, or

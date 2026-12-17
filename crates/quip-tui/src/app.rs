@@ -105,6 +105,7 @@ pub(crate) async fn run(
     requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     presentation: crate::Presentation,
+    login: Option<crate::SshLogin>,
 ) -> Result<(), TuiError> {
     // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
     let _trace = quip_runtime::perf_trace::start("tui");
@@ -129,6 +130,7 @@ pub(crate) async fn run(
             requested_mode,
             settings_source.clone(),
             presentation.clone(),
+            login.as_ref(),
         ))
         .await?
         else {
@@ -154,6 +156,7 @@ async fn run_client(
     requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     presentation: crate::Presentation,
+    login: Option<&crate::SshLogin>,
 ) -> Result<Option<LaunchMode>, TuiError> {
     // An update or restart of the user service leaves no daemon for a
     // while; the chat waits for the next one, saying what it waits for,
@@ -211,6 +214,7 @@ async fn run_client(
         fresh: fresh::State::launch(opening),
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
+        ssh_keybindings: login.map(|ssh| ssh.keybindings_dir.clone()),
         ssh_tip: !paths.is_remote()
             && ["SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"]
                 .iter()
@@ -238,10 +242,15 @@ async fn run_client(
     let saved = startup_settings
         .as_ref()
         .and_then(|settings| settings.as_ref().ok());
-    let loaded = app
-        .paths
-        .as_ref()
-        .map(|paths| presentation::load(paths, saved, &presentation, platform, &[]));
+    let loaded = app.paths.as_ref().map(|paths| {
+        presentation::load(
+            presentation::Directories::new(paths, app.ssh_keybindings.as_deref()),
+            saved,
+            &presentation,
+            platform,
+            &[],
+        )
+    });
     let setting = saved.and_then(|snapshot| snapshot.draft.appearance.theme.clone());
     let mut registry = Registry::default();
     if let Some(loaded) = loaded {
@@ -401,6 +410,30 @@ async fn run_client(
                 dirty |= app.watch_permissions();
             }
             event = events.next() => match event {
+                Some(Ok(Event::Key(key))) if login.is_some() && app.connection.is_some()
+                    && app.keymap.first_match(&[KeyAction::AppSuspend, KeyAction::AppSshLogin], &key) == Some(KeyAction::AppSshLogin)
+                    && key.kind == KeyEventKind::Press => {
+                    app.before_terminal_stop();
+                    drop(events);
+                    terminal.suspend()?;
+                    let (done, mut finished) = tokio::sync::oneshot::channel();
+                    if let Some(login) = login {
+                        let _ = login.request.send(done).await;
+                    }
+                    loop {
+                        tokio::select! {
+                            biased;
+                            // Interrupting OpenSSH must not stop a remote turn.
+                            _ = interrupts.recv() => {},
+                            _ = suspends.recv() => crate::terminal::stop_job().await?,
+                            _ = &mut finished => break,
+                        }
+                    }
+                    terminal = TerminalGuard::enter(layout)?;
+                    events = EventStream::new();
+                    frames.resumed();
+                    dirty = true;
+                }
                 Some(Ok(event)) => {
                     let mut exit = false;
                     probe.filter(event, |event| {
@@ -743,6 +776,8 @@ struct App {
     gpu_wait: Option<String>,
     /// When the attached run's current wait began.
     wait_seen: connection::WaitSeen,
+    /// Local keyboard configuration for a connection offering SSH login.
+    ssh_keybindings: Option<PathBuf>,
     /// The daemon stopped answering, and what its service is doing.
     connection: Option<network::ConnectionView>,
     /// The footer's note on the user service's update queue.
@@ -772,6 +807,9 @@ struct App {
     startup_expanded: bool,
     older: bool,
     drafts: HashMap<SessionId, String>,
+    // Text from a remote chat archived by another client. Never insert
+    // it into the picker or a different chat, even under the same name.
+    orphaned_draft: Option<String>,
     saved_queue_sources: HashMap<SessionId, QueuedText>,
     submitted_queue_source: Option<QueuedText>,
     switching: bool,
@@ -946,6 +984,7 @@ impl Default for App {
             preview_notices: (None, Vec::new()),
             gpu_wait: None,
             wait_seen: connection::WaitSeen::default(),
+            ssh_keybindings: None,
             connection: None,
             service_notice: None,
             conservative_context: None,
@@ -965,6 +1004,7 @@ impl Default for App {
             startup_expanded: false,
             older: false,
             drafts: HashMap::new(),
+            orphaned_draft: None,
             saved_queue_sources: HashMap::new(),
             submitted_queue_source: None,
             switching: false,
@@ -1393,12 +1433,13 @@ impl App {
                 }
                 return (false, true);
             }
-            self.attachments.cancel();
             self.status = "Paste cancelled.".into();
             // A shared cancel/clear binding still clears the editor and arms double-press exit.
             if !matches!(&event, Event::Key(key) if self.keymap.matches(KeyAction::AppClear, key)) {
+                self.cancel_paste();
                 return (false, true);
             }
+            self.attachments.cancel();
         }
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -1750,6 +1791,7 @@ impl App {
                 }
                 self.observe_messages(&nodes);
                 self.agent_panel.attached(&session);
+                self.orphaned_draft = None;
                 self.session = Some(*session);
                 self.branch = Some(branch);
                 self.observe_run(run);
@@ -1847,6 +1889,20 @@ impl App {
                         .as_ref()
                         .is_some_and(|current| current.id == session.id) =>
             {
+                if self.paths.as_ref().is_some_and(RuntimePaths::is_remote) && !self.ephemeral {
+                    // Close the transfer while its original editor is
+                    // still active, recovering edits but never queued Enter.
+                    if self.attachments.reading {
+                        self.cancel_paste();
+                    }
+                    self.orphaned_draft =
+                        if self.screen == Screen::Chat && self.picker_rename.is_none() {
+                            Some(self.editor.text().to_owned())
+                        } else {
+                            self.drafts.get(&session.id).cloned()
+                        }
+                        .filter(|text| !text.is_empty());
+                }
                 self.forget_deleted_chat(&session, "This chat was deleted in another client.");
             }
             Update::Session(session) => self.update_session_metadata(session),
@@ -3799,8 +3855,19 @@ mod tests {
             "Model: qwen-standard · effort low · context 262k"
         );
         let footer = app.inline_document(120, 32).last().unwrap().to_string();
-        assert!(footer.contains("/262k (auto)"), "{footer}");
-        assert!(footer.contains("qwen-standard • low"), "{footer}");
+        assert!(footer.contains("% (auto)"), "{footer}");
+        assert!(
+            footer.trim_end().ends_with("qwen-standard • low • 256K"),
+            "{footer}"
+        );
+        // The daemon can serve a different window than the saved preference.
+        state.display.context_tokens = 131_072;
+        chat_model_update(&mut app, &state, None);
+        let footer = app.inline_document(120, 32).last().unwrap().to_string();
+        assert!(
+            footer.trim_end().ends_with("qwen-standard • low • 128K"),
+            "{footer}"
+        );
     }
 
     #[test]

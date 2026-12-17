@@ -980,3 +980,40 @@ fn a_refused_picker_delete_shows_red_in_the_header() {
     assert_eq!(text.matches(refusal).count(), 1, "{text}");
     assert_eq!(app.rows.len(), 2);
 }
+
+#[test]
+fn external_remote_deletion_keeps_unsent_text_out_of_the_picker_until_copied() {
+    let mut app = attached();
+    let root = tempfile::tempdir().unwrap();
+    let mut paths =
+        quip_runtime::RuntimePaths::new(root.path(), root.path().join("config")).unwrap();
+    paths.remote = true;
+    app.paths = Some(paths);
+    let mut session = app.session.clone().unwrap();
+    let replacement = other_chat(&app, &session.name);
+    app.editor.set_text("private draft").unwrap();
+    app.attachments.reading = true;
+    app.attachments
+        .queue(Event::Paste(" and later edits".into()))
+        .unwrap();
+    app.attachments
+        .queue(Event::Key(key(KeyCode::Enter, KeyModifiers::NONE)))
+        .unwrap();
+    session.archived = true;
+    session.metadata_revision += 1;
+    app.update(Update::Session(session));
+    app.update(Update::Picker(vec![row(replacement)]));
+    assert!(app.editor.is_empty());
+    let shown = screen(&mut app, 120, 20);
+    assert!(!shown.contains("private draft"));
+    assert!(shown.contains("F7 copy draft text"), "{shown}");
+    let (tx, mut rx) = mpsc::channel(2);
+    assert!(!app.picker_key(key(KeyCode::F(7), KeyModifiers::NONE), &tx));
+    assert!(
+        matches!(rx.try_recv(), Ok(Action::CopyText(text)) if text == "private draft and later edits")
+    );
+    assert!(!app.attachments.reading);
+    assert!(app.attachments.next_event().is_none());
+    assert!(rx.try_recv().is_err());
+    assert!(app.editor.is_empty());
+}

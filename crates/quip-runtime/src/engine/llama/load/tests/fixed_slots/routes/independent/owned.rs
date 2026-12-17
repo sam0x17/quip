@@ -1,16 +1,34 @@
 use super::*;
+use crate::capacity::host::{
+    DetectedGpus, LLAMA_GPU,
+    gpu::tests::{device, indexed},
+};
 use crate::engine::llama::{
     GpuRead, GpuSet, LinuxLayout, LlamaConfig, LlamaEngine, LlamaError, engine_lease, gpu,
     settled_engine_lease,
+    slots::group::cards::Cards,
     slots::group::lease::GroupLease,
     slots::group::managed::{Managed, Selection},
-    tests::{device, fixture, linux::write_fixture_router},
+    tests::{fixture, linux::write_fixture_router, listing},
 };
 use std::{
     fs,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+fn inventory(choice: GpuChoice) -> DetectedGpus {
+    let devices = FIXTURE_GPUS
+        .map(|id| device(id, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "580.95.05"))
+        .to_vec();
+    let details = vec![indexed(FIXTURE_GPUS[0], 0), indexed(FIXTURE_GPUS[1], 1)];
+    DetectedGpus {
+        selection: LLAMA_GPU.select_all(&devices, Some(&details), Default::default(), &choice),
+        devices,
+        details: Some(details),
+        choice,
+    }
+}
 
 fn config(root: &Path, index: usize) -> (LlamaConfig, GpuSet) {
     fs::create_dir(root).unwrap();
@@ -44,8 +62,15 @@ fn config(root: &Path, index: usize) -> (LlamaConfig, GpuSet) {
             }],
         })
     });
-    let mut devices = device(read);
-    devices.gpus[0].uuid = FIXTURE_GPUS[index].into();
+    let fresh = inventory(GpuChoice::All);
+    let (_, candidate) = Candidate::two_card_fixture();
+    let cards = Cards::new(&fresh, &GpuChoice::All, candidate.gpu_groups()).unwrap();
+    let (member, mut devices) = cards.device(&fresh, index).unwrap();
+    // Replace only the two driver queries. Exercise the real member
+    // selection, labels, CUDA visibility and budget on every restart.
+    devices.read = read;
+    devices.list = listing(&FIXTURE_GPUS);
+    config.gpu_reading = Some(member);
     (config, devices)
 }
 
@@ -883,5 +908,94 @@ async fn an_independent_router_refuses_files_outside_its_model_lock() {
         assert!(lease.launch(config, devices).await.is_err());
         assert!(fs::symlink_metadata(work.join("weights")).is_err());
         assert!(fs::symlink_metadata(work.join("projector.gguf")).is_err());
+    }
+}
+
+#[test]
+fn member_selection_keeps_the_physical_limit_and_preset_through_a_fresh_read() {
+    let [a, b] = FIXTURE_GPUS;
+    let choice = GpuChoice::budgets([(a.into(), 95), (b.into(), 90)].into());
+    let approved = inventory(choice.clone());
+    let groups = vec![vec![b.to_owned()], vec![a.to_owned()]];
+    let cards = Cards::new(&approved, &choice, &groups).unwrap();
+    let mut fresh = inventory(choice);
+    fresh.devices.reverse();
+    fresh.details.as_mut().unwrap().reverse();
+    let keys = cards.preset_keys(16384).unwrap();
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(cards.preset_keys(8192).unwrap(), keys);
+    assert!(cards.preset_keys(SLOT).is_none());
+    let swapped = Cards::new(
+        &approved,
+        &approved.choice,
+        &[groups[1].clone(), groups[0].clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        swapped.preset_keys(16384).unwrap(),
+        [keys[1].clone(), keys[0].clone()]
+    );
+    for (index, id, share) in [(0, b, 90u64), (1, a, 95)] {
+        let (member, set) = cards.device(&fresh, index).unwrap();
+        assert_eq!(set.visible_devices(), id);
+        assert_eq!(set.gpus[0].limit_mib, Some(24564 * share / 100));
+        assert_eq!(member.facts().used, [id]);
+        assert_eq!(member.choice.percent(id), share as u8);
+        assert_eq!(member.choice.percent(&groups[1 - index][0]), 0);
+        assert_eq!(
+            set.gpus[0].label,
+            approved.selection.used[1 - index].label()
+        );
+    }
+}
+
+#[test]
+fn a_replacement_refuses_stale_or_ambiguous_cards_and_never_widens_the_choice() {
+    let [a, b] = FIXTURE_GPUS;
+    let groups = [vec![a.to_owned()], vec![b.to_owned()]];
+    let approved = inventory(GpuChoice::All);
+    let cards = Cards::new(&approved, &GpuChoice::All, &groups).unwrap();
+    assert!(cards.member(&approved, 2).is_err());
+    for choice in [
+        GpuChoice::listed([b]),
+        GpuChoice::budgets([(a.into(), 0), (b.into(), 95)].into()),
+        GpuChoice::budgets([(a.into(), 88), (b.into(), 99)].into()),
+    ] {
+        let fresh = inventory(choice.clone());
+        assert!(cards.member(&fresh, 0).is_err());
+        assert!(cards.member(&fresh, 1).is_err());
+        assert!(Cards::new(&fresh, &GpuChoice::All, &groups).is_err());
+        if !choice.includes(a) {
+            assert!(Cards::new(&fresh, &choice, &groups).is_err());
+        }
+    }
+    for bad in [
+        vec![vec![a.into(), b.into()]],
+        vec![vec![b.into()], vec![b.into()]],
+        vec![vec![a.into()], vec!["unknown".into()]],
+    ] {
+        assert!(Cards::new(&approved, &GpuChoice::All, &bad).is_err());
+    }
+    for i in 0..8 {
+        let mut fresh = approved.clone();
+        match i {
+            0 => fresh.devices[0].driver = Some("595.91.07".into()),
+            1 => fresh.devices[1].memory_total_mib = None,
+            2 => fresh.details = None,
+            3 => fresh.details.as_mut().unwrap()[0].index = Some(1),
+            4 => fresh.devices[0].uuid = b.to_uppercase(),
+            5 => fresh.details.as_mut().unwrap()[0].mig_enabled = Some(true),
+            6 => fresh.devices.push(fresh.devices[1].clone()),
+            _ => fresh.details.as_mut().unwrap()[0].index = Some(3),
+        }
+        // Even a stale cached selection cannot authorize new facts.
+        assert!(cards.member(&fresh, 0).is_err());
+        fresh.selection = LLAMA_GPU.select_all(
+            &fresh.devices,
+            fresh.details.as_deref(),
+            Default::default(),
+            &fresh.choice,
+        );
+        assert!(cards.member(&fresh, 1).is_err());
     }
 }

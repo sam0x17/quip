@@ -22,6 +22,7 @@ mod outage;
 mod patches;
 mod picker;
 mod providers;
+mod remote;
 mod resources;
 mod shell;
 mod summaries;
@@ -1271,8 +1272,17 @@ async fn open_chat_reader(
 /// exchanges wait for the answer or the socket closing.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn request_timeout(remote: bool, action: &ClientAction) -> Duration {
+    if remote {
+        remote::timeout(action)
+    } else {
+        REQUEST_TIMEOUT
+    }
+}
+
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
-    exchange_within(client, action, REQUEST_TIMEOUT).await
+    let limit = request_timeout(client.is_remote(), &action);
+    exchange_within(client, action, limit).await
 }
 
 async fn exchange_within(
@@ -1324,20 +1334,7 @@ impl Worker {
     }
 
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
-        let limit = if self.paths.is_remote()
-            && (matches!(
-                action,
-                ClientAction::StoreImageBlob { .. }
-                    | ClientAction::StoreTextBlob { .. }
-                    | ClientAction::GetQueuedDraft { .. }
-            ) || matches!(&action, ClientAction::Execute(request)
-                if matches!(request.command, Command::TakeQueuedInput { .. }
-                    | Command::TakeQueuedInputs { .. } | Command::TakePausedInputs { .. })))
-        {
-            Duration::from_secs(120)
-        } else {
-            REQUEST_TIMEOUT
-        };
+        let limit = request_timeout(self.paths.is_remote(), &action);
         self.ask_within(action, limit).await
     }
 
@@ -1387,12 +1384,31 @@ impl Worker {
                     .pending_attach
                     .or_else(|| self.attached.as_ref().map(|session| session.id))
             {
-                let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
-                if !matches!(bound, ServerResult::BoundSession { session, ephemeral: false } if session.id == session_id)
-                {
-                    return Err(TuiError::Message(
-                        "The selected remote chat is unavailable.".into(),
-                    ));
+                match exchange(&mut client, ClientAction::BindSession { session_id }).await {
+                    Ok(ServerResult::BoundSession {
+                        session,
+                        ephemeral: false,
+                    }) if session.id == session_id => {}
+                    Err(TuiError::Runtime(RuntimeError::Remote(error)))
+                        if self.pending_attach.is_none()
+                            && error.code == ErrorCode::NotFound
+                            && error.message.starts_with("This chat was deleted.") =>
+                    {
+                        return Box::pin(self.archived_reply(
+                            &mut client,
+                            session_id,
+                            action,
+                            limit,
+                            error,
+                        ))
+                        .await;
+                    }
+                    Err(error) => return Err(error),
+                    Ok(_) => {
+                        return Err(TuiError::Message(
+                            "The selected remote chat is unavailable.".into(),
+                        ));
+                    }
                 }
             } else if let Some(session_id) = self.private_scope {
                 // A background reader may still hold this exact chat. Never
@@ -1419,6 +1435,14 @@ impl Worker {
                 self.emit(Update::ToolPatchSupport(true)).await;
             }
         }
+        let receipt = if self.paths.is_remote() {
+            self.attached
+                .as_ref()
+                .map(|chat| chat.id)
+                .zip(remote::command_id(&action))
+        } else {
+            None
+        };
         let client = self.client.as_mut().expect("connected");
         let result = if self.anonymous.is_some() && limit == REQUEST_TIMEOUT {
             // A journal page may still be finishing when the metadata
@@ -1433,6 +1457,11 @@ impl Worker {
             scope_change || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
         }) {
             self.client = None;
+            if receipt.is_some() && result.as_ref().is_err_and(|error| self.is_outage(error)) {
+                self.link.lost_receipt = receipt;
+            }
+        } else if receipt.is_some() && receipt == self.link.lost_receipt {
+            self.link.lost_receipt = None;
         }
         // Any answer but the refusal of a draining daemon ends an outage.
         let answered = match &result {
@@ -3815,6 +3844,7 @@ impl Worker {
     /// connection scope.
     fn forget_attached(&mut self) -> Option<SessionId> {
         let session = self.attached.take()?;
+        self.link.lost_receipt = None;
         let id = session.id;
         self.leave_extension_command(None);
         self.leave_mcp(None);

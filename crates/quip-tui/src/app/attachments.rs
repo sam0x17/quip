@@ -1,12 +1,13 @@
 mod document;
-use super::App;
+use super::{App, Screen, input};
 use crate::clipboard::{self, Clipboard};
 use crate::editor::Editor;
 use crate::images::fit;
 use crate::keymap::{Action::*, Keymap};
-use crossterm::event::Event;
-use quip_runtime::prompt::{Attachment, UserPrompt};
-use quip_runtime::{Client, RuntimePaths};
+use crossterm::event::{Event, KeyEventKind};
+use quip_runtime::daemon_state::{Backoff, is_connection_dropped, is_daemon_absent, is_draining};
+use quip_runtime::prompt::{Attachment, PromptUpload, UserPrompt};
+use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use quip_types::{
     ClientAction, MAX_PROMPT_IMAGE_BYTES, MAX_PROMPT_IMAGES, ServerResult, SessionId,
 };
@@ -19,7 +20,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -31,7 +32,7 @@ pub(super) struct Attachments {
     drafts: HashMap<SessionId, Vec<Attachment>>,
     pub(super) paste: Option<Paste>,
     pub(super) reading: bool,
-    progress: Progress,
+    progress: Arc<Progress>,
     queued: VecDeque<Event>,
     queued_bytes: usize,
     pub(super) submitted: Option<(SessionId, Vec<Attachment>)>,
@@ -58,7 +59,9 @@ impl Attachments {
         } else {
             1
         };
-        if self.queued.len() >= 256
+        // Bound event storage as well as pasted bytes. An outage can easily
+        // last for more than a few hundred keystrokes.
+        if self.queued.len() >= crate::editor::MAX_INPUT_BYTES / size_of::<Event>()
             || self.queued_bytes.saturating_add(bytes) > crate::editor::MAX_INPUT_BYTES
         {
             return Err("Too much input while reading the attachment.");
@@ -328,10 +331,12 @@ fn capture(paths: Vec<PathBuf>, mut draft: Draft) -> Result<(String, Vec<Attachm
     Ok((labels.join("\n"), files))
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Progress {
-    acknowledged: Arc<AtomicUsize>,
-    total: Arc<AtomicUsize>,
+    target: Option<SessionId>,
+    acknowledged: AtomicUsize,
+    total: AtomicUsize,
+    interrupted: AtomicBool,
 }
 
 impl Progress {
@@ -343,8 +348,13 @@ impl Progress {
         let done = self.acknowledged.load(Ordering::Relaxed).min(total);
         let pct = done * 100 / total;
         let filled = pct / 10;
+        let action = if self.interrupted.load(Ordering::Relaxed) {
+            "Retrying upload"
+        } else {
+            "Uploading"
+        };
         Some(format!(
-            "Uploading [{}{}] {pct}% · {:.1}/{:.1} MiB",
+            "{action} [{}{}] {pct}% · {:.1}/{:.1} MiB",
             "━".repeat(filled),
             "─".repeat(10 - filled),
             done as f64 / 1048576.,
@@ -370,33 +380,80 @@ async fn upload(
         .map(|u| u.reference.byte_length as usize)
         .sum();
     progress.total.store(total, Ordering::Relaxed);
-    // Use a separate socket so a large upload cannot delay the stream or
-    // interrupt the chat when its own connection is cancelled.
-    let mut client = Client::connect(paths)
-        .await
-        .map_err(|_| "Cannot connect to the remote chat. Paste again after reconnecting.")?;
-    let binding = client
-        .request(ClientAction::BindSession { session_id: id })
-        .await;
-    if !matches!(binding,Ok(ServerResult::BoundSession{session,ephemeral:false}) if session.id==id)
-    {
-        return Err("Could not verify the remote chat. Paste again after reconnecting.".into());
-    }
-    let mut done = 0;
-    for file in uploads {
-        client
-            .upload(&file, |part| {
-                progress.acknowledged.store(done + part, Ordering::Relaxed)
-            })
-            .await
-            .map_err(|e| format!("Attachment transfer failed. Paste again. {e}"))?;
-        done += file.reference.byte_length as usize;
+    // Keep the original bytes until all receipts have been verified. A
+    // partial file belongs to the failed socket, so restart only that file.
+    let mut remaining = uploads.as_slice();
+    let mut backoff = Backoff::default();
+    while !remaining.is_empty() {
+        let left: usize = remaining
+            .iter()
+            .map(|file| file.reference.byte_length as usize)
+            .sum();
+        let done = total - left;
+        progress.acknowledged.store(done, Ordering::Relaxed);
+        let result = transfer(paths, id, &mut remaining, done, progress).await;
+        if let Err(error) = result {
+            if !is_daemon_absent(&error)
+                && !is_connection_dropped(&error)
+                && !is_draining(&error)
+                && !matches!(&error, RuntimeError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+            {
+                return Err(format!("Attachment transfer failed. {error}"));
+            }
+            progress.interrupted.store(true, Ordering::Relaxed);
+            tokio::time::sleep(backoff.next_delay()).await;
+        }
     }
     // Enter now needs only the verified content references.
     for file in files {
         *file = Attachment::stored(file.item.clone());
     }
     Ok(())
+}
+
+// Use an independent socket so cancelling the upload cannot interrupt the chat.
+// Each replacement must confirm the same saved chat before receiving any bytes.
+async fn transfer(
+    paths: &RuntimePaths,
+    id: SessionId,
+    remaining: &mut &[PromptUpload],
+    mut done: usize,
+    progress: &Progress,
+) -> quip_runtime::Result<()> {
+    let transfer = async {
+        let mut client = Client::connect(paths).await?;
+        let binding = client
+            .request(ClientAction::BindSession { session_id: id })
+            .await?;
+        if !matches!(binding, ServerResult::BoundSession{session, ephemeral: false} if session.id == id)
+        {
+            return Err(RuntimeError::State(
+                "Could not verify the remote chat.".into(),
+            ));
+        }
+        while let Some((file, rest)) = remaining.split_first() {
+            client
+                .upload(file, |part| {
+                    progress.acknowledged.store(done + part, Ordering::Relaxed)
+                })
+                .await?;
+            done += file.reference.byte_length as usize;
+            *remaining = rest;
+        }
+        Ok(())
+    };
+    // A slow but advancing transfer has no absolute deadline.
+    tokio::pin!(transfer);
+    loop {
+        let before = progress.acknowledged.load(Ordering::Relaxed);
+        match tokio::time::timeout(Duration::from_secs(120), &mut transfer).await {
+            Ok(result) => return result,
+            Err(_) if progress.acknowledged.load(Ordering::Relaxed) == before => {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 // The prompt and attachment byte limits are independent. Only the labels
@@ -445,7 +502,10 @@ impl Read {
     ) -> Self {
         let draft = attachments.draft(target, editor);
         let space = LabelSpace::new(editor);
-        let progress = Progress::default();
+        let progress = Arc::new(Progress {
+            target: Some(target),
+            ..Progress::default()
+        });
         attachments.progress = progress.clone();
         let dropped_text = match &paste {
             Paste::Drop { text, .. } if editor.selection().is_none() => Some(text.clone()),
@@ -460,14 +520,7 @@ impl Read {
                     if !space.fits(label) {
                         return Err(LABEL_LIMIT.into());
                     }
-                    tokio::time::timeout(
-                        Duration::from_secs(300),
-                        upload(&paths, target, files, &progress),
-                    )
-                    .await
-                    .map_err(|_| {
-                        "Transfer timed out. Paste again after reconnecting.".to_string()
-                    })??;
+                    upload(&paths, target, files, &progress).await?;
                 }
                 Ok(pasted)
             }),
@@ -511,6 +564,32 @@ impl Draft {
 }
 
 impl App {
+    /// Escape drops the attachment, not the typing that followed it. Apply
+    /// edits to the original composer only, without dispatching shortcuts,
+    /// accepting dialogs or starting another file transfer.
+    pub(super) fn cancel_paste(&mut self) {
+        let target = self.attachments.progress.target;
+        if self.screen == Screen::Chat
+            && !self.switching
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| target.is_none_or(|id| id == s.id))
+        {
+            self.attachments.discard_submits(&self.keymap);
+            while let Some(event) = self.attachments.next_event() {
+                match event {
+                    Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        input::dialog_key(&mut self.editor, key, &self.keymap, false);
+                    }
+                    Event::Paste(text) => self.insert(&text),
+                    _ => {}
+                }
+            }
+        }
+        self.attachments.cancel();
+    }
+
     pub(super) fn finish_paste(&mut self, id: SessionId, pasted: Pasted) -> bool {
         let (label, files) = match pasted {
             Pasted::Text(text) => {
@@ -538,6 +617,15 @@ impl App {
             return false;
         }
         self.insert(&insert);
+        if self
+            .attachments
+            .progress
+            .interrupted
+            .load(Ordering::Relaxed)
+        {
+            self.attachments.discard_submits(&self.keymap);
+            self.status = "Upload recovered. Review the draft before sending.".into();
+        }
         true
     }
 }

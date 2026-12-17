@@ -1,4 +1,6 @@
 //! Exercise a checked group of independent routers before enabling automatic startup.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::engine) mod cards;
 mod dispatch;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::engine) mod lease;

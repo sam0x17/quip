@@ -8,6 +8,9 @@ use super::summaries::{
 };
 use super::*;
 
+#[path = "remote_tests.rs"]
+mod remote_tests;
+
 /// User messages on `branch` after `after`, each with one of `texts`.
 fn chain(branch: &Branch, after: Option<NodeId>, texts: &[String]) -> Vec<ConversationNode> {
     let mut parent = after;

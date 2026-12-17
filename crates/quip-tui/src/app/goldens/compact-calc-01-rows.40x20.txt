@@ -17,4 +17,4 @@
 
 ────────────────────────────────────────
 /work/fixture/project (main)
-↑10k ↓320 ○ 0.2%/1.0M (auto)  local-qwen
+○ 0.2% (auto)    local-qwen4 • high • 1M

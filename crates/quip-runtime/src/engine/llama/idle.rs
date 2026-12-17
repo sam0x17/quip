@@ -107,12 +107,8 @@ impl Activity {
         self.gate.get_or_init(|| Arc::downgrade(gate));
     }
 
-    /// Remember a fixed worker before report collection can be cancelled.
-    /// A failed load can still leave a process outside the router group.
-    pub(super) fn observed(&self, worker: super::placement::Worker) {
-        if let Some(gate) = self.gate.get().and_then(Weak::upgrade) {
-            gate.slots.remember_worker(worker);
-        }
+    pub(super) fn discovery(&self) -> Option<super::slots::Discovery> {
+        self.gate.get()?.upgrade()?.slots.discovery()
     }
 
     pub(super) fn retiring(&self) -> bool {

@@ -110,6 +110,8 @@ pub(super) enum Failure {
 #[derive(Default)]
 pub(super) struct Link {
     pub(super) retry_picker: bool,
+    /// A remote command sent on the attached chat whose reply was lost.
+    pub(super) lost_receipt: Option<(SessionId, CommandId)>,
     outage: Option<Outage>,
     /// The last request lost its connection, and no answer came since.
     dropped: bool,

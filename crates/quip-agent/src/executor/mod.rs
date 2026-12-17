@@ -410,6 +410,12 @@ impl From<Option<InferenceRoute>> for Routing {
 pub type InferenceFuture<'a> =
     Pin<Box<dyn Future<Output = quip_store::Result<Routing>> + Send + 'a>>;
 
+/// A proven unsent request can yield priority while settings are
+/// unavailable, without forfeiting its age when it becomes ready.
+pub trait RoutePosition: std::any::Any + Send + Sync {
+    fn park(&self);
+}
+
 /// One request's family and queue position while routing. An unsent
 /// request keeps the same position across a change of worker. A separate
 /// request, even for the same session and run, has no way to claim it.
@@ -417,7 +423,7 @@ pub type InferenceFuture<'a> =
 pub struct RouteTurn {
     pub root: SessionId,
     pub exclusive: bool,
-    position: Arc<std::sync::Mutex<PoolRetry>>,
+    position: Arc<std::sync::Mutex<Option<std::sync::Weak<dyn RoutePosition>>>>,
 }
 
 impl RouteTurn {
@@ -447,14 +453,32 @@ impl RouteTurn {
 
     /// Only the executor's reassignment ticket owns the wait. If the
     /// ticket is cancelled the router must lose it immediately too.
-    pub fn remember<T: Send + Sync + 'static>(&self, ticket: &Arc<T>) {
-        *self.position.lock().expect("route position") = PoolRetry::new(Arc::downgrade(ticket));
+    pub fn remember<T: RoutePosition>(&self, ticket: &Arc<T>) {
+        let weak: std::sync::Weak<dyn RoutePosition> = Arc::downgrade(ticket) as std::sync::Weak<T>;
+        *self.position.lock().expect("route position") = Some(weak);
     }
 
-    pub fn take<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        std::mem::take(&mut *self.position.lock().expect("route position"))
-            .position::<std::sync::Weak<T>>()?
-            .upgrade()
+    pub fn park(&self) {
+        let pending = self
+            .position
+            .lock()
+            .expect("route position")
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(position) = pending {
+            position.park();
+        }
+    }
+
+    pub fn take<T: RoutePosition>(&self) -> Option<Arc<T>> {
+        let pending = self
+            .position
+            .lock()
+            .expect("route position")
+            .take()?
+            .upgrade()?;
+        let erased: Arc<dyn std::any::Any + Send + Sync> = pending;
+        erased.downcast().ok()
     }
 }
 
@@ -827,7 +851,7 @@ impl Executor {
         let mut pool_retry: Option<PoolRetry> = None;
         let mut projection_cache = None;
         let mut priority = None;
-        let mut route_turn = None;
+        let mut route_turn: Option<RouteTurn> = None;
         'request: loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
@@ -847,13 +871,18 @@ impl Executor {
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
                 // Nothing is patched while the settings cannot be read.
-                Err(keys) => match self
-                    .hold(lease, keys, (&cancellation, Some(&stop), None), progress)
-                    .await?
-                {
-                    Some(outcome) => return Ok(outcome),
-                    None => continue,
-                },
+                Err(keys) => {
+                    if let Some(turn) = &route_turn {
+                        turn.park();
+                    }
+                    if let Some(outcome) = self
+                        .hold(lease, keys, (&cancellation, Some(&stop), None), progress)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
             };
             progress.settings_unread(self.settings_unread().as_deref());
             let filter = match self.current_tool_filter(run.session_id).await {
@@ -2165,20 +2194,14 @@ impl Executor {
                         };
                     }
                     let reason = error.to_string();
-                    // A validated length stop has no accepted calls. The
-                    // controller owns goal work across requests. Ordinary
-                    // prompts follow the configured retry ceiling when
-                    // thinking consumed the entire response.
-                    if error.kind == ErrorKind::Truncated
-                        && partial.finish_reason == Some(quip_models::FinishReason::Length)
-                        && answer.is_none()
-                        && output_retries < 2
-                        && (goal_attempt
-                            || (!partial.thinking.is_empty()
-                                && partial.text.is_empty()
-                                && partial.tool_calls.is_empty()
-                                && retry.attempt.saturating_add(output_retries)
-                                    < self.sample_retry_policy().ceiling()))
+                    if answer.is_none()
+                        && retry.can_retry_cutoff(
+                            &error,
+                            &partial,
+                            goal_attempt,
+                            output_retries,
+                            || self.sample_retry_policy(),
+                        )
                     {
                         self.persist_partial(
                             lease,

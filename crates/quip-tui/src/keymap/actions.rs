@@ -255,6 +255,8 @@ actions! {
     AppAgentsFocus "app.agents.focus" App all(&["down"]), "Focus the agents panel";
     AppItemsInspect "app.items.inspect" App all(&["alt+o"]), "Inspect transcript items";
     AppEditQueued "app.message.editLast" App all(&["shift+left"]), "Edit last queued message";
+    AppSshLogin "app.ssh.login" App all(&["f6"]), "Sign in again while reconnecting over SSH";
+    AppCopyRemoteDraft "app.session.copyRemoteDraft" SessionPicker all(&["f7"]), "Copy draft text after remote deletion";
     AppAgentsApproval "app.agents.approval" App all(&["alt+a"]), "Review a waiting approval";
 }
 
@@ -380,7 +382,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_found_by_id() {
         assert_eq!(Action::ALL.len(), INFO.len());
-        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 4);
+        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 6);
         let mut seen = HashSet::new();
         for (index, action) in Action::ALL.iter().enumerate() {
             assert_eq!(action.index(), index);

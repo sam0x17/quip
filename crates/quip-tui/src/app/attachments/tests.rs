@@ -267,3 +267,180 @@ fn marked_paths_carry_captured_contents_without_rereading_an_edit() {
     assert!(body.contains("original body"));
     assert!(!body.contains("changed body"));
 }
+
+#[test]
+fn escape_keeps_edits_after_a_slow_paste_without_running_shortcuts_or_submitting() {
+    use crate::app::tests::attached;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut app = attached();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    app.editor.set_text("original ").unwrap();
+    app.attachments.reading = true;
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    for _ in 0..300 {
+        app.event(key(KeyCode::Char('x')), &tx);
+    }
+    app.event(key(KeyCode::Backspace), &tx);
+    app.event(Event::Paste(" pasted".into()), &tx);
+    app.event(key(KeyCode::Enter), &tx);
+    app.event(key(KeyCode::Esc), &tx);
+    assert_eq!(
+        app.editor.text(),
+        format!("original {} pasted", "x".repeat(299))
+    );
+    assert!(!app.attachments.reading);
+    assert!(app.attachments.next_event().is_none());
+    assert!(rx.try_recv().is_err());
+
+    // The editor may have switched to another chat during an outstanding read.
+    app.attachments.reading = true;
+    app.attachments.progress = Arc::new(Progress {
+        target: Some(SessionId::new()),
+        ..Default::default()
+    });
+    app.event(Event::Paste("for another editor".into()), &tx);
+    app.event(key(KeyCode::Esc), &tx);
+    assert_eq!(
+        app.editor.text(),
+        format!("original {} pasted", "x".repeat(299))
+    );
+    assert!(app.attachments.next_event().is_none());
+}
+
+#[tokio::test]
+async fn interrupted_upload_rebinds_before_retrying_the_snapshot_and_requires_fresh_enter() {
+    use crate::app::tests::attached;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use quip_types::{ClientRequest, ServerResponse};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    async fn request(socket: &mut BufReader<UnixStream>) -> ClientRequest {
+        let mut line = String::new();
+        assert!(socket.read_line(&mut line).await.unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn reply(
+        socket: &mut BufReader<UnixStream>,
+        request: &ClientRequest,
+        result: ServerResult,
+    ) {
+        let mut frame = serde_json::to_vec(&ServerResponse {
+            version: request.version,
+            request_id: request.request_id,
+            result: Ok(result),
+        })
+        .unwrap();
+        frame.push(b'\n');
+        socket.get_mut().write_all(&frame).await.unwrap();
+    }
+
+    for wrong_chat in [false, true] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let mut paths = RuntimePaths::new(root.path(), root.path()).unwrap();
+        paths.remote = true;
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let source = root.path().join("image.png");
+        let label = source.to_str().unwrap().to_owned();
+        let bytes = png(24);
+        fs::write(&source, &bytes).unwrap();
+        let receipt = Attachment::image(label.clone(), bytes.clone())
+            .unwrap()
+            .item
+            .source;
+        let mut app = attached();
+        let session = app.session.clone().unwrap();
+        let id = session.id;
+        app.attachments.reading = true;
+        let paste = Paste::Drop {
+            text: label.clone(),
+            paths: vec![source.clone()],
+        };
+        let read = Read::start(id, paste, Some(paths), &app.editor, &mut app.attachments);
+        app.attachments
+            .queue(Event::Paste("later text".into()))
+            .unwrap();
+        app.attachments
+            .queue(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .unwrap();
+
+        let daemon = async {
+            for retry in [false, true] {
+                let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+                let bind = request(&mut socket).await;
+                assert!(
+                    matches!(bind.action, ClientAction::BindSession { session_id } if session_id == id)
+                );
+                let mut session = session.clone();
+                if retry && wrong_chat {
+                    session.id = SessionId::new();
+                }
+                reply(
+                    &mut socket,
+                    &bind,
+                    ServerResult::BoundSession {
+                        session,
+                        ephemeral: false,
+                    },
+                )
+                .await;
+                if retry && wrong_chat {
+                    assert_eq!(socket.read_line(&mut String::new()).await.unwrap(), 0);
+                    return;
+                }
+                let upload = request(&mut socket).await;
+                let ClientAction::StoreImageBlob { base64 } = &upload.action else {
+                    panic!()
+                };
+                assert_eq!(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(base64)
+                        .unwrap(),
+                    bytes
+                );
+                if !retry {
+                    // Lose the receipt and change the path before the next connection.
+                    fs::write(&source, png(12)).unwrap();
+                    continue;
+                }
+                reply(
+                    &mut socket,
+                    &upload,
+                    ServerResult::StoredBlob(receipt.clone()),
+                )
+                .await;
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(read.future, daemon)
+        })
+        .await
+        .unwrap();
+        if wrong_chat {
+            assert!(matches!(result, Err(message) if message.contains("verify the remote chat")));
+            assert!(app.attachments.selected(id, &label).is_empty());
+            continue;
+        }
+        assert!(app.finish_paste(id, result.unwrap()));
+        assert_eq!(app.editor.text(), label);
+        let files = app.attachments.selected(id, &label);
+        assert_eq!(files.len(), 1);
+        assert!(
+            UserPrompt::new(label, files)
+                .prepare()
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        assert_eq!(
+            app.attachments.next_event(),
+            Some(Event::Paste("later text".into()))
+        );
+        assert!(app.attachments.next_event().is_none());
+    }
+}

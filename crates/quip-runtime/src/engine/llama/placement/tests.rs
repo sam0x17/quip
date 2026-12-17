@@ -1365,3 +1365,63 @@ async fn the_worker_is_the_routers_only_child_with_its_start_time() {
         assert_eq!(rss_file_bytes(root.path(), 11), None, "{status}");
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn cancelled_discovery_keeps_every_observed_child_until_exit() {
+    use super::super::slots::Bindings;
+    use std::process::Stdio;
+
+    // Give each real process its own group. Isolate the test's child
+    // list from other concurrent tests, retaining actual PID start times.
+    let children = || {
+        tokio::process::Command::new("/bin/cat")
+            .env_clear()
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = children();
+    let mut second = children();
+    let root = tempfile::tempdir().unwrap();
+    for child in [&first, &second] {
+        let worker = Worker::observed_child(child.id().unwrap());
+        process(root.path(), worker.pid, 10, worker.start, "");
+    }
+
+    let slots = Bindings::default();
+    let scan = slots.discovery().unwrap();
+    let (pause, resume) = std::sync::mpsc::channel();
+    let (complete, done) = tokio::sync::oneshot::channel();
+    let (running, started) = tokio::sync::oneshot::channel();
+    let handle = tokio::task::spawn_blocking(move || {
+        running.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        let observed = find_worker(root.path(), 10, Some(scan));
+        complete.send(observed).unwrap();
+    });
+    started.await.unwrap();
+    handle.abort();
+    drop(handle);
+    slots.close();
+    assert!(slots.discovery().is_none());
+    assert!(!slots.workers_gone());
+    pause.send(()).unwrap();
+    // Ambiguity prevents admission. Both identities must survive it.
+    assert_eq!(done.await.unwrap(), None);
+    for child in [&mut first, &mut second] {
+        assert!(!slots.workers_gone());
+        drop(child.stdin.take());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(slots.workers_gone());
+}

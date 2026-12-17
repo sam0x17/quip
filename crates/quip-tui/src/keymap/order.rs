@@ -5,6 +5,7 @@ use super::Action::{self, *};
 
 pub(crate) const CHAT: &[Action] = &[
     AppSuspend,
+    AppSshLogin,
     // The fullscreen layer.
     TuiAltScreenSearch,
     TuiAltScreenPageUp,
@@ -139,6 +140,8 @@ pub(crate) const INPUT: &[Action] = RENAME.split_at(2).1;
 
 pub(crate) const PICKER: &[Action] = &[
     AppSuspend,
+    AppSshLogin,
+    AppCopyRemoteDraft,
     TuiInputTab,
     AppSessionToggleSort,
     AppSessionToggleNamedFilter,

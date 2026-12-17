@@ -73,6 +73,24 @@ pub(crate) struct Keybindings {
     pub issues: Vec<String>,
 }
 
+/// The SSH socket has a temporary config directory. Only keyboard shortcuts
+/// use the local installation's config, both on startup and on reload.
+pub(crate) struct Directories<'a> {
+    config: &'a Path,
+    keybindings: &'a Path,
+}
+
+impl<'a> Directories<'a> {
+    pub(crate) fn new(paths: &'a RuntimePaths, ssh_keybindings: Option<&'a Path>) -> Self {
+        Self {
+            config: &paths.config,
+            keybindings: ssh_keybindings
+                .filter(|_| paths.is_remote())
+                .unwrap_or(&paths.config),
+        }
+    }
+}
+
 /// Read the presentation files for `paths` with `settings`, the saved settings just read,
 /// finding the compatible agent directory and the home directory from this process's
 /// environment. Without settings, or with settings that could not be read, themes still load
@@ -80,7 +98,7 @@ pub(crate) struct Keybindings {
 /// `theme_paths` of the last settings read, so the last settings that loaded stay in use when
 /// they cannot be read again.
 pub(crate) fn load(
-    paths: &RuntimePaths,
+    paths: Directories<'_>,
     settings: Option<&Snapshot>,
     options: &Presentation,
     platform: Platform,
@@ -100,7 +118,7 @@ pub(crate) fn load(
 
 /// [`load`] with the environment and working directory given.
 pub(crate) fn load_in(
-    paths: &RuntimePaths,
+    paths: Directories<'_>,
     settings: Option<&Snapshot>,
     options: &Presentation,
     platform: Platform,
@@ -117,7 +135,7 @@ pub(crate) fn load_in(
         |settings| settings.theme_paths.clone(),
     );
     let themes = registry::build(&Sources {
-        config: &paths.config,
+        config: paths.config,
         agent_dir: agent_dir.as_deref(),
         home: home.as_deref(),
         cwd,
@@ -126,7 +144,7 @@ pub(crate) fn load_in(
         no_themes: options.no_themes,
     });
     Loaded {
-        keybindings: keybindings(&paths.config, agent_dir.as_deref(), platform),
+        keybindings: keybindings(paths.keybindings, agent_dir.as_deref(), platform),
         themes,
         theme_paths,
     }
@@ -300,7 +318,7 @@ mod tests {
         };
         let kept = [PathBuf::from("kept")];
         let loaded = load_in(
-            &paths,
+            Directories::new(&paths, None),
             Some(&settings),
             &options,
             Platform::default(),
@@ -315,7 +333,7 @@ mod tests {
         assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
         // Settings that cannot be read keep the `theme_paths` of the last ones read.
         let loaded = load_in(
-            &paths,
+            Directories::new(&paths, None),
             None,
             &options,
             Platform::default(),
@@ -330,7 +348,7 @@ mod tests {
         assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
         // Without settings or kept `theme_paths`, everything else still loads.
         let loaded = load_in(
-            &paths,
+            Directories::new(&paths, None),
             None,
             &options,
             Platform::default(),

@@ -57,6 +57,14 @@ pub(in crate::engine) struct Attempt {
 pub(in crate::engine) struct Retry {
     rank: Rank,
     proof: Box<dyn Send>,
+    parked: bool,
+}
+
+impl Retry {
+    pub(super) fn park(&mut self) {
+        self.rank.park();
+        self.parked = true;
+    }
 }
 
 impl Attempt {
@@ -76,6 +84,7 @@ impl Attempt {
         Some(Retry {
             rank: self.rank.requeue()?,
             proof,
+            parked: false,
         })
     }
 }
@@ -96,7 +105,15 @@ impl Group {
     /// Drop the old lease, gate and provider before awaiting reassignment.
     /// The new worker always receives the exact original request.
     pub(in crate::engine) async fn route_retry(&self, retry: Retry) -> Result<RankedRoute, String> {
-        let result = self.assign_ranked(retry.rank).await;
+        let rank = if retry.parked {
+            retry
+                .rank
+                .requeue()
+                .ok_or("The worker queue closed during a settings hold.")?
+        } else {
+            retry.rank
+        };
+        let result = self.assign_ranked(rank).await;
         drop(retry.proof);
         result
     }

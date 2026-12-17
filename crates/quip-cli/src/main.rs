@@ -383,6 +383,8 @@ enum Action {
     },
     /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
+    /// Remove the cached Cargo build files used by source updates.
+    Clean,
     /// Inspect the chats and settings of your previous setup before migration.
     Migration {
         #[command(subcommand)]
@@ -1017,7 +1019,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             unreachable!("exec gate is handled before runtime startup")
         }
         Action::Connect(options) => {
-            connect_cli::run(options, arguments.tui_mode.map(Into::into)).await?
+            connect_cli::run(&paths, options, arguments.tui_mode.map(Into::into)).await?
         }
         Action::ConnectEndpoint => connect_cli::endpoint(&paths).await?,
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
@@ -1047,6 +1049,16 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Action::Extension { command } => extension_cli::run(paths, command).await?,
         Action::Trust { command } => trust_cli::run(paths, command).await?,
         Action::Update(options) => update_cli::run(paths, options).await?,
+        Action::Clean => match source_update::clean(&paths.config) {
+            Ok(true) => println!("Removed the Quip update build cache."),
+            Ok(false) => println!("No cached Quip update builds."),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(
+                    "Quip is using the build cache. Try again after the update finishes.".into(),
+                );
+            }
+            Err(error) => return Err(error.into()),
+        },
         Action::Goal(options) => goal_cli::run(paths, options).await?,
         Action::Agents(options) => agent_cli::run(paths, options).await?,
         Action::Deliver(options) => deliver_cli::run(&paths, options).await?,
@@ -1167,6 +1179,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Mcp { .. }
                 | Action::Extension { .. }
                 | Action::Trust { .. }
+                | Action::Clean
                 | Action::Update(_)
                 | Action::Goal(_)
                 | Action::Agents(_)

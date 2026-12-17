@@ -23,7 +23,7 @@ fn connect_keeps_shell_metacharacters_and_chat_text_out_of_ssh_arguments() {
     let round_trip: Selection = serde_json::from_slice(&wire).unwrap();
     assert_eq!(round_trip.dir.as_deref(), Some(cwd));
     assert_eq!(round_trip.chat.as_deref(), Some(chat));
-    let command = options.bootstrap();
+    let command = options.bootstrap(Path::new("/control"));
     let args: Vec<_> = command
         .as_std()
         .get_args()
@@ -34,6 +34,8 @@ fn connect_keeps_shell_metacharacters_and_chat_text_out_of_ssh_arguments() {
         "2222",
         "-i",
         "a key",
+        "-oControlMaster=no",
+        "-oProxyCommand=false",
         "-oClearAllForwardings=yes",
         "--",
         "sam@office",
@@ -114,7 +116,11 @@ fn connect_forwards_only_valid_unix_socket_names_and_accepts_a_banner() {
     assert_eq!(decoded.session, endpoint.session);
     let options = parse(&["server"]);
     let command = options
-        .forward(Path::new("/local/daemon.sock"), &decoded.socket)
+        .forward(
+            Path::new("/control"),
+            Path::new("/local/daemon.sock"),
+            &decoded.socket,
+        )
         .unwrap();
     let args: Vec<_> = command
         .as_std()
@@ -202,13 +208,21 @@ async fn connect_replaces_a_lost_forward_and_stops_on_close() {
     command
         .kill_on_drop(true)
         .arg("-c")
-        .arg(r#"echo attempt >> "$1"; test "$(wc -l < "$1")" -gt 1 || exit 1; exec cat >/dev/null"#)
+        .arg(r#"echo attempt >> "$1"; test "$(wc -l < "$1")" -gt 1 || exit 1; echo QUIP_SSH_READY; exec cat >/dev/null"#)
         .arg("fixture")
         .arg(&record)
-        .stdin(Stdio::piped());
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
     let initial = Forward::start(&mut command).unwrap();
     let (stop, stopped) = oneshot::channel();
-    let child = tokio::spawn(supervise(command, initial, stopped));
+    let (_request, requested) = mpsc::channel(1);
+    let tunnel = Tunnel {
+        quiet: command,
+        interactive: Command::new("/bin/false"),
+        install: Command::new("/bin/true"),
+        control: root.path().join("control"),
+        local: root.path().join("forward"),
+    };
+    let child = tokio::spawn(supervise(tunnel, initial, stopped, requested));
     timeout(Duration::from_secs(8), async {
         loop {
             if std::fs::read_to_string(&record)
@@ -227,4 +241,101 @@ async fn connect_replaces_a_lost_forward_and_stops_on_close() {
     .await
     .unwrap();
     assert_eq!(std::fs::read_to_string(&record).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn bootstrap_never_submits_an_unknown_command_as_a_prompt() {
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let executable = home.path().join("quip");
+    std::fs::write(
+        &executable,
+        r#"#!/bin/sh
+if test "$1" = --help; then
+    if read -r secret; then echo "unexpected stdin"; exit 1; fi
+    echo "Use the daemon to connect to the model."
+    if test "$SUPPORT" = yes; then echo "  connect  Open remote chat"; fi
+    exit 0
+fi
+echo "invoked $1"
+cat
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for supported in [false, true] {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", OPEN])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+            .env("SUPPORT", if supported { "yes" } else { "no" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"selection\n")
+            .unwrap();
+        let reply = child.wait_with_output().unwrap();
+        if supported {
+            assert!(reply.status.success());
+            assert_eq!(reply.stdout, b"invoked __connect\nselection\n");
+        } else {
+            assert!(!reply.status.success());
+            assert!(reply.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&reply.stderr).contains("Update Quip"));
+        }
+    }
+}
+
+#[test]
+fn only_foreground_sign_in_can_prompt_and_all_channels_use_the_same_socket() {
+    let options = parse(&["-i", "key file", "alice@remote"]);
+    let control = Path::new("/private/master");
+    for interactive in [true, false] {
+        let command = options.login(control, interactive);
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert!(args.starts_with(&["-S", "/private/master"]));
+        for (key, value) in [
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("SSH_ASKPASS", "/usr/bin/false"),
+        ] {
+            assert_eq!(
+                command
+                    .as_std()
+                    .get_envs()
+                    .any(|(name, setting)| name == key
+                        && setting == Some(std::ffi::OsStr::new(value))),
+                !interactive
+            );
+        }
+        assert!(args.contains(&"-oControlMaster=yes"));
+        assert!(args.contains(&"-oClearAllForwardings=yes"));
+        assert_eq!(args.contains(&"-oBatchMode=no"), interactive);
+        assert_eq!(args.contains(&"-oBatchMode=yes"), !interactive);
+        assert_eq!(args.contains(&"-oStrictHostKeyChecking=yes"), !interactive);
+        assert!(!args.iter().any(|s| s.contains("__connect")));
+    }
+    let command = options
+        .forward(control, Path::new("/local"), Path::new("/remote"))
+        .unwrap();
+    let args: Vec<_> = command
+        .as_std()
+        .get_args()
+        .map(|a| a.to_str().unwrap())
+        .collect();
+    assert!(
+        args.windows(4)
+            .any(|a| a == ["-S", "/private/master", "-O", "forward"])
+    );
 }

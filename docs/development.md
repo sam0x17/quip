@@ -2224,7 +2224,9 @@ its footer. Status reports capacity in `data.capacity`. Look for
 resumable failures and downloads that require a terminal.
 
 The Cargo install from the official Git repository follows `main`. Opening a
-terminal chat starts a background check at most once an hour. If a new commit
+terminal chat starts a background check at most once an hour. A successful
+`quip connect` starts the same check on both machines, each using its own
+update setting. If a new commit
 is available, Quip builds that revision with Cargo and the locked
 dependencies. It waits for active work to finish, starts the new daemon, then
 switches the installed command. Open a new terminal chat to use the new CLI.
@@ -2234,6 +2236,19 @@ immediately, run `quip update --wait`. To disable checks on launch, clear
 **Automatic Quip updates** in `/settings` or set `auto_update = false` in
 `~/.quip/settings.toml`. Cargo installs pinned to a tag, commit, or another
 branch keep their selected source.
+
+Updates from the official Git repository reuse Cargo build output in
+`~/.quip/target` (under `QUIP_CONFIG_HOME` when set). Each revision still
+gets a fresh install directory and a separate Cargo workspace wrapper.
+Cargo recompiles Quip's own crates while reusing unchanged dependencies.
+Before staging the executable Quip compares the full commit in Cargo's
+receipt and the short commit printed by the new binary with the requested
+revision. The crates.io updater uses its own build directories.
+
+Run `quip clean` to reclaim this build space. The next source update
+recompiles dependencies. Cleaning leaves installed versions, update
+receipts, settings, models and chats in place. It refuses an active build,
+a linked target or a directory without Quip's ownership marker.
 
 If another updater is running in the same private state directory,
 `quip update` follows it through completion. It replays up to 1 MiB of
@@ -10052,8 +10067,14 @@ reload resources** runs the whole reload instead.
 ### Remote chats and local attachments
 
 Use `quip connect HOST` from an interactive terminal to choose a saved chat.
-Both installations need compatible protocols. Verify noninteractive SSH
-access and Unix socket forwarding first. Quote remote paths beginning with
+Both installations need compatible protocols and SSH must allow Unix socket
+forwarding. OpenSSH handles first-time host verification, password, passphrase
+and security key prompts in the foreground. Automatic retries never prompt.
+Press **F6** while reconnecting to give OpenSSH the terminal again. If another
+client deletes the chat, **F7** in the picker copies the unsent draft text
+before you open another chat. Rebind these shortcuts in the local
+`keybindings.toml` or `keybindings.json` with `app.ssh.login` and
+`app.session.copyRemoteDraft`. Quote remote paths beginning with
 `~` and use `--dir` for an ambiguous relative path. `--chat` accepts an exact
 root chat name or full ID. The client reconnects to the selected ID after a
 tunnel failure. For another remote chat use `quip connect HOST --new`.
@@ -10063,7 +10084,11 @@ commands on the host itself.
 Ctrl-V and file drops read local data. A paste consisting of existing
 absolute file paths can attach those files. **On SSH, Quip can upload
 the contents before Enter.** The progress bar measures acknowledged bytes.
-A transfer times out after five minutes. Paste again if it fails.
+An interrupted transfer rechecks the original chat ID, then retries the
+unfinished file from the beginning. If a two-minute check shows no new
+acknowledged bytes, Quip reconnects and tries again. Press **Esc** to
+cancel the upload and keep typing. After a retry, press **Enter** again to
+send. Paste again if the transfer fails.
 
 The interactive client extracts PDF text and the main DOCX body locally.
 It performs no OCR. Linux uses `pdftotext` and Python 3 respectively.

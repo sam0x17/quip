@@ -1020,7 +1020,7 @@ fn client_load_with(
     let paths = RuntimePaths::new(config.join("state"), config).unwrap();
     let settings = source.and_then(|source| source.open(&paths).ok());
     let loaded = presentation::load_in(
-        &paths,
+        presentation::Directories::new(&paths, None),
         settings.as_ref(),
         options,
         Platform::default(),

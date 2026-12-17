@@ -162,12 +162,18 @@ impl App {
         let action = self
             .keymap
             .first_enabled(order::PICKER, &key, |action| match action {
-                AppSuspend => false,
+                AppSshLogin | AppSuspend => false,
+                AppCopyRemoteDraft => self.orphaned_draft.is_some(),
                 AppSessionRename => self.session.is_some(),
                 AppSessionDeleteNoninvasive => self.editor.is_empty(),
                 _ => true,
             });
         match action {
+            Some(AppCopyRemoteDraft) => {
+                if let Some(text) = self.orphaned_draft.clone() {
+                    self.copy_text(text, None, actions);
+                }
+            }
             Some(TuiSelectCancel) => {
                 if let Some(session) = &self.session {
                     self.restore_chat_draft(session.id);

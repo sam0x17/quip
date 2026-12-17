@@ -88,6 +88,10 @@ impl Rank {
         self.0.order.request.session
     }
 
+    pub(in crate::engine) fn park(&self) {
+        self.0.withdraw();
+    }
+
     /// Re-enter before the old assignment is dropped. Retain the original
     /// family, window, exclusivity and backfill deadline. Dropping the rank
     /// removes this wait even if its owner never polls the retry.
@@ -112,6 +116,12 @@ impl Rank {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+impl Ticket {
+    fn withdraw(&self) {
         if self
             .queue
             .lock()

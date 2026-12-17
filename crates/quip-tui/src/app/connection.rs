@@ -39,9 +39,18 @@ impl App {
             .as_ref()
             .is_some_and(quip_runtime::RuntimePaths::is_remote)
         {
+            let key = self.keymap.display(crate::keymap::Action::AppSshLogin);
+            let hint = if self.ssh_keybindings.is_none() || key.is_empty() {
+                String::new()
+            } else {
+                format!(" · {key} sign in")
+            };
             return Some((
                 "warning",
-                format!("Reconnecting over SSH… ({})", self.since(view.since_ms)),
+                format!(
+                    "Reconnecting over SSH… ({}{hint})",
+                    self.since(view.since_ms)
+                ),
             ));
         }
         if view.transition == DaemonTransition::AwaitingActivation {
@@ -211,6 +220,56 @@ mod tests {
             since_ms: NOW - seconds * 1000,
             draining: false,
         }))
+    }
+
+    #[test]
+    fn ssh_shortcuts_use_the_local_keybindings_without_changing_the_tunnel_paths() {
+        use crate::{
+            keymap::{Action, Platform},
+            presentation::{Directories, load_in},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("local");
+        std::fs::create_dir(&local).unwrap();
+        let file = local.join("keybindings.toml");
+        std::fs::write(
+            &file,
+            "[app.ssh]\nlogin = \"f9\"\n[app.session]\ncopyRemoteDraft = \"f10\"",
+        )
+        .unwrap();
+        let mut paths =
+            quip_runtime::RuntimePaths::new(root.path(), root.path().join("tunnel")).unwrap();
+        let read = |paths: &quip_runtime::RuntimePaths, keys: Option<&std::path::Path>| {
+            let dirs = Directories::new(paths, keys);
+            load_in(
+                dirs,
+                None,
+                &Default::default(),
+                Platform::default(),
+                &[],
+                |_| None,
+                root.path(),
+            )
+            .keybindings
+        };
+        assert!(read(&paths, Some(&local)).path.is_none());
+        paths.remote = true;
+        let mut app = app();
+        app.paths = Some(paths.clone());
+        app.update(outage(DaemonTransition::NoService, 4));
+        assert!(!app.connection_progress().unwrap().1.contains("sign in"));
+        assert!(read(&paths, None).path.is_none());
+        app.ssh_keybindings = Some(local);
+        let bindings = read(&paths, app.ssh_keybindings.as_deref());
+        assert_eq!(bindings.path.as_ref(), Some(&file));
+        app.apply_keybindings(bindings);
+        assert!(app.connection_progress().unwrap().1.contains("F9 sign in"));
+        assert_eq!(app.keymap.display(Action::AppCopyRemoteDraft), "F10");
+        std::fs::write(&file, "[app.ssh]\nlogin = []").unwrap();
+        app.apply_keybindings(read(&paths, app.ssh_keybindings.as_deref()));
+        assert!(!app.connection_progress().unwrap().1.contains("sign in"));
+        assert_eq!(app.keymap.display(Action::AppCopyRemoteDraft), "F7");
+        assert_eq!(app.paths.as_ref().unwrap().config, paths.config);
     }
 
     #[test]

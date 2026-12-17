@@ -168,9 +168,15 @@ impl ExpectedVram {
         if loads.len() != self.keys.len() {
             return;
         }
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        let shared = self.writers.get().is_some();
+        #[cfg(not(all(test, target_os = "linux", target_arch = "x86_64")))]
+        let shared = false;
         let records = {
             let mut last = self.last.lock().expect("expected VRAM mutex");
-            if last.as_ref() == Some(&loads) {
+            // A retired member may still have a different sample waiting
+            // to be written. Even an unchanged reading must supersede it.
+            if !shared && last.as_ref() == Some(&loads) {
                 return;
             }
             let recorded_at_ms = crate::now_ms();

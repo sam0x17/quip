@@ -517,3 +517,47 @@ fn a_delayed_writer_cannot_replace_a_newer_measurement_of_the_same_preset() {
         Some(vec![LOAD])
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn repeating_the_stored_measurement_supersedes_a_cancelled_older_write() {
+    use std::time::Duration;
+    let root = private_temp();
+    let writers = WriteOrder::new(crate::engine::llama::engine_lease(root.path()).unwrap());
+    let open = || {
+        let value = ExpectedVram::open(root.path(), PRESET.into(), CONTEXT, 1);
+        value.share_writes(&writers);
+        value
+    };
+    let old = open();
+    old.record(vec![LOAD]).await;
+    let held = writers.last.lock().await;
+    {
+        let changed = FullLoad {
+            worker_mib: LOAD.worker_mib - 1024,
+            ..LOAD
+        };
+        let mut earlier = Box::pin(old.record(vec![changed]));
+        tokio::select! {biased;
+            ()=&mut earlier=>panic!("writer escaped the lock"),
+            ()=std::future::ready(())=>{}
+        }
+    }
+    let next = open();
+    assert_eq!(next.last(), Some(vec![LOAD]));
+    let mut current = Box::pin(next.record(vec![LOAD]));
+    tokio::select! {biased;
+        ()=&mut current=>panic!("replacement skipped the shared order"),
+        ()=std::future::ready(())=>{}
+    }
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        current.await;
+        while std::sync::Arc::strong_count(&writers) > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(open().last(), Some(vec![LOAD]));
+}

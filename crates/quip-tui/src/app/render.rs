@@ -1324,13 +1324,12 @@ impl App {
         } else {
             let auto = if auto { " (auto)" } else { "" };
             format!(
-                "{} {:.1}%/{}{auto}",
+                "{} {:.1}%{auto}",
                 context_wheel(used, context),
-                used as f64 / context as f64 * 100.0,
-                format_tokens(context)
+                used as f64 / context as f64 * 100.0
             )
         };
-        parts.push(context_stat);
+        let window = context_window(context);
 
         let mut model = self
             .effective_profile()
@@ -1350,12 +1349,20 @@ impl App {
             .or_else(|| self.model.clone())
             .unwrap_or_else(|| "no-model".into());
 
-        let stats = parts.join(" ");
+        let counters = parts.join(" ");
         if self.models.multiple_providers()
             && let Some(provider) = self.models.provider()
         {
             let qualified = format!("({provider}) {model}");
-            if safe_text(&qualified).width() + stats.width() + 2 <= width {
+            if safe_text(&qualified).width()
+                + counters.width()
+                + usize::from(!counters.is_empty())
+                + context_stat.width()
+                + window.width()
+                + 2
+                + if window.is_empty() { 0 } else { 3 }
+                <= width
+            {
                 model = qualified;
             }
         }
@@ -1394,7 +1401,10 @@ impl App {
             };
             Line::styled(truncate(&safe_text(&cwd), width, "..."), role("dim"))
         };
-        [location, footer_stats(stats, &safe_text(&model), width)]
+        [
+            location,
+            footer_stats(&counters, &context_stat, &safe_text(&model), &window, width),
+        ]
     }
 
     fn border_style(&self) -> Style {
@@ -1629,6 +1639,26 @@ impl App {
             // The upstream confirmation header, with Quip's default-No keys.
             let [question, keys] = self.picker_delete_hint(session, *ephemeral, usize::from(width));
             (question, clip_line(keys, usize::from(width)))
+        } else if self
+            .paths
+            .as_ref()
+            .is_some_and(quip_runtime::RuntimePaths::is_remote)
+            && let Some((style, message)) = self.connection_progress()
+        {
+            (Line::styled(message, role(style)), Line::from(key_spans))
+        } else if self.orphaned_draft.is_some()
+            && !self.keymap.display(AppCopyRemoteDraft).is_empty()
+        {
+            let key = self.keymap.display(AppCopyRemoteDraft);
+            (
+                Line::styled(
+                    format!(
+                        "Chat deleted remotely · {key} copy draft text before opening another chat"
+                    ),
+                    role("warning"),
+                ),
+                Line::from(key_spans),
+            )
         } else if let Some(flash) = self.live_flash() {
             (
                 Line::styled(
@@ -2221,17 +2251,90 @@ fn context_wheel_tracks_usage_even_at_large_or_overfull_windows() {
     assert_eq!(context_wheel(u64::MAX, u64::MAX), '●');
 }
 
-fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {
-    let stats = truncate(&stats, width, "...");
-    let right = truncate(model, width.saturating_sub(stats.width() + 2), "");
-    if right.is_empty() {
-        return Line::styled(stats, role("dim"));
+/// Managed windows use powers of two. Providers also advertise decimal
+/// windows. Keep irregular sizes exact instead of rounding up capacity.
+fn context_window(tokens: u64) -> String {
+    if tokens == 0 {
+        return String::new();
     }
-    let padding = width.saturating_sub(stats.width() + right.width());
-    Line::styled(
-        format!("{}{}{right}", stats, " ".repeat(padding)),
-        role("dim"),
-    )
+    for (unit, label) in [(1 << 20, "M"), (1_000_000, "M"), (1024, "K"), (1000, "K")] {
+        if tokens.is_multiple_of(unit) {
+            return format!("{}{label}", tokens / unit);
+        }
+    }
+    tokens.to_string()
+}
+
+fn footer_stats(
+    counters: &str,
+    gauge: &str,
+    model: &str,
+    window: &str,
+    width: usize,
+) -> Line<'static> {
+    // Drop whole counters before clipping the model. Neither a clipped
+    // window nor half a percentage would be a truthful number.
+    let separator = if window.is_empty() { "" } else { " • " };
+    let right_width = model.width() + separator.width() + window.width();
+    let gauge = if gauge.width() + window.width() + 2 > width {
+        gauge.strip_suffix(" (auto)").unwrap_or(gauge)
+    } else {
+        gauge
+    };
+    let mut left = String::new();
+    for counter in counters.split_whitespace() {
+        if left.width() + counter.width() + 1 + gauge.width() + 2 + right_width > width {
+            break;
+        }
+        left.push_str(counter);
+        left.push(' ');
+    }
+    if gauge.width() + window.width() + 2 <= width {
+        left.push_str(gauge);
+    } else if window.is_empty() {
+        return Line::styled(truncate(gauge, width, ""), role("dim"));
+    } else if window.width() > width {
+        return Line::default();
+    }
+    let room = width.saturating_sub(left.width() + 2 + separator.width() + window.width());
+    let right = if room < 3 && !window.is_empty() {
+        window.to_owned()
+    } else {
+        format!("{}{separator}{window}", truncate(model, room, "…"))
+    };
+    let padding = width.saturating_sub(left.width() + right.width());
+    Line::styled(format!("{left}{}{right}", " ".repeat(padding)), role("dim"))
+}
+
+#[test]
+fn context_windows_keep_their_units_and_survive_a_narrow_footer() {
+    for (tokens, expected) in [
+        (0, ""),
+        (131_072, "128K"),
+        (262_144, "256K"),
+        (1_048_576, "1M"),
+        (200_000, "200K"),
+        (1_000_000, "1M"),
+        (123_456, "123456"),
+    ] {
+        assert_eq!(context_window(tokens), expected);
+    }
+    for width in 0..100 {
+        let line = footer_stats(
+            "↑56 ↓10",
+            "◔ 23.5% (auto)",
+            "長いモデル • high",
+            "256K",
+            width,
+        );
+        assert!(line.width() <= width);
+        if width >= 4 {
+            assert!(line.to_string().ends_with("256K"));
+        }
+        if width >= 13 {
+            assert!(line.to_string().contains("◔ 23.5%"));
+        }
+    }
 }
 
 fn pair(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {

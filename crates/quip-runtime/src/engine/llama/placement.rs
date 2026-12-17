@@ -690,7 +690,12 @@ impl Worker {
 /// The router's only child process, from `/proc/<pid>/stat`. The production
 /// router starts no measure or download children, so any other count leaves
 /// the worker unknown.
-fn find_worker(proc_root: &Path, router: u32) -> Option<Worker> {
+fn find_worker(
+    proc_root: &Path,
+    router: u32,
+    scan: Option<super::slots::Discovery>,
+) -> Option<Worker> {
+    let mut ambiguous = false;
     let mut found = None;
     for entry in fs::read_dir(proc_root).ok()? {
         let Ok(entry) = entry else { continue };
@@ -708,11 +713,17 @@ fn find_worker(proc_root: &Path, router: u32) -> Option<Worker> {
         let Some((parent, start)) = parent_and_start(&stat) else {
             continue;
         };
-        if parent == router && found.replace(Worker { pid, start }).is_some() {
-            return None;
+        if parent == router {
+            let child = Worker { pid, start };
+            // Refuse an ambiguous placement but account for every child
+            // we actually observed, even if the caller stopped waiting.
+            if let Some(scan) = &scan {
+                scan.remember(child);
+            }
+            ambiguous |= found.replace(child).is_some();
         }
     }
-    found
+    if ambiguous { None } else { found }
 }
 
 fn parent_and_start(stat: &str) -> Option<(u32, u64)> {
@@ -810,8 +821,16 @@ impl PlacementCheck {
     }
 
     pub async fn worker(&self, router: u32) -> Option<Worker> {
+        self.discover(router, None).await
+    }
+
+    pub(super) async fn discover(
+        &self,
+        router: u32,
+        scan: Option<super::slots::Discovery>,
+    ) -> Option<Worker> {
         let root = self.proc_root.clone();
-        tokio::task::spawn_blocking(move || find_worker(&root, router))
+        tokio::task::spawn_blocking(move || find_worker(&root, router, scan))
             .await
             .ok()
             .flatten()

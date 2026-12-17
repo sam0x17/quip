@@ -13,6 +13,14 @@ struct Pending {
     proof: Mutex<Option<Retry>>,
 }
 
+impl quip_agent::executor::RoutePosition for Pending {
+    fn park(&self) {
+        if let Some(retry) = self.proof.lock().expect("worker retry").as_mut() {
+            retry.park();
+        }
+    }
+}
+
 struct Gate {
     turn: RouteTurn,
     request: Request,

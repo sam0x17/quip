@@ -24,6 +24,7 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
         .await
         .map_err(|error| format!("Check that Quip is running on the remote host. {error}"))?;
     let session = resolve(&mut client, paths, selection).await?;
+    crate::update_cli::on_launch(paths);
     let endpoint = Endpoint {
         version: PROTOCOL_VERSION,
         socket,

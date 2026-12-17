@@ -48,7 +48,7 @@ pub(super) struct Bindings {
     current: Mutex<Option<Arc<Binding>>>,
     // Idle unload discards the ledger. Keep the worker exit checks
     // independent of both the ledger and the router's process group.
-    workers: Mutex<Vec<Worker>>,
+    workers: Arc<Mutex<Vec<Worker>>>,
     refresh: tokio::sync::Mutex<()>,
     closed: AtomicBool,
     closing: Cancellation,
@@ -58,6 +58,20 @@ pub(super) struct Bindings {
     // Opt in only if the controller has an ordinary replacement plan.
     failed: OnceLock<Arc<AtomicBool>>,
     wake: OnceLock<(Weak<Notify>, Cancellation)>,
+}
+
+/// The blocking scan owns its registration even if the load future
+/// goes away. It does not own the gate, the router or a worker lease.
+pub(super) struct Discovery(Arc<Mutex<Vec<Worker>>>);
+
+impl Discovery {
+    pub(super) fn remember(&self, worker: Worker) {
+        let mut workers = self.0.lock().expect("worker exit checks");
+        if !workers.contains(&worker) {
+            workers.retain(|&old| !Bindings::absent(old));
+            workers.push(worker);
+        }
+    }
 }
 
 impl Bindings {
@@ -76,18 +90,21 @@ impl Bindings {
             })
     }
 
+    pub(super) fn discovery(&self) -> Option<Discovery> {
+        // Pair with workers_gone under the same lock. The router closes
+        // admission before it checks for the last outstanding scan.
+        let _workers = self.workers.lock().expect("worker exit checks");
+        (!self.closed.load(Ordering::Acquire)).then(|| Discovery(self.workers.clone()))
+    }
+
     pub(super) fn remember_worker(&self, worker: Worker) {
-        let mut workers = self.workers.lock().expect("worker exit checks");
-        if !workers.contains(&worker) {
-            workers.retain(|&old| !Self::absent(old));
-            workers.push(worker);
-        }
+        Discovery(self.workers.clone()).remember(worker);
     }
 
     pub(super) fn workers_gone(&self) -> bool {
         let mut workers = self.workers.lock().expect("worker exit checks");
         workers.retain(|&worker| !Self::absent(worker));
-        workers.is_empty()
+        workers.is_empty() && Arc::strong_count(&self.workers) == 1
     }
 
     async fn checked_worker(&self, gate: &LlamaGate) -> Result<Identity, LlamaError> {

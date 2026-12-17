@@ -2151,3 +2151,28 @@ async fn fixed_dispatch_binds_each_compaction_attempt_and_the_final_generation()
     assert_eq!(requests[2]["max_tokens"], 8192);
     assert_eq!(requests[3]["return_progress"], true);
 }
+
+#[tokio::test]
+async fn ordinary_cutoff_after_visible_text_retries_without_repeating_a_settled_tool() {
+    let server = FakeServer::start(vec![
+        tool_reply("accepted", "write", json!({"path":"once.txt","content":"once"})),
+        length_stop(json!({"reasoning_content":"unfinished reasoning","content":"incomplete visible draft"})),
+        answer("Done."),
+    ]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    enable_retry(&mut fixture, Arc::new(TestClock::default()));
+    let outcome = run(&fixture, Cancellation::new()).await;
+    let requests = server.finish().await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(fixture.tools().len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.path().join("once.txt")).unwrap(),
+        "once"
+    );
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2]["reasoning_effort"], "low");
+    let recovery = requests[2].to_string();
+    assert!(!recovery.contains("unfinished reasoning"));
+    assert!(!recovery.contains("incomplete visible draft"));
+    assert_eq!(attempts(&fixture)[0].1["output_recovery"], true);
+}

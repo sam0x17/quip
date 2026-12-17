@@ -1864,7 +1864,7 @@ pub(crate) fn reviewed_primary_digest(
     layout: &GpuLayout,
     worker: LinuxLayout,
     (window, output): (u32, u32),
-    devices: &[String; 2],
+    devices: &[String],
     driver: &str,
 ) -> Option<String> {
     let section = staging::Section::for_model(worker, true);

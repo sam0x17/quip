@@ -312,7 +312,7 @@ impl App {
             .keymap
             .first_enabled(order::CHAT, &key, |action| match action {
                 // Suspend and search are handled before the editor.
-                AppSuspend | TuiAltScreenSearch => false,
+                AppSshLogin | AppSuspend | TuiAltScreenSearch => false,
                 _ if self.restoring_inputs => action == AppClear,
                 AppExit => self.editor.is_empty(),
                 _ if self.switching => {

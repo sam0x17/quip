@@ -97,7 +97,7 @@ async fn withdrawal_wakes_the_worker_queue_and_fences_prepared_sends() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn a_refused_turn_reclaims_its_place_without_a_second_read_of_the_proof() {
-    for prepared in [false, true] {
+    for (prepared, park) in [(false, false), (true, false), (false, true), (true, true)] {
         let (group, held) = pair().await;
         let group = Arc::new(group);
         let routes = launch(group.clone(), &held[0]);
@@ -140,6 +140,48 @@ async fn a_refused_turn_reclaims_its_place_without_a_second_read_of_the_proof() 
         assert!(gate.reassign_refused().is_none());
         drop((lease, original));
         assert_eq!(group.queued(), 2);
+        if park {
+            turn.park();
+            turn.park();
+            assert_eq!(group.queued(), 1);
+            drop((peer, other));
+            let admitted = timeout(Duration::from_secs(2), newcomer).await.unwrap();
+            let active = admit(&admitted).await;
+            assert_eq!(group.queued(), 0);
+            if prepared {
+                drop(ticket);
+                drop((active, admitted));
+                assert_eq!(group.queued(), 0);
+                continue;
+            }
+            newcomer = Box::pin(route(&routes));
+            assert!(
+                timeout(Duration::from_millis(25), &mut newcomer)
+                    .await
+                    .is_err()
+            );
+            let mut resume = Box::pin(enter());
+            assert!(
+                timeout(Duration::from_millis(25), &mut resume)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(group.queued(), 2);
+            drop((active, admitted));
+            assert!(
+                timeout(Duration::from_millis(25), &mut newcomer)
+                    .await
+                    .is_err()
+            );
+            let Routing::Ready(retried) = timeout(Duration::from_secs(2), resume).await.unwrap()
+            else {
+                panic!("settings retry")
+            };
+            drop((ticket, retried));
+            drop(timeout(Duration::from_secs(2), newcomer).await.unwrap());
+            assert_eq!(group.queued(), 0);
+            continue;
+        }
         drop((peer, other));
         assert!(
             timeout(Duration::from_millis(25), &mut newcomer)
@@ -291,6 +333,14 @@ async fn lower_health_ceiling_refuses_pending_and_prepared_worker_windows() {
                 .is_err()
         );
         assert_eq!(group.queued(), 1);
+        let mut small =
+            Box::pin(routes.routing(SessionId::new(), None, false, MODEL, Some(32_768)));
+        assert!(
+            timeout(Duration::from_millis(20), &mut small)
+                .await
+                .is_err()
+        );
+        assert_eq!(group.queued(), 2);
         for _ in 0..2 {
             routes
                 .health()
@@ -298,15 +348,29 @@ async fn lower_health_ceiling_refuses_pending_and_prepared_worker_windows() {
         }
         let cap = routes.health().cap().unwrap();
         assert!(cap < u64::from(SLOT));
-        assert!(first.provider.complete(chat(A)).await.is_err());
+        // Both leases remain unavailable. Neither cancellation of the
+        // prepared turn nor a free slot should be needed to wake a waiter.
+        let refusal = timeout(Duration::from_secs(2), waiting).await.unwrap();
+        for result in [refusal, enter().await] {
+            let Routing::Blocked(reason) = result else {
+                panic!("an oversized request was granted")
+            };
+            assert!(reason.contains(&SLOT.to_string()), "{reason}");
+        }
+        assert!(
+            timeout(Duration::from_millis(20), &mut small)
+                .await
+                .is_err()
+        );
+        assert_eq!(group.queued(), 1);
         drop(second);
-        assert!(matches!(
-            timeout(Duration::from_secs(2), waiting).await.unwrap(),
-            Routing::Blocked(_)
-        ));
-        assert!(matches!(enter().await, Routing::Blocked(_)));
+        let Routing::Ready(eligible) = timeout(Duration::from_secs(2), small).await.unwrap() else {
+            panic!("the smaller queued window should remain eligible")
+        };
+        assert_eq!(eligible.context_tokens, Some(32_768));
         assert_eq!(group.queued(), 0);
-        drop((active, first));
+        assert!(first.provider.complete(chat(A)).await.is_err());
+        drop((active, first, eligible));
         assert!(
             held.iter()
                 .all(|server| server.0.with(|s| s.chats.is_empty()))

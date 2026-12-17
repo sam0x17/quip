@@ -1543,40 +1543,56 @@ impl EngineRoutes {
                         group,
                         generation.activity.clone(),
                         choices.effective(None),
-                        self.health_cap(&generation.capacity, model),
+                        generation
+                            .capacity
+                            .other_health(model)
+                            .unwrap_or(&self.health)
+                            .clone(),
                     ))
                 })
             };
-            if let Some((group, activity, limit, cap)) = independent {
+            if let Some((group, activity, limit, health)) = independent {
                 if group.model != model {
                     return Routing::Blocked("The requested model has no matching worker.".into());
                 }
-                if requested.unwrap_or(limit) > cap.unwrap_or(limit).min(limit) {
-                    return Routing::Blocked("The saved context needs a larger worker.".into());
+                let window = requested.unwrap_or(limit);
+                let too_large = || {
+                    Routing::Blocked(format!(
+                        "This chat needs a worker with at least {window} context tokens. Its saved window is unchanged."
+                    ))
+                };
+                if window > limit {
+                    return too_large();
                 }
                 drop(transition);
                 drop(turn);
                 let result = tokio::select! {
                     biased;
                     () = activity.revoked.cancelled() => return None.into(),
-                    result = group.dispatch(session, _request, requested.unwrap_or(limit)) => result,
+                    () = health.wait_until_too_large(model, window) => return too_large(),
+                    result = group.dispatch(session, _request, window) => result,
                 };
                 let (provider, gate) = match result {
                     Ok(pair) => pair,
                     Err(reason) => return Routing::Blocked(reason),
                 };
-                return self
-                    .assign_route(
-                        (session, run, private),
-                        model,
-                        requested,
-                        claim,
-                        |generation| {
-                            Arc::ptr_eq(&activity, &generation.activity)
-                                .then(|| ManagedRoute::worker(provider, gate))
-                        },
-                    )
-                    .into();
+                let route = self.assign_route(
+                    (session, run, private),
+                    model,
+                    requested,
+                    claim,
+                    |generation| {
+                        Arc::ptr_eq(&activity, &generation.activity)
+                            .then(|| ManagedRoute::worker(provider, gate))
+                    },
+                );
+                if route.is_none()
+                    && health.tracks(model)
+                    && health.cap().is_some_and(|cap| window > cap)
+                {
+                    return too_large();
+                }
+                return route.into();
             }
         }
         let mut route = self.route_current(session, run, private, model, requested, claim);

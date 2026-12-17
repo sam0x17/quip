@@ -18,9 +18,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
-    sync::oneshot,
+    sync::{mpsc, oneshot},
     time::{Instant, sleep, timeout},
 };
 
@@ -33,11 +33,24 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Only this constant goes through a remote shell. Directory and chat
 // strings, including quotes and shell metacharacters, travel over stdin.
-const OPEN: &str = r#"sh -c 'if command -v quip >/dev/null 2>&1; then exec quip __connect; else exec "$HOME/.cargo/bin/quip" __connect; fi'"#;
+// A CLI without __connect interprets unknown words and piped stdin as
+// a prompt. Check its own command list without exposing the selection.
+const OPEN: &str = r#"sh -c '
+    bin=$(command -v quip) || bin="$HOME/.cargo/bin/quip"
+    if ! test -x "$bin"; then
+        echo "Install Quip on the remote host." >&2
+        exit 127
+    fi
+    if ! "$bin" --help </dev/null | grep -E "^ +connect +" >/dev/null; then
+        echo "Remote Quip does not support connect. Update Quip on the remote host." >&2
+        exit 1
+    fi
+    exec "$bin" __connect
+'"#;
 
 #[derive(Args, Debug)]
 #[command(
-    after_long_help = "With just HOST, choose a chat from the remote picker. A directory opens its latest chat or starts a new one there. A name selects an existing root chat. A full session ID selects it directly. Prefix a relative directory with ./ or use --dir. Quote ~/ paths to expand them on the remote host.\n\nExamples\n  quip connect workstation\n  quip connect sam@workstation '~/work/hello world' 'first pass'\n  quip connect -p 2222 -i ~/.ssh/work workstation --chat 'first pass'\n\nRequires compatible Quip installations, noninteractive SSH authentication and Unix socket forwarding. Verify the host with ssh first. The terminal, clipboard and attachments stay under local control. Quip keeps trying to reconnect until you close the chat."
+    after_long_help = "With just HOST, choose a chat from the remote picker. A directory opens its latest chat or starts a new one there. A name selects an existing root chat. A full session ID selects it directly. Prefix a relative directory with ./ or use --dir. Quote ~/ paths to expand them on the remote host.\n\nExamples\n  quip connect workstation\n  quip connect sam@workstation '~/work/hello world' 'first pass'\n  quip connect -p 2222 -i ~/.ssh/work workstation --chat 'first pass'\n\nRequires compatible Quip installations and Unix socket forwarding. OpenSSH handles login prompts. Press F6 during an outage to sign in again. The terminal, clipboard and attachments stay under local control. Quip keeps trying to reconnect until you close the chat."
 )]
 pub(super) struct Options {
     /// An SSH destination such as user@host, an address or an SSH config alias.
@@ -124,19 +137,26 @@ impl Options {
         Ok(selection)
     }
 
-    fn ssh(&self) -> Command {
+    fn ssh(&self, control: &Path, interactive: bool) -> Command {
         let mut ssh = Command::new("ssh");
-        ssh.kill_on_drop(true).args([
+        ssh.kill_on_drop(true).arg("-S").arg(control);
+        if interactive {
+            ssh.arg("-oBatchMode=no");
+        } else {
+            // A jump host runs its own ssh, which does not inherit
+            // BatchMode. Keep those prompts away from the raw editor too.
+            ssh.args(["-oBatchMode=yes", "-oStrictHostKeyChecking=yes"])
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("SSH_ASKPASS", "/usr/bin/false");
+        }
+        ssh.args([
             "-T",
-            "-oBatchMode=yes",
-            "-oStrictHostKeyChecking=yes",
             "-oStdinNull=no",
             "-oConnectTimeout=10",
             "-oServerAliveInterval=10",
             "-oServerAliveCountMax=2",
             "-oExitOnForwardFailure=yes",
-            "-oControlMaster=no",
-            "-oControlPath=none",
+            "-oControlPersist=no",
             "-oForkAfterAuthentication=no",
             "-oRemoteCommand=none",
             "-oForwardAgent=no",
@@ -153,8 +173,11 @@ impl Options {
         ssh
     }
 
-    fn bootstrap(&self) -> Command {
-        let mut ssh = self.ssh();
+    fn bootstrap(&self, control: &Path) -> Command {
+        let mut ssh = self.ssh(control, false);
+        // If the control socket dies in this gap, fail the selection
+        // instead of authenticating a second time on a new connection.
+        ssh.args(["-oControlMaster=no", "-oProxyCommand=false"]);
         ssh.arg("-oClearAllForwardings=yes")
             .arg("--")
             .arg(&self.host)
@@ -165,12 +188,12 @@ impl Options {
         ssh
     }
 
-    async fn open(&self, selection: &Selection) -> Result<Endpoint> {
+    async fn open(&self, selection: &Selection, control: &Path) -> Result<Endpoint> {
         let packet = serde_json::to_vec(selection)?;
         if packet.len() > HANDSHAKE_BYTES {
             return Err("remote chat selection is too long".into());
         }
-        let mut child = self.bootstrap().spawn()?;
+        let mut child = self.bootstrap(control).spawn()?;
         let mut input = child.stdin.take().expect("piped SSH stdin");
         let stdout = child.stdout.take().expect("piped SSH stdout");
         let stderr = child.stderr.take().expect("piped SSH stderr");
@@ -196,21 +219,40 @@ impl Options {
         parse_endpoint(&output?)
     }
 
-    fn forward(&self, local: &Path, remote: &Path) -> Result<Command> {
+    // The private master owns authentication and the listener. The
+    // bootstrap is a separate channel on that connection, never a second
+    // login. No agent or X11 forwarding, even when the host enables them.
+    fn login(&self, control: &Path, interactive: bool) -> Command {
+        let mut ssh = self.ssh(control, interactive);
+        ssh.args(["-oControlMaster=yes", "-oClearAllForwardings=yes", "--"])
+            .arg(&self.host)
+            .arg("printf 'QUIP_SSH_READY\\n'; exec cat >/dev/null")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if interactive {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+        ssh
+    }
+
+    fn forward(&self, control: &Path, local: &Path, remote: &Path) -> Result<Command> {
         let local = socket_name(local)?;
         let remote = socket_name(remote)?;
-        let mut ssh = self.ssh();
-        // This stdin is a private pipe held by the parent, never the
-        // user's terminal. EOF also ends the forward after a client crash.
-        ssh.arg("-oStreamLocalBindUnlink=yes")
-            .arg("-L")
+        // A control operation cannot fall back to a fresh login. Ignore
+        // configured forwards, which would otherwise be requested too.
+        let mut ssh = Command::new("ssh");
+        ssh.kill_on_drop(true)
+            .args(["-F", "/dev/null", "-S"])
+            .arg(control)
+            .args(["-O", "forward", "-oStreamLocalBindUnlink=yes", "-L"])
             .arg(format!("{local}:{remote}"))
             .arg("--")
             .arg(&self.host)
-            .arg("exec cat >/dev/null")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         Ok(ssh)
     }
 }
@@ -289,6 +331,67 @@ impl Forward {
         })
     }
 
+    async fn login(command: &mut Command) -> io::Result<Self> {
+        let mut child = Self::start(command)?;
+        let output = child.process.stdout.take().expect("piped login stdout");
+        let mut lines = BufReader::new(output.take(HANDSHAKE_BYTES as u64)).lines();
+        // Forward login diagnostics only while OpenSSH owns the
+        // terminal. Password and passphrase input goes directly to ssh
+        // via the controlling TTY. Drain late errors off-screen.
+        let mut errors = child.process.stderr.take();
+        let mut buffer = [0; 4096];
+        loop {
+            tokio::select! {
+                bytes = async { errors.as_mut().expect("login stderr").read(&mut buffer).await }, if errors.is_some() => {
+                    match bytes? {
+                        0 => errors = None,
+                        n => eprint!("{}", crate::terminal_safe(&String::from_utf8_lossy(&buffer[..n]))),
+                    }
+                }
+                result = lines.next_line() => {
+                    let Some(line) = result? else {
+                        if let Some(stderr) = errors
+                            && let Ok(Ok(tail)) = timeout(Duration::from_millis(250), read_reply(stderr)).await {
+                            eprint!("{}", crate::terminal_safe(&String::from_utf8_lossy(&tail)));
+                        }
+                        break;
+                    };
+                    if line == "QUIP_SSH_READY" {
+                        if let Some(mut stderr) = errors {
+                            tokio::spawn(async move {
+                                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                            });
+                        }
+                        return Ok(child);
+                    }
+                }
+            }
+        }
+        Err(io::Error::other(
+            "SSH login failed. Check the SSH output above.",
+        ))
+    }
+
+    async fn install(&mut self, command: &mut Command, local: &Path) -> io::Result<()> {
+        // An unclean disconnect can leave the old socket name behind.
+        // Only remove it inside this invocation's private directory.
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(local) {
+            Ok(meta) if meta.file_type().is_socket() => std::fs::remove_file(local)?,
+            Ok(_) => return Err(io::Error::other("Unexpected SSH listener file.")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let result = command.output().await?;
+        if !result.status.success() {
+            return Err(io::Error::other(format!(
+                "Could not forward the Quip socket over SSH. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
     async fn ready(&mut self, paths: &RuntimePaths, session: Option<SessionId>) -> Result<()> {
         loop {
             if self.process.try_wait()?.is_some() {
@@ -321,66 +424,161 @@ impl Forward {
     }
 }
 
-/// Recreate only the forward. Never issue another selection, session
-/// creation or terminal launch, including after hours without a network.
-async fn supervise(mut command: Command, mut forward: Forward, mut stop: oneshot::Receiver<()>) {
-    let mut delay = Duration::from_secs(1);
-    loop {
-        let start = Instant::now();
-        tokio::select! {
-            biased;
-            _ = &mut stop => {
-                let _ = forward.process.kill().await;
-                return;
-            }
-            _ = forward.process.wait() => {}
+// Every replacement uses the original socket. Selection and creation
+// happen exactly once even when a login needs several attempts.
+struct Tunnel {
+    quiet: Command,
+    interactive: Command,
+    install: Command,
+    control: PathBuf,
+    local: PathBuf,
+}
+
+impl Tunnel {
+    async fn reconnect(&mut self, interactive: bool) -> io::Result<Forward> {
+        match std::fs::remove_file(&self.control) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
-        if start.elapsed() > Duration::from_secs(30) {
-            delay = Duration::from_secs(1);
-        }
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                _ = sleep(delay) => {}
-            }
-            delay = (delay * 2).min(Duration::from_secs(15));
-            if let Ok(next) = Forward::start(&mut command) {
-                forward = next;
-                break;
-            }
-        }
+        let mut forward = if interactive {
+            eprintln!("Signing in again with SSH. Follow any password or security key prompts.");
+            Forward::login(&mut self.interactive).await?
+        } else {
+            timeout(STARTUP_TIMEOUT, Forward::login(&mut self.quiet)).await??
+        };
+        timeout(
+            STARTUP_TIMEOUT,
+            forward.install(&mut self.install, &self.local),
+        )
+        .await??;
+        Ok(forward)
     }
 }
 
-pub(super) async fn run(options: Options, mode: Option<quip_tui::TerminalMode>) -> Result<()> {
+async fn supervise(
+    mut tunnel: Tunnel,
+    initial: Forward,
+    mut stop: oneshot::Receiver<()>,
+    mut login: mpsc::Receiver<oneshot::Sender<()>>,
+) {
+    let mut current = Some(initial);
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let mut requested = None;
+        if let Some(mut forward) = current.take() {
+            let start = Instant::now();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => { let _ = forward.process.kill().await; return; }
+                    ask = login.recv() => {
+                        let _ = forward.process.kill().await;
+                        let Some(ask) = ask else { return; };
+                        requested = Some(ask);
+                        break;
+                    }
+                    _ = forward.process.wait() => break,
+                    _ = sleep(Duration::from_secs(2)) => {
+                        if !tunnel.local.exists() || !tunnel.control.exists() {
+                            let _ = forward.process.kill().await;
+                            break;
+                        }
+                    }
+                }
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                delay = Duration::from_secs(1);
+            }
+        }
+        if requested.is_none() {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return,
+                ask = login.recv() => {
+                    let Some(ask) = ask else { return; };
+                    requested = Some(ask);
+                }
+                _ = sleep(delay) => {}
+            }
+        }
+        if requested.is_none() {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return,
+                ask = login.recv() => {
+                    let Some(ask) = ask else { return; };
+                    requested = Some(ask);
+                }
+                result = tunnel.reconnect(false) => current = result.ok()
+            }
+        }
+        if let Some(done) = requested {
+            match tunnel.reconnect(true).await {
+                Ok(forward) => current = Some(forward),
+                Err(error) => eprintln!(
+                    "SSH sign-in failed. {}",
+                    crate::terminal_safe(&error.to_string())
+                ),
+            }
+            let _ = done.send(());
+        }
+        delay = (delay * 2).min(Duration::from_secs(15));
+    }
+}
+
+pub(super) async fn run(
+    local_paths: &RuntimePaths,
+    options: Options,
+    mode: Option<quip_tui::TerminalMode>,
+) -> Result<()> {
     let selection = options.selection()?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("quip connect requires an interactive terminal".into());
     }
-    // A short, private directory works on macOS too, where the user's
-    // default temporary path can exceed the Unix socket length limit.
     let root = tempfile::Builder::new()
         .prefix("quip-connect-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")?;
     let mut paths = RuntimePaths::new(root.path(), root.path().join("config"))?;
     paths.remote = true;
-    eprintln!("Connecting to {} over SSH…", options.host);
+    let control = root.path().join("ssh");
+    let local = paths.socket();
+    eprintln!(
+        "Connecting to {} over SSH… Follow any password or security key prompts.",
+        options.host
+    );
+    let mut interactive = options.login(&control, true);
+    // User interaction, including touching a security key, has no deadline.
+    let mut forward = Forward::login(&mut interactive).await?;
+    eprintln!("Signed in. Checking remote Quip…");
     let startup = async {
-        let endpoint = options.open(&selection).await?;
-        let mut command = options.forward(&paths.socket(), &endpoint.socket)?;
-        let mut forward = Forward::start(&mut command)?;
+        let endpoint = options.open(&selection, &control).await?;
+        eprintln!("Opening the remote chat over SSH…");
+        let mut install = options.forward(&control, &local, &endpoint.socket)?;
+        forward.install(&mut install, &local).await?;
         forward.ready(&paths, endpoint.session).await?;
-        Ok::<_, Box<dyn std::error::Error>>((endpoint.session, command, forward))
+        Ok::<_, Box<dyn std::error::Error>>((endpoint.session, install))
     };
-    let (session, command, forward) = tokio::select! {
+    let (session, install) = tokio::select! {
         _ = tokio::signal::ctrl_c() => return Ok(()),
-        result = timeout(STARTUP_TIMEOUT, startup) => result.map_err(|_| "SSH startup timed out. Check connectivity and the remote Quip daemon.")??,
+        result = timeout(STARTUP_TIMEOUT, startup) => result.map_err(|_| "SSH is connected but remote Quip did not respond in time.")??,
+    };
+    crate::update_cli::on_launch(local_paths);
+    let bridge = Tunnel {
+        quiet: options.login(&control, false),
+        interactive,
+        install,
+        control,
+        local,
     };
     let (stop, stopped) = oneshot::channel();
-    let tunnel = tokio::spawn(supervise(command, forward, stopped));
-    let outcome = quip_tui::run_connected(paths, session, mode).await;
+    let (request, requested) = mpsc::channel(1);
+    let tunnel = tokio::spawn(supervise(bridge, forward, stopped, requested));
+    let login = quip_tui::SshLogin {
+        request,
+        keybindings_dir: local_paths.config.clone(),
+    };
+    let outcome = quip_tui::run_connected_with_login(paths, session, mode, Some(login)).await;
     let _ = stop.send(());
     tunnel.await?;
     root.close()?;

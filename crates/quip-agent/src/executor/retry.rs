@@ -106,6 +106,29 @@ pub(super) struct RequestRetry {
     pub live: bool,
 }
 
+impl RequestRetry {
+    /// A validated length stop left the entire response unaccepted, even
+    /// when visible text followed the thinking. Keep that draft in interrupted
+    /// history and retry from the last accepted step. Ordinary requests share
+    /// the retry ceiling with transient failures and exclude tool fragments.
+    pub(super) fn can_retry_cutoff(
+        &self,
+        error: &ModelError,
+        partial: &PartialResponse,
+        goal_attempt: bool,
+        output_retries: u32,
+        policy: impl FnOnce() -> RetryPolicy,
+    ) -> bool {
+        error.kind == ErrorKind::Truncated
+            && partial.finish_reason == Some(quip_models::FinishReason::Length)
+            && output_retries < 2
+            && (goal_attempt
+                || (!partial.thinking.is_empty()
+                    && partial.tool_calls.is_empty()
+                    && self.attempt.saturating_add(output_retries) < policy().ceiling()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decision {
     Retry {
@@ -339,6 +362,67 @@ impl Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cutoff_after_thinking_and_visible_text_spends_the_shared_retry_budget() {
+        let cutoff = ModelError::new(ErrorKind::Truncated, "output limit");
+        let draft = PartialResponse {
+            thinking: "unfinished reasoning".into(),
+            text: "The first change is".into(),
+            finish_reason: Some(quip_models::FinishReason::Length),
+            ..Default::default()
+        };
+        let allowed = |attempt, output_retries, policy| {
+            RequestRetry {
+                attempt,
+                ..Default::default()
+            }
+            .can_retry_cutoff(&cutoff, &draft, false, output_retries, || policy)
+        };
+        assert!(allowed(0, 0, RetryPolicy::BASELINE));
+        assert!(allowed(0, 1, RetryPolicy::BASELINE));
+        assert!(!allowed(1, 1, RetryPolicy::BASELINE));
+        assert!(!allowed(0, 0, RetryPolicy::DISABLED));
+        assert!(!allowed(
+            0,
+            2,
+            RetryPolicy {
+                max_retries: 5,
+                ..RetryPolicy::BASELINE
+            }
+        ));
+    }
+
+    #[test]
+    fn ordinary_output_recovery_requires_a_length_stop_with_thinking_and_no_calls() {
+        let retry = RequestRetry::default();
+        let allowed = |kind, partial: &PartialResponse| {
+            retry.can_retry_cutoff(
+                &ModelError::new(kind, "interrupted"),
+                partial,
+                false,
+                0,
+                || RetryPolicy::BASELINE,
+            )
+        };
+        let mut draft = PartialResponse {
+            text: "unfinished".into(),
+            finish_reason: Some(quip_models::FinishReason::Length),
+            ..Default::default()
+        };
+        assert!(!allowed(ErrorKind::Truncated, &draft));
+        draft.thinking = "reasoning".into();
+        assert!(!allowed(ErrorKind::Cancelled, &draft));
+        draft.finish_reason = None;
+        assert!(!allowed(ErrorKind::Truncated, &draft));
+        draft.finish_reason = Some(quip_models::FinishReason::Length);
+        draft.tool_calls.push(quip_models::PartialToolCall {
+            name: "write".into(),
+            arguments: "{".into(),
+            ..Default::default()
+        });
+        assert!(!allowed(ErrorKind::Truncated, &draft));
+    }
 
     fn transient(retry_after_ms: Option<u64>) -> ModelError {
         ModelError {

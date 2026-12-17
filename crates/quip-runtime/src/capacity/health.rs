@@ -345,6 +345,8 @@ pub struct HealthMonitor {
     state_dir: Option<PathBuf>,
     clock: HealthClock,
     state: Mutex<MonitorState>,
+    #[cfg(test)]
+    ceiling_changed: tokio::sync::Notify,
     /// Run ids stay in this daemon even when a model changes its place
     /// in the next generation. Only installed catalog models are tracked.
     runs: Arc<Mutex<RecentRuns>>,
@@ -407,6 +409,8 @@ impl HealthMonitor {
             state_dir: state_dir.map(Path::to_owned),
             clock,
             state: Mutex::default(),
+            #[cfg(test)]
+            ceiling_changed: tokio::sync::Notify::new(),
             runs: Arc::default(),
         }
     }
@@ -475,6 +479,8 @@ impl HealthMonitor {
             clock: parent.clock.clone(),
             runs: parent.runs.clone(),
             state: Mutex::default(),
+            #[cfg(test)]
+            ceiling_changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -559,7 +565,11 @@ impl HealthMonitor {
             // The cap only ever lowers the ceiling.
             match &mut state.cap {
                 Some(current) if current.tokens <= cap.tokens => current.errors = cap.errors,
-                current => *current = Some(cap),
+                current => {
+                    *current = Some(cap);
+                    #[cfg(test)]
+                    self.ceiling_changed.notify_waiters();
+                }
             }
         }
     }
@@ -630,6 +640,25 @@ impl HealthMonitor {
             events.push(PoolEvent { at_ms, kind });
             events.drain(..events.len().saturating_sub(MAX_HEALTH_ENTRIES));
             self.write(&mut state);
+        }
+    }
+
+    /// Do not strand a queued request when a reduction makes it
+    /// ineligible. Register before inspecting the cap so a concurrent
+    /// change cannot be missed. A different model has its own ceiling.
+    #[cfg(test)]
+    pub(crate) async fn wait_until_too_large(&self, model: &str, window: u64) {
+        loop {
+            let changed = self.ceiling_changed.notified();
+            {
+                let state = self.lock();
+                if state.record.as_ref().is_some_and(|r| r.model == model)
+                    && state.cap.is_some_and(|cap| window > cap.tokens)
+                {
+                    return;
+                }
+            }
+            changed.await;
         }
     }
 

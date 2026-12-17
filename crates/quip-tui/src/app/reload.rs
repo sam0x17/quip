@@ -77,10 +77,11 @@ pub(crate) fn load_client(
     options: &Presentation,
     platform: Platform,
     kept_theme_paths: &[PathBuf],
+    ssh_keybindings: Option<&std::path::Path>,
 ) -> ClientLoad {
     let settings = source.and_then(|source| source.open(paths).ok());
     let loaded = presentation::load(
-        paths,
+        presentation::Directories::new(paths, ssh_keybindings),
         settings.as_ref(),
         options,
         platform,
@@ -255,6 +256,7 @@ impl App {
                 self.presentation.clone(),
                 self.keymap.platform(),
                 self.theme_paths.clone(),
+                self.ssh_keybindings.clone(),
             )),
             None => Client::Read(None),
         };
@@ -509,6 +511,7 @@ fn read_client(
     options: Presentation,
     platform: Platform,
     kept_theme_paths: Vec<PathBuf>,
+    ssh_keybindings: Option<PathBuf>,
 ) -> oneshot::Receiver<ClientLoad> {
     let (sender, receiver) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
@@ -518,6 +521,7 @@ fn read_client(
             &options,
             platform,
             &kept_theme_paths,
+            ssh_keybindings.as_deref(),
         ));
     });
     receiver
