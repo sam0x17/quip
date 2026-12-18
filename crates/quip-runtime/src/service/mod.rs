@@ -29,6 +29,7 @@ pub use update::handover::{
     drain_pending,
 };
 pub(crate) use update::handover::{migration_entry, settings_reserved};
+pub use update::updated_client;
 
 use crate::RuntimePaths;
 #[cfg(test)]
@@ -414,6 +415,14 @@ impl ServiceManager {
     }
 
     fn render(&self, layout: &Layout, executable: &Path) -> ServiceResult<String> {
+        Self::render_for(self.spec.platform, layout, executable)
+    }
+
+    fn render_for(
+        platform: ServicePlatform,
+        layout: &Layout,
+        executable: &Path,
+    ) -> ServiceResult<String> {
         let spec = format::RenderSpec {
             name: layout.name,
             executable: executable.to_owned(),
@@ -437,7 +446,7 @@ impl ServiceManager {
             .into(),
             label: layout.identity.service_id.clone(),
         };
-        match self.spec.platform {
+        match platform {
             ServicePlatform::Launchd => format::launchd(&spec),
             ServicePlatform::Systemd => format::systemd(&spec),
         }

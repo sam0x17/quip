@@ -8,8 +8,9 @@ use quip_external_config::claude::{
     },
 };
 
-const ALL_KINDS: [LoginKind; 10] = [
+const ALL_KINDS: [LoginKind; 11] = [
     LoginKind::Direct,
+    LoginKind::Gateway,
     LoginKind::Subscription,
     LoginKind::SetupToken,
     LoginKind::KeychainKey,
@@ -53,6 +54,7 @@ fn defaults_serve_subscription_kinds_and_leave_the_others_to_guidance() {
     let defaults = TransportPolicy::default();
     let expected = [
         TransportChoice::Direct,
+        session(SessionProfile::UserConfig, SettingSources::None, false),
         session(SessionProfile::UserConfig, SettingSources::None, true),
         session(SessionProfile::Isolated, SettingSources::None, true),
         HINT,
@@ -139,7 +141,9 @@ fn the_kill_switch_and_direct_never_choose_a_session() {
                     "{kind:?} {policy:?}: {choice:?}"
                 );
                 // A usable credential still goes direct.
-                if kind == LoginKind::Direct {
+                if kind == LoginKind::Gateway && transport != TransportSetting::Direct {
+                    assert_eq!(choice, OFF);
+                } else if matches!(kind, LoginKind::Direct | LoginKind::Gateway) {
                     assert_eq!(choice, TransportChoice::Direct);
                 }
             }
@@ -187,6 +191,10 @@ fn a_value_from_user_settings_makes_any_session_load_them() {
         loads(false)
     );
     assert_eq!(choose(LoginKind::Direct, &forced, VARIABLE), loads(false));
+    assert_eq!(
+        choose(LoginKind::Gateway, &defaults, VARIABLE),
+        loads(false)
+    );
     // Without one, a forced session for a usable credential keeps the
     // user's setting sources.
     assert_eq!(

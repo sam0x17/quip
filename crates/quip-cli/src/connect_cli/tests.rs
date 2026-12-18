@@ -335,3 +335,57 @@ fn only_foreground_sign_in_can_prompt_and_all_channels_use_the_same_socket() {
             .any(|a| a == ["-S", "/private/master", "-O", "forward"])
     );
 }
+
+#[test]
+fn upgrade_reopens_only_the_selected_id_even_after_connect_new() {
+    let mut options = parse(&[
+        "-p",
+        "2212",
+        "-i",
+        "local key",
+        "--new",
+        "user@workstation",
+        "./repo",
+        "old-name",
+    ]);
+    let id = SessionId::new();
+    options.resume(Some(id));
+    let restored: Options = serde_json::from_slice(&serde_json::to_vec(&options).unwrap()).unwrap();
+    let selection = restored.selection().unwrap();
+    assert_eq!(selection.chat, Some(id.to_string()));
+    assert!(!selection.new && selection.dir.is_none());
+    assert_eq!(restored.host, "user@workstation");
+    assert_eq!(restored.port.unwrap().get(), 2212);
+    assert_eq!(restored.identity.as_deref(), Some(Path::new("local key")));
+    assert!(selection.check_target(Some(SessionId::new())).is_err());
+    assert!(selection.check_target(None).is_err());
+    assert!(selection.check_target(Some(id)).is_ok());
+    options.resume(None);
+    let picker = options.selection().unwrap();
+    assert!(picker.chat.is_none() && !picker.new && picker.dir.is_none());
+    assert!(picker.check_target(Some(id)).is_err());
+    assert!(picker.check_target(None).is_ok());
+}
+
+#[tokio::test]
+async fn an_upgrade_retry_can_only_read_the_exact_remote_session() {
+    let (_root, paths) = fake_daemon::paths();
+    let target = chat(&paths.state);
+    let id = target.id;
+    let daemon = fake_daemon::serve(&paths, move |action| {
+        assert!(matches!(action, ClientAction::GetSession { session_id } if *session_id == id));
+        Ok(ServerResult::Session(target.clone()))
+    });
+    let mut options = parse(&["--new", "host", "./repo", "original"]);
+    options.resume(Some(id));
+    let mut client = Client::connect(&paths).await.unwrap();
+    for _ in 0..2 {
+        let selection = options.selection().unwrap();
+        let answer = remote::resolve(&mut client, &paths, selection)
+            .await
+            .unwrap();
+        assert_eq!(answer, Some(id));
+    }
+    drop(client);
+    assert_eq!(daemon.await.unwrap().len(), 2);
+}

@@ -49,7 +49,7 @@ const OPEN: &str = r#"sh -c '
     exec "$bin" __connect
 '"#;
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, Serialize, Deserialize)]
 #[command(
     after_long_help = "With just HOST, choose a chat from the remote picker. A directory opens its latest chat or starts a new one there. A name selects an existing root chat. A full session ID selects it directly. Prefix a relative directory with ./ or use --dir. Quote ~/ paths to expand them on the remote host.\n\nExamples\n  quip connect workstation\n  quip connect sam@workstation '~/work/hello world' 'first pass'\n  quip connect -p 2222 -i ~/.ssh/work workstation --chat 'first pass'\n\nRequires compatible Quip installations and Unix socket forwarding. OpenSSH handles login prompts. Press F6 during an outage to sign in again. The terminal, clipboard and attachments stay under local control. Quip keeps trying to reconnect until you close the chat."
 )]
@@ -94,6 +94,13 @@ struct Endpoint {
 }
 
 impl Options {
+    pub(super) fn resume(&mut self, session: Option<SessionId>) {
+        self.target.clear();
+        self.dir = None;
+        self.chat = session.map(|id| id.to_string());
+        self.new = false;
+    }
+
     fn selection(&self) -> Result<Selection> {
         // SSH config may expand the destination in a ProxyCommand. Use
         // plain aliases, user@host, IP addresses and IPv6 scope names.
@@ -259,6 +266,23 @@ impl Options {
 }
 
 impl Selection {
+    fn check_target(&self, actual: Option<SessionId>) -> Result<()> {
+        if !self.new {
+            if let Some(id) = self
+                .chat
+                .as_deref()
+                .and_then(|chat| chat.parse::<SessionId>().ok())
+                && actual != Some(id)
+            {
+                return Err("The remote connection returned a different chat.".into());
+            }
+            if self.chat.is_none() && self.dir.is_none() && actual.is_some() {
+                return Err("The remote connection did not open the chat picker.".into());
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         if self.version != PROTOCOL_VERSION {
             return Err(
@@ -527,15 +551,15 @@ async fn supervise(
     }
 }
 
-pub(super) async fn run(
-    local_paths: &RuntimePaths,
-    options: Options,
-    mode: Option<quip_tui::TerminalMode>,
-) -> Result<()> {
-    let selection = options.selection()?;
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("quip connect requires an interactive terminal".into());
-    }
+struct Connection {
+    root: tempfile::TempDir,
+    paths: RuntimePaths,
+    endpoint: Endpoint,
+    bridge: Tunnel,
+    forward: Forward,
+}
+
+async fn establish(options: &Options, selection: &Selection) -> Result<Option<Connection>> {
     let root = tempfile::Builder::new()
         .prefix("quip-connect-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -553,7 +577,8 @@ pub(super) async fn run(
     let mut forward = Forward::login(&mut interactive).await?;
     eprintln!("Signed in. Checking remote Quip…");
     let startup = async {
-        let endpoint = options.open(&selection, &control).await?;
+        let endpoint = options.open(selection, &control).await?;
+        selection.check_target(endpoint.session)?;
         eprintln!("Opening the remote chat over SSH…");
         let mut install = options.forward(&control, &local, &endpoint.socket)?;
         forward.install(&mut install, &local).await?;
@@ -561,11 +586,9 @@ pub(super) async fn run(
         Ok::<_, Box<dyn std::error::Error>>((endpoint, install))
     };
     let (endpoint, install) = tokio::select! {
-        _ = tokio::signal::ctrl_c() => return Ok(()),
+        _ = tokio::signal::ctrl_c() => return Ok(None),
         result = timeout(STARTUP_TIMEOUT, startup) => result.map_err(|_| "SSH is connected but remote Quip did not respond in time.")??,
     };
-    crate::update_cli::on_launch(local_paths);
-    let gpu_control = control.clone();
     let bridge = Tunnel {
         quiet: options.login(&control, false),
         interactive,
@@ -573,6 +596,72 @@ pub(super) async fn run(
         control,
         local,
     };
+    Ok(Some(Connection {
+        root,
+        paths,
+        endpoint,
+        bridge,
+        forward,
+    }))
+}
+
+pub(super) async fn run(
+    local_paths: &RuntimePaths,
+    mut options: Options,
+    mode: Option<quip_tui::TerminalMode>,
+    drafts: Option<quip_tui::Drafts>,
+) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("quip connect requires an interactive terminal".into());
+    }
+    // Bind the local launcher before login or either host's checks.
+    let _ = crate::reopen::running(local_paths);
+    if let Some(drafts) = &drafts {
+        options.resume(drafts.session());
+    }
+    let selection = options.selection()?;
+    // Only a handoff's exact ID or picker may retry startup. An ordinary
+    // connect can create a chat even when the response was lost.
+    let mut delay = Duration::from_secs(2);
+    let Connection {
+        root,
+        paths,
+        endpoint,
+        bridge,
+        forward,
+    } = loop {
+        match establish(&options, &selection).await {
+            Ok(Some(connection)) => break connection,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                let Some(draft) = drafts.as_ref() else {
+                    return Err(error);
+                };
+                eprintln!(
+                    "{}\nDraft retained. Retrying SSH in {}s. Ctrl+C to discard and close.",
+                    crate::terminal_safe(&error.to_string()),
+                    delay.as_secs()
+                );
+                if !crate::reopen::retry_after(delay).await? {
+                    return Ok(());
+                }
+                delay = (delay * 2).min(Duration::from_secs(15));
+                // Staggered updates can leave the installed laptop build
+                // behind the remote daemon even after the first exec.
+                if crate::reopen::replacement(local_paths).is_some() {
+                    return crate::reopen::replace(
+                        local_paths,
+                        Some(options),
+                        mode.unwrap_or_default(),
+                        false,
+                        draft,
+                    );
+                }
+            }
+        }
+    };
+    crate::update_cli::on_launch(local_paths);
+    let gpu_control = bridge.control.clone();
     let (stop, stopped) = oneshot::channel();
     let (request, requested) = mpsc::channel(1);
     let tunnel = tokio::spawn(supervise(bridge, forward, stopped, requested));
@@ -580,12 +669,28 @@ pub(super) async fn run(
         request,
         keybindings_dir: local_paths.config.clone(),
     };
-    let gpus = allocation::host(options, gpu_control, endpoint.socket);
-    let outcome =
-        quip_tui::run_connected_with_gpus(paths, endpoint.session, mode, Some(login), Some(gpus))
-            .await;
+    let mut client = crate::reopen::options(local_paths, drafts);
+    client.login = Some(login);
+    client.gpus = Some(allocation::host(
+        options.clone(),
+        gpu_control,
+        endpoint.socket,
+    ));
+    let launch = quip_tui::LaunchMode::Resume {
+        session: endpoint.session,
+        initial_prompt: None,
+    };
+    let outcome = client.open(paths, launch.into(), mode).await;
     let _ = stop.send(());
-    tunnel.await?;
-    root.close()?;
-    outcome.map_err(crate::chat_error)
+    let stopped = tunnel.await;
+    let closed = root.close();
+    if matches!(&outcome, Err(quip_tui::TuiError::Reopen(_))) {
+        if stopped.is_err() || closed.is_err() {
+            eprintln!("Could not finish cleaning up the old SSH connection. Keeping the draft.");
+        }
+    } else {
+        stopped?;
+        closed?;
+    }
+    crate::reopen::finish(local_paths, Some(options), false, outcome)
 }

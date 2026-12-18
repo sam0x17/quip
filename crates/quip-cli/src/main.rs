@@ -41,6 +41,7 @@ mod print;
 mod probe_cli;
 mod provider_cli;
 mod release_update;
+mod reopen;
 mod rpc_cli;
 mod session_env_cli;
 mod session_flags;
@@ -714,6 +715,9 @@ fn runtime_paths(
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().skip(1).eq([reopen::FLAG]) {
+        return reopen::resume();
+    }
     let line = argv::normalize(std::env::args_os(), Arguments::command());
     let arguments = match Arguments::try_parse_from(&line.args) {
         Ok(arguments) if line.refused().is_empty() => arguments,
@@ -1019,7 +1023,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             unreachable!("exec gate is handled before runtime startup")
         }
         Action::Connect(options) => {
-            connect_cli::run(&paths, options, arguments.tui_mode.map(Into::into)).await?
+            connect_cli::run(&paths, options, arguments.tui_mode.map(Into::into), None).await?
         }
         Action::ConnectEndpoint => connect_cli::endpoint(&paths).await?,
         Action::Daemon { command } => daemon_cli::run(paths, command).await?,
@@ -1485,6 +1489,8 @@ async fn run_chat(
         )
         .await;
     }
+    // Capture the launcher identity before starting any update.
+    let mut client = reopen::options(&paths, None);
     // This also covers upgrades from builds without companion skills
     // and tools the user installed after Quip.
     companion::refresh(&paths);
@@ -1538,22 +1544,22 @@ async fn run_chat(
             initial_prompt: explicit_prompt,
         },
     };
-    quip_tui::run_with_settings(
-        paths,
-        quip_tui::Launch {
-            mode: launch,
-            setup: chat_setup,
-            warnings: warnings
-                .map(diagnostics::Deferred::take)
-                .unwrap_or_default(),
-        },
-        terminal_mode,
-        Arc::new(settings_tui::SettingsSource),
-        presentation,
-    )
-    .await
-    .map_err(chat_error)?;
-    Ok(())
+    client.source = Some(Arc::new(settings_tui::SettingsSource));
+    client.presentation = presentation;
+    let outcome = client
+        .open(
+            paths.clone(),
+            quip_tui::Launch {
+                mode: launch,
+                setup: chat_setup,
+                warnings: warnings
+                    .map(diagnostics::Deferred::take)
+                    .unwrap_or_default(),
+            },
+            terminal_mode,
+        )
+        .await;
+    reopen::finish(&paths, None, flags.offline, outcome)
 }
 
 /// Opens the chat `--session` or `--fork` named, found before the model

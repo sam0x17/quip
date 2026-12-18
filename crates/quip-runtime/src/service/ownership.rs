@@ -760,7 +760,11 @@ pub(super) fn verify_staged_executable(layout: &Layout, digest: &str) -> Service
         ));
     }
     let (actual, length) = copy_and_hash(&mut file, &mut io::sink())?;
-    if actual != digest || length != before.len() || !same_contents(&before, &file.metadata()?) {
+    if actual != digest
+        || length != before.len()
+        || !same_contents(&before, &file.metadata()?)
+        || !same_contents(&before, &fs::symlink_metadata(&path)?)
+    {
         return Err(ServiceError::Ownership(
             "staged service executable contents differ".into(),
         ));
@@ -927,7 +931,7 @@ fn create_directory_with_sync(
     Ok(())
 }
 
-fn owned_directory(path: &Path, private: bool) -> ServiceResult<()> {
+pub(super) fn owned_directory(path: &Path, private: bool) -> ServiceResult<()> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir()
         || metadata.uid() != rustix::process::geteuid().as_raw()

@@ -1081,6 +1081,8 @@ async fn admitted_project_results_reach_a_claude_model_wrapped() {
     write_extension(&fixture.cwd, &project_extension());
     let mut config = super::claude::local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    // The fixture serves the Messages API directly.
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let home = fixture._directory.path().join("claude home");
     fs::create_dir_all(home.join(".claude")).unwrap();

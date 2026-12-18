@@ -13,7 +13,8 @@ The transport then follows the login:
 
 | What Quip finds | `transport = "auto"` (the default) |
 | --- | --- |
-| A credential Quip can send itself: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` with a gateway, `apiKeyHelper`, an Anthropic profile's `ant` token | Direct to the Messages API; the transport is never used |
+| A custom gateway with only `ANTHROPIC_AUTH_TOKEN` | Claude Code handles the first request and subsequent turns |
+| An API key, mixed credentials, a helper, an Anthropic profile or other direct credentials | Direct to the Messages API unless the gateway requires a Claude session |
 | A Claude subscription (claude.ai sign-in), which only Claude Code can use | The Claude-session transport, on by default |
 | `CLAUDE_CODE_OAUTH_TOKEN`, a subscription token from `claude setup-token` | The Claude-session transport, on by default, with a config dir of Quip's own |
 | An API key Claude Code keeps in its own credential store | Opt-in: `[providers.claude.session] enabled = "on"` |
@@ -91,6 +92,12 @@ audit           = "records"   # records | debug-log
   guidance until a release records its live check.
 - `transport = "direct"` never uses the transport. `transport = "claude-session"` forces it, even for a
   credential Quip could send itself, for testing.
+- For a token-only gateway in automatic mode, Quip uses the installed Claude Code
+  CLI without first probing the gateway directly. If the CLI is missing or fails
+  its integrity check, `quip provider session claude` explains the problem.
+  Turning off sessions also stops these gateway requests, including checks.
+  Automatic mode never tries direct HTTP for these credentials. A gateway
+  intended for direct bearer access can use explicit `transport = "direct"`.
 - Under `transport = "auto"` the transport also stands in for a gateway that refuses Quip. Some gateways serve
   only Claude Code, and answer Quip's direct requests with a 503. When a custom endpoint answers that way
   with `retry-after` or `x-should-retry: true`, Quip follows its retry policy. Otherwise a message naming

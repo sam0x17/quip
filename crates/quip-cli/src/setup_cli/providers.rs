@@ -357,7 +357,7 @@ mod tests {
         let home = Home::new();
         home.claude_settings(serde_json::json!({
             "ANTHROPIC_BASE_URL": "https://llm-gateway.example.com",
-            "ANTHROPIC_AUTH_TOKEN": TOKEN,
+            "ANTHROPIC_API_KEY": TOKEN,
         }));
         // Off in settings, yet the step says what auto would find.
         let found = survey(
@@ -368,7 +368,7 @@ mod tests {
         );
         assert_eq!(
             found[0].line,
-            "Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) via \
+            "Claude: ready, API key (ANTHROPIC_API_KEY, user settings env) via \
              llm-gateway.example.com"
         );
         assert!(

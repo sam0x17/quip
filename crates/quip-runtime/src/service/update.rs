@@ -100,6 +100,146 @@ fn generation_digest(path: &Path) -> Option<&str> {
     .then_some(digest)
 }
 
+/// Resolve a newer local terminal executable after a protocol refusal.
+/// Pass the local installation's paths even for a remote chat, and the
+/// absolute path of the running generation captured before the update.
+/// This reads private installation records and hashes binaries. Run it
+/// outside the event loop. It never consults a socket or a service manager.
+pub fn updated_client(paths: &RuntimePaths, running: &Path) -> ServiceResult<Option<PathBuf>> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(None);
+    };
+    updated_client_for(&ServiceSpec {
+        platform: ServicePlatform::current(),
+        executable: running.into(),
+        paths: paths.clone(),
+        uid: rustix::process::geteuid().as_raw(),
+        home: home.into(),
+    })
+}
+
+fn updated_client_for(spec: &ServiceSpec) -> ServiceResult<Option<PathBuf>> {
+    if spec.paths.is_remote()
+        || !spec.paths.config.is_absolute()
+        || !spec.paths.state.is_absolute()
+        || !spec.home.is_absolute()
+        || !spec.executable.is_absolute()
+        || generation_digest(&spec.executable).is_none()
+    {
+        return Ok(None);
+    }
+    match replacement(spec) {
+        Err(ServiceError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        result => result,
+    }
+}
+
+fn settled_owner(layout: &Layout) -> ServiceResult<Option<Manifest>> {
+    ownership::owned_directory(&layout.directory, true)?;
+    let Some(owner) = ownership::read(layout)? else {
+        return Ok(None);
+    };
+    if owner.generation == 0
+        || !owner.current.installed
+        || owner.pending.is_some()
+        || owner.shutdown_ticket.is_some()
+        || owner.operation_before.is_some()
+        || ownership::read_update(layout)?.is_some()
+        || ownership::setup_pending(layout)?
+        || cutover::is_rolling_back(layout)?
+    {
+        return Ok(None);
+    }
+    ownership::check_registration(layout, &owner)?;
+    Ok(Some(owner))
+}
+
+fn staged_digest<'a>(layout: &Layout, path: &'a Path) -> Option<&'a str> {
+    generation_digest(path).filter(|digest| layout.generation_executable(digest) == path)
+}
+
+impl ServiceSpec {
+    /// Bind a regular launcher to the current service generation before
+    /// its first update replaces the launcher with a symlink. Only the
+    /// private, verified copy may serve as the source of a later handoff.
+    pub fn registered_launcher(&self) -> ServiceResult<Option<PathBuf>> {
+        if self.paths.is_remote() || !self.executable.is_absolute() {
+            return Ok(None);
+        }
+        let layout = ownership::paths(self, false)?;
+        let Some(owner) = settled_owner(&layout)? else {
+            return Ok(None);
+        };
+        let current = &owner.current.executable;
+        let Some(digest) = staged_digest(&layout, current) else {
+            return Ok(None);
+        };
+        if owner.current.contents != ServiceManager::render_for(self.platform, &layout, current)? {
+            return Ok(None);
+        }
+        ownership::verify_launcher(&self.executable, digest)?;
+        let verified = ownership::verify_staged_executable(&layout, digest)?;
+        Ok((settled_owner(&layout)?.as_ref() == Some(&owner)).then_some(verified))
+    }
+}
+
+fn replacement(spec: &ServiceSpec) -> ServiceResult<Option<PathBuf>> {
+    let layout = ownership::paths(spec, false)?;
+    let running = &spec.executable;
+    let Some(source) = staged_digest(&layout, running) else {
+        return Ok(None);
+    };
+    let Some(owner) = settled_owner(&layout)? else {
+        return Ok(None);
+    };
+    let Some(previous) = &owner.previous else {
+        return Ok(None);
+    };
+    let target = &owner.current.executable;
+    let Some(digest) = staged_digest(&layout, target) else {
+        return Ok(None);
+    };
+    let Some(prior) = staged_digest(&layout, &previous.executable) else {
+        return Ok(None);
+    };
+    if owner.generation < 2
+        || target == running
+        || target == &previous.executable
+        || !previous.installed
+        || owner.current.contents != ServiceManager::render_for(spec.platform, &layout, target)?
+        || previous.contents
+            != ServiceManager::render_for(spec.platform, &layout, &previous.executable)?
+    {
+        return Ok(None);
+    }
+
+    // Only verified binaries in the same private store can participate.
+    // The manifest names one predecessor. For a terminal that slept through
+    // several updates, additionally refuse ambiguous ordering or a candidate
+    // staged more recently than either registered generation.
+    ownership::verify_staged_executable(&layout, source)?;
+    if source != prior {
+        if owner.generation < 3 {
+            return Ok(None);
+        }
+        ownership::verify_staged_executable(&layout, prior)?;
+    }
+    let executable = ownership::verify_staged_executable(&layout, digest)?;
+    if source != prior {
+        let staged = running.symlink_metadata()?.modified()?;
+        if staged >= previous.executable.symlink_metadata()?.modified()?
+            || staged >= executable.symlink_metadata()?.modified()?
+        {
+            return Ok(None);
+        }
+    }
+    // An update or rollback may have won while both files were hashed.
+    if settled_owner(&layout)?.as_ref() != Some(&owner) {
+        return Ok(None);
+    }
+    Ok(Some(executable))
+}
+
 pub(super) fn require_no_update(layout: &Layout) -> ServiceResult<()> {
     if let Some(update) = ownership::read_update(layout)? {
         if matches!(update.phase, Phase::Drain(_)) {

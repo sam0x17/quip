@@ -58,6 +58,7 @@ mod totals;
 mod transfer;
 mod tree;
 mod trust;
+pub(crate) mod upgrade;
 
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
@@ -103,10 +104,7 @@ pub(crate) async fn run(
     paths: RuntimePaths,
     launch: Launch,
     requested_mode: Option<TerminalMode>,
-    settings_source: Option<Arc<dyn crate::settings::Source>>,
-    presentation: crate::Presentation,
-    login: Option<crate::SshLogin>,
-    remote_gpus: Option<Arc<crate::settings::GpuOpen>>,
+    mut options: crate::ClientOptions,
 ) -> Result<(), TuiError> {
     // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
     let _trace = quip_runtime::perf_trace::start("tui");
@@ -114,6 +112,9 @@ pub(crate) async fn run(
     // editor. No old worker, delayed upload or terminal history can reach
     // the next chat. Retain launch preferences, never the launch prompt.
     let mut launch = launch;
+    if let Some(drafts) = &options.drafts {
+        launch.setup = drafts.restored_setup(paths.is_remote())?;
+    }
     let mut setup = launch.setup.clone();
     setup.initial_id = None;
     setup.name = None;
@@ -125,17 +126,17 @@ pub(crate) async fn run(
         }
     );
     loop {
-        let Some(mut mode) = Box::pin(run_client(
+        let mut outcome = Box::pin(run_client(
             paths.clone(),
             launch,
             requested_mode,
-            settings_source.clone(),
-            presentation.clone(),
-            login.as_ref(),
-            remote_gpus.clone(),
+            &mut options,
         ))
-        .await?
-        else {
+        .await;
+        if let Err(TuiError::Reopen(change)) = &mut outcome {
+            change.drafts.keep_limits(&setup, paths.is_remote());
+        }
+        let Some(mut mode) = outcome? else {
             return Ok(());
         };
         if let LaunchMode::New {
@@ -156,11 +157,13 @@ async fn run_client(
     paths: RuntimePaths,
     launch: Launch,
     requested_mode: Option<TerminalMode>,
-    settings_source: Option<Arc<dyn crate::settings::Source>>,
-    presentation: crate::Presentation,
-    login: Option<&crate::SshLogin>,
-    remote_gpus: Option<Arc<crate::settings::GpuOpen>>,
+    options: &mut crate::ClientOptions,
 ) -> Result<Option<LaunchMode>, TuiError> {
+    let settings_source = options.source.clone();
+    let presentation = options.presentation.clone();
+    let login = options.login.as_ref();
+    let remote_gpus = options.gpus.clone();
+    let mut upgrade = upgrade::Pending::default();
     // An update or restart of the user service leaves no daemon for a
     // while; the chat waits for the next one, saying what it waits for,
     // before the terminal changes.
@@ -203,7 +206,8 @@ async fn run_client(
     let mut terminal = TerminalGuard::enter(layout)?;
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
-    let (opening, work) = network::prepare(paths.clone(), launch, action_rx, updates);
+    let rebind = options.drafts.as_ref().and_then(crate::Drafts::session);
+    let (opening, work) = network::prepare(paths.clone(), launch, rebind, action_rx, updates);
     let worker = tokio::spawn(work);
     struct Worker(tokio::task::JoinHandle<()>);
     impl Drop for Worker {
@@ -310,6 +314,7 @@ async fn run_client(
             app.picker_watch = Default::default();
         }
         let pointer_deadline = app.pointer_deadline();
+        let upgrade_at = upgrade.retry_at();
         let tick_at = schedule.deadline(
             dirty,
             app.ticking() || probe.needs_tick(),
@@ -463,6 +468,24 @@ async fn run_client(
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
             },
+            _ = sleep_until(upgrade_at), if upgrade_at.is_some() => {
+                upgrade.check(options.updated_client.as_ref(), &mut app);
+            }
+            executable = upgrade.resolved(), if !app.attachments.reading && app.attachments.paste.is_none() => {
+                if let Some(executable) = executable
+                    && let Some(drafts) = app.snapshot_for_update()
+                {
+                    app.hide_terminal_notice();
+                    app.release_images();
+                    drop(events);
+                    terminal.suspend()?;
+                    return Err(TuiError::Reopen(Box::new(crate::Reopen {
+                        executable, drafts, terminal: terminal_mode,
+                    })));
+                }
+                app.status = app.update_unavailable();
+                dirty = true;
+            }
             update = update_rx.recv() => match update {
                 Some(update) if app.unchanged_mcp_view(&update) => {}
                 Some(update) => {
@@ -477,7 +500,18 @@ async fn run_client(
                         layout = terminal_mode;
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
+                    let newer = matches!(update, Update::Upgrade { .. });
+                    let attached = matches!(update, Update::Attached { .. } | Update::Picker(_));
                     if app.worker_update(update, &actions) { break; }
+                    if newer {
+                        upgrade.check(options.updated_client.as_ref(), &mut app);
+                    } else if attached {
+                        upgrade.cancel();
+                        app.rejected_for_update = None;
+                        if let Some(drafts) = options.drafts.take() {
+                            app.restore_after_update(drafts);
+                        }
+                    }
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
@@ -828,6 +862,7 @@ struct App {
     orphaned_draft: Option<String>,
     saved_queue_sources: HashMap<SessionId, QueuedText>,
     submitted_queue_source: Option<QueuedText>,
+    rejected_for_update: Option<(SessionId, String, Option<QueuedText>)>,
     switching: bool,
     model: Option<String>,
     usage: Option<TokenUsage>,
@@ -1025,6 +1060,7 @@ impl Default for App {
             orphaned_draft: None,
             saved_queue_sources: HashMap::new(),
             submitted_queue_source: None,
+            rejected_for_update: None,
             switching: false,
             model: None,
             usage: None,
@@ -2441,6 +2477,21 @@ impl App {
                 {
                     self.mailbox = summary;
                 }
+            }
+            Update::Upgrade { draft } => {
+                // A refused prompt and a newly typed draft can coexist. Only
+                // the latter fits in the live editor during replacement.
+                if !self.editor.is_empty()
+                    && !self.fresh.submitting
+                    && let (Some(session), Some(text)) = (&self.session, &draft)
+                {
+                    self.rejected_for_update =
+                        Some((session.id, text.clone(), self.submitted_queue_source));
+                }
+                self.update(Update::Error {
+                    message: "Quip updated. Reopening this chat…".into(),
+                    draft,
+                });
             }
             Update::Error { message, .. } if self.fresh.submitting => {
                 // An unrelated background failure must never release an

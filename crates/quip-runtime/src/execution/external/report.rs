@@ -21,7 +21,10 @@ use quip_external_config::{
         transport::{self as claude_transport, LoginKind, SessionPlan, TransportChoice},
     },
     command::CredentialCache,
-    guidance::{CLAUDE_CLI_MISSING, CLAUDE_NO_USABLE_CREDENTIAL, CLAUDE_SUBSCRIPTION_GATEWAY},
+    guidance::{
+        CLAUDE_CLI_MISSING, CLAUDE_NO_USABLE_CREDENTIAL, CLAUDE_SESSION_OFF,
+        CLAUDE_SUBSCRIPTION_GATEWAY,
+    },
     spawn::{claude_version, find_program},
 };
 use quip_models::external::http::HttpPlan;
@@ -340,7 +343,7 @@ impl ClaudeReport {
         // provider that is off, so the rule doesn't run and nothing is asked.
         report.user_settings = resolved.session_user_settings();
         let policy = claude_session::policy(settings);
-        let mut kind = resolved.login_kind();
+        let mut kind = super::gateway::login_kind(&resolved, &policy);
         let off = settings.enabled == ProviderEnabled::Off;
         let mut choice = if off {
             TransportChoice::Guidance { hint: None }
@@ -401,6 +404,16 @@ impl ClaudeReport {
             TransportChoice::Guidance { hint } => hint,
             _ => None,
         };
+        // A disabled session is never permission to send the credential
+        // directly, including during an explicit check of a disabled provider.
+        if kind == LoginKind::Gateway {
+            if let Verdict::Ready(endpoint) = &resolved.verdict {
+                report.endpoint_labels(endpoint);
+            }
+            report.gateway_disabled();
+            report.config = Some(config);
+            return report;
+        }
         let endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
@@ -576,7 +589,12 @@ impl ClaudeReport {
         self.code = None;
         self.guidance = None;
         self.billing = Some(billing);
-        self.list_models(&config, settings, billing, claude_session::SESSION_LABEL);
+        self.list_models(
+            &config,
+            settings,
+            billing,
+            claude_session::model_endpoint(kind, &verdict),
+        );
         if self.models.is_empty() {
             self.verdict = ClaudeVerdict::Unsupported;
             self.code = Some("claude.no_models");
@@ -584,6 +602,37 @@ impl ClaudeReport {
                 Some("Claude Code's availableModels allows no model Quip can list.".into());
         }
         self.config = Some(config);
+    }
+
+    fn gateway_disabled(&mut self) {
+        self.verdict = ClaudeVerdict::Unsupported;
+        if self.enabled == ProviderEnabled::Off {
+            self.code = Some(super::CLAUDE_OFF);
+            self.guidance = Some("Claude models are off in settings.".into());
+        } else {
+            self.code = Some(CLAUDE_SESSION_OFF.code);
+            self.guidance = Some(CLAUDE_SESSION_OFF.text.into());
+        }
+    }
+
+    pub(super) fn auto_gateway(&self) -> bool {
+        self.settings.transport == claude_transport::TransportSetting::Auto
+    }
+
+    pub(super) fn allows_gateway_session(&self) -> bool {
+        self.auto_gateway()
+            && self.enabled != ProviderEnabled::Off
+            && self.settings.session.enabled != claude_transport::SessionEnabled::Off
+    }
+
+    /// Recheck must not forget a required CLI route just because the
+    /// binary is now missing or its integrity check failed.
+    pub(super) fn gateway_blocked(&self) -> bool {
+        self.verdict != ClaudeVerdict::Ready
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.kind == LoginKind::Gateway)
     }
 
     /// The gateway fallback's key for a ready custom endpoint, as the daemon
@@ -614,12 +663,8 @@ impl ClaudeReport {
         if policy.transport == claude_transport::TransportSetting::Direct {
             return Some("`[providers.claude] transport = \"direct\"`");
         }
-        let forced = claude_transport::TransportPolicy {
-            transport: claude_transport::TransportSetting::ClaudeSession,
-            ..policy
-        };
         if !matches!(
-            claude_transport::choose(LoginKind::Direct, &forced, self.user_settings),
+            claude_transport::choose(LoginKind::Gateway, &policy, self.user_settings),
             TransportChoice::Session(_)
         ) {
             return Some("the claude-session transport is off");
@@ -680,9 +725,35 @@ impl ClaudeReport {
         self.blocked
     }
 
-    /// `$QUIP_STATE/claude-session`, which the doctor's calibration and
-    /// leftover lines read.
+    /// With state available the report can also honor a remembered route,
+    /// including its gate and any missing CLI, before a reachability probe.
     pub fn set_session_state(&mut self, state: PathBuf) {
+        if self.verdict == ClaudeVerdict::Ready
+            && let Some(root) = state.parent()
+            && super::gateway::claude_gateway_route(self, root).is_some()
+        {
+            let choice = claude_transport::choose(
+                LoginKind::Gateway,
+                &claude_session::policy(&self.settings),
+                self.user_settings,
+            );
+            if !self.allows_gateway_session() {
+                self.gateway_disabled();
+            } else if let TransportChoice::Session(_) = choice {
+                let program = quip_models::wire::claude_session::find_claude(&self.env);
+                if program.is_none() {
+                    self.verdict = ClaudeVerdict::Unsupported;
+                    self.code = Some(CLAUDE_CLI_MISSING.code);
+                    self.guidance = Some(CLAUDE_CLI_MISSING.text.into());
+                }
+                self.session = Some(SessionReport {
+                    choice,
+                    kind: LoginKind::Gateway,
+                    program,
+                    notice: None,
+                });
+            }
+        }
         self.session_state = Some(state);
     }
 
@@ -821,6 +892,17 @@ impl ClaudeReport {
     /// `claude.subscription_gateway` notice (EP §4.1.7, §19 D1: a notice,
     /// not a refusal).
     pub async fn probe(&mut self) -> Option<Result<Reachability, String>> {
+        // A remembered route retains its provider to identify the route
+        // for Recheck. It must never send a direct metadata request.
+        if self.verdict != ClaudeVerdict::Ready
+            || self
+                .session
+                .as_ref()
+                .and_then(SessionReport::plan)
+                .is_some()
+        {
+            return None;
+        }
         let provider = self.provider.as_ref()?;
         let result = provider.probe().await.map_err(|error| error.message);
         if provider.memory().take_subscription_notice() {
@@ -925,7 +1007,9 @@ mod tests {
                 .chain(vars.iter().copied()),
         );
         let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
-        ClaudeReport::resolve(env, home, &providers(enabled), &spawner)
+        let mut direct = providers(enabled);
+        direct.claude.transport = claude_transport::TransportSetting::Direct;
+        ClaudeReport::resolve(env, home, &direct, &spawner)
     }
 
     /// Every label a report gives, for the no-secret assertion.

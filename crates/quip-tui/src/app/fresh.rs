@@ -426,7 +426,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::tests::{attached, chat_model_update, key, model_state, sent_change};
     use quip_runtime::prompt::Attachment;
@@ -457,7 +457,7 @@ mod tests {
         app.update(binding(id, ephemeral));
     }
 
-    fn blank() -> App {
+    pub(in crate::app) fn blank() -> App {
         let mut app = attached();
         let id = SessionId::new();
         app.update(Update::Fresh { id, ready: true });

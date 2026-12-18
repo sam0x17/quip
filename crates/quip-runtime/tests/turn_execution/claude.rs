@@ -103,6 +103,7 @@ async fn claude_models_are_listed_per_chat_and_route_outside_local_admission() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let base = claude.base_url();
     let configured = fixture
@@ -323,6 +324,7 @@ async fn provider_settings_apply_at_the_next_turn_and_unusable_claude_blocks_the
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut saved = Settings::default();
     saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    saved.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let startup = store.initialize(saved.clone()).unwrap();
     let (daemon, mut client) = fixture
         .start_options(ServeOptions {
@@ -476,14 +478,17 @@ async fn settings_credentials_are_redacted_whatever_the_provider_decides() {
     const UNSENT: &str = "quip-sentinel-unsent-setup-token-0004";
     const HEADER: &str = "quip-sentinel-gateway-header-0005";
     let claude = FakeAnthropic::start().await;
-    for enabled in [
-        quip_runtime::settings::ProviderEnabled::Off,
-        quip_runtime::settings::ProviderEnabled::On,
+    use quip_runtime::settings::{ClaudeTransportSetting as Transport, ProviderEnabled};
+    for (enabled, transport) in [
+        (ProviderEnabled::Off, Transport::Auto),
+        (ProviderEnabled::On, Transport::Auto),
+        (ProviderEnabled::On, Transport::Direct),
     ] {
         let (listener, endpoint) = listener().await;
         let fixture = Fixture::new();
         let mut config = local_config(&endpoint);
         config.providers.claude.enabled = enabled;
+        config.providers.claude.transport = transport;
         let (daemon, mut client) = fixture.start_config(Some(config)).await;
         let cases = [
             // A gateway token and a routing header.
@@ -509,8 +514,10 @@ async fn settings_credentials_are_redacted_whatever_the_provider_decides() {
             let claude_rows = listed.models.iter().any(|model| model.external.is_some());
             assert_eq!(
                 claude_rows,
-                enabled == quip_runtime::settings::ProviderEnabled::On && index == 0,
-                "{enabled:?} {index}"
+                // No CLI is installed in this fixture. Only explicit direct mode
+                // can serve the synthetic gateway without it.
+                enabled == ProviderEnabled::On && transport == Transport::Direct && index == 0,
+                "{enabled:?} {transport:?} {index}"
             );
             let (journaled, next_request) =
                 read_on_the_local_model(&mut client, &listener, &session, &settings).await;
@@ -550,6 +557,7 @@ async fn turning_claude_off_stops_a_running_turn_at_its_next_request() {
     let store = SettingsStore::open(&fixture.paths.config).unwrap();
     let mut saved = Settings::default();
     saved.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    saved.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let startup = store.initialize(saved.clone()).unwrap();
     let (daemon, mut client) = fixture
         .start_options(ServeOptions {
@@ -628,6 +636,7 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let parent = fixture
         .session_with_environment(
@@ -715,6 +724,7 @@ async fn context_settings_apply_to_a_claude_models_policy() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     config.policy = config.policy.with_overrides(ContextOverrides {
         automatic: false,
         reserve: Some(50_000),
@@ -768,6 +778,7 @@ async fn a_saved_model_effort_applies_until_the_chat_picks_its_own() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     config.thinking.models.insert(OPUS.into(), "low".into());
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let session = fixture
@@ -829,6 +840,7 @@ async fn a_claude_chats_env_output_names_its_credential_without_the_value() {
         ExecutionConfig::qwen(&endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
     config.max_active_runs = 4;
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let session = fixture
         .session_with_environment(
@@ -884,6 +896,7 @@ async fn the_claude_concurrency_cap_holds_across_chats() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     config.providers.claude.max_concurrent_requests = 1;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let mut sessions = Vec::new();
@@ -1443,6 +1456,7 @@ async fn a_claude_chat_compacts_with_a_prompt_the_local_context_cannot_hold() {
     )
     .unwrap();
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     // About 29,000 estimated tokens: more than the 32K window's 24,576-token
     // trigger holds with room for a summary.
     config.custom_system_prompt = "Follow this house rule. ".repeat(3_000).into();
@@ -1553,6 +1567,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     if decision.is_some() {
         config.agents.permissions.shell = false;
     }
@@ -1867,6 +1882,7 @@ async fn fable_child_can_delegate_to_the_local_model() {
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
     config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     config.agents.max_depth = std::num::NonZeroU16::new(3).unwrap();
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let root = fixture

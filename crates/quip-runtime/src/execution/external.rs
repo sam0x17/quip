@@ -60,7 +60,7 @@ use quip_external_config::{
     },
     codex::login::LoginState as CodexLoginState,
     command::{CommandCredential, CredentialCache},
-    guidance::CLAUDE_NO_USABLE_CREDENTIAL,
+    guidance::{CLAUDE_NO_USABLE_CREDENTIAL, CLAUDE_SESSION_OFF},
 };
 use quip_models::{
     ModelProvider,
@@ -376,7 +376,7 @@ impl quip_models::wire::anthropic::RefusalFallback for RefusedGateway {
 
     fn served(&self) {
         if let Some(fallback) = self.fallback() {
-            self.providers.gateway.served(&fallback.key.endpoint);
+            self.providers.gateway.served(&fallback.key);
         }
     }
 
@@ -923,7 +923,7 @@ impl ExternalProviders {
         // transport couldn't serve it; a failed check keeps the verdict.
         let policy = claude_session::policy(settings);
         let user_settings = resolved.session_user_settings();
-        let mut kind = resolved.login_kind();
+        let mut kind = gateway::login_kind(&resolved, &policy);
         let mut choice = claude_transport::choose(kind, &policy, user_settings);
         if choice == TransportChoice::Refine {
             choice = TransportChoice::Guidance { hint: None };
@@ -946,7 +946,7 @@ impl ExternalProviders {
                     Verdict::Ready(endpoint) => direct_billing(endpoint),
                     _ => Billing::Unknown,
                 };
-                return self.session_endpoint(
+                let mut state = self.session_endpoint(
                     config,
                     view,
                     config_dir,
@@ -955,8 +955,22 @@ impl ExternalProviders {
                     kind,
                     plan,
                     direct,
+                    claude_session::model_endpoint(kind, &resolved.verdict),
                     wait,
                 );
+                if kind == LoginKind::Gateway
+                    && let ClaudeState::Ready(ready) = &mut state
+                    && let Verdict::Ready(endpoint) = &resolved.verdict
+                {
+                    ready.credentials = credential_slots(endpoint);
+                }
+                return state;
+            }
+            TransportChoice::Guidance { .. } if kind == LoginKind::Gateway => {
+                return ClaudeState::Unavailable {
+                    code: CLAUDE_SESSION_OFF.code,
+                    text: CLAUDE_SESSION_OFF.text.into(),
+                };
             }
             TransportChoice::Guidance { hint } => hint,
             TransportChoice::Direct | TransportChoice::Refine => None,
@@ -1091,9 +1105,8 @@ impl ExternalProviders {
     /// with `transport = "direct"` or without `claude` on `PATH`. Nothing
     /// runs unless a route is remembered, whose session route is built at
     /// once, waiting at most `wait` for `claude --version` (`Err` with the
-    /// short state while it runs). A remembered route whose session can't
-    /// be built, such as one the gate blocks, leaves the chat on the direct
-    /// path.
+    /// short state while it runs). A remembered route keeps its session
+    /// refusal visible even when the CLI was removed or its gate blocks it.
     #[allow(clippy::too_many_arguments)]
     fn gateway_fallback(
         &self,
@@ -1108,21 +1121,25 @@ impl ExternalProviders {
         key: gateway::RouteKey,
         wait: Option<Duration>,
     ) -> std::result::Result<Option<Box<GatewayFallback>>, ClaudeState> {
-        if policy.transport == claude_transport::TransportSetting::Direct
-            || self.sessions.root().is_none()
-            || session_wire::find_claude(view).is_none()
+        let TransportChoice::Session(plan) =
+            claude_transport::choose(LoginKind::Gateway, policy, user_settings)
+        else {
+            if policy.transport == claude_transport::TransportSetting::Auto
+                && self.gateway.remembered(&key).is_some()
+            {
+                return Err(ClaudeState::Unavailable {
+                    code: CLAUDE_SESSION_OFF.code,
+                    text: CLAUDE_SESSION_OFF.text.into(),
+                });
+            }
+            return Ok(None);
+        };
+        let remembered = self.gateway.remembered(&key);
+        if remembered.is_none()
+            && (self.sessions.root().is_none() || session_wire::find_claude(view).is_none())
         {
             return Ok(None);
         }
-        let forced = claude_transport::TransportPolicy {
-            transport: claude_transport::TransportSetting::ClaudeSession,
-            ..*policy
-        };
-        let TransportChoice::Session(plan) =
-            claude_transport::choose(LoginKind::Direct, &forced, user_settings)
-        else {
-            return Ok(None);
-        };
         let mut fallback = GatewayFallback {
             config: Arc::clone(config),
             view: view.clone(),
@@ -1133,15 +1150,14 @@ impl ExternalProviders {
             remembered: None,
             key,
         };
-        if let Some(remembered) = self.gateway.remembered(&fallback.key) {
+        if let Some(remembered) = remembered {
             match self.fallback_state(&fallback, settings, wait) {
                 ClaudeState::Ready(ready) => {
                     if let ClaudeTransport::Session(route) = ready.transport {
                         fallback.remembered = Some((remembered, route));
                     }
                 }
-                state if state.is_checking() => return Err(state),
-                _ => {}
+                state => return Err(state),
             }
         }
         Ok(Some(Box::new(fallback)))
@@ -1161,9 +1177,10 @@ impl ExternalProviders {
             &fallback.config_dir,
             &fallback.config_label,
             settings,
-            LoginKind::Direct,
+            LoginKind::Gateway,
             fallback.plan,
             fallback.billing,
+            claude_session::SESSION_LABEL,
             wait,
         )
     }
@@ -1249,19 +1266,12 @@ impl ExternalProviders {
             logins.clear();
         }
         let entry = logins.entry(environment.key.clone()).or_default();
-        let is_claude = matches!(answer, LoginAnswer::Claude(_));
         match answer {
             LoginAnswer::Claude(status) => entry.claude = status,
             LoginAnswer::Codex(state) => entry.codex = state,
         }
         drop(logins);
-        // Claude Code was asked about its login again: a gateway route
-        // learned under its config dir is tried afresh.
-        if is_claude && let Ok(dir) = claude_config::config_dir(&environment.view()) {
-            let view = environment.view();
-            self.gateway
-                .forget_config(quip_external_config::label(&dir.path, &view).as_str());
-        }
+        // The check already reset the exact gateway key, if applicable.
         lock(&self.cache).remove(&environment.key);
         lock(&self.codex_cache).remove(&environment.key);
     }
@@ -1861,7 +1871,7 @@ mod tests {
         [
             ("HOME", home.to_str().unwrap()),
             ("ANTHROPIC_BASE_URL", base),
-            ("ANTHROPIC_AUTH_TOKEN", "quip-sentinel-snapshot-token-0001"),
+            ("ANTHROPIC_API_KEY", "quip-sentinel-snapshot-token-0001"),
         ]
         .into_iter()
         .map(|(name, value)| (OsString::from(name), OsString::from(value)))

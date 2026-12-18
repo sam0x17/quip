@@ -401,6 +401,12 @@ pub const CLAUDE_SESSION_CREDENTIAL_REFUSED: Guidance = Guidance {
     text: "The endpoint refused the credential Claude Code sent for this chat, through the Claude-session transport that [providers.claude] transport = \"claude-session\" forces. Check that credential with `quip provider check claude`, then retry.",
 };
 
+/// A gateway rejected the credential the CLI selected for this chat.
+pub const CLAUDE_SESSION_GATEWAY_REFUSED: Guidance = Guidance {
+    code: CLAUDE_SESSION_CREDENTIAL_REFUSED.code,
+    text: "The gateway refused the credential Claude Code sent for this chat. Check the gateway and credential source with `quip provider show claude`, then retry.",
+};
+
 /// The Claude-session transport would serve the login, but `claude` isn't
 /// on the chat's `PATH`.
 pub const CLAUDE_CLI_MISSING: Guidance = Guidance {

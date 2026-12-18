@@ -12323,10 +12323,8 @@ async fn a_prompt_sent_during_an_update_waits_for_the_next_daemon() {
     .expect("the prompt must reach the next daemon");
 }
 
-/// A daemon newer than the chat refuses it for good; the chat says to
-/// start Quip again instead of the bare version mismatch.
 #[tokio::test]
-async fn a_daemon_updated_while_the_chat_was_open_says_to_reopen_it() {
+async fn a_newer_daemon_requests_a_client_upgrade_and_returns_the_unsent_draft() {
     let (_directory, paths, _listener) = fixture();
     let (session, _) = session();
     let mut worker = worker(paths);
@@ -12340,17 +12338,16 @@ async fn a_daemon_updated_while_the_chat_was_open_says_to_reopen_it() {
             quip_runtime::NEWER_DAEMON_HINT
         ),
     );
-    worker.error(refusal.into(), None).await;
-    let Some(Update::Error { message, .. }) = rx.recv().await else {
-        panic!("expected an error");
-    };
-    assert_eq!(
-        message,
-        format!(
-            "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run `quip resume {}` to continue with the updated build.",
-            session.id
-        )
+    worker
+        .error(refusal.clone().into(), Some("draft".into()))
+        .await;
+    assert!(
+        matches!(rx.recv().await, Some(Update::Upgrade { draft: Some(text) }) if text=="draft")
     );
+    let mut ordinary = refusal;
+    ordinary.code = ErrorCode::InvalidRequest;
+    worker.error(ordinary.into(), None).await;
+    assert!(matches!(rx.recv().await, Some(Update::Error { .. })));
 }
 
 /// What the status line, a reply or an error says in `update`, if anything.

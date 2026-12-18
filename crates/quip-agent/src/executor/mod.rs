@@ -867,6 +867,11 @@ impl Executor {
             if stop.is_cancelled() {
                 return self.pause(lease, BOUNDARY_PAUSE).await;
             }
+            // A discarded reply has no accepted tool to wait for. Honor a
+            // pending goal halt before taking steering or starting a retry.
+            if output_retries > 0 && stop_after_tool() {
+                return self.pause(lease, "goal stopped after response").await;
+            }
             let loaded = match self
                 .load_context(run.branch_id, projection_cache.as_mut())
                 .await
@@ -931,9 +936,9 @@ impl Executor {
             let guidance = recovering_output.then_some(if empty_reply {
                 "Your last reply was empty. Continue the goal with a short answer or one tool call. Check existing results before repeating any work."
             } else if output_retries >= 2 {
-                "Take the smallest possible next step now. Use one short tool call or give a concise answer. Avoid long analysis and large file rewrites. Check existing results before repeating work."
+                "Take the smallest possible next step now. Quip discarded the unfinished reply and ran none of its tool calls. Check prior results. Use one short tool call or give a concise answer. Make only a small, targeted edit at a time."
             } else {
-                "Your previous response ended before you could finish. Work in smaller steps. Check prior results, make one small change at a time and keep each response brief."
+                "Quip discarded the unfinished response and ran none of its tool calls. Work in smaller steps. Check prior results before repeating work. Split large writes into a short initial file and small follow-up edits. For existing files, edit only the section that needs to change. Keep each response brief."
             });
             let change_guidance = !loaded
                 .projection

@@ -17,8 +17,6 @@
 //! Without one, the settings' own context lines and version are used and
 //! the audit is only reported: tests, and the calibration's own steps.
 //!
-//! Nothing routes here yet: selection, the one-time notice and the settings
-//! are milestone T3's.
 
 use super::{
     Audit, ClaudeSessionHost, Controls, Launch, LaunchError, Limits, POST_STOP_GRACE, Profile,
@@ -42,7 +40,7 @@ use crate::{
         sse::EventMapper,
     },
 };
-use quip_external_config::claude::models::ONE_M_SUFFIX;
+use quip_external_config::claude::{credentials::ClaudeConfig, models::ONE_M_SUFFIX};
 use quip_external_config::{
     EnvView,
     claude::{
@@ -250,6 +248,7 @@ pub struct ClaudeSessionProvider {
     host: ClaudeSessionHost,
     settings: Arc<ClaudeSessionSettings>,
     gate: Option<ClaudeSessionGate>,
+    gateway: Option<Arc<ClaudeConfig>>,
 }
 
 impl fmt::Debug for ClaudeSessionProvider {
@@ -267,6 +266,7 @@ impl ClaudeSessionProvider {
             host,
             settings: Arc::new(settings),
             gate: None,
+            gateway: None,
         }
     }
 
@@ -276,12 +276,46 @@ impl ClaudeSessionProvider {
         self
     }
 
+    /// Keep the configuration approved for this gateway across the
+    /// catalog cache, permit queue and CLI calibration.
+    pub fn with_gateway(mut self, config: Arc<ClaudeConfig>) -> Self {
+        self.gateway = Some(config);
+        self
+    }
+
+    async fn check_gateway(&self) -> Result<()> {
+        let Some(config) = self.gateway.clone() else {
+            return Ok(());
+        };
+        let snapshot = Arc::clone(&self.settings.snapshot);
+        let current = tokio::task::spawn_blocking(move || {
+            use quip_external_config::{Platform, RealFs, claude};
+            claude::config_dir(&snapshot).is_ok_and(|dir| {
+                config.still_current(&RealFs, &dir.path, Platform::current(), &snapshot)
+            })
+        })
+        .await
+        .unwrap_or(false);
+        if current {
+            Ok(())
+        } else {
+            Err(ModelError {
+                provider_code: Some("claude.gateway_changed".into()),
+                ..ModelError::new(
+                    ErrorKind::Refused,
+                    "Claude gateway settings changed. Recheck the provider in /login before continuing.",
+                )
+            })
+        }
+    }
+
     /// The same host and gate with other per-route settings.
     pub fn with_settings(&self, settings: ClaudeSessionSettings) -> Self {
         Self {
             host: self.host.clone(),
             settings: Arc::new(settings),
             gate: self.gate.clone(),
+            gateway: self.gateway.clone(),
         }
     }
 
@@ -404,6 +438,7 @@ impl ClaudeSessionProvider {
     /// removed.
     pub async fn stream(&self, request: CompletionRequest) -> Result<ClaudeSessionStream> {
         let settings = &self.settings;
+        self.check_gateway().await?;
         let (encoded, audit_mode, calibrated, gated, date) = match &self.gate {
             Some(gate) => {
                 let prepared = gate.prepare(&self.host, settings).await?;
@@ -456,6 +491,11 @@ impl ClaudeSessionProvider {
             enabled_plugins: &settings.enabled_plugins,
             snapshot: &settings.snapshot,
         };
+        // The CLI can read a different settings file after a slow
+        // calibration. Check again before it sees the chat.
+        if self.gate.is_some() {
+            self.check_gateway().await?;
+        }
         let mut process = self
             .host
             .launch(launch, settings.step_limits)

@@ -34,7 +34,7 @@ impl std::error::Error for EditError {}
 
 /// Taking text out of the queue does not turn it into an editor command.
 /// Only a draft still held by the daemon may consume a queue entry on send.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum QueuedText {
     Borrowed(QueuedDraftId),
     Literal,

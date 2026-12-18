@@ -385,6 +385,11 @@ pub(crate) enum SummaryUpdate {
 }
 
 pub(crate) enum Update {
+    /// The daemon specifically refused this client's older protocol. Never
+    /// act on a version hint in ordinary error text.
+    Upgrade {
+        draft: Option<String>,
+    },
     /// A blank local draft. If launch settings failed, an early Enter
     /// must stay in the editor for review when the error arrives.
     Fresh {
@@ -927,11 +932,15 @@ fn start_pending(
 pub(crate) fn prepare(
     paths: RuntimePaths,
     launch: Launch,
+    rebind: Option<SessionId>,
     actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) -> (Option<SessionId>, impl Future<Output = ()>) {
     let fresh = fresh::State::launch(&launch.mode, &launch.setup, paths.is_remote());
-    (fresh.id, run_worker(paths, launch, fresh, actions, updates))
+    (
+        fresh.id,
+        run_worker(paths, launch, fresh, rebind, actions, updates),
+    )
 }
 
 #[cfg(any(test, feature = "bench"))]
@@ -941,13 +950,14 @@ pub(crate) fn work(
     actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) -> impl Future<Output = ()> {
-    prepare(paths, launch, actions, updates).1
+    prepare(paths, launch, None, actions, updates).1
 }
 
 async fn run_worker(
     paths: RuntimePaths,
     launch: Launch,
     fresh: fresh::State,
+    rebind: Option<SessionId>,
     mut actions: mpsc::Receiver<Action>,
     updates: mpsc::Sender<Update>,
 ) {
@@ -1037,6 +1047,15 @@ async fn run_worker(
             session: Some(id),
             initial_prompt,
         } => {
+            // This saved chat was already open. Respect any changes made
+            // since then, including while a failed bind is retried. Keep
+            // the invocation flags for the next chat the user opens.
+            if rebind == Some(id) && !worker.paths.is_remote() {
+                if worker.chat_flags.setup.tools.is_some() {
+                    worker.chat_flags.target = None;
+                }
+                worker.trust.flags_applied(id);
+            }
             worker.deferred_prompt = initial_prompt.map(|prompt| (id, prompt));
             worker.attach(id).await
         }
@@ -1215,19 +1234,6 @@ struct GpuWaitPoll {
     /// waits for the GPU, so other engines are not asked again on this
     /// connection.
     backend: Option<EngineBackend>,
-}
-
-/// What a chat says when the daemon was updated while it was open and no
-/// longer speaks this process's protocol. `saved` is the attached chat when
-/// it is saved, which `quip resume` opens again.
-fn updated_while_open(saved: Option<&Session>) -> String {
-    let resume = match saved {
-        Some(session) => format!("`quip resume {}`", session.id),
-        None => "`quip`".into(),
-    };
-    format!(
-        "Quip was updated while this chat was open, and this terminal cannot talk to the new daemon. Quit with Ctrl+C, then run {resume} to continue with the updated build."
-    )
 }
 
 /// The directory upstream offers for an import whose recorded one is missing.
@@ -1913,11 +1919,8 @@ impl Worker {
             TuiError::Runtime(RuntimeError::Remote(remote))
                 if quip_runtime::refused_as_older(remote) =>
             {
-                updated_while_open(
-                    self.attached
-                        .as_ref()
-                        .filter(|session| self.private_scope != Some(session.id)),
-                )
+                self.emit(Update::Upgrade { draft }).await;
+                return;
             }
             // While the daemon is away the progress row shows the service's
             // state, and the status line says to try again.

@@ -2583,12 +2583,17 @@ What a terminal chat shows:
   ` • update 1e0240e8 queued` while a queued update waits for idle work.
 - A terminal opened while no daemon answers prints the state on stderr, as
   `quip: Restarting the daemon…`, and opens once one does.
-- A chat whose daemon came back newer than the terminal, so it refuses the
-  terminal's protocol, says that Quip was updated while the chat was open
-  and that this terminal cannot talk to the new daemon, and to quit with
-  Ctrl+C and run `quip resume <id>` to continue with the updated build, or
-  `quip` for an ephemeral chat. Other clients' version errors add that the
-  daemon is newer and to start `quip` again.
+- When a newer daemon rejects an open terminal's protocol, the terminal
+  checks its own local managed installation for a verified replacement.
+  It waits through activation, releases the screen and any SSH tunnel, then
+  starts the installed client on the same saved chat. An unsaved local
+  draft stays unsaved. The private handoff includes the cursor, attachment
+  data and any borrowed queue ID. It sends no prompt, approval or command.
+  Remote sessions use the same SSH destination and exact chat ID, even if
+  the first invocation asked for a new chat. SSH may require sign-in again.
+  Anonymous and explicitly ephemeral sessions cannot resume after their owner
+  disconnects. A terminal without a verified local replacement stays open.
+  Other clients report which side needs an update.
 
 While a turn waits before its model request, the daemon names the wait in
 the turn's preview once it has lasted 250 ms: `TurnPreview.wait` is
@@ -6347,6 +6352,14 @@ max_concurrent_requests = 4
   While a fresh run is under way, an expired answer is used. A request for
   a Claude model waits for the answer, and a missing `claude` costs
   nothing.
+- **Gateway selection.** Automatic routing uses Claude Code for
+  custom endpoints with only an `ANTHROPIC_AUTH_TOKEN`
+  credential. It does not send a preliminary Messages request. The
+  credential source, endpoint, CLI calibration and tool checks still apply.
+  A blocked CLI or an unavailable remembered route reports its own error.
+  With sessions disabled, a gateway that requires Claude Code stays
+  unavailable, including during a provider check. Explicit direct mode
+  remains available for gateways supporting bearer access.
 - **Gateway fallback.** Some gateways serve only Claude Code: their
   upstream is Claude subscription logins, and Quip's direct requests get a
   503. Under `transport = "auto"`, a 503 from a custom endpoint (not the
@@ -6382,9 +6395,9 @@ max_concurrent_requests = 4
   login drops it. `quip provider list` and `show claude` name a standing
   entry, `quip doctor` and `quip provider doctor` print it as a
   `providers.claude.route` line, and `quip provider check claude` prints
-  that line, resets the entry for the configuration it checked, and
-  forgets that the endpoint served Quip, so the next request tries the
-  gateway directly again. When the fallback could not serve a custom
+  that line. A healthy Recheck clears the learned route for that
+  configuration. A blocked session retains its refusal. Automatic
+  selection for token-only gateways remains in effect after Recheck. When the fallback could not serve a custom
   endpoint, the check says why in a `providers.claude.route` note.
   `transport = "direct"` or `[providers.claude.session] enabled = "off"`
   leaves the fallback out.
@@ -7697,9 +7710,12 @@ queued steering. For Qwen the first recovery request uses low effort,
 then the second turns thinking off. If already off, it stays off.
 The next accepted response restores normal behavior. Quip saves each
 discarded attempt for inspection. Its incomplete calls never run.
-An ordinary prompt that used its whole response for thinking can also
-recover this way at most twice. Ordinary requests, including agent wakeups,
+Ordinary turns can also recover up to twice, even when the model was
+partway through writing a tool call. Quip keeps completed work and asks
+the model to split large edits into smaller ones. It delivers queued
+steering before the retry. Ordinary requests, including agent wakeups,
 share one configured retry count across transient and length failures.
+A disconnect or malformed call alone cannot trigger this recovery.
 
 Use `/goal resume` if a goal stops after both retries or an earlier
 build left it blocked at the output limit. The same command works after

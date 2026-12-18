@@ -3354,6 +3354,7 @@ dependencies = [
  "ratatui",
  "regex",
  "rustix",
+ "serde",
  "serde_json",
  "shell-words",
  "tempfile",

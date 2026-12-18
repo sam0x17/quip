@@ -47,6 +47,15 @@ pub(crate) const TRANSPORT: &str = "claude-session";
 /// How the transport's models name their endpoint in `/model`.
 pub(crate) const SESSION_LABEL: &str = "Claude session";
 
+/// A child's saved approval names the gateway independently of whether
+/// requests travel over the CLI or directly to the same host.
+pub(super) fn model_endpoint(kind: LoginKind, verdict: &credentials::Verdict) -> &str {
+    match (kind, verdict) {
+        (LoginKind::Gateway, credentials::Verdict::Ready(endpoint)) => &endpoint.base_url.host,
+        _ => SESSION_LABEL,
+    }
+}
+
 /// The most config dirs whose usage and sign-in state are kept; past it
 /// they start over.
 const MAX_DIRS: usize = 16;
@@ -92,6 +101,7 @@ pub(crate) fn billing(kind: LoginKind, direct: Billing) -> Billing {
 /// the chat's model and preferences don't give.
 pub(crate) struct SessionRoute {
     pub(crate) kind: LoginKind,
+    gateway: Option<Arc<ClaudeConfig>>,
     pub(crate) plan: SessionPlan,
     /// The `claude` binary's realpath.
     pub(crate) program: PathBuf,
@@ -364,7 +374,7 @@ impl ExternalProviders {
     #[expect(clippy::too_many_arguments, reason = "one resolution's parts")]
     pub(super) fn session_endpoint(
         &self,
-        config: &ClaudeConfig,
+        config: &Arc<ClaudeConfig>,
         view: &EnvView,
         config_dir: &Path,
         config_label: &str,
@@ -372,6 +382,7 @@ impl ExternalProviders {
         kind: LoginKind,
         plan: SessionPlan,
         direct: Billing,
+        model_host: &str,
         wait: Option<Duration>,
     ) -> ClaudeState {
         let Some(root) = self.sessions.root() else {
@@ -427,7 +438,7 @@ impl ExternalProviders {
         let models: Vec<ClaudeModel> =
             models::fallback_listing(&config.env, &config.settings, &settings.models)
                 .into_iter()
-                .map(|model| claude_model(config, model, settings, billing, SESSION_LABEL))
+                .map(|model| claude_model(config, model, settings, billing, model_host))
                 .collect();
         if models.is_empty() {
             return ClaudeState::Unavailable {
@@ -438,6 +449,7 @@ impl ExternalProviders {
         ClaudeState::Ready(Box::new(ReadyClaude {
             transport: ClaudeTransport::Session(SessionRoute {
                 kind,
+                gateway: (kind == LoginKind::Gateway).then(|| Arc::clone(config)),
                 plan,
                 program,
                 version,
@@ -453,7 +465,7 @@ impl ExternalProviders {
             aliases: claude_aliases(config, &models),
             models,
             credentials: Vec::new(),
-            host: SESSION_LABEL.into(),
+            host: model_host.into(),
             fallback: None,
         }))
     }
@@ -524,8 +536,12 @@ impl ExternalProviders {
                 Arc::clone(&route.snapshot),
             )
         };
+        let mut provider = ClaudeSessionProvider::new(host, step).with_gate(gate);
+        if let Some(config) = &route.gateway {
+            provider = provider.with_gateway(Arc::clone(config));
+        }
         Ok((
-            ModelProvider::from(ClaudeSessionProvider::new(host, step).with_gate(gate)),
+            ModelProvider::from(provider),
             self.sessions
                 .permit(settings.session.max_concurrent, route.kind),
             self.sessions.notices(route),
@@ -701,7 +717,7 @@ mod tests {
     /// The transport rule in the daemon (CT §3.1, §3.2): each verdict under
     /// each `transport` and `session.enabled`. The subscription kinds are on
     /// by default, the opt-in kinds need `on` (or the forced transport), a
-    /// usable credential goes direct unless forced, and with the kill
+    /// first-party credential goes direct unless forced, and with the kill
     /// switch or `transport = "direct"` nothing spawns: not `claude auth
     /// status`, and no session route that could run `claude -p`.
     #[test]
@@ -1417,6 +1433,353 @@ mod tests {
     const GATEWAY_NOTICE: &str = "Claude gateway 127.0.0.1 refuses Quip's direct requests; using \
                                   the claude CLI session instead.";
 
+    #[tokio::test]
+    async fn disabled_gateway_sessions_never_trigger_http_or_reset_a_refusal() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let (base, requests) = scripted_gateway(vec![]).await;
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
+        for slot in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+            let environment =
+                rig.environment("config", &[("ANTHROPIC_BASE_URL", &base), (slot, KEY)]);
+            let resolve = |policy: &ProvidersSettings| {
+                report::ClaudeReport::resolve(
+                    environment.view(),
+                    &rig.path("home"),
+                    policy,
+                    &spawner,
+                )
+            };
+            let key = resolve(&defaults()).gateway_key().map(|(key, host)| {
+                rig.providers.gateway.remember(&key, &host);
+                key
+            });
+            assert_eq!(key.is_some(), slot == "ANTHROPIC_API_KEY");
+            for disabled in [false, true] {
+                let mut policy = defaults();
+                if disabled {
+                    policy.claude.enabled = ProviderEnabled::Off;
+                } else {
+                    policy.claude.session.enabled = ClaudeSessionEnabled::Off;
+                    assert_eq!(
+                        outcome(&rig.providers.claude(&environment, &policy, 0)),
+                        Outcome::Guidance("claude.session_off", Some("claude.session_off"))
+                    );
+                }
+                let mut report = resolve(&policy);
+                report.set_session_state(rig.path("state/claude-session"));
+                assert_eq!(
+                    report.code,
+                    Some(if disabled {
+                        "claude.disabled"
+                    } else {
+                        "claude.session_off"
+                    })
+                );
+                assert!(report.probe().await.is_none());
+                let _ = gateway::claude_gateway_lines(&report, &rig.path("state"), true);
+                if let Some(key) = &key {
+                    assert!(rig.providers.gateway.remembered(key).is_some());
+                }
+            }
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn gateway_agent_grants_follow_the_host_across_transport_changes() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let catalog = |base: &str, transport| {
+            let environment = rig.environment(
+                "config",
+                &[("ANTHROPIC_BASE_URL", base), ("ANTHROPIC_AUTH_TOKEN", KEY)],
+            );
+            let settings = settings(transport, ClaudeSessionEnabled::Auto);
+            let resolved = rig.providers.claude(&environment, &settings, 0);
+            let model = &resolved.models()[0].row;
+            (model.id.clone(), quip_types::AgentModelRoute::from(model))
+        };
+        let original = catalog("https://first.invalid", ClaudeTransportSetting::Direct);
+        let same = catalog("https://first.invalid", ClaudeTransportSetting::Auto);
+        let changed = catalog("https://second.invalid", ClaudeTransportSetting::Auto);
+        assert_eq!(original, same);
+        assert_eq!(same.0, changed.0);
+        assert_ne!(same.1, changed.1);
+    }
+
+    #[tokio::test]
+    async fn cached_gateway_approvals_do_not_follow_edits_to_claude_settings() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let (first, received) = scripted_gateway(vec![]).await;
+        let (second, redirected) = scripted_gateway(vec![]).await;
+        let write = |url: &str, token: &str| {
+            std::fs::write(
+                rig.path("config/settings.json"),
+                serde_json::json!({
+                    "env": {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": url}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write(&first, KEY);
+        let env = rig.environment("config", &[]);
+        let resolution = rig.providers.claude(&env, &defaults(), 0);
+        assert!(matches!(
+            outcome(&resolution),
+            Outcome::Session("gateway", _)
+        ));
+        let selected = route(&rig.providers, &env, SessionId::new(), &resolution);
+        for (url, token) in [(&second, KEY), (&first, "changed-synthetic-value")] {
+            write(url, token);
+            let err = selected.provider.stream(hello()).await.unwrap_err();
+            assert_eq!(err.kind, quip_models::ErrorKind::Refused);
+            assert_eq!(err.provider_code.as_deref(), Some("claude.gateway_changed"));
+            assert!(!err.message.contains(token));
+        }
+        assert_eq!(received.load(Ordering::SeqCst), 0);
+        assert_eq!(redirected.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_token_selects_the_cli_before_any_direct_request() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let (base, requests) = scripted_gateway(vec![]).await;
+        std::fs::write(
+            rig.path("config/settings.json"),
+            serde_json::json!({"env": {"ANTHROPIC_AUTH_TOKEN": KEY}}).to_string(),
+        )
+        .unwrap();
+        let environment = rig.environment("config", &[("ANTHROPIC_BASE_URL", &base)]);
+        let resolution = rig.providers.claude(&environment, &defaults(), 0);
+        assert_eq!(
+            outcome(&resolution),
+            Outcome::Session("gateway", SessionProfile::UserConfig)
+        );
+        let status = resolution.status();
+        assert_eq!(status.endpoint, "127.0.0.1");
+        assert_eq!(status.credentials[0].source, "ANTHROPIC_AUTH_TOKEN");
+        assert_eq!(status.credentials[0].layer, "user settings env");
+        assert!(!format!("{status:?}").contains(KEY));
+        let selected = route(&rig.providers, &environment, SessionId::new(), &resolution);
+        assert!(matches!(selected.provider, ModelProvider::ClaudeSession(_)));
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
+        let mut report = report::ClaudeReport::resolve(
+            environment.view(),
+            &rig.path("home"),
+            &defaults(),
+            &spawner,
+        );
+        report.set_session_state(rig.path("state/claude-session"));
+        assert!(report.session_serves());
+        assert!(!report.models.is_empty());
+        for model in &report.models {
+            assert_eq!(
+                model.row.external.as_ref().unwrap().endpoint_label,
+                "127.0.0.1"
+            );
+        }
+        let session = report.session.as_ref().unwrap();
+        assert_eq!(session.kind, LoginKind::Gateway);
+        assert_eq!(
+            session.plan().unwrap().setting_sources,
+            ClaudeSettingSources::User
+        );
+        assert_eq!(
+            session.plan().unwrap().user_settings,
+            Some("ANTHROPIC_AUTH_TOKEN")
+        );
+        assert!(report.probe().await.is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        for (transport, enabled, expected) in [
+            (
+                ClaudeTransportSetting::Direct,
+                ClaudeSessionEnabled::Auto,
+                Outcome::Direct,
+            ),
+            (
+                ClaudeTransportSetting::Auto,
+                ClaudeSessionEnabled::Off,
+                Outcome::Guidance("claude.session_off", Some("claude.session_off")),
+            ),
+            (
+                ClaudeTransportSetting::ClaudeSession,
+                ClaudeSessionEnabled::Off,
+                Outcome::Guidance("claude.session_off", Some("claude.session_off")),
+            ),
+            (
+                ClaudeTransportSetting::Direct,
+                ClaudeSessionEnabled::Off,
+                Outcome::Direct,
+            ),
+            (
+                ClaudeTransportSetting::ClaudeSession,
+                ClaudeSessionEnabled::Auto,
+                Outcome::Session("gateway", SessionProfile::UserConfig),
+            ),
+        ] {
+            let resolution = rig
+                .providers
+                .claude(&environment, &settings(transport, enabled), 1);
+            assert_eq!(outcome(&resolution), expected);
+        }
+        let both = rig.environment(
+            "config",
+            &[("ANTHROPIC_BASE_URL", &base), ("ANTHROPIC_API_KEY", KEY)],
+        );
+        assert_eq!(
+            outcome(&rig.providers.claude(&both, &defaults(), 2)),
+            Outcome::Direct
+        );
+        let first_party = rig.environment("config", &[]);
+        assert_eq!(
+            outcome(&rig.providers.claude(&first_party, &defaults(), 2)),
+            Outcome::Direct
+        );
+        assert_eq!(rig.auth_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_gateway_session_never_falls_back_to_direct() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let (base, requests) = scripted_gateway(vec![]).await;
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
+        let state = rig.path("state");
+        // The bearer selects the CLI immediately. A separate API key uses
+        // the CLI only after this exact configuration learned a refusal.
+        for variable in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+            let environment = rig.environment(
+                "config",
+                &[
+                    ("ANTHROPIC_BASE_URL", &base),
+                    (variable, KEY),
+                    ("FAKE_CLAUDE_VERSION", "2.1.100"),
+                ],
+            );
+            let mut report = report::ClaudeReport::resolve(
+                environment.view(),
+                &rig.path("home"),
+                &defaults(),
+                &spawner,
+            );
+            if variable == "ANTHROPIC_API_KEY" {
+                let (key, host) = report.gateway_key().unwrap();
+                rig.providers.gateway.remember(&key, &host);
+            }
+            report.set_session_state(state.join(wire::STATE_DIR));
+            assert!(report.gate_session(report.cli(&spawner).as_ref()));
+            assert_eq!(report.code, Some(wire::VERSION_BLOCKED));
+            assert!(report.probe().await.is_none());
+            let resolution = rig.providers.claude(&environment, &defaults(), 0);
+            assert_eq!(
+                outcome(&resolution),
+                Outcome::Guidance(wire::VERSION_BLOCKED, None)
+            );
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn automatic_gateway_selection_survives_cli_removal_and_daemon_restart() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let (base, requests) = scripted_gateway(vec![]).await;
+        let vars = [
+            ("ANTHROPIC_BASE_URL", base.as_str()),
+            ("ANTHROPIC_AUTH_TOKEN", KEY),
+        ];
+        let environment = rig.environment("config", &vars);
+        let first = rig.providers.claude(&environment, &defaults(), 0);
+        assert!(matches!(outcome(&first), Outcome::Session("gateway", _)));
+        std::fs::remove_file(rig.path("bin/claude")).unwrap();
+        let state = rig.path("state");
+        let providers = ExternalProviders::with_state_and_scratch(&state, rig.path("scratch"));
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
+        let mut report = report::ClaudeReport::resolve(
+            environment.view(),
+            &rig.path("home"),
+            &defaults(),
+            &spawner,
+        );
+        report.set_session_state(state.join(wire::STATE_DIR));
+        assert_eq!(report.code, Some(guidance::CLAUDE_CLI_MISSING.code));
+        assert!(report.probe().await.is_none());
+        assert_eq!(
+            outcome(&providers.claude(&environment, &defaults(), 0)),
+            Outcome::Guidance(guidance::CLAUDE_CLI_MISSING.code, None)
+        );
+        // A fresh login with no route history must also stay on the CLI.
+        let other = rig.environment("other-config", &vars);
+        assert_eq!(
+            outcome(&providers.claude(&other, &defaults(), 0)),
+            Outcome::Guidance(guidance::CLAUDE_CLI_MISSING.code, None)
+        );
+        assert_eq!(
+            outcome(&providers.claude(
+                &other,
+                &settings(ClaudeTransportSetting::Direct, ClaudeSessionEnabled::Auto),
+                1
+            )),
+            Outcome::Direct
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_api_key_gateway_without_the_cli_still_honors_a_remembered_refusal() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        std::fs::remove_file(rig.path("bin/claude")).unwrap();
+        let (base, requests) = scripted_gateway(vec![]).await;
+        let vars = [
+            ("ANTHROPIC_BASE_URL", base.as_str()),
+            ("ANTHROPIC_API_KEY", KEY),
+        ];
+        let environment = rig.environment("config", &vars);
+        let spawner = quip_external_config::ProcessSpawner::new(std::env::temp_dir());
+        let mut report = report::ClaudeReport::resolve(
+            environment.view(),
+            &rig.path("home"),
+            &defaults(),
+            &spawner,
+        );
+        assert_eq!(
+            outcome(&rig.providers.claude(&environment, &defaults(), 0)),
+            Outcome::Direct
+        );
+        let (key, host) = report.gateway_key().unwrap();
+        rig.providers.gateway.remember(&key, &host);
+        report.set_session_state(rig.path("state/claude-session"));
+        assert_eq!(report.code, Some(guidance::CLAUDE_CLI_MISSING.code));
+        assert!(report.probe().await.is_none());
+        let lines = gateway::claude_gateway_lines(&report, &rig.path("state"), true);
+        assert_eq!(lines.len(), 1);
+        assert!(rig.providers.gateway.remembered(&key).is_some());
+        let blocked = rig.providers.claude(&environment, &defaults(), 0);
+        assert_eq!(
+            outcome(&blocked),
+            Outcome::Guidance(guidance::CLAUDE_CLI_MISSING.code, None)
+        );
+        let other = rig.environment("other-config", &vars);
+        assert_eq!(
+            outcome(&rig.providers.claude(&other, &defaults(), 0)),
+            Outcome::Direct
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
     /// A custom endpoint's chats keep the claude-session route for the same
     /// configuration in reserve, built only when the endpoint refuses (the
     /// gateway fallback). Two refusals in a row send the request through
@@ -1436,16 +1799,13 @@ mod tests {
         *lock(&rig.providers.refusal_step) = Some(stand_in_step(&session_base));
         let environment = rig.environment(
             "config",
-            &[
-                ("ANTHROPIC_BASE_URL", &gateway),
-                ("ANTHROPIC_AUTH_TOKEN", KEY),
-            ],
+            &[("ANTHROPIC_BASE_URL", &gateway), ("ANTHROPIC_API_KEY", KEY)],
         );
         let routes_file = rig.path("state").join(gateway::ROUTES_FILE);
         let resolution = rig.providers.claude(&environment, &defaults(), 0);
         let (key, remembered) = fallback_of(&resolution).expect("a session in reserve");
         assert!(!remembered);
-        assert_eq!(key.credential, "ANTHROPIC_AUTH_TOKEN (environment)");
+        assert_eq!(key.credential, "ANTHROPIC_API_KEY (environment)");
         assert!(!format!("{key:?}").contains(KEY));
         assert!(resolution.status().transport.is_none());
         // Nothing of the session was prepared, and `claude --version` did
@@ -1554,10 +1914,7 @@ mod tests {
         let (gateway, requests) = scripted_gateway(vec![200, 503, 200]).await;
         let environment = rig.environment(
             "config",
-            &[
-                ("ANTHROPIC_BASE_URL", &gateway),
-                ("ANTHROPIC_AUTH_TOKEN", KEY),
-            ],
+            &[("ANTHROPIC_BASE_URL", &gateway), ("ANTHROPIC_API_KEY", KEY)],
         );
         let routes_file = rig.path("state").join(gateway::ROUTES_FILE);
         let session = SessionId::new();
@@ -1601,7 +1958,7 @@ mod tests {
             "other-config",
             &[
                 ("ANTHROPIC_BASE_URL", &refusing),
-                ("ANTHROPIC_AUTH_TOKEN", KEY),
+                ("ANTHROPIC_API_KEY", KEY),
             ],
         );
         let resolution = rig.providers.claude(&environment, &defaults(), 0);

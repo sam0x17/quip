@@ -33,6 +33,7 @@ mod transcript;
 pub mod update_prompt;
 
 pub use agent_lines::resume_badges;
+pub use app::upgrade::{Drafts, Reopen};
 pub use probe_eta::{PROBE_QUIET_SECONDS, probe_eta_text};
 pub use theme::setting::parse_use_theme;
 
@@ -125,6 +126,9 @@ impl From<quip_types::TuiMode> for TerminalMode {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TuiError {
+    /// The caller must first release any terminal or SSH resources.
+    #[error("Reopening with the updated Quip client…")]
+    Reopen(Box<Reopen>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -153,10 +157,7 @@ pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> 
         paths,
         mode.into(),
         Some(TerminalMode::Fullscreen),
-        None,
-        Presentation::default(),
-        None,
-        None,
+        ClientOptions::default(),
     )
     .await
 }
@@ -206,10 +207,11 @@ pub async fn run_connected_with_gpus(
         paths,
         mode.into(),
         terminal,
-        None,
-        Presentation::default(),
-        login,
-        gpus,
+        ClientOptions {
+            login,
+            gpus,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -229,10 +231,11 @@ pub async fn run_with_settings(
         paths,
         launch,
         terminal,
-        Some(source),
-        presentation,
-        None,
-        None,
+        ClientOptions {
+            source: Some(source),
+            presentation,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -254,4 +257,27 @@ pub fn launch_unavailable(
 /// terminal's built-in commands.
 pub fn prompt_template_name(input: &str) -> Option<&str> {
     quip_runtime::turn::template_candidate(input).filter(|name| !app::completion::is_builtin(name))
+}
+
+/// Terminal launch services. The verifier only consults the local installation,
+/// even when this terminal is showing a remote session.
+#[derive(Default)]
+pub struct ClientOptions {
+    pub source: Option<Arc<dyn settings::Source>>,
+    pub presentation: Presentation,
+    pub login: Option<SshLogin>,
+    pub gpus: Option<Arc<settings::GpuOpen>>,
+    pub updated_client: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
+    pub drafts: Option<Drafts>,
+}
+
+impl ClientOptions {
+    pub async fn open(
+        self,
+        paths: RuntimePaths,
+        launch: Launch,
+        terminal: Option<TerminalMode>,
+    ) -> Result<(), TuiError> {
+        app::run(paths, launch, terminal, self).await
+    }
 }

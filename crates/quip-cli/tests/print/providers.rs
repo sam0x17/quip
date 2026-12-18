@@ -214,6 +214,9 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
     assert_eq!(value["reason"], Value::Null);
     assert_eq!(value["cli_version"], "2.1.341");
     assert_eq!(value["endpoint"], "127.0.0.1");
+    assert_eq!(value["session"]["kind"], "gateway");
+    assert_eq!(value["session"]["choice"], "claude-session");
+    assert_eq!(value["session"]["setting_sources"], "user");
     assert_eq!(
         value["credential"]["slots"],
         json!([{
@@ -241,16 +244,24 @@ fn provider_show_and_list_name_a_gateway_by_labels_without_sending_anything() {
     assert_eq!(
         stdout(&list),
         "provider  enabled  status    detail\n\
-         claude    auto     ready     Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) via 127.0.0.1\n\
+         claude    auto     ready     Claude session via 127.0.0.1 (Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env))\n\
          codex     off      disabled  off in settings ([providers.codex] enabled)\n"
     );
     let list = fixture.run(&["provider", "list", "--json"], &env);
     let value: Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(value["providers"][0]["status"], "ready");
     assert_eq!(value["providers"][0]["credential"], "auth_token");
+    assert_eq!(value["providers"][0]["transport"], "claude-session");
     assert_eq!(value["providers"][1]["provider"], "codex");
 
-    assert!(fake.requests().is_empty(), "show and list send nothing");
+    let check = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert_no_secret(&check);
+    assert!(stdout(&check).contains("Claude session (gateway)"));
+    assert!(
+        fake.requests().is_empty(),
+        "the CLI route never probes the gateway directly"
+    );
 }
 
 #[test]
@@ -327,7 +338,7 @@ fn provider_check_reports_and_resets_a_remembered_gateway_route() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let fake = runtime.block_on(FakeAnthropic::start());
     let fixture = Providers::new(ProviderEnabled::Auto);
-    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    fixture.settings_env(json!({ "ANTHROPIC_API_KEY": KEY }));
     let base = fake.base_url();
     let env = [("ANTHROPIC_BASE_URL", base.as_str())];
     let routes = fixture
@@ -339,7 +350,7 @@ fn provider_check_reports_and_resets_a_remembered_gateway_route() {
         &routes,
         json!({"version": 1, "routes": [{
             "endpoint": anthropic_endpoint_key(&base),
-            "credential": "ANTHROPIC_AUTH_TOKEN (user settings env)",
+            "credential": "ANTHROPIC_API_KEY (user settings env)",
             "config": "~/.claude",
             "host": "127.0.0.1",
             // 2026-12-09T00:00:00Z
@@ -384,6 +395,19 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let fake = runtime.block_on(FakeAnthropic::start());
     let fixture = Providers::new(ProviderEnabled::Auto);
+    // A direct gateway probe is an explicit choice for a token when the
+    // CLI is installed.
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            transport: quip_runtime::settings::ClaudeTransportSetting::Direct,
+            ..Default::default()
+        },
+        codex: quip_runtime::settings::CodexProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..Default::default()
+        },
+    });
     fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
     let base = fake.base_url();
     let env = [("ANTHROPIC_BASE_URL", base.as_str())];
@@ -400,7 +424,10 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
         "[ok] providers.claude.cli  Claude Code 2.1.341 on PATH\n\
          [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
          [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
-         [ok] providers.claude.reachable  GET /v1/models 200\n"
+         [ok] providers.claude.reachable  GET /v1/models 200\n\
+         [notice] providers.claude.route  127.0.0.1 is not Anthropic's API, and a models request can't tell whether it \
+         refuses Quip's Messages requests; if it does, Quip can't send them through \
+         the claude CLI session instead (`[providers.claude] transport = \"direct\"`)\n"
     );
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
@@ -980,7 +1007,7 @@ fn provider_check_and_doctor_notice_a_gateway_with_subscription_headers() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let fake = runtime.block_on(FakeAnthropic::start());
     let fixture = Providers::new(ProviderEnabled::Auto);
-    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    fixture.settings_env(json!({ "ANTHROPIC_API_KEY": KEY }));
     let base = fake.base_url();
     let env = [("ANTHROPIC_BASE_URL", base.as_str())];
     let subscription = || {
@@ -1112,6 +1139,25 @@ fn a_check_removes_the_temporary_home_an_interrupted_check_left() {
     assert_eq!(homes(), Vec::<String>::new());
 }
 
+#[test]
+fn checking_a_disabled_cli_gateway_never_sends_its_credential_directly() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Off);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let env = [("ANTHROPIC_BASE_URL", base.as_str())];
+    for command in ["show", "check", "doctor"] {
+        let output = fixture.run(&["provider", command, "claude"], &env);
+        assert_no_secret(&output);
+        assert!(
+            stdout(&output).contains("off") || stdout(&output).contains("disabled"),
+            "{output:?}"
+        );
+        assert!(fake.requests().is_empty(), "{command}");
+    }
+}
+
 /// Off in settings, a ready configuration is still not what a chat lists:
 /// `show` and `check` exit 3. `check` alone runs no `claude` and sends
 /// nothing; `check claude` checks it anyway.
@@ -1120,6 +1166,17 @@ fn provider_show_and_check_exit_3_while_claude_is_off() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let fake = runtime.block_on(FakeAnthropic::start());
     let fixture = Providers::new(ProviderEnabled::Off);
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Off,
+            transport: quip_runtime::settings::ClaudeTransportSetting::Direct,
+            ..Default::default()
+        },
+        codex: quip_runtime::settings::CodexProviderSettings {
+            enabled: ProviderEnabled::Off,
+            ..Default::default()
+        },
+    });
     fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
     let base = fake.base_url();
     let log = fixture.project.join("fake-cli.log");
@@ -1171,7 +1228,10 @@ fn provider_show_and_check_exit_3_while_claude_is_off() {
          [ok] providers.claude.cli  Claude Code 2.1.341 on PATH\n\
          [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
          [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
-         [ok] providers.claude.reachable  GET /v1/models 200\n"
+         [ok] providers.claude.reachable  GET /v1/models 200\n\
+         [notice] providers.claude.route  127.0.0.1 is not Anthropic's API, and a models request can't tell whether it \
+         refuses Quip's Messages requests; if it does, Quip can't send them through \
+         the claude CLI session instead (`[providers.claude] transport = \"direct\"`)\n"
     );
     assert_eq!(fake.requests().len(), 1);
     assert!(

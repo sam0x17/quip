@@ -1,0 +1,372 @@
+//! Replace an obsolete terminal with the verified local service generation.
+//! No original argv (prompts, --new, approvals), daemon-supplied paths,
+//! environment payloads or named draft files cross this boundary.
+use super::{RuntimePaths, connect_cli, settings_tui};
+use quip_tui::{ClientOptions, Drafts, TerminalMode, TuiError};
+use quip_types::LaunchResources;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::OpenOptions,
+    io::{self, BufWriter, IsTerminal, Seek, Write},
+    os::unix::{fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+pub(super) const FLAG: &str = "--resume-after-update-v1";
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transfer<D = Drafts> {
+    state: PathBuf,
+    config: PathBuf,
+    launch: LaunchResources,
+    remote: Option<connect_cli::Options>,
+    fullscreen: bool,
+    // Early v1 transfers predate the flag. Keep ordinary handoffs
+    // readable by a predecessor during recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    offline: bool,
+    drafts: D,
+}
+
+fn restore_paths(
+    state: PathBuf,
+    config: PathBuf,
+    launch: LaunchResources,
+    remote: bool,
+) -> Result<RuntimePaths> {
+    let mut paths = RuntimePaths::new(state, config)?;
+    if !remote {
+        launch.validate()?;
+        paths.launch = launch.into();
+    }
+    Ok(paths)
+}
+
+fn official_launcher(path: &Path, image: &std::fs::Metadata) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|file| file.is_file() && file.dev() == image.dev() && file.ino() == image.ino())
+        && crate::source_update::follows_main(path).unwrap_or(false)
+}
+
+// After the first Git update the launcher already resolves into the
+// generation store. For the original Cargo file, pin its registered copy
+// once, before an updater can replace that file. Never follow a new PATH
+// entry to identify an old terminal.
+pub(super) fn running(paths: &RuntimePaths) -> Option<&'static Path> {
+    static RUNNING: OnceLock<Option<PathBuf>> = OnceLock::new();
+    RUNNING
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?.canonicalize().ok()?;
+            if crate::cargo_install::root_of(&path).is_none() {
+                return Some(path);
+            }
+            #[cfg(target_os = "linux")]
+            let image = std::fs::metadata("/proc/self/exe").ok()?;
+            #[cfg(not(target_os = "linux"))]
+            let image = path.metadata().ok()?;
+            if !official_launcher(&path, &image) {
+                return None;
+            }
+            let home = std::env::var_os("HOME")?;
+            let spec = quip_runtime::service::ServiceSpec::for_current_user(
+                paths.clone(),
+                path.clone(),
+                home.into(),
+            )
+            .ok()?;
+            if spec.executable != path {
+                return None;
+            }
+            let pinned = spec.registered_launcher().ok()??;
+            official_launcher(&path, &image).then_some(pinned)
+        })
+        .as_deref()
+}
+
+pub(super) fn replacement(paths: &RuntimePaths) -> Option<PathBuf> {
+    quip_runtime::service::updated_client(paths, running(paths)?)
+        .ok()
+        .flatten()
+}
+
+pub(super) fn options(paths: &RuntimePaths, drafts: Option<Drafts>) -> ClientOptions {
+    let local = paths.clone();
+    ClientOptions {
+        drafts,
+        updated_client: running(paths).map(|_| {
+            Arc::new(move || replacement(&local)) as Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>
+        }),
+        ..Default::default()
+    }
+}
+
+pub(super) fn finish(
+    paths: &RuntimePaths,
+    remote: Option<connect_cli::Options>,
+    offline: bool,
+    outcome: std::result::Result<(), TuiError>,
+) -> Result<()> {
+    let Err(TuiError::Reopen(change)) = outcome else {
+        return outcome.map_err(crate::chat_error);
+    };
+    replace(paths, remote, change.terminal, offline, &change.drafts)
+}
+
+pub(super) fn replace(
+    paths: &RuntimePaths,
+    mut remote: Option<connect_cli::Options>,
+    terminal: TerminalMode,
+    offline: bool,
+    drafts: &Drafts,
+) -> Result<()> {
+    if let Some(options) = &mut remote {
+        options.resume(drafts.session());
+    }
+    let transfer = Transfer {
+        state: paths.state.clone(),
+        config: paths.config.clone(),
+        launch: if remote.is_some() {
+            LaunchResources::default()
+        } else {
+            (*paths.launch).clone()
+        },
+        remote,
+        fullscreen: terminal == TerminalMode::Fullscreen,
+        offline,
+        drafts,
+    };
+    // An unlinked file has no reusable pathname. Large pasted files cannot
+    // overflow the environment or deadlock a pipe during exec.
+    let mut file = tempfile::tempfile()?;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        serde_json::to_writer(&mut writer, &transfer)?;
+        writer.flush()?;
+    }
+    eprintln!("Quip updated. Reopening this chat…");
+    // The SSH tunnel and terminal have been released, and a large paste
+    // could have taken time to encode. Never exec the earlier path on
+    // trust. A later activation may now be pending or complete.
+    let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let mut waiting = false;
+    loop {
+        file.rewind()?;
+        if let Some(executable) = replacement(paths) {
+            let error = Command::new(executable)
+                .arg(FLAG)
+                .stdin(file.try_clone()?)
+                .exec();
+            // A failed exec may already have replaced descriptor zero.
+            rustix::stdio::dup2_stdin(&tty)?;
+            eprintln!("Could not start the installed Quip client ({error}).");
+        }
+        if !waiting {
+            eprintln!(
+                "Waiting for the verified Quip client. Draft retained. Ctrl+C to discard and close."
+            );
+            waiting = true;
+        }
+        if !tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(retry_after(Duration::from_secs(2)))
+        })? {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) async fn retry_after(delay: Duration) -> io::Result<bool> {
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal.map(|_| false),
+        _ = tokio::time::sleep(delay) => Ok(true),
+    }
+}
+
+/// Keep the transfer intact until the local daemon answers. A second
+/// activation could already be draining it by the time exec completes.
+async fn local_ready(paths: &RuntimePaths) -> Result<()> {
+    let mut client = quip_runtime::Client::connect(paths).await?;
+    let reply = client
+        .request(quip_types::ClientAction::GetDisplayProfile)
+        .await?;
+    if !matches!(reply, quip_types::ServerResult::DisplayProfile(_)) {
+        return Err("The daemon did not confirm the terminal connection.".into());
+    }
+    Ok(())
+}
+
+/// Before argument normalization or any reads of piped prompts. Require
+/// Quip's private, unlinked descriptor and the controlling terminal.
+pub(super) fn resume() -> Result<()> {
+    let input = io::stdin();
+    let stat = rustix::fs::fstat(&input)?;
+    if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file()
+        || stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o077 != 0
+        || stat.st_nlink != 0
+        || !io::stdout().is_terminal()
+    {
+        return Err("missing private Quip terminal handoff".into());
+    }
+    let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let transfer: Transfer = serde_json::from_reader(input.lock())
+        .map_err(|_| "could not restore the updated terminal's draft")?;
+    rustix::stdio::dup2_stdin(&tty)?;
+    let paths = restore_paths(
+        transfer.state,
+        transfer.config,
+        transfer.launch,
+        transfer.remote.is_some(),
+    )?;
+    let mode = if transfer.fullscreen {
+        TerminalMode::Fullscreen
+    } else {
+        TerminalMode::Regular
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let outcome = runtime.block_on(async {
+        if let Some(remote) = transfer.remote {
+            return connect_cli::run(&paths, remote, Some(mode), Some(transfer.drafts)).await;
+        }
+        let mut waiting = false;
+        while !matches!(
+            tokio::time::timeout(Duration::from_secs(5), local_ready(&paths)).await,
+            Ok(Ok(()))
+        ) {
+            if !waiting {
+                eprintln!(
+                    "Waiting for the updated daemon. Draft retained. Ctrl+C to discard and close."
+                );
+                waiting = true;
+            }
+            if !retry_after(Duration::from_secs(2)).await? {
+                return Ok(());
+            }
+            if replacement(&paths).is_some() {
+                return replace(&paths, None, mode, transfer.offline, &transfer.drafts);
+            }
+        }
+        let launch = transfer.drafts.launch().into();
+        let mut client = options(&paths, Some(transfer.drafts));
+        client.source = Some(Arc::new(settings_tui::SettingsSource));
+        let outcome = client.open(paths.clone(), launch, Some(mode)).await;
+        finish(&paths, None, transfer.offline, outcome)
+    });
+    quip_runtime::providers::stop_credential_commands();
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_types::{ClientAction, LaunchExtensions, ServerResult};
+
+    #[test]
+    fn regular_launcher_must_be_the_same_official_git_executable() {
+        use crate::cargo_install::tests::write_tracker;
+        let root = tempfile::tempdir().unwrap();
+        let launcher = root.path().join("bin/quip");
+        std::fs::create_dir(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "original").unwrap();
+        let image = launcher.metadata().unwrap();
+        assert!(!official_launcher(&launcher, &image));
+        let record = |query: &str| {
+            let id = format!(
+                "quip-cli 0.1.0 (git+https://github.com/sam0x17/quip{query}#{})",
+                "a".repeat(40)
+            );
+            write_tracker(root.path(), &[(&id, serde_json::json!({"bins": ["quip"]}))]);
+        };
+        record("?branch=other");
+        assert!(!official_launcher(&launcher, &image));
+        record("");
+        assert!(official_launcher(&launcher, &image));
+        let copy = root.path().join("copy");
+        std::fs::copy(&launcher, &copy).unwrap();
+        std::fs::rename(copy, &launcher).unwrap();
+        assert!(!official_launcher(&launcher, &image));
+    }
+
+    #[tokio::test]
+    async fn reopening_checks_the_local_daemon_with_the_original_launch_restrictions() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let launch = LaunchResources {
+            exact_session: true,
+            no_context_files: true,
+            no_skills: true,
+            no_prompt_templates: true,
+            extensions: LaunchExtensions {
+                no_extensions: true,
+                paths: Vec::new(),
+            },
+            system_prompt: Some("resolved at launch".into()),
+            ..Default::default()
+        };
+        let restored = restore_paths(
+            paths.state.clone(),
+            paths.config.clone(),
+            launch.clone(),
+            false,
+        )
+        .unwrap();
+        assert!(local_ready(&restored).await.is_err());
+        let remote = restore_paths(
+            paths.state.clone(),
+            paths.config.clone(),
+            launch.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(*remote.launch, LaunchResources::default());
+        let daemon = crate::fake_daemon::serve(&paths, move |action| match action {
+            ClientAction::SetLaunchResources(resources) if **resources == launch => {
+                Ok(ServerResult::LaunchResourcesSet)
+            }
+            ClientAction::GetDisplayProfile => Ok(ServerResult::DisplayProfile(None)),
+            _ => panic!("unexpected request during terminal recovery"),
+        });
+        local_ready(&restored).await.unwrap();
+        assert!(matches!(
+            daemon.await.unwrap().as_slice(),
+            [
+                ClientAction::SetLaunchResources(_),
+                ClientAction::GetDisplayProfile
+            ]
+        ));
+    }
+
+    #[test]
+    fn offline_survives_reopening_and_earlier_v1_transfers_stay_readable() {
+        for offline in [false, true] {
+            let transfer = Transfer {
+                state: "/state".into(),
+                config: "/config".into(),
+                launch: LaunchResources::default(),
+                remote: None,
+                fullscreen: false,
+                offline,
+                drafts: (),
+            };
+            let value = serde_json::to_value(&transfer).unwrap();
+            assert_eq!(value.get("offline").is_some(), offline);
+            let restored: Transfer<()> = serde_json::from_value(value).unwrap();
+            assert_eq!(restored.offline, offline);
+        }
+    }
+
+    #[test]
+    fn invalid_launch_resources_cannot_silently_be_replaced_with_defaults() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let launch = LaunchResources {
+            skills: vec!["relative".into()],
+            ..Default::default()
+        };
+        assert!(restore_paths(paths.state, paths.config, launch, false).is_err());
+    }
+}

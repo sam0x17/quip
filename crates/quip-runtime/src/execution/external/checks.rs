@@ -13,7 +13,7 @@ use super::report::{ClaudeReport, ClaudeVerdict, LoginCheck, SessionReport};
 use super::{ChatEnvironment, LoginAnswer};
 use crate::settings::ProvidersSettings;
 use quip_external_config::claude::transport::{
-    SessionHint, SessionProfile, SettingSources, TransportChoice as ClaudeChoice,
+    LoginKind, SessionHint, SessionProfile, SettingSources, TransportChoice as ClaudeChoice,
 };
 use quip_external_config::codex::transport::{PipeHint, TransportChoice};
 use quip_external_config::{ProcessSpawner, Spawner};
@@ -166,8 +166,16 @@ pub async fn claude_checks(
             credential_name,
             Level::Ok,
             format!(
-                "{} -> Claude session (forced), as Claude Code sends it to {}",
+                "{} -> Claude session ({}), as Claude Code sends it to {}",
                 credential_label(&report.credentials),
+                if session
+                    .as_ref()
+                    .is_some_and(|session| session.kind == LoginKind::Gateway)
+                {
+                    "gateway"
+                } else {
+                    "forced"
+                },
                 endpoint.host
             ),
         ),
@@ -1085,11 +1093,12 @@ pub(crate) async fn recheck(
                         report.set_session_state(state.to_owned());
                     }
                     let (mut checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
-                    // A Recheck starts the chat's gateway route over, and
-                    // says so.
+                    // A failed CLI check must not clear a remembered route
+                    // and make the next message try a direct request.
                     checks.extend(shared.gateway.lines(&report, true));
-                    let login = LoginAnswer::Claude(report.login().cloned());
-                    (report.provenance(), checks, Some(login))
+                    let login = (!report.gateway_blocked())
+                        .then(|| LoginAnswer::Claude(report.login().cloned()));
+                    (report.provenance(), checks, login)
                 }
                 ExternalProviderId::Codex => {
                     let mut report =

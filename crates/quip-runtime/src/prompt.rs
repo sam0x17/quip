@@ -44,6 +44,11 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// The local bytes of a staged attachment, until the daemon holds it.
+    pub fn pending_bytes(&self) -> Option<&[u8]> {
+        self.bytes.as_deref()
+    }
+
     pub fn image(label: String, bytes: Vec<u8>) -> Result<Self> {
         if bytes.len() > MAX_UPLOAD_IMAGE_BYTES {
             return Err(RuntimeError::State("attached image exceeds 16 MiB".into()));

@@ -107,10 +107,10 @@ pub(super) struct RequestRetry {
 }
 
 impl RequestRetry {
-    /// A validated length stop left the entire response unaccepted, even
-    /// when visible text followed the thinking. Keep that draft in interrupted
-    /// history and retry from the last accepted step. Ordinary requests share
-    /// the retry ceiling with transient failures and exclude tool fragments.
+    /// A validated length stop leaves the entire response unaccepted, even
+    /// if some tool calls look complete. Keep that draft in interrupted
+    /// history and retry from the last accepted step. Ordinary requests
+    /// share the retry ceiling with transient failures.
     pub(super) fn can_retry_cutoff(
         &self,
         error: &ModelError,
@@ -122,10 +122,7 @@ impl RequestRetry {
         error.kind == ErrorKind::Truncated
             && partial.finish_reason == Some(quip_models::FinishReason::Length)
             && output_retries < 2
-            && (goal_attempt
-                || (!partial.thinking.is_empty()
-                    && partial.tool_calls.is_empty()
-                    && self.attempt.saturating_add(output_retries) < policy().ceiling()))
+            && (goal_attempt || self.attempt.saturating_add(output_retries) < policy().ceiling())
     }
 }
 
@@ -408,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_output_recovery_requires_a_length_stop_with_thinking_and_no_calls() {
+    fn ordinary_output_recovery_requires_a_confirmed_length_stop_even_with_a_tool_fragment() {
         let retry = RequestRetry::default();
         let allowed = |kind, partial: &PartialResponse| {
             retry.can_retry_cutoff(
@@ -424,8 +421,7 @@ mod tests {
             finish_reason: Some(quip_models::FinishReason::Length),
             ..Default::default()
         };
-        assert!(!allowed(ErrorKind::Truncated, &draft));
-        draft.thinking = "reasoning".into();
+        assert!(allowed(ErrorKind::Truncated, &draft));
         assert!(!allowed(ErrorKind::Cancelled, &draft));
         draft.finish_reason = None;
         assert!(!allowed(ErrorKind::Truncated, &draft));
@@ -435,6 +431,9 @@ mod tests {
             arguments: "{".into(),
             ..Default::default()
         });
+        assert!(allowed(ErrorKind::Truncated, &draft));
+        assert!(!allowed(ErrorKind::Cancelled, &draft));
+        draft.finish_reason = Some(quip_models::FinishReason::ToolCalls);
         assert!(!allowed(ErrorKind::Truncated, &draft));
     }
 

@@ -390,6 +390,8 @@ async fn opus_medium_can_delegate_to_astra_max_without_changing_its_own_effort()
     let mut config = local_config(&endpoint);
     config.providers.codex.enabled = ProviderEnabled::On;
     config.providers.claude.enabled = ProviderEnabled::On;
+    // The fixture serves the Messages API directly.
+    config.providers.claude.transport = quip_runtime::settings::ClaudeTransportSetting::Direct;
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let base = format!("{}/backend-api/codex", codex.origin());
     let home = codex_home(&fixture, "fixture codex", &base);

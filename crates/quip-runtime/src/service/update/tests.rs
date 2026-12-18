@@ -579,6 +579,175 @@ impl LifecycleControl for FakeDaemon {
 }
 
 #[tokio::test]
+async fn updated_client_keeps_the_first_regular_launcher_bound_across_publication() {
+    for platform in [ServicePlatform::Systemd, ServicePlatform::Launchd] {
+        let f = Fixture::with_platform(false, InstallationName::Quip, platform).await;
+        let mut terminal = f.manager.spec.clone();
+        let launcher = terminal.home.join("bin/quip");
+        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        fs::copy(&terminal.executable, &launcher).unwrap();
+        terminal.executable = launcher.clone();
+        let pinned = terminal.registered_launcher().unwrap().unwrap();
+        assert_eq!(pinned, f.manifest().current.executable);
+        assert_ne!(pinned, launcher);
+
+        fs::write(&launcher, CANDIDATE).unwrap();
+        assert!(terminal.registered_launcher().is_err());
+        fs::write(&launcher, BEFORE).unwrap();
+        let pending = f.pending_update();
+        ownership::save_update(&f.daemon.layout, &pending).unwrap();
+        assert_eq!(terminal.registered_launcher().unwrap(), None);
+        ownership::remove_update(&f.daemon.layout).unwrap();
+        terminal.executable = pinned;
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+        f.manager.update().await.unwrap();
+        let installed = f.manifest().current.executable;
+        let staged = launcher.with_extension("new");
+        std::os::unix::fs::symlink(&installed, &staged).unwrap();
+        fs::rename(staged, &launcher).unwrap();
+        assert_eq!(updated_client_for(&terminal).unwrap(), Some(installed));
+    }
+}
+
+#[tokio::test]
+async fn updated_client_follows_only_the_registered_local_installation() {
+    for platform in [ServicePlatform::Systemd, ServicePlatform::Launchd] {
+        let f = Fixture::with_platform(false, InstallationName::Quip, platform).await;
+        let mut terminal = f.manager.spec.clone();
+        terminal.executable = f.manifest().current.executable;
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+        let next = f.pending_update();
+        // Staging is insufficient. Only an installed generation may be run.
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+        f.manager.update().await.unwrap();
+        let current = f.manifest();
+        assert_eq!(next.candidate.executable, current.current.executable);
+        f.daemon.state.lock().unwrap().actions.clear();
+        let layout = &f.daemon.layout;
+        let lock = ownership::lock(layout).unwrap();
+        assert_eq!(
+            updated_client_for(&terminal).unwrap(),
+            Some(current.current.executable.clone())
+        );
+        assert_eq!(f.manifest(), current);
+        assert!(f.daemon.state.lock().unwrap().actions.is_empty());
+        drop(lock);
+
+        terminal.paths.remote = true;
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+        terminal.paths.remote = false;
+        terminal.executable = current.current.executable.clone();
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+        terminal.executable = f.manager.spec.executable.clone();
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+
+        // A moved copy with a plausible digest path cannot opt into updates.
+        let other = layout
+            .identity
+            .home
+            .join("bin")
+            .join(ownership::hash(BEFORE));
+        fs::create_dir_all(&other).unwrap();
+        terminal.executable = other.join(layout.name.as_str());
+        fs::copy(&next.before.current.executable, &terminal.executable).unwrap();
+        assert_eq!(updated_client_for(&terminal).unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn updated_client_rechecks_ownership_registration_and_both_binaries() {
+    let f = Fixture::new(false).await;
+    let mut terminal = f.manager.spec.clone();
+    terminal.executable = f.manifest().current.executable;
+    let pending = f.pending_update();
+    f.manager.update().await.unwrap();
+    let layout = &f.daemon.layout;
+    let owner = f.manifest();
+    let resolve = || updated_client_for(&terminal);
+    assert_eq!(resolve().unwrap(), Some(owner.current.executable.clone()));
+
+    // During activation the daemon may already speak its new protocol.
+    ownership::save_update(layout, &pending).unwrap();
+    assert_eq!(resolve().unwrap(), None);
+    ownership::remove_update(layout).unwrap();
+    let mut changed = owner.clone();
+    changed.pending = Some("rolling_back".into());
+    ownership::save(layout, &changed).unwrap();
+    assert_eq!(resolve().unwrap(), None);
+    changed = owner.clone();
+    changed.previous = None;
+    ownership::save(layout, &changed).unwrap();
+    assert_eq!(resolve().unwrap(), None);
+    changed = owner.clone();
+    changed.identity.uid = changed.identity.uid.wrapping_add(1);
+    ownership::save(layout, &changed).unwrap();
+    assert!(resolve().is_err());
+
+    // Even matching registration bytes and digest must describe the
+    // executable and state in the owned manifest.
+    changed = owner.clone();
+    changed.current.contents = pending.before.current.contents;
+    changed.current.digest = ownership::hash(changed.current.contents.as_bytes());
+    ownership::save(layout, &changed).unwrap();
+    assert!(resolve().is_err());
+    ownership::activate_file(layout, &changed.current, false).unwrap();
+    assert_eq!(resolve().unwrap(), None);
+    ownership::activate_file(layout, &owner.current, false).unwrap();
+    ownership::save(layout, &owner).unwrap();
+
+    fs::write(&terminal.executable, b"changed").unwrap();
+    assert!(resolve().is_err());
+    fs::write(&terminal.executable, BEFORE).unwrap();
+    fs::write(&owner.current.executable, b"changed").unwrap();
+    assert!(resolve().is_err());
+    fs::remove_file(&owner.current.executable).unwrap();
+    std::os::unix::fs::symlink(&f.manager.spec.executable, &owner.current.executable).unwrap();
+    assert!(resolve().is_err());
+    ownership::remove_manifest(layout).unwrap();
+    assert_eq!(resolve().unwrap(), None);
+}
+
+#[tokio::test]
+async fn updated_client_can_skip_an_owned_generation_but_never_select_a_staged_candidate() {
+    let f = Fixture::new(false).await;
+    let mut terminal = f.manager.spec.clone();
+    terminal.executable = f.manifest().current.executable;
+    // Give this file an unambiguous order even on coarse filesystems.
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86400);
+    fs::File::options()
+        .write(true)
+        .open(&terminal.executable)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    f.add_candidate();
+    f.manager.update().await.unwrap();
+    fs::write(&f.manager.spec.executable, b"third generation").unwrap();
+    f.manager.update().await.unwrap();
+    let current = f.manifest().current.executable;
+    assert_eq!(
+        updated_client_for(&terminal).unwrap(),
+        Some(current.clone())
+    );
+
+    fs::write(&f.manager.spec.executable, b"unpublished").unwrap();
+    terminal.executable = f
+        .manager
+        .stage_update(&ownership::hash(b"unpublished"))
+        .unwrap();
+    let same_time = current.metadata().unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&terminal.executable)
+        .unwrap()
+        .set_modified(same_time)
+        .unwrap();
+    assert_eq!(updated_client_for(&terminal).unwrap(), None);
+    terminal.executable = current;
+    assert_eq!(updated_client_for(&terminal).unwrap(), None);
+}
+
+#[tokio::test]
 async fn update_replaces_running_daemon_after_exact_nonforced_shutdown() {
     let fixture = Fixture::new(true).await;
     let before = fixture.manifest();

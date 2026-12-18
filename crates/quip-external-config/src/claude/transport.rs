@@ -88,6 +88,9 @@ impl Default for TransportPolicy {
 pub enum LoginKind {
     /// A usable credential (the resolver is ready).
     Direct,
+    /// An automatic CLI route for a custom endpoint, either selected for
+    /// its bearer token or remembered after an earlier refusal.
+    Gateway,
     Subscription,
     SetupToken,
     KeychainKey,
@@ -150,6 +153,7 @@ impl LoginKind {
     pub fn key(self) -> &'static str {
         match self {
             Self::Direct => "forced",
+            Self::Gateway => "gateway",
             Self::Subscription => "subscription",
             Self::SetupToken => "setup_token",
             Self::KeychainKey => "keychain_key",
@@ -167,6 +171,7 @@ impl LoginKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Direct => "your Claude Code configuration, forced",
+            Self::Gateway => "your Claude Code gateway",
             Self::Subscription => "Claude subscription",
             Self::SetupToken => "Claude subscription token (CLAUDE_CODE_OAUTH_TOKEN)",
             Self::KeychainKey => "API key in Claude Code's credential store",
@@ -253,7 +258,15 @@ pub fn choose(
         LoginKind::Direct if forced && !session_off => {
             TransportChoice::Session(plan(kind, policy, user_settings))
         }
-        LoginKind::Direct => TransportChoice::Direct,
+        LoginKind::Gateway if !session_off && policy.transport != TransportSetting::Direct => {
+            TransportChoice::Session(plan(kind, policy, user_settings))
+        }
+        LoginKind::Gateway if policy.transport != TransportSetting::Direct => {
+            TransportChoice::Guidance {
+                hint: Some(SessionHint::Off),
+            }
+        }
+        LoginKind::Direct | LoginKind::Gateway => TransportChoice::Direct,
         LoginKind::NotEligible | LoginKind::SignedOut | LoginKind::Unknown => {
             TransportChoice::Guidance { hint: None }
         }

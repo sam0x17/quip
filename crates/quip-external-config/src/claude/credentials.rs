@@ -350,6 +350,39 @@ impl ClaudeConfig {
         }
     }
 
+    /// Recheck the applied configuration before starting a CLI that reads
+    /// these files itself. Compare the credential values only in memory.
+    pub fn still_current(
+        &self,
+        fs: &dyn Fs,
+        dir: &Path,
+        platform: Platform,
+        snapshot: &EnvView,
+    ) -> bool {
+        let (settings, secrets) = ClaudeSettings::load_with_secrets(fs, dir, platform, snapshot);
+        if self.settings != settings {
+            return false;
+        }
+        let mut fresh = secrets.layers();
+        for (source, before) in self.secrets.layers() {
+            let Some((layer, now)) = fresh.next() else {
+                return false;
+            };
+            if source != layer
+                || before.helper().map(Secret::value) != now.helper().map(Secret::value)
+                || before.values.len() != now.values.len()
+                || before.values.iter().any(|(name, value)| {
+                    !now.values
+                        .get(name)
+                        .is_some_and(|current| current.matches(value.value()))
+                })
+            {
+                return false;
+            }
+        }
+        fresh.next().is_none()
+    }
+
     /// The scrubber for this resolution's command stderr and error text
     /// (EP §10.4): the snapshot's known secrets and every credential, proxy
     /// and header value in the env blocks of the settings layers Quip

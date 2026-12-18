@@ -27,11 +27,36 @@
 use super::checks::{Level, ProviderCheck};
 use super::codex::off_the_worker;
 use super::report::ClaudeReport;
+use quip_external_config::claude::{
+    credentials::{ClaudeCredentials, Verdict},
+    transport::{LoginKind, TransportPolicy, TransportSetting},
+};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+/// An auth token alone on a custom endpoint often belongs to a gateway
+/// that accepts only the real CLI. Decide before building an HTTP client,
+/// including for provider checks. Other bearer sources (profiles, helpers)
+/// and API keys keep their usual routing.
+pub(super) fn login_kind(resolved: &ClaudeCredentials, policy: &TransportPolicy) -> LoginKind {
+    if policy.transport != TransportSetting::Direct
+        && let Verdict::Ready(endpoint) = &resolved.verdict
+        && !endpoint.base_url.is_first_party()
+        && endpoint.auth.api_key.is_none()
+        && endpoint
+            .auth
+            .bearer
+            .as_ref()
+            .is_some_and(|slot| slot.origin.variable == "ANTHROPIC_AUTH_TOKEN")
+    {
+        LoginKind::Gateway
+    } else {
+        resolved.login_kind()
+    }
+}
 
 /// The memory's file name under Quip's state directory.
 pub const ROUTES_FILE: &str = "claude-gateway-routes.json";
@@ -179,20 +204,18 @@ impl GatewayRoutes {
     /// The endpoint keyed `endpoint` served a direct request: its 503 is an
     /// outage from now on, and a route that sent its requests elsewhere
     /// goes.
-    pub(crate) fn served(&self, endpoint: &str) {
+    pub(crate) fn served(&self, key: &RouteKey) {
+        let endpoint = key.endpoint.as_str();
         let known = self.current().is_none_or(|file| {
             file.served.iter().any(|served| served.endpoint == endpoint)
-                && !file
-                    .routes
-                    .iter()
-                    .any(|route| route.key.endpoint == endpoint)
+                && !file.routes.iter().any(|route| route.key == *key)
         });
         if known {
             return;
         }
         let now = now_ms();
         self.update(|file| {
-            file.routes.retain(|route| route.key.endpoint != endpoint);
+            file.routes.retain(|route| route.key != *key);
             if !file.served.iter().any(|served| served.endpoint == endpoint) {
                 file.served.push(Served {
                     endpoint: endpoint.to_owned(),
@@ -226,18 +249,16 @@ impl GatewayRoutes {
         })
     }
 
-    /// Removes and returns [`Self::routes_for`], and forgets that
-    /// `endpoint` served Quip, which the second value says it had: the
-    /// endpoint starts over.
-    pub(crate) fn take_for(&self, endpoint: &str, config: &str) -> (Vec<RememberedRoute>, bool) {
-        let taken = self.routes_for(endpoint, config);
-        let served = self.served_before(endpoint);
+    /// Reset just the checked route. A different login or host can
+    /// still require the CLI even if it shares this config directory.
+    fn take_for(&self, key: &RouteKey) -> (Vec<RememberedRoute>, bool) {
+        let mut taken = self.routes_for(&key.endpoint, &key.config);
+        taken.retain(|route| route.key == *key);
+        let served = self.served_before(&key.endpoint);
         if !taken.is_empty() || served {
             self.update(|file| {
-                file.routes.retain(|route| {
-                    !(route.key.endpoint == endpoint && route.key.config == config)
-                });
-                file.served.retain(|entry| entry.endpoint != endpoint);
+                file.routes.retain(|route| route.key != *key);
+                file.served.retain(|entry| entry.endpoint != key.endpoint);
             });
         }
         (taken, served)
@@ -248,14 +269,36 @@ impl GatewayRoutes {
         let Some((key, host)) = report.gateway_key() else {
             return Vec::new();
         };
+        if !report.allows_gateway_session()
+            && self.remembered(&key).is_some()
+            && report.auto_gateway()
+        {
+            return vec![ProviderCheck {
+                name: "providers.claude.route",
+                level: Level::Notice,
+                detail: format!(
+                    "Claude gateway {host} requires the Claude CLI session. The saved route is unchanged."
+                ),
+            }];
+        }
+        if report.gateway_blocked() {
+            return vec![ProviderCheck {
+                name: "providers.claude.route",
+                level: Level::Notice,
+                detail: format!(
+                    "Claude gateway {host} requires the Claude CLI session. Fix its reported problem before retrying."
+                ),
+            }];
+        }
         let routes = if reset {
-            self.take_for(&key.endpoint, &key.config).0
+            self.take_for(&key).0
         } else {
             self.routes_for(&key.endpoint, &key.config)
         };
         let now = now_ms();
         let mut lines: Vec<ProviderCheck> = routes
             .into_iter()
+            .filter(|route| route.key == key && report.allows_gateway_session())
             .map(|route| ProviderCheck {
                 name: "providers.claude.route",
                 level: Level::Notice,
@@ -352,6 +395,9 @@ pub fn claude_gateway_lines(
 /// stands now: a chat started here sends its requests through the claude
 /// CLI session. Reads only.
 pub fn claude_gateway_route(report: &ClaudeReport, state: &Path) -> Option<RememberedRoute> {
+    if !report.auto_gateway() {
+        return None;
+    }
     let (key, _) = report.gateway_key()?;
     GatewayRoutes::new(state).remembered(&key)
 }
@@ -526,8 +572,10 @@ mod tests {
         let routes = GatewayRoutes::new(state.path());
         routes.remember(&gateway, "gateway.example");
         routes.remember(&elsewhere, "elsewhere.example");
+        let other_login = key(&gateway.endpoint, "ANTHROPIC_API_KEY (environment)");
+        routes.remember(&other_login, "gateway.example");
         assert!(!routes.served_before(&gateway.endpoint));
-        routes.served(&gateway.endpoint);
+        routes.served(&gateway);
 
         let restarted = GatewayRoutes::new(state.path());
         assert!(restarted.served_before(&gateway.endpoint));
@@ -536,17 +584,22 @@ mod tests {
         assert!(restarted.remembered(&elsewhere).is_some());
         // Serving again changes nothing on disk.
         let stamp = restarted.stamp();
-        restarted.served(&gateway.endpoint);
+        restarted.served(&gateway);
         assert_eq!(restarted.stamp(), stamp);
 
-        let (taken, served) = restarted.take_for(&gateway.endpoint, &gateway.config);
+        let (taken, served) = restarted.take_for(&gateway);
         assert!(taken.is_empty() && served);
         assert!(!restarted.served_before(&gateway.endpoint));
         assert!(restarted.remembered(&elsewhere).is_some());
-        let (taken, served) = restarted.take_for(&elsewhere.endpoint, "~/other");
+        let (taken, served) = restarted.take_for(&RouteKey {
+            config: "~/other".into(),
+            ..elsewhere.clone()
+        });
         assert!(taken.is_empty() && !served);
-        let (taken, _) = restarted.take_for(&elsewhere.endpoint, &elsewhere.config);
+        let (taken, _) = restarted.take_for(&elsewhere);
         assert_eq!(taken.len(), 1);
+        assert!(restarted.remembered(&other_login).is_some());
+        assert_eq!(restarted.take_for(&other_login).0.len(), 1);
         assert!(!state.path().join(ROUTES_FILE).exists());
     }
 }

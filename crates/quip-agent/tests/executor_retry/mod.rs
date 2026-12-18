@@ -420,20 +420,13 @@ async fn ordinary_invalid_requests_and_cutoff_text_are_never_retried_as_transien
         hold_open: false,
         status: 400,
     };
-    let truncated = Reply {
-        bytes: [
-            delta(
-                json!({"content":"Cut at the output limit"}),
-                json!("length"),
-            ),
-            b"data: [DONE]\n\n".to_vec(),
-        ]
-        .concat(),
-        hold_open: false,
-        status: 200,
-    };
-    for (reply, kind) in [(invalid, "InvalidRequest"), (truncated, "Truncated")] {
-        let server = FakeServer::start(vec![reply]).await;
+    let cutoff = || length_stop(json!({"content":"Cut at the output limit"}));
+    for (script, kind) in [
+        (vec![invalid], "InvalidRequest"),
+        (vec![cutoff(), cutoff(), cutoff()], "Truncated"),
+    ] {
+        let count = script.len();
+        let server = FakeServer::start(script).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         let clock = Arc::new(TestClock::default());
         enable_retry(&mut fixture, clock.clone());
@@ -442,9 +435,13 @@ async fn ordinary_invalid_requests_and_cutoff_text_are_never_retried_as_transien
         };
         assert!(reason.starts_with(&format!("{kind}: ")), "{reason}");
         assert!(clock.delays().is_empty());
-        assert_eq!(failures(&fixture), [Some((None, None))]);
+        assert_eq!(failures(&fixture), vec![Some((None, None)); count]);
         assert_eq!(fixture.saved_run().model_retry, None);
-        assert_eq!(server.finish().await.len(), 1);
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), count);
+        for request in &requests[1..] {
+            assert!(!request.to_string().contains("Cut at the output limit"));
+        }
     }
 }
 
@@ -1708,6 +1705,37 @@ async fn a_goal_discards_cutoff_calls_and_keeps_already_settled_tools() {
     assert!(!requests[2].to_string().contains("never.txt"));
     assert!(requests[2].to_string().contains("smaller steps"));
     assert_eq!(attempts(&fixture)[0].1["tool_calls"][0]["id"], "discard");
+}
+
+#[tokio::test]
+async fn a_pending_goal_halt_stops_before_an_output_retry() {
+    let server = FakeServer::start(vec![length_stop(json!({"tool_calls":[{
+        "index":0,"id":"discard","type":"function",
+        "function":{"name":"write","arguments":"{"}
+    }]}))])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let halt = Cancellation::new();
+    halt.cancel();
+    let outcome = tokio::time::timeout(
+        HANG,
+        fixture.executor.execute_with(
+            fixture.run.lease(),
+            Cancellation::new(),
+            quip_agent::executor::RunOptions {
+                goal_prompt: Some("Write a short note."),
+                goal_attempt: true,
+                stop_after_tool: Some(halt),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Paused { .. }));
+    assert!(fixture.tools().is_empty());
+    assert_eq!(server.finish().await.len(), 1);
 }
 
 #[tokio::test]

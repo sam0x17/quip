@@ -545,6 +545,8 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
                 "code": report.code,
                 "credential": credential_kind(&report.credentials),
                 "endpoint": host,
+                "transport": if report.session_serves() || route.is_some() { Some("claude-session") }
+                    else if report.verdict == ClaudeVerdict::Ready { Some("direct") } else { None },
                 "gateway_refused_since": route.as_ref().map(|route| date_of(route.since_ms)),
             },
             {
@@ -570,6 +572,12 @@ fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
         (_, ClaudeVerdict::Ready) if report.session_serves() && report.credentials.is_empty() => {
             let kind = report.session.as_ref().map(|session| session.kind.label());
             format!("{} via Claude session", kind.unwrap_or_default())
+        }
+        (Some(host), ClaudeVerdict::Ready) if report.session_serves() => {
+            format!(
+                "Claude session via {host} ({})",
+                credential_label(&report.credentials)
+            )
         }
         (Some(host), ClaudeVerdict::Ready) => {
             format!("{} via {host}", credential_label(&report.credentials))

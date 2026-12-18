@@ -45,7 +45,7 @@ pub const SIGNED_OUT: &str = "Claude Code isn't signed in for this chat's config
 pub const NOT_SIGNED_IN: &str = "claude.session_not_signed_in";
 
 /// Words a step refused for its login for the route's login kind (CT
-/// §11.1): a refused `CLAUDE_CODE_OAUTH_TOKEN` or forced credential, which
+/// §11.1): a refused `CLAUDE_CODE_OAUTH_TOKEN`, gateway or forced credential, which
 /// signing in to Claude Code doesn't fix, gets its own guidance and code.
 /// Returns whether `claude auth status` can tell the login changed, so the
 /// daemon asks it again: only for Claude Code's own login in its config dir
@@ -55,6 +55,7 @@ pub(crate) fn refused_login(error: &mut ModelError, kind: Option<LoginKind>) -> 
     let guidance = match kind {
         Some(LoginKind::SetupToken) => guidance::CLAUDE_SESSION_TOKEN_REFUSED,
         Some(LoginKind::Direct) => guidance::CLAUDE_SESSION_CREDENTIAL_REFUSED,
+        Some(LoginKind::Gateway) => guidance::CLAUDE_SESSION_GATEWAY_REFUSED,
         _ => return true,
     };
     error.message = guidance.text.into();
@@ -512,6 +513,11 @@ mod tests {
                 LoginKind::SetupToken,
                 "claude.session_token_refused",
                 "claude setup-token",
+            ),
+            (
+                LoginKind::Gateway,
+                "claude.session_credential_refused",
+                "gateway refused",
             ),
             (
                 LoginKind::Direct,

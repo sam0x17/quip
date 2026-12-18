@@ -238,6 +238,77 @@ async fn a_sub_agent_chat_chosen_after_the_launch_chat_keeps_its_own_flags() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn an_update_leaves_a_saved_chat_alone_and_restricts_the_next_blank_chat() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let cwd = directory.path().to_owned();
+        let saved = root(&canonical(&cwd), "saved");
+        let id = saved.0.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut state = daemon.lock().unwrap();
+            state.trust_by_default = true;
+            state.chats.push(saved);
+            state.tools.push((id, exclude_foo()));
+        }
+        let mut seen = serve_directory(listener, daemon);
+        let launch = Launch {
+            mode: LaunchMode::Resume {
+                session: Some(id),
+                initial_prompt: None,
+            },
+            setup: PreparedSetup {
+                tools: Some(no_tools()),
+                approve: Some(false),
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+        };
+        let (actions, receiver) = mpsc::channel(8);
+        let (updates, mut rx) = mpsc::channel(256);
+        let (_, work) = prepare(paths, launch, Some(id), receiver, updates);
+        let client = tokio::spawn(work);
+        let next = async |rx: &mut mpsc::Receiver<Update>| loop {
+            if let Update::Attached { session, .. } = rx.recv().await.unwrap() {
+                break session.id;
+            }
+        };
+        assert_eq!(next(&mut rx).await, id);
+        let first = drain_seen(&mut seen);
+        assert!(flag_requests(&first, id).is_empty());
+        assert!(
+            !first
+                .iter()
+                .any(|action| matches!(action, ClientAction::SetProjectTrust(_)))
+        );
+
+        actions
+            .send(Action::New { cwd, prompt: None })
+            .await
+            .unwrap();
+        let blank = next(&mut rx).await;
+        assert_ne!(blank, id);
+        let later = drain_seen(&mut seen);
+        assert!(later.iter().any(|action| matches!(
+            action,
+            ClientAction::OpenEphemeral { request, .. } if matches!(
+                &request.command, Command::CreateSession { id, tools: Some(tools), .. }
+                    if *id == blank && *tools == no_tools()
+            )
+        )));
+        assert!(later.iter().any(|action| matches!(
+            action,
+            ClientAction::SetProjectTrust(update) if update.session_id == blank
+                && update.choice == ProjectTrustChoice::UntrustSession
+        )));
+        drop(actions);
+        client.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// `/new` creates its chat with the tool flags, in the command that creates
 /// it, so only the model flags are written after it.
 #[tokio::test]

@@ -207,10 +207,7 @@ async fn recheck_resolves_claude_again_and_runs_only_the_allowlisted_queries() {
     assert_eq!(cached.state, ProviderState::Disabled, "still cached");
 
     // Recheck resolves again and runs the explicit cross-check once.
-    claude.push(Scripted::json(
-        200,
-        json!({ "data": [], "has_more": false }),
-    ));
+    // This gateway uses the CLI even for the first request.
     let report = recheck(&mut client, session.id, ExternalProviderId::Claude).await;
     assert_eq!(report.session_id, session.id);
     assert_eq!(report.provider, ExternalProviderId::Claude);
@@ -220,13 +217,17 @@ async fn recheck_resolves_claude_again_and_runs_only_the_allowlisted_queries() {
             ("providers.claude.cli".to_owned(), CheckLevel::Ok),
             ("providers.claude.credential".to_owned(), CheckLevel::Ok),
             ("providers.claude.login".to_owned(), CheckLevel::Ok),
-            ("providers.claude.reachable".to_owned(), CheckLevel::Ok),
+            ("providers.claude.transport".to_owned(), CheckLevel::Ok),
+            (
+                "providers.claude.calibration".to_owned(),
+                CheckLevel::Notice
+            ),
         ],
         "{report:#?}"
     );
     assert_eq!(
         report.checks[1].detail,
-        "Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1"
+        "Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> Claude session (gateway), as Claude Code sends it to 127.0.0.1"
     );
     assert_eq!(
         report.checks[2].detail,
@@ -263,20 +264,14 @@ async fn recheck_resolves_claude_again_and_runs_only_the_allowlisted_queries() {
         "{claude_runs:?}"
     );
     assert!(runs(&home, "codex").is_empty());
-    // The probe is the only request, and it is a listing.
-    let requests = claude.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].target, "/v1/models?limit=1");
-    assert_eq!(
-        requests[0].header("authorization"),
-        Some(format!("Bearer {TOKEN}").as_str())
-    );
+    // The gateway receives no direct metadata request either.
+    assert!(claude.requests().is_empty());
 
     // The chat's listing now shows what Recheck found.
     let after = state(&mut client, session.id).await.providers[0].clone();
     assert_eq!(after.state, ProviderState::Ready, "{}", after.guidance);
     assert_eq!(after.auth(), Some(ProviderAuth::ApiKey));
+    assert_eq!(after.transport.unwrap().kind, "gateway");
     daemon.stop().await;
 }
 

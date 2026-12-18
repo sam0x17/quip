@@ -101,6 +101,108 @@ fn read_note() -> String {
     tool("read-note", "read", json!({"path": "note.txt"}))
 }
 
+/// Even the complete-looking call before the cutoff belongs to the
+/// discarded response. Neither write may enter ordinary tool dispatch.
+fn unfinished_writes() -> String {
+    delta(
+        json!({"tool_calls":[
+            {"index":0,"id":"discard","type":"function","function":{
+                "name":"write","arguments":json!({"path":"discard.txt","content":"discarded payload"}).to_string()
+            }},
+            {"index":1,"id":"incomplete","type":"function","function":{
+                "name":"write","arguments":r#"{"path":"unfinished.txt","content":"partial payload"#
+            }}
+        ]}),
+        json!("length"),
+    ) + "data: [DONE]\n\n"
+}
+
+#[tokio::test]
+async fn a_write_cutoff_keeps_settled_work_and_delivers_steering_once_before_recovery() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, _, _) = start_saved(&fixture, &endpoint, Settings::default()).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "Write the report.").await;
+    let (mut first, _) = request(&listener).await;
+    reply(
+        &mut first,
+        &tool(
+            "accepted",
+            "write",
+            json!({"path":"kept.txt","content":"saved"}),
+        ),
+    )
+    .await;
+    let (mut cutoff, _) = request(&listener).await;
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("kept.txt")).unwrap(),
+        "saved"
+    );
+
+    let steering = "Stop writing and summarize the results.";
+    queue(
+        &mut client,
+        &session,
+        &run,
+        QueuedInputKind::Steering,
+        steering,
+    )
+    .await;
+    reply(&mut cutoff, &unfinished_writes()).await;
+    let (mut recovery, body) = request(&listener).await;
+    assert_eq!(get_run(&mut client, run.id).await.lease(), run.lease());
+    assert_eq!(delivered(&body), [steering]);
+    assert!(queued(&mut client, &session).await.is_empty());
+    let text = body.to_string();
+    assert_eq!(text.matches(steering).count(), 1);
+    assert!(text.contains("kept.txt"));
+    assert!(text.contains("Split large writes"));
+    assert!(!text.contains("discard.txt"));
+    assert!(!text.contains("unfinished.txt"));
+    reply(&mut recovery, &settings::stop()).await;
+    let completed = finished_run(&mut client, run.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    assert_eq!(invocations(&mut client, run.id).await.len(), 1);
+    assert!(!fixture.cwd.join("discard.txt").exists());
+    assert!(!fixture.cwd.join("unfinished.txt").exists());
+    let nodes = history(&mut client, session.active_branch).await;
+    assert!(nodes.iter().any(|node| matches!(
+        &node.payload,
+        NodePayload::InterruptedAssistant { partial_response, .. }
+            if partial_response["output_recovery"] == true
+                && partial_response["tool_calls"][1]["id"] == "incomplete"
+    )));
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_output_recovery_stops_the_turn_without_executing_the_discarded_writes() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = retry::start_retrying(&fixture, &endpoint, retry::QUICK).await;
+    let session = fixture.session(&mut client).await;
+    let run = settings::turn(&mut client, &session, "Write a file.").await;
+    let (mut first, _) = request(&listener).await;
+    reply(&mut first, &unfinished_writes()).await;
+    let (_held, _) = request(&listener).await;
+    let cancel = CommandRequest::new(Command::RequestRunPause { lease: run.lease() });
+    command(ask(&mut client, ClientAction::CancelTurn(Box::new(cancel))).await);
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Paused
+    );
+    assert!(invocations(&mut client, run.id).await.is_empty());
+    drop(client);
+    daemon.stop().await;
+}
+
 /// Steering batches by default. Live settings can also batch follow-ups
 /// or deliver each steering input separately.
 #[tokio::test]
