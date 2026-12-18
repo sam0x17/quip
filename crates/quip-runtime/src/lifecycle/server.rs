@@ -71,6 +71,7 @@ pub(crate) struct Lifecycle {
     /// when the daemon has no settings baseline.
     pub settings: Option<Arc<LiveSettings>>,
     pub admission: Admission,
+    pub ephemeral_chats: crate::ephemeral::EphemeralChats,
     pauses_recorded: bool,
     commit_attempted: bool,
     engine_shutdown: Option<EngineShutdownPermit>,
@@ -91,6 +92,7 @@ impl Lifecycle {
             },
             settings: None,
             admission: Admission::new(),
+            ephemeral_chats: Default::default(),
             pauses_recorded: false,
             commit_attempted: false,
             engine_shutdown: None,
@@ -140,12 +142,43 @@ impl Lifecycle {
         Ok(())
     }
 
+    // The updater publishes this marker before asking the daemon to drain.
+    // If its state cannot be read, preserve work until the next attempt.
+    fn updating(&self) -> bool {
+        self.status
+            .identity
+            .config_dir
+            .join("service/update.json")
+            .try_exists()
+            .unwrap_or(true)
+    }
+
+    /// Only an explicit stop or a forced drain may cancel a running
+    /// engine transition. An Abort after a refused update must be harmless.
+    pub fn can_preempt(&self, command: &LifecycleCommand) -> bool {
+        matches!(command, LifecycleCommand::Prepare { ticket }
+            if ticket.instance_id == self.status.identity.instance_id
+                && ticket.generation == self.status.generation
+                && self.admission.is_open()
+                && (ticket.force || !self.updating()))
+    }
+
+    fn refuse(&mut self, reason: String) {
+        if self
+            .transition(ShutdownPhase::Refused, Some(reason))
+            .is_ok()
+        {
+            self.admission.set_open(true);
+        }
+    }
+
     pub async fn handle(
         &mut self,
         control: LifecycleControl,
         journal: &JournalHandle,
         supervisor: Option<&Supervisor>,
         engine: Option<&mut ManagedEngine>,
+        engine_changing: bool,
     ) -> Option<oneshot::Receiver<()>> {
         // Startup recovery finishes before the daemon takes a command, so
         // every reply reports the goals it paused.
@@ -174,7 +207,13 @@ impl Lifecycle {
         }
         let commit = matches!(&control.command, LifecycleCommand::Commit { .. });
         let response = self
-            .command(control.command, journal, supervisor, engine)
+            .command(
+                control.command,
+                journal,
+                supervisor,
+                engine,
+                engine_changing,
+            )
             .await;
         let committed = commit
             && response.as_ref().is_ok_and(|status| {
@@ -193,6 +232,7 @@ impl Lifecycle {
         journal: &JournalHandle,
         supervisor: Option<&Supervisor>,
         engine: Option<&mut ManagedEngine>,
+        engine_changing: bool,
     ) -> std::result::Result<LifecycleStatus, ProtocolError> {
         let ticket = match &command {
             // `handle` adds the live settings.
@@ -234,9 +274,18 @@ impl Lifecycle {
                 if self.transition(ShutdownPhase::Draining, None).is_err() {
                     return Ok(self.status());
                 }
+                // A service update leaves the probe or swap running. Give
+                // the controller its normal refusal and matching abort.
+                if !force && engine_changing {
+                    self.refuse(ENGINE_REFUSAL.into());
+                    return Ok(self.status());
+                }
                 if !force {
+                    // Check admission first. A chat finishing its open can
+                    // move from a pending permit into the live chat table.
                     let pending = self.admission.pending() != 0
                         || supervisor.is_some_and(Supervisor::has_owners);
+                    let temporary = self.ephemeral_chats.blocks_update() && self.updating();
                     match journal
                         .call(|store| {
                             // A job can outlive its turn. Service managers may stop the
@@ -246,19 +295,16 @@ impl Lifecycle {
                         })
                         .await
                     {
-                        Ok((runs, jobs)) if pending || runs || jobs => {
+                        Ok((runs, jobs)) if pending || runs || jobs || temporary => {
                             let reason = if jobs {
                                 JOB_REFUSAL.to_owned()
+                            } else if temporary {
+                                TEMPORARY_REFUSAL.to_owned()
                             } else {
                                 let wait = engine.as_deref().and_then(ManagedEngine::gpu_wait);
                                 active_work(wait.as_deref())
                             };
-                            if self
-                                .transition(ShutdownPhase::Refused, Some(reason))
-                                .is_ok()
-                            {
-                                self.admission.set_open(true);
-                            }
+                            self.refuse(reason);
                         }
                         Ok(_) => {
                             let engine_result = match engine {
@@ -280,14 +326,7 @@ impl Lifecycle {
                                     self.engine_shutdown = permit;
                                     let _ = self.transition(ShutdownPhase::Prepared, None);
                                 }
-                                Err(reason) => {
-                                    if self
-                                        .transition(ShutdownPhase::Refused, Some(reason))
-                                        .is_ok()
-                                    {
-                                        self.admission.set_open(true);
-                                    }
-                                }
+                                Err(reason) => self.refuse(reason),
                             }
                         }
                         Err(error) => {
@@ -456,6 +495,12 @@ impl Lifecycle {
         }
     }
 }
+
+/// Keep the refusal independent of any chat title or other private detail.
+pub(crate) const ENGINE_REFUSAL: &str =
+    "Waiting for the engine transition to finish before updating Quip.";
+pub(crate) const TEMPORARY_REFUSAL: &str =
+    "An unsaved or temporary chat is open. Finish or close it before updating Quip.";
 
 /// The service relays this exact refusal, including the risk of forcing a stop.
 pub(crate) const JOB_REFUSAL: &str = "background jobs are running. Wait for them to finish or check /jobs. Using --force can interrupt them.";

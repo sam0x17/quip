@@ -191,6 +191,7 @@ pub(crate) async fn run(
     // longer hashes to its pins under a receipt that still matches, a change
     // that kept the files' identities; either way the download repairs it.
     if platform_weights::ready_model_path(&config, model.id, &destination).is_err() {
+        storage::check_default_download(&config, model, &destination)?;
         let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
         let token = DownloadCancellation::new();
         let operation = async {

@@ -480,6 +480,7 @@ async fn ephemeral_supersede_requires_a_settled_turn() {
                 launch: Arc::default(),
                 _activity: None,
                 first: None,
+                mcp_review: None,
                 caller: crate::perf_trace::daemon::Caller::current(),
             })
             .await
@@ -797,6 +798,7 @@ async fn forced_stop_persists_every_pause_before_signalling_any_executor() {
             &fixture.journal,
             Some(&fixture.supervisor),
             None,
+            false,
         )
         .await;
     assert!(matches!(
@@ -869,6 +871,7 @@ async fn forced_stop_storage_failure_keeps_admission_closed_without_cancelling()
             &fixture.journal,
             Some(&fixture.supervisor),
             None,
+            false,
         )
         .await;
     response.await.unwrap().unwrap();

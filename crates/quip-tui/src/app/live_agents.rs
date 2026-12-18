@@ -354,7 +354,7 @@ impl App {
             self.status = "That agent is no longer active. Use /agents to see its result.".into();
         } else if self.pending || self.switching || self.restoring_inputs {
             self.status = "Waiting for the current command before switching chats.".into();
-        } else if self.send(actions, Action::Attach(id)) {
+        } else if self.send(actions, Action::AttachAgent(id)) {
             self.agent_panel.opened_child = child.then_some(id);
             self.status = "Opening chat…".into();
         }

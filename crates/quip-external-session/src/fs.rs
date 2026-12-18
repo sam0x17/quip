@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The suffix of the temporary file written next to the destination.
 pub const TEMP_SUFFIX: &str = ".quip-tmp";
@@ -42,14 +43,82 @@ pub fn create_new(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<Created> {
     create_new_with(dir, name, bytes, &Hooks::default())
 }
 
+/// An existing directory kept open while a user confirms an export.
+/// A clone retains the same handle, even if its name is later reused.
+#[derive(Clone, Debug)]
+pub struct PinnedDirectory {
+    path: PathBuf,
+    fd: Arc<OwnedFd>,
+}
+
+impl PartialEq for PinnedDirectory {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.fd, &other.fd)
+    }
+}
+
+impl Eq for PinnedDirectory {}
+
+impl PinnedDirectory {
+    /// Pin a canonical path before displaying it to the user.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        let dir = Self {
+            path: path.to_owned(),
+            fd: Arc::new(fd),
+        };
+        dir.check_path()?;
+        Ok(dir)
+    }
+
+    fn check_path(&self) -> io::Result<()> {
+        let held = rustix::fs::fstat(self.fd.as_ref())?;
+        let named = rustix::fs::statat(rustix::fs::CWD, &self.path, AtFlags::SYMLINK_NOFOLLOW);
+        if !named.is_ok_and(|s| (s.st_dev, s.st_ino) == (held.st_dev, held.st_ino))
+            || !self.path.canonicalize().is_ok_and(|p| p == self.path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The export folder changed. Check the folder and try again.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Like [`create_new`], using only the original handle for all writes.
+    /// Check the path both before writing and immediately before publication.
+    pub fn create_new(&self, name: &str, bytes: &[u8]) -> io::Result<Created> {
+        self.create_new_with(name, bytes, &Hooks::default())
+    }
+
+    fn create_new_with(&self, name: &str, bytes: &[u8], hooks: &Hooks) -> io::Result<Created> {
+        validate_name(name)?;
+        self.check_path()?;
+        let verify = || {
+            if let Some(hook) = hooks.before_publish {
+                hook()?;
+            }
+            self.check_path()
+        };
+        let checked = Hooks {
+            before_publish: Some(&verify),
+            ..*hooks
+        };
+        create_new_at(&self.path, &self.fd, name, bytes, &checked)
+    }
+}
+
 /// The temporary name used for `name`.
 pub fn temp_name(name: &str) -> String {
     format!(".{name}{TEMP_SUFFIX}")
 }
 
-/// Test seams: forcing the link fallback, running code after the
-/// destination was found free and before the temporary file is created, and
-/// running code between writing the temporary file and moving it into place.
+/// Recheck a pinned destination before publication. Tests also use these
+/// hooks to force the link fallback or exchange paths at specific steps.
 #[derive(Default)]
 struct Hooks<'a> {
     force_link: bool,
@@ -59,13 +128,23 @@ struct Hooks<'a> {
 
 fn create_new_with(dir: &Path, name: &str, bytes: &[u8], hooks: &Hooks) -> io::Result<Created> {
     validate_name(name)?;
-    let destination = dir.join(name);
     let dirfd = rustix::fs::open(
         dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    if let Some(same_bytes) = existing(&dirfd, name, bytes)? {
+    create_new_at(dir, &dirfd, name, bytes, hooks)
+}
+
+fn create_new_at(
+    dir: &Path,
+    dirfd: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    hooks: &Hooks,
+) -> io::Result<Created> {
+    let destination = dir.join(name);
+    if let Some(same_bytes) = existing(dirfd, name, bytes)? {
         return Ok(Created::AlreadyExists {
             path: destination,
             same_bytes,
@@ -76,7 +155,7 @@ fn create_new_with(dir: &Path, name: &str, bytes: &[u8], hooks: &Hooks) -> io::R
     }
     let temp = temp_name(name);
     let fd = match rustix::fs::openat(
-        &dirfd,
+        dirfd,
         temp.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
@@ -95,22 +174,22 @@ fn create_new_with(dir: &Path, name: &str, bytes: &[u8], hooks: &Hooks) -> io::R
         }
         Err(error) => return Err(error.into()),
     };
-    let outcome = write_and_publish(&dirfd, fd, &temp, name, bytes, hooks);
+    let outcome = write_and_publish(dirfd, fd, &temp, name, bytes, hooks);
     match outcome {
         Ok(Publish::Done) => {
-            rustix::fs::fsync(&dirfd)?;
+            rustix::fs::fsync(dirfd)?;
             Ok(Created::Written { path: destination })
         }
         Ok(Publish::Exists) => {
-            let _ = rustix::fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
-            let same_bytes = existing(&dirfd, name, bytes)?.unwrap_or(false);
+            let _ = rustix::fs::unlinkat(dirfd, temp.as_str(), AtFlags::empty());
+            let same_bytes = existing(dirfd, name, bytes)?.unwrap_or(false);
             Ok(Created::AlreadyExists {
                 path: destination,
                 same_bytes,
             })
         }
         Err(error) => {
-            let _ = rustix::fs::unlinkat(&dirfd, temp.as_str(), AtFlags::empty());
+            let _ = rustix::fs::unlinkat(dirfd, temp.as_str(), AtFlags::empty());
             Err(error)
         }
     }
@@ -241,6 +320,39 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode & !0o600, 0, "mode {mode:o}");
         assert_eq!(entries(dir.path()), vec!["a.jsonl"]);
+    }
+
+    #[test]
+    fn a_pinned_folder_that_moves_during_the_write_loses_only_its_temporary_file() {
+        for force_link in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let folder = root.join("out");
+            let moved = root.join("moved");
+            std::fs::create_dir(&folder).unwrap();
+            let pin = PinnedDirectory::open(&folder).unwrap();
+            let swap = || {
+                assert_eq!(entries(&folder), [temp_name("note.md")]);
+                std::fs::rename(&folder, &moved)?;
+                std::fs::create_dir(&folder)?;
+                std::fs::write(folder.join(temp_name("note.md")), b"other")
+            };
+            let hooks = Hooks {
+                force_link,
+                before_publish: Some(&swap),
+                ..Hooks::default()
+            };
+            let error = pin
+                .create_new_with("note.md", b"private", &hooks)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(entries(&moved).is_empty());
+            assert_eq!(entries(&folder), [temp_name("note.md")]);
+            assert_eq!(
+                std::fs::read(folder.join(temp_name("note.md"))).unwrap(),
+                b"other"
+            );
+        }
     }
 
     #[test]

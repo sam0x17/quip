@@ -23,7 +23,10 @@ use quip_runtime::{
     RuntimePaths,
     engine::{llama_weights, omlx},
     migration::LegacySource,
-    models::{download_space, storage::linux_model_name},
+    models::{
+        download_space,
+        storage::{linux_model_name, linux_tier_name},
+    },
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
 };
 use quip_tui::settings::{
@@ -43,7 +46,7 @@ use std::{
 pub(crate) enum Platform {
     /// Apple Silicon macOS: the 8-bit MLX snapshots oMLX serves.
     MacMlx,
-    /// x86_64 Linux: the Q3_K_M GGUF candidates llama.cpp serves.
+    /// x86_64 Linux: the GGUF candidates llama.cpp serves.
     LinuxGguf,
 }
 
@@ -83,12 +86,24 @@ impl Platform {
         }
     }
 
-    /// The canonical directory of `model`'s files at `location` when they
-    /// match the receipt under `config`, without rereading the weights.
-    pub(crate) fn verified(self, config: &Path, model: &str, location: &Path) -> Option<PathBuf> {
+    /// The canonical directory and, for GGUF, the tier that matched its
+    /// verification receipt. Reading them together keeps the inventory
+    /// consistent if the selected installation changes during a refresh.
+    pub(crate) fn verified(
+        self,
+        config: &Path,
+        model: &str,
+        location: &Path,
+    ) -> Option<(PathBuf, Option<llama_weights::GgufTier>)> {
         match self {
-            Self::MacMlx => omlx::verified_model_path(config, model, location).ok(),
-            Self::LinuxGguf => llama_weights::verified_model_path(config, model, location).ok(),
+            Self::MacMlx => Some((
+                omlx::verified_model_path(config, model, location).ok()?,
+                None,
+            )),
+            Self::LinuxGguf => {
+                let verified = llama_weights::verified_weights(config, model, location).ok()?;
+                Some((verified.directory, Some(verified.tier)))
+            }
         }
     }
 
@@ -115,7 +130,7 @@ impl Platform {
         }
     }
 
-    /// The quantization the platform downloads, where it offers only one.
+    /// The default download tier on platforms that report a quantization.
     fn quantization(self) -> Option<&'static str> {
         match self {
             Self::MacMlx => None,
@@ -183,6 +198,7 @@ pub(crate) struct ModelRecord {
     pub(crate) entry: &'static CatalogEntry,
     pub(crate) name: &'static str,
     pub(crate) size_bytes: u64,
+    quantization: Option<&'static str>,
     /// Where the model is: the verified directory when it is installed,
     /// else where `quip model download` puts it; `None` when the settings
     /// that say so cannot be read.
@@ -309,12 +325,14 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
                 .as_ref()
                 .ok()
                 .and_then(|settings| settings.model_storage.destination(&config, entry.id).ok());
+            let mut installed_tier = None;
             let state = match (&settings, &location) {
                 (Err(reason), _) => ModelState::Unknown(reason.clone()),
                 (Ok(_), None) => ModelState::Unknown("its saved location is invalid".into()),
                 (Ok(settings), Some(path)) => {
-                    if let Some(verified) = platform.verified(&config, entry.id, path) {
-                        location = Some(verified);
+                    if let Some((directory, tier)) = platform.verified(&config, entry.id, path) {
+                        location = Some(directory);
+                        installed_tier = tier;
                         ModelState::Installed
                     } else {
                         let explicit = settings.model_storage.directory.is_some()
@@ -324,10 +342,23 @@ pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
                     }
                 }
             };
+            let (name, size_bytes, quantization) = match installed_tier {
+                Some(tier) => (
+                    linux_tier_name(entry, tier.id),
+                    tier.files.weights_bytes.size + tier.files.projector_bytes.size,
+                    Some(tier.id),
+                ),
+                None => (
+                    platform.model_name(entry),
+                    manifest.total_bytes(),
+                    platform.quantization(),
+                ),
+            };
             Some(ModelRecord {
                 entry,
-                name: platform.model_name(entry),
-                size_bytes: manifest.total_bytes(),
+                name,
+                size_bytes,
+                quantization,
                 location,
                 state,
             })
@@ -569,7 +600,7 @@ impl Inventory {
             free_bytes: space.map(|space| space.free_bytes),
             margin_bytes: space.map_or(0, |space| space.margin_bytes),
             license: Some(model.entry.license.label().to_owned()),
-            quantization: platform.quantization().map(str::to_owned),
+            quantization: model.quantization.map(str::to_owned),
             configured: self.in_use(model.entry.id),
         }
     }

@@ -273,3 +273,31 @@ async fn a_failed_final_write_cannot_resurrect_a_download_after_removal() {
     assert_eq!(records[0], failed);
     assert_eq!(records[1].phase, ModelJobPhase::Installed);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_default_install_is_superseded_by_the_verified_tier_before_removal() {
+    let f = fixture().await;
+    let path = f.destination(MODEL);
+    let mut failed = recorded_job(MODEL, ModelJobPhase::Failed, 1);
+    failed.destination = Some(path.clone());
+    failed.name = storage::model_name(catalog_entry(MODEL).unwrap()).into();
+    write_record(&f.paths, &failed);
+    platform_weights::sparse_tier_fixture(&f.paths.config, MODEL, &path, "Q4_K_M");
+    let verified = platform_weights::verified_weights(&f.paths.config, MODEL, &path).unwrap();
+    let files = verified.tier.files;
+    let service = f.start(FakeDisk::free(0)).await;
+    service
+        .remove(&f.paths, MODEL, Removal::Direct { keep_files: true }, None)
+        .await
+        .unwrap();
+    let after = jobs(&service, None).await.jobs;
+    assert_eq!(after[1], failed);
+    assert_eq!(after[0].phase, ModelJobPhase::Installed);
+    assert!(after[0].name.ends_with("(Q4_K_M)"));
+    assert_eq!(
+        after[0].progress.verified_bytes,
+        files.weights_bytes.size + files.projector_bytes.size
+    );
+    service.shutdown().await;
+}

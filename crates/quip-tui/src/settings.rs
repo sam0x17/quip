@@ -23,6 +23,8 @@ pub struct Draft {
     pub lightpanda: Option<bool>,
     /// The explicit Gent server’s enabled flag or the automatic discovery setting.
     pub gent_enabled: bool,
+    /// Only the enabled flags from global `[extensions.NAME]` tables.
+    pub extensions: std::collections::BTreeMap<String, bool>,
     pub auto_update: bool,
     pub agents: AgentSettings,
     /// Configured slots on the external backend, for the automatic child limits.
@@ -451,21 +453,16 @@ pub struct Snapshot {
     /// The saved preference tables, defaults included, as the snapshot read
     /// them.
     pub preferences: Preferences,
-    /// What the settings say about the backend, MCP servers and extensions,
-    /// which `/settings` shows without editing them.
+    /// The configured backend and MCP servers.
     pub overview: Overview,
 }
 
-/// The parts of the settings that `/settings` shows read-only: switching
-/// backends stays in `quip setup`, and MCP servers and extensions are
-/// changed in the settings file.
+/// Read-only information shown in `/settings`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overview {
     pub backend: Backend,
     /// `[mcp.servers]`, in name order.
     pub mcp_servers: Vec<Configured>,
-    /// `[extensions]`, in name order.
-    pub extensions: Vec<Configured>,
 }
 
 /// The configured inference backend.
@@ -502,7 +499,7 @@ impl BackendMode {
     }
 }
 
-/// One configured MCP server or extension.
+/// One configured MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configured {
     pub name: String,

@@ -2,7 +2,7 @@
 //! hash the small set of reviewed repository code files.
 
 use super::*;
-use crate::models::read_jobs;
+use crate::models::{read_jobs, storage};
 
 /// A storage finding for `quip doctor`.
 #[derive(Debug)]
@@ -54,6 +54,17 @@ fn leftovers(checks: &mut Vec<StoreCheck>, path: &Path, id: &str, partials: bool
     }
 }
 
+/// A default repair must leave a different installation intact, even if
+/// its weights file has disappeared and only its receipt remains.
+fn separate_download(config: &Path, entry: &CatalogEntry, path: &Path) -> Option<String> {
+    let reason = storage::check_default_download(config, entry, path).err()?;
+    Some(format!(
+        "Cannot download here because {reason}. To install {} elsewhere, run quip model download {} --destination DIRECTORY.",
+        storage::model_name(entry),
+        entry.id
+    ))
+}
+
 /// Inspect every curated store, including a receipt whose directory has
 /// disappeared, without adopting anything or changing a download.
 pub fn inspect(paths: &RuntimePaths) -> Vec<StoreCheck> {
@@ -94,15 +105,23 @@ pub fn inspect(paths: &RuntimePaths) -> Vec<StoreCheck> {
                 Ok(_) => checks.push(StoreCheck::Verified(format!(
                     "{id} matches its receipt and remote-code policy."
                 ))),
-                Err(reason) => checks.push(StoreCheck::Failed(format!(
-                    "{id} failed verification: {reason}. Run quip model download {id} to repair it."
-                ))),
+                Err(reason) => {
+                    let advice = separate_download(config, entry, &path)
+                        .unwrap_or_else(|| format!("Run quip model download {id} to repair it."));
+                    checks.push(StoreCheck::Failed(format!(
+                        "{id} failed verification: {reason}. {advice}"
+                    )));
+                }
             },
             Err(reason) => checks.push(StoreCheck::Failed(format!(
                 "Cannot read the verification receipt for {id}: {reason}."
             ))),
             Ok(false) if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) => {
-                if let Ok(size) = bytes(&path, false)
+                if let Some(advice) = separate_download(config, entry, &path) {
+                    checks.push(StoreCheck::Notice(format!(
+                        "{id} has files without a verification receipt. {advice}"
+                    )));
+                } else if let Ok(size) = bytes(&path, false)
                     && size != 0
                 {
                     checks.push(StoreCheck::Notice(format!(

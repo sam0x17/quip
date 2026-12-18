@@ -17,31 +17,22 @@ use std::{ffi::OsString, sync::Arc};
 impl Supervisor {
     /// Handles per-chat MCP requests and returns any other control unchanged.
     pub(super) async fn mcp_control(&mut self, control: Control) -> Option<Control> {
-        let Control {
-            action,
-            reply,
-            ephemeral,
-            first,
-            _activity,
-            caller,
-            launch,
-        } = control;
-        let ClientAction::Mcp(request) = action else {
-            return Some(Control {
-                action,
-                reply,
-                ephemeral,
-                first,
-                _activity,
-                caller,
-                launch,
-            });
+        let ClientAction::Mcp(request) = control.action else {
+            return Some(control);
         };
         let McpSessionRequest { session_id, action } = *request;
         let result = self
-            .mcp_session(session_id, &action, ephemeral, launch)
+            .mcp_session(
+                session_id,
+                &action,
+                control.ephemeral,
+                control.launch,
+                control.mcp_review.as_deref(),
+            )
             .await;
-        let _ = reply.send(result.map(|view| ServerResult::McpSession(Box::new(view))));
+        let _ = control
+            .reply
+            .send(result.map(|view| ServerResult::McpSession(Box::new(view))));
         None
     }
 
@@ -51,12 +42,28 @@ impl Supervisor {
         action: &McpSessionAction,
         ephemeral: Option<Arc<EphemeralChat>>,
         launch: Arc<LaunchResources>,
+        review: Option<&crate::trust::McpReview>,
     ) -> Result<McpSessionView, ProtocolError> {
         let journal = ephemeral
             .as_ref()
             .map_or(&self.journal, |chat| &chat.journal);
         // Unknown and deleted chats get the journal-only daemon's refusals.
         let session = view::chat(journal, session_id, ephemeral.is_some()).await?;
+        let review = review.filter(|review| {
+            session.parent_id.is_none()
+                && review.context.session_id == session.id
+                && review.context.cwd == std::path::Path::new(session.effective_cwd())
+                && review.environment_revision == session.environment_revision()
+        });
+        // A failed or stale project scan must not send the supervisor back
+        // into the same directory for execution preparation. Busy keeps
+        // the terminal's attach-time connect pending for the next poll.
+        if session.parent_id.is_none() && review.is_none() {
+            return Err(super::protocol(
+                ErrorCode::Busy,
+                "Could not check this project's MCP servers. Retry /mcp.",
+            ));
+        }
         // A child's own permissions, which its turns run under: full when
         // it has no agent record.
         let cap = match session.parent_id {
@@ -79,9 +86,13 @@ impl Supervisor {
         let selected = ToolFilter::resolve(&self.coordination.tools(), &chain)
             .may_enable_family(ToolFamily::Mcp);
         let access = self.mcp_access(session, ephemeral, cap, launch, selected);
-        let mut view = self
-            .mcp
-            .control(tool_session, action, &access, self.browsers.as_mut());
+        let mut view = self.mcp.control(
+            tool_session,
+            action,
+            &access,
+            self.browsers.as_mut(),
+            review,
+        );
         // The connection table uses the private lifetime key. Clients
         // match the reply against the chat named in the request.
         view.session_id = session_id;

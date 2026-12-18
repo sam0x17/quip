@@ -51,6 +51,10 @@ impl Entry {
 }
 
 impl Queue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     // Keep a single bound across chats. Taking a command from the
     // displayed branch leaves other chats' pending commands intact.
     fn first_for(&self, branch: &Branch) -> Option<usize> {
@@ -715,7 +719,7 @@ mod tests {
         let enter = key(KeyCode::Enter, KeyModifiers::NONE);
         app.toggle_agents();
         assert!(app.agent_key(enter, &tx));
-        assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+        assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(target)) if target == id));
         app.worker_update(
             attach(child.session.unwrap(), child.branch.unwrap(), None),
             &tx,
@@ -728,7 +732,7 @@ mod tests {
             }) if session_id == id && spec.objective == "separate"));
         app.worker_update(Update::GoalNotice("Accepted".into()), &tx);
         assert!(app.agent_key(enter, &tx));
-        assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == parent.id));
+        assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(target)) if target == parent.id));
         app.worker_update(attach(parent.clone(), branch, parent_run), &tx);
         assert!(matches!(rx.try_recv(), Ok(Action::ToolPatches { .. })));
         app.worker_update(card(parent.id, goal), &tx);

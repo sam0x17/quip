@@ -1,11 +1,11 @@
 ---
 name: conversation-transfer
-description: Import Claude Code or Codex conversations into Quip, and export a Quip chat so that `claude --resume` or `codex resume` can continue it. Use when the user asks to bring in, continue, hand off, move or copy a conversation between Quip, Claude Code and Codex. Quip sizes the result to the destination model's context window.
+description: Import Claude Code or Codex conversations into Quip, and export a Quip chat so that `claude --resume` or `codex resume` can continue it. Use when the user asks to bring in, continue, hand off, move or copy a conversation between Quip, Claude Code and Codex. Also import Antigravity CLI history or prepare a private Markdown file to attach in Antigravity.
 license: MIT
 compatibility: Needs the quip CLI and a running Quip daemon.
 metadata:
   quip-role: builtin
-  quip-skill-version: "1"
+  quip-skill-version: "2"
 ---
 
 # Conversation transfer
@@ -66,6 +66,25 @@ to export.
 Each export creates a new Claude Code session or Codex thread. Nothing existing changes.
 An export of this chat leaves out the step that runs it and ends by saying that the
 chat was exported at this point, so the resumed agent does not export it again.
+
+## Antigravity CLI
+
+Use this path only at the user's request. Explain that even listing or
+previewing starts the official CLI, which can run workspace hooks or copy
+legacy sessions. Obtain explicit approval for the trusted source folder
+before passing `--allow-acp`. Never run the external client yourself.
+
+1. List the approved workspace with `quip session external list --from antigravity --cwd "<SOURCE>" --allow-acp --json`.
+   Show the folder, available titles and update times. Ask for the session.
+2. Preview with `quip session import --from antigravity --session-id <ID> --workspace "<SOURCE>" --cwd "$PWD" --allow-acp --dry-run --json`.
+   Quote actual paths safely. Report the destination, fit and omissions.
+   Only after confirmation change `--dry-run` to `--yes` and give the user
+   the returned Quip resume command.
+3. For export, agree on a private folder and a history budget. From that
+   folder run `quip session export "$QUIP_SESSION_ID" --to antigravity --budget-tokens <BUDGET> --dry-run --json`.
+   After confirmation replace `--dry-run` with `--node <HEAD> --yes` using
+   the preview's head. Tell the user where to review the Markdown file
+   and how to choose it from Antigravity's @ menu. Leave sharing to them.
 
 ## Rules
 

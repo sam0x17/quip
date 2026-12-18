@@ -392,6 +392,9 @@ pub fn scan_directory(
 pub(super) enum ScanMode {
     /// Review or use the selection, including explicit executables.
     Review,
+    /// Only the MCP manager uses this scan. Skip unrelated executables
+    /// when neither manifest defines a server.
+    McpView,
     /// Only automatic definitions visible when the chat was created can
     /// receive approval from a trusted parent folder.
     Baseline,
@@ -418,10 +421,13 @@ pub(super) fn scan_selected(
     };
     let quip = !same_file(&discovery_root.join(".quip"), input.config_dir);
     scanner.mcp(quip);
-    if quip && !launch.no_extensions {
+    // If there are servers, include extensions as usual. Their entries
+    // count towards the same manifest limit that governs admission.
+    let include_extensions = !matches!(mode, ScanMode::McpView) || !scanner.entries.is_empty();
+    if include_extensions && quip && !launch.no_extensions {
         scanner.extensions(launch);
     }
-    if matches!(mode, ScanMode::Review) {
+    if include_extensions && !matches!(mode, ScanMode::Baseline) {
         let mut explicit = BTreeSet::new();
         for path in &launch.paths {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -433,7 +439,9 @@ pub(super) fn scan_selected(
             }
         }
     }
-    scanner.compat_notes();
+    if !matches!(mode, ScanMode::McpView) {
+        scanner.compat_notes();
+    }
     let Scanner {
         mut entries,
         diagnostics,

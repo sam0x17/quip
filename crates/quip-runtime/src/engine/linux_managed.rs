@@ -507,7 +507,8 @@ impl ManagedLlamaPlan {
     /// fingerprint and the GPUs its routers load on, from one reading.
     pub(crate) async fn probe_target(&self) -> Option<(CapacityTarget, LaunchGpus)> {
         let gpus = self.read_gpus().await;
-        let target = self.capacity_target_on(self.tier, &gpus.host, &gpus.facts())?;
+        let tier = self.probe_weights()?.tier;
+        let target = self.capacity_target_on(tier, &gpus.host, &gpus.facts())?;
         Some((target, gpus))
     }
 
@@ -533,9 +534,17 @@ impl ManagedLlamaPlan {
         self.managed.gpu_options()
     }
 
+    /// A probe uses the preflight tier throughout, including its split,
+    /// search and measurement receipt. A replacement needs a new plan.
+    fn probe_weights(&self) -> Option<VerifiedWeights> {
+        self.verified_weights()
+            .ok()
+            .filter(|weights| weights.tier == self.tier)
+    }
+
     /// The weights and projector files a probe load reads.
     pub(crate) fn weight_files(&self) -> Option<[PathBuf; 2]> {
-        let weights = self.verified_weights().ok()?;
+        let weights = self.probe_weights()?;
         let files = weights.tier.files;
         Some([
             weights.directory.join(files.weights),
@@ -1354,6 +1363,14 @@ impl ManagedLlamaPlan {
         let preset = ProbePreset::new(probe).map_err(super::state_error)?;
         let lease = self.lease_store()?;
         let (environment, weights) = self.verified_inputs().map_err(super::state_error)?;
+        // Between probe steps no router holds the previous store lease.
+        // Never attribute a new tier's measurement to the old profile.
+        if weights.tier != self.tier {
+            return Err(super::state_error(
+                "The installed weights tier changed. Restart Quip before probing again.",
+            )
+            .into());
+        }
         let work = probe.next_generation();
         Directory::create(&work).map_err(super::state_error)?;
         let mut config = self.launch_config(
@@ -2657,6 +2674,80 @@ mod tests {
         assert!(!controller.has_process());
         let routes = config.unwrap().engine_routes.unwrap();
         assert!(!routes.is_available());
+    }
+
+    #[tokio::test]
+    async fn a_probe_never_measures_a_replacement_tier_under_an_old_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, _) = two_gpu_plan(root.path(), two_rtx_4090s());
+        linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        let replace = |plan: &ManagedLlamaPlan, tier| {
+            let old = plan.verified_weights().unwrap();
+            std::fs::remove_file(old.directory.join(old.tier.files.weights)).unwrap();
+            std::fs::remove_file(old.directory.join(old.tier.files.projector)).unwrap();
+            llama_weights::sparse_tier_fixture(
+                &paths.config,
+                plan.catalog.id,
+                &old.directory,
+                tier,
+            );
+        };
+        measure(&plan, 184_320);
+        let original = plan.probe_target().await.unwrap().0;
+        let receipt = crate::capacity::receipt_path(&paths.state, &original.profile);
+        let before = std::fs::read(&receipt).unwrap();
+        replace(&plan, "Q4_K_M");
+        assert!(plan.probe_target().await.is_none());
+        assert!(plan.weight_files().is_none());
+
+        // Ordinary launch and its preview both re-read the installed tier.
+        let endpoint = EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").unwrap();
+        let next = plan
+            .next_execution(endpoint, &paths.state, None)
+            .await
+            .unwrap();
+        assert!(next.capacity.measured.is_none());
+        assert_eq!(next.capacity.limit, 262_144);
+        assert_eq!(
+            u64::from(staged_start(&plan, &paths).await),
+            next.capacity.limit
+        );
+
+        // Simulate fresh preflight. Check what the probe would launch
+        // without starting a router, then replace the files between steps.
+        let current = plan.verified_weights().unwrap();
+        plan.tier = current.tier;
+        let (target, gpus) = plan.probe_target().await.unwrap();
+        assert!(target.profile.weights.ends_with(":Q4_K_M"));
+        let probe = plan.begin_probe(&paths, "run-tier-change").await.unwrap();
+        let mut staged = false;
+        let first = plan
+            .start_probe_with(&probe, 131_072, false, gpus.reading.clone(), |config, _| {
+                let files = current.tier.files;
+                assert_eq!(config.weights, current.directory.join(files.weights));
+                assert_eq!(config.projector, current.directory.join(files.projector));
+                assert_eq!(config.layer_layout, files.weights_bytes.layer_layout);
+                assert_eq!(
+                    config.placement,
+                    WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes)
+                );
+                staged = true;
+                async { Err(LlamaError::Invalid("the test starts no router")) }
+            })
+            .await;
+        assert!(first.is_err() && staged);
+        replace(&plan, "Q3_K_M");
+        let second = plan
+            .start_probe_with(&probe, 65_536, false, gpus.reading, |_, _| async {
+                panic!("staged weights for another profile")
+            })
+            .await;
+        assert!(
+            matches!(second, Err(ProbeStartError::Runtime(error)) if error.to_string().contains("weights tier changed"))
+        );
+        probe.finish().unwrap();
+        assert_eq!(std::fs::read(receipt).unwrap(), before);
     }
 
     /// A probe router start that the GPUs or the system memory refused

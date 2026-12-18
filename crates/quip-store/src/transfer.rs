@@ -2,7 +2,7 @@
 //!
 //! A native export is one JSONL envelope: a header, every branch, every node
 //! in its original order, any reviewed version 3 session import provenance (including the
-//! original session bytes), metadata about any Claude Code or Codex import (never
+//! original session bytes), metadata about any external conversation import (never
 //! its source), the attachments those records reference, and a trailing
 //! SHA-256 of all preceding bytes. Runs, tool invocations, goals, agents, mail
 //! cursors, queued input, model preferences, and environment snapshots stay on
@@ -73,6 +73,8 @@ pub struct InspectedSessionExport {
     pub branches: u64,
     pub nodes: u64,
     pub blobs: u64,
+    // An older journal reader cannot decode this source in copied provenance.
+    has_antigravity: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,7 +90,7 @@ enum Record {
     LegacyEntry(LegacyEntryRecord),
     #[serde(rename = "pi_branch")]
     LegacyBranch(LegacyBranchRecord),
-    /// A Claude Code or Codex import: metadata only. The source stays in the
+    /// An external conversation import: metadata only. The source stays in the
     /// journal that imported it.
     ForeignImport(Box<ForeignImportMetadata>),
     /// Introduces the chunk records that carry this attachment's bytes.
@@ -131,7 +133,7 @@ struct Counts {
     legacy_entries: u64,
     #[serde(rename = "pi_branches")]
     legacy_branches: u64,
-    /// Absent unless the chat holds a Claude Code or Codex import, so other
+    /// Absent unless the chat holds an external conversation import, so other
     /// exports keep the format older releases read.
     #[serde(default, skip_serializing_if = "is_zero")]
     foreign_imports: u64,
@@ -894,29 +896,33 @@ impl Graph {
 }
 
 #[derive(Default)]
-struct Inspector(Graph);
+struct Inspector {
+    graph: Graph,
+    has_antigravity: bool,
+}
 
 impl Visitor for Inspector {
     fn header(&mut self, header: &Header) -> Result<()> {
-        self.0.header(header);
+        self.graph.header(header);
         Ok(())
     }
     fn branch(&mut self, branch: BranchRecord) -> Result<()> {
-        self.0.branch(&branch)
+        self.graph.branch(&branch)
     }
     fn node(&mut self, node: NodeRecord) -> Result<()> {
-        self.0.node(&node)
+        self.graph.node(&node)
     }
     fn legacy_revision(&mut self, revision: LegacyImportRevision) -> Result<()> {
-        self.0.legacy_revision(&revision)
+        self.graph.legacy_revision(&revision)
     }
     fn legacy_entry(&mut self, entry: LegacyEntryRecord) -> Result<()> {
-        self.0.legacy_entry(&entry)
+        self.graph.legacy_entry(&entry)
     }
     fn legacy_branch(&mut self, branch: LegacyBranchRecord) -> Result<()> {
-        self.0.legacy_branch(&branch)
+        self.graph.legacy_branch(&branch)
     }
-    fn foreign_import(&mut self, _: ForeignImportMetadata) -> Result<()> {
+    fn foreign_import(&mut self, record: ForeignImportMetadata) -> Result<()> {
+        self.has_antigravity |= record.format == ExternalAgent::Antigravity;
         Ok(())
     }
     fn blob(&mut self, _: &BlobRef, bytes: &mut dyn Read) -> Result<()> {
@@ -931,7 +937,7 @@ impl Visitor for Inspector {
 pub fn inspect_session_export(reader: impl BufRead) -> Result<InspectedSessionExport> {
     let mut inspector = Inspector::default();
     let (header, sha256) = walk(reader, &mut inspector)?;
-    inspector.0.finish()?;
+    inspector.graph.finish()?;
     Ok(InspectedSessionExport {
         sha256,
         format_version: header.format_version,
@@ -943,6 +949,7 @@ pub fn inspect_session_export(reader: impl BufRead) -> Result<InspectedSessionEx
         branches: header.counts.branches,
         nodes: header.counts.nodes,
         blobs: header.counts.blobs,
+        has_antigravity: inspector.has_antigravity,
     })
 }
 

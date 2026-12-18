@@ -13,6 +13,16 @@
   },
   "items": [
     {
+      "line": 12,
+      "timestamp_ms": 1796202012000,
+      "turn": 1,
+      "kind": {
+        "prompt": "Add a lint job.",
+        "images": 0,
+        "confirmation": "ItemCompleted"
+      }
+    },
+    {
       "line": 15,
       "timestamp_ms": 1796202015000,
       "turn": 1,
@@ -68,11 +78,6 @@
       1796202005000,
       "Set up CI.",
       1
-    ],
-    [
-      1796202012000,
-      "Add a lint job.",
-      0
     ]
   ],
   "unmaterialized": [],

@@ -1,5 +1,5 @@
 //! `quip session import`: Quip exports and version 3 sessions, and with `--from`
-//! (or a file that is one) Claude Code sessions and Codex rollouts.
+//! Claude Code sessions, Codex rollouts and Antigravity CLI sessions.
 
 use crate::{
     exit::{CliExit, ExitCode},
@@ -28,6 +28,7 @@ Examples:
   quip session import --from claude --latest --dry-run --json
   quip session import --from claude --session-id ID --yes
   quip session import --from codex --session-id THREAD_ID --use-recorded-cwd --yes
+  quip session import --from antigravity --workspace DIR --session-id ID --allow-acp --dry-run
   quip session import ./export.jsonl
 
 A Claude Code session or Codex thread becomes a new chat. Its history is fitted
@@ -36,6 +37,13 @@ their tool activity or are only listed in a summary, within half the usable
 window unless --fill or --budget-tokens says otherwise. Nothing in it runs, and
 the original file is not changed. Importing the same file again returns the
 same chat.
+
+Use --from antigravity with an explicit --session-id. Preview and import
+start agy acp in --workspace or the current directory. Approve only a
+trusted workspace. Antigravity may run hooks or copy a legacy session
+into its store. --cwd selects the destination, defaulting to the source
+workspace. --allow-acp approves starting the client. --yes separately
+approves creating the Quip chat.
 
 Exit codes for --from: 0 done, 1 error, 2 usage, 3 refused (a limit, or the
 recorded folder does not match the transcript), 6 confirmation needed without a
@@ -52,10 +60,16 @@ pub struct ImportArgs {
     /// otherwise the current directory.
     #[arg(long, conflicts_with = "use_recorded_cwd")]
     pub cwd: Option<PathBuf>,
-    /// Import a Claude Code session or a Codex thread.
+    /// Use agy acp in this trusted folder as the source. Defaults to the current directory.
+    #[arg(long, requires = "from")]
+    pub workspace: Option<PathBuf>,
+    /// Allow Antigravity to start, including for previews. Workspace hooks can run.
+    #[arg(long, requires = "from")]
+    pub allow_acp: bool,
+    /// Import a Claude Code session, a Codex thread or an Antigravity CLI session.
     #[arg(long, value_enum)]
     pub from: Option<ExternalSource>,
-    /// The Claude session id or Codex thread id to import.
+    /// The Claude Code or Antigravity session ID or Codex thread ID.
     #[arg(long, requires = "from", conflicts_with_all = ["path", "latest"])]
     pub session_id: Option<String>,
     /// Import the newest session recorded in this folder.
@@ -161,6 +175,11 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
             }
         },
     };
+    if agent != ExternalAgent::Antigravity && (args.workspace.is_some() || args.allow_acp) {
+        return Err(usage(
+            "--workspace and --allow-acp apply to Antigravity only",
+        ));
+    }
     let source = match (&args.path, &args.session_id, args.latest) {
         (Some(path), None, false) => ForeignSource::Path(path.clone()),
         (None, Some(id), false) => ForeignSource::SessionId(id.clone()),
@@ -193,9 +212,30 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
     };
     let here = std::env::current_dir()?;
     let env = EnvView::from_vars(std::env::vars_os());
-    let upload = tokio::task::spawn_blocking(move || prepare_foreign_import(&env, &options, &here))
+    let upload = if agent == ExternalAgent::Antigravity {
+        let ForeignSource::SessionId(id) = &options.source else {
+            return Err(usage("Antigravity requires --session-id ID"));
+        };
+        let workspace =
+            crate::antigravity::Workspace::open(args.workspace.as_ref().unwrap_or(&here))?;
+        if !crate::external_cli::allow_workspace(&workspace, args.allow_acp).await? {
+            return Ok(());
+        }
+        let bytes = crate::antigravity::load(&workspace, id).await?;
+        tokio::task::spawn_blocking(move || {
+            quip_runtime::interchange_client::prepare_antigravity_import(
+                &options,
+                workspace.path(),
+                bytes,
+            )
+        })
         .await?
-        .map_err(foreign_error)?;
+        .map_err(foreign_error)?
+    } else {
+        tokio::task::spawn_blocking(move || prepare_foreign_import(&env, &options, &here))
+            .await?
+            .map_err(foreign_error)?
+    };
     let mut client = crate::exit::connect(paths).await?;
     if args.dry_run {
         let preview = stage_foreign_import(&mut client, &upload, None)
@@ -231,7 +271,7 @@ async fn import(
         .map_err(foreign_error)?;
     if !args.yes {
         describe(upload, &preview);
-        if !interactive || !confirm(&preview)? {
+        if !interactive || !confirm(&preview).await? {
             let _ = close_foreign_import(client).await;
             return Ok(None);
         }
@@ -244,13 +284,16 @@ async fn import(
     Ok(Some(receipt))
 }
 
-fn confirm(preview: &ForeignImportPreview) -> Result<bool, Box<dyn Error>> {
+async fn confirm(preview: &ForeignImportPreview) -> Result<bool, Box<dyn Error>> {
     let question = match preview.status {
         ReimportStatus::Unchanged { .. } => "Open the existing chat? [y/N] ",
         _ => "Import as a new chat? [y/N] ",
     };
     eprint!("{question}");
     std::io::stderr().flush()?;
+    if preview.agent == ExternalAgent::Antigravity {
+        return crate::antigravity::confirm().await;
+    }
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))

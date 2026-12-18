@@ -21,6 +21,9 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
     if let Ok(packet) = serde_json::from_slice::<super::allocation::Packet>(&input) {
         return super::allocation::serve(paths, packet).await;
     }
+    if let Ok(packet) = serde_json::from_slice::<super::automatic::Packet>(&input) {
+        return super::automatic::serve(paths, packet);
+    }
     let selection: Selection = serde_json::from_slice(&input)?;
     selection.validate()?;
     let socket = paths.socket();
@@ -29,11 +32,12 @@ pub(crate) async fn endpoint(paths: &RuntimePaths) -> Result<()> {
         .await
         .map_err(|error| format!("Check that Quip is running on the remote host. {error}"))?;
     let session = resolve(&mut client, paths, selection).await?;
-    crate::update_cli::on_launch(paths);
+    super::automatic::check(paths);
     let endpoint = Endpoint {
         version: PROTOCOL_VERSION,
         socket,
         session,
+        check_after: None,
     };
     println!("{RECORD}{}", serde_json::to_string(&endpoint)?);
     Ok(())

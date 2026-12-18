@@ -1,4 +1,4 @@
-//! The Claude Code and Codex import ledger, and the transaction that turns a
+//! The external conversation import ledger, and the transaction that turns a
 //! converted transcript into a new chat.
 //!
 //! Callers convert the transcript and write every blob it references (the
@@ -72,7 +72,7 @@ impl ForeignEntryRole {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignSourceIdentity {
     pub format: ExternalAgent,
-    /// The Claude session id or the Codex thread id.
+    /// The source conversation or thread id.
     pub external_session_id: String,
     /// SHA-256 of the source's canonical path, computed by the client.
     pub source_path_sha256: String,
@@ -262,6 +262,25 @@ struct ReceiptResult {
     revision: Revision,
 }
 
+// Import normally creates fresh session and ledger identifiers. Benchmark
+// fixtures need stable IDs, so prepare only the schema part of the import.
+#[cfg(feature = "bench")]
+impl Store {
+    /// Apply the migration for Antigravity histories in a synthetic journal.
+    #[doc(hidden)]
+    pub fn prepare_benchmark_import_ledger(&mut self) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        schema::activate_interchange(
+            &tx,
+            self.path.as_deref(),
+            schema::ANTIGRAVITY_SCHEMA_VERSION,
+        )?;
+        crate::txn::commit(tx, "foreign_import.schema", self.path.as_deref())
+    }
+}
+
 impl Store {
     /// What the ledger knows about a source: the chat holding these exact
     /// bytes from this path, else the newest chat holding any import of the
@@ -323,12 +342,18 @@ impl Store {
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if schema_available(&tx)? {
-                if let Some(outcome) = replay(&tx, request.command_id, &hash)? {
-                    return Ok(outcome);
-                }
+            if schema_available(&tx)?
+                && let Some(outcome) = replay(&tx, request.command_id, &hash)?
+            {
+                return Ok(outcome);
+            }
+            let target = if prepared.identity.format == ExternalAgent::Antigravity {
+                schema::ANTIGRAVITY_SCHEMA_VERSION
             } else {
-                schema::activate_interchange(&tx, self.path.as_deref())?;
+                schema::INTERCHANGE_SCHEMA_VERSION
+            };
+            if schema::version(&tx)? < target {
+                schema::activate_interchange(&tx, self.path.as_deref(), target)?;
                 crate::txn::commit(tx, "foreign_import.schema", self.path.as_deref())?;
             }
         }
@@ -390,7 +415,7 @@ pub(crate) fn schema_available(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::INTERCHANGE_SCHEMA_VERSION)
 }
 
-/// Whether a chat was created by a Claude Code or Codex import.
+/// Whether a chat was created by an external conversation import.
 pub(crate) fn is_foreign_session(c: &Connection, id: SessionId) -> Result<bool> {
     if !schema_available(c)? {
         return Ok(false);
@@ -598,6 +623,7 @@ fn format_name(format: ExternalAgent) -> &'static str {
     match format {
         ExternalAgent::ClaudeCode => "claude_code",
         ExternalAgent::Codex => "codex",
+        ExternalAgent::Antigravity => "antigravity",
     }
 }
 

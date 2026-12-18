@@ -281,13 +281,13 @@ impl Worker {
             }
             agents::Action::Open(child) => {
                 let (child, _) = self.resolve_agent(session.id, &child).await?;
-                self.attach(child.id).await?;
+                self.attach_agent(child.id).await?;
             }
             agents::Action::Parent => {
                 let parent = session
                     .parent_id
                     .ok_or_else(|| TuiError::Message("This chat has no parent.".into()))?;
-                self.attach(parent).await?;
+                self.attach_agent(parent).await?;
             }
             agents::Action::Mail { kind, text } => {
                 let ((child, _), body) = self.resolve_leading(session.id, &text).await?;

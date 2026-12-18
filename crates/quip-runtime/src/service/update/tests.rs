@@ -610,6 +610,35 @@ async fn updated_client_keeps_the_first_regular_launcher_bound_across_publicatio
 }
 
 #[tokio::test]
+async fn only_the_current_registered_terminal_can_release_a_blank_preview() {
+    for platform in [ServicePlatform::Systemd, ServicePlatform::Launchd] {
+        let f = Fixture::with_platform(false, InstallationName::Quip, platform).await;
+        let mut terminal = f.manager.spec.clone();
+        terminal.executable = f.manifest().current.executable;
+        assert!(terminal.registered_client().unwrap());
+        let mut standalone = terminal.clone();
+        standalone.executable = terminal.home.join("quip");
+        fs::copy(&terminal.executable, &standalone.executable).unwrap();
+        assert!(!standalone.registered_client().unwrap());
+        let other = Fixture::with_platform(false, InstallationName::Quip, platform).await;
+        standalone.executable = other.manifest().current.executable;
+        assert!(!standalone.registered_client().unwrap());
+
+        let next = f.pending_update();
+        let mut candidate = terminal.clone();
+        candidate.executable = next.candidate.executable;
+        assert!(!candidate.registered_client().unwrap());
+        f.manager.update().await.unwrap();
+        assert!(!terminal.registered_client().unwrap());
+        assert!(candidate.registered_client().unwrap());
+        assert_eq!(
+            updated_client_for(&terminal).unwrap(),
+            Some(candidate.executable)
+        );
+    }
+}
+
+#[tokio::test]
 async fn updated_client_follows_only_the_registered_local_installation() {
     for platform in [ServicePlatform::Systemd, ServicePlatform::Launchd] {
         let f = Fixture::with_platform(false, InstallationName::Quip, platform).await;

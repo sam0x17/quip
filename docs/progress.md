@@ -4,6 +4,31 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Official Git installs following `main` now check for updates every five
+minutes while a terminal chat is open. The setting is on by default.
+Checks share a timestamp and build lock across terminals. With
+`quip connect` each host checks its own install. A daemon update waits for
+in-memory chats to be saved or closed as well as for turns and background
+jobs to finish. The crates.io release prompt keeps its daily schedule.
+
+The MCP manager shows project servers and identifies overrides before
+the first turn. Project rows are read-only. Use `/trust` to review them.
+In `/settings`, **Extensions** lets you turn global extensions on and
+off. If another editor changed the settings file, Quip asks you to
+review the new settings before saving those switches.
+
+The experimental [Antigravity transfer](interchange.md#antigravity-cli)
+reads a selected CLI history over ACP after workspace consent. Export
+creates a private Markdown file for manual attachment. The test suite
+uses synthetic histories. A live Antigravity account and model access
+remain unverified.
+
+Linux setup still downloads Q3_K_M. The catalog also pins Q4_K_M for
+both variants. Quip checks verified GGUF files against their own tier
+when it lists a model, plans capacity or removes an installation. A
+different set of weights needs a separate directory. The Q4_K_M
+two-GPU estimates still need live validation.
+
 In a new blank local chat, you can type a message and press Enter while
 Quip connects. It sends once the empty chat opens and your settings are
 ready. Editing the draft, pressing Escape, switching chats or receiving a

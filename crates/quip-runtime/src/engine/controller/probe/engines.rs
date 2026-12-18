@@ -15,7 +15,7 @@ use crate::{
         host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
         plan::{
             DeviceFree, InstanceCost, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
-            QuantizationInputs, VramModel, quantization::plan_quantization_with_limits,
+            QuantizationInputs, VramModel, quantization::plan_for_tier,
         },
         probe::{
             EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
@@ -316,7 +316,7 @@ fn gpu_inputs(
         })
         .collect();
     let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
-        plan_quantization_with_limits(
+        plan_for_tier(
             quip_models::catalog::linux_ladder(entry),
             &QuantizationInputs {
                 devices: launched
@@ -337,6 +337,7 @@ fn gpu_inputs(
                 pipeline: PIPELINE_MODE,
             },
             &launched.iter().map(|gpu| gpu.limit_mib).collect::<Vec<_>>(),
+            tier.id,
         )
         .candidates
     });

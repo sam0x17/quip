@@ -96,7 +96,7 @@ pub enum SettingsError {
 pub struct Settings {
     pub schema_version: u32,
     pub revision: u64,
-    /// Check for Quip updates in the background when opening a chat.
+    /// Check for Quip updates in the background while a terminal chat is open.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub auto_update: bool,
     pub execution: ExecutionSettings,

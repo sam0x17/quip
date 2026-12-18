@@ -280,6 +280,9 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
             r#"quip session external list --from claude --cwd "$PWD" --json"#,
             "quip session import --from claude --session-id <ID> --dry-run --json",
             r#"quip session export "$QUIP_SESSION_ID" --to claude --dry-run --json"#,
+            r#"quip session external list --from antigravity --cwd "<SOURCE>" --allow-acp --json"#,
+            r#"quip session import --from antigravity --session-id <ID> --workspace "<SOURCE>" --cwd "$PWD" --allow-acp --dry-run --json"#,
+            r#"quip session export "$QUIP_SESSION_ID" --to antigravity --budget-tokens <BUDGET> --dry-run --json"#,
         ],
         "the test follows the skill's commands; update both together"
     );
@@ -858,6 +861,157 @@ fn conversation_transfer_imports_and_resumes_claude_and_codex_by_id() {
     assert_eq!(std::fs::read_to_string(work.join("x.rs")).unwrap(), "foo");
     drop(daemon);
     expect(&mut fixture.shell(&commands[1].replace("<ID>", SESSION)), 8);
+}
+
+/// No real client or credentials. The child checks the requested methods
+/// and reports only the workspace in which it was launched.
+#[test]
+fn antigravity_requires_workspace_consent_and_exports_a_local_document() {
+    let fixture = Fixture::new();
+    let client = fixture.path("bin").join("agy");
+    let calls = fixture.path("home").join("calls");
+    let work = fixture.path("work");
+    let source = work.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(&client, r#"#!/bin/sh
+set -eu
+test "$*" = "acp --process-per-session"
+test -z "${UNRELATED_API_KEY_FOR_TEST-}" || exit 1
+pwd >> "$HOME/calls"
+IFS= read -r call
+case "$call" in *'"method":"initialize"'*) ;; *) exit 2 ;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}},"loadSession":true}}}'
+IFS= read -r call
+case "$call" in *'"method":"session/list"'*) ;; *) exit 3 ;; esac
+printf '{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"chosen","cwd":"%s","title":"Review"}]}}\n' "$(pwd)"
+IFS= read -r call || exit 0
+case "$call" in *'"method":"session/load"'*'"sessionId":"chosen"'*) ;; *) exit 4 ;; esac
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chosen","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Check the bindings."}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chosen","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"private-thought-marker"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chosen","update":{"sessionUpdate":"tool_call","toolCallId":"first","title":"Check","name":"check","rawInput":{"private":"private-argument-marker"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chosen","update":{"sessionUpdate":"tool_call_update","toolCallId":"first","status":"completed","content":[{"type":"content","content":{"type":"text","text":"recorded-check-output"}}]}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chosen","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"audio","mimeType":"audio/wav","data":"private-audio-marker"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"chosen","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Two bindings were checked."}}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+"#).unwrap();
+    std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let model = FakeModel::start(|_| None);
+    let _daemon = fixture.with_model(&model);
+    let cli = |args: &str, code| {
+        expect(
+            fixture
+                .shell(args)
+                .env("UNRELATED_API_KEY_FOR_TEST", "unrelated"),
+            code,
+        )
+    };
+    let commands = skill_commands(skill_markdown());
+    let list = commands[3].replace("<SOURCE>", "source");
+    let preview_import = commands[4]
+        .replace("<SOURCE>", "source")
+        .replace("<ID>", "chosen");
+    let import = preview_import.replace(" --dry-run", "");
+    assert!(stderr(&cli(&list.replace(" --allow-acp", ""), 6)).contains("--allow-acp"));
+    assert!(stderr(&cli(&import.replace("--allow-acp", "--yes"), 6)).contains("--allow-acp"));
+    cli(&import, 6);
+    assert!(!calls.exists());
+    cli(&preview_import.replace("chosen", "missing"), 7);
+    let listing = json_of(&cli(&list, 0));
+    assert_eq!(listing["cwd"], source.to_str().unwrap());
+    assert_eq!(listing["sessions"][0]["session_id"], "chosen");
+    let preview = json_of(&cli(&preview_import, 0));
+    assert_eq!(preview["source"]["agent"], "antigravity");
+    assert_eq!(preview["cwd"]["path"], work.to_str().unwrap());
+    assert_eq!(json_of(&cli("quip session list", 0))["data"], json!([]));
+    let apply = || json_of(&cli(&format!("{import} --yes"), 0));
+    let imported = apply();
+    assert_eq!(imported["applied"], true);
+    let duplicate = apply();
+    assert_eq!(duplicate["applied"], false);
+    assert_eq!(duplicate["chat_id"], imported["chat_id"]);
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap(),
+        format!("{}\n", source.display()).repeat(5)
+    );
+    std::fs::remove_file(&client).unwrap();
+    resume_in_quip(
+        &fixture,
+        &model,
+        &imported,
+        "Check the bindings.",
+        "Continue with testing.",
+    );
+    let chat = imported["chat_id"].as_str().unwrap();
+    let export = format!("quip session export {chat} --to antigravity --json");
+    cli(&format!("{export} --dry-run"), 2);
+    let preview_export = commands[5]
+        .replace("$QUIP_SESSION_ID", chat)
+        .replace("<BUDGET>", "32000");
+    let plan = json_of(&cli(&preview_export, 0));
+    let export = preview_export.replace(
+        "--dry-run",
+        &format!("--node {}", plan["head"].as_str().unwrap()),
+    );
+    assert_eq!(plan["format"], "markdown");
+    assert_eq!(number(&plan, "/fit/budget_tokens"), 32000);
+    assert!(!work.join(plan["file"].as_str().unwrap()).exists());
+    cli(&export, 6);
+    let saved = json_of(&cli(&format!("{export} --yes"), 0));
+    assert!(saved["resume"].is_null());
+    assert_eq!(saved["written"], true);
+    let path = Path::new(saved["path"].as_str().unwrap());
+    assert_eq!(path.parent(), Some(work.as_path()));
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains("Two bindings were checked."));
+    assert!(text.contains("Continue with testing."));
+    assert!(text.contains("recorded-check-output"));
+    assert!(!text.contains("private-argument-marker"));
+    assert!(!text.contains("private-audio-marker"));
+    assert!(!text.contains("private-thought-marker"));
+}
+
+#[test]
+fn confirming_a_preview_after_the_tool_finishes_keeps_the_same_boundary() {
+    let fixture = Fixture::new();
+    let model = FakeModel::start(|_| {
+        Some(skill_commands(skill_markdown())[5].replace("<BUDGET>", "32000"))
+    });
+    let _daemon = fixture.with_model(&model);
+    let work = fixture.path("work");
+    let created = json_of(&expect(
+        &mut fixture.flagged(&["session", "new", "--cwd", work.to_str().unwrap()]),
+        0,
+    ));
+    let chat = created["data"]["result"]["data"]["id"].as_str().unwrap();
+    let prompt = "Prepare a document for the next chat.";
+    expect(
+        &mut fixture.flagged(&["--print", "--session", chat, prompt]),
+        0,
+    );
+    let outputs = model.tool_outputs();
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    let preview: Value = serde_json::from_str(outputs[0].trim()).unwrap();
+    assert_eq!(preview["in_flight_excluded"], true);
+
+    // The preview's own call and the final reply are now in history.
+    let head = preview["head"].as_str().unwrap();
+    let confirm = skill_commands(skill_markdown())[5]
+        .replace("<BUDGET>", "32000")
+        .replace("--dry-run", &format!("--yes --node {head}"));
+    let saved = json_of(&expect(
+        fixture.shell(&confirm).env("QUIP_SESSION_ID", chat),
+        0,
+    ));
+    assert_eq!(saved["head"], preview["head"]);
+    assert_eq!(saved["in_flight_excluded"], true);
+    let document = std::fs::read_to_string(saved["path"].as_str().unwrap()).unwrap();
+    assert!(document.contains(prompt));
+    assert!(document.contains("Quip prepared this document in response to the last request."));
+    assert!(!document.contains("--to antigravity"));
 }
 
 /// Follow each installed destination skill. The offline readers independently

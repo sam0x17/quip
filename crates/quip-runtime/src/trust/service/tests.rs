@@ -240,6 +240,37 @@ async fn a_tool_call_the_chats_agent_prepared_prevents_the_baseline() {
 }
 
 #[tokio::test]
+async fn stalled_mcp_reviews_leave_turn_scans_available() {
+    let fixture = Fixture::new();
+    let (journal, session) = fixture.chat(|_, _| {});
+    let context = ChatSource::new(session.clone(), None)
+        .context(&fixture.trust.paths)
+        .unwrap();
+    // Block every manager slot, as a filesystem operation can do even
+    // after its caller has timed out. A turn must still start.
+    let reviews = &fixture.trust.mcp_reviews;
+    let permits = reviews
+        .try_acquire_many(reviews.available_permits() as u32)
+        .unwrap();
+    let cancellation = Cancellation::new();
+    assert!(matches!(
+        bounded(fixture.trust.scan_for_turn(&context, &cancellation)).await,
+        TurnScan::Scanned(_)
+    ));
+    let review = || {
+        fixture
+            .trust
+            .review_mcp(&journal, None, session.id, Default::default())
+    };
+    assert!(
+        bounded(review()).await.is_none(),
+        "saturated reviews must time out"
+    );
+    drop(permits);
+    assert!(bounded(review()).await.is_some());
+}
+
+#[tokio::test]
 async fn an_evaluation_waits_for_the_chats_baseline() {
     let fixture = Fixture::new();
     let (durable, open) = held_grants(&fixture);

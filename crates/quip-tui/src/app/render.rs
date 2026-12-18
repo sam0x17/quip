@@ -1171,6 +1171,19 @@ impl App {
         {
             cwd.push_str(&format!(" • {}", session.name));
         }
+        // Reserve room before appending the other controls. Their
+        // status and any attachment transfer still take priority.
+        if let Some(notice) = &self.service_notice {
+            let prefix = if self.anonymous.active() {
+                "[anonymous · RAM only] "
+            } else if self.fresh.id.is_some() {
+                "[unsaved] "
+            } else {
+                ""
+            };
+            let available = width.saturating_sub(prefix.width() + 3 + notice.width());
+            cwd = truncate(&safe_text(&cwd), available, "…");
+        }
         let controls = jobs && !self.dialog_open() && self.search.is_none();
         let chat = self.keymap.text(TuiInputSubmit);
         let can_chat = controls
@@ -2336,6 +2349,25 @@ fn footer_stats(
     };
     let padding = width.saturating_sub(left.width() + right.width());
     Line::styled(format!("{left}{}{right}", " ".repeat(padding)), role("dim"))
+}
+
+#[test]
+fn the_build_notice_survives_a_long_project_directory() {
+    let mut app = super::fresh::tests::blank();
+    app.git_branch = Some("long-branch".repeat(12));
+    app.service_notice = Some("building update".to_owned());
+    for width in [40, 80] {
+        let line = app.footer_with_jobs(width, true)[0].to_string();
+        assert!(line.starts_with("[unsaved] "), "{line}");
+        assert!(line.contains("building update"), "{line}");
+        assert!(line.width() <= usize::from(width));
+    }
+    app.service_notice = None;
+    assert!(
+        !app.footer_with_jobs(80, true)[0]
+            .to_string()
+            .contains("building update")
+    );
 }
 
 #[test]

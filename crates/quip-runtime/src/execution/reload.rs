@@ -96,6 +96,7 @@ async fn restart(
         ephemeral: bound.cloned(),
         _activity: None,
         first: None,
+        mcp_review: None,
         caller: crate::perf_trace::daemon::Caller::current(),
     });
     if let Err(error) = sent {

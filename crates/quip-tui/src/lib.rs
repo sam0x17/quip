@@ -268,6 +268,8 @@ pub struct ClientOptions {
     pub login: Option<SshLogin>,
     pub gpus: Option<Arc<settings::GpuOpen>>,
     pub updated_client: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
+    /// This client was launched from this daemon's registered generation.
+    pub registered_client: bool,
     pub drafts: Option<Drafts>,
 }
 

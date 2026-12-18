@@ -23,7 +23,7 @@ struct ImportRecord {
     imported_at: TimestampMs,
     first_event: EventSequence,
     last_event: EventSequence,
-    /// Claude Code or Codex imports the exporting journal recorded, kept as
+    /// External imports the exporting journal recorded, kept as
     /// provenance. Their sources never travel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     foreign_imports: Vec<ForeignImportMetadata>,
@@ -68,7 +68,17 @@ impl Store {
             if let Some(existing) = imported_session(&tx, sha256)? {
                 return Ok((session(&tx, existing)?, false));
             }
-            schema::activate_session_transfer(&tx, self.path.as_deref())?;
+            // The native copy stores the source format in session_imports
+            // even though it does not create any foreign ledger entries.
+            if request.export.has_antigravity {
+                schema::activate_interchange(
+                    &tx,
+                    self.path.as_deref(),
+                    schema::ANTIGRAVITY_SCHEMA_VERSION,
+                )?;
+            } else {
+                schema::activate_session_transfer(&tx, self.path.as_deref())?;
+            }
             crate::txn::commit(tx, "transfer.import", self.path.as_deref())?;
         }
         let tx = self
@@ -134,8 +144,8 @@ pub(crate) fn is_transferred_session(c: &Connection, id: SessionId) -> Result<bo
     )?)
 }
 
-/// Whether a chat was copied from a Quip export of a read-only Claude Code
-/// or Codex import. Nothing can be added to such a chat before it is
+/// Whether a chat was copied from a Quip export of a read-only external
+/// import. Nothing can be added to such a chat before it is
 /// exported, so all of the copy is that history and stays read-only.
 pub(crate) fn is_read_only_copy(c: &Connection, id: SessionId) -> Result<bool> {
     if schema::version(c)? < schema::SESSION_TRANSFER_SCHEMA_VERSION {
@@ -150,7 +160,7 @@ pub(crate) fn is_read_only_copy(c: &Connection, id: SessionId) -> Result<bool> {
     )?)
 }
 
-/// The Claude Code and Codex import records a copied chat carries, so an
+/// The external import records a copied chat carries, so an
 /// export of the copy carries them on.
 pub(crate) fn copied_foreign_imports(
     c: &Connection,
@@ -570,6 +580,9 @@ impl Visitor for Importer<'_> {
     }
 
     fn foreign_import(&mut self, record: ForeignImportMetadata) -> Result<()> {
+        if record.format == ExternalAgent::Antigravity && !self.request.export.has_antigravity {
+            return Err(invalid("the import source changed after inspection"));
+        }
         self.foreign.push(record);
         Ok(())
     }

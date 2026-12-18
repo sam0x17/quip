@@ -1,5 +1,5 @@
-//! `quip session external …`: Claude Code sessions and Codex threads on this
-//! machine. These commands read the stores directly and need no daemon.
+//! List sessions on this machine using local files or a read-only ACP
+//! client. No Quip daemon is required.
 
 use crate::exit::{CliExit, ExitCode};
 use clap::{Subcommand, ValueEnum};
@@ -17,6 +17,7 @@ use std::{
 const LIST_AFTER_HELP: &str = "\
 Examples:
   quip session external list --from claude
+  quip session external list --from antigravity --cwd ~/project --allow-acp
   quip session external list --from codex --cwd ~/project --json
   quip session external list --from codex --all --include-archived
 
@@ -24,12 +25,17 @@ Reads $CLAUDE_CONFIG_DIR or ~/.claude, and $CODEX_HOME or ~/.codex, without
 the daemon and without opening their settings. Import a listed session with
 quip session import --from claude|codex --session-id ID.
 
+Antigravity uses agy acp in one trusted workspace. The external client
+can run workspace hooks. Use --allow-acp to approve this in a script.
+Load an ID with quip session import --from antigravity --session-id ID
+--workspace DIR --allow-acp --dry-run.
+
 Exit codes: 0 listed, 1 error (for example a --cwd that does not exist), 2
-usage, 7 the store is missing.";
+usage, 6 workspace approval needed, 7 the store is missing.";
 
 #[derive(Subcommand)]
 pub enum ExternalAction {
-    /// List Claude Code sessions or Codex threads, newest first.
+    /// List Claude Code sessions, Codex threads or Antigravity CLI sessions.
     #[command(after_long_help = LIST_AFTER_HELP)]
     List {
         /// Whose sessions to list.
@@ -47,6 +53,9 @@ pub enum ExternalAction {
         /// The most sessions to show.
         #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         limit: u32,
+        /// Allow the Antigravity CLI to connect in this trusted workspace.
+        #[arg(long)]
+        allow_acp: bool,
         /// Print one JSON object.
         #[arg(long)]
         json: bool,
@@ -58,6 +67,7 @@ pub enum ExternalSource {
     #[value(alias = "claude-code")]
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl From<ExternalSource> for ExternalAgent {
@@ -65,6 +75,7 @@ impl From<ExternalSource> for ExternalAgent {
         match source {
             ExternalSource::Claude => Self::ClaudeCode,
             ExternalSource::Codex => Self::Codex,
+            ExternalSource::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -76,10 +87,57 @@ pub async fn run(command: &ExternalAction) -> Result<(), Box<dyn Error>> {
             cwd,
             all,
             include_archived,
+            allow_acp,
             limit,
             json,
         } => {
             let agent = ExternalAgent::from(*from);
+            if agent == ExternalAgent::Antigravity {
+                if *all || *include_archived {
+                    return Err(CliExit::new(
+                        ExitCode::Usage,
+                        "Antigravity can list only the selected workspace.",
+                    )
+                    .into());
+                }
+                let workspace = match cwd {
+                    Some(path) => path.clone(),
+                    None => std::env::current_dir()?,
+                };
+                let selected = crate::antigravity::Workspace::open(&workspace)?;
+                if !allow_workspace(&selected, *allow_acp).await? {
+                    return Ok(());
+                }
+                let sessions = crate::antigravity::list(&selected, *limit).await?;
+                let workspace = selected.path();
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"type":"external_session_list","from":"antigravity","cwd":workspace,"sessions":sessions})
+                    );
+                } else {
+                    println!(
+                        "Antigravity CLI sessions in {}",
+                        one_line_safe(&workspace.to_string_lossy())
+                    );
+                    for row in sessions {
+                        println!(
+                            "{}  {}  {}",
+                            row.session_id,
+                            one_line_safe(row.updated_at.as_deref().unwrap_or("")),
+                            one_line_safe(row.title.as_deref().unwrap_or(""))
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if *allow_acp {
+                return Err(CliExit::new(
+                    ExitCode::Usage,
+                    "--allow-acp applies to Antigravity only",
+                )
+                .into());
+            }
             if *include_archived && agent == ExternalAgent::ClaudeCode {
                 return Err(CliExit::new(
                     ExitCode::Usage,
@@ -122,6 +180,30 @@ pub async fn run(command: &ExternalAction) -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Loading a legacy session may change the CLI's own store even during
+/// a Quip preview. Obtain consent before starting the external process.
+pub(crate) async fn allow_workspace(
+    workspace: &crate::antigravity::Workspace,
+    approved: bool,
+) -> Result<bool, Box<dyn Error>> {
+    use std::io::{IsTerminal, Write};
+    if approved {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Err(CliExit::new(ExitCode::ChoiceNeeded, "Antigravity can run workspace hooks and load legacy sessions into its store. Pass --allow-acp in a trusted workspace, including for a preview.").into());
+    }
+    eprintln!(
+        "Antigravity can run workspace hooks. Loading an older session can import it into Antigravity even during a preview."
+    );
+    eprint!(
+        "Start agy acp in {}? [y/N] ",
+        one_line_safe(&workspace.path().to_string_lossy())
+    );
+    std::io::stderr().flush()?;
+    crate::antigravity::confirm().await
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,6 +224,7 @@ pub fn render_listing(listing: &ExternalSessionListing, now_ms: u64) -> String {
     let noun = match listing.from {
         ExternalAgent::ClaudeCode => "Claude Code sessions",
         ExternalAgent::Codex => "Codex threads",
+        ExternalAgent::Antigravity => "Antigravity CLI sessions",
     };
     let place = match &listing.cwd {
         Some(cwd) => format!("recorded in {}", one_line_safe(&cwd.to_string_lossy())),

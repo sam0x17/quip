@@ -27,7 +27,7 @@ use quip_runtime::{
         },
         plan::{
             DeviceFree, GpuHolding, MINIMUM_CONTEXT, NoTier, OverheadEstimate, PIPELINE_MODE,
-            ProjectorPlacement, QuantizationInputs, plan_quantization,
+            ProjectorPlacement, QuantizationInputs, quantization::plan_for_tier,
         },
     },
     engine::{EngineIntent, read_engine_intent, runs_managed_llama},
@@ -203,6 +203,16 @@ pub(crate) async fn preflight(paths: &RuntimePaths, args: &SetupArgs) -> Result<
         let (config, state) = (paths.config.clone(), paths.state.clone());
         let choice = settings.capacity.gpus.clone();
         let plan = tokio::task::spawn_blocking(move || {
+            let tier = quip_runtime::engine::llama_weights::verified_weights(
+                &config,
+                model.id,
+                &destination,
+            )
+            .ok()
+            .and_then(|verified| {
+                quip_models::catalog::find_tier(linux_ladder(model), verified.tier.id)
+            })
+            .unwrap_or_else(|| linux_setup_tier(model));
             plan_linux_setup(
                 &LinuxSetupHost {
                     facts: &HostFacts::detect(),
@@ -212,6 +222,7 @@ pub(crate) async fn preflight(paths: &RuntimePaths, args: &SetupArgs) -> Result<
                     quip_process: &|pid| runs_managed_llama(&state, pid),
                 },
                 model,
+                tier,
                 &destination,
                 &|tier| linux_disk_space(&config, model, tier, &destination),
             )
@@ -273,7 +284,7 @@ struct LinuxSetupPlan {
 }
 
 /// Check the Linux host for `model`, whose weights go to `directory`. The
-/// quantization plan chooses the tier among those with download pins; a GPU
+/// plan uses the verified tier or the default for a new install. A GPU
 /// that is eligible but too busy to hold one now is a notice, since the
 /// probe waits for it. `disk` then reads the space of that tier's weights,
 /// so the refusal lists every unmet requirement, including disk space, and
@@ -281,6 +292,7 @@ struct LinuxSetupPlan {
 fn plan_linux_setup(
     host: &LinuxSetupHost<'_>,
     model: &'static CatalogEntry,
+    tier: &'static QuantTier,
     directory: &Path,
     disk: &dyn Fn(&'static QuantTier) -> SendResult<DiskSpace>,
 ) -> SendResult<LinuxSetupPlan> {
@@ -288,7 +300,6 @@ fn plan_linux_setup(
     let mut notices = Vec::new();
     let mut lines = Vec::new();
     let ladder = linux_ladder(model);
-    let mut tier = linux_setup_tier(model);
     let candidate = model.linux_candidate;
     let overhead = OverheadEstimate::find(
         candidate.gguf_architecture,
@@ -316,7 +327,7 @@ fn plan_linux_setup(
             .collect::<Option<Vec<_>>>();
         match (devices, overhead) {
             (Some(devices), Some(overhead)) => {
-                let plan = plan_quantization(
+                let plan = plan_for_tier(
                     ladder,
                     &QuantizationInputs {
                         devices,
@@ -325,12 +336,17 @@ fn plan_linux_setup(
                         overhead,
                         pipeline: PIPELINE_MODE,
                     },
+                    &used
+                        .iter()
+                        .map(|gpu| {
+                            host.choice
+                                .limit_mib(&gpu.device.uuid, gpu.device.memory_total_mib)
+                        })
+                        .collect::<Vec<_>>(),
+                    tier.id,
                 );
                 match &plan.chosen {
                     Ok(choice) => {
-                        if let Some(chosen) = ladder.iter().find(|tier| tier.id == choice.tier) {
-                            tier = chosen;
-                        }
                         if let Some(split) = &choice.split {
                             holdings = split.plan.devices.iter().map(GpuHolding::of).collect();
                         }
@@ -560,6 +576,7 @@ fn linux_disk_space(
     let missing = if platform_weights::verified_model_path(config, model.id, destination).is_ok() {
         0
     } else {
+        quip_runtime::models::storage::check_default_download(config, model, destination)?;
         missing_model_bytes(&linux_tier_manifest(model, tier)?, destination)?
     };
     Ok(DiskSpace {
@@ -1105,6 +1122,7 @@ async fn prepare_model(
         }
     }
 
+    quip_runtime::models::storage::check_default_download(config, model, &destination)?;
     let missing = missing_model_bytes(&manifest, &destination)?;
     if missing > 0 {
         if let Some(imported) = imported {
@@ -1474,8 +1492,8 @@ mod preflight_tests {
                  layers 0–19 and the vision projector",
                 "  GPU 1 (GPU-00000002…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; \
                  layers 20–39 and the output layer",
-                "Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M would fit \
-                 757,760 tokens on 2 GPUs but is not available for download in this release",
+                "Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M fits \
+                 757,760 tokens on 2 GPUs. This plan uses Q3_K_M",
             ]
         );
 
@@ -1578,6 +1596,7 @@ mod preflight_tests {
                 quip_process,
             },
             model,
+            linux_setup_tier(model),
             Path::new("/home/u/.quip/models"),
             &|tier| {
                 asked.lock().unwrap().push(tier.id);

@@ -31,7 +31,7 @@ harness = false
 
 [dependencies]
 quip-types.workspace = true
-quip-store.workspace = true
+quip-store = { workspace = true, features = ["bench"] }
 # Image limits, stored image dimensions and the compaction trigger.
 quip-agent.workspace = true
 # The image token profile an external endpoint is charged, and the

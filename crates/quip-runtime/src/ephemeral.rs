@@ -15,10 +15,25 @@ use std::{
         Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, mpsc};
 
 type Reply<T> = Result<T, ProtocolError>;
+
+const PREVIEW_LEASE: Duration = Duration::from_secs(10);
+
+/// The client can withdraw while the journal check is in flight. Only
+/// Checking can become Ready, and only one check holds the promotion lock.
+/// A write on any connection makes this lifetime permanently ineligible.
+#[derive(Default)]
+enum Preview {
+    #[default]
+    Held,
+    Checking,
+    Ready(Instant),
+    Used,
+}
 
 pub(crate) struct EphemeralChat {
     pub id: SessionId,
@@ -34,6 +49,8 @@ pub(crate) struct EphemeralChat {
     /// and gone with the chat.
     pub trust_grant: crate::trust::GrantCell,
     creation: CommandId,
+    created_through: EventSequence,
+    preview: std::sync::Mutex<Preview>,
     /// Serialize first sends before the project scan. Bound mutations
     /// share access until their result, so the snapshot stays current.
     pub(crate) promotion: Arc<tokio::sync::RwLock<()>>,
@@ -63,8 +80,84 @@ impl EphemeralChat {
             .unwrap_or_default()
     }
 
+    pub(crate) fn touch(&self) {
+        *self.preview.lock().expect("preview permission") = Preview::Used;
+    }
+
+    fn blocks_update(&self, now: Instant) -> bool {
+        !self.promoted()
+            && (self.is_anonymous()
+                || self.active()
+                || !self
+                    .preview
+                    .try_lock()
+                    .is_ok_and(|state| matches!(*state, Preview::Ready(until) if now < until)))
+    }
+
+    pub(crate) async fn preview_update(
+        &self,
+        id: SessionId,
+        creation: CommandId,
+        allow: bool,
+    ) -> Reply<ServerResult> {
+        let stale = || {
+            protocol(
+                ErrorCode::Conflict,
+                "This is not an untouched local preview.",
+            )
+        };
+        if self.id != id || self.creation != creation || self.is_anonymous() || self.promoted() {
+            return Err(stale());
+        }
+        if !allow {
+            let mut state = self.preview.lock().expect("preview permission");
+            if !matches!(*state, Preview::Used) {
+                *state = Preview::Held;
+            }
+            return Ok(ServerResult::PreviewUpdate);
+        }
+
+        // Never queue behind a first send or bound mutation. The short
+        // admission permit covers validation, not the resulting lease.
+        let _idle = self.promotion.try_write().map_err(|_| stale())?;
+        let until = Instant::now() + PREVIEW_LEASE;
+        {
+            let mut state = self.preview.lock().expect("preview permission");
+            if self.promoted() || self.active() || matches!(*state, Preview::Used) {
+                return Err(stale());
+            }
+            *state = Preview::Checking;
+        }
+        let created_through = self.created_through;
+        let empty = self
+            .journal
+            .call(move |store| {
+                let session = store.get_session(id)?;
+                let branch = store.get_branch(session.active_branch)?;
+                Ok(session.root_id == id
+                    && session.parent_id.is_none()
+                    && session.metadata_revision == 0
+                    && !session.archived
+                    && branch.session_id == id
+                    && branch.head.is_none()
+                    && branch.context_revision == 0
+                    && store.last_event_sequence()? == created_through
+                    && store.list_runs(None, None, 1)?.is_empty()
+                    && !store.has_running_jobs()?)
+            })
+            .await
+            .map_err(store_error)?;
+        let mut state = self.preview.lock().expect("preview permission");
+        if !empty || !matches!(*state, Preview::Checking) || Instant::now() >= until {
+            return Err(stale());
+        }
+        *state = Preview::Ready(until);
+        Ok(ServerResult::PreviewUpdate)
+    }
+
     pub fn set_active(&self, active: bool) {
         if active {
+            self.touch();
             self.active.fetch_add(1, Ordering::AcqRel);
         } else {
             self.active.fetch_sub(1, Ordering::AcqRel);
@@ -105,6 +198,8 @@ impl EphemeralChat {
             active: AtomicUsize::new(0),
             cancelled_shells: Default::default(),
             creation: CommandId::new(),
+            created_through: 0,
+            preview: Default::default(),
             promotion: Default::default(),
             promoted: Default::default(),
             disconnect: None,
@@ -150,6 +245,20 @@ enum Opening {
 pub(crate) struct EphemeralChats(Arc<Mutex<HashMap<SessionId, Weak<EphemeralChat>>>>);
 
 impl EphemeralChats {
+    /// A service update cannot hand an in-memory journal to a new
+    /// daemon. Admission is closed before this check and a concurrent
+    /// open holds an admission permit. Never wait on an opening chat
+    /// from the lifecycle loop.
+    pub(crate) fn blocks_update(&self) -> bool {
+        let Ok(chats) = self.0.try_lock() else {
+            return true;
+        };
+        chats
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|chat| chat.blocks_update(Instant::now()))
+    }
+
     pub async fn open(
         &self,
         request: CommandRequest,
@@ -330,6 +439,8 @@ impl EphemeralChats {
             active: AtomicUsize::new(0),
             cancelled_shells: Default::default(),
             creation,
+            created_through: outcome.last_event,
+            preview: Default::default(),
             promotion: Default::default(),
             promoted: Default::default(),
             disconnect: anonymous.then(Cancellation::new),
@@ -410,5 +521,24 @@ impl EphemeralChats {
             }
         }
         Ok(ServerResult::Sessions(rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_permission_expires_and_work_cannot_restore_it() {
+        let chat = EphemeralChat::detached(SessionId::new(), vec![]);
+        let now = Instant::now();
+        assert!(chat.blocks_update(now));
+        *chat.preview.lock().unwrap() = Preview::Ready(now + PREVIEW_LEASE);
+        assert!(!chat.blocks_update(now));
+        assert!(chat.blocks_update(now + PREVIEW_LEASE));
+        chat.set_active(true);
+        assert!(chat.blocks_update(now));
+        chat.set_active(false);
+        assert!(chat.blocks_update(now));
     }
 }

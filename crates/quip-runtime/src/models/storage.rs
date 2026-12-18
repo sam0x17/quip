@@ -8,7 +8,7 @@
 use crate::settings::{Settings, SettingsError, SettingsStore};
 use quip_models::{
     catalog::{CatalogEntry, MODEL_CATALOG, ModelVariant},
-    download::DownloadError,
+    download::{ArtifactManifest, DownloadError},
 };
 use std::{
     fs::{self, DirBuilder, File},
@@ -42,6 +42,10 @@ pub enum StorageError {
     Io(#[from] io::Error),
     #[error("model destination overlaps the location for {0}")]
     Overlap(&'static str),
+    #[error(
+        "this directory belongs to another GGUF tier or model. Use a separate directory for the default download"
+    )]
+    DifferentWeights,
     #[error("the download location changed or is unavailable")]
     Changed,
 }
@@ -57,10 +61,87 @@ pub fn model_name(entry: &CatalogEntry) -> &'static str {
 
 /// The name of `entry`'s Q3_K_M GGUF files, which Linux downloads.
 pub fn linux_model_name(entry: &CatalogEntry) -> &'static str {
-    match entry.variant {
-        ModelVariant::Abliterated => "Qwen4 35B A3B Uncensored (Q3_K_M)",
-        ModelVariant::Standard => "Qwen4 35B A3B Standard (Q3_K_M)",
+    linux_tier_name(entry, quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION)
+}
+
+/// The name for a verified catalog tier in the picker and service history.
+pub fn linux_tier_name(entry: &CatalogEntry, quantization: &str) -> &'static str {
+    match (entry.variant, quantization) {
+        (ModelVariant::Abliterated, "Q4_K_M") => "Qwen4 35B A3B Uncensored (Q4_K_M)",
+        (ModelVariant::Standard, "Q4_K_M") => "Qwen4 35B A3B Standard (Q4_K_M)",
+        (ModelVariant::Abliterated, "Q3_K_M") => "Qwen4 35B A3B Uncensored (Q3_K_M)",
+        (ModelVariant::Standard, "Q3_K_M") => "Qwen4 35B A3B Standard (Q3_K_M)",
+        _ => entry.name,
     }
+}
+
+/// A verified installation and the exact files named by its receipt.
+pub(crate) struct Installation {
+    pub location: PathBuf,
+    pub manifest: ArtifactManifest,
+    pub name: String,
+}
+
+pub(super) fn installation(
+    config: &Path,
+    entry: &CatalogEntry,
+    path: &Path,
+) -> Option<Installation> {
+    #[cfg(target_os = "linux")]
+    {
+        use quip_models::catalog::{find_tier, linux_ladder, linux_tier_manifest};
+        let verified = platform_weights::verified_weights(config, entry.id, path).ok()?;
+        let tier = find_tier(linux_ladder(entry), verified.tier.id)?;
+        Some(Installation {
+            location: verified.directory,
+            manifest: linux_tier_manifest(entry, tier).ok()?,
+            name: linux_tier_name(entry, tier.id).into(),
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(Installation {
+            location: platform_weights::verified_model_path(config, entry.id, path).ok()?,
+            manifest: platform_manifest(entry).ok()?,
+            name: entry.name.into(),
+        })
+    }
+}
+
+/// Call before downloading the setup tier. A different candidate, even
+/// incomplete or with a stale receipt, must never invite a second set of
+/// weights into the same directory. Verified installs skip the download.
+pub fn check_default_download(
+    config: &Path,
+    model: &CatalogEntry,
+    destination: &Path,
+) -> Result<(), StorageError> {
+    if cfg!(target_os = "linux") {
+        use quip_models::catalog::{linux_ladder, linux_model_files};
+        let default = linux_model_files(model);
+        for files in MODEL_CATALOG
+            .iter()
+            .flat_map(linux_ladder)
+            .filter_map(|tier| tier.linux_files())
+        {
+            for name in [files.weights, files.projector] {
+                if name == default.weights || name == default.projector {
+                    continue;
+                }
+                match fs::symlink_metadata(destination.join(name)) {
+                    Ok(_) => return Err(StorageError::DifferentWeights),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if let Some(records) = crate::settings::filesystem::Directory::open(config)?
+            && crate::engine::weight_removal::registered_alternate(&records, model.id, destination)?
+        {
+            return Err(StorageError::DifferentWeights);
+        }
+    }
+    Ok(())
 }
 
 /// The directory `model` downloads into, and the settings it was chosen
@@ -119,7 +200,10 @@ pub(super) fn resolve_destination(
 
         let selected = match platform_weights::verified_model_path(config, model.id, &selected) {
             Ok(verified) => verified,
-            Err(_) => prepare_destination(&selected)?,
+            Err(_) => {
+                check_default_download(config, model, &selected)?;
+                prepare_destination(&selected)?
+            }
         };
         if expected.is_some_and(|expected| selected != expected) {
             return Err(StorageError::Changed);

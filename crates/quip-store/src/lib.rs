@@ -338,7 +338,7 @@ impl Store {
     /// Summarize a session without walking each branch or reloading any blobs.
     pub fn session_card(&self, id: SessionId) -> Result<SessionCard> {
         let snapshot = self.connection.unchecked_transaction()?;
-        self.session_summary(&snapshot, id)
+        self.session_summary(&snapshot, id, None)
     }
 
     /// Read a saved chat's summary, goal record and mail in one snapshot.
@@ -351,12 +351,19 @@ impl Store {
         now: TimestampMs,
     ) -> Result<(SessionCard, Option<GoalRecord>)> {
         let snapshot = self.connection.unchecked_transaction()?;
-        let mut card = self.session_summary(&snapshot, id)?;
-        let goal = match self.active_goal(id)? {
-            Some(record) => Some(record),
-            None => self.latest_historical_goal(id)?,
+        let presence = activity::picker_presence(&snapshot, id)?;
+        let mut card = self.session_summary(&snapshot, id, presence.as_ref())?;
+        let goal = if presence.as_ref().is_some_and(|p| !p.goal) {
+            None
+        } else {
+            match self.active_goal(id)? {
+                Some(record) => Some(record),
+                None => self.latest_historical_goal(id)?,
+            }
         };
-        card.mail = self.mail_badges_in_snapshot(&snapshot, id, view, now, true)?;
+        if presence.is_none_or(|p| p.mail) {
+            card.mail = self.mail_badges_in_snapshot(&snapshot, id, view, now, true)?;
+        }
         Ok((card, goal))
     }
 
@@ -364,10 +371,18 @@ impl Store {
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         id: SessionId,
+        presence: Option<&activity::PickerPresence>,
     ) -> Result<SessionCard> {
         let active_run = self.active_run(id)?;
         let (message_count, saved_shell) = self.card_counts.read(snapshot, id)?;
-        let shell = if user_shell::running_in_session(snapshot, id)? {
+        let (running_shell, background) = match presence {
+            Some(p) => (p.running_shell, p.background),
+            None => (
+                user_shell::running_in_session(snapshot, id)?,
+                activity::background(snapshot, id)?,
+            ),
+        };
+        let shell = if running_shell {
             Some(SessionShellActivity::Running)
         } else {
             saved_shell.then_some(SessionShellActivity::Finished)
@@ -407,9 +422,13 @@ impl Store {
             first_prompt,
             message_count,
             shell,
-            background: activity::background(snapshot, id)?,
+            background,
             goal: None,
-            agent: self.agent_card(id)?,
+            agent: if presence.is_none_or(|p| p.agent) {
+                self.agent_card(id)?
+            } else {
+                None
+            },
             mail: None,
         })
     }

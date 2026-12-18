@@ -263,10 +263,13 @@ fn compacted_records_with_a_message_cut_history() {
         .iter()
         .map(|prompt| (prompt.text.as_str(), prompt.tool_calls))
         .collect();
-    assert_eq!(compacted, [("Set up CI.", 1), ("Add a lint job.", 0)]);
+    assert_eq!(compacted, [("Set up CI.", 1)]);
     assert_eq!(
         prompts(&rollout),
-        [("Thanks.", Confirmation::ItemCompleted)]
+        [
+            ("Add a lint job.", Confirmation::ItemCompleted),
+            ("Thanks.", Confirmation::ItemCompleted)
+        ]
     );
 }
 
@@ -374,6 +377,104 @@ fn prompt_turn(text: &str, filler: usize) -> String {
         ),
     ]
     .join("\n")
+}
+
+#[test]
+fn a_split_request_is_materialized_or_indexed_once_with_its_whole_tail() {
+    let request = "first\n".repeat(120);
+    let prompt = line(
+        "response_item",
+        json!({"type": "message", "role": "user", "content": request}),
+    );
+    let call = |id: &str| {
+        line(
+            "response_item",
+            json!({"type": "function_call", "call_id": id, "name": "read"}),
+        )
+    };
+    let input = [
+        line("event_msg", json!({"type": "task_started"})),
+        prompt.clone(),
+        line(
+            "event_msg",
+            json!({"type": "user_message", "message": request}),
+        ),
+        call("before"),
+        line("compacted", json!({"message": "First checkpoint."})),
+        line("compacted", json!({"message": "Latest checkpoint."})),
+        call("after"),
+        line("event_msg", json!({"type": "task_complete"})),
+        prompt_turn("second", 10),
+    ]
+    .join("\n");
+    let full = read(input.as_bytes(), &ReadOptions::default()).unwrap();
+    assert_eq!(full.prior.as_ref().unwrap().text, "Latest checkpoint.");
+    assert!(full.compacted.is_empty());
+    assert_eq!(
+        prompts(&full)[0],
+        (request.as_str(), Confirmation::UserMessage)
+    );
+    assert_eq!(full.items[0].turn, Some(0));
+    assert_eq!(full.items[0].line.number, 2);
+    assert_eq!(full.items[0].line.sha256, sha256_hex(prompt.as_bytes()));
+    assert_eq!(full.items[1].line.number, 7);
+
+    // The request itself pushes the older turn past either limit.
+    for window in [
+        WindowLimits {
+            max_entries: 3,
+            max_bytes: u64::MAX,
+        },
+        WindowLimits {
+            max_entries: 100,
+            max_bytes: 800,
+        },
+    ] {
+        let options = ReadOptions {
+            window,
+            ..ReadOptions::default()
+        };
+        let short = read(input.as_bytes(), &options).unwrap();
+        assert!(short.compacted.is_empty());
+        assert_eq!(short.unmaterialized.len(), 1);
+        assert_eq!(short.unmaterialized[0].tool_calls, 2);
+        assert_eq!(prompts(&short), [("second", Confirmation::Mismatch)]);
+        assert_eq!(short.items.len(), 2);
+    }
+}
+
+#[test]
+fn a_compaction_requires_visible_work_in_the_same_task_to_carry_a_prompt() {
+    let start = line(
+        "event_msg",
+        json!({"type": "task_started", "turn_id": "same"}),
+    );
+    let cut = line("compacted", json!({"message": "Checkpoint."}));
+    let old = prompt_turn("old", 1);
+    let response = prompt_turn("new", 1);
+    let reply = response.lines().last().unwrap();
+    let encrypted = line("response_item", json!({"type": "reasoning", "summary": []}));
+    let context = line("turn_context", json!({"model": "test"}));
+    let aborted = line("event_msg", json!({"type": "turn_aborted"}));
+    let rollback = line(
+        "event_msg",
+        json!({"type": "thread_rolled_back", "num_turns": 1}),
+    );
+    let mail = line("inter_agent_communication", json!({"content": "new task"}));
+    for input in [
+        format!("{old}\n{cut}\n{reply}"),
+        format!("{start}\n{old}\n{cut}\n{start}\n{reply}"),
+        format!("{start}\n{old}\n{cut}\n{context}\n{encrypted}\n{aborted}"),
+        format!("{start}\n{old}\n{cut}\n{mail}\n{reply}"),
+        format!("{start}\n{old}\n{mail}\n{cut}\n{reply}"),
+        format!("{start}\n{old}\n{cut}\n{response}"),
+        format!("{start}\n{old}\n{cut}\n{response}\n{rollback}"),
+    ] {
+        let rollout = read(input.as_bytes(), &ReadOptions::default()).unwrap();
+        assert_eq!(rollout.compacted.len(), 1);
+        assert_eq!(rollout.compacted[0].text, "old");
+        assert!(prompts(&rollout).iter().all(|(text, _)| *text != "old"));
+    }
 }
 
 #[test]

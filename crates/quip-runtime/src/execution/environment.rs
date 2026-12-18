@@ -253,6 +253,7 @@ impl Supervisor {
         {
             Ok(found) => {
                 for (session, code) in found.unreadable {
+                    self.arm_binding_recheck();
                     eprintln!(
                         "quip: the goal of chat {session} could not be read to check its directory and snapshot ({code:?})"
                     );
@@ -281,6 +282,7 @@ impl Supervisor {
                         "quip: chat {session_id} could not be read to check its directory and snapshot ({:?})",
                         error.code()
                     );
+                    self.arm_binding_recheck();
                     continue;
                 }
             };

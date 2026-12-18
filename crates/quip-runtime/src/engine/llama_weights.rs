@@ -5,7 +5,8 @@ use crate::capacity::gguf::{GgufLayout, HeaderLimits, LLAMA_CPP_PLACEMENT};
 use quip_models::{
     catalog::{
         CatalogEntry, LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes,
-        LinuxModelFiles, catalog_entry, linux_download_manifest, linux_model_files,
+        LinuxModelFiles, QuantTier, catalog_entry, linux_ladder, linux_model_files,
+        linux_setup_tier, linux_tier_manifest,
     },
     download::{Artifact, ArtifactManifest, DownloadCancellation, DownloadProgress},
 };
@@ -29,7 +30,7 @@ pub fn verify_model_for_setup(
     cancellation: &DownloadCancellation,
     progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, LlamaWeightsError> {
-    let (pin, manifest, files) = model_manifest(model)?;
+    let (pin, manifest, files) = model_manifest(model, weights)?;
     verified_model::verify_model_for_setup(
         config,
         weights,
@@ -49,7 +50,7 @@ pub fn check_verified_layout(
     model: &str,
     weights: &Path,
 ) -> Result<PathBuf, LlamaWeightsError> {
-    let (pin, manifest, files) = model_manifest(model)?;
+    let (pin, manifest, files) = model_manifest(model, weights)?;
     verified_model::check_verified_contents(config, weights, pin, &manifest, &|artifact, file| {
         check_layout(&files, artifact, file)
     })
@@ -238,7 +239,7 @@ pub fn verified_weights(
     model: &str,
     weights: &Path,
 ) -> Result<VerifiedWeights, LlamaWeightsError> {
-    let (pin, manifest, files) = model_manifest(model)?;
+    let (pin, manifest, files) = model_manifest(model, weights)?;
     let directory = verified_model::verified_model_path(config, weights, pin, &manifest)?;
     // The receipt records the pin's quantization, and only a receipt equal
     // to the pin verifies. Each downloadable tier has its own pin.
@@ -260,25 +261,53 @@ pub fn verified_weights(
     })
 }
 
-/// The pin, its download manifest and the files the manifest pins.
+/// Select a manifest by its distinct weights filename. This is only a
+/// hint. The normal verifier still checks the entire directory against
+/// this exact pin, including the projector and any unexpected entries.
 fn model_manifest(
     model: &str,
+    weights: &Path,
 ) -> Result<(ModelPin, ArtifactManifest, LinuxModelFiles), LlamaWeightsError> {
     let entry =
         catalog_entry(model).ok_or(LlamaWeightsError::Invalid("unknown pinned GGUF model"))?;
-    let manifest = linux_download_manifest(entry)
+    let mut found = None;
+    for tier in linux_ladder(entry)
+        .iter()
+        .filter(|tier| tier.downloadable())
+    {
+        let Some(files) = tier.linux_files() else {
+            continue;
+        };
+        if weights.join(files.weights).try_exists()? && found.replace(tier).is_some() {
+            return Err(LlamaWeightsError::Invalid(
+                "the model directory contains more than one GGUF weights tier",
+            ));
+        }
+    }
+    // For an empty directory keep the ordinary setup diagnostics.
+    tier_manifest(entry, found.unwrap_or_else(|| linux_setup_tier(entry)))
+}
+
+fn tier_manifest(
+    entry: &CatalogEntry,
+    tier: &QuantTier,
+) -> Result<(ModelPin, ArtifactManifest, LinuxModelFiles), LlamaWeightsError> {
+    let manifest = linux_tier_manifest(entry, tier)
         .map_err(|_| LlamaWeightsError::Invalid("the pinned GGUF model manifest is invalid"))?;
+    let files = tier.linux_files().ok_or(LlamaWeightsError::Invalid(
+        "the GGUF tier needs both weights and a projector",
+    ))?;
     let artifact = entry.linux_candidate.model_artifact;
     let pin = ModelPin {
         model: entry.id,
         repository: artifact.repository,
         revision: artifact.revision,
         format: ModelFormat::Gguf {
-            weights_quantization: LINUX_WEIGHTS_QUANTIZATION,
+            weights_quantization: tier.id,
             projector_quantization: LINUX_PROJECTOR_QUANTIZATION,
         },
     };
-    Ok((pin, manifest, linux_model_files(entry)))
+    Ok((pin, manifest, files))
 }
 
 /// Stand sparse files of the pinned sizes in for `model`'s GGUF weights in
@@ -287,8 +316,20 @@ fn model_manifest(
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
+    sparse_tier_fixture(config, model, weights, LINUX_WEIGHTS_QUANTIZATION);
+}
+
+/// Like [`sparse_verified_fixture`] for an explicitly named pinned tier.
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub fn sparse_tier_fixture(config: &Path, model: &str, weights: &Path, quantization: &str) {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let (pin, manifest, _) = model_manifest(model).unwrap();
+    let entry = catalog_entry(model).unwrap();
+    let tier = linux_ladder(entry)
+        .iter()
+        .find(|tier| tier.id == quantization)
+        .unwrap();
+    let (pin, manifest, _) = tier_manifest(entry, tier).unwrap();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -432,6 +473,35 @@ mod tests {
             &DownloadCancellation::new(),
             |_| {},
         )
+    }
+
+    #[test]
+    fn verified_gguf_files_require_one_exact_tier_and_its_own_receipt() {
+        for entry in quip_models::catalog::MODEL_CATALOG {
+            let root = tempfile::tempdir().unwrap();
+            let (config, weights) = directories(root.path());
+            sparse_tier_fixture(&config, entry.id, &weights, "Q4_K_M");
+            let verified = verified_weights(&config, entry.id, &weights).unwrap();
+            assert_eq!(verified.tier.id, "Q4_K_M");
+            assert!(verified.tier.files.weights.ends_with("-Q4_K_M.gguf"));
+            assert_eq!(
+                verified.tier.files.weights_bytes.gpu_resident,
+                22_676_516_352
+            );
+            // Sparse files cannot pass a real header check even with the test receipt.
+            assert!(check_verified_layout(&config, entry.id, &weights).is_err());
+            let setup = linux_model_files(entry);
+            let q3 = weights.join(setup.weights);
+            File::create(&q3)
+                .unwrap()
+                .set_len(setup.weights_bytes.size)
+                .unwrap();
+            assert!(
+                matches!(verified_weights(&config, entry.id, &weights), Err(LlamaWeightsError::Invalid(message)) if message.contains("more than one"))
+            );
+            fs::remove_file(weights.join(verified.tier.files.weights)).unwrap();
+            assert!(verified_weights(&config, entry.id, &weights).is_err());
+        }
     }
 
     #[test]

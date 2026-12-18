@@ -454,9 +454,9 @@ impl Transfer {
                                 .map_err(import_error)?;
                             Ok((legacy_preview(&prepared, sha256), None))
                         }
-                        SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
-                            Err(foreign_action())
-                        }
+                        SessionImportFormat::ClaudeCode
+                        | SessionImportFormat::Codex
+                        | SessionImportFormat::Antigravity => Err(foreign_action()),
                     }
                 })
                 .await?;
@@ -469,7 +469,9 @@ impl Transfer {
                         SessionImportFormat::LegacyV3 => Ok(store
                             .latest_legacy_import(&format!("{FILE_PREFIX}{sha256}"))?
                             .map(|revision| revision.session_id)),
-                        SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => Ok(None),
+                        SessionImportFormat::ClaudeCode
+                        | SessionImportFormat::Codex
+                        | SessionImportFormat::Antigravity => Ok(None),
                     })
                     .await
                     .map_err(store_error)?;
@@ -515,7 +517,9 @@ impl Transfer {
                         )
                         .await?
                     }
-                    SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
+                    SessionImportFormat::ClaudeCode
+                    | SessionImportFormat::Codex
+                    | SessionImportFormat::Antigravity => {
                         return Err(foreign_action());
                     }
                 };
@@ -544,6 +548,7 @@ impl Transfer {
                     format: match converted.preview.agent {
                         ExternalAgent::ClaudeCode => SessionImportFormat::ClaudeCode,
                         ExternalAgent::Codex => SessionImportFormat::Codex,
+                        ExternalAgent::Antigravity => SessionImportFormat::Antigravity,
                     },
                     sha256: bundle_sha256.clone(),
                     name: converted.preview.title.clone().unwrap_or_default(),
@@ -884,7 +889,9 @@ pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::
                 .session_id;
             (session, header)
         }
-        SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
+        SessionImportFormat::ClaudeCode
+        | SessionImportFormat::Codex
+        | SessionImportFormat::Antigravity => {
             return Err(file_error(
                 input,
                 "a Claude Code or Codex upload bundle cannot be rendered; import the session with `quip session import --from` first",

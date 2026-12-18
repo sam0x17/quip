@@ -55,6 +55,7 @@ pub const MAX_BUNDLE_BYTES: u64 =
 pub enum BundleAgent {
     ClaudeCode,
     Codex,
+    Antigravity,
 }
 
 /// How a file's bytes are stored in the bundle.
@@ -363,13 +364,15 @@ fn check_contents(
             "the transcript's file name or path digest is invalid",
         ));
     }
-    if agent == BundleAgent::ClaudeCode && transcript.encoding == Encoding::Zstd {
+    if agent != BundleAgent::Codex && transcript.encoding == Encoding::Zstd {
         return Err(BundleError::Invalid(
             "only a Codex transcript may be compressed",
         ));
     }
-    if agent == BundleAgent::Codex && sidecars > 0 {
-        return Err(BundleError::Invalid("a Codex bundle has no sidecars"));
+    if agent != BundleAgent::ClaudeCode && sidecars > 0 {
+        return Err(BundleError::Invalid(
+            "only a Claude Code bundle can have sidecars",
+        ));
     }
     if sidecars > MAX_SIDECARS {
         return Err(BundleError::TooLarge {

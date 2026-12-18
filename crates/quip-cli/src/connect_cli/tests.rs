@@ -107,12 +107,21 @@ fn connect_forwards_only_valid_unix_socket_names_and_accepts_a_banner() {
         version: PROTOCOL_VERSION,
         socket: "/remote dir/daemon.sock".into(),
         session: Some(SessionId::new()),
+        check_after: None,
     };
     let reply = format!(
         "login banner\n{RECORD}{}\n",
         serde_json::to_string(&endpoint).unwrap()
     );
     let decoded = parse_endpoint(reply.as_bytes()).unwrap();
+    assert_eq!(decoded.session, endpoint.session);
+    assert!(decoded.check_after.is_none());
+    let advertised = format!(
+        "login banner\nQUIP_UPDATE_CHECK_1 37000\n{RECORD}{}\n",
+        serde_json::to_string(&endpoint).unwrap()
+    );
+    let decoded = parse_endpoint(advertised.as_bytes()).unwrap();
+    assert_eq!(decoded.check_after, Some(Duration::from_secs(37)));
     assert_eq!(decoded.session, endpoint.session);
     let options = parse(&["server"]);
     let command = options

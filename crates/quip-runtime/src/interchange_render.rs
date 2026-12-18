@@ -55,6 +55,16 @@ fn validate(request: &ExternalExportRequest) -> Reply<()> {
     }
     let optional = |value: &Option<String>, max| value.as_deref().is_none_or(|v| label_ok(v, max));
     let target_ok = match &request.target {
+        ExternalTarget::Antigravity { .. } => {
+            request.capacity.counter == TokenCounter::QuipConservative
+                && request.capacity.source == CapacitySource::User
+                && (MIN_USABLE_TOKENS..=MAX_BUDGET_TOKENS).contains(&request.capacity.limit_tokens)
+                && request.capacity.overhead_tokens == 0
+                && request.capacity.first_turn_tokens == 0
+                && request.capacity.item_cap.is_none()
+                && request.capacity.image_tier.is_none()
+                && request.policy.budget_tokens == Some(request.capacity.limit_tokens)
+        }
         ExternalTarget::ClaudeCode {
             model,
             version,
@@ -123,6 +133,16 @@ fn write(
         .map_err(|_| invalid("the export's creation time is out of range"))?;
     let key = request.command_id.0.as_bytes();
     match (&request.target, &rendered.document) {
+        (ExternalTarget::Antigravity { .. }, ExportDocument::Markdown(text)) => {
+            // The artifact has a local transfer ID. No native session
+            // exists until the user starts one in the destination.
+            Ok(Written {
+                bytes: text.as_bytes().to_vec(),
+                external_session_id: request.command_id.to_string(),
+                file_name: format!("quip-{}.md", request.command_id),
+                date_dirs: None,
+            })
+        }
         (
             ExternalTarget::ClaudeCode {
                 cwd,
@@ -305,7 +325,10 @@ pub(crate) async fn export(
             Some(run) => store.get_branch(run.branch_id).map_err(store_error)?.head == Some(head),
             None => false,
         };
-        let in_flight = running_here && drop_in_flight_step(&mut nodes);
+        // A preview made by the chat's own tool pins the head before
+        // that tool returns. Confirmation must keep the same boundary
+        // even after the live branch has moved past it.
+        let in_flight = (running_here || request.node.is_some()) && drop_in_flight_step(&mut nodes);
         let known = secrets(&foreign, session.environment)?;
         // An unnamed chat goes by its first request, as its picker row does.
         let first_prompt = if blank_name(&session.name) {
@@ -320,7 +343,7 @@ pub(crate) async fn export(
         let agent = request.target.agent();
         let model = match &request.target {
             ExternalTarget::ClaudeCode { model, .. } => model.as_deref().map(strip_model_prefix),
-            ExternalTarget::Codex { .. } => None,
+            ExternalTarget::Codex { .. } | ExternalTarget::Antigravity { .. } => None,
         };
         let rendered = render_export(&ExportRequest {
             agent,
@@ -339,6 +362,7 @@ pub(crate) async fn export(
         .map_err(|error| match error {
             ExportError::Budget(error) => budget_error(error, &request),
             ExportError::Empty => invalid("The chat has no conversation to export."),
+            ExportError::MarkdownTooLarge => invalid(error.to_string()),
         })?;
         // The same redacted single line the note names the chat by.
         let title = Some(claude_title(name, &known));
@@ -539,6 +563,33 @@ mod tests {
             notices(&crowded, ExternalAgent::Codex, &codex, true, false)[0],
             "The step that was running when the chat was read is not included."
         );
+    }
+
+    #[test]
+    fn antigravity_requires_a_matching_explicit_document_budget() {
+        let mut export = request(ExternalTarget::Antigravity {
+            cwd: "/work/demo".into(),
+        });
+        export.capacity = TargetCapacity {
+            limit_tokens: 32_000,
+            overhead_tokens: 0,
+            first_turn_tokens: 0,
+            item_cap: None,
+            counter: TokenCounter::QuipConservative,
+            image_tier: None,
+            source: CapacitySource::User,
+        };
+        assert!(validate(&export).is_err());
+        export.policy.budget_tokens = Some(export.capacity.limit_tokens);
+        assert!(validate(&export).is_ok());
+        export.capacity.overhead_tokens = 1;
+        assert!(validate(&export).is_err());
+        export.capacity.overhead_tokens = 0;
+        export.capacity.limit_tokens += 1;
+        assert!(validate(&export).is_err());
+        export.capacity.limit_tokens = MAX_BUDGET_TOKENS + 1;
+        export.policy.budget_tokens = Some(export.capacity.limit_tokens);
+        assert!(validate(&export).is_err());
     }
 
     #[test]

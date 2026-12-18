@@ -238,7 +238,7 @@ the Git updater's launch hook:
 
 ```
 run_chat (interactive TUI launch only)
- └─ update_cli::on_launch(&paths)                      (Git source updates, queued updates)
+ └─ update_cli::automatic::watch(&paths)               (Git source updates, queued updates)
  └─ release_update::before_chat(&paths)                (cannot fail)
      1. gate: opt-outs, bound state, install kind, setting  (small local reads)
      2. cache = Store::load(release-update/check.json)
@@ -442,14 +442,15 @@ was not restarted.`
 
 ### Changes to `update_cli`
 
-- `on_launch` starts the hourly background `quip update --automatic --wait`
+- `automatic::watch` checks at launch and every five minutes while a
+  terminal chat is open. It starts `quip update --automatic --wait`
   only for an install that may follow the official main branch
   (`source_update::follows_main`, which reads the tracker of the `PATH`
   entry the Git updater would use and never hashes the launcher), or when an
   update is already queued. An install it cannot read is checked, as before.
   A crates.io install no longer starts it.
 - `run` takes the crates.io branch only without `--automatic` and
-  `--from-binary`, and only when no update is queued, so the hourly process
+  `--from-binary`, and only when no update is queued, so the background process
   never builds a crates.io release.
 - `manager` and `busy` are shared with the crates.io updater.
   `verify_destination`, `publish` and the queue are unchanged.
@@ -546,7 +547,7 @@ path and `--from-binary` are unchanged.
 | `crates/quip-cli/src/release_update/index.rs` | Index parsing, `select`, the `rustc` probe, and the HTTP request to an `Endpoint` |
 | `crates/quip-cli/src/release_update/cache.rs` | `Cache` (freshness, offer, recording answers) and `Store` (the directory, locked merge-writes, refresh and install locks, build directories) |
 | `crates/quip-cli/src/release_update/install.rs` | `Request::prepare` (lock, other terminal, confirmation) shared by both drivers, the service owner check, the two-pass install, the service hand-over, re-execution, and the interactive and `quip update` drivers |
-| `crates/quip-cli/src/update_cli.rs` | `on_launch` checks Git installs only; `may_install_release` routes `run` to the crates.io branch; `manager` and `busy` shared |
+| `crates/quip-cli/src/update_cli.rs` | `automatic::watch` checks Git installs only; `may_install_release` routes `run` to the crates.io branch; `manager` and `busy` shared |
 | `crates/quip-cli/src/main.rs` | `mod cargo_install; mod release_update;`, the hidden `--updated-from` argument, and one call in `run_chat` |
 | `crates/quip-cli/Cargo.toml` | `reqwest` 0.12.28 (`rustls-tls`) and `semver` 1.0.28, both already in `Cargo.lock`; `termios` for the test pseudo-terminal |
 | `crates/quip-tui/src/update_prompt.rs` | `Offer`, `Choice`, `ask`, `pause`, and the pure `lines` and `key` they use. The TUI's dependency tree is unchanged |
@@ -652,9 +653,9 @@ The design review's findings, in its order:
    the manager is built from the candidate; a unit test renames and removes
    the launcher first. The update queue is not used, so no binary reads a
    record another version wrote.
-3. **The hourly `--automatic` process would build crates.io releases
-   (medium).** Applied: `run` excludes `--automatic`, and `on_launch` starts
-   the hourly check only for a possible Git install or a queued update.
+3. **The background `--automatic` process would build crates.io releases
+   (medium).** Applied: `run` excludes `--automatic`, and `automatic::watch` starts
+   the periodic check only for a possible Git install or a queued update.
 4. **`quip restart` advice during skew (medium).** Resolved by removing the
    drain-length skew; the remaining window is step 7.
 5. **Writing into an unbound state directory (medium).** Applied: everything
@@ -669,7 +670,7 @@ The design review's findings, in its order:
 8. **No cross-process coordination (medium).** Applied: refresh lock with the
    attempt recorded first, install lock, and the "already installed" case.
 9. **The Git install's exposure (medium).** Applied: `before_chat` returns
-   `()` and catches panics through a task join, and runs after `on_launch`;
+   `()` and catches panics through a task join, and runs after `automatic::watch`;
    `verify_destination` is unchanged; `QUIP_NO_UPDATE_CHECK` does not touch
    the Git updater.
 10. **Unresolved launchers (low).** Applied: canonicalized executable,

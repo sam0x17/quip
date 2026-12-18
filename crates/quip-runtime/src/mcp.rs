@@ -26,6 +26,7 @@
 //! applying the saved enabled flag clears it.
 
 mod gent;
+mod project_view;
 mod registration;
 pub(crate) mod view;
 
@@ -186,6 +187,23 @@ struct ProjectServer {
 struct Scanned {
     context: TrustContext,
     scan: Arc<ProjectScan>,
+}
+
+impl Scanned {
+    /// A credential or environment refresh can change an endpoint while
+    /// leaving the project's files unchanged.
+    fn matches(&self, key: &ProjectKey, endpoint: &McpEndpoint) -> bool {
+        self.scan.discovery_root.to_str() == Some(key.root.as_str())
+            && self
+                .scan
+                .entry(&key.id)
+                .and_then(|entry| entry.resolved())
+                .is_some_and(|resolved| {
+                    resolved.entry_digest == key.entry_digest
+                        && matches!(&resolved.launch,
+                            ProjectLaunch::Mcp(live) if same_endpoint(live, endpoint))
+                })
+    }
 }
 
 /// The project MCP servers `evaluation` of `scanned` admits, by name.
@@ -890,6 +908,7 @@ impl McpServers {
         action: &McpSessionAction,
         access: &Access,
         browsers: Option<&mut Browsers>,
+        review: Option<&crate::trust::McpReview>,
     ) -> McpSessionView {
         let mut notices = Vec::new();
         // The servers in force, which turns use: while `[mcp]` cannot be
@@ -898,13 +917,15 @@ impl McpServers {
             notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
         }
         let mut servers = load_servers(&self.settings, &self.gent).unwrap_or_default();
-        if matches!(
-            access,
-            Access::Full {
-                ephemeral: true,
-                ..
-            }
-        ) {
+        if review.is_some_and(|review| review.context.ephemeral.is_some())
+            || matches!(
+                access,
+                Access::Full {
+                    ephemeral: true,
+                    ..
+                }
+            )
+        {
             servers.remove("gent");
         }
         // Only a daemon started without Lightpanda reads the executable
@@ -918,7 +939,7 @@ impl McpServers {
             _ => None,
         };
         let child = matches!(access, Access::Full { child: true, .. });
-        let (restriction, unavailable) = match access {
+        let (restriction, mut unavailable) = match access {
             Access::Restricted(reason) => (Some(reason.clone()), Some(reason.as_str())),
             Access::Full {
                 selected: false, ..
@@ -926,22 +947,37 @@ impl McpServers {
                 None,
                 Some("MCP servers are disabled by this chat's tool selection."),
             ),
-            Access::Full {
-                selected: true,
-                environment,
-                ephemeral,
-                child,
-            } => {
-                // A child acts only on the servers it has its own
-                // connection to.
-                let usable = usable(&servers, *child);
-                (
-                    None,
-                    self.act(session, action, &usable, environment, *ephemeral)
-                        .err(),
-                )
+            Access::Full { .. } if !child && self.trust.is_some() && review.is_none() => {
+                let reason = "Could not check this project's MCP servers. Reopen /mcp to retry.";
+                notices.push(reason.into());
+                (None, Some(reason))
             }
+            Access::Full { .. } => (None, None),
         };
+        // Filter the control targets before starting any connections, even
+        // on attach before the first turn. A view never authorizes a launch
+        // from the project or replaces the scan a running turn uses.
+        let projects = self.project_rows(
+            session,
+            review,
+            action,
+            unavailable,
+            &mut servers,
+            &mut notices,
+        );
+        if let Access::Full {
+            environment,
+            ephemeral,
+            ..
+        } = access
+            && unavailable.is_none()
+            && !project_view::read_only(action, &projects)
+        {
+            let usable = usable(&servers, child);
+            unavailable = self
+                .act(session, action, &usable, environment, *ephemeral)
+                .err();
+        }
         let chat = self.chats().get(&session).cloned();
         let mut rows: Vec<_> = servers
             .iter()
@@ -954,6 +990,8 @@ impl McpServers {
                 self.row(chat.as_deref(), name, settings, unavailable)
             })
             .collect();
+        rows.extend(projects);
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
         match browsers {
             // A child's view leaves Lightpanda as unavailable, as before
             // children could list servers.
@@ -1014,7 +1052,7 @@ impl McpServers {
                 if *keepalive && let Some(chat) = existing {
                     self.keepalive(&chat, servers, environment, ephemeral);
                 }
-                if *connect {
+                if *connect && servers.values().any(McpServerSettings::enabled) {
                     let chat = self.insert(session)?;
                     for (name, settings) in servers {
                         if settings.enabled() && chat.may_connect(name, settings) {
@@ -1096,10 +1134,15 @@ impl McpServers {
         let mut changed = Vec::new();
         {
             let mut health = chat.health();
-            for status in health.values_mut() {
-                status.observed = now;
+            for (name, status) in health.iter_mut() {
+                if servers.contains_key(name) {
+                    status.observed = now;
+                }
             }
             for (name, slot) in slots {
+                if !servers.contains_key(&name) {
+                    continue;
+                }
                 // A busy slot is in use already.
                 let Ok(mut open) = slot.open.try_lock() else {
                     continue;
@@ -2064,18 +2107,8 @@ impl TurnTools {
         let Some(scanned) = chat.scanned() else {
             return false;
         };
-        let scanned_now = scanned
-            .scan
-            .entry(&key.id)
-            .and_then(|entry| entry.resolved())
-            .is_some_and(|resolved| {
-                resolved.entry_digest == key.entry_digest
-                    && matches!(&resolved.launch,
-                        ProjectLaunch::Mcp(live) if same_endpoint(live, endpoint))
-            });
         self.allowed()
-            && scanned_now
-            && scanned.scan.discovery_root.to_str() == Some(key.root.as_str())
+            && scanned.matches(key, endpoint)
             && trust.admits(&scanned.context, &scanned.scan, &key.id, &key.entry_digest)
     }
 

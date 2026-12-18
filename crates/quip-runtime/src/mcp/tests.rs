@@ -585,7 +585,7 @@ impl Fixture {
 
     fn control(&mut self, session: SessionId, action: McpSessionAction) -> McpSessionView {
         let access = self.access(false);
-        self.servers.control(session, &action, &access, None)
+        self.servers.control(session, &action, &access, None, None)
     }
 
     /// Polls the view until no row is connecting.
@@ -994,6 +994,7 @@ async fn restricted_chats_connect_nothing_and_ephemeral_failures_keep_no_text() 
         &CONNECT,
         &Access::Restricted(view::RESTRICTED.into()),
         None,
+        None,
     );
     assert_eq!(view.restriction.as_deref(), Some(view::RESTRICTED));
     assert_eq!(
@@ -1005,7 +1006,9 @@ async fn restricted_chats_connect_nothing_and_ephemeral_failures_keep_no_text() 
     assert!(!fixture.servers.has_chats());
 
     let access = fixture.access(true);
-    fixture.servers.control(session, &CONNECT, &access, None);
+    fixture
+        .servers
+        .control(session, &CONNECT, &access, None, None);
     let view = fixture.settled(session).await;
     assert_eq!(
         row(&view, "notes").state,
@@ -1013,6 +1016,26 @@ async fn restricted_chats_connect_nothing_and_ephemeral_failures_keep_no_text() 
             error: "ephemeral tool request failed".into()
         }
     );
+    fixture.servers.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_project_review_cannot_start_a_global_server() {
+    let mut fixture = Fixture::new(&[("notes", NOTES)]);
+    fixture.ready();
+    let paths = RuntimePaths::new(fixture.marker("state"), fixture.marker("config")).unwrap();
+    fixture.servers.trust = Some(Arc::new(ProjectTrust::new(&paths)));
+    let session = SessionId::new();
+    for action in [CONNECT, reconnect("notes", None), sync("notes")] {
+        let view = fixture.control(session, action);
+        assert!(matches!(
+            row(&view, "notes").state,
+            McpConnectionState::Unavailable { .. }
+        ));
+        assert!(view.notices.iter().any(|text| text.contains("retry")));
+    }
+    assert!(!fixture.servers.has_chats());
+    assert!(fixture.pids().is_empty());
     fixture.servers.shutdown().await.unwrap();
 }
 
@@ -1468,7 +1491,7 @@ async fn automatic_gent_respects_private_chats_restrictions_and_explicit_setting
     assert!(
         fixture
             .servers
-            .control(session, &CONNECT, &private, None)
+            .control(session, &CONNECT, &private, None, None)
             .servers
             .is_empty()
     );
@@ -1478,7 +1501,7 @@ async fn automatic_gent_respects_private_chats_restrictions_and_explicit_setting
     let restricted = Access::Restricted(view::RESTRICTED.into());
     let view = fixture
         .servers
-        .control(session, &CONNECT, &restricted, None);
+        .control(session, &CONNECT, &restricted, None, None);
     assert!(matches!(
         row(&view, "gent").state,
         McpConnectionState::Unavailable { .. }

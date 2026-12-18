@@ -7,7 +7,7 @@ pub use doctor::{StoreCheck, inspect};
 
 use super::{
     Entry, JOB_SCHEMA_VERSION, JobRecord, ModelService, blocking, lock,
-    storage::{existing_location, platform_manifest, platform_weights},
+    storage::{Installation, existing_location, platform_weights},
 };
 use crate::{
     RuntimePaths,
@@ -173,6 +173,18 @@ impl Owned {
     }
 }
 
+fn installation(config: &Path, entry: &CatalogEntry, path: &Path) -> RemovalResult<Installation> {
+    super::storage::installation(config, entry, path).ok_or_else(|| {
+        ProtocolError::new(
+            ErrorCode::NotFound,
+            format!(
+                "{} has no verified installation. Run quip model list.",
+                entry.id
+            ),
+        )
+    })
+}
+
 /// The retired receipt cannot record partial exclusions. For overlapping
 /// stores, offer to keep the entire manifest and commit a keep receipt.
 /// Also protect a newly shared store when resuming a previous removal.
@@ -181,6 +193,7 @@ fn shared_files(
     storage: &ModelStorage,
     model: &CatalogEntry,
     weights: &Directory,
+    manifest: &ArtifactManifest,
 ) -> io::Result<BTreeSet<String>> {
     let own = weights.descriptor().metadata()?;
     for entry in MODEL_CATALOG.iter().filter(|entry| entry.id != model.id) {
@@ -195,8 +208,7 @@ fn shared_files(
             Err(error) => return Err(error),
         };
         if alias || path.starts_with(weights.path()) || weights.path().starts_with(&path) {
-            return Ok(platform_manifest(model)
-                .map_err(io::Error::other)?
+            return Ok(manifest
                 .artifacts()
                 .iter()
                 .map(|file| file.path().to_owned())
@@ -393,9 +405,14 @@ fn recover_removal(
     })?;
     let _exclusive = weight_removal::exclusive(&owned.weights, None)?;
     let trash = owned.trash(id)?;
-    let manifest = platform_manifest(entry).map_err(io::Error::other)?;
-    let shared = shared_files(&paths.config, storage, entry, &owned.weights)?;
-    plan.finish(records, &owned.weights, &trash, &manifest, &shared)?;
+    let shared = shared_files(
+        &paths.config,
+        storage,
+        entry,
+        &owned.weights,
+        plan.manifest(),
+    )?;
+    plan.finish(records, &owned.weights, &trash, &shared)?;
     if !reinstalled {
         let _ = owned.metadata.remove(MARKER, || Ok(()));
     }
@@ -597,13 +614,9 @@ impl ModelService {
         let paths = paths.clone();
         let service = self.clone();
         let reply = blocking(move || {
-            apply(
-                &paths,
-                entry,
-                action,
-                local.as_ref(),
-                |location, manifest| service.record_verified_install(entry.id, location, manifest),
-            )
+            apply(&paths, entry, action, local.as_ref(), |installed| {
+                service.record_verified_install(entry.id, installed)
+            })
         })
         .await
         .ok_or_else(|| storage_error("the operation was interrupted"))??;
@@ -619,12 +632,9 @@ impl ModelService {
     /// withdrawing that proof, record the verified installation separately
     /// so the failed attempt and its request IDs remain intact. Even if the
     /// withdrawal fails, the verification was real.
-    fn record_verified_install(
-        &self,
-        model: &str,
-        location: &Path,
-        manifest: &ArtifactManifest,
-    ) -> io::Result<()> {
+    fn record_verified_install(&self, model: &str, installed: &Installation) -> io::Result<()> {
+        let location = installed.location.as_path();
+        let manifest = &installed.manifest;
         let _saving = lock(&self.0.saving);
         let (failed, created_at, checkpoint) = {
             let state = self.state();
@@ -667,7 +677,7 @@ impl ModelService {
             job: ModelJob {
                 id: ModelJobId::new(),
                 model: model.into(),
-                name: failed.job.name,
+                name: installed.name.clone(),
                 phase: ModelJobPhase::Installed,
                 message: format!(
                     "Quip verified the installation of {model} before removal. Job {} no longer needs attention.",
@@ -707,7 +717,7 @@ fn apply(
     entry: &CatalogEntry,
     action: Removal,
     local: Option<&ActiveStore>,
-    record_install: impl FnOnce(&Path, &ArtifactManifest) -> io::Result<()>,
+    record_install: impl FnOnce(&Installation) -> io::Result<()>,
 ) -> RemovalResult<ModelReply> {
     let id = entry.id;
     let config = &paths.config;
@@ -745,29 +755,25 @@ fn apply(
         }
     }
     let lease = local.and_then(|active| active.lease.as_ref());
-    let location = platform_weights::verified_model_path(config, id, &path).map_err(|_| {
-        ProtocolError::new(
-            ErrorCode::NotFound,
-            format!("{id} has no verified installation. Run quip model list."),
-        )
-    })?;
+    let installed = installation(config, entry, &path)?;
+    let location = installed.location.as_path();
+    let manifest = &installed.manifest;
     let records = Directory::open(config)
         .map_err(storage_error)?
         .ok_or_else(|| storage_error("missing model receipts"))?;
     let owned = Owned::open(config, storage, id).filter(|owned| owned.weights.path() == location);
-    let manifest = platform_manifest(entry).map_err(storage_error)?;
     // Recompute under the download and activation locks, before touching
     // prior removals, the receipt, the capacity record or the active route.
     let keep = matches!(action, Removal::Direct { keep_files: true });
     let shared = if !keep && let Some(owned) = &owned {
-        shared_files(config, storage, entry, &owned.weights).map_err(storage_error)?
+        shared_files(config, storage, entry, &owned.weights, manifest).map_err(storage_error)?
     } else {
         BTreeSet::new()
     };
     if !matches!(action, Removal::Direct { .. }) {
         let receipt =
-            weight_removal::receipt_digest(&records, id, &location).map_err(storage_error)?;
-        let plan = preview(id, &location, receipt, &manifest, owned.is_some(), &shared)?;
+            weight_removal::receipt_digest(&records, id, location).map_err(storage_error)?;
+        let plan = preview(id, location, receipt, manifest, owned.is_some(), &shared)?;
         if action == Removal::Preview {
             return Ok(ModelReply::RemovalPreview(Box::new(plan)));
         }
@@ -779,12 +785,12 @@ fn apply(
         }
     }
     // Reinstalling before the daemon starts can leave an old keep record.
-    finish_keep(paths, &records, id, &location).map_err(storage_error)?;
+    finish_keep(paths, &records, id, location).map_err(storage_error)?;
     let (removed_bytes, detail) = if !keep
         && shared.is_empty()
         && let Some(owned) = &owned
     {
-        let _transfer = lock_destination(&location).map_err(|error| match error {
+        let _transfer = lock_destination(location).map_err(|error| match error {
             quip_models::download::DownloadError::Busy => {
                 busy("Another transfer is using the model directory. Try again when it finishes.")
             }
@@ -799,7 +805,9 @@ fn apply(
                 storage_error(error)
             }
         })?;
-        if shared_files(config, storage, entry, &owned.weights).map_err(storage_error)? != shared {
+        if shared_files(config, storage, entry, &owned.weights, manifest).map_err(storage_error)?
+            != shared
+        {
             return Err(ProtocolError::new(
                 ErrorCode::Conflict,
                 format!("The files shared by {id} changed. Review /model remove {id} again."),
@@ -813,13 +821,13 @@ fn apply(
             Retirement::resume(&records, id, &owned.weights).map_err(storage_error)?
         {
             previous
-                .finish(&records, &owned.weights, &trash, &manifest, &shared)
+                .finish_trash(&records, &trash)
                 .map_err(storage_error)?;
         }
         // Startup may skip a locked store. Publish the fallback notice
         // and checkpoint any terminal install before withdrawing proof.
         let plan = retire_with_notice(paths, id, || {
-            record_install(&location, &manifest)?;
+            record_install(&installed)?;
             Retirement::begin(&records, id, &owned.weights)
         })
         .map_err(storage_error)?;
@@ -828,7 +836,7 @@ fn apply(
         if plan.sync(&records).is_err() {
             (0, SYNC_WARNING.into())
         } else if let Ok(bytes) = forget_capacity(&paths.state, id)
-            .and_then(|()| plan.finish(&records, &owned.weights, &trash, &manifest, &shared))
+            .and_then(|()| plan.finish(&records, &owned.weights, &trash, &shared))
         {
             let _ = owned.metadata.remove(MARKER, || Ok(()));
             let detail = if bytes == manifest.total_bytes() {
@@ -844,23 +852,23 @@ fn apply(
     } else {
         // If a reinstall interrupted a deletion, clean only the verified
         // trash while the fresh receipt still protects the live files.
-        if Retirement::exists(&records, id, &location).map_err(storage_error)? {
+        if Retirement::exists(&records, id, location).map_err(storage_error)? {
             let owned = owned
                 .as_ref()
                 .ok_or_else(|| storage_error("cannot verify prior removal"))?;
             let previous = Retirement::resume(&records, id, &owned.weights)
                 .map_err(storage_error)?
                 .ok_or_else(|| storage_error("missing removal record"))?;
-            let _transfer = lock_destination(&location).map_err(storage_error)?;
+            let _transfer = lock_destination(location).map_err(storage_error)?;
             let trash = owned.trash(id).map_err(storage_error)?;
             previous
-                .finish_trash(&records, &trash, &manifest)
+                .finish_trash(&records, &trash)
                 .map_err(storage_error)?;
         }
         capacity_files(&paths.state, id).map_err(storage_error)?;
         let durable = retire_with_notice(paths, id, || {
-            record_install(&location, &manifest)?;
-            weight_removal::forget(&records, id, &location)
+            record_install(&installed)?;
+            weight_removal::forget(&records, id, location)
         })
         .map_err(storage_error)?;
         let mut detail = if keep {
@@ -871,13 +879,13 @@ fn apply(
             format!(
                 " Files in {} were not created by Quip and were kept.",
                 LegacySource::from_environment(None, None)
-                    .map(|source| source.shown_path(&location))
+                    .map(|source| source.shown_path(location))
                     .unwrap_or_else(|_| location.display().to_string())
             )
         };
         if !durable {
             detail.push_str(SYNC_WARNING);
-        } else if finish_keep(paths, &records, id, &location).is_err() {
+        } else if finish_keep(paths, &records, id, location).is_err() {
             detail.push_str(
                 " Some measurements remain. Quip will retry at startup. Run quip doctor.",
             );

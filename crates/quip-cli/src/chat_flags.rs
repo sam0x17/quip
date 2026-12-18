@@ -119,7 +119,7 @@ struct ChatArgs {
     no_themes: bool,
     #[command(flatten)]
     resources: crate::launch_resources::ResourceArgs,
-    /// Skip startup update checks for this launch
+    /// Skip automatic update checks for this launch
     ///
     /// Selected providers, tools and servers can still use the network.
     #[arg(long, overrides_with = "offline")]

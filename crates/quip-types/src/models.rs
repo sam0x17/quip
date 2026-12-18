@@ -210,7 +210,7 @@ pub struct InstallFacts {
     pub repository: String,
     /// The pinned commit of that repository.
     pub revision: String,
-    /// Every file of the platform's download.
+    /// Total size of the verified installation or the planned download.
     pub total_bytes: u64,
     /// The bytes already at the destination, which an install keeps:
     /// verified files and partial ones. `None` when they could not be
@@ -227,8 +227,8 @@ pub struct InstallFacts {
     pub margin_bytes: u64,
     /// The model's license, when the catalog names one.
     pub license: Option<String>,
-    /// The quantization the platform downloads, where it offers only one,
-    /// as Linux offers `Q3_K_M`.
+    /// The verified GGUF tier, or the default download tier when absent.
+    /// Platforms without GGUF weights leave this unset.
     pub quantization: Option<String>,
     /// The saved settings run this model, so it is every chat's default.
     pub configured: bool,

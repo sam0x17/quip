@@ -1794,3 +1794,48 @@ fn a_closed_managers_unchanged_keepalive_needs_no_frame() {
     app.command("/mcp", &actions);
     assert!(!app.unchanged_mcp_view(&viewed(id)));
 }
+
+#[test]
+fn project_connections_are_visible_but_cannot_control_a_global_by_name() {
+    let mut app = attached();
+    let session_id = app.session.as_ref().unwrap().id;
+    let mut view = only(session_id, &["notes", "broken", "Zed_1"]);
+    view.servers[0].scope = McpServerScope::GlobalWithProjectOverride;
+    view.servers[0].override_source = Some("/work/servers.json".into());
+    view.servers[1].scope = McpServerScope::Project;
+    view.servers[1].source = "/work/servers.json".into();
+    let mut panel = Panel::new(session_id, true);
+    panel.update(Ok(view.clone()));
+    for row in &view.servers[..2] {
+        let items = panel.server_items(row);
+        assert!(!items.iter().any(|item| matches!(
+            item.value.as_str(),
+            "reconnect" | "enable" | "disable" | "exposure"
+        )));
+        for action in ["reconnect", "enable", "disable", "exposure"] {
+            assert_eq!(panel.act(row.name.clone(), action), Effect::Stay);
+        }
+        let named = McpCommand::Reconnect(Some(row.name.clone()));
+        assert!(
+            matches!(pick(session_id, &named, &view), Picked::Error(message) if message.contains("/trust"))
+        );
+    }
+    assert!(
+        panel
+            .server_items(&view.servers[0])
+            .iter()
+            .any(|item| item.value == "tools")
+    );
+    assert_eq!(
+        pick(session_id, &McpCommand::Reconnect(None), &view),
+        Picked::Reconnect(target(&view, "Zed_1"))
+    );
+    app.update(Update::McpSession {
+        session_id,
+        update: McpUpdate::View(Ok(Box::new(view))),
+    });
+    assert_eq!(
+        arguments(&app, "reconnect ").unwrap(),
+        [item("reconnect Zed_1", "Zed_1", "disconnected")]
+    );
+}

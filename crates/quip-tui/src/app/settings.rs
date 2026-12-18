@@ -971,6 +971,9 @@ impl Modal {
                     MainRow::AutoRetry => Some(&mut self.draft.auto_retry),
                     _ => None,
                 },
+                (Mode::Info(info::Page::Extensions), row) => {
+                    self.draft.extensions.values_mut().nth(row)
+                }
                 (Mode::Appearance, row) => {
                     let collapse = &mut self.draft.appearance.collapse;
                     match APPEARANCE_ROWS[row] {
@@ -1807,7 +1810,13 @@ impl Modal {
                     _ => Vec::new(),
                 },
                 options: self.main_options(),
-                note: None,
+                note: (self.main_rows().get(self.selected) == Some(&MainRow::AutoUpdate)).then(|| {
+                    if self.draft.auto_update {
+                        "Git installs following main check every five minutes and switch between turns.".into()
+                    } else {
+                        "Run quip update to check and install manually.".into()
+                    }
+                }),
             },
             Mode::Model => page(
                 if self.draft.managed_omlx.is_some() {
@@ -2326,6 +2335,7 @@ impl Draft {
             model_alias,
             lightpanda,
             gent_enabled,
+            extensions,
             auto_update,
             external_inference_slots,
             gpus,
@@ -3535,6 +3545,14 @@ mod tests {
             "[✔]  Automatic Quip updates"
         );
 
+        assert!(
+            modal
+                .list_page()
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("five minutes")
+        );
         let auto_update = modal.main_index(MainRow::AutoUpdate);
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal
@@ -3546,6 +3564,14 @@ mod tests {
         assert_eq!(modal.selected, auto_update);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
+        assert!(
+            modal
+                .list_page()
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("quip update")
+        );
     }
 
     /// "Automatic model retry" comes right after "Automatic Quip updates",
@@ -4741,7 +4767,6 @@ mod tests {
                     enabled: false,
                 },
             ],
-            extensions: Vec::new(),
         };
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let modal = Modal::open(&host, &paths, None).unwrap();
@@ -5073,7 +5098,6 @@ mod tests {
                     enabled: false,
                 },
             ],
-            extensions: Vec::new(),
         };
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let mut modal = Modal::open(&host, &paths, Some(&small_window())).unwrap();
@@ -5164,6 +5188,58 @@ mod tests {
             ["Saved mode: Journal only", "Running model: local-qwen4"]
         );
         assert!(!details.iter().any(|line| line.contains("without running")));
+    }
+
+    #[tokio::test]
+    async fn extension_switches_stay_in_the_draft_until_saved() {
+        let (mut host, _) = fixture(false);
+        host.initial.extensions = [("zulu".into(), true), ("alpha".into(), false)].into();
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            option(&modal, MainRow::Extensions),
+            "Extensions: 1 of 2 enabled"
+        );
+        select_row(&mut modal, MainRow::Extensions);
+        let text = screen(&mut modal, 100, 40).join("\n");
+        assert!(text.contains("Global extensions"));
+        assert!(text.contains("Project trust and launch restrictions"));
+        assert_eq!(
+            modal.info_page(info::Page::Extensions).options,
+            ["[ ]  alpha", "[✔]  zulu", "Back to settings"]
+        );
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, 0);
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert_eq!(
+            option(&modal, MainRow::Extensions),
+            "Extensions: 2 of 2 enabled"
+        );
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select_row(&mut modal, MainRow::Extensions);
+        select(&mut modal, 1);
+        assert_eq!(modal.selected, 1);
+        select(&mut modal, 2);
+        assert_eq!(modal.selected, modal.main_index(MainRow::Extensions));
+        assert_eq!(
+            option(&modal, MainRow::Extensions),
+            "Extensions: 0 of 2 enabled"
+        );
+        assert!(host.session.saved.lock().unwrap().is_empty());
+        select_row(&mut modal, MainRow::Save);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while modal.take_outcome().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut expected = host.initial;
+        *expected.extensions.get_mut("zulu").unwrap() = false;
+        assert!(host.session.saved.lock().unwrap().as_slice() == [Some(expected)]);
     }
 
     #[test]

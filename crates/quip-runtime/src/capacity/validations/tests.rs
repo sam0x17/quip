@@ -52,6 +52,22 @@ struct Launch {
 }
 
 fn launch_on(host: &HostFacts, listed: &[&str], used: &[&str], context: Option<u32>) -> Launch {
+    launch_tier(
+        host,
+        listed,
+        used,
+        context,
+        quip_models::catalog::LINUX_WEIGHTS_QUANTIZATION,
+    )
+}
+
+fn launch_tier(
+    host: &HostFacts,
+    listed: &[&str],
+    used: &[&str],
+    context: Option<u32>,
+    id: &str,
+) -> Launch {
     let managed = ManagedLlamaSettings {
         context_tokens: context,
         ..ManagedLlamaSettings::default()
@@ -64,9 +80,14 @@ fn launch_on(host: &HostFacts, listed: &[&str], used: &[&str], context: Option<u
         used: used.iter().map(|uuid| (*uuid).into()).collect(),
         memory_total_mib: vec![Some(24_564); used.len()],
     };
+    let pinned =
+        quip_models::catalog::find_tier(quip_models::catalog::linux_ladder(entry), id).unwrap();
     let target = CapacityTarget::llama(
         &managed,
-        GgufTier::setup(entry),
+        GgufTier {
+            id: pinned.id,
+            files: pinned.linux_files().unwrap(),
+        },
         host,
         false,
         &GpuFacts::Known(set),
@@ -1008,4 +1029,25 @@ fn a_launch_without_anything_to_record_never_creates_the_inventory() {
     first.launch(&state);
     first.record(&state, &first.receipt(184_320));
     assert!(!state.join(RECEIPT_DIRECTORY).exists());
+}
+
+#[test]
+fn a_subset_floor_requires_the_same_pinned_weights_tier_and_revision() {
+    // Synthetic receipts test the keys and layout. These are not GPU measurements.
+    let q4 =
+        |devices: &[&str]| launch_tier(&host_on(devices, DRIVER), devices, devices, None, "Q4_K_M");
+    let single = q4(&[FIRST]);
+    let mut pair = q4(&[FIRST, SECOND]);
+    let (_root, state) = temp_state();
+    single.measure(&state, 327_680);
+    assert_eq!(pair.earlier(&state).floor.unwrap().tokens, 327_680);
+    let default_pair = launch(&[FIRST, SECOND], &[FIRST, SECOND]);
+    assert!(default_pair.earlier(&state).floor.is_none());
+    let set = pair.target.gpus.known().unwrap();
+    assert!(pair.target.llama_set(set).is_some());
+    pair.target.profile.weights = "other@revision:Q4_K_M".into();
+    assert!(pair.target.llama_set(set).is_none());
+    let (_other, state) = temp_state();
+    launch(&[FIRST], &[FIRST]).measure(&state, 327_680);
+    assert!(q4(&[FIRST, SECOND]).earlier(&state).floor.is_none());
 }

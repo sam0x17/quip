@@ -915,7 +915,7 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
         panic!("the daemon did not start: {:?}", daemon.await.unwrap());
     };
     let lease = state.join("managed-llama");
-    bounded(script.measuring()).await;
+    let pid = bounded(script.measuring()).await;
     assert!(started.elapsed() >= window, "{:?}", started.elapsed());
     let status = capacity(&mut client, CapacityCommand::Status).await;
     assert_eq!(status.auto_probe, AutoProbe::Idle);
@@ -926,6 +926,12 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
             .is_some_and(|run| run.automatic && !run.phase.is_finished()),
         "{status:?}"
     );
+    bounded(super::script::refuse_update_during_transition(
+        &paths,
+        &mut client,
+    ))
+    .await;
+    assert_eq!(script.engine(), Some(pid));
     script.release();
 
     let run = bounded(async {
@@ -940,6 +946,7 @@ async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
         }
     })
     .await;
+    assert_eq!(run.run_id, status.run.unwrap().run_id);
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     assert_eq!(run.before.unwrap().context_tokens, 131_072);
     assert_eq!(run.after.unwrap().context_tokens, 184_320);

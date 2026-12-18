@@ -267,6 +267,13 @@ async fn an_untrusted_project_never_starts_its_server() {
     assert_eq!(view.prompt, Some(TrustPromptReason::FirstSeen));
     assert_eq!(notes(&view).state, ResourceTrustState::New);
     assert!(!notes(&view).admitted);
+    let pending = super::mcp::view(&mut client, session.id, super::mcp::CONNECT).await;
+    let row = super::mcp::row(&pending, "notes");
+    assert_eq!(row.scope, McpServerScope::Project);
+    assert!(!row.enabled);
+    assert!(
+        matches!(&row.state, McpConnectionState::Unavailable { reason } if reason.contains("/trust"))
+    );
     for _ in 0..2 {
         assert!(!has_tool(
             &quiet_turn(&listener, &mut client, &session).await
@@ -315,6 +322,14 @@ async fn trusting_a_project_over_the_protocol_starts_its_server() {
     assert!(status.enabled);
     assert_eq!(status.transport, McpTransport::Stdio);
     assert_eq!(status.connected_sessions, 1);
+    let shown = super::mcp::view(&mut client, session.id, super::mcp::CONNECT).await;
+    let row = super::mcp::row(&shown, "notes");
+    assert_eq!(row.scope, McpServerScope::Project);
+    assert_eq!(row.source, ".quip/mcp.json");
+    assert_eq!(row.state, McpConnectionState::Connected);
+    assert_eq!(row.tools.len(), 1);
+    assert_eq!(row.tools[0].name, "write_note");
+    assert_eq!(super::mcp::pids(&fixture).len(), 1);
     daemon.stop().await;
 }
 
@@ -337,6 +352,13 @@ async fn an_edited_server_stops_until_it_is_trusted_again() {
     // The next request leaves the tool out and closes the running server,
     // and nothing starts it again.
     edit_server(&fixture.cwd);
+    let shown = super::mcp::view(&mut client, session.id, super::mcp::LOOK).await;
+    let row = super::mcp::row(&shown, "notes");
+    assert!(!row.enabled);
+    assert!(row.tools.is_empty());
+    assert!(
+        matches!(&row.state, McpConnectionState::Unavailable { reason } if reason.contains("changed"))
+    );
     assert!(!has_tool(
         &quiet_turn(&listener, &mut client, &session).await
     ));
@@ -481,6 +503,8 @@ async fn a_chats_grant_lasts_as_long_as_the_chat() {
     let view = trust_view(&mut owner, ephemeral.id).await;
     assert!(!notes(&view).admitted);
     let granted = choose(&mut owner, &view, ProjectTrustChoice::TrustSession).await;
+    let shown = super::mcp::view(&mut owner, id, super::mcp::LOOK).await;
+    assert!(super::mcp::row(&shown, "notes").enabled);
     assert_eq!(granted.session_grant, Some(true));
     assert!(notes(&granted).admitted);
     assert!(store.snapshot().grant(ephemeral.id).is_none());
@@ -513,12 +537,166 @@ async fn a_chats_grant_lasts_as_long_as_the_chat() {
     let fresh = trust_view(&mut next, id).await;
     assert_eq!(fresh.session_grant, None);
     assert!(!notes(&fresh).admitted);
+    let shown = super::mcp::view(&mut next, id, super::mcp::LOOK).await;
+    assert!(!super::mcp::row(&shown, "notes").enabled);
     let run = first_turn(&mut next, &reopened).await;
     let (mut stream, first) = request(&listener).await;
     assert!(!has_tool(&first));
     reply(&mut stream, &done()).await;
     completed(&mut next, &run).await;
     drop(next);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn the_mcp_manager_checks_shadowing_before_attach_and_again_for_stale_controls() {
+    use super::mcp::{CONNECT, LOOK, pids, row, settled, view};
+    let fixture = Fixture::new();
+    super::mcp::initialize(&fixture);
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = super::mcp::chat(&fixture, &mut client, "global").await;
+    let id = session.id;
+    let initial = view(&mut client, id, LOOK).await;
+    let global = row(&initial, "notes");
+    assert_eq!(global.scope, McpServerScope::Global);
+    assert!(
+        initial
+            .notices
+            .iter()
+            .any(|notice| notice.contains("/trust"))
+    );
+    let decision = trust_view(&mut client, id).await;
+    let trusted = choose(&mut client, &decision, ProjectTrustChoice::Trust).await;
+    let attached = view(&mut client, id, CONNECT).await;
+    let project = row(&attached, "notes");
+    assert_eq!(project.scope, McpServerScope::GlobalWithProjectOverride);
+    assert_eq!(project.source, attached.settings_path);
+    assert_eq!(project.override_source.as_deref(), Some(".quip/mcp.json"));
+    assert_eq!(project.state, McpConnectionState::Starting);
+    assert!(project.enabled);
+    assert_ne!(project.server, global.server);
+
+    let stale = |row: &McpServerView| {
+        [
+            McpSessionAction::Reconnect {
+                server: row.server.clone(),
+                expected_attempt: Some(row.attempt),
+            },
+            McpSessionAction::Sync {
+                server: row.server.clone(),
+            },
+        ]
+    };
+    for action in stale(global).into_iter().chain([CONNECT, LOOK]) {
+        let shown = view(&mut client, id, action).await;
+        assert_eq!(row(&shown, "notes"), project);
+    }
+    assert!(pids(&fixture).is_empty());
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+    let shown = view(&mut client, id, CONNECT).await;
+    let connected = row(&shown, "notes");
+    assert_eq!(connected.state, McpConnectionState::Connected);
+    assert_eq!(connected.server, project.server);
+    assert_eq!(connected.tools.len(), 1);
+
+    choose(&mut client, &trusted, ProjectTrustChoice::Untrust).await;
+    for action in stale(connected).into_iter().chain([LOOK]) {
+        let shown = view(&mut client, id, action).await;
+        let fallback = row(&shown, "notes");
+        assert_eq!(fallback.scope, McpServerScope::Global);
+        assert_eq!(fallback.state, McpConnectionState::Starting);
+        assert!(fallback.tools.is_empty());
+    }
+    assert_eq!(pids(&fixture).len(), 1);
+    view(&mut client, id, CONNECT).await;
+    let shown = settled(&mut client, id).await;
+    assert_eq!(row(&shown, "notes").state, McpConnectionState::Connected);
+    assert_eq!(pids(&fixture).len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn the_mcp_manager_never_copies_project_arguments_or_credentials_into_the_view() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let file = fixture.cwd.join(".quip/mcp.json");
+    let contents = r#"{"mcpServers":{
+        "notes":{"command":"/bin/sh","args":["server.sh","private-argument"],"env":{"VALUE":"private-variable"}},
+        "docs":{"url":"https://example.invalid/docs?key=private-query"},
+        "invalid":{"url":"https://example.invalid/docs#private-fragment"}
+    }}"#;
+    fs::write(&file, contents).unwrap();
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let shown = super::mcp::view(&mut client, session.id, super::mcp::LOOK).await;
+    assert_eq!(
+        super::mcp::row(&shown, "docs").target,
+        "https://example.invalid/docs?key=…"
+    );
+    assert!(!super::mcp::row(&shown, "invalid").enabled);
+    assert!(!serde_json::to_string(&shown).unwrap().contains("private-"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+    assert!(!TrustStore::new(&fixture.paths.state).path().exists());
+    assert!(super::mcp::pids(&fixture).is_empty());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_child_manager_uses_its_own_global_connection_in_a_trusted_project() {
+    use super::mcp::{CONNECT, pids, row, settled, view};
+    use quip_runtime::settings::{McpConnectionScope, McpServerSettings};
+    let fixture = Fixture::new();
+    let (store, snapshot) = super::mcp::initialize(&fixture);
+    let mut settings = snapshot.settings;
+    let McpServerSettings::Stdio {
+        connection_scope, ..
+    } = settings.mcp.servers.get_mut("notes").unwrap()
+    else {
+        panic!("expected a stdio server");
+    };
+    *connection_scope = McpConnectionScope::Chat;
+    store.update(&snapshot.stamp, settings).unwrap();
+    write_project(&fixture.cwd);
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = super::mcp::chat(&fixture, &mut client, "root").await;
+    let pending = trust_view(&mut client, root.id).await;
+    choose(&mut client, &pending, ProjectTrustChoice::Trust).await;
+    let shown = view(&mut client, root.id, CONNECT).await;
+    assert_eq!(
+        row(&shown, "notes").scope,
+        McpServerScope::GlobalWithProjectOverride
+    );
+    let response = ask(
+        &mut client,
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: Some(root.id),
+            cwd: root.cwd,
+            name: "child".into(),
+            environment: root.environment,
+            tools: None,
+        }))),
+    )
+    .await;
+    let CommandResult::Session(child) = command(response).result else {
+        panic!("expected the child chat");
+    };
+    view(&mut client, child.id, CONNECT).await;
+    let shown = settled(&mut client, child.id).await;
+    let global = row(&shown, "notes");
+    assert_eq!(global.scope, McpServerScope::Global);
+    assert_eq!(global.state, McpConnectionState::Connected);
+    assert_eq!(pids(&fixture).len(), 1);
+    let shown = view(&mut client, root.id, CONNECT).await;
+    assert!(row(&shown, "notes").tools.is_empty());
     daemon.stop().await;
 }
 

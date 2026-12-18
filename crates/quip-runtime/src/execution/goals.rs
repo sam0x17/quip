@@ -591,11 +591,13 @@ impl Supervisor {
         let changed = match result {
             Ok((changed, failed)) => {
                 for (session, code) in failed {
+                    self.arm_binding_recheck();
                     binding_reevaluation_failed(session, code);
                 }
                 changed
             }
             Err(error) => {
+                self.arm_binding_recheck();
                 for session in sessions {
                     binding_reevaluation_failed(session, error.code());
                 }
@@ -603,6 +605,7 @@ impl Supervisor {
             }
         };
         if changed && let Err(error) = self.refresh_goal_wake().await {
+            self.arm_binding_recheck();
             eprintln!(
                 "quip: the next goal wake was not read after a binding change ({:?})",
                 error.code()

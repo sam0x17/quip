@@ -95,6 +95,40 @@ async fn a_goal_blocked_on_its_directory_runs_again_once_a_later_check_finds_it(
     .unwrap();
 }
 
+#[tokio::test]
+async fn a_temporarily_unreadable_goal_keeps_its_only_recovery_timer() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let (directory, blocked) = blocked_goal(&mut fixture, "offline").await;
+        let session = blocked.record.session_id;
+        let checkpoint = fixture
+            .supervisor
+            .quip_paths
+            .state
+            .join("blobs")
+            .join(&blocked.record.checkpoint.state.sha256);
+        let offline = fixture.directory.path().join("saved-checkpoint");
+        std::fs::rename(&checkpoint, &offline).unwrap();
+        fixture.supervisor.binding_recheck_at = Some(crate::now_ms());
+        fixture.supervisor.schedule_goals().await.unwrap();
+        let next = fixture.supervisor.binding_recheck_at.unwrap();
+        assert!(next > crate::now_ms());
+        assert_eq!(fixture.supervisor.goal_deadline(), Some(next));
+
+        std::fs::rename(offline, checkpoint).unwrap();
+        assert_eq!(goal(&fixture, session).await.record, blocked.record);
+        std::fs::create_dir(directory).unwrap();
+        fixture.supervisor.binding_recheck_at = Some(crate::now_ms());
+        fixture.supervisor.schedule_goals().await.unwrap();
+        let recovered = goal(&fixture, session).await;
+        assert_eq!(recovered.record.id, blocked.record.id);
+        assert_ne!(recovered.record.checkpoint.status, GoalStatusKind::Blocked);
+        assert_eq!(fixture.supervisor.binding_recheck_at, None);
+    })
+    .await
+    .unwrap();
+}
+
 /// A root chat in `directory` with a snapshot of its own.
 async fn root_chat(fixture: &Fixture, directory: &std::path::Path) -> Session {
     let environment = fixture

@@ -1253,7 +1253,11 @@ pub(super) mod tests {
             chat_model_update(&mut app, &state, Some(level.change));
             app.apply_requested_chat_model(&tx);
             switch(&mut app);
-            assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+            if shortcut {
+                assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(target)) if target == id));
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+            }
             assert!(rx.try_recv().is_err());
         }
     }

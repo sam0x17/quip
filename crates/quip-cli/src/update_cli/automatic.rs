@@ -1,0 +1,211 @@
+//! The terminal owns the timer. The updater owns the work, including
+//! waiting for an idle daemon if the terminal closes while it builds.
+use super::{auto_enabled, may_follow_main};
+use quip_runtime::{
+    RuntimePaths,
+    update_queue::{SOURCE_CHECK_INTERVAL, UpdateQueue},
+};
+use std::{process::Stdio, time::Duration};
+
+pub(crate) struct Watch(tokio::task::JoinHandle<()>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Watch {
+    /// Wait from the end of an attempt. No burst of catch-up checks after
+    /// system sleep, a busy filesystem or a long SSH reconnect.
+    pub(crate) fn start<F, Fut>(mut delay: Duration, mut check: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Duration> + Send,
+    {
+        Self(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = check().await;
+            }
+        }))
+    }
+}
+
+pub(crate) fn watch(paths: &RuntimePaths) -> Watch {
+    let first = check(paths);
+    let paths = paths.clone();
+    Watch::start(first, move || {
+        let paths = paths.clone();
+        async move {
+            tokio::task::spawn_blocking(move || check(&paths))
+                .await
+                .unwrap_or(SOURCE_CHECK_INTERVAL)
+        }
+    })
+}
+
+/// One attempt, also used by the short-lived remote connection helper.
+/// The child takes the installation's existing observer and source locks,
+/// then rechecks the timestamp and policy before contacting the source.
+pub(crate) fn check(paths: &RuntimePaths) -> Duration {
+    poll(paths, quip_runtime::now_ms(), may_follow_main, launch)
+}
+
+fn poll(
+    paths: &RuntimePaths,
+    now: u64,
+    follows_main: impl FnOnce(&RuntimePaths) -> bool,
+    start: impl FnOnce(&RuntimePaths),
+) -> Duration {
+    if paths.is_remote()
+        || !paths.config.join("service/owner.json").is_file()
+        || !auto_enabled(paths)
+    {
+        return SOURCE_CHECK_INTERVAL;
+    }
+    let Ok(Some(queue)) = UpdateQueue::open(paths) else {
+        return SOURCE_CHECK_INTERVAL;
+    };
+    match queue.has_pending() {
+        // A queued approval can be applied without contacting the source.
+        Ok(true) => start(paths),
+        Ok(false) => {
+            let Ok(delay) = queue.next_source_check(now) else {
+                return SOURCE_CHECK_INTERVAL;
+            };
+            if !delay.is_zero() {
+                return delay;
+            }
+            if follows_main(paths) {
+                start(paths);
+            }
+        }
+        Err(_) => {}
+    }
+    SOURCE_CHECK_INTERVAL
+}
+
+fn launch(paths: &RuntimePaths) {
+    // The original regular Cargo launcher may have been replaced already.
+    let Some(executable) = crate::reopen::running(paths)
+        .map(std::path::Path::to_owned)
+        .or_else(|| std::env::current_exe().ok())
+    else {
+        return;
+    };
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(["--state-dir"])
+        .arg(&paths.state)
+        .args(["--config-dir"])
+        .arg(&paths.config)
+        .args(["update", "--automatic", "--wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if let Ok(mut child) = command.spawn() {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_runtime::{Settings, SettingsStore};
+    use std::{cell::Cell, fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn open_terminals_share_a_five_minute_check_and_reread_the_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut paths =
+            RuntimePaths::new(temp.path().join("state"), temp.path().join("config")).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&paths.state)
+            .unwrap();
+        let settings = SettingsStore::open(&paths.config).unwrap();
+        let initial = settings.initialize(Settings::default()).unwrap();
+        assert!(initial.settings.auto_update);
+        let now = 42;
+        let started = Cell::new(0);
+        let start = |_: &RuntimePaths| started.set(started.get() + 1);
+        poll(&paths, now, |_| panic!("no service"), start);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(paths.config.join("service"))
+            .unwrap();
+        fs::write(paths.config.join("service/owner.json"), "{}").unwrap();
+        paths.remote = true;
+        poll(
+            &paths,
+            now,
+            |_| panic!("a tunnel is not a local installation"),
+            start,
+        );
+        paths.remote = false;
+        poll(&paths, now, |_| false, start); // pinned
+        assert_eq!(started.get(), 0);
+        assert_eq!(poll(&paths, now, |_| true, start), Duration::from_secs(300));
+        assert_eq!(started.get(), 1);
+
+        let queue = UpdateQueue::open(&paths).unwrap().unwrap();
+        // The child acquired its lock one second after the terminal's tick.
+        let last = now + 1000;
+        drop(queue.begin_source_check(true, last).unwrap().unwrap());
+        assert_eq!(
+            poll(&paths, now + 300_000, |_| panic!("too early"), start),
+            Duration::from_secs(1)
+        );
+        assert_eq!(started.get(), 1);
+        let next = last + 300_000;
+        poll(&paths, next, |_| true, start);
+        assert_eq!(started.get(), 2);
+
+        // Existing approvals take priority, even on a pinned install.
+        let digest = "a".repeat(64);
+        queue
+            .stage(None, &digest, |hash| {
+                Ok(paths
+                    .config
+                    .canonicalize()
+                    .unwrap()
+                    .join("service/bin")
+                    .join(hash)
+                    .join("quip"))
+            })
+            .unwrap();
+        let disabled = settings
+            .set(&initial.stamp, "auto_update", Some("false"))
+            .unwrap();
+        poll(&paths, next + 1, |_| panic!("disabled"), start);
+        assert_eq!(started.get(), 2);
+        assert!(queue.has_pending().unwrap());
+        settings
+            .set(&disabled.stamp, "auto_update", Some("true"))
+            .unwrap();
+        poll(&paths, next + 2, |_| panic!("already queued"), start);
+        assert_eq!(started.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_timer_keeps_checking_until_its_terminal_closes() {
+        let (sender, mut checks) = tokio::sync::mpsc::unbounded_channel();
+        let watcher = Watch::start(Duration::ZERO, move || {
+            sender.send(()).unwrap();
+            std::future::ready(Duration::from_millis(1))
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..3 {
+                assert_eq!(checks.recv().await, Some(()));
+            }
+            drop(watcher);
+            while checks.recv().await.is_some() {}
+        })
+        .await
+        .unwrap();
+    }
+}

@@ -35,12 +35,76 @@ fn fail_after_rename(identity: &DaemonIdentity, operation: &ShutdownOperation) -
 }
 
 #[tokio::test]
+async fn a_service_update_can_abort_and_retry_after_an_engine_transition() {
+    let (_directory, mut lifecycle, journal) = fixture();
+    let status = lifecycle.status();
+    let ticket = ShutdownTicket::new(&status, false);
+    let prepare = LifecycleCommand::Prepare {
+        ticket: ticket.clone(),
+    };
+    let abort = LifecycleCommand::Abort {
+        ticket: ticket.clone(),
+    };
+    assert!(lifecycle.can_preempt(&prepare));
+
+    let service = status.identity.config_dir.join("service");
+    std::fs::create_dir_all(&service).unwrap();
+    std::fs::write(service.join("update.json"), "{}").unwrap();
+    assert!(!lifecycle.can_preempt(&prepare));
+    assert!(!lifecycle.can_preempt(&abort));
+    assert!(lifecycle.can_preempt(&LifecycleCommand::Prepare {
+        ticket: ShutdownTicket::new(&status, true),
+    }));
+
+    let refused = lifecycle
+        .command(prepare.clone(), &journal, None, None, true)
+        .await
+        .unwrap();
+    assert!(refused.admission_open);
+    let operation = refused.operation.unwrap();
+    assert_eq!(operation.ticket, ticket);
+    assert_eq!(operation.phase, ShutdownPhase::Refused);
+    let aborted = lifecycle
+        .command(abort, &journal, None, None, true)
+        .await
+        .unwrap();
+    assert!(aborted.admission_open);
+    assert_eq!(
+        aborted.operation.as_ref().unwrap().phase,
+        ShutdownPhase::Aborted
+    );
+
+    // A delayed copy of the first request cannot stop the next probe.
+    std::fs::remove_file(service.join("update.json")).unwrap();
+    assert!(!lifecycle.can_preempt(&prepare));
+    std::fs::write(service.join("update.json"), "{}").unwrap();
+    let ticket = ShutdownTicket::new(&aborted, false);
+    let prepared = lifecycle
+        .command(
+            LifecycleCommand::Prepare { ticket },
+            &journal,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
+}
+
+#[tokio::test]
 async fn ordinary_stop_refuses_an_admitted_request_before_it_creates_a_run() {
     let (_directory, mut lifecycle, journal) = fixture();
     let original = lifecycle.admission.enter().unwrap();
     let ticket = ShutdownTicket::new(&lifecycle.status(), false);
     let refused = lifecycle
-        .command(LifecycleCommand::Prepare { ticket }, &journal, None, None)
+        .command(
+            LifecycleCommand::Prepare { ticket },
+            &journal,
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(refused.operation.unwrap().phase, ShutdownPhase::Refused);
@@ -50,7 +114,13 @@ async fn ordinary_stop_refuses_an_admitted_request_before_it_creates_a_run() {
     drop(original);
     let ticket = ShutdownTicket::new(&lifecycle.status(), false);
     let prepared = lifecycle
-        .command(LifecycleCommand::Prepare { ticket }, &journal, None, None)
+        .command(
+            LifecycleCommand::Prepare { ticket },
+            &journal,
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
@@ -70,6 +140,7 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
             &journal,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -82,6 +153,7 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
             &journal,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -107,14 +179,21 @@ async fn uncertain_commit_cannot_abort_and_exact_commit_retry_recovers() {
                 },
                 &journal,
                 None,
-                None
+                None,
+                false,
             )
             .await
             .is_err()
     );
     lifecycle.receipt_writer = persist_receipt;
     let status = lifecycle
-        .command(LifecycleCommand::Commit { ticket }, &journal, None, None)
+        .command(
+            LifecycleCommand::Commit { ticket },
+            &journal,
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(status.operation.unwrap().phase, ShutdownPhase::Committed);
@@ -134,6 +213,7 @@ async fn failed_preparation_can_be_explicitly_aborted() {
             &journal,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -141,7 +221,13 @@ async fn failed_preparation_can_be_explicitly_aborted() {
     assert!(!lifecycle.admission.is_open());
     lifecycle.receipt_writer = persist_receipt;
     let status = lifecycle
-        .command(LifecycleCommand::Abort { ticket }, &journal, None, None)
+        .command(
+            LifecycleCommand::Abort { ticket },
+            &journal,
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(status.operation.unwrap().phase, ShutdownPhase::Aborted);
@@ -160,6 +246,7 @@ async fn failure_saving_an_abort_can_be_retried_on_the_same_ticket() {
             &journal,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -169,14 +256,20 @@ async fn failure_saving_an_abort_can_be_retried_on_the_same_ticket() {
         ticket: ticket.clone(),
     };
     let failed = lifecycle
-        .command(abort, &journal, None, None)
+        .command(abort, &journal, None, None, false)
         .await
         .unwrap();
     assert_eq!(failed.operation.unwrap().phase, ShutdownPhase::Failed);
     assert!(!lifecycle.admission.is_open());
     lifecycle.receipt_writer = persist_receipt;
     let reopened = lifecycle
-        .command(LifecycleCommand::Abort { ticket }, &journal, None, None)
+        .command(
+            LifecycleCommand::Abort { ticket },
+            &journal,
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(reopened.operation.unwrap().phase, ShutdownPhase::Aborted);
@@ -199,6 +292,7 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
             &journal,
             None,
             Some(&mut engine),
+            false,
         )
         .await
         .unwrap();
@@ -216,6 +310,7 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
             &journal,
             None,
             Some(&mut engine),
+            false,
         )
         .await
         .unwrap();
@@ -230,6 +325,7 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
             &journal,
             None,
             Some(&mut engine),
+            false,
         )
         .await
         .unwrap();
@@ -244,6 +340,7 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
             &journal,
             None,
             Some(&mut engine),
+            false,
         )
         .await
         .unwrap();
@@ -253,6 +350,7 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
             &journal,
             None,
             Some(&mut engine),
+            false,
         )
         .await
         .unwrap();

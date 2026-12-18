@@ -4,8 +4,7 @@ use super::{
 };
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
 
-/// The quantization tier setup installs: the only Linux tier with download
-/// pins in this release.
+/// The default Linux setup and download tier, independent of quality order.
 pub const LINUX_WEIGHTS_QUANTIZATION: &str = "Q3_K_M";
 pub const LINUX_PROJECTOR_QUANTIZATION: &str = "F16";
 
@@ -215,8 +214,7 @@ const Q4_K_M_LAYER_LAYOUT: LayerLayout = LayerLayout {
 };
 
 // Sizes and SHA-256 digests come from the immutable Hugging Face trees listed
-// in fixtures/backends/linux-candidates.json. Q4_K_M carries no digest: it is
-// planning data, and nothing in this release downloads it.
+// in fixtures/backends/linux-candidates.json. Each weights file uses its own pin.
 const ABLITERATED_Q3_K_M: TierFile = gguf(
     TierFileRole::Weights,
     "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q3_K_M.gguf",
@@ -233,7 +231,7 @@ const ABLITERATED_Q4_K_M: TierFile = gguf(
     Q4_K_M_GPU_RESIDENT_BYTES,
     Q4_K_M_MTP_BYTES,
     Some(&Q4_K_M_LAYER_LAYOUT),
-    None,
+    Some("c848774f675be4e90a964f8734d670389c8bee0acc63ff0620a5265be4551d20"),
 );
 const ABLITERATED_PROJECTOR: TierFile = gguf(
     TierFileRole::Projector,
@@ -260,7 +258,7 @@ const STANDARD_Q4_K_M: TierFile = gguf(
     Q4_K_M_GPU_RESIDENT_BYTES,
     Q4_K_M_MTP_BYTES,
     Some(&Q4_K_M_LAYER_LAYOUT),
-    None,
+    Some("e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7"),
 );
 const STANDARD_PROJECTOR: TierFile = gguf(
     TierFileRole::Projector,
@@ -272,8 +270,7 @@ const STANDARD_PROJECTOR: TierFile = gguf(
     Some("96366d806953a079b225b2357bda77c5bed90712d0147e2815f6747667c7bbad"),
 );
 
-/// A variant's ladder: Q4_K_M as planning data without pins, and the pinned
-/// Q3_K_M that setup installs.
+/// Each tier belongs to the same revision of the variant's repository.
 const fn ladder(
     q4: &'static [TierFile],
     q3: &'static [TierFile],
@@ -285,7 +282,7 @@ const fn ladder(
             format: QuantFormat::GgufType("Q4_K_M"),
             quality_rank: 2,
             files: q4,
-            pins: None,
+            pins: Some(pins),
         },
         QuantTier {
             id: LINUX_WEIGHTS_QUANTIZATION,
@@ -558,9 +555,9 @@ mod tests {
             let pin = entry.linux_candidate.model_artifact;
             assert_eq!(pin.repository, recorded.repo);
             assert_eq!(pin.revision, recorded.revision);
-            let manifest = linux_download_manifest(entry).unwrap();
             let mut recorded_weights = 0;
             for tier in linux_ladder(entry) {
+                let manifest = linux_tier_manifest(entry, tier).unwrap();
                 let files = tier.linux_files().unwrap();
                 for (role, quantization, path, bytes) in [
                     ("weights", tier.id, files.weights, files.weights_bytes),
@@ -606,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn the_unpinned_tier_records_planning_facts_only() {
+    fn the_larger_gguf_tier_has_separate_pins_and_does_not_change_setup() {
         const MIB: f64 = 1024.0 * 1024.0;
         let mib = |bytes: u64| (bytes as f64 / MIB * 10.0).round() / 10.0;
         for entry in MODEL_CATALOG {
@@ -615,13 +612,11 @@ mod tests {
             assert_eq!(mib(files.weights_bytes.gpu_resident), 21_626.0);
             assert_eq!(files.weights_bytes.mtp, 486_792_192);
             assert_eq!(files.projector_bytes.gpu_resident, 899_263_424);
-            assert!(!q4.downloadable());
-            assert!(matches!(
-                linux_tier_manifest(entry, q4),
-                Err(DownloadError::InvalidManifest(
-                    "the quantization tier has no download pins in this release"
-                ))
-            ));
+            let q4_files = linux_tier_manifest(entry, q4).unwrap();
+            assert_eq!(q4_files.total_bytes(), q4.total_bytes());
+            let mut changed = *q4;
+            changed.pins = None;
+            assert!(linux_tier_manifest(entry, &changed).is_err());
             let setup = linux_setup_tier(entry);
             let paths = |manifest: ArtifactManifest| -> Vec<(String, u64, String)> {
                 manifest
@@ -640,7 +635,12 @@ mod tests {
                 paths(linux_tier_manifest(entry, setup).unwrap()),
                 paths(linux_download_manifest(entry).unwrap())
             );
+            assert_ne!(
+                paths(q4_files),
+                paths(linux_download_manifest(entry).unwrap())
+            );
             let other = linux_ladder(&MODEL_CATALOG[usize::from(entry.id == MODEL_CATALOG[0].id)]);
+            assert!(linux_tier_manifest(entry, &other[0]).is_err());
             assert!(matches!(
                 linux_tier_manifest(entry, &other[1]),
                 Err(DownloadError::InvalidManifest(

@@ -1,7 +1,7 @@
 //! Where a job's files come from and how they verify: the catalog's pins on
 //! this platform, or a loopback fixture in tests.
 
-use super::storage::{model_name, platform_manifest, platform_weights};
+use super::storage::{Installation, installation, model_name, platform_manifest, platform_weights};
 use quip_models::{
     catalog::{CatalogEntry, catalog_entry},
     download::{ArtifactManifest, DownloadCancellation, DownloadProgress},
@@ -31,7 +31,7 @@ pub(crate) trait ModelSource: Send + Sync + 'static {
 
     /// The canonical directory of `model` when the files in `directory`
     /// match the receipt under `config`, without reading them.
-    fn verified(&self, config: &Path, model: &str, directory: &Path) -> Option<PathBuf>;
+    fn verified(&self, config: &Path, model: &str, directory: &Path) -> Option<Installation>;
 
     /// Hash every file of `model` in `directory` against its pin and record
     /// the receipt under `config`. Blocking.
@@ -78,8 +78,8 @@ impl ModelSource for CatalogSource {
         })
     }
 
-    fn verified(&self, config: &Path, model: &str, directory: &Path) -> Option<PathBuf> {
-        let result = platform_weights::verified_model_path(config, model, directory).ok()?;
+    fn verified(&self, config: &Path, model: &str, directory: &Path) -> Option<Installation> {
+        let result = installation(config, catalog_entry(model)?, directory)?;
         super::remove::adopt_verified(config, model);
         Some(result)
     }

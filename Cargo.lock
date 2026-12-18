@@ -3094,6 +3094,7 @@ dependencies = [
  "quip-external-session",
  "quip-models",
  "quip-runtime",
+ "quip-secrets",
  "quip-store",
  "quip-test-support",
  "quip-tools",

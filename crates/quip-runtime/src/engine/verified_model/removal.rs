@@ -3,7 +3,7 @@
 //! unlink without trusting a filename in a trash directory.
 
 use super::{Directory, FileStamp, Inode, MAX_RECEIPT_BYTES, READ_FLAGS, Receipt, receipt_name};
-use quip_models::download::ArtifactManifest;
+use quip_models::{catalog, download::ArtifactManifest};
 use rustix::fs::{AtFlags, Mode, RenameFlags};
 use std::{collections::BTreeSet, fs::File, io, path::Path};
 
@@ -182,6 +182,96 @@ fn sync_withdrawal(config: &Directory, name: &str) -> io::Result<()> {
 pub(crate) struct Retirement {
     name: String,
     saved: Receipt,
+    manifest: ArtifactManifest,
+}
+
+/// An active receipt can still identify a damaged installation after its
+/// weights file disappears. The projector alone cannot distinguish tiers.
+/// Never use this check as evidence that any live file is verified.
+pub(crate) fn registered_alternate(
+    config: &Directory,
+    model: &str,
+    destination: &Path,
+) -> io::Result<bool> {
+    let path = match destination.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(bytes) = config
+        .read(&receipt_name(FORMAT, model, &path), MAX_RECEIPT_BYTES)
+        .map_err(io::Error::other)?
+    else {
+        return Ok(false);
+    };
+    let Ok(saved) = serde_json::from_slice::<Receipt>(&bytes) else {
+        // An unreadable format cannot establish an earlier tier. Keep
+        // ordinary repair available for a corrupt default receipt.
+        return Ok(false);
+    };
+    if saved.version != super::RECEIPT_VERSION
+        || saved.model != model
+        || saved.canonical_path != path
+        || saved.directory != Inode::of(&path.symlink_metadata()?)
+        || !matches!(&saved.format, Some(super::ReceiptFormat::Gguf { weights_quantization, .. })
+            if weights_quantization != catalog::LINUX_WEIGHTS_QUANTIZATION)
+    {
+        return Ok(false);
+    }
+    pinned_manifest(&saved).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the GGUF receipt disagrees with the catalog",
+        )
+    })?;
+    Ok(true)
+}
+
+/// Resolve a pinned installation from its receipt. The live directory
+/// can already contain another tier, or only part of the old installation.
+fn pinned_manifest(saved: &Receipt) -> io::Result<ArtifactManifest> {
+    let entry = catalog::catalog_entry(&saved.model).ok_or_else(invalid)?;
+    #[cfg(target_os = "linux")]
+    let (pin, manifest) = {
+        let Some(super::ReceiptFormat::Gguf {
+            weights_quantization,
+            projector_quantization,
+        }) = &saved.format
+        else {
+            return Err(invalid());
+        };
+        if projector_quantization != catalog::LINUX_PROJECTOR_QUANTIZATION {
+            return Err(invalid());
+        }
+        let tier = catalog::find_tier(catalog::linux_ladder(entry), weights_quantization)
+            .ok_or_else(invalid)?;
+        (
+            entry.linux_candidate.model_artifact,
+            catalog::linux_tier_manifest(entry, tier),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (pin, manifest) = {
+        if saved.format.is_some() {
+            return Err(invalid());
+        }
+        (entry.mac_artifact, catalog::mac_download_manifest(entry))
+    };
+    let manifest = manifest.map_err(io::Error::other)?;
+    // Validate the whole set before the first move, even if some files
+    // are already in trash or shared with another installation.
+    if saved.repository != pin.repository
+        || saved.revision != pin.revision
+        || saved.artifacts.len() != manifest.artifacts().len()
+        || !manifest.artifacts().iter().all(|artifact| {
+            saved.artifacts.get(artifact.path()).is_some_and(|file| {
+                file.sha256 == artifact.sha256() && file.identity.size == artifact.size()
+            })
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(manifest)
 }
 
 impl Retirement {
@@ -220,7 +310,16 @@ impl Retirement {
         {
             return Err(invalid());
         }
-        Ok(Self { name, saved })
+        let manifest = pinned_manifest(&saved)?;
+        Ok(Self {
+            name,
+            saved,
+            manifest,
+        })
+    }
+
+    pub(crate) fn manifest(&self) -> &ArtifactManifest {
+        &self.manifest
     }
 
     /// Commit point for a removal. A lost reply cannot turn a retry into a
@@ -258,50 +357,33 @@ impl Retirement {
         config: &Directory,
         weights: &Directory,
         trash: &Directory,
-        manifest: &ArtifactManifest,
         shared: &BTreeSet<String>,
     ) -> io::Result<u64> {
         let reinstalled = registered(config, &self.saved.model, weights.path())?;
-        self.cleanup(
-            config,
-            trash,
-            manifest,
-            (!reinstalled).then_some((weights, shared)),
-        )
+        self.cleanup(config, trash, (!reinstalled).then_some((weights, shared)))
     }
 
     /// A keep can clear old trash, but it never supplies a source from
     /// which to move weights.
-    pub(crate) fn finish_trash(
-        self,
-        config: &Directory,
-        trash: &Directory,
-        manifest: &ArtifactManifest,
-    ) -> io::Result<u64> {
-        self.cleanup(config, trash, manifest, None)
+    pub(crate) fn finish_trash(self, config: &Directory, trash: &Directory) -> io::Result<u64> {
+        self.cleanup(config, trash, None)
     }
 
     fn cleanup(
         self,
         config: &Directory,
         trash: &Directory,
-        manifest: &ArtifactManifest,
         source: Option<(&Directory, &BTreeSet<String>)>,
     ) -> io::Result<u64> {
         // No weight may move until the retirement plan is durable.
         config.descriptor().sync_all()?;
         let mut bytes = 0;
-        for artifact in manifest.artifacts() {
+        for artifact in self.manifest.artifacts() {
             let name = artifact.path();
             if name.contains('/') || matches!(name, "." | "..") {
                 return Err(invalid());
             }
-            let expected = self
-                .saved
-                .artifacts
-                .get(name)
-                .filter(|file| file.sha256 == artifact.sha256())
-                .ok_or_else(invalid)?;
+            let expected = self.saved.artifacts.get(name).ok_or_else(invalid)?;
             if stamp(trash, name, artifact.size())?.is_none() {
                 let Some((weights, shared)) = source else {
                     continue;

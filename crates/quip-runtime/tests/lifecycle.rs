@@ -325,6 +325,222 @@ async fn committed_stop_finishes_when_the_controller_disconnects_without_reading
 }
 
 #[tokio::test]
+async fn a_service_update_waits_for_idle_memory_only_chats_on_other_connections() {
+    for anonymous in [false, true] {
+        let fixture = Fixture::new();
+        let (daemon, mut client) = fixture.start().await;
+        let mut chat = bounded(Client::connect(&fixture.paths)).await.unwrap();
+        let request = Box::new(CommandRequest::new(fixture.create_session()));
+        let creation = request.id;
+        let environment = InlineEnvironment(String::new());
+        let action = if anonymous {
+            ClientAction::OpenAnonymous {
+                request,
+                environment,
+                source: None,
+            }
+        } else {
+            ClientAction::OpenEphemeral {
+                request,
+                environment,
+            }
+        };
+        let ServerResult::Command(receipt) = bounded(chat.request(action)).await.unwrap() else {
+            panic!("expected a new chat");
+        };
+        if anonymous {
+            let CommandResult::Session(session) = receipt.result else {
+                panic!("expected a session");
+            };
+            remote_error(
+                bounded(chat.request(ClientAction::PreviewUpdate {
+                    session_id: session.id,
+                    creation,
+                    allow: true,
+                }))
+                .await,
+                ErrorCode::Conflict,
+            );
+        }
+
+        // The service marker distinguishes an update from an ordinary stop.
+        let ticket = ShutdownTicket::new(&inspect(&mut client).await, false);
+        prepared(&mut client, &ticket).await;
+        bounded(abort_shutdown(&mut client, &ticket)).await.unwrap();
+
+        let service = fixture.paths.config.join("service");
+        fs::create_dir_all(&service).unwrap();
+        fs::write(service.join("update.json"), "{}").unwrap();
+        let ticket = ShutdownTicket::new(&inspect(&mut client).await, false);
+        let refused = bounded(prepare_shutdown(&mut client, &ticket))
+            .await
+            .unwrap();
+        assert_eq!(phase(&refused), ShutdownPhase::Refused);
+        assert!(refused.admission_open);
+        assert!(
+            refused
+                .operation
+                .unwrap()
+                .reason
+                .unwrap()
+                .contains("temporary chat")
+        );
+
+        drop(chat);
+        let ticket = bounded(async {
+            loop {
+                let ticket = ShutdownTicket::new(&inspect(&mut client).await, false);
+                let status = prepare_shutdown(&mut client, &ticket).await.unwrap();
+                match phase(&status) {
+                    ShutdownPhase::Prepared => break ticket,
+                    ShutdownPhase::Refused => sleep(Duration::from_millis(10)).await,
+                    phase => panic!("unexpected shutdown phase {phase:?}"),
+                }
+            }
+        })
+        .await;
+        bounded(abort_shutdown(&mut client, &ticket)).await.unwrap();
+        daemon.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_late_preview_withdrawal_cannot_cancel_a_prepared_switch() {
+    let fixture = Fixture::new();
+    let (daemon, mut controller) = fixture.start().await;
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let request = Box::new(CommandRequest::new(fixture.create_session()));
+    let creation = request.id;
+    let Command::CreateSession { id: session_id, .. } = request.command else {
+        unreachable!()
+    };
+    bounded(owner.request(ClientAction::OpenEphemeral {
+        request,
+        environment: InlineEnvironment(String::new()),
+    }))
+    .await
+    .unwrap();
+    let service = fixture.paths.config.join("service");
+    fs::create_dir_all(&service).unwrap();
+    fs::write(service.join("update.json"), "{}").unwrap();
+
+    let update = |allow| ClientAction::PreviewUpdate {
+        session_id,
+        creation,
+        allow,
+    };
+    bounded(owner.request(update(true))).await.unwrap();
+    let ticket = ShutdownTicket::new(&inspect(&mut controller).await, false);
+    prepared(&mut controller, &ticket).await;
+    remote_error(bounded(owner.request(update(false))).await, ErrorCode::Busy);
+    let committed = bounded(commit_shutdown(&mut controller, &ticket))
+        .await
+        .unwrap();
+    assert_eq!(phase(&committed), ShutdownPhase::Committed);
+    daemon.finish().await;
+}
+
+#[tokio::test]
+async fn only_an_untouched_bound_preview_can_yield_to_a_service_update() {
+    let fixture = Fixture::new();
+    let (daemon, mut controller) = fixture.start().await;
+    let mut owner = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let mut side = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let request = Box::new(CommandRequest::new(fixture.create_session()));
+    let creation = request.id;
+    let Command::CreateSession { id: session_id, .. } = request.command else {
+        unreachable!()
+    };
+    bounded(owner.request(ClientAction::OpenEphemeral {
+        request,
+        environment: InlineEnvironment(String::new()),
+    }))
+    .await
+    .unwrap();
+    let service = fixture.paths.config.join("service");
+    fs::create_dir_all(&service).unwrap();
+    fs::write(service.join("update.json"), "{}").unwrap();
+
+    let update = |allow| ClientAction::PreviewUpdate {
+        session_id,
+        creation,
+        allow,
+    };
+    remote_error(
+        bounded(side.request(update(true))).await,
+        ErrorCode::Conflict,
+    );
+    for (id, key) in [(SessionId::new(), creation), (session_id, CommandId::new())] {
+        remote_error(
+            bounded(owner.request(ClientAction::PreviewUpdate {
+                session_id: id,
+                creation: key,
+                allow: true,
+            }))
+            .await,
+            ErrorCode::Conflict,
+        );
+    }
+
+    for _ in 0..2 {
+        assert!(matches!(
+            bounded(owner.request(update(true))).await.unwrap(),
+            ServerResult::PreviewUpdate
+        ));
+    }
+    bounded(owner.request(ClientAction::GetSession { session_id }))
+        .await
+        .unwrap();
+    let ticket = ShutdownTicket::new(&inspect(&mut controller).await, false);
+    prepared(&mut controller, &ticket).await;
+    // Too late for this ticket. If the controller aborts, the lease
+    // is still withdrawn for the next attempt.
+    remote_error(bounded(owner.request(update(false))).await, ErrorCode::Busy);
+    bounded(abort_shutdown(&mut controller, &ticket))
+        .await
+        .unwrap();
+    let ticket = ShutdownTicket::new(&inspect(&mut controller).await, false);
+    let status = bounded(prepare_shutdown(&mut controller, &ticket))
+        .await
+        .unwrap();
+    assert_eq!(phase(&status), ShutdownPhase::Refused);
+
+    // Another connection for this same lifetime can change the private
+    // journal. A delayed heartbeat cannot give up that change.
+    bounded(owner.request(update(true))).await.unwrap();
+    bounded(side.request(ClientAction::BindEphemeral {
+        session_id,
+        creation,
+    }))
+    .await
+    .unwrap();
+    execute(
+        &mut side,
+        Command::RenameSession {
+            session_id,
+            expected_revision: 0,
+            name: "keep this draft".into(),
+        },
+    )
+    .await;
+    let ticket = ShutdownTicket::new(&inspect(&mut controller).await, false);
+    let status = bounded(prepare_shutdown(&mut controller, &ticket))
+        .await
+        .unwrap();
+    assert_eq!(phase(&status), ShutdownPhase::Refused);
+    bounded(owner.request(update(false))).await.unwrap();
+    remote_error(
+        bounded(owner.request(update(true))).await,
+        ErrorCode::Conflict,
+    );
+    assert!(matches!(
+        bounded(owner.request(ClientAction::GetSession { session_id })).await.unwrap(),
+        ServerResult::Session(session) if session.name == "keep this draft"
+    ));
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn ordinary_busy_stop_refuses_without_pausing_and_restores_admission() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;

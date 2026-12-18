@@ -207,6 +207,10 @@ async fn run_client(
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
     let rebind = options.drafts.as_ref().and_then(crate::Drafts::session);
+    let mut preview_update = upgrade::Preview::new(
+        &launch.setup,
+        options.registered_client && options.updated_client.is_some() && !paths.is_remote(),
+    );
     let (opening, work) = network::prepare(paths.clone(), launch, rebind, action_rx, updates);
     let worker = tokio::spawn(work);
     struct Worker(tokio::task::JoinHandle<()>);
@@ -296,6 +300,11 @@ async fn run_client(
     let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
     theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
+    // This only observes the local service record. The updater checks
+    // the source on its own five-minute schedule. The local generation
+    // can change even while the remote daemon stays connected.
+    let mut installed = tokio::time::interval(Duration::from_secs(5));
+    installed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Saved agent permissions another terminal changed reach this chat's
     // extension commands within a second, also while it is idle.
     let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
@@ -304,6 +313,7 @@ async fn run_client(
     let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
+        preview_update.sync(&app, &actions);
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.logo_visible && app.logo_frame != frame {
             frames.receive(Cause::Logo, dirty);
@@ -452,6 +462,7 @@ async fn run_client(
                 Some(Ok(event)) => {
                     let mut exit = false;
                     probe.filter(event, |event| {
+                    preview_update.delivered(&event, &app, &actions, &mut upgrade);
                         frames.receive(Cause::of(&event), dirty);
                         schedule.receive(&event);
                         let (quit, redraw) = app.event(event, &actions);
@@ -468,12 +479,17 @@ async fn run_client(
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
             },
+            _ = installed.tick(), if options.updated_client.is_some() => {
+                upgrade.observe(options.updated_client.as_ref(), &app);
+            }
             _ = sleep_until(upgrade_at), if upgrade_at.is_some() => {
                 upgrade.check(options.updated_client.as_ref(), &mut app);
             }
             executable = upgrade.resolved(), if !app.attachments.reading && app.attachments.paste.is_none() => {
                 if let Some(executable) = executable
+                    && upgrade.may_reopen(&app)
                     && let Some(drafts) = app.snapshot_for_update()
+                    && (upgrade.required() || !schedule::input_ready())
                 {
                     app.hide_terminal_notice();
                     app.release_images();
@@ -483,8 +499,10 @@ async fn run_client(
                         executable, drafts, terminal: terminal_mode,
                     })));
                 }
-                app.status = app.update_unavailable();
-                dirty = true;
+                if upgrade.required() {
+                    app.status = app.update_unavailable();
+                    dirty = true;
+                }
             }
             update = update_rx.recv() => match update {
                 Some(update) if app.unchanged_mcp_view(&update) => {}
@@ -520,6 +538,7 @@ async fn run_client(
                 schedule.ticked(Instant::now());
                 let mut exit = false;
                 probe.tick(|event| {
+                    preview_update.delivered(&event, &app, &actions, &mut upgrade);
                     frames.receive(Cause::of(&event), dirty);
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
@@ -2866,6 +2885,7 @@ impl App {
             Action::New { .. }
                 | Action::Anonymous { .. }
                 | Action::Attach(_)
+                | Action::AttachAgent(_)
                 | Action::AgentActivity {
                     action: agents::Action::Open(_) | agents::Action::Parent,
                     ..

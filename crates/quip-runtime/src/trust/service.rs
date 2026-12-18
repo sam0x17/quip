@@ -70,6 +70,14 @@ pub(crate) struct TrustContext {
     pub(crate) ephemeral: Option<GrantCell>,
 }
 
+/// A read-only scan for the MCP manager. The supervisor checks the binding
+/// again and re-evaluates saved decisions before acting on any global server.
+pub(crate) struct McpReview {
+    pub(crate) context: TrustContext,
+    pub(crate) scan: ProjectScan,
+    pub(crate) environment_revision: u64,
+}
+
 /// How a turn's scan of its chat's folder went.
 pub(crate) enum TurnScan {
     Scanned(Arc<ProjectScan>),
@@ -90,6 +98,9 @@ pub(crate) struct ProjectTrust {
     /// settings file cannot be read.
     policy: Mutex<Option<DefaultProjectTrust>>,
     workers: Arc<Semaphore>,
+    // A timed-out filesystem read holds its permit until the worker exits.
+    // Repeated manager polls must leave turn and trust workers available.
+    mcp_reviews: Arc<Semaphore>,
     /// Orphaned grants which could not be removed on disk. Never lend
     /// one to a competing creation with the same ID.
     orphaned: Mutex<HashMap<SessionId, u64>>,
@@ -114,6 +125,7 @@ impl ProjectTrust {
             paths,
             policy: Mutex::new(None),
             workers: Arc::new(Semaphore::new(WORKERS)),
+            mcp_reviews: Arc::new(Semaphore::new(2)),
             orphaned: Mutex::default(),
             baselines: Mutex::default(),
             baseline_wait: BASELINE_WAIT,
@@ -299,6 +311,46 @@ impl ProjectTrust {
             Ok(Some(Err(_))) | Err(_) => TurnScan::Failed,
             Ok(None) => TurnScan::Cancelled,
         }
+    }
+
+    /// Scan before the request enters the supervisor queue. Even a cold
+    /// executable hash therefore cannot hold up cancellation or another
+    /// chat. A timeout leaves global connects off until a successful review.
+    pub(crate) async fn review_mcp(
+        self: &Arc<Self>,
+        journal: &JournalHandle,
+        bound: Option<&Arc<EphemeralChat>>,
+        session_id: SessionId,
+        extensions: LaunchExtensions,
+    ) -> Option<Box<McpReview>> {
+        let review = async {
+            let chat = ChatSource::find(journal, bound, session_id).await.ok()?;
+            if chat.session.archived || chat.session.parent_id.is_some() {
+                return None;
+            }
+            self.settle_baseline(session_id, &Cancellation::new()).await;
+            let trust = self.clone();
+            preparation::readonly(self.mcp_reviews.clone(), &Cancellation::new(), move |_| {
+                let Ok(mut context) = chat.context(&trust.paths) else {
+                    return Ok(None);
+                };
+                context.extensions = extensions;
+                let Ok(scan) = trust.scan_for(&context, ScanMode::McpView) else {
+                    return Ok(None);
+                };
+                Ok(Some(Box::new(McpReview {
+                    context,
+                    scan,
+                    environment_revision: chat.session.environment_revision(),
+                })))
+            })
+            .await
+            .ok()??
+        };
+        tokio::time::timeout(Duration::from_secs(3), review)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The chat's view, which writes nothing. A child chat's view follows

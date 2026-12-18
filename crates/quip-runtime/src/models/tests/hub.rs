@@ -446,14 +446,23 @@ impl ModelSource for HubSource {
         })
     }
 
-    fn verified(&self, _config: &Path, model: &str, directory: &Path) -> Option<PathBuf> {
+    fn verified(
+        &self,
+        _config: &Path,
+        model: &str,
+        directory: &Path,
+    ) -> Option<crate::models::storage::Installation> {
         let canonical = directory.canonicalize().ok()?;
         self.receipts
             .lock()
             .unwrap()
             .get(model)
             .filter(|verified| **verified == canonical)
-            .cloned()
+            .map(|verified| crate::models::storage::Installation {
+                location: verified.clone(),
+                name: format!("Fixture {model}"),
+                manifest: self.manifest(model),
+            })
     }
 
     fn verify(

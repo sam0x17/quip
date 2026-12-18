@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! The Claude Code and Codex import ledger and its commit transaction.
+//! The external import ledger and its commit transaction.
 //! Every transcript here is synthetic.
 
 use quip_store::{
@@ -396,6 +396,88 @@ fn receipts_replay_and_repeats_find_the_first_chat() {
     assert_ne!(grown.session.id, first.session.id);
     assert_eq!(ledger_rows(&journal, "foreign_import_sources"), 2);
     assert_eq!(ledger_rows(&journal, "foreign_import_receipts"), 3);
+}
+
+fn antigravity(journal: &Journal, data: &[u8]) -> PreparedForeignImport {
+    let mut next = prepared(journal, data, 1);
+    next.identity.format = ExternalAgent::Antigravity;
+    next.entries[0].payload = notice(import_start_notice(
+        ExternalAgent::Antigravity,
+        &next.source_file,
+        "9f2c",
+        "undated",
+    ));
+    next
+}
+
+#[test]
+fn an_antigravity_import_preserves_older_receipts_and_separates_identical_ids() {
+    let mut journal = journal();
+    let command = request();
+    let data = b"same bytes";
+    let first = journal
+        .store
+        .import_foreign(&command, prepared(&journal, data, 1), 2000)
+        .unwrap();
+    assert_eq!(journal.version(), 12);
+    let before = journal.backups();
+    // A sparse rowid makes accidental renumbering during the table copy
+    // visible. The ledger uses it to break ties on the creation time.
+    journal
+        .connection()
+        .execute("UPDATE foreign_import_sources SET rowid = 98", [])
+        .unwrap();
+    let second = journal
+        .store
+        .import_foreign(&request(), antigravity(&journal, data), 2100)
+        .unwrap();
+    assert!(second.applied);
+    assert_ne!(first.session.id, second.session.id);
+    assert_eq!((journal.version(), journal.backups()), (23, before + 1));
+    let replay = journal
+        .store
+        .replay_foreign_import(&command, &identity(data))
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.session.id, first.session.id);
+    let duplicate = journal
+        .store
+        .import_foreign(&request(), antigravity(&journal, data), 2200)
+        .unwrap();
+    assert_eq!(duplicate.session.id, second.session.id);
+    assert!(!duplicate.applied);
+    assert_eq!(journal.backups(), before + 1);
+    let conn = journal.connection();
+    let rowid: i64 = conn
+        .query_row(
+            "SELECT rowid FROM foreign_import_sources WHERE session_id = ?1",
+            [first.session.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rowid, 98);
+    let violations: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
+    assert!(
+        conn.execute("DELETE FROM foreign_import_sources", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("DELETE FROM foreign_import_entries", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("DELETE FROM foreign_import_revisions", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("DELETE FROM foreign_import_receipts", [])
+            .is_err()
+    );
 }
 
 #[test]
@@ -795,6 +877,74 @@ fn copy_to(source: &Journal, chat: SessionId, target: &mut Journal) -> Session {
         )
         .unwrap()
         .0
+}
+
+#[test]
+fn native_copies_take_the_new_schema_only_for_antigravity_provenance() {
+    let mut source = journal();
+    let older = source
+        .store
+        .import_foreign(&request(), prepared(&source, SOURCE, 1), 2_000)
+        .unwrap();
+    let newer = source
+        .store
+        .import_foreign(&request(), antigravity(&source, SOURCE), 2_100)
+        .unwrap();
+    let mut target = journal();
+    copy_to(&source, older.session.id, &mut target);
+    assert_eq!(target.version(), 10);
+    let backups = target.backups();
+
+    // A stale inspection with a replaced public digest must not allow
+    // the new source to be recorded under the old schema.
+    let mut bytes = Vec::new();
+    source
+        .store
+        .export_session_jsonl(older.session.id, &source.blobs, &mut bytes, 3_000)
+        .unwrap();
+    let mut stale = inspect_session_export(&bytes[..]).unwrap();
+    bytes.clear();
+    source
+        .store
+        .export_session_jsonl(newer.session.id, &source.blobs, &mut bytes, 3_000)
+        .unwrap();
+    stale.sha256 = digest(&bytes);
+    let refused = target.store.import_session_export(
+        &bytes[..],
+        &target.blobs,
+        quip_store::SessionImportRequest {
+            export: &stale,
+            cwd: "/synthetic/copy",
+            environment: EnvironmentId::new(),
+        },
+        4_000,
+    );
+    assert!(matches!(refused, Err(StoreError::Invalid(_))));
+    assert_eq!((target.version(), target.backups()), (10, backups));
+    assert_eq!(ledger_rows(&target, "session_imports"), 1);
+
+    let copy = copy_to(&source, newer.session.id, &mut target);
+    assert_eq!((target.version(), target.backups()), (23, backups + 1));
+    assert_eq!(ledger_rows(&target, "foreign_import_sources"), 0);
+    let again = copy_to(&source, newer.session.id, &mut target);
+    assert_eq!(again.id, copy.id);
+    assert_eq!(target.backups(), backups + 1);
+
+    // Copies of copies carry the same metadata into fresh journals.
+    let mut fresh = journal();
+    let next = copy_to(&target, copy.id, &mut fresh);
+    assert_eq!((fresh.version(), fresh.backups()), (23, 1));
+    let format: String = fresh
+        .connection()
+        .query_row(
+            "SELECT json_extract(record, '$.foreign_imports[0].format')
+             FROM session_imports WHERE session_id = ?1",
+            [next.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(format, "antigravity");
+    begin_turn(&mut fresh.store, &next).unwrap();
 }
 
 #[test]

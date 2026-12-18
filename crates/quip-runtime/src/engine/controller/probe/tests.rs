@@ -1418,6 +1418,34 @@ async fn an_instance_count_change_applies_and_a_failed_launch_rolls_back() {
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn a_service_update_waits_for_the_running_probe_to_finish() {
+    use crate::lifecycle::{abort_shutdown, lifecycle_status, prepare_shutdown};
+
+    let mut harness = Harness::new(Some(RESULT_262K));
+    let mut client = harness.start().await;
+    capacity(&mut client, start(CapacityStart::Idle)).await;
+    let pid = harness.script.measuring().await;
+    bounded(super::script::refuse_update_during_transition(
+        &harness.paths,
+        &mut client,
+    ))
+    .await;
+    assert!(alive(pid));
+    let status = engine(&mut client, EngineCommand::Status).await.unwrap();
+    assert_eq!(status.probe.unwrap().phase, CapacityPhase::Measuring);
+
+    harness.script.release();
+    assert_eq!(finished(&mut client).await.phase, CapacityPhase::Applied);
+    let ticket = ShutdownTicket::new(&lifecycle_status(&mut client).await.unwrap(), false);
+    let prepared = bounded(prepare_shutdown(&mut client, &ticket))
+        .await
+        .unwrap();
+    assert_eq!(prepared.operation.unwrap().phase, ShutdownPhase::Prepared);
+    bounded(abort_shutdown(&mut client, &ticket)).await.unwrap();
+    harness.stop().await;
+}
+
 /// `quip engine stop` and `quip stop` during a probe end it within the
 /// bound; engine status is answered while it measures.
 #[tokio::test]
@@ -2424,6 +2452,13 @@ async fn a_lifecycle_stop_ends_a_swap_without_launching_a_generation() {
     let mut client = harness.start().await;
     let launched = harness.generations();
     let (_stream, _, _) = draining_swap(&mut harness, &mut client, &upstream).await;
+    // An ordinary update leaves the swap running. Force still owns the stop.
+    bounded(super::script::refuse_update_during_transition(
+        &harness.paths,
+        &mut client,
+    ))
+    .await;
+    assert!(engine(&mut client, EngineCommand::Status).await.is_err());
     let status = crate::lifecycle::lifecycle_status(&mut client)
         .await
         .unwrap();

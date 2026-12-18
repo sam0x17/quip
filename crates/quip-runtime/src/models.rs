@@ -1215,8 +1215,20 @@ impl ModelService {
             let (config, model, destination) = (config.clone(), model.clone(), destination.clone());
             blocking(move || source.verified(&config, &model, &destination)).await
         };
-        if let Some(Some(location)) = verified {
-            return Outcome::Installed(location);
+        let Some(verified) = verified else {
+            return stopped_unexpectedly();
+        };
+        if let Some(installed) = verified {
+            self.update(id, |entry| {
+                let job = &mut entry.record.job;
+                job.name = installed.name;
+                job.progress.total_bytes = installed.manifest.total_bytes();
+                job.progress.total_files = installed.manifest.artifacts().len() as u32;
+            });
+            return Outcome::Installed(installed.location);
+        }
+        if let Err(error) = storage::check_default_download(&config, plan.entry, &destination) {
+            return failed(ModelFailureKind::Storage, false, error.to_string(), None);
         }
 
         // Disk preflight: what the download still writes, plus the margin.

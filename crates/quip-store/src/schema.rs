@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("goal_inputs.sql"),
     include_str!("queued_bodies.sql"),
     include_str!("agents/timers.sql"),
+    include_str!("foreign_import/antigravity.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -59,6 +60,7 @@ pub(super) const SYSTEM_BLOBS_SCHEMA_VERSION: u32 = 19;
 pub(super) const GOAL_INPUTS_SCHEMA_VERSION: u32 = 20;
 pub(super) const QUEUED_BODIES_SCHEMA_VERSION: u32 = 21;
 pub(super) const TIMER_SCHEMA_VERSION: u32 = 22;
+pub(super) const ANTIGRAVITY_SCHEMA_VERSION: u32 = 23;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -196,17 +198,13 @@ fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     )
 }
 
-/// The Claude Code and Codex import ledger. It is created by the first
-/// import, so a journal that never imports one stays readable by older
-/// releases.
-pub(super) fn activate_interchange(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
-    apply_steps(
-        tx,
-        path,
-        validate(tx, SCHEMA_VERSION)?,
-        INTERCHANGE_SCHEMA_VERSION,
-        MIGRATIONS,
-    )
+/// Only the first Antigravity import needs the wider source constraint.
+pub(super) fn activate_interchange(
+    tx: &Transaction<'_>,
+    path: Option<&Path>,
+    target: u32,
+) -> Result<()> {
+    apply_steps(tx, path, validate(tx, SCHEMA_VERSION)?, target, MIGRATIONS)
 }
 
 /// Whether the journal has taken the environment-binding step, so its

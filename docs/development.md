@@ -370,7 +370,8 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update` | At each automatic check in every terminal using this installation |
+| `client` | `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `capacity.plan`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts. The next Mac engine launch checks `capacity.plan` |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when both settings use the same managed engine | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in managed engines](#installed-models-in-managed-engines) |
@@ -571,13 +572,20 @@ again, so the footer's ` (auto)` follows at once; a save of only the goals
 setting reports `Settings saved. Goal recovery uses it at the next daemon
 start.`
 
-**Inference backend**, **MCP servers: N of M enabled** and **Extensions: N of
-M enabled** open read-only pages. The backend page gives the mode, the model,
+**Inference backend** and **MCP servers: N of M enabled** open read-only pages. The backend page gives the mode, the model,
 an external endpoint, the configured context and output tokens, the ceiling
 the daemon uses and why, and the system prompt's and tools' tokens; change the
-backend with `quip setup`. The MCP and extension pages list each entry as
-enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
-`quip settings edit`. **Terminal interface**, after **Appearance**, opens the
+backend with `quip setup`. The MCP page lists each global server and its
+enabled flag. Manage these servers in `/mcp`.
+
+**Extensions: N of M enabled** lists global extensions. Click a row or
+press Enter or Space to switch it. Save the draft to apply the switches
+on next use, or discard it to leave the extensions unchanged. If the
+settings file changed while you were choosing extensions, reopen the
+settings and review the new revision before saving. Project trust and
+launch restrictions still apply.
+
+**Terminal interface**, after **Appearance**, opens the
 [terminal preferences](#terminal-preferences), including the delivery modes
 for steering and follow-up messages. **Default project trust** sits between
 Quiet startup and Double Escape and selects the fallback described under
@@ -615,7 +623,7 @@ a separate file.
 | Permissions | `[agents.permissions]` | **Agent permissions and coordination** | `immediate` |
 | Fan-out, depth, workspace | `agents.max_fan_out`, `agents.root_fan_out`, `agents.max_depth`, `agents.default_workspace` | **Agent permissions and coordination** | `next_use` |
 | MCP servers | `[mcp]` | **MCP servers** (read-only) | `next_use` |
-| Extensions | `[extensions]` | **Extensions** (read-only) | `next_use` |
+| Extensions | `[extensions]` | **Extensions** | `next_use` |
 | Update checks | `auto_update` | **Automatic Quip updates** | `client` |
 | Model retry | `retry.enabled` | **Automatic model retry** | `next_use` |
 
@@ -2269,19 +2277,29 @@ its footer. Status reports capacity in `data.capacity`. Look for
 `data.models` for unfinished [model installs](#model-install-jobs),
 resumable failures and downloads that require a terminal.
 
-The Cargo install from the official Git repository follows `main`. Opening a
-terminal chat starts a background check at most once an hour. A successful
-`quip connect` starts the same check on both machines, each using its own
-update setting. If a new commit
-is available, Quip builds that revision with Cargo and the locked
-dependencies. It waits for active work to finish, starts the new daemon, then
-switches the installed command. Open a new terminal chat to use the new CLI.
-An open chat waits for the new daemon and reconnects, as [updates, restarts
-and queued turns](#updates-restarts-and-queued-turns) describes. To check
-immediately, run `quip update --wait`. To disable checks on launch, clear
-**Automatic Quip updates** in `/settings` or set `auto_update = false` in
-`~/.quip/settings.toml`. Cargo installs pinned to a tag, commit, or another
-branch keep their selected source.
+The Cargo install from the official Git repository follows `main` by
+default. Quip checks in the background when a terminal chat opens and
+every five minutes while it stays open. Terminals share one check interval
+per installation. With `quip connect`, both machines check their own
+installations using their own settings. The remote check uses the existing
+SSH connection and never repeats chat selection or creation.
+
+Quip builds a new revision with Cargo and the locked dependencies. It waits
+for active turns and background jobs across the daemon to finish before
+switching the daemon and installed command. A capacity probe can finish
+before the switch. The compact footer shows the build and any queued
+update. An untouched blank local tab can reopen without saving a chat.
+Editing the tab, changing its setup or using a temporary chat holds the
+update until you save or close that chat. An update already building or waiting continues after
+you close the terminal. See [updates, restarts and queued turns](#updates-restarts-and-queued-turns)
+for how an open chat reconnects.
+
+To check immediately, run `quip update --wait`. To disable background checks,
+clear **Automatic Quip updates** in `/settings` or set `auto_update = false`
+in `~/.quip/settings.toml`. Each check reads the current setting. An automatic
+updater also checks it again after building and while waiting for idle work.
+`quip --offline` skips checks for that terminal. Cargo installs pinned to a
+tag, commit or another branch keep their selected source.
 
 Updates from the official Git repository reuse Cargo build output in
 `~/.quip/target` (under `QUIP_CONFIG_HOME` when set). Each revision still
@@ -2583,8 +2601,12 @@ What a terminal chat shows:
   ` • update 1e0240e8 queued` while a queued update waits for idle work.
 - A terminal opened while no daemon answers prints the state on stderr, as
   `quip: Restarting the daemon…`, and opens once one does.
-- When a newer daemon rejects an open terminal's protocol, the terminal
-  checks its own local managed installation for a verified replacement.
+- An idle terminal checks its local managed installation every five seconds
+  for a verified replacement. This local check reads the installation
+  record without contacting the network. If a chat starts work during
+  verification, the switch waits until the chat is idle again.
+  Quip keeps a working SSH chat connected when only the local client
+  changes. A protocol refusal triggers an immediate check in either case.
   It waits through activation, releases the screen and any SSH tunnel, then
   starts the installed client on the same saved chat. An unsaved local
   draft stays unsaved. The private handoff includes the cursor, attachment
@@ -3452,8 +3474,17 @@ reads the saved decisions again, so a decision saved elsewhere, such as by
 another terminal or the CLI, refuses the next call with `MCP tool configuration
 changed or access was disabled.` and drops the tool from the next request. Each
 start checks the executable and the referenced files against the decision once
-more. The `/mcp` manager still lists global servers only. `quip mcp status`
-also lists the project servers found in the folders of chats with MCP servers
+more.
+
+The `/mcp` manager also checks project definitions before connecting global
+servers. A trusted override hides the global server even before the first
+turn. While a change awaits review the manager explains why the global
+definition applies. Project rows show the connection and tools from the
+chat, when available. Opening the manager does not start a project server.
+Use `/trust` to review access. If the scan fails or takes more than three
+seconds, reopen `/mcp` to retry before connecting a global server.
+
+`quip mcp status` also lists the project servers found in the folders of chats with MCP servers
 in use, each with `"source": "project"` and its `project_root`, enabled while a
 decision admits it for one of those chats. `quip mcp status notes` prints a
 list of every row named `notes`: the global server's and each project folder's.
@@ -3465,7 +3496,7 @@ connected, disconnected, failed with its error, or unavailable with the
 reason), its command line, or its URL without userinfo and with each query
 value shown as `…`, a connect attempt number that only the chat's own connects
 advance, and the tools it offers under the names its server gave. A view can
-connect the chat's enabled servers. Such a connect runs in the background for
+connect the chat's enabled global servers. Such a connect runs in the background for
 up to 30 seconds and holds no lock a turn waits on: a turn waits at most 3
 seconds for it, once, and otherwise leaves the server out of its model requests
 until it finishes. A view never retries a server whose connection failed.
@@ -4147,7 +4178,7 @@ says so in the plan line:
 GPUs: 2 of 2 used for one copy of the model, split by layers
   GPU 0 (GPU-e97ced9a…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free; layers 0–19 and the vision projector
   GPU 1 (GPU-f3a81c52…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,210 MiB free; layers 20–39 and the output layer
-Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M would fit 757,760 tokens on 2 GPUs but is not available for download in this release
+Plan: Q3_K_M, predicted ceiling 933,888 tokens across 2 GPUs; Q4_K_M fits 757,760 tokens on 2 GPUs. This plan uses Q3_K_M
 ```
 
 A GPU the model does not use reads `not used, compute 6.1, needs 8.9` or
@@ -4164,8 +4195,10 @@ such as `Plan: Q3_K_M, predicted ceiling 184,320 tokens; Q4_K_M needs 24,880
 MiB …` and `Disk: Q3_K_M weights need 30,615,031,392 bytes in …; … free`, or
 `Disk: verified Q3_K_M weights in …; nothing to download`. A GPU that is
 eligible but too busy to hold the model now is a notice, not a refusal: setup
-continues and the probe waits for the memory. Only Q3_K_M has download pins,
-so it is the tier the plan chooses. `--allow-unqualified-gpu` (with
+continues and the probe waits for the memory. Setup downloads Q3_K_M.
+Both tiers have pinned files. A verified Q4_K_M installation keeps its own
+capacity plan. The Q4_K_M split still needs hardware and quality checks.
+Use separate directories for different tiers. `--allow-unqualified-gpu` (with
 `--linux-candidate`) accepts an NVIDIA GPU that meets every requirement but is
 not a qualified model, and saves that choice (see the settings above). When
 setup refuses such a GPU, the refusal ends with `To use the NVIDIA RTX 6000
@@ -5566,6 +5599,30 @@ Current limits:
   scripts. Its tree filters hide entries but keep the full tree's indentation,
   and its sidebar opens with a toggle on narrow screens.
 
+### Antigravity conversation transfer
+
+The [transfer guide](interchange.md#antigravity-cli) covers consent, CLI
+commands, omissions and manual continuation. The implementation targets
+the published ACP interface for Antigravity CLI 1.5.30 on macOS and Linux.
+Quip negotiates version 1, checks list and load support and accepts only
+notifications for the requested session during loading. The CLI advertises
+no filesystem or terminal access. Server requests, unexpected messages,
+missing tool outcomes and over-limit replay fail the transfer. No model
+prompt, external file read or tool invocation is part of replay.
+
+The daemon validates the filtered JSONL before fitting the history. A
+duplicate uses the existing receipt. Schema 23 adds Antigravity to the
+foreign source ledger on the first import that needs it, including when
+a native Quip copy contains that provenance. Older journals stay on their
+existing format until use. Protocol 17 adds the new source and target.
+An export uses an explicit history budget of at least 8,192 tokens and a
+conservative byte count that includes Markdown formatting.
+
+Run `cargo test -p quip-cli --test skill_transfer -- antigravity` for a
+synthetic trip through the CLI, daemon, resumed chat and local export.
+The fixture handles only ACP initialization, listing and loading. Production
+client behavior, including workspace hooks, still needs separate validation.
+
 ### Claude Code and Codex sessions
 
 ```sh
@@ -5842,6 +5899,11 @@ quip session export CHAT --to codex --codex-provider ID --node NODE --yes
 that resumes it and the folder to run it in. It never appends to or replaces
 an existing file. A destination path and `--format` belong to the HTML and
 JSONL export and cannot be combined with `--to`.
+
+To confirm a preview, pass the preview's `head` as `--node`. If that
+snapshot ends partway through a tool step, Quip omits the whole step
+even when the chat has since finished it. This keeps the preview
+command itself and any partial results out of the handoff.
 
 The client resolves the target in-process, as a `claude` or `codex` started in
 the current folder would see it; the session is recorded in that folder.
@@ -10203,19 +10265,20 @@ its receipt. It lists failed servers first, then disconnected, starting or
 connecting, connected and disabled ones, each with its state and scope. Enter
 opens a server's menu. Tools lists a connected server's tools, Reconnect
 starts a new connection, and Enable or Disable saves the server's `enabled`
-key in the global settings file and applies it to the chat; a server that a
-project's settings define or override has neither. Switches are saved one
+key in the global settings file and applies it to the chat. A server the
+project defines or overrides is read-only here. It starts when a turn
+needs it and has no Reconnect or settings controls. Switches are saved one
 after another in the order you chose them, also after the manager closes.
 Exposure shows every exposure choice, but Quip declares MCP tools directly, so
 the others cannot be saved. Escape or Ctrl+C goes back, and closes the manager
 from the list. The mouse wheel scrolls the transcript. While the manager is
-open it connects the chat's enabled servers and refreshes the list every 2
+open it connects the chat's enabled global servers and refreshes the list every 2
 seconds, or every 250 milliseconds while a server connects, over its own
 connection to the daemon. A failed save shows on the server's menu until its
 next action, and the manager shows a server's message again when it reopens in
 the same chat.
 
-Opening a chat connects its enabled MCP servers in the background. Once none
+Opening a chat connects its enabled global MCP servers in the background. Once none
 is connecting, or after 30 seconds, a warning lists settings errors and
 servers that failed:
 
@@ -10232,7 +10295,7 @@ seconds to keep its MCP sessions open, also with the manager closed. Opening
 the same chat again, as a tree change does, connects nothing new.
 
 `/mcp reconnect [server]` closes a server's connection and connects again. It
-takes a server that connects, is connected, disconnected or failed. Without a
+takes a global server that connects, is connected, disconnected or failed. Without a
 name it picks the only such server, or the only one that failed or
 disconnected, and otherwise asks which in a selector, which takes the
 editor's place until Enter, Escape or Ctrl+C. A question that arrives while a

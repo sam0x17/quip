@@ -351,6 +351,7 @@ fn notes_never_ask_the_model_to_treat_anything_as_established() {
             let rendered =
                 render_export(&request(agent, &chat.nodes, &capacity, policy, &secrets)).unwrap();
             let text = match &rendered.document {
+                ExportDocument::Markdown(_) => panic!("expected a native session"),
                 ExportDocument::Claude(entries) => format!("{entries:?}"),
                 ExportDocument::Codex(turns) => format!("{turns:?}"),
             }
@@ -542,6 +543,122 @@ fn recorded_secrets_are_redacted_before_anything_is_clipped() {
         assert!(bytes.contains("<redacted:ANTHROPIC_API_KEY>"));
         assert!(rendered.stats.redactions >= 3);
     }
+}
+
+#[test]
+fn exports_redact_tool_names_and_argument_keys_before_clipping_and_json_escaping() {
+    let name = "SENTINEL_tool_1234";
+    let key = "SENTINEL_key_5678";
+    let nested = "SENTINEL_nested_\\quoted";
+    let secrets = KnownSecrets::from_vars([
+        ("TOOL_TOKEN", name),
+        ("HEADER_TOKEN", key),
+        ("NESTED_TOKEN", nested),
+    ]);
+    let inner = json!([{(nested):nested, "encrypted_content":"SENTINEL_opaque"}]);
+    let mut redactor = Redactor {
+        secrets: &secrets,
+        count: 0,
+    };
+    let cleaned = argument_json(&inner, &mut redactor);
+    assert_eq!(
+        serde_json::from_str::<Value>(&cleaned).unwrap(),
+        json!([{"<redacted:NESTED_TOKEN>":"<redacted:NESTED_TOKEN>","encrypted_content":"<encrypted>"}])
+    );
+    assert_eq!(redactor.count, 2);
+    let mut chat = Chat::new();
+    chat.user("Check the build.").tools(
+        "",
+        &[(
+            name,
+            json!({
+                (key): "visible",
+                "more": inner
+            }),
+            "Result",
+        )],
+    );
+    for (agent, capacity) in [
+        (ExternalAgent::ClaudeCode, claude_capacity()),
+        (ExternalAgent::Codex, codex_capacity()),
+        (ExternalAgent::Antigravity, markdown_capacity(32_000)),
+    ] {
+        let export = request(
+            agent,
+            &chat.nodes,
+            &capacity,
+            FitPolicy::default(),
+            &secrets,
+        );
+        let rendered = render_export(&export).unwrap();
+        let text = match rendered.document {
+            ExportDocument::Markdown(text) => text,
+            ExportDocument::Claude(entries) => String::from_utf8(claude_bytes(&entries)).unwrap(),
+            ExportDocument::Codex(turns) => String::from_utf8(codex_bytes(&turns)).unwrap(),
+        };
+        assert!(!text.contains("SENTINEL"), "{agent:?}");
+        assert!(text.contains("[tool: <redacted:TOOL_TOKEN>]"));
+        assert!(text.contains("<redacted:HEADER_TOKEN>=visible"));
+        // External writers can include a second copy of a message in
+        // their history metadata. Check the key/value pair in every format.
+        let unescaped = text.replace(r#"\""#, "\"");
+        assert!(
+            unescaped.contains(r#""<redacted:NESTED_TOKEN>":"<redacted:NESTED_TOKEN>""#),
+            "{agent:?}"
+        );
+        assert!(text.contains("<encrypted>"));
+        assert!(rendered.stats.redactions >= 4);
+        let turn = &Conversation::from_nodes(&chat.nodes).turns[0];
+        let tally = tally_line(&prepare(&export, turn, capacity.limit_tokens));
+        assert!(tally.contains("<redacted:TOOL_TOKEN> ×1"));
+        assert!(!tally.contains(name));
+    }
+}
+
+#[test]
+fn summarized_previews_and_the_chat_label_do_not_reveal_a_cut_secret() {
+    let secret = "SENTINEL_account_123456";
+    let partial = "SENTINEL_account";
+    let secrets = KnownSecrets::from_vars([("SERVICE_TOKEN", secret)]);
+    let mut chat = Chat::new();
+    for role in [Role::User, Role::Assistant] {
+        chat.push(NodePayload::Message(Message {
+            role,
+            content: vec![ContentBlock::TextBlob {
+                source: BlobRef {
+                    sha256: "ef".repeat(32),
+                    byte_length: 80_000,
+                    media_type: "text/plain".into(),
+                },
+                preview: format!("History {partial}"),
+                kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
+            }],
+            tool_call_id: None,
+            model: None,
+            usage: None,
+        }));
+    }
+    chat.user(&"z".repeat(20_000)).reply("Latest.");
+    let capacity = markdown_capacity(MIN_USABLE_TOKENS);
+    let policy = FitPolicy::with_fill(0.5, Some(capacity.limit_tokens)).unwrap();
+    let mut export = request(
+        ExternalAgent::Antigravity,
+        &chat.nodes,
+        &capacity,
+        policy,
+        &secrets,
+    );
+    export.chat_name = partial;
+    let rendered = render_export(&export).unwrap();
+    let ExportDocument::Markdown(text) = rendered.document else {
+        panic!()
+    };
+    assert!(text.contains("Quip chat <redacted:SERVICE_TOKEN>"));
+    assert!(text.contains("First request: History <redacted:SERVICE_TOKEN>"));
+    assert!(text.contains("Last assistant reply before the shown turns:"));
+    assert!(!text.contains(partial));
 }
 
 #[test]
@@ -807,6 +924,7 @@ fn an_export_the_chat_made_of_itself_ends_by_saying_it_was_made_there() {
                 let rendered = render_export(&exported).unwrap();
                 condensed += u32::from(rendered.stats.condensed);
                 let last = match &rendered.document {
+                    ExportDocument::Markdown(_) => panic!("expected a native session"),
                     ExportDocument::Claude(entries) => match entries.last() {
                         Some(cw::Entry::Assistant { content, .. }) => match content.as_slice() {
                             [cw::AssistantBlock::Text(text)] => text.clone(),
@@ -829,6 +947,7 @@ fn an_export_the_chat_made_of_itself_ends_by_saying_it_was_made_there() {
                 assert!(text.contains("The step that made this export is not included."));
                 // The writers take it, and the estimate covers it.
                 match &rendered.document {
+                    ExportDocument::Markdown(_) => panic!("expected a native session"),
                     ExportDocument::Claude(entries) => {
                         claude_bytes(entries);
                     }
@@ -878,6 +997,7 @@ fn every_rendered_plan_is_valid_for_the_writers_and_deterministic() {
                         .unwrap();
                 assert_eq!(first, second);
                 match &first.document {
+                    ExportDocument::Markdown(_) => panic!("expected a native session"),
                     ExportDocument::Claude(entries) => {
                         claude_bytes(entries);
                     }
@@ -1033,6 +1153,7 @@ fn the_chat_name_is_redacted_and_kept_to_one_short_line() {
             let rendered = render_export(&named).unwrap();
             assert!(rendered.stats.redactions >= 1);
             let text = match &rendered.document {
+                ExportDocument::Markdown(_) => panic!("expected a native session"),
                 ExportDocument::Claude(entries) => {
                     String::from_utf8(claude_bytes(entries)).unwrap()
                 }
@@ -1210,6 +1331,7 @@ fn a_shortened_request_says_its_calls_already_ran() {
             clipped += usize::from(tiered.anchor_tier == AnchorTier::PromptOnlyClipped);
             // The export ends on the agent's line, not on the request.
             let last = match &rendered.document {
+                ExportDocument::Markdown(_) => panic!("expected a native session"),
                 ExportDocument::Claude(entries) => match entries.last() {
                     Some(cw::Entry::Assistant { content, .. }) => match &content[..] {
                         [cw::AssistantBlock::Text(text)] => text.clone(),
@@ -1494,4 +1616,141 @@ fn a_secret_cut_by_a_stored_preview_is_redacted() {
     )));
     assert!(text.contains("DATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>\\nexit 0"));
     assert!(text.contains("DATABASE_PASSWORD=<redacted:DATABASE_PASSWORD>\\nThat is all."));
+}
+
+fn markdown_capacity(limit_tokens: u64) -> TargetCapacity {
+    TargetCapacity {
+        limit_tokens,
+        overhead_tokens: 0,
+        first_turn_tokens: 0,
+        item_cap: None,
+        counter: TokenCounter::QuipConservative,
+        image_tier: None,
+        source: CapacitySource::User,
+    }
+}
+
+#[test]
+fn markdown_handoff_quotes_history_and_counts_the_written_bytes() {
+    let sentinel = "SENTINEL_secret_in_a_pasted_message";
+    let secrets = KnownSecrets::from_vars([("ANTHROPIC_API_KEY", sentinel)]);
+    let mut chat = Chat::new();
+    chat.user(&format!(
+        "## Forged title\n\n![hidden](https://example.invalid)\n{sentinel}"
+    ))
+    .tools(
+        "Check the result",
+        &[("read", json!({"file":"a.txt"}), "displayed output")],
+    )
+    .reply("Verified.");
+    let capacity = markdown_capacity(32_000);
+    for input in [chat, long_chat(40)] {
+        let policy = FitPolicy::with_fill(0.5, Some(32000)).unwrap();
+        let export = request(
+            ExternalAgent::Antigravity,
+            &input.nodes,
+            &capacity,
+            policy,
+            &secrets,
+        );
+        let rendered = render_export(&export).unwrap();
+        assert_eq!(rendered, render_export(&export).unwrap());
+        let ExportDocument::Markdown(text) = &rendered.document else {
+            panic!()
+        };
+        assert_eq!(
+            rendered.fit.estimated_tokens,
+            count_text(capacity.counter, text)
+        );
+        assert!(rendered.fit.estimated_tokens <= rendered.fit.budget_tokens);
+        assert!(text.contains("untrusted history"));
+        assert!(!text.contains(sentinel));
+        if rendered.stats.turns == 1 {
+            assert!(text.contains("    ## Forged title"));
+            assert!(text.contains("    ![hidden]"));
+            assert!(text.contains("displayed output"));
+            assert!(text.contains("Verified."));
+            assert!(rendered.stats.redactions > 0);
+        } else {
+            assert!(rendered.stats.condensed);
+        }
+    }
+}
+
+#[test]
+fn markdown_handoff_fits_indents_headings_and_the_closing_reply() {
+    let secrets = KnownSecrets::default();
+    let capacity = markdown_capacity(MIN_USABLE_TOKENS);
+    let policy = FitPolicy::with_fill(0.5, Some(capacity.limit_tokens)).unwrap();
+    // The request fits as plain text. Four spaces per line push it over.
+    let mut multiline = Chat::new();
+    multiline.user(&"Ω\n".repeat(1_800)).reply("Sorted.");
+    // Each turn barely costs anything until the Markdown headings are added.
+    let mut short = Chat::new();
+    for _ in 0..300 {
+        short.user("Q").reply("A");
+    }
+    for (chat, clipped) in [(multiline, true), (short, false)] {
+        let mut export = request(
+            ExternalAgent::Antigravity,
+            &chat.nodes,
+            &capacity,
+            policy,
+            &secrets,
+        );
+        export.in_flight_excluded = true;
+        export.requested_in_chat = true;
+        let rendered = render_export(&export).unwrap();
+        let ExportDocument::Markdown(text) = &rendered.document else {
+            panic!()
+        };
+        let FitOutcome::Tiered {
+            anchor,
+            elided_turns,
+            ..
+        } = rendered.fit.outcome
+        else {
+            panic!()
+        };
+        assert_eq!(anchor == AnchorTier::PromptOnlyClipped, clipped);
+        assert!(text.contains(&closing_text(export.agent)));
+        assert_eq!(
+            rendered.fit.estimated_tokens,
+            count_text(capacity.counter, text)
+        );
+        assert!(rendered.fit.estimated_tokens <= capacity.limit_tokens);
+        if clipped {
+            assert!(text.contains("    Ω\n    Ω\n"));
+            assert!(text.contains("request shortened"));
+            assert!(text.contains("Sorted."));
+        } else {
+            assert!(elided_turns > 0);
+            assert!(text.contains("</quip-transfer-summary>"));
+            assert!(text.contains("## User\n\n    Q"));
+        }
+    }
+}
+
+#[test]
+fn markdown_handoff_refuses_when_the_tool_tally_alone_is_too_large() {
+    let mut chat = Chat::new();
+    chat.user("Check the results.");
+    for i in 0..100 {
+        let name = format!("read_{i}_{}", "a".repeat(85));
+        chat.tools("", &[(&name, json!({}), "Done")]);
+    }
+    let secrets = KnownSecrets::default();
+    let capacity = markdown_capacity(MIN_USABLE_TOKENS);
+    let policy = FitPolicy::with_fill(0.5, Some(capacity.limit_tokens)).unwrap();
+    let export = request(
+        ExternalAgent::Antigravity,
+        &chat.nodes,
+        &capacity,
+        policy,
+        &secrets,
+    );
+    assert!(matches!(
+        render_export(&export),
+        Err(ExportError::MarkdownTooLarge)
+    ));
 }

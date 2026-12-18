@@ -36,6 +36,7 @@ pub const EXTERNAL_FIRST_TURN_TOKENS: u64 = 16_000;
 pub enum ExternalAgent {
     ClaudeCode,
     Codex,
+    Antigravity,
 }
 
 impl ExternalAgent {
@@ -44,6 +45,7 @@ impl ExternalAgent {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
@@ -374,6 +376,8 @@ pub struct ForeignImportReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "agent", rename_all = "snake_case")]
 pub enum ExternalTarget {
+    /// A local Markdown file for explicit attachment in the destination.
+    Antigravity { cwd: String },
     ClaudeCode {
         /// The absolute folder recorded on every line, where `claude --resume`
         /// finds the session.
@@ -404,12 +408,15 @@ impl ExternalTarget {
         match self {
             Self::ClaudeCode { .. } => ExternalAgent::ClaudeCode,
             Self::Codex { .. } => ExternalAgent::Codex,
+            Self::Antigravity { .. } => ExternalAgent::Antigravity,
         }
     }
 
     pub fn cwd(&self) -> &str {
         match self {
-            Self::ClaudeCode { cwd, .. } | Self::Codex { cwd, .. } => cwd,
+            Self::ClaudeCode { cwd, .. } | Self::Codex { cwd, .. } | Self::Antigravity { cwd } => {
+                cwd
+            }
         }
     }
 }
@@ -534,26 +541,30 @@ pub fn is_import_start_notice(text: &str) -> bool {
     let Some(rest) = text.strip_prefix(START_HEAD) else {
         return false;
     };
-    [ExternalAgent::ClaudeCode, ExternalAgent::Codex]
-        .into_iter()
-        .any(|agent| {
-            let Some(rest) = rest
-                .strip_prefix(agent.display_name())
-                .and_then(|rest| rest.strip_prefix(" session (file "))
-            else {
-                return false;
-            };
-            let Some((file, rest)) = rest.split_once(", sha256 ") else {
-                return false;
-            };
-            let Some((hash, rest)) = rest.split_once(", ") else {
-                return false;
-            };
-            let Some((dates, _)) = rest.split_once(')') else {
-                return false;
-            };
-            import_start_notice(agent, file, hash, dates) == text
-        })
+    [
+        ExternalAgent::ClaudeCode,
+        ExternalAgent::Codex,
+        ExternalAgent::Antigravity,
+    ]
+    .into_iter()
+    .any(|agent| {
+        let Some(rest) = rest
+            .strip_prefix(agent.display_name())
+            .and_then(|rest| rest.strip_prefix(" session (file "))
+        else {
+            return false;
+        };
+        let Some((file, rest)) = rest.split_once(", sha256 ") else {
+            return false;
+        };
+        let Some((hash, rest)) = rest.split_once(", ") else {
+            return false;
+        };
+        let Some((dates, _)) = rest.split_once(')') else {
+            return false;
+        };
+        import_start_notice(agent, file, hash, dates) == text
+    })
 }
 
 /// Whether `text` is exactly a start notice or the end notice.

@@ -9,10 +9,25 @@ use std::{
     fs::{self, DirBuilder},
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SECOND: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[test]
+fn the_build_notice_tracks_the_builder_without_blocking_discovery() {
+    use quip_runtime::daemon_state::building_update;
+    let f = Fixture::new();
+    let queue = f.queue();
+    assert!(!building_update(&f.paths));
+    let notice = queue.announce_build().unwrap();
+    assert!(building_update(&f.paths));
+    assert!(queue.begin_source_check(true, 42).unwrap().is_some());
+    assert!(!queue.has_pending().unwrap());
+    drop(notice);
+    assert!(!building_update(&f.paths));
+}
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -386,9 +401,31 @@ fn automatic_source_checks_share_the_interval_and_prioritize_queued_work() {
     assert!(queue.begin_source_check(true, now + 1).unwrap().is_none());
     assert!(queue.begin_source_check(false, now + 1).unwrap().is_some());
     assert!(queue.source_check_due(now).unwrap());
-    assert!(queue.source_check_due(now + 1 + 3_600_000).unwrap());
+    let last = now + 1;
+    assert_eq!(
+        fixture.queue().next_source_check(last).unwrap(),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        queue.next_source_check(last + 299_950).unwrap(),
+        Duration::from_millis(50)
+    );
+    assert!(!queue.source_check_due(last + 299_999).unwrap());
+    assert!(queue.source_check_due(last + 300_000).unwrap());
+    assert!(
+        queue
+            .begin_source_check(true, last + 300_000)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!fixture.queue().source_check_due(last + 300_001).unwrap());
     queue
         .stage(None, FIRST, |digest| Ok(fixture.staged(digest)))
         .unwrap();
-    assert!(queue.begin_source_check(true, now + 2).unwrap().is_some());
+    assert!(
+        queue
+            .begin_source_check(true, last + 300_001)
+            .unwrap()
+            .is_some()
+    );
 }

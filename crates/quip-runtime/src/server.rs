@@ -593,6 +593,7 @@ async fn serve_inner(
         }
         let ephemeral_chats = supervisor.as_ref()
             .map(|supervisor| supervisor.ephemeral_chats.clone()).unwrap_or_default();
+        lifecycle.ephemeral_chats = ephemeral_chats.clone();
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -648,13 +649,13 @@ async fn serve_inner(
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
-                    // A lifecycle stop first ends a probe or an inventory
-                    // swap. Production stays stopped when the daemon will
-                    // stop: a forced stop, or one with no work to refuse it.
-                    // A refused stop relaunches it.
+                    // An update waits for the engine through the ordinary
+                    // ticketed refusal. Neither Prepare nor its matching
+                    // Abort should stop a probe or an inventory swap.
+                    let preempt = engine_change.is_some() && lifecycle.can_preempt(&control.command);
                     if let LifecycleCommand::Prepare { ticket } = &control.command
                         && !ticket.force
-                        && engine_change.is_some()
+                        && preempt
                         && engine_routes.as_deref().is_some_and(EngineRoutes::stop_would_interrupt)
                     {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the engine has active or queued inference")));
@@ -666,7 +667,7 @@ async fn serve_inner(
                         }
                         _ => false,
                     };
-                    let preempted = (!matches!(control.command, LifecycleCommand::Inspect))
+                    let preempted = preempt
                         .then(|| transitions::preempt(probe.as_ref(), engine_routes.as_deref(), if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel }))
                         .flatten();
                     if let Some(busy) = preempted {
@@ -686,12 +687,12 @@ async fn serve_inner(
                             }
                         }
                     }
-                    if engine_change.is_some() && !matches!(control.command, LifecycleCommand::Inspect) {
+                    if preempt && engine_change.is_some() {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
                     }
                     let process = engine.as_mut().and_then(EngineController::process);
-                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), process).await {
+                    if let Some(written) = lifecycle.handle(control, &journal, supervisor.as_ref(), process, engine_change.is_some()).await {
                         // Receipt persistence already happened. A bounded response
                         // write barrier lets the controller observe Commit first.
                         let _ = tokio::time::timeout(Duration::from_secs(31), written).await;
@@ -1392,9 +1393,21 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         // it is written (CP §3.4).
         let mut delivery = None;
         let creates_chat = crate::trust::creates_chat(&request.action, bound.is_some());
+        // A preview opt-in and writes that can invalidate it must be
+        // ordered with closing admission. See withdrawal below.
+        let preview_update = matches!(request.action, ClientAction::PreviewUpdate { .. });
+        let draft_change = bound.as_ref().is_some_and(|chat| !chat.is_anonymous())
+            && (matches!(
+                request.action,
+                ClientAction::SetProjectTrust(_)
+                    | ClientAction::ReloadSessionResources { .. }
+                    | ClientAction::ListExtensionCommands { reload: true, .. }
+            ) || matches!(&request.action, ClientAction::Mcp(request)
+                if !matches!(request.action, McpSessionAction::View { .. })));
         let mut activity = if matches!(
             &request.action,
-            ClientAction::OpenEphemeral { .. }
+            ClientAction::PreviewUpdate { allow: true, .. }
+                | ClientAction::OpenEphemeral { .. }
                 | ClientAction::OpenAnonymous { .. }
                 | ClientAction::ReconcileEphemeralEffect { .. }
                 | ClientAction::Execute(_)
@@ -1416,7 +1429,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::SessionEnvironment(_)
                 | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
                 | ClientAction::DeliverExternalMail(_)
-        ) || matches!(&request.action, ClientAction::BranchSummary(action)
+        ) || draft_change
+            || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
             || matches!(&request.action, ClientAction::Compact(action)
@@ -1454,11 +1468,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         // and interrupts independent of the project scan.
         let _writing_draft = if let Some(chat) = bound
             && !chat.is_anonymous()
-            && (matches!(activity, Ok(Some(_)))
-                || matches!(
-                    request.action,
-                    ClientAction::SetProjectTrust(_) | ClientAction::ReloadSessionResources { .. }
-                )) {
+            && !preview_update
+            && matches!(activity, Ok(Some(_)))
+        {
+            chat.touch();
             Some(chat.promotion.clone().read_owned().await)
         } else {
             None
@@ -1653,6 +1666,25 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     Ok(ServerResult::BoundSession { session, ephemeral })
                 }
                 Err(error) => Err(error),
+            }
+        } else if let ClientAction::PreviewUpdate {
+            session_id,
+            creation,
+            allow,
+        } = request.action
+        {
+            match bound {
+                Some(chat) if !allow => {
+                    // An accepted withdrawal must hold admission until the
+                    // lease is cleared. After admission closes, clear it for
+                    // any future attempt, but do not promise to stop the
+                    // current switch. The client still carries its draft.
+                    let permit = admission.enter();
+                    let result = chat.preview_update(session_id, creation, false).await;
+                    permit.and(result)
+                }
+                Some(chat) => chat.preview_update(session_id, creation, true).await,
+                None => Err(protocol(ErrorCode::Conflict, "Bind the preview first.")),
             }
         } else if matches!(request.action, ClientAction::ListEphemeral) {
             ephemeral_chats.list().await
@@ -2093,24 +2125,35 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ) || matches!(&request.action, ClientAction::Execute(request)
                     if matches!(request.command, Command::ArchiveSession { .. }))))
             {
+                // A first submission uses a separate, unbound connection.
+                // Close the preview before dispatch, even on a refusal.
+                let draft = match &request.action {
+                    ClientAction::StartFirstTurn(request) => {
+                        ephemeral_chats.owned(request.draft, request.creation).await
+                    }
+                    ClientAction::StartFirstGoal(request) => {
+                        ephemeral_chats.owned(request.draft, request.creation).await
+                    }
+                    ClientAction::StartFirstShell(request)
+                    | ClientAction::CancelFirstShell(request) => {
+                        ephemeral_chats.owned(request.draft, request.creation).await
+                    }
+                    _ => None,
+                };
+                if let Some(chat) = &draft {
+                    chat.touch();
+                }
                 if let Some(control) = &control {
                     // Client timeouts can leave the first connection in
                     // preparation. A second connection must see its commit
                     // or refusal before doing its own checks. This lock is
                     // never awaited by the supervisor.
-                    let draft = match &request.action {
-                        ClientAction::StartFirstTurn(request) => {
-                            ephemeral_chats.owned(request.draft, request.creation).await
-                        }
-                        ClientAction::StartFirstGoal(request) => {
-                            ephemeral_chats.owned(request.draft, request.creation).await
-                        }
-                        ClientAction::StartFirstShell(request) => {
-                            ephemeral_chats.owned(request.draft, request.creation).await
-                        }
-                        _ => None,
-                    };
                     let _promotion = match &draft {
+                        // Cancellation fences a first shell without waiting
+                        // for the project scan that it can interrupt.
+                        Some(_) if matches!(request.action, ClientAction::CancelFirstShell(_)) => {
+                            None
+                        }
                         Some(chat) => Some(chat.promotion.write().await),
                         None => None,
                     };
@@ -2144,9 +2187,21 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         ),
                         _ => None,
                     };
+                    let mcp_review = if let ClientAction::Mcp(mcp) = &request.action {
+                        Box::pin(resources.trust().review_mcp(
+                            journal,
+                            bound.as_ref(),
+                            mcp.session_id,
+                            resources.paths().launch.extensions.clone(),
+                        ))
+                        .await
+                    } else {
+                        None
+                    };
                     match control.try_send(Control {
                         action: request.action,
                         first,
+                        mcp_review,
                         launch: resources.paths().launch.clone(),
                         ephemeral: bound.clone(),
                         reply,
@@ -2601,6 +2656,7 @@ fn dispatch(
         | ClientAction::OpenAnonymous { .. }
         | ClientAction::BindSession { .. }
         | ClientAction::BindEphemeral { .. }
+        | ClientAction::PreviewUpdate { .. }
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
         | ClientAction::Engine(_)

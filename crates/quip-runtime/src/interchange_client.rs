@@ -26,15 +26,15 @@ pub use quip_types::ExternalAgent;
 
 pub use crate::interchange_export::{
     Destination, ExternalExportError, ExternalExportOptions, ExternalExportRequestOptions,
-    ProviderReport, ResolvedExport, UNKNOWN_CODEX_VERSION, WrittenExport, close_external_export,
-    export_report, git_branch, prepare_external_export, resolve_export_target, resume_command,
-    write_external_export,
+    ProviderReport, ResolvedExport, UNKNOWN_CODEX_VERSION, WrittenExport, antigravity_target,
+    close_external_export, export_report, git_branch, prepare_external_export,
+    resolve_export_target, resume_command, write_external_export,
 };
 pub use crate::interchange_import::{
     ForeignImportError, ForeignImportOptions, ForeignImportSnapshot, ForeignSource, ForeignUpload,
     capture_import_environment, close_foreign_import, commit_foreign_import,
-    discard_import_environment, import_report, prepare_foreign_import, sniff_transcript,
-    stage_foreign_import,
+    discard_import_environment, import_report, prepare_antigravity_import, prepare_foreign_import,
+    sniff_transcript, stage_foreign_import,
 };
 
 /// Which sessions to list.
@@ -113,6 +113,8 @@ pub struct ExternalSessionListing {
 /// Why a listing could not run.
 #[derive(Debug)]
 pub enum ExternalListError {
+    /// This source has no file store that Quip can scan directly.
+    RequiresClient,
     /// The store directory does not exist.
     StoreMissing {
         agent: ExternalAgent,
@@ -139,6 +141,7 @@ impl ExternalListError {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::StoreMissing { .. } => "store.missing",
+            Self::RequiresClient => "store.requires_client",
             Self::Home(error) => error.reason(),
             Self::CwdMissing { .. } => "cwd.missing",
             Self::Io { .. } => "store.unreadable",
@@ -149,10 +152,14 @@ impl ExternalListError {
 impl fmt::Display for ExternalListError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RequiresClient => {
+                f.write_str("Antigravity sessions require an explicit ACP connection.")
+            }
             Self::StoreMissing { agent, dir, source } => {
                 let variable = match agent {
                     ExternalAgent::ClaudeCode => "CLAUDE_CONFIG_DIR",
                     ExternalAgent::Codex => "CODEX_HOME",
+                    ExternalAgent::Antigravity => return Self::RequiresClient.fmt(f),
                 };
                 let origin = match source {
                     DirSource::Variable => format!("from {variable}"),
@@ -190,6 +197,7 @@ pub fn list_external_sessions(
     options: &ExternalListOptions,
 ) -> Result<ExternalSessionListing, ExternalListError> {
     let (store, store_source) = match options.agent {
+        ExternalAgent::Antigravity => return Err(ExternalListError::RequiresClient),
         ExternalAgent::ClaudeCode => {
             let dir = claude::config_dir(env)?;
             // Claude Code resolves a relative CLAUDE_CONFIG_DIR against its
@@ -233,6 +241,7 @@ pub fn list_external_sessions(
     };
     let mut notices = Vec::new();
     let (mut sessions, truncated, bounded): (Vec<ExternalSessionRow>, _, _) = match options.agent {
+        ExternalAgent::Antigravity => return Err(ExternalListError::RequiresClient),
         ExternalAgent::ClaudeCode => {
             let listing = claude_discover::list(&store, &scope, limit, limits).map_err(
                 |error| match error {

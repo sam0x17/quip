@@ -203,6 +203,35 @@ fn only_a_matching_choice_shows_a_measurement_and_a_floor_stays_provisional() {
 }
 
 #[test]
+fn an_installed_q4_needs_both_cards_even_at_full_budget() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let settings = settings();
+    let model = settings.execution.managed_model().unwrap().to_owned();
+    let directory = settings
+        .model_storage
+        .destination(&paths.config, &model)
+        .unwrap();
+    quip_runtime::engine::llama_weights::sparse_tier_fixture(
+        &paths.config,
+        &model,
+        &directory,
+        "Q4_K_M",
+    );
+    let inventory = view(
+        paths,
+        settings,
+        host(),
+        devices(GpuChoice::All, false),
+        None,
+    );
+    let one = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
+    assert!(one.note.contains("add a GPU"), "{}", one.note);
+    assert!(!one.note.contains("32,768"));
+    let both = (inventory.capacity)(&GpuDraft::All, &model);
+    assert!(both.note.contains("262,144"), "{}", both.note);
+}
+
+#[test]
 fn gpu_status_never_substitutes_the_checked_set_for_an_unknown_running_set() {
     let mut status = EngineStatus {
         backend: EngineBackend::LlamaCpp,

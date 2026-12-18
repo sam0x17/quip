@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::storage::platform_manifest;
 use crate::settings::{ExecutionSettings, ManagedLlamaSettings};
 use quip_types::fault::{Action, Errno, FaultPlan};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -96,7 +97,7 @@ fn apply(
     action: Removal,
     local: Option<&ActiveStore>,
 ) -> RemovalResult<ModelReply> {
-    super::apply(paths, entry, action, local, |_, _| Ok(()))
+    super::apply(paths, entry, action, local, |_| Ok(()))
 }
 
 fn begin_removal(
@@ -712,17 +713,24 @@ fn a_shared_projector_survives_the_last_move_of_an_unshared_weight() {
     let trash = owned.trash(ID).unwrap();
     let mut storage = ModelStorage::default();
     storage.locations.insert(OTHER.into(), f.weights.clone());
-    let mut shared = shared_files(&f.paths.config, &storage, entry(), &owned.weights).unwrap();
+    let manifest = platform_manifest(entry()).unwrap();
+    let mut shared = shared_files(
+        &f.paths.config,
+        &storage,
+        entry(),
+        &owned.weights,
+        &manifest,
+    )
+    .unwrap();
     assert!(!shared.is_empty());
     // The two catalog models currently pin separate Linux projectors.
     // Stand in a second tier naming the last file of this manifest.
-    let manifest = platform_manifest(entry()).unwrap();
     let projector = manifest.artifacts().last().unwrap();
     shared.clear();
     shared.insert(projector.path().to_owned());
     let bytes = Retirement::begin(&f.records(), ID, &owned.weights)
         .unwrap()
-        .finish(&f.records(), &owned.weights, &trash, &manifest, &shared)
+        .finish(&f.records(), &owned.weights, &trash, &shared)
         .unwrap();
     assert_eq!(bytes, manifest.total_bytes() - projector.size());
     assert!(f.weights.join(projector.path()).is_file());
@@ -1279,4 +1287,160 @@ fn a_reinstall_or_changed_plan_invalidates_the_removal_confirmation() {
         matches!(reply, ModelReply::Removed { removed_bytes, .. } if removed_bytes == current.removable_bytes)
     );
     assert!(f.files.iter().all(|path| !path.exists()));
+}
+
+#[cfg(target_os = "linux")]
+mod tiers {
+    use super::*;
+    use quip_models::catalog::{find_tier, linux_ladder, linux_tier_manifest};
+
+    fn manifest(model: &CatalogEntry, tier: &str) -> ArtifactManifest {
+        linux_tier_manifest(model, find_tier(linux_ladder(model), tier).unwrap()).unwrap()
+    }
+
+    fn q4() -> Fixture {
+        let mut f = Fixture::new(Settings::default(), false);
+        for file in &f.files {
+            fs::remove_file(file).unwrap();
+        }
+        platform_weights::sparse_tier_fixture(&f.paths.config, ID, &f.weights, "Q4_K_M");
+        f.files = manifest(entry(), "Q4_K_M")
+            .artifacts()
+            .iter()
+            .map(|item| f.weights.join(item.path()))
+            .collect();
+        recover(&f.paths);
+        f
+    }
+
+    #[test]
+    fn removal_previews_and_withdraws_the_verified_tier_of_both_variants() {
+        let f = q4();
+        let other = f.weights.parent().unwrap().join(OTHER);
+        platform_weights::sparse_tier_fixture(&f.paths.config, OTHER, &other, "Q4_K_M");
+        recover(&f.paths);
+        for model in MODEL_CATALOG {
+            let pinned = manifest(model, "Q4_K_M");
+            let ModelReply::RemovalPreview(view) =
+                apply(&f.paths, model, Removal::Preview, None).unwrap()
+            else {
+                panic!("expected a removal preview");
+            };
+            assert_eq!(view.removable_bytes, pinned.total_bytes());
+            assert!(view.kept_files.is_empty());
+            let location = view.location;
+            let reply = apply(&f.paths, model, Removal::Confirm(view.revision), None).unwrap();
+            assert!(
+                matches!(reply, ModelReply::Removed { kept_files: false, removed_bytes, .. } if removed_bytes == pinned.total_bytes())
+            );
+            assert!(
+                pinned
+                    .artifacts()
+                    .iter()
+                    .all(|item| !location.join(item.path()).exists())
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_uses_the_retired_tier_after_a_partial_move_or_new_sharing() {
+        for shared in [false, true] {
+            let f = q4();
+            let owned = f.owned();
+            let trash = owned.trash(ID).unwrap();
+            if shared {
+                f.set_other_location(Some(f.weights.clone()));
+                let preview = plan(&f);
+                assert_eq!(preview.removable_bytes, 0);
+                assert_eq!(preview.kept_files.len(), f.files.len());
+                assert!(
+                    preview
+                        .kept_files
+                        .iter()
+                        .all(|name| f.files.contains(&f.weights.join(name)))
+                );
+                f.set_other_location(None);
+            }
+            Retirement::begin(&f.records(), ID, &owned.weights).unwrap();
+            if shared {
+                f.set_other_location(Some(f.weights.clone()));
+            } else {
+                let first = &f.files[0];
+                fs::rename(first, trash.path().join(first.file_name().unwrap())).unwrap();
+            }
+            recover(&f.paths);
+            assert!(!Retirement::exists(&f.records(), ID, &f.weights).unwrap());
+            assert!(fs::read_dir(trash.path()).unwrap().next().is_none());
+            assert!(f.files.iter().all(|file| file.is_file() == shared));
+        }
+    }
+
+    #[test]
+    fn a_reinstall_of_another_tier_does_not_change_the_pending_trash_manifest() {
+        for (old, new) in [("Q3_K_M", "Q4_K_M"), ("Q4_K_M", "Q3_K_M")] {
+            for keep in [None, Some(true), Some(false)] {
+                let f = if old == "Q3_K_M" {
+                    Fixture::new(Settings::default(), false)
+                } else {
+                    q4()
+                };
+                recover(&f.paths);
+                let owned = f.owned();
+                let trash = owned.trash(ID).unwrap();
+                Retirement::begin(&f.records(), ID, &owned.weights).unwrap();
+                for file in &f.files {
+                    fs::rename(file, trash.path().join(file.file_name().unwrap())).unwrap();
+                }
+                platform_weights::sparse_tier_fixture(&f.paths.config, ID, &f.weights, new);
+                assert!(f.verified());
+                if let Some(keep) = keep {
+                    remove(&f.paths, entry(), keep, None).unwrap();
+                }
+                recover(&f.paths);
+                assert_eq!(f.verified(), keep.is_none());
+                for item in manifest(entry(), new).artifacts() {
+                    assert_eq!(f.weights.join(item.path()).is_file(), keep.unwrap_or(true));
+                }
+                assert!(fs::read_dir(trash.path()).unwrap().next().is_none());
+                assert!(!Retirement::exists(&f.records(), ID, &f.weights).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn reject_an_unknown_or_inconsistent_retired_tier_before_the_first_move() {
+        let f = q4();
+        let owned = f.owned();
+        Retirement::begin(&f.records(), ID, &owned.weights).unwrap();
+        let intent = Retirement::pending(ID, &f.weights);
+        let original = f.records().read(&intent, 65536).unwrap().unwrap();
+        let last = f
+            .files
+            .last()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let last_digest = format!("/artifacts/{last}/sha256");
+        let last_size = format!("/artifacts/{last}/identity/size");
+        for (key, replacement) in [
+            ("/format/weights_quantization", "unknown".into()),
+            ("/format/weights_quantization", "Q3_K_M".into()),
+            ("/format/projector_quantization", "other".into()),
+            ("/repository", "other".into()),
+            ("/revision", "other".into()),
+            (last_digest.as_str(), "altered".into()),
+            (last_size.as_str(), 1.into()),
+        ] {
+            let mut saved: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            *saved.pointer_mut(key).unwrap() = replacement;
+            f.records()
+                .write(&intent, &serde_json::to_vec(&saved).unwrap(), || Ok(()))
+                .unwrap();
+            assert!(Retirement::resume(&f.records(), ID, &owned.weights).is_err());
+            recover(&f.paths);
+            assert!(f.files.iter().all(|file| file.is_file()));
+        }
+    }
 }

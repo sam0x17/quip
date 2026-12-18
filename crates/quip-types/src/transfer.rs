@@ -61,13 +61,15 @@ pub enum SessionImportFormat {
     ClaudeCode,
     /// A Codex rollout, uploaded as an external bundle.
     Codex,
+    /// A validated ACP session replay from Antigravity.
+    Antigravity,
 }
 
 impl SessionImportFormat {
     /// Whether this format is imported with `InspectForeign` and
     /// `CommitForeign`.
     pub fn is_foreign(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::Codex)
+        matches!(self, Self::ClaudeCode | Self::Codex | Self::Antigravity)
     }
 
     /// The name clients show for the format, such as in `quip session
@@ -79,6 +81,7 @@ impl SessionImportFormat {
             Self::LegacyV3 => "v3_session",
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -192,6 +195,7 @@ mod tests {
             SessionImportFormat::Quip,
             SessionImportFormat::ClaudeCode,
             SessionImportFormat::Codex,
+            SessionImportFormat::Antigravity,
         ] {
             assert_eq!(serde_json::to_value(format).unwrap(), format.name());
         }

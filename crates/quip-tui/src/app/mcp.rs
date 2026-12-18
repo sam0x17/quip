@@ -75,6 +75,9 @@ fn first_line(text: &str) -> &str {
 pub(super) fn state_text(row: &McpServerView, with_error: bool) -> String {
     match &row.state {
         McpConnectionState::Disabled => "disabled".into(),
+        McpConnectionState::Starting if row.scope != McpServerScope::Global => {
+            "starts on use".into()
+        }
         McpConnectionState::Starting => "starting".into(),
         McpConnectionState::Connecting => "connecting…".into(),
         McpConnectionState::Connected => {
@@ -129,13 +132,17 @@ pub(super) fn attention(view: &McpSessionView) -> Option<String> {
 /// servers with a connection, which are enabled and have had a connect attempt
 /// here.
 fn reconnectable(row: &McpServerView) -> bool {
-    matches!(
-        row.state,
-        McpConnectionState::Connecting
-            | McpConnectionState::Connected
-            | McpConnectionState::Disconnected
-            | McpConnectionState::Failed { .. }
-    )
+    // A name and attempt identify only a global connection. Project
+    // connections depend on the current workspace and its trust decision.
+    row.scope == McpServerScope::Global
+        && row.enabled
+        && matches!(
+            row.state,
+            McpConnectionState::Connecting
+                | McpConnectionState::Connected
+                | McpConnectionState::Disconnected
+                | McpConnectionState::Failed { .. }
+        )
 }
 
 /// What a subcommand does once it has the chat's view.
@@ -169,6 +176,9 @@ fn pick(session_id: SessionId, command: &McpCommand, view: &McpSessionView) -> P
         return match view.servers.iter().find(|row| row.name == *name) {
             None => Picked::Error(format!("No MCP server named \"{name}\".")),
             Some(row) if reconnect && reconnectable(row) => Picked::Reconnect(target(row)),
+            Some(row) if reconnect && row.scope != McpServerScope::Global => Picked::Error(
+                "Project MCP servers connect on use. Check /trust for this project.".into(),
+            ),
             Some(_) if reconnect => Picked::Error(NONE_TO_RECONNECT.into()),
             Some(_) => Picked::Error(NO_SIGN_IN.into()),
         };
@@ -425,15 +435,12 @@ impl Panel {
                 format!("{tools} offered"),
             ));
         }
-        if matches!(
-            row.state,
-            McpConnectionState::Failed { .. }
-                | McpConnectionState::Disconnected
-                | McpConnectionState::Connected
-        ) {
+        if reconnectable(row) && row.state != McpConnectionState::Connecting {
             items.push(SelectItem::new("reconnect", "Reconnect", ""));
         }
-        items.push(SelectItem::new("exposure", "Exposure", EXPOSURE));
+        if row.scope == McpServerScope::Global {
+            items.push(SelectItem::new("exposure", "Exposure", EXPOSURE));
+        }
         if switch {
             items.push(SelectItem::new("disable", "Disable", SAVED_GLOBAL));
         }
@@ -516,9 +523,9 @@ impl Panel {
         let (server, attempt) = (row.server.clone(), row.attempt);
         match action {
             "tools" => self.show(Screen::Tools(name)),
-            "exposure" => self.show(Screen::Exposure(name)),
+            "exposure" if row.scope == McpServerScope::Global => self.show(Screen::Exposure(name)),
             _ if self.failure.is_some() => {}
-            "reconnect" => {
+            "reconnect" if reconnectable(row) => {
                 self.messages.remove(&name);
                 self.show(Screen::Server(name));
                 return Effect::Send(McpSessionAction::Reconnect {
@@ -526,7 +533,7 @@ impl Panel {
                     expected_attempt: Some(attempt),
                 });
             }
-            "enable" | "disable" => {
+            "enable" | "disable" if self.writable && row.scope == McpServerScope::Global => {
                 self.messages.remove(&name);
                 self.show(Screen::Server(name.clone()));
                 return Effect::Save {
@@ -587,6 +594,9 @@ impl Panel {
                             .map(|path| format!("project override: {path}")),
                     );
                     details.push(format!("State: {}", state_text(row, false)));
+                    if row.scope != McpServerScope::Global {
+                        details.push("Review project access in /trust.".into());
+                    }
                     let problem = match &row.state {
                         McpConnectionState::Failed { error } => Some(error),
                         McpConnectionState::Unavailable { reason } => Some(reason),

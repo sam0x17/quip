@@ -544,7 +544,7 @@ impl CapacityTarget {
         let mut insufficient_budget = false;
         if let Some(set) = gpus.known() {
             if set.used.len() > 1 {
-                insufficient_budget = set.limits.is_some() && estimated.is_none();
+                insufficient_budget = !allow_partial_offload && estimated.is_none();
             } else if let Some(devices) = set.split_devices()
                 && let [device] = devices.as_slice()
                 && let Some(overhead) = plan::OverheadEstimate::find(
@@ -560,7 +560,7 @@ impl CapacityTarget {
                 let available = device.usable_bytes();
                 estimated = model.ceiling_with_margin(available, model_limit);
                 insufficient_budget =
-                    set.limits.is_some() && model.predict(plan::MINIMUM_CONTEXT) > available;
+                    !allow_partial_offload && model.predict(plan::MINIMUM_CONTEXT) > available;
             }
         }
         let fallback = if managed.context_tokens.is_some() {
@@ -701,13 +701,20 @@ impl CapacityTarget {
         if entry.linux_candidate.backend != self.profile.backend {
             return None;
         }
-        // Launches name the tier of the verified weights, whose pin is the
-        // tier setup installs.
-        let tier = GgufTier::setup(entry);
-        let (_, id) = self.profile.weights.rsplit_once(':')?;
-        if id != tier.id {
-            return None;
-        }
+        // Reconstruct only a profile that exactly names one of the
+        // current pins. A different revision can have a different layout.
+        let pin = entry.linux_candidate.model_artifact;
+        let matched = quip_models::catalog::linux_ladder(entry)
+            .iter()
+            .find(|tier| {
+                tier.downloadable()
+                    && self.profile.weights
+                        == format!("{}@{}:{}", pin.repository, pin.revision, tier.id)
+            })?;
+        let tier = GgufTier {
+            id: matched.id,
+            files: matched.linux_files()?,
+        };
         LlamaSet::plan(entry, tier, &GpuFacts::Known(gpus.clone()))
     }
 

@@ -294,7 +294,7 @@ fn grouped_navigation_follows_the_names_including_after_an_effort_change() {
         .join("\n");
     assert!(lines.contains("2x local-qwen4 Low\n › Hume"), "{lines}");
     press(&mut app, &tx, KeyCode::Enter);
-    assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == agents[2].agent_id));
+    assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(id)) if id == agents[2].agent_id));
 }
 
 #[test]
@@ -374,7 +374,7 @@ fn click_to_expand_open_child_and_return_preserves_parent_draft() {
     assert!(app.agent_panel.focus.is_none());
     click(&mut app, "[+] 1 sub-agent");
     click(&mut app, "Hume");
-    assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+    assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(target)) if target == id));
     assert_eq!(app.drafts[&parent.id], "save this draft");
     let mut session = parent.clone();
     session.id = id;
@@ -403,7 +403,7 @@ fn click_to_expand_open_child_and_return_preserves_parent_draft() {
     assert!(app.agent_panel.focus.is_none());
     press(&mut app, &tx, KeyCode::Down);
     press(&mut app, &tx, KeyCode::Enter);
-    assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == parent.id));
+    assert!(matches!(rx.try_recv(), Ok(Action::AttachAgent(target)) if target == parent.id));
     app.update(Update::Attached {
         ephemeral: false,
         session: Box::new(parent),

@@ -1,5 +1,4 @@
-//! Converting a read Claude Code transcript or Codex rollout into prepared
-//! Quip nodes, ready for an import transaction.
+//! Converting a foreign transcript into prepared Quip nodes for an import.
 //!
 //! The prepared chain is linear: the start notice, the source's own latest
 //! summary as a `Compaction` node (when there is one), the converted
@@ -22,6 +21,9 @@
 //!   Claude Code's tool-result sidecars included.
 //!
 //! Counts of everything changed are reported; none of them hold source text.
+
+mod antigravity;
+pub use antigravity::prepare_antigravity;
 
 use super::ir::PriorSummaryIr;
 use crate::{

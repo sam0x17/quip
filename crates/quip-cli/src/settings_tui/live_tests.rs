@@ -743,7 +743,7 @@ async fn live_saves_say_when_the_permissions_apply() {
                 draft.auto_retry = false;
                 draft.auto_update = false;
             },
-            "Settings saved.",
+            "Settings saved. Automatic updates are off. Run quip update to check manually.",
         ),
         (
             AgentPermissions::FULL,
@@ -751,7 +751,7 @@ async fn live_saves_say_when_the_permissions_apply() {
                 draft.appearance.expand_tool_output = true;
                 draft.auto_update = false;
             },
-            "Settings saved.",
+            "Settings saved. Automatic updates are off. Run quip update to check manually.",
         ),
     ];
     for (initial, edit, message) in cases {

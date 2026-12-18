@@ -45,8 +45,8 @@ fn the_mcp_controls_bump_the_local_protocol() {
     // stored as blobs and for reads of the nodes after a shown one, the
     // picker's cards and the chat `quip continue` opens, and 13, for explicit
     // local 1M windows, 14 for anonymous chats, 15 for queued text
-    // and 16 for timer waits keep them.
-    assert_eq!(PROTOCOL_VERSION, 16);
+    // 16 for timer waits and 17 for Antigravity transfer keep them.
+    assert_eq!(PROTOCOL_VERSION, 17);
 }
 
 #[test]

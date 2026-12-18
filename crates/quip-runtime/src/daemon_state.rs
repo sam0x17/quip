@@ -167,6 +167,29 @@ pub fn daemon_transition(paths: &RuntimePaths) -> DaemonTransition {
     }
 }
 
+pub(crate) const BUILD_NOTICE: &str = "source-update-building.lock";
+
+/// A best-effort local footer indicator. This file has no part in
+/// serializing updates. A build that exits leaves no stale notice.
+pub fn building_update(paths: &RuntimePaths) -> bool {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::unix::fs::MetadataExt;
+    let Ok(fd) = open(
+        paths.config.join(BUILD_NOTICE),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let file = File::from(fd);
+    file.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1)
+        && matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+}
+
 /// An update `quip update` built and staged that waits for the daemon to be
 /// free: the service restarts the daemon with it once no turn runs.
 #[derive(Clone, Debug, PartialEq, Eq)]

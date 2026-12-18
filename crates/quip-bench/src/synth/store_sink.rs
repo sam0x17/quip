@@ -20,7 +20,7 @@ use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 7;
+pub const SINK_VERSION: u32 = 8;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
@@ -119,6 +119,7 @@ impl<'a> StoreSink<'a> {
     /// system-blobs step. Queue a message between attempts of a synthetic
     /// goal using a stored draft to activate input ownership and queued
     /// body support. Then clear it, cancel the goal and register a timer.
+    /// Prepare the wider import ledger without creating a foreign chat.
     /// Archiving cancels the timer and the child before it runs, so nothing is
     /// left to run. The fixture builder checks that the journal reached
     /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
@@ -219,6 +220,7 @@ impl<'a> StoreSink<'a> {
         }
         self.activate_goal_inputs(&mut clock, id, branch_id)?;
         self.activate_timer(&mut clock, id, branch_id)?;
+        self.store.prepare_benchmark_import_ledger()?;
         let expected_revision = self.store.get_session(id)?.metadata_revision;
         let command = Command::ArchiveSession {
             session_id: id,

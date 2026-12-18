@@ -133,8 +133,14 @@ pub(crate) enum Action {
         prompt: Option<UserPrompt>,
     },
     Attach(SessionId),
+    /// Follow an agent link without applying this terminal's launch flags.
+    AttachAgent(SessionId),
     Picker,
     CheckEphemeral,
+    PreviewUpdate {
+        id: SessionId,
+        allow: bool,
+    },
     /// Reads the attached chat's inventory again, as after a `/settings`
     /// save, without a status. It arrives as [`Update::Resources`].
     ReadResources(SessionId),
@@ -1943,6 +1949,27 @@ impl Worker {
     }
 
     async fn dispatch(&mut self, action: Action) -> Result<(), TuiError> {
+        // An update offer is optional and specific to the opener. Never
+        // wait for a daemon to come back to send one or replay it later.
+        if let Action::PreviewUpdate { id, allow } = action {
+            if !self.paths.is_remote()
+                && self.client.is_some()
+                && self.pending.is_none()
+                && self.pending_attach.is_none()
+                && self.blank_draft(id)
+                && let Some((owner, creation)) = self.opened
+                && owner == id
+            {
+                let _ = self
+                    .ask(ClientAction::PreviewUpdate {
+                        session_id: id,
+                        creation,
+                        allow,
+                    })
+                    .await;
+            }
+            return Ok(());
+        }
         // The remote daemon cannot resolve a local environment snapshot,
         // and local environment variables must never be sent over SSH.
         if self.paths.is_remote()
@@ -1984,6 +2011,7 @@ impl Worker {
                     | Action::New { .. }
                     | Action::Picker
                     | Action::Attach(_)
+                    | Action::AttachAgent(_)
                     | Action::Import { .. }
                     | Action::Export { .. }
                     | Action::CommitImport
@@ -2263,6 +2291,7 @@ impl Worker {
                 });
                 self.finish_pending().await?;
             }
+            Action::AttachAgent(id) => self.attach_agent(id).await?,
             // `/resume ID` or a picker choice.
             Action::Attach(id) => {
                 self.chat_flags.chosen(id);
@@ -2412,6 +2441,7 @@ impl Worker {
             | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
             }
+            Action::PreviewUpdate { .. } => unreachable!("handled before action admission"),
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
                 let sessions = picker::list_ephemeral(&mut client).await?;
@@ -3469,6 +3499,13 @@ impl Worker {
             ServerResult::ActiveRun(run) => Ok(run),
             _ => Err(TuiError::Message("unexpected active-run response".into())),
         }
+    }
+
+    async fn attach_agent(&mut self, id: SessionId) -> Result<(), TuiError> {
+        // A cancelled directory question leaves the old picker choice in
+        // the worker. Even the same root keeps its own model and tools here.
+        self.chat_flags.clear_target();
+        self.attach(id).await
     }
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {

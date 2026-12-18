@@ -669,6 +669,15 @@ pub enum ClientAction {
         session_id: SessionId,
         creation: CommandId,
     },
+    /// Allow a service update to replace this untouched local preview
+    /// for ten seconds, or withdraw that permission immediately. Only a
+    /// bound opener may renew it. Explicitly temporary chats and previews
+    /// with local edits must never opt in.
+    PreviewUpdate {
+        session_id: SessionId,
+        creation: CommandId,
+        allow: bool,
+    },
     ListEphemeral,
     ListUncertainEphemeralEffects {
         after: Option<ToolInvocationId>,
@@ -1100,6 +1109,7 @@ pub struct ServerResponse {
 pub enum ServerResult {
     ChildModelDecisionRecorded,
     LaunchResourcesSet,
+    PreviewUpdate,
     /// Whether the current generation was notified. The journal records delivery.
     SteeringRequested(bool),
     SessionTransfer(Box<SessionTransferResult>),

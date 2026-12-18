@@ -207,7 +207,16 @@ fn a_source_summary_becomes_a_checkpoint_that_keeps_the_notice() {
     assert!(summary.contains("The user set up CI and asked for a lint job."));
     let projection = project_native(&place(&prepared)).unwrap();
     assert!(text(&projection.messages[0]).contains(&notice));
-    assert_eq!(prepared.indexed.len(), 2);
+    assert_eq!(prepared.indexed.len(), 1);
+    assert_eq!(prepared.indexed[0].text, "Set up CI.");
+    assert_eq!(
+        projection
+            .messages
+            .iter()
+            .filter(|message| text(message).contains("Add a lint job."))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1410,6 +1419,60 @@ fn codex_rollout(turns: usize) -> Vec<u8> {
         .map(|line| format!("{line}\n"))
         .collect::<String>()
         .into_bytes()
+}
+
+#[test]
+fn a_codex_request_split_by_compaction_keeps_its_identity_and_number() {
+    // Request 2 continues after the checkpoint, either as the newest turn
+    // or with another ordinary task following it.
+    for turns in [2, 3] {
+        let source = String::from_utf8(codex_rollout(turns)).unwrap();
+        let mut lines: Vec<_> = source.lines().collect();
+        let reply = lines
+            .iter()
+            .position(|line| line.contains("Finished request 2."))
+            .unwrap();
+        lines.insert(
+            reply,
+            r#"{"type":"compacted","payload":{"message":"Two builds ran."}}"#,
+        );
+        let prepared = import_codex(lines.join("\n").as_bytes());
+        assert!(prepared.issue_counts.is_empty());
+        assert_eq!(prepared.indexed.len(), 1);
+        assert_eq!(prepared.indexed[0].text, "Request number 1.");
+        assert_eq!(prepared.prior.as_ref().unwrap().text, "Two builds ran.");
+
+        let nodes = place(&prepared);
+        let conversation = quip_agent::interchange::ir::Conversation::from_nodes(&nodes);
+        assert_eq!(conversation.turns.len(), turns - 1);
+        let split = &conversation.turns[0];
+        let request = split.prompt.as_ref().unwrap();
+        assert_eq!(request.text, "Request number 2.");
+        let entry = &prepared.entries[request.node];
+        assert_eq!(entry.source_key.as_deref(), Some("line:12"));
+        assert_eq!(entry.source_lines[0].number, 12);
+        assert_eq!(split.tool_calls().count(), 0);
+        assert_eq!(split.final_text(), Some("Finished request 2."));
+
+        let fit = index_import(
+            &prepared,
+            &nodes,
+            &BlobStore::in_memory(),
+            &default_local_capacity(),
+            FitPolicy::default(),
+            0,
+            &KnownSecrets::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let checkpoint = fit.checkpoint.unwrap();
+        assert_eq!(checkpoint.first_kept, Some(entry.id));
+        assert!(
+            checkpoint
+                .summary
+                .contains(&format!("Shown: turns 2–{turns} "))
+        );
+    }
 }
 
 #[test]

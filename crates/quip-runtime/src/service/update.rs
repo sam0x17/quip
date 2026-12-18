@@ -100,7 +100,7 @@ fn generation_digest(path: &Path) -> Option<&str> {
     .then_some(digest)
 }
 
-/// Resolve a newer local terminal executable after a protocol refusal.
+/// Resolve an installed terminal update at idle or after a protocol refusal.
 /// Pass the local installation's paths even for a remote chat, and the
 /// absolute path of the running generation captured before the update.
 /// This reads private installation records and hashes binaries. Run it
@@ -159,6 +159,25 @@ fn staged_digest<'a>(layout: &Layout, path: &'a Path) -> Option<&'a str> {
 }
 
 impl ServiceSpec {
+    /// A terminal may relinquish a never-saved chat only when it belongs
+    /// to this installation. A standalone binary can share the daemon
+    /// socket without being eligible for a client upgrade.
+    pub fn registered_client(&self) -> ServiceResult<bool> {
+        if self.paths.is_remote() || generation_digest(&self.executable).is_none() {
+            return Ok(false);
+        }
+        let layout = ownership::paths(self, false)?;
+        if staged_digest(&layout, &self.executable).is_none() {
+            return Ok(false);
+        }
+        let Some(owner) = settled_owner(&layout)? else {
+            return Ok(false);
+        };
+        Ok(owner.current.executable == self.executable
+            && owner.current.contents
+                == ServiceManager::render_for(self.platform, &layout, &self.executable)?)
+    }
+
     /// Bind a regular launcher to the current service generation before
     /// its first update replaces the launcher with a symlink. Only the
     /// private, verified copy may serve as the source of a later handoff.

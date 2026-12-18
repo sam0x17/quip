@@ -13,6 +13,66 @@ same chat, the TUI pickers and model-written summaries come later. The
 [development guide](development.md#claude-code-and-codex-sessions) has the
 detailed rules and the JSON each command prints.
 
+## Antigravity CLI
+
+### Bring a conversation into Quip
+
+Use a **trusted source folder**. Listing and previewing both start `agy acp
+--process-per-session` in that folder. Antigravity may run workspace hooks
+or copy a legacy session into its own store. Approve the prompt at the
+terminal or use `--allow-acp` after checking the folder. The separate
+`--yes` confirms creation of the Quip chat.
+
+```sh
+quip session external list --from antigravity --cwd ~/project --allow-acp --json
+quip session import --from antigravity --workspace ~/project --session-id ID --allow-acp --dry-run --json
+quip session import --from antigravity --workspace ~/project --session-id ID --allow-acp --yes --json
+quip --session CHAT_ID
+```
+
+Replace `ID` with the selected `session_id` and `CHAT_ID` with the returned
+`chat_id`. Use `--cwd /path/to/destination` on both import commands to run
+the new chat elsewhere. Check the preview for omissions and the history
+fit. An unchanged import returns the same chat. Ctrl+C stops the transfer.
+If interrupted during confirmation, check `quip session list` before retrying.
+
+This experimental path targets the [official CLI's ACP interface](https://antigravity.google/docs/ide/extensions/acp/)
+on Linux and macOS. The client must advertise ACP v1 listing and history
+loading. Install `agy` on an absolute directory in `PATH` and sign in
+with `agy login` in your terminal. For an App conversation, first use
+`/resume` → **Other** in Antigravity CLI and confirm the copy. Direct IDE
+imports are unverified.
+
+Quip sends no model prompt. It keeps replayed user and assistant text
+and available displayed tool results. It omits raw arguments, private
+thoughts, unsupported attachments and linked files. It refuses incomplete
+or mixed-session responses. Quip filters known credential values and
+recognizable tokens before staging the replay. Other sensitive content can
+remain. A preview creates no chat, though processing can store content
+blobs. A confirmed import retains the filtered replay with the chat.
+The first import of an Antigravity conversation upgrades the journal.
+Earlier Quip builds cannot open the upgraded journal.
+
+### Continue a Quip chat in Antigravity
+
+Choose a private destination directory outside version control. Run these
+commands there, replacing `CHAT` with a chat ID from `quip session list`.
+Choose the budget for history after leaving room for your next message.
+
+```sh
+quip session export CHAT --to antigravity --budget-tokens 32000 --dry-run --json
+quip session export CHAT --to antigravity --budget-tokens 32000 --node HEAD --yes --json
+```
+
+Use the preview's `head` in place of `HEAD` to keep later messages out.
+The fit uses a conservative size estimate because Quip cannot query the
+destination model's available context. The confirmed command writes a
+private Markdown file in the current directory. Check it for sensitive
+text. Select the file using [Antigravity's @ menu](https://antigravity.google/docs/at-mentions/)
+and send your own instruction. The file stays on disk until you remove it.
+Quip has no native history insertion step, starts no external client on
+export and uploads nothing.
+
 ## From a chat: the `conversation-transfer` skill
 
 Quip ships a skill named `conversation-transfer`. Ask in a chat, for example
@@ -252,6 +312,11 @@ once it is old enough and no chat uses it.
 | Codex export | 4,000 response items |
 | Listing | 50 rows by default, at most 10,000 |
 
+For Antigravity the 256 MiB limit counts every ACP response, including
+the listing. Quip refuses a response line over 8 MiB or a replay that
+exceeds the event, entry or 64 MiB history limit. It never skips an
+oversized response or imports just the tail of an ACP replay.
+
 Ephemeral and empty chats cannot be exported. An export leaves out a tool
 step that is still running.
 
@@ -262,12 +327,12 @@ step that is still running.
 | 0 | listed (possibly nothing) | imported, or previewed | written, or previewed, or the identical file was already there |
 | 1 | error | error | error, such as another file with the same name |
 | 2 | usage | usage | usage |
-| 3 | | refused: a limit, a chat window too small to fit into, or the recorded folder does not match | the target cannot be used: provider not configured, legacy Codex profile, window too small, ephemeral chat |
-| 6 | | confirmation needed without a terminal | confirmation needed without a terminal |
+| 3 | Antigravity workspace or transfer refused | refused: a limit, a chat window too small to fit into, or the recorded folder does not match | the target cannot be used: provider not configured, legacy Codex profile, window too small, ephemeral chat |
+| 6 | Antigravity workspace approval needed without a terminal | confirmation needed without a terminal | confirmation needed without a terminal |
 | 7 | store not found | store, session or file not found | store or chat not found |
 | 8 | | no daemon is running | no daemon is running |
 
-Listing reads the stores itself and needs no daemon. Code 9 (credentials
+Listing works without a Quip daemon. For Antigravity it starts the official CLI after workspace approval. Code 9 (credentials
 rejected) is reserved for external providers.
 
 ## Seeing the result yourself

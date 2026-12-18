@@ -38,7 +38,7 @@ pub use store::{
 
 pub use service::tool_environment;
 pub(crate) use service::{
-    FirstTurnAdmission, GrantCell, ProjectTrust, TrustContext, TurnScan, creates_chat,
+    FirstTurnAdmission, GrantCell, McpReview, ProjectTrust, TrustContext, TurnScan, creates_chat,
 };
 
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ fn display_name(name: &str) -> String {
 /// Text for a diagnostic, an invalid entry's reason or a summary: control
 /// characters become U+FFFD, and text longer than `max` bytes is cut at a
 /// character boundary and ends with `…`.
-fn display_text(text: &str, max: usize) -> String {
+pub(crate) fn display_text(text: &str, max: usize) -> String {
     let mut output: String = text
         .chars()
         .map(|character| {

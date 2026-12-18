@@ -4,9 +4,10 @@
 use super::{Case, Context, Throughput, timed};
 use crate::{Error, synth::Profile};
 use quip_runtime::now_ms;
-use quip_store::{BlobStore, Store};
+use quip_store::{BlobStore, MailView, Store};
 use quip_types::{
     Command, CommandRequest, CommandResult, ContentBlock, Message, NodeId, NodePayload, Role,
+    SessionShellActivity,
 };
 use std::hint::black_box;
 
@@ -33,6 +34,37 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
             },
         ));
     }
+
+    // Match the saved picker's goal and mail probes on an idle chat. The
+    // standalone session_card cases above deliberately skip both.
+    let fixture = context.fixture(Profile::Small)?;
+    let session = fixture.manifest.target.session_id;
+    let picker = Store::open(
+        context
+            .state(&fixture, "store-picker")?
+            .join("journal.sqlite3"),
+    )?;
+    let now = now_ms();
+    let (card, goal) = picker.picker_card(session, MailView::STOPPED, now)?;
+    assert!(card.active_run.is_none() && card.agent.is_none() && card.mail.is_none());
+    assert!(
+        goal.is_none()
+            && card.background.is_empty()
+            && card.shell != Some(SessionShellActivity::Running)
+    );
+    cases.push(Case::new(
+        "picker_card/small",
+        Some(Throughput::Elements(1)),
+        move |iterations| {
+            timed(iterations, || {
+                let _ = black_box(
+                    picker
+                        .picker_card(session, MailView::STOPPED, now)
+                        .expect("picker_card"),
+                );
+            })
+        },
+    ));
 
     let fixture = context.fixture(Profile::Long)?;
     let target = fixture.manifest.target.clone();

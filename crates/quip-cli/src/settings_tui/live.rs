@@ -120,6 +120,11 @@ impl EditSession {
             let message = match turn {
                 None | Some(Ok(true)) => {
                     let mut message = LiveChanges::new(&baseline, &candidate, &changed).saved();
+                    if baseline.auto_update && !candidate.auto_update {
+                        message.push_str(
+                            " Automatic updates are off. Run quip update to check manually.",
+                        );
+                    }
                     if changed
                         .iter()
                         .any(|change| change.path == "execution.model")
@@ -208,8 +213,9 @@ impl EditSession {
     }
 
     /// Writes the changes `edited` makes to `baseline` onto the current
-    /// file, keeping other changes saved since the editor opened, and moves
-    /// the baseline there.
+    /// file and moves the baseline there. Extension switches require the
+    /// exact revision the user reviewed. Other edits keep unrelated changes
+    /// saved since the editor opened.
     pub(super) async fn save_live(
         &self,
         baseline: &Settings,
@@ -220,8 +226,12 @@ impl EditSession {
         let machine = self.machine.clone();
         let config = self.paths.config.clone();
         let (saved, partial) = tokio::task::spawn_blocking(move || {
+            // A switch can enable an executable. Bind the whole live write,
+            // including a model change or its fallback, to that revision.
+            let switching_extensions = edited.extensions != baseline.extensions;
             let write = |settings: &Settings| {
-                match stamp {
+                match &stamp {
+                    Some(expected) if switching_extensions => store.update(expected, settings.clone()),
                     Some(_) => store.update_live(&baseline, settings),
                     None => store.initialize(settings.clone()),
                 }
@@ -244,7 +254,7 @@ impl EditSession {
                         error.to_string()
                     }
                 })?;
-                if stamp.is_none() {
+                if stamp.is_none() || switching_extensions {
                     machine.check_model(&config, &edited, model)?;
                     return write(&edited);
                 }

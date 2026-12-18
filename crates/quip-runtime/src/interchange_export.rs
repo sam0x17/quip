@@ -1,4 +1,4 @@
-//! Client half of Claude Code and Codex exports.
+//! Client half of conversation exports.
 //!
 //! The client resolves the target from the user's own configuration, as a
 //! `claude` or `codex` started in the current folder would see it: the
@@ -35,7 +35,7 @@ use quip_external_session::{
     DiscoveryLimits, Scope,
     claude::{ProjectsDir, discover as claude_discover, projects_dir},
     codex::discover as codex_discover,
-    fs::{Created, create_new},
+    fs::{Created, PinnedDirectory, create_new},
 };
 use quip_types::*;
 use serde_json::{Value, json};
@@ -153,6 +153,8 @@ pub enum Destination {
     /// The Codex home; the date folders under `sessions/` come with the
     /// rendered file.
     Codex { home: PathBuf },
+    /// A new file in the folder the user selected.
+    Antigravity { dir: PinnedDirectory },
 }
 
 /// The Codex provider an export stamps.
@@ -578,6 +580,42 @@ fn resolve_codex(
     })
 }
 
+/// Antigravity has no history-seeding API or known destination window.
+/// Size a local handoff against the user's requested document budget.
+pub fn antigravity_target(cwd: &Path, budget: u64) -> Result<ResolvedExport, ExternalExportError> {
+    if !(MIN_USABLE_TOKENS..=MAX_BUDGET_TOKENS).contains(&budget) {
+        return Err(ExternalExportError::Refused(format!(
+            "Choose a history budget of {MIN_USABLE_TOKENS} to {MAX_BUDGET_TOKENS} tokens."
+        )));
+    }
+    let cwd = canonical_dir(cwd).map_err(ExternalExportError::Refused)?;
+    let dir = PinnedDirectory::open(Path::new(&cwd))?;
+    Ok(ResolvedExport {
+        agent: ExternalAgent::Antigravity,
+        destination: Destination::Antigravity { dir },
+        target: ExternalTarget::Antigravity { cwd: cwd.clone() },
+        cwd,
+        capacity: TargetCapacity {
+            limit_tokens: budget,
+            overhead_tokens: 0,
+            first_turn_tokens: 0,
+            item_cap: None,
+            counter: TokenCounter::QuipConservative,
+            image_tier: None,
+            source: CapacitySource::User,
+        },
+        model: "unknown".into(),
+        model_source: "local document".into(),
+        window: Value::Null,
+        provider: None,
+        notices: vec![Notice {
+            code: "antigravity.markdown",
+            text: "Creates a private Markdown file in this folder. Select it in Antigravity's @ menu. Quip will leave the file here and send nothing to Antigravity.".into(),
+        }],
+        warnings: vec![],
+    })
+}
+
 /// Resolves what the user's Claude Code or Codex would use in `cwd`. Only
 /// `claude --version`, `codex --version` and `codex debug models --bundled`
 /// are run, each with a fresh empty home.
@@ -591,6 +629,9 @@ pub fn resolve_export_target(
     match options.agent {
         ExternalAgent::ClaudeCode => resolve_claude(env, options, cwd, paths, spawner),
         ExternalAgent::Codex => resolve_codex(env, options, cwd, spawner),
+        ExternalAgent::Antigravity => Err(ExternalExportError::Refused(
+            "Use antigravity_target with an explicit document budget.".into(),
+        )),
     }
 }
 
@@ -705,15 +746,44 @@ pub async fn write_external_export(
     if bytes.len() as u64 != prepared.length || digest != prepared.sha256 {
         return Err(RuntimeError::State("the export changed while it was read".into()).into());
     }
-    if !safe_component(&prepared.file_name) {
+    publish_export(
+        &resolved.destination,
+        prepared.agent,
+        &prepared.file_name,
+        prepared.date_dirs.as_ref(),
+        &bytes,
+    )
+}
+
+fn publish_export(
+    destination: &Destination,
+    agent: ExternalAgent,
+    name: &str,
+    date_dirs: Option<&[String; 3]>,
+    bytes: &[u8],
+) -> Result<WrittenExport, ExternalExportError> {
+    if !safe_component(name) {
         return Err(RuntimeError::State("daemon named an unusable export file".into()).into());
     }
-    let dir = match (&resolved.destination, &prepared.date_dirs) {
-        (Destination::Claude { dir, .. }, None) => dir.clone(),
+    let write = |dir: &Path| {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        create_new(dir, name, bytes)
+    };
+    let created = match (destination, date_dirs) {
+        (Destination::Claude { dir, .. }, None) => write(dir)?,
+        (Destination::Antigravity { dir }, None)
+            if agent == ExternalAgent::Antigravity && name.ends_with(".md") =>
+        {
+            dir.create_new(name, bytes)?
+        }
         (Destination::Codex { home }, Some(parts)) if parts.iter().all(|p| safe_component(p)) => {
-            parts
+            let dir = parts
                 .iter()
-                .fold(home.join("sessions"), |dir, part| dir.join(part))
+                .fold(home.join("sessions"), |dir, part| dir.join(part));
+            write(&dir)?
         }
         _ => {
             return Err(
@@ -721,11 +791,7 @@ pub async fn write_external_export(
             );
         }
     };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    match create_new(&dir, &prepared.file_name, &bytes)? {
+    match created {
         Created::Written { path } => Ok(WrittenExport {
             path,
             written: true,
@@ -755,6 +821,7 @@ pub fn resume_command(
     written: Option<&WrittenExport>,
 ) -> Vec<String> {
     match (&resolved.destination, written) {
+        (Destination::Antigravity { .. }, _) => Vec::new(),
         (Destination::Claude { fallback: true, .. }, Some(written)) => vec![
             "claude".into(),
             "--resume".into(),
@@ -806,6 +873,7 @@ pub fn export_report(
         "target": match resolved.agent {
             ExternalAgent::ClaudeCode => "claude",
             ExternalAgent::Codex => "codex",
+            ExternalAgent::Antigravity => "antigravity",
         },
         "chat_id": session_id,
         "head": prepared.head,
@@ -865,12 +933,81 @@ pub fn export_report(
             report["resume"] = Value::Null;
         }
     }
+    if resolved.agent == ExternalAgent::Antigravity {
+        report["external_session_id"] = Value::Null;
+        report["resume"] = Value::Null;
+        report["format"] = json!("markdown");
+        report["next_step"] =
+            json!("Select this file in Antigravity's @ menu and give a new instruction.");
+    }
     report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handoff_refuses_a_folder_exchanged_after_preview() {
+        use std::os::unix::fs::symlink;
+        for replacement in ["missing", "fresh", "link"] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("chosen");
+            let moved = root.path().join("moved");
+            let other = root.path().join("other");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            let preview = antigravity_target(&folder, 32_000).unwrap();
+            std::fs::rename(&folder, &moved).unwrap();
+            match replacement {
+                "missing" => {}
+                "fresh" => std::fs::create_dir(&folder).unwrap(),
+                _ => symlink(&other, &folder).unwrap(),
+            }
+            let result = publish_export(
+                &preview.destination,
+                ExternalAgent::Antigravity,
+                "chat.md",
+                None,
+                b"private",
+            );
+            assert!(result.unwrap_err().to_string().contains("folder changed"));
+            assert_eq!(folder.exists(), replacement != "missing");
+            for path in [&moved, &other, &folder] {
+                if path.exists() {
+                    assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_handoff_is_private_and_never_replaces_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let preview = antigravity_target(root.path(), 32_000).unwrap();
+        let save = |bytes: &[u8]| {
+            publish_export(
+                &preview.destination,
+                ExternalAgent::Antigravity,
+                "chat.md",
+                None,
+                bytes,
+            )
+        };
+        let file = save(b"private").unwrap();
+        assert!(file.written);
+        assert_eq!(file.path, Path::new(&preview.cwd).join("chat.md"));
+        let mode = std::fs::metadata(&file.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!save(b"private").unwrap().written);
+        assert!(matches!(
+            save(b"different"),
+            Err(ExternalExportError::Exists(_))
+        ));
+        assert_eq!(std::fs::read(&file.path).unwrap(), b"private");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn the_branch_comes_from_head_without_running_git() {

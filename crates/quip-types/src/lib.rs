@@ -136,7 +136,10 @@ pub const JOURNAL_VERSION: u32 = 1;
 ///
 /// Version 16 adds timer waits. Older clients cannot decode the timer
 /// in a wait notice linked to a journal node or a resumed turn.
-pub const PROTOCOL_VERSION: u32 = 16;
+///
+/// Version 17 adds Antigravity session transfers. Earlier peers cannot
+/// decode the additional source in a transfer receipt or saved import.
+pub const PROTOCOL_VERSION: u32 = 17;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

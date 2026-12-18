@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 const VERSION: u32 = 2;
@@ -19,7 +20,8 @@ const LOCK: &str = "pending-update.lock";
 const MAX_RECORD_BYTES: usize = 16 * 1024;
 const SOURCE_CHECK_LOCK: &str = "source-update.lock";
 const SOURCE_CHECK_TIME: &str = "source-update-checked.json";
-const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
+/// Shared by every terminal using this installation.
+pub const SOURCE_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Serializes source discovery and builds without holding the activation lock.
 pub struct SourceUpdateCheck {
@@ -104,22 +106,34 @@ impl UpdateQueue {
         Ok(Some(Self { config, state }))
     }
 
+    /// Announce a source build independently of the locks that guard
+    /// discovery and activation. A missing indicator never stops a build.
+    pub fn announce_build(&self) -> Option<impl Drop + use<>> {
+        self.config.try_lock(crate::daemon_state::BUILD_NOTICE).ok()
+    }
+
     pub fn has_pending(&self) -> Result<bool> {
         Ok(self.read()?.is_some_and(|(_, record)| record.pending))
     }
 
     pub fn source_check_due(&self, now: u64) -> Result<bool> {
+        Ok(self.next_source_check(now)?.is_zero())
+    }
+
+    /// Wait only for the unexpired part of another client's check interval.
+    /// The caller must still take the lock before checking the source.
+    pub fn next_source_check(&self, now: u64) -> Result<Duration> {
         let Some(last) = self.config.read(SOURCE_CHECK_TIME, 64)? else {
-            return Ok(true);
+            return Ok(Duration::ZERO);
         };
         let previous: u64 = serde_json::from_slice(&last)
             .map_err(|_| UpdateQueueError::Invalid("invalid source update timestamp"))?;
-        Ok(now
-            .checked_sub(previous)
-            .is_none_or(|age| age >= CHECK_INTERVAL_MS))
+        Ok(now.checked_sub(previous).map_or(Duration::ZERO, |age| {
+            SOURCE_CHECK_INTERVAL.saturating_sub(Duration::from_millis(age))
+        }))
     }
 
-    /// Manual checks bypass the hourly launch interval. A clock adjustment
+    /// Manual checks bypass the five-minute interval. A clock adjustment
     /// backwards allows a fresh check, and a failed network request is throttled.
     pub fn begin_source_check(
         &self,

@@ -1,5 +1,4 @@
-//! Claude Code session files and Codex rollouts: naming, discovery and
-//! bounded scans.
+//! Bounded Antigravity replays, Claude Code sessions and Codex rollouts.
 //!
 //! The crate reads no configuration and holds no secrets: callers pass the
 //! store directories (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`, resolved by
@@ -8,6 +7,7 @@
 //! `archived_sessions/` directory when that is a symlink, but never a symlink
 //! below them.
 
+pub mod antigravity;
 pub mod bundle;
 mod civil;
 pub mod claude;

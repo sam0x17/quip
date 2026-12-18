@@ -226,3 +226,131 @@ async fn only_a_forced_stop_can_revoke_a_parked_chat() {
         .await
         .unwrap();
 }
+
+// Retain the real shared reservation across other arrivals. Preparing
+// the whole window catches a route that advertises more than it grants.
+async fn reserve(route: InferenceRoute, window: u64) -> (InferenceRoute, Box<dyn Send>) {
+    assert_eq!(route.context_tokens, Some(window));
+    assert_eq!(route.context_limit, Some(LARGE));
+    let gate = route.gate.as_ref().unwrap();
+    let lease = gate.acquire().unwrap();
+    gate.check_dispatch().await.unwrap();
+    let pool = gate.pool().unwrap();
+    assert_eq!(
+        pool.begin(window, 1).unwrap_err().kind,
+        quip_models::ErrorKind::ContextOverflow
+    );
+    pool.begin(window - 64, 64).unwrap();
+    (route, lease)
+}
+
+pub(super) async fn sustained(
+    controller: &mut EngineController,
+    paths: &RuntimePaths,
+    pressure: &Pressure,
+) {
+    let routes = controller.routes().unwrap();
+    let next =
+        |window| Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, Some(window)));
+    let mut start = next(SMALL);
+    pending(&mut start).await;
+    assert!(matches!(
+        swap(controller, paths).await,
+        SwapEnd::WindowChanged
+    ));
+    let active = start.await.unwrap();
+    let gate = active.gate.as_ref().unwrap();
+    let lease = gate.acquire().unwrap();
+    let permit = active.permit.acquire().await.unwrap();
+    gate.check_dispatch().await.unwrap();
+
+    // Two chats park before another small chat queues at the busy
+    // worker. A third arrives during the inventory read that frees it.
+    let mut first = next(LARGE);
+    let mut second = next(LARGE);
+    pending(&mut first).await;
+    pending(&mut second).await;
+    let session = SessionId::new();
+    let small = || Box::pin(routes.route_model(session, None, false, PRIMARY, Some(SMALL)));
+    let queued = small().await.unwrap();
+    let waiting = queued.gate.as_ref().unwrap();
+    let unsent = waiting.acquire().unwrap();
+    let mut turn = Box::pin(queued.permit.acquire());
+    pending(&mut turn).await;
+    let mut redirect = waiting.reroute();
+    pending(&mut redirect).await;
+    assert_eq!(routes.requested_activity().0, (1, 3));
+    let mut watch = controller.gpu_watch().unwrap();
+    pressure.foreign.store(false, Ordering::SeqCst);
+    watch.changed().await;
+    let mut third = next(LARGE);
+    pending(&mut third).await;
+    watch.changed().await;
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+
+    // Only the unsent request gets another assignment. Poll a late
+    // arrival before it can rejoin, without ever emptying the queue.
+    let ticket = redirect.await;
+    pending(&mut turn).await;
+    drop(turn);
+    drop((unsent, queued));
+    let mut late = next(SMALL);
+    pending(&mut late).await;
+    let mut retry = small();
+    pending(&mut retry).await;
+    assert_eq!(routes.requested_activity().0, (1, 5));
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    assert!(!active.revoked.is_cancelled());
+    assert!(gate.reassign_refused().is_none());
+    drop((permit, lease));
+    drop(active);
+    assert!(matches!(
+        swap(controller, paths).await,
+        SwapEnd::WindowChanged
+    ));
+
+    // Poll out of order. The two earlier parked requests must get
+    // simultaneous full reservations before the unsent small one.
+    pending(&mut late).await;
+    pending(&mut third).await;
+    pending(&mut retry).await;
+    pending(&mut second).await;
+    let first = reserve(first.await.unwrap(), LARGE).await;
+    pending(&mut retry).await;
+    let second = reserve(second.await.unwrap(), LARGE).await;
+    assert_eq!(routes.requested_activity().0, (2, 3));
+    pending(&mut third).await;
+    let resumed = retry.await.unwrap();
+    drop(ticket);
+    pending(&mut late).await;
+    let third = third.await.unwrap();
+    let late = late.await.unwrap();
+
+    // Keep the split busy as requests turn over. Neither class may
+    // require a quiet period or an additional generation to get a slot.
+    drop(first);
+    let resumed = reserve(resumed, SMALL).await;
+    drop(second);
+    let mut full = reserve(third, LARGE).await;
+    let mut short = reserve(late, SMALL).await;
+    for _ in 0..3 {
+        let next_full = next(LARGE).await.unwrap();
+        let next_short = next(SMALL).await.unwrap();
+        assert_eq!(routes.requested_activity().0, (3, 2));
+        drop(full);
+        full = reserve(next_full, LARGE).await;
+        drop(short);
+        short = reserve(next_short, SMALL).await;
+        assert!(!resumed.0.revoked.is_cancelled());
+    }
+    assert_eq!(routes.requested_activity().0, (3, 0));
+    drop((resumed, full, short));
+    assert_eq!(routes.requested_activity().0, (0, 0));
+}
+
+#[tokio::test]
+async fn sustained_mixed_demand_restores_full_windows_in_ticket_order() {
+    timeout(Duration::from_secs(30), switches(Demand::Sustained))
+        .await
+        .unwrap();
+}

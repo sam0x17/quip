@@ -18,7 +18,8 @@
 //!   record), or at an assistant message that is an inter-agent message in
 //!   JSON. Realtime end-of-call input never starts one.
 //! - The summary of the latest `compacted` record whose summary is readable,
-//!   and the prompts before it as an index. A thread that starts from a
+//!   and the earlier prompts as an index. A request that continues across
+//!   the cut stays with its reply. A thread that starts from a
 //!   checkpoint (a fork or a new context window) also indexes the prompts
 //!   that checkpoint retains. A compaction whose summary is only encrypted is
 //!   ignored, so the raw history before it stays.
@@ -74,7 +75,7 @@ pub struct Rollout {
     pub turns: Vec<TurnInfo>,
     /// The summary of the latest readable compaction.
     pub prior: Option<PriorSummary>,
-    /// Prompts before that compaction, oldest first.
+    /// Prompts left behind by that compaction, oldest first.
     pub compacted: Vec<IndexedPrompt>,
     /// Turns older than the materialization window, oldest first.
     pub unmaterialized: Vec<IndexedPrompt>,
@@ -331,9 +332,17 @@ pub fn read(bytes: &[u8], options: &ReadOptions) -> Result<Rollout, ReadError> {
             });
         }
     }
-    let kept: Vec<&Head> = scan.history[visible..]
-        .iter()
-        .filter(|head| !matches!(head.class, Class::Compacted { .. }))
+    // Count the original request against both window limits. Its earlier
+    // replies and tool activity stay behind the checkpoint.
+    let continued = scan.continued_request(visible);
+    let kept: Vec<&Head> = continued
+        .map(|position| &scan.history[position])
+        .into_iter()
+        .chain(
+            scan.history[visible..]
+                .iter()
+                .filter(|head| !matches!(head.class, Class::Compacted { .. })),
+        )
         .collect();
     let mut turns: Vec<std::ops::Range<usize>> = Vec::new();
     for (position, head) in kept.iter().enumerate() {
@@ -364,6 +373,23 @@ pub fn read(bytes: &[u8], options: &ReadOptions) -> Result<Rollout, ReadError> {
                 turn: head.turn,
                 kind,
             });
+        }
+    }
+    if let Some(position) = continued {
+        if first_kept > 0 {
+            // The window dropped the whole split turn. Index it once,
+            // including calls on both sides of the cut.
+            if let (Some(earlier), Some(dropped)) =
+                (rollout.compacted.pop(), rollout.unmaterialized.first_mut())
+            {
+                dropped.tool_calls = dropped.tool_calls.saturating_add(earlier.tool_calls);
+            }
+        } else if rollout
+            .items
+            .first()
+            .is_some_and(|item| item.line.number == scan.history[position].number)
+        {
+            rollout.compacted.pop();
         }
     }
     rollout.turns = std::mem::take(&mut scan.turns);
@@ -545,6 +571,43 @@ impl<'a> Scan<'a> {
             self.stats.thread_id_mismatch = true;
         }
         Ok(())
+    }
+
+    /// A checkpoint can fall inside a task. Only carry a genuine request
+    /// across it when that same task produced more visible work before the
+    /// next turn boundary. Two missing task markers prove nothing.
+    fn continued_request(&self, visible: usize) -> Option<usize> {
+        let turn = self.history[visible.checked_sub(1)?].turn?;
+        let split = self.boundaries.partition_point(|b| b.position < visible);
+        let position = self.history[..visible]
+            .iter()
+            .rposition(|head| matches!(head.class, Class::Prompt { .. }))?;
+        // The last indexed prompt must itself be the last boundary. Mail,
+        // automatic turns and realtime end input can make these differ.
+        if self.boundaries[..split].last()?.position != position
+            || self.history[position].turn != Some(turn)
+        {
+            return None;
+        }
+        let end = self
+            .boundaries
+            .get(split)
+            .map_or(self.history.len(), |next| next.position);
+        for head in &self.history[visible..end] {
+            if head.turn != Some(turn) {
+                break;
+            }
+            match head.class {
+                Class::Call | Class::Output => return Some(position),
+                // Encrypted reasoning alone does not open a turn.
+                Class::Content if convert(head, &mut ReadStats::default()).is_some() => {
+                    return Some(position);
+                }
+                Class::Prompt { .. } | Class::Goal | Class::Mail | Class::Aborted => break,
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Marks a user turn starting at the next item.

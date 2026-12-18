@@ -1,6 +1,7 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
 pub(crate) mod activity;
+pub(crate) mod automatic;
 pub(crate) mod progress;
 pub(crate) mod timing;
 use activity::Phase;
@@ -17,7 +18,6 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -114,46 +114,8 @@ pub(crate) struct UpdateArgs {
     automatic: bool,
 }
 
-/// A terminal can exit while Cargo is building or a turn is draining. Run
-/// the update independently of the terminal and keep its output off the TUI.
-pub(crate) fn on_launch(paths: &RuntimePaths) {
-    if !paths.config.join("service/owner.json").is_file() || !auto_enabled(paths) {
-        return;
-    }
-    let Ok(Some(queue)) = UpdateQueue::open(paths) else {
-        return;
-    };
-    if !queue.has_pending().unwrap_or(false)
-        && !(queue
-            .source_check_due(quip_runtime::now_ms())
-            .unwrap_or(false)
-            && may_follow_main(paths))
-    {
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let mut command = tokio::process::Command::new(executable);
-    command
-        .args(["--state-dir"])
-        .arg(&paths.state)
-        .args(["--config-dir"])
-        .arg(&paths.config)
-        .args(["update", "--automatic", "--wait"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
-    if let Ok(mut child) = command.spawn() {
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-    }
-}
-
 /// Only a Cargo Git install of the official repository has a source to
-/// check, so a crates.io install never starts the hourly check. An install
+/// check, so a crates.io install never starts the periodic check. An install
 /// this cannot read is checked, as every install was before.
 fn may_follow_main(paths: &RuntimePaths) -> bool {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -173,7 +135,7 @@ fn auto_enabled(paths: &RuntimePaths) -> bool {
 }
 
 /// Whether `quip update` may install a crates.io release. A crates.io install
-/// updates through Cargo, and only when asked: the hourly launch process
+/// updates through Cargo, and only when asked: the background process
 /// never builds one, and a queued update or a queue this cannot read takes
 /// precedence. Release detection targets the running executable, so an
 /// explicit destination or staged binary must go through the queue.
@@ -428,7 +390,7 @@ async fn update(
             Err(error) if busy(error.as_ref()) && options.wait => {
                 if waiting.is_none() {
                     progress.write(
-                        b"Waiting for active turns and background jobs to finish before restarting the Quip daemon.\n",
+                        b"Waiting for active turns and background jobs to finish and temporary chats to close before restarting Quip.\n",
                     );
                     waiting = Some(progress.start(Phase::Waiting));
                 }
@@ -496,6 +458,7 @@ async fn discover(
         return Ok(());
     }
     progress.write(format!("Building Quip at {}\n", &revision[..12]).as_bytes());
+    let notice = queue.announce_build();
     let (candidate, elapsed) = progress
         .build(
             paths,
@@ -503,6 +466,7 @@ async fn discover(
             installation.build(&revision),
         )
         .await?;
+    drop(notice);
     timing::remember(paths, timing::BuildKind::Source, elapsed);
     // A local Cargo reinstall, manual update, or settings change can win while
     // Cargo compiles. Only publish the source revision we started tracking.
@@ -1016,7 +980,7 @@ mod tests {
         }
         let manual = options(false, None);
         assert!(may_install_release(&paths, &manual));
-        // The hourly launch process and a staged binary never build one.
+        // The background process and a staged binary never build one.
         assert!(!may_install_release(&paths, &options(true, None)));
         assert!(!may_install_release(
             &paths,

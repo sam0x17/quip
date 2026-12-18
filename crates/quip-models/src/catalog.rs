@@ -441,17 +441,14 @@ mod tests {
                 .filter(|tier| tier.downloadable())
                 .map(|tier| tier.id)
                 .collect();
-            assert_eq!(downloadable, [LINUX_WEIGHTS_QUANTIZATION]);
+            assert_eq!(downloadable, ["Q4_K_M", "Q3_K_M"]);
             assert_eq!(linux_setup_tier(entry).id, LINUX_WEIGHTS_QUANTIZATION);
             let q4 = find_tier(ladder, "Q4_K_M").unwrap();
             assert_eq!(q4.format, QuantFormat::GgufType("Q4_K_M"));
             assert!(q4.quality_rank > linux_setup_tier(entry).quality_rank);
-            assert!(q4.pins.is_none());
-            assert!(q4.file(TierFileRole::Weights).unwrap().sha256.is_none());
-            assert!(matches!(
-                linux_tier_manifest(entry, q4),
-                Err(crate::download::DownloadError::InvalidManifest(_))
-            ));
+            assert_eq!(q4.pins, Some(entry.linux_candidate.model_artifact));
+            assert!(q4.file(TierFileRole::Weights).unwrap().sha256.is_some());
+            assert!(linux_tier_manifest(entry, q4).is_ok());
             for tier in ladder {
                 assert_eq!(tier.format.engine(), QuantEngine::LlamaCpp);
                 assert!(tier.linux_files().is_some());

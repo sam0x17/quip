@@ -100,6 +100,89 @@ impl Drafts {
     }
 }
 
+/// The daemon cannot see keystrokes. Only a terminal that can replace
+/// itself may offer to rebuild its untouched preview after activation.
+/// Losing the terminal or a busy worker lets that offer expire.
+pub(super) struct Preview {
+    eligible: bool,
+    touched: Option<SessionId>,
+    offered: Option<(SessionId, Instant)>,
+}
+
+impl Preview {
+    pub(super) fn new(setup: &PreparedSetup, local_upgrade: bool) -> Self {
+        Self {
+            // The handoff keeps tool limits and a denial, but cannot
+            // replay a model selection, name or affirmative trust grant.
+            eligible: local_upgrade
+                && setup.name.is_none()
+                && setup.models == Default::default()
+                && setup.approve != Some(true),
+            touched: None,
+            offered: None,
+        }
+    }
+
+    // Query responses arrive as sequences of keys. Only count input
+    // delivered by the palette probe, including keys released on timeout.
+    pub(super) fn delivered(
+        &mut self,
+        event: &Event,
+        app: &App,
+        actions: &mpsc::Sender<Action>,
+        pending: &mut Pending,
+    ) {
+        if matches!(event, Event::Key(_) | Event::Paste(_))
+            || matches!(event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)))
+        {
+            pending.input();
+            self.touch(app, actions);
+        }
+    }
+
+    fn touch(&mut self, app: &App, actions: &mpsc::Sender<Action>) {
+        self.touched = app.fresh.id.or(app.fresh.opening);
+        if self.offered.is_some() {
+            self.sync(app, actions);
+        }
+    }
+
+    pub(super) fn sync(&mut self, app: &App, actions: &mpsc::Sender<Action>) {
+        if !self.eligible {
+            return;
+        }
+        let wanted = app.fresh.id.filter(|id| {
+            self.touched != Some(*id)
+                && app.editor.is_empty()
+                && app.attachments.is_empty()
+                && app.rejected_for_update.is_none()
+                && app.blank_for_update().is_some()
+                && app.connection.is_none()
+                && app.ready_to_refresh()
+        });
+        if let Some((id, at)) = self.offered {
+            if wanted != Some(id) {
+                if actions
+                    .try_send(Action::PreviewUpdate { id, allow: false })
+                    .is_err()
+                {
+                    return;
+                }
+                self.offered = None;
+            } else if at.elapsed() < Duration::from_secs(3) {
+                return;
+            }
+        }
+        if let Some(id) = wanted
+            && actions
+                .try_send(Action::PreviewUpdate { id, allow: true })
+                .is_ok()
+        {
+            self.offered = Some((id, Instant::now()));
+        }
+    }
+}
+
 impl App {
     // A never-sent preview has a temporary ID. An intentionally
     // ephemeral chat has no corresponding Fresh update.
@@ -118,6 +201,42 @@ impl App {
             && (!self.ephemeral || self.blank_for_update().is_some())
             && self.orphaned_draft.is_none()
             && (self.session.is_some() || self.screen == Screen::Picker)
+    }
+
+    // A compatible daemon still serves the current client. Switch only
+    // between turns, with no pending commands or unsaved dialog state.
+    // Check again after verifying the executable, as work can arrive then.
+    fn ready_to_refresh(&self) -> bool {
+        self.can_reopen()
+            // A newer local client may not speak the remote daemon's
+            // protocol. Keep the working connection until it requires
+            // an upgrade, including the timers on both sides.
+            && !self.paths.as_ref().is_some_and(RuntimePaths::is_remote)
+            && !self.input.menu.open()
+            && self.screen == Screen::Chat
+            // A compatible daemon cannot rebind an in-memory preview.
+            // Check the installed generation even while its socket is away.
+            && (self.connection.is_none() || self.blank_for_update().is_some())
+            && !self.pending
+            && !self.settings_pending()
+            && !self.fresh.has_first_turn()
+            && !self.attachments.reading
+            && self.attachments.paste.is_none()
+            && !self.is_working()
+            && !self.active_goal()
+            && self.running_shell().is_none()
+            && self.extension_running.is_none()
+            && !self.dialog_open()
+            && self.search.is_none()
+            && !self.branch_summary_working()
+            && !self.restoring_inputs
+            && self.pause_restore.is_none()
+            && self.attachments.submitted.is_none()
+            && !self.chat_settings_pending()
+            && !self.preference_writes.saving()
+            && self.input.goal_commands.is_empty()
+            && !self.input.closing
+            && self.input.close_hint_until.is_none()
     }
 
     pub(super) fn snapshot_for_update(&self) -> Option<Drafts> {
@@ -270,15 +389,53 @@ impl App {
 pub(super) struct Pending {
     task: Option<tokio::task::JoinHandle<Option<PathBuf>>>,
     checked: Option<Instant>,
+    last_input: Option<Instant>,
 }
 
 impl Pending {
+    pub(super) fn input(&mut self) {
+        self.last_input = Some(Instant::now());
+    }
+
+    fn quiet(&self) -> bool {
+        self.last_input
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(750))
+    }
+
+    /// Checking an installed generation only reads local records. A
+    /// negative result leaves the ongoing chat and its status alone.
+    pub(super) fn observe(
+        &mut self,
+        verify: Option<&Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
+        app: &App,
+    ) {
+        if self.task.is_none()
+            && self.checked.is_none()
+            && self.quiet()
+            && app.ready_to_refresh()
+            && let Some(verify) = verify.cloned()
+        {
+            self.task = Some(tokio::task::spawn_blocking(move || verify()));
+        }
+    }
+
+    pub(super) fn required(&self) -> bool {
+        self.checked.is_some()
+    }
+
+    pub(super) fn may_reopen(&self, app: &App) -> bool {
+        self.required() || (self.quiet() && app.ready_to_refresh())
+    }
+
     pub(super) fn check(
         &mut self,
         verify: Option<&Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
         app: &mut App,
     ) {
         if self.task.is_some() {
+            // A protocol refusal overtakes a compatible-client check.
+            // Reuse that verification and retry if it finds nothing.
+            self.checked.get_or_insert_with(Instant::now);
             return;
         }
         let Some(verify) = verify.cloned().filter(|_| app.can_reopen()) else {
@@ -413,6 +570,97 @@ mod tests {
     }
 
     #[test]
+    fn terminal_color_replies_leave_preview_eligible_until_real_input() {
+        use crate::palette::fixtures;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = fresh::tests::blank();
+        let original = app.fresh.id.take().unwrap();
+        app.fresh.opening = Some(original);
+        let mut preview = Preview::new(&PreparedSetup::default(), true);
+        let mut pending = Pending::default();
+        for before_attach in [true, false] {
+            let colors = fixtures::reports(Some([200, 15, 0]), Some([30, 50, 60]));
+            let mut probe = fixtures::probe(Default::default());
+            for key in fixtures::replies(&colors) {
+                probe.filter(key, |event| {
+                    preview.delivered(&event, &app, &tx, &mut pending)
+                });
+            }
+            assert!(pending.last_input.is_none());
+            if before_attach {
+                app.fresh.id = app.fresh.opening.take();
+            } else {
+                preview.offered.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(4);
+            }
+            preview.sync(&app, &tx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Action::PreviewUpdate {id, allow: true}) if id == original)
+            );
+        }
+
+        let mut probe = fixtures::probe(Default::default());
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        probe.filter(key, |event| {
+            preview.delivered(&event, &app, &tx, &mut pending)
+        });
+        assert!(pending.last_input.is_some());
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::PreviewUpdate {id, allow: false}) if id == original)
+        );
+        preview.sync(&app, &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_an_untouched_local_preview_can_yield_to_an_update() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut app = fresh::tests::blank();
+        let original = app.fresh.id.unwrap();
+        Preview::new(&PreparedSetup::default(), false).sync(&app, &tx);
+        for setup in [
+            PreparedSetup {
+                approve: Some(true),
+                ..Default::default()
+            },
+            PreparedSetup {
+                name: Some("keep".into()),
+                ..Default::default()
+            },
+        ] {
+            Preview::new(&setup, true).sync(&app, &tx);
+        }
+        let mut preview = Preview::new(&PreparedSetup::default(), true);
+        preview.sync(&attached(), &tx);
+        app.editor.set_text("restored draft").unwrap();
+        preview.sync(&app, &tx);
+        assert!(rx.try_recv().is_err());
+        app.editor = Editor::new();
+        preview.sync(&app, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::PreviewUpdate { id, allow: true }) if id == original)
+        );
+        preview.sync(&app, &tx);
+        assert!(rx.try_recv().is_err());
+        preview.offered.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(4);
+        preview.sync(&app, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::PreviewUpdate { id, allow: true }) if id == original)
+        );
+        preview.touch(&app, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::PreviewUpdate { id, allow: false }) if id == original)
+        );
+        preview.sync(&app, &tx);
+        assert!(rx.try_recv().is_err());
+        let next = fresh::tests::blank();
+        preview.sync(&next, &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::PreviewUpdate { id, allow: true }) if Some(id) == next.fresh.id)
+        );
+    }
+
+    #[test]
     fn blank_launch_restores_local_and_uploaded_attachments_under_the_new_unsaved_id() {
         let mut app = fresh::tests::blank();
         let old = app.session.as_ref().unwrap().id;
@@ -504,6 +752,77 @@ mod tests {
         app.ephemeral = false;
         app.anonymous_opened(SessionId::new());
         assert!(app.snapshot_for_update().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_compatible_upgrade_waits_for_an_idle_editor_before_and_after_verification() {
+        let mut app = attached();
+        let mut pending = Pending::default();
+        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
+            Arc::new(|| Some("/verified/quip".into()));
+        app.run = Some(crate::app::tests::running(&app));
+        pending.observe(Some(&verify), &app);
+        assert!(pending.task.is_none());
+        app.run = None;
+        pending.observe(Some(&verify), &app);
+        app.pending = true;
+        assert!(pending.resolved().await.is_some());
+        assert!(!pending.may_reopen(&app));
+        assert!(pending.retry_at().is_none());
+        app.pending = false;
+        pending.observe(Some(&verify), &app);
+        app.editor.insert("unsent").unwrap();
+        assert!(pending.resolved().await.is_some());
+        assert!(pending.may_reopen(&app));
+        assert_eq!(
+            transfer(&app).text[&app.session.as_ref().unwrap().id],
+            "unsent"
+        );
+        app.restoring_inputs = true;
+        assert!(!pending.may_reopen(&app));
+    }
+
+    #[tokio::test]
+    async fn compatible_updates_wait_for_typing_and_keep_a_working_ssh_session() {
+        let mut app = attached();
+        let mut pending = Pending::default();
+        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
+            Arc::new(|| Some("/verified/quip".into()));
+        pending.observe(Some(&verify), &app);
+        pending.input();
+        assert!(pending.resolved().await.is_some());
+        assert!(!pending.may_reopen(&app));
+        pending.observe(Some(&verify), &app);
+        assert!(pending.task.is_none());
+        pending.last_input = Some(Instant::now() - Duration::from_secs(2));
+        assert!(pending.may_reopen(&app));
+
+        let mut paths = RuntimePaths::new("/state", "/config").unwrap();
+        paths.remote = true;
+        app.paths = Some(paths);
+        pending.observe(Some(&verify), &app);
+        assert!(pending.task.is_none());
+        assert!(!pending.may_reopen(&app));
+        pending.input();
+        pending.check(Some(&verify), &mut app);
+        assert!(pending.resolved().await.is_some());
+        assert!(pending.may_reopen(&app));
+    }
+
+    #[tokio::test]
+    async fn a_protocol_refusal_overtakes_an_optional_generation_check() {
+        let mut app = attached();
+        let mut pending = Pending::default();
+        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> = Arc::new(|| None);
+        pending.observe(Some(&verify), &app);
+        assert!(pending.task.is_some());
+        assert!(!pending.required());
+        pending.check(Some(&verify), &mut app);
+        assert!(pending.required());
+        assert!(pending.resolved().await.is_none());
+        assert!(pending.retry_at().is_some());
+        pending.cancel();
+        assert!(pending.retry_at().is_none());
     }
 
     #[tokio::test]

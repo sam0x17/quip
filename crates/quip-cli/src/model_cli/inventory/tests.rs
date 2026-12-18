@@ -279,9 +279,76 @@ fn receipts_make_a_model_installed_and_present_files_partial() {
     }
 }
 
+#[test]
+fn verified_gguf_tiers_drive_the_model_list_and_install_facts() {
+    let (_root, config) = home();
+    let platform = Platform::LinuxGguf;
+    let host = host(platform, &config);
+    let expected = [
+        (
+            "qwen4-abliterated",
+            "Qwen4 35B A3B Uncensored (Q4_K_M)",
+            38_207_467_104_u64,
+        ),
+        (
+            "qwen4-standard",
+            "Qwen4 35B A3B Standard (Q4_K_M)",
+            38_207_465_984,
+        ),
+    ];
+    for (id, _, _) in expected {
+        llama_weights::sparse_tier_fixture(&config, id, &config.join("models").join(id), "Q4_K_M");
+    }
+    let installed = inventory(&config, &host);
+    let listed = json(|output| installed.write_list(true, output));
+    let shown = text(|output| installed.write_list(false, output));
+    let catalog = managed_catalog(&installed);
+    for (index, (id, name, bytes)) in expected.into_iter().enumerate() {
+        let row = &listed["models"][index];
+        assert_eq!(row["id"], id);
+        assert_eq!(row["name"], name);
+        assert_eq!(row["size_bytes"], bytes);
+        assert_eq!(row["verification"], "verified");
+        assert_eq!(row["location"], json!(config.join("models").join(id)));
+        assert!(
+            shown.contains(name) && shown.contains(&human_bytes(bytes)),
+            "{shown}"
+        );
+        let model = &catalog.models[index];
+        assert_eq!(model.name, name);
+        assert_eq!(model.state, CatalogModelState::Installed);
+        assert_eq!(model.install.quantization.as_deref(), Some("Q4_K_M"));
+        assert_eq!(model.install.total_bytes, bytes);
+        assert_eq!(model.install.present_bytes, Some(bytes));
+    }
+    let available = json(|output| installed.write_available(true, output));
+    assert_eq!(available["models"], json!([]));
+
+    // A second weights file invalidates the receipt. Neither the filename
+    // nor the previous inventory may keep the Q4 installation active.
+    let entry = catalog_entry("qwen4-standard").unwrap();
+    let files = quip_models::catalog::linux_model_files(entry);
+    let weights = config.join("models").join(entry.id);
+    fs::write(weights.join(files.weights), b"incomplete").unwrap();
+    let mixed = inventory(&config, &host);
+    let catalog = managed_catalog(&mixed);
+    assert_ne!(catalog.models[1].state, CatalogModelState::Installed);
+    assert_eq!(
+        catalog.models[1].install.quantization.as_deref(),
+        Some("Q3_K_M")
+    );
+    assert_eq!(catalog.models[0].state, CatalogModelState::Installed);
+    let available = json(|output| mixed.write_available(true, output));
+    assert_eq!(available["models"][0]["name"], platform.model_name(entry));
+    assert_eq!(
+        available["models"][0]["size_bytes"],
+        platform.manifest(entry).unwrap().total_bytes()
+    );
+}
+
 /// `/model`'s install confirmation gets where each model comes from, what
-/// is already here and the free space where it goes, and on Linux the one
-/// quantization offered; the model the saved engine runs is marked, as
+/// is already here and the free space where it goes, and on Linux the
+/// current tier. The model the saved engine runs is marked, as
 /// Measure capacity is offered for it only.
 #[test]
 fn the_catalog_carries_what_an_install_takes() {

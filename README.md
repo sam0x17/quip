@@ -105,7 +105,9 @@ To track the latest development build instead of crates.io releases, install fro
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup
 ```
 
-The Git install checks for updates automatically when you open a terminal chat. A successful SSH connection also checks both installations, each with its own settings. Quip reuses Cargo build output in `~/.quip/target`. Run `quip clean` to free that space. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
+The Git install checks for updates when you open a terminal chat and every five minutes while it stays open. All terminals share the same check interval. With `quip connect`, each machine uses its own settings. Quip builds in the background and switches between turns once all active work finishes. An untouched blank tab reopens automatically. Edited unsaved chats and temporary chats hold the update until saved or closed.
+
+Quip reuses Cargo build output in `~/.quip/target`. Run `quip clean` to free that space. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
 Run `quip update` in a second terminal to watch an update already in progress. Both terminals show elapsed build time and an estimated time remaining. The first estimate is ten minutes. Quip then uses the average of your last eight successful builds of the same kind (Git or crates.io). Closing the watcher leaves the original update running.
 
@@ -267,6 +269,8 @@ The tool flags save a selection with the chat, so its later turns, goals and sub
 
 ### Claude Code and Codex
 
+Quip can also import a selected [Antigravity CLI conversation](https://github.com/sam0x17/quip/blob/main/docs/interchange.md#antigravity-cli) or prepare a private Markdown file to attach in Antigravity. Use a trusted workspace for import because the external client can run hooks even during a preview.
+
 `quip session external list --from claude` lists the Claude Code sessions recorded in the current folder, newest first; `--from codex` lists Codex threads. Add `--all` for every session, `--include-archived` for archived Codex threads, or `--json` for scripts. It reads `$CLAUDE_CONFIG_DIR` or `~/.claude` and `$CODEX_HOME` or `~/.codex` directly, without the daemon, and exits 7 when the store is missing. [Claude Code and Codex sessions](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-code-and-codex-sessions)
 
 `quip session import --from claude --latest` imports the newest Claude Code session recorded in the current folder as a new chat; use `--session-id ID` or a file path instead, and `--from codex` for Codex threads, including compressed `.jsonl.zst` rollouts. A Claude Code or Codex file passed without `--from` is recognized. Add `--dry-run` to see what the chat would hold without creating it, and `--yes` to import without the confirmation prompt, which scripts need. The history is fitted to the new chat's context: older turns are summarized and the newest kept, within half the usable window unless `--fill` or `--budget-tokens` says otherwise. Nothing from the transcript runs, a call that never got a result is marked as not run, and the values of credential variables in your current environment are redacted from it. The chat runs in the current folder unless `--cwd` or `--use-recorded-cwd` says otherwise. Importing the same file again returns the same chat; a session that has grown since becomes a new chat. [Importing a session](https://github.com/sam0x17/quip/blob/main/docs/development.md#importing-a-session)
@@ -281,7 +285,7 @@ profiles. Run `quip skills companion status` to check them.
 
 ### Extensions
 
-Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on with `quip extension enable NAME`. [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions) explains the settings, [hello-extension](https://github.com/sam0x17/quip/tree/main/examples/hello-extension) is a small example, and the [`quip-tools` SDK](https://docs.rs/quip-tools) documents the protocol.
+Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on in **Extensions** under `/settings` or with `quip extension enable NAME`. [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions) explains the settings, [hello-extension](https://github.com/sam0x17/quip/tree/main/examples/hello-extension) is a small example, and the [`quip-tools` SDK](https://docs.rs/quip-tools) documents the protocol.
 
 ## Documentation
 

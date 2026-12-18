@@ -267,6 +267,13 @@ impl ChatFlags {
         self.held = (!held.is_empty()).then_some((session_id, held));
     }
 
+    pub(super) fn clear_target(&mut self) {
+        self.target = None;
+        self.created = None;
+        self.retry = None;
+        self.repair = None;
+    }
+
     /// The chat `session_id` is shown, so the flags are done with it, and
     /// with any chat they were meant for and that was not shown. Returns
     /// the warnings to show after it, without those shown before: the
@@ -276,10 +283,7 @@ impl ChatFlags {
         // The first chat shown has them, also when it is not the launch
         // chat, which could not be opened.
         let resolution = std::mem::take(&mut self.launch_warnings);
-        self.target = None;
-        self.created = None;
-        self.retry = None;
-        self.repair = None;
+        self.clear_target();
         let held = self
             .held
             .take()

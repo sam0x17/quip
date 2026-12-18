@@ -92,9 +92,12 @@ impl ManagedLlamaPlan {
         let plan = self.clone();
         let state = state.to_owned();
         tokio::task::spawn_blocking(move || {
+            // The next launch opens the verified weights again. A new
+            // installation at the same location may use another tier.
+            let weights = plan.verified_weights().map_err(super::super::state_error)?;
             let others = plan.others(&state, &gpus, None);
             let mut config = plan.execution_serving(endpoint, &others)?;
-            config.capacity = plan.resolve_launch(&state, plan.tier, &gpus).0;
+            config.capacity = plan.resolve_launch(&state, weights.tier, &gpus).0;
             Ok(config)
         })
         .await

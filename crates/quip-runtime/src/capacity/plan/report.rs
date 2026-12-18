@@ -5,7 +5,7 @@ use super::{
     DeviceFree, FallbackHost, GpuHolding, InstanceCost, MacInstanceInputs, PIPELINE_MODE,
     PipelineMode, ProjectorPlacement, QuantizationInputs, conservative_fallback, instance_context,
     mib_floor, plan_linux_instances, plan_mac_instances,
-    quantization::plan_quantization_with_limits,
+    quantization::plan_for_tier,
     vram::{OverheadEstimate, available_vram, free_for_limit},
 };
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
         utc_date,
         validations::{self, Earlier},
     },
-    engine::{llama_weights::GgufTier, omlx::maximum_instances_for_memory},
+    engine::omlx::maximum_instances_for_memory,
     settings::{
         ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
         Settings,
@@ -1135,11 +1135,10 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
 }
 
 fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Option<ProbePlan> {
-    let entry = catalog_entry(&managed.model)?;
-    let saved = matches!(
-        context.settings.execution,
-        ExecutionSettings::ManagedLlamaCpp(_)
-    );
+    // Setup reuses verified files even when no backend has been saved.
+    // Resolve once so both the current and automatic plans use those files.
+    let (entry, tier) =
+        super::super::installed_tier(context.settings, context.config_dir, managed)?;
     // The GPUs a launch would use, read now, which refreshes the inventory
     // cache the terminal reads.
     let (eligibility, detected) = Eligibility::llama_with_inventory(
@@ -1156,13 +1155,6 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         .map_or(GpuFacts::Unknown, DetectedGpus::receipt_facts);
     let pinned_gpus = (context.facts.os == "linux")
         .then(|| PlanGpus::of(&context.settings.capacity.gpus, detected.as_ref()));
-    // Resolve the tier once. A pinned profile's automatic alternative
-    // must describe the same weights as its current context.
-    let tier = if saved {
-        super::super::installed_tier(context.settings, context.config_dir, managed)?.1
-    } else {
-        GgufTier::setup(entry)
-    };
     let for_profile = |profile: &ManagedLlamaSettings| {
         CapacityTarget::llama(
             profile,
@@ -1336,7 +1328,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     };
     match (devices, overhead) {
         (Some(devices), Some(overhead)) => {
-            let plan = plan_quantization_with_limits(
+            let plan = plan_for_tier(
                 linux_ladder(entry),
                 &QuantizationInputs {
                     devices: devices.clone(),
@@ -1346,6 +1338,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
                     pipeline: PIPELINE_MODE,
                 },
                 &limits_mib,
+                tier.id,
             );
             prediction.quantizations = plan.candidates;
             prediction.estimate = Some(overhead.source.into());

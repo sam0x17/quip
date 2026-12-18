@@ -9,6 +9,7 @@ use std::{
 };
 
 mod agent_cli;
+mod antigravity;
 mod argv;
 mod asset_download;
 mod capacity_view;
@@ -625,10 +626,10 @@ enum SessionAction {
     #[command(after_long_help = export_cli::AFTER_HELP)]
     Export(export_cli::ExportArgs),
     /// Create a new chat from a Quip JSONL export, a version 3 session file, or
-    /// a Claude Code session or Codex rollout (`--from`).
+    /// a Claude Code, Codex or Antigravity CLI conversation (`--from`).
     #[command(after_long_help = import_cli::AFTER_HELP)]
     Import(import_cli::ImportArgs),
-    /// Claude Code sessions and Codex threads on this machine.
+    /// List local Claude Code, Codex or Antigravity CLI conversations.
     External {
         #[command(subcommand)]
         command: external_cli::ExternalAction,
@@ -953,7 +954,17 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         command: SessionAction::External { command },
     }) = &arguments.command
     {
-        return external_cli::run(command).await;
+        let listing = external_cli::run(command);
+        if matches!(
+            command,
+            external_cli::ExternalAction::List {
+                from: external_cli::ExternalSource::Antigravity,
+                ..
+            }
+        ) {
+            return antigravity::interruptible(listing).await;
+        }
+        return listing.await;
     }
     if let Some(Action::Model { command }) = &arguments.command {
         if command.uses_service() {
@@ -1148,7 +1159,15 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         Action::Session {
             command: SessionAction::Import(args),
-        } => import_cli::run(&paths, args).await?,
+        } => {
+            let acp = matches!(args.from, Some(external_cli::ExternalSource::Antigravity));
+            let import = import_cli::run(&paths, args);
+            if acp {
+                antigravity::interruptible(import).await?;
+            } else {
+                import.await?;
+            }
+        }
         Action::Session {
             command: SessionAction::RefreshEnv(args),
         } => session_env_cli::run(&paths, args).await?,
@@ -1494,14 +1513,14 @@ async fn run_chat(
     // This also covers upgrades from builds without companion skills
     // and tools the user installed after Quip.
     companion::refresh(&paths);
-    if !flags.offline {
-        update_cli::on_launch(&paths);
-        if let Some(code) = release_update::before_chat(&paths, updated).await {
-            // The update prompt ends the process before the terminal starts, so
-            // the warnings it would have shown print now, as `exit` drops nothing.
-            drop(warnings);
-            std::process::exit(code);
-        }
+    let _updates = (!flags.offline).then(|| update_cli::automatic::watch(&paths));
+    if !flags.offline
+        && let Some(code) = release_update::before_chat(&paths, updated).await
+    {
+        // The update prompt ends the process before the terminal starts, so
+        // the warnings it would have shown print now, as `exit` drops nothing.
+        drop(warnings);
+        std::process::exit(code);
     }
     chat_setup.initial_id = session_flags::reserve(
         &paths,

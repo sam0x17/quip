@@ -68,7 +68,7 @@ fn gpus_inputs(devices: Vec<DeviceFree>) -> QuantizationInputs {
     }
 }
 
-/// The real ladder with Q4_K_M given pins, as a later release would.
+/// An older pin without the per-layer layout needed for splitting.
 fn pinned_ladder() -> Vec<QuantTier> {
     ladder()
         .iter()
@@ -192,7 +192,7 @@ fn q4_k_m_does_not_fit_the_rtx_4090_with_any_projector() {
 
     // On the CPU the projector leaves about 34K tokens: eligible at the
     // minimum but far below the quality floor, so Q3_K_M stays the choice
-    // even if Q4_K_M had pins.
+    // when both tiers have pins.
     let cpu = model("Q4_K_M", ProjectorPlacement::Cpu);
     assert_eq!(cpu.ceiling(available, 1_048_576), Some(32_768));
     for projector in [ProjectorPlacement::Gpu(430 * MIB), ProjectorPlacement::Cpu] {
@@ -221,14 +221,14 @@ fn the_qualified_gpu_plans_q3_k_m_at_its_measured_ceiling() {
     assert_eq!(plan.candidates.len(), 2);
     let [q4, q3] = [&plan.candidates[0], &plan.candidates[1]];
     assert_eq!((q4.tier.as_str(), q4.quality_rank), ("Q4_K_M", 2));
-    assert!(!q4.downloadable && !q4.eligible);
+    assert!(q4.downloadable && !q4.eligible);
     assert_eq!(q4.predicted_context_tokens, None);
     assert_eq!(
         q4.reason.as_deref(),
         Some(
             "needs 24,880 MiB of free GPU memory for a 32,768-token context with Q4_K_M \
              (weights 21,162 + projector 858 + context 1,804 + reserve 1,056); this GPU has \
-             24,066 MiB free"
+             24,066 MiB free and only 24,564 MiB in total"
         )
     );
     assert!(q3.downloadable && q3.eligible);
@@ -255,9 +255,10 @@ fn a_larger_gpu_chooses_quality_where_it_fits() {
         Some("Q3_K_M fits 487,424 tokens; Q4_K_M has higher quality and fits")
     );
 
-    // In this release Q4_K_M has no pins: the plan reports it and installs
-    // Q3_K_M.
-    let plan = plan_quantization(ladder(), &inputs(free));
+    // Simulate a catalog without Q4_K_M pins. It still reports that tier.
+    let mut unpinned = ladder().to_vec();
+    unpinned[0].pins = None;
+    let plan = plan_quantization(&unpinned, &inputs(free));
     assert_eq!(plan.chosen.as_ref().unwrap().tier, "Q3_K_M");
     assert_eq!(plan.chosen.as_ref().unwrap().context_tokens, 487_424);
     assert_eq!(
@@ -798,7 +799,7 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
         "  Eligible.",
         "  Quantization: Q3_K_M",
         "  Context: 184,320 tokens, limited by predicted GPU memory at full offload",
-        "  - Q4_K_M (rank 2, planning data only): needs 24,880 MiB",
+        "  - Q4_K_M (rank 2): needs 24,880 MiB",
         "  - Q3_K_M (rank 1): chosen, 184,320 tokens",
         "  - 2: unavailable: A second resident copy needs 17,220 MiB",
         "Duration: a probe stops the model for about 2 minutes, 80 seconds more if the \
@@ -1571,7 +1572,12 @@ fn two_gpus() -> QuantizationInputs {
 
 #[test]
 fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_933_888_tokens() {
-    let plan = plan_quantization(ladder(), &two_gpus());
+    let plan = quantization::plan_for_tier(
+        ladder(),
+        &two_gpus(),
+        &[None, None],
+        linux_setup_tier(&MODEL_CATALOG[0]).id,
+    );
     assert_eq!(plan.free_bytes, (24_066 + 24_210) * MIB);
     assert_eq!(plan.available_bytes, (23_010 + 23_154) * MIB);
     let choice = plan.chosen.as_ref().unwrap();
@@ -1630,35 +1636,64 @@ fn two_rtx_4090s_plan_q3_k_m_split_by_layers_at_933_888_tokens() {
         23_021.0
     );
 
-    // Q4_K_M is planning data only: it would fit 757,760 tokens with the
-    // same split.
     let q4 = &plan.candidates[0];
-    assert!(q4.eligible && !q4.downloadable);
+    assert!(q4.eligible && q4.downloadable);
     assert_eq!(q4.predicted_context_tokens, Some(757_760));
     assert_eq!(
         q4.reason.as_deref(),
-        Some(
-            "Q4_K_M would fit 757,760 tokens on 2 GPUs but is not available for download in \
-             this release"
-        )
+        Some("Q4_K_M fits 757,760 tokens on 2 GPUs. This plan uses Q3_K_M")
     );
     assert_eq!(plan.candidates[1].reason, None);
 
-    // The other variant's files have the same layout.
-    let standard = plan_quantization(linux_ladder(&MODEL_CATALOG[1]), &two_gpus());
-    assert_eq!(standard.chosen, plan.chosen);
+    // An unrestricted comparison prefers Q4 on the pair. Setup remains Q3.
+    for entry in MODEL_CATALOG {
+        let best = plan_quantization(linux_ladder(entry), &two_gpus())
+            .chosen
+            .unwrap();
+        assert_eq!(
+            (best.tier.as_str(), best.context_tokens),
+            ("Q4_K_M", 757_760)
+        );
+        assert_eq!(linux_setup_tier(entry).id, "Q3_K_M");
+        let fixed = quantization::plan_for_tier(
+            linux_ladder(entry),
+            &inputs(QUALIFIED_FREE),
+            &[None],
+            "Q4_K_M",
+        );
+        assert!(matches!(fixed.chosen, Err(NoTier::Unfit{tier,..}) if tier=="Q4_K_M"));
+        assert!(fixed.candidates[1].eligible);
+    }
 
     // With pipeline parallelism the same split holds less.
-    let on = plan_quantization(
+    let on = quantization::plan_for_tier(
         ladder(),
         &QuantizationInputs {
             pipeline: PipelineMode::On,
             ..two_gpus()
         },
+        &[None, None],
+        "Q3_K_M",
     );
     let on = on.chosen.unwrap();
     assert_eq!(on.split.unwrap().plan.counts, [20, 22]);
     assert_eq!(on.context_tokens, 880_640);
+}
+
+#[test]
+fn the_fixed_tier_distinguishes_a_busy_card_from_an_impossible_allocation() {
+    let mut one = inputs(QUALIFIED_FREE);
+    let check = |inputs: &QuantizationInputs, limit| {
+        quantization::plan_for_tier(ladder(), inputs, &[limit], "Q4_K_M")
+            .chosen
+            .unwrap_err()
+    };
+    assert!(matches!(check(&one, None), NoTier::Unfit { .. }));
+    one.devices[0].memory_total_mib = Some(32_768);
+    assert!(matches!(check(&one, None), NoTier::Busy { .. }));
+    assert!(matches!(check(&one, Some(20_000)), NoTier::Unfit { .. }));
+    one.devices[0].memory_total_mib = None;
+    assert!(matches!(check(&one, None), NoTier::Busy { .. }));
 }
 
 #[test]
@@ -2596,4 +2631,62 @@ fn the_mac_plan_uses_only_a_compatible_per_instance_cost() {
     report.profile.weights.push('x');
     write_report(state.path(), &report).unwrap();
     assert_eq!(prediction().context_tokens, unmeasured);
+}
+
+#[test]
+fn a_probe_plan_uses_the_verified_tier_even_when_another_tier_would_fit() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let mut settings = llama_settings();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
+        unreachable!()
+    };
+    let destination = root.path().join("alternate");
+    settings
+        .model_storage
+        .locations
+        .insert(managed.model.clone(), destination.clone());
+    std::fs::create_dir(&config).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::engine::llama_weights::sparse_tier_fixture(
+        &config,
+        &managed.model,
+        &destination,
+        "Q4_K_M",
+    );
+    let pair = build(&settings, &linux_facts(), &listed_4090s(false), &config);
+    assert_eq!(pair.prediction.context_tokens, Some(757_760));
+    assert_eq!(pair.prediction.quantization.as_deref(), Some("Q4_K_M"));
+    assert_eq!(pair.prediction.quantizations.len(), 2);
+    assert!(
+        pair.prediction.quantizations[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("This plan uses Q4_K_M")
+    );
+    let mut single = listed_4090s(false);
+    single.devices.truncate(1);
+    let one = build(&settings, &linux_facts(), &single, &config);
+    assert_eq!(one.prediction.context_tokens, None);
+    assert!(one.prediction.error.as_deref().unwrap().contains("Q4_K_M"));
+    assert!(
+        one.prediction
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("24,564 MiB in total")
+    );
+
+    // A plan before setup must describe the same verified installation.
+    settings.execution = ExecutionSettings::JournalOnly;
+    let setup = build(&settings, &linux_facts(), &listed_4090s(false), &config);
+    assert_eq!(setup.profile, "setup");
+    assert_eq!(setup.prediction.quantization, pair.prediction.quantization);
+    assert_eq!(
+        setup.prediction.context_tokens,
+        pair.prediction.context_tokens
+    );
+    assert_eq!(setup.prediction.tensor_split, pair.prediction.tensor_split);
 }

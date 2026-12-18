@@ -2,6 +2,7 @@
 //! private Unix socket. Replacing SSH leaves the worker, its selected
 //! session, pending command IDs and editor untouched.
 mod allocation;
+mod automatic;
 mod remote;
 #[cfg(test)]
 mod tests;
@@ -91,6 +92,10 @@ struct Endpoint {
     version: u32,
     socket: PathBuf,
     session: Option<SessionId>,
+    // Optional line before the final connection record. Keeping it
+    // outside the strict endpoint JSON lets older clients ignore it.
+    #[serde(skip)]
+    check_after: Option<Duration>,
 }
 
 impl Options {
@@ -326,12 +331,13 @@ async fn read_reply(stream: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec
 
 fn parse_endpoint(bytes: &[u8]) -> Result<Endpoint> {
     // Some login shells print a banner. It never goes to the terminal.
-    let line = std::str::from_utf8(bytes)?
-        .lines()
-        .last()
+    let mut lines = std::str::from_utf8(bytes)?.lines().rev();
+    let line = lines
+        .next()
         .and_then(|line| line.strip_prefix(RECORD))
         .ok_or("the remote host did not return a Quip connection. Update Quip on that host.")?;
-    let endpoint: Endpoint = serde_json::from_str(line)?;
+    let mut endpoint: Endpoint = serde_json::from_str(line)?;
+    endpoint.check_after = lines.next().and_then(automatic::delay);
     if endpoint.version != PROTOCOL_VERSION {
         return Err("remote Quip uses an incompatible protocol. Update both hosts.".into());
     }
@@ -620,6 +626,9 @@ pub(super) async fn run(
         options.resume(drafts.session());
     }
     let selection = options.selection()?;
+    // A remote upgrade can be more than one generation ahead. Keep
+    // checking locally even if the first replacement cannot attach.
+    let _local_updates = crate::update_cli::automatic::watch(local_paths);
     // Only a handoff's exact ID or picker may retry startup. An ordinary
     // connect can create a chat even when the response was lost.
     let mut delay = Duration::from_secs(2);
@@ -660,7 +669,7 @@ pub(super) async fn run(
             }
         }
     };
-    crate::update_cli::on_launch(local_paths);
+    let remote_updates = automatic::watch(&options, &bridge.control, &endpoint);
     let gpu_control = bridge.control.clone();
     let (stop, stopped) = oneshot::channel();
     let (request, requested) = mpsc::channel(1);
@@ -681,6 +690,7 @@ pub(super) async fn run(
         initial_prompt: None,
     };
     let outcome = client.open(paths, launch.into(), mode).await;
+    drop(remote_updates);
     let _ = stop.send(());
     let stopped = tunnel.await;
     let closed = root.close();

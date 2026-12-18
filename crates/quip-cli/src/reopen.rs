@@ -96,8 +96,23 @@ pub(super) fn replacement(paths: &RuntimePaths) -> Option<PathBuf> {
 
 pub(super) fn options(paths: &RuntimePaths, drafts: Option<Drafts>) -> ClientOptions {
     let local = paths.clone();
+    // Keep verification available for an older running generation, but
+    // only offer to release a preview from the current installation.
+    let registered_client = running(paths)
+        .and_then(|path| {
+            let home = std::env::var_os("HOME")?;
+            let spec = quip_runtime::service::ServiceSpec::for_current_user(
+                paths.clone(),
+                path.to_owned(),
+                home.into(),
+            )
+            .ok()?;
+            spec.registered_client().ok()
+        })
+        .unwrap_or(false);
     ClientOptions {
         drafts,
+        registered_client,
         updated_client: running(paths).map(|_| {
             Arc::new(move || replacement(&local)) as Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>
         }),
@@ -234,6 +249,9 @@ pub(super) fn resume() -> Result<()> {
         if let Some(remote) = transfer.remote {
             return connect_cli::run(&paths, remote, Some(mode), Some(transfer.drafts)).await;
         }
+        // A local re-exec bypasses the regular launch path. Restore its
+        // update timer without replaying any launch prompt.
+        let _updates = (!transfer.offline).then(|| crate::update_cli::automatic::watch(&paths));
         let mut waiting = false;
         while !matches!(
             tokio::time::timeout(Duration::from_secs(5), local_ready(&paths)).await,

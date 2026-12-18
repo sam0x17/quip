@@ -22,7 +22,8 @@ pub struct DeviceFree {
     pub label: String,
     /// `memory.total`, which a split across several GPUs is planned from;
     /// `None` when `nvidia-smi` does not report it, which leaves no split to
-    /// plan. A plan for one GPU does not read it.
+    /// plan. On one GPU it distinguishes a permanently unfit tier from a
+    /// temporary shortage of free memory.
     pub memory_total_mib: Option<u64>,
     /// `memory.free` with no Quip worker on it.
     pub free_bytes: u64,
@@ -419,9 +420,26 @@ impl Gpus<'_> {
                         ),
                     };
                 }
+                let requirement = requirement(tier.tier, model, self.single_free());
+                if let Some(total) = self
+                    .inputs
+                    .devices
+                    .first()
+                    .and_then(|gpu| gpu.memory_total_mib)
+                    && required_free_bytes(model, MINIMUM_CONTEXT)
+                        > total.saturating_mul(super::MIB)
+                {
+                    return NoTier::Unfit {
+                        tier: id,
+                        requirement: format!(
+                            "{requirement} and only {} MiB in total",
+                            grouped(total)
+                        ),
+                    };
+                }
                 NoTier::Busy {
                     tier: id,
-                    requirement: requirement(tier.tier, model, self.single_free()),
+                    requirement,
                 }
             }
             Some(split) => {
@@ -597,15 +615,27 @@ fn layer_layout(tier: &QuantTier) -> Option<&'static LayerLayout> {
 /// whose split holds no 32,768-token context, or that has no layer layout,
 /// is not eligible.
 pub fn plan_quantization(ladder: &[QuantTier], inputs: &QuantizationInputs) -> QuantizationPlan {
-    plan_quantization_with_limits(ladder, inputs, &vec![None; inputs.devices.len()])
+    plan_quantization_with_limits(ladder, inputs, &vec![None; inputs.devices.len()], None)
+}
+
+/// Predict capacity for the exact weights installed or planned for setup.
+/// Other tiers remain visible for comparison, even if only they fit.
+pub fn plan_for_tier(
+    ladder: &[QuantTier],
+    inputs: &QuantizationInputs,
+    limits_mib: &[Option<u64>],
+    tier: &str,
+) -> QuantizationPlan {
+    plan_quantization_with_limits(ladder, inputs, limits_mib, Some(tier))
 }
 
 /// Use the same allocation ceilings for split placement and tier predictions
 /// as the router. Both input lists are in CUDA order.
-pub(crate) fn plan_quantization_with_limits(
+fn plan_quantization_with_limits(
     ladder: &[QuantTier],
     inputs: &QuantizationInputs,
     limits_mib: &[Option<u64>],
+    fixed: Option<&str>,
 ) -> QuantizationPlan {
     assert_eq!(inputs.devices.len(), limits_mib.len());
     let mut tiers = ladder.to_vec();
@@ -626,7 +656,9 @@ pub(crate) fn plan_quantization_with_limits(
         (0..evaluated.len())
             .filter(|&index| {
                 evaluated[index].eligible()
-                    && (!pinned_only || evaluated[index].tier.downloadable())
+                    && (!pinned_only
+                        || (evaluated[index].tier.downloadable()
+                            && fixed.is_none_or(|id| evaluated[index].tier.id == id)))
             })
             .collect()
     };
@@ -642,13 +674,13 @@ pub(crate) fn plan_quantization_with_limits(
             downloadable: tier.tier.downloadable(),
             eligible: tier.eligible(),
             predicted_context_tokens: tier.ceiling,
-            reason: reason(&gpus, &evaluated, index, pinned, open),
+            reason: reason(&gpus, &evaluated, index, pinned, open, fixed),
         })
         .collect();
 
     let chosen = match pinned {
         Some(selection) => Ok(gpus.choice(&evaluated[selection.index])),
-        None => Err(no_pinned_tier(&gpus, &evaluated)),
+        None => Err(no_pinned_tier(&gpus, &evaluated, fixed)),
     };
     QuantizationPlan {
         free_bytes: inputs.devices.iter().map(|device| device.free_bytes).sum(),
@@ -707,6 +739,7 @@ fn reason(
     index: usize,
     pinned: Option<Selection>,
     open: Option<Selection>,
+    fixed: Option<&str>,
 ) -> Option<String> {
     let tier = &evaluated[index];
     let Some(model) = tier.model else {
@@ -726,6 +759,15 @@ fn reason(
         };
         return Some(format!(
             "{} {verb} {} but is not available for download in this release",
+            tier.tier.id,
+            gpus.tokens(ceiling)
+        ));
+    }
+    if let Some(id) = fixed
+        && id != tier.tier.id
+    {
+        return Some(format!(
+            "{} fits {}. This plan uses {id}",
             tier.tier.id,
             gpus.tokens(ceiling)
         ));
@@ -786,10 +828,10 @@ pub fn requirement(tier: &QuantTier, model: &VramModel, free_bytes: u64) -> Stri
 
 /// Why nothing can be installed: the requirement of the pinned tier with
 /// the smallest footprint, the one most likely to fit.
-fn no_pinned_tier(gpus: &Gpus<'_>, evaluated: &[Evaluated<'_>]) -> NoTier {
+fn no_pinned_tier(gpus: &Gpus<'_>, evaluated: &[Evaluated<'_>], fixed: Option<&str>) -> NoTier {
     evaluated
         .iter()
-        .filter(|tier| tier.tier.downloadable())
+        .filter(|tier| tier.tier.downloadable() && fixed.is_none_or(|id| tier.tier.id == id))
         .filter_map(|tier| tier.model.map(|model| (tier, model)))
         .min_by_key(|(_, model)| model.resident_bytes())
         .map_or(NoTier::Unpinned, |(tier, model)| gpus.refusal(tier, &model))

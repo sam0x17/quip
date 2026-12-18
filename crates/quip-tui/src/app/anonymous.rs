@@ -141,6 +141,7 @@ impl App {
             },
             Action::New { .. }
             | Action::Attach(_)
+            | Action::AttachAgent(_)
             | Action::Anonymous { .. }
             | Action::ApplyTree {
                 mutation: TreeMutation::Fork(_) | TreeMutation::Clone,

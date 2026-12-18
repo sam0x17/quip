@@ -216,13 +216,17 @@ impl Source for SettingsSource {
         let inventory = crate::model_cli::inventory(&paths.config, &host);
         let models = MODEL_CATALOG
             .iter()
-            .map(|entry| ModelSummary {
-                id: entry.id,
-                name: crate::model_cli::model_name(entry),
-                installed: inventory.models.iter().any(|model| {
+            .map(|entry| {
+                let installed = inventory.models.iter().find(|model| {
                     model.entry.id == entry.id
                         && model.state == crate::model_cli::ModelState::Installed
-                }),
+                });
+                ModelSummary {
+                    id: entry.id,
+                    name: installed
+                        .map_or_else(|| crate::model_cli::model_name(entry), |model| model.name),
+                    installed: installed.is_some(),
+                }
             })
             .collect();
         let preferences = Preferences {
@@ -255,8 +259,7 @@ impl Source for SettingsSource {
     }
 }
 
-/// What `/settings` shows read-only: the backend with its configured window,
-/// and the MCP servers and extensions with whether each is enabled.
+/// The backend with its configured window and the configured MCP servers.
 fn overview(settings: &Settings, fallback: Option<u64>) -> Overview {
     let backend = match &settings.execution {
         ExecutionSettings::JournalOnly => Backend::default(),
@@ -310,16 +313,6 @@ fn overview(settings: &Settings, fallback: Option<u64>) -> Overview {
                     McpTransport::StreamableHttp => "http",
                 }),
                 enabled: server.enabled(),
-            })
-            .collect(),
-        extensions: settings
-            .extensions
-            .0
-            .iter()
-            .map(|(name, extension)| Configured {
-                name: name.clone(),
-                transport: None,
-                enabled: extension.enabled,
             })
             .collect(),
     }
@@ -484,6 +477,11 @@ fn draft(settings: &Settings) -> Draft {
             .servers
             .get("gent")
             .map_or(settings.mcp.auto_gent, |server| server.enabled()),
+        extensions: settings
+            .extensions
+            .iter()
+            .map(|(name, extension)| (name.clone(), extension.enabled))
+            .collect(),
         auto_update: settings.auto_update,
         agents: settings.agents,
         system_prompt: settings.system_prompt.clone(),
@@ -826,6 +824,15 @@ impl EditSession {
             server.set_enabled(draft.gent_enabled);
         } else {
             settings.mcp.auto_gent = draft.gent_enabled;
+        }
+        // A draft can only toggle existing global entries. Keep commands,
+        // arguments and timeouts in the host's copy of the configuration.
+        let extensions = &mut settings.extensions.0;
+        if extensions.keys().ne(draft.extensions.keys()) {
+            return Err("Extensions changed. Reopen /settings before retrying.".into());
+        }
+        for (name, extension) in extensions {
+            extension.enabled = draft.extensions[name];
         }
         settings.auto_update = draft.auto_update;
         settings.agents = draft.agents;
@@ -2164,6 +2171,34 @@ mod tests {
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn settings_show_the_verified_tier_and_the_default_for_an_absent_model() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        SettingsStore::open(&paths.config).unwrap();
+        let id = "qwen4-standard";
+        let directory = paths.config.join("models").join(id);
+        quip_runtime::engine::llama_weights::sparse_tier_fixture(
+            &paths.config,
+            id,
+            &directory,
+            "Q4_K_M",
+        );
+        let snapshot = SettingsSource.open(&paths).unwrap();
+        let standard = snapshot.models.iter().find(|row| row.id == id).unwrap();
+        assert!(standard.installed);
+        assert_eq!(standard.name, "Qwen4 35B A3B Standard (Q4_K_M)");
+        let other = snapshot
+            .models
+            .iter()
+            .find(|row| row.id == "qwen4-abliterated")
+            .unwrap();
+        assert!(!other.installed);
+        assert_eq!(other.name, "Qwen4 35B A3B Uncensored (Q3_K_M)");
+    }
+
     /// The terminal reads `[ui]` and the other preference tables from the
     /// snapshot it opens at startup; without a settings file they are the
     /// defaults, and an unreadable file is an error the terminal reports.
@@ -2469,7 +2504,8 @@ url = "https://example.invalid/mcp"
             let mut panel = SettingsSource.open(&paths).unwrap();
             assert_eq!(panel.draft.auto_update, !enabled);
             panel.draft.auto_update = enabled;
-            panel.session.save(Some(panel.draft)).await.unwrap();
+            let result = panel.session.save(Some(panel.draft)).await.unwrap();
+            assert_eq!(result.message.contains("Run quip update"), !enabled);
             let saved = store.load().unwrap();
             assert_eq!(saved.settings.auto_update, enabled);
             assert_eq!(saved.toml.contains("auto_update = false"), !enabled);
@@ -2896,6 +2932,116 @@ url = "https://example.invalid/mcp"
         daemon.stop().await;
     }
 
+    #[tokio::test]
+    async fn extension_switches_only_write_the_selected_global_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = r#"schema_version = 1
+revision = 0
+system_prompt = "Keep this prompt"
+
+[execution]
+mode = "journal_only"
+
+# Reviewed extension
+[extensions.notes]
+command = "/opt/quip/notes"
+enabled = false # keep this
+args = ["--quiet"]
+timeout_seconds = 15
+
+[extensions.other]
+command = "/opt/quip/other"
+enabled = true
+"#;
+        let mut before = store.update_document(&initial.stamp, document).unwrap();
+        for enabled in [true, false] {
+            let mut panel = SettingsSource.open(&paths).unwrap();
+            assert_eq!(panel.draft.extensions["notes"], !enabled);
+            assert!(panel.draft.extensions["other"]);
+            *panel.draft.extensions.get_mut("notes").unwrap() = enabled;
+            let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+            assert!(applied.retry.is_none());
+            let saved = store.load().unwrap();
+            assert_eq!(
+                saved.toml,
+                document
+                    .replace(
+                        "revision = 0",
+                        &format!("revision = {}", before.stamp.revision + 1)
+                    )
+                    .replace("enabled = false", &format!("enabled = {enabled}"))
+            );
+            before = saved;
+        }
+
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        panel.draft.extensions.remove("other");
+        assert!(panel.session.validate(&panel.draft).is_err());
+        panel.draft.extensions.insert("project-only".into(), true);
+        assert!(panel.session.save(Some(panel.draft)).await.is_err());
+        assert_eq!(store.load().unwrap().stamp, before.stamp);
+    }
+
+    #[tokio::test]
+    async fn extension_switches_reject_stale_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n[extensions.notes]\ncommand = \"/opt/quip/notes\"\n",
+            initial.toml.trim_end()
+        );
+        let mut latest = store.update_document(&initial.stamp, &document).unwrap();
+        for (path, value) in [
+            ("extensions.notes.command", "/opt/quip/replaced"),
+            ("system_prompt", "Saved elsewhere"),
+        ] {
+            let mut panel = SettingsSource.open(&paths).unwrap();
+            *panel.draft.extensions.get_mut("notes").unwrap() = true;
+            panel.draft.auto_update = !panel.draft.auto_update;
+            latest = store.set(&latest.stamp, path, Some(value)).unwrap();
+            let error = panel.session.save(Some(panel.draft)).await.err().unwrap();
+            assert_eq!(error, SettingsError::Conflict.to_string());
+            let saved = store.load().unwrap();
+            assert_eq!(saved.stamp, latest.stamp);
+            assert!(!saved.settings.extensions.get("notes").unwrap().enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_switches_check_the_revision_when_a_model_change_is_deferred() {
+        let mut settings = omlx_settings(None);
+        settings.extensions.insert(
+            "notes",
+            quip_runtime::settings::ExtensionSettings::new("/opt/quip/notes"),
+        );
+        let (_root, session, initial) = saved_session(settings);
+        let mut fields = draft(&initial.settings);
+        *fields.extensions.get_mut("notes").unwrap() = true;
+        fields.model_alias = Some("qwen4-standard".into());
+        let desired = session.candidate(&fields).unwrap();
+        // With a download pending the live writer still attempts to save
+        // everything except the model. A stale switch must stop that write.
+        let _download = session.store.lock_model_download("qwen4-standard").unwrap();
+        let newer = session
+            .store
+            .set(&initial.stamp, "system_prompt", Some("Updated"))
+            .unwrap();
+        let error = session
+            .save_live(&initial.settings, &desired)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, SettingsError::Conflict.to_string());
+        assert_eq!(session.store.load().unwrap().stamp, newer.stamp);
+    }
+
     /// `/settings` edits `[context]`, `[thinking].default` and `[goals]` in
     /// its draft and shows the backend, MCP servers and extensions as saved.
     #[tokio::test]
@@ -2934,14 +3080,10 @@ url = "https://example.invalid/mcp"
                         enabled: false,
                     },
                 ],
-                extensions: vec![Configured {
-                    name: "hello".into(),
-                    transport: None,
-                    enabled: false,
-                }],
             }
         );
         let mut draft = panel.draft;
+        assert_eq!(draft.extensions.get("hello"), Some(&false));
         assert!(draft.context.auto_compaction && draft.goals.resume_after_restart);
         assert_eq!(draft.thinking_default, None);
         // The panel saves automatic compaction at once, never with the

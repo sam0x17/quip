@@ -186,6 +186,7 @@ enum Demand {
     Sharing,
     SmallFirst,
     LargeFirst,
+    Sustained,
     Unreadable,
     StopParked,
     CancelLaunch,
@@ -200,7 +201,10 @@ enum Demand {
 }
 
 async fn switches(case: Demand) {
-    let mixed = matches!(case, Demand::SmallFirst | Demand::LargeFirst);
+    let mixed = matches!(
+        case,
+        Demand::SmallFirst | Demand::LargeFirst | Demand::Sustained
+    );
     let parked = matches!(case, Demand::Unreadable | Demand::StopParked);
     let competing = mixed || parked || case == Demand::Sharing;
     let preferred = if competing
@@ -314,7 +318,11 @@ async fn switches(case: Demand) {
         return;
     }
     if mixed {
-        mixed::exercise(&mut controller, &paths, &pressure, case).await;
+        if case == Demand::Sustained {
+            mixed::sustained(&mut controller, &paths, &pressure).await;
+        } else {
+            mixed::exercise(&mut controller, &paths, &pressure, case).await;
+        }
         assert_eq!(launches.load(Ordering::SeqCst), 3);
         return finish(controller, &paths, capacity.unwrap(), case).await;
     }

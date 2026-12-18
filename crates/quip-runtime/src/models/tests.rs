@@ -2352,14 +2352,16 @@ fn the_catalog_source_plans_the_pinned_files_and_trusts_a_matching_receipt() {
         Some(PlanError::UnknownModel)
     );
 
-    assert_eq!(CatalogSource.verified(&config, MODEL, &weights), None);
+    assert!(CatalogSource.verified(&config, MODEL, &weights).is_none());
     platform_weights::sparse_verified_fixture(&config, MODEL, &weights);
     let canonical = weights.canonicalize().unwrap();
     assert_eq!(
-        CatalogSource.verified(&config, MODEL, &weights),
+        CatalogSource
+            .verified(&config, MODEL, &weights)
+            .map(|install| install.location),
         Some(canonical.clone())
     );
-    assert_eq!(CatalogSource.verified(&config, OTHER, &weights), None);
+    assert!(CatalogSource.verified(&config, OTHER, &weights).is_none());
 
     // Verifying goes through the receipts `quip model download` writes: a
     // directory whose receipt matches is checked again without hashing,
@@ -2399,7 +2401,7 @@ fn the_catalog_source_plans_the_pinned_files_and_trusts_a_matching_receipt() {
         &mut |_| {},
     );
     assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(CatalogSource.verified(&config, OTHER, &other), None);
+    assert!(CatalogSource.verified(&config, OTHER, &other).is_none());
     assert!(platform_weights::verified_model_path(&config, OTHER, &other).is_err());
 }
 
@@ -2491,5 +2493,184 @@ async fn an_older_clock_cannot_restart_a_retry_over_a_legacy_pause() {
             assert_eq!(saved.phase, ModelJobPhase::Paused);
             assert!(f.hub.http.requests().is_empty());
         }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn an_existing_alternate_install_reports_its_verified_tier_and_size() {
+    let fixture = fixture().await;
+    let entry = quip_models::catalog::catalog_entry(MODEL).unwrap();
+    let tier = quip_models::catalog::find_tier(quip_models::catalog::linux_ladder(entry), "Q4_K_M")
+        .unwrap();
+    let weights = fixture.destination(MODEL);
+    storage::platform_weights::sparse_tier_fixture(&fixture.paths.config, MODEL, &weights, tier.id);
+    let mut environment = fixture.environment(FakeDisk::free(0));
+    environment.source = Arc::new(super::CatalogSource);
+    let service = ModelService::start(&fixture.paths, environment).await;
+    let queued = install(&service, request(MODEL)).await;
+    let installed = settled(&service, queued.id).await;
+    assert_eq!(installed.phase, ModelJobPhase::Installed, "{installed:#?}");
+    assert_eq!(installed.name, storage::linux_tier_name(entry, tier.id));
+    assert!(installed.message.contains("Q4_K_M"));
+    assert_eq!(installed.progress.total_bytes, tier.total_bytes());
+    assert_eq!(installed.progress.present_bytes, tier.total_bytes());
+    assert_eq!(installed.progress.verified_bytes, tier.total_bytes());
+    assert!(
+        !weights
+            .join(quip_models::catalog::linux_model_files(entry).weights)
+            .exists()
+    );
+    service.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_different_tier_blocks_default_downloads_before_saving_or_writing() {
+    use quip_models::catalog::{catalog_entry, find_tier, linux_ladder};
+    let fixture = fixture().await;
+    let config = &fixture.paths.config;
+    let store = SettingsStore::open(config).unwrap();
+    let model = catalog_entry(MODEL).unwrap();
+    let path = fixture.destination(MODEL);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    let q4 = find_tier(linux_ladder(model), "Q4_K_M")
+        .unwrap()
+        .linux_files()
+        .unwrap();
+    let file = path.join(q4.weights);
+    std::os::unix::fs::symlink("missing", &file).unwrap();
+    assert!(matches!(
+        storage::model_destination(&store, config, model, Some(&path)),
+        Err(storage::StorageError::DifferentWeights)
+    ));
+    assert!(matches!(store.load(), Err(SettingsError::Missing)));
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, b"partial").unwrap();
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let job = install(&service, request(MODEL)).await;
+    let refused = settled(&service, job.id).await;
+    assert_eq!(refused.phase, ModelJobPhase::Failed, "{refused:#?}");
+    assert!(refused.message.contains("separate directory"));
+    assert_eq!(fs::read(&file).unwrap(), b"partial");
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    service.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_separate_download(f: &Fixture, model: &str, has_receipt: bool) {
+    use crate::models::remove::{StoreCheck, inspect};
+
+    let config = &f.paths.config;
+    let path = f.destination(model);
+    let store = SettingsStore::open(config).unwrap();
+    let entry = catalog_entry(model).unwrap();
+    assert!(matches!(
+        storage::model_destination(&store, config, entry, Some(&path)),
+        Err(storage::StorageError::DifferentWeights)
+    ));
+    assert!(matches!(store.load(), Err(SettingsError::Missing)));
+    let checks = inspect(&f.paths);
+    assert!(
+        checks.iter().any(|check| {
+            let text = match check {
+                StoreCheck::Failed(text) if has_receipt => text,
+                StoreCheck::Notice(text) if !has_receipt => text,
+                _ => return false,
+            };
+            text.contains(&format!(
+                "quip model download {model} --destination DIRECTORY"
+            )) && text.contains("Q3_K_M")
+                && !text.contains("to repair it")
+        }),
+        "{checks:?}"
+    );
+
+    let service = f.start(FakeDisk::free(PLENTY)).await;
+    let job = install(&service, request(model)).await;
+    let refused = settled(&service, job.id).await;
+    service.shutdown().await;
+    assert_eq!(refused.phase, ModelJobPhase::Failed, "{refused:#?}");
+    assert!(refused.message.contains("separate directory"));
+    assert!(f.hub.http.requests().is_empty());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    assert!(matches!(store.load(), Err(SettingsError::Missing)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn missing_alternate_weights_keep_the_original_tier_until_the_directory_is_replaced() {
+    use crate::{engine::weight_removal::receipt_digest, settings::filesystem::Directory};
+
+    for model in [MODEL, OTHER] {
+        let f = fixture().await;
+        let config = &f.paths.config;
+        let path = f.destination(model);
+        let entry = catalog_entry(model).unwrap();
+        storage::platform_weights::sparse_tier_fixture(config, model, &path, "Q4_K_M");
+        let files = storage::platform_weights::verified_weights(config, model, &path)
+            .unwrap()
+            .tier
+            .files;
+        let records = Directory::open(config).unwrap().unwrap();
+        let original = receipt_digest(&records, model, &path).unwrap();
+        fs::remove_file(path.join(files.weights)).unwrap();
+        assert_separate_download(&f, model, true).await;
+        assert!(path.join(files.projector).is_file());
+        assert_eq!(receipt_digest(&records, model, &path).unwrap(), original);
+
+        // Reusing a pathname does not turn a new directory into the old store.
+        fs::rename(&path, config.join("previous")).unwrap();
+        private_directory(&path);
+        storage::check_default_download(config, entry, &path).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_foreign_projector_blocks_the_download_even_as_a_dangling_link() {
+    use quip_models::catalog::linux_model_files;
+
+    for (model, other) in [(MODEL, OTHER), (OTHER, MODEL)] {
+        for link in [false, true] {
+            let f = fixture().await;
+            let path = private_directory(&f.destination(model));
+            let file = path.join(linux_model_files(catalog_entry(other).unwrap()).projector);
+            if link {
+                std::os::unix::fs::symlink("missing", &file).unwrap();
+            } else {
+                fs::write(&file, b"partial").unwrap();
+            }
+            assert_separate_download(&f, model, false).await;
+            assert_eq!(file.is_symlink(), link);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn default_repairs_accept_their_own_projector_with_or_without_a_receipt() {
+    use crate::models::remove::{StoreCheck, inspect};
+    use quip_models::catalog::linux_model_files;
+
+    for model in [MODEL, OTHER] {
+        let f = fixture().await;
+        let config = &f.paths.config;
+        let path = private_directory(&f.destination(model));
+        let entry = catalog_entry(model).unwrap();
+        let files = linux_model_files(entry);
+        fs::write(path.join(files.projector), b"partial").unwrap();
+        storage::check_default_download(config, entry, &path).unwrap();
+        fs::remove_file(path.join(files.projector)).unwrap();
+        storage::platform_weights::sparse_verified_fixture(config, model, &path);
+        fs::remove_file(path.join(files.weights)).unwrap();
+        storage::check_default_download(config, entry, &path).unwrap();
+        assert!(inspect(&f.paths).iter().any(|check| matches!(check,
+            StoreCheck::Failed(text) if text.contains(&format!("quip model download {model} to repair it"))
+        )));
     }
 }

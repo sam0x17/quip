@@ -165,6 +165,7 @@ fn agent_of(agent: ExternalAgent) -> BundleAgent {
     match agent {
         ExternalAgent::ClaudeCode => BundleAgent::ClaudeCode,
         ExternalAgent::Codex => BundleAgent::Codex,
+        ExternalAgent::Antigravity => BundleAgent::Antigravity,
     }
 }
 
@@ -192,6 +193,7 @@ pub(crate) fn store_dir(
     agent: ExternalAgent,
 ) -> Result<(PathBuf, PathLabel), ExternalListError> {
     let (path, source) = match agent {
+        ExternalAgent::Antigravity => return Err(ExternalListError::RequiresClient),
         ExternalAgent::ClaudeCode => {
             let dir = claude_config::config_dir(env)?;
             let path = std::path::absolute(&dir.path).map_err(|error| ExternalListError::Io {
@@ -254,6 +256,9 @@ fn locate(
             codex_discover::latest_for_cwd(&store, client_cwd, false, limits)?
                 .map(|listed| listed.file.path)
         }
+        (_, ExternalAgent::Antigravity) => {
+            return Err(refused("Use the Antigravity CLI to read the session."));
+        }
         (ForeignSource::Path(_), _) => unreachable!("paths are handled above"),
     };
     let found = found.ok_or_else(|| {
@@ -279,6 +284,7 @@ fn session_id_of(
         .and_then(|name| name.to_str())
         .unwrap_or("");
     let id = match agent {
+        ExternalAgent::Antigravity => return Err(refused("Antigravity requires a session ID.")),
         ExternalAgent::ClaudeCode => name.strip_suffix(".jsonl").map(str::to_owned),
         ExternalAgent::Codex => parse_rollout_file_name(name)
             .map(|parsed| parsed.thread_id)
@@ -290,6 +296,7 @@ fn session_id_of(
             path.display(),
             agent.display_name(),
             match agent {
+                ExternalAgent::Antigravity => "a session ID",
                 ExternalAgent::ClaudeCode => "<session id>.jsonl",
                 ExternalAgent::Codex => "rollout-<time>-<thread id>.jsonl[.zst]",
             }
@@ -331,6 +338,9 @@ pub fn prepare_foreign_import(
     options: &ForeignImportOptions,
     client_cwd: &Path,
 ) -> Result<ForeignUpload, ForeignImportError> {
+    if options.agent == ExternalAgent::Antigravity {
+        return Err(refused("Antigravity imports require a session replay."));
+    }
     let client = utf8_dir(client_cwd)?;
     let path = locate(env, options, Path::new(&client))?;
     let (file, metadata) = scan::open_regular(&path)
@@ -370,6 +380,9 @@ pub fn prepare_foreign_import(
         (ExternalAgent::ClaudeCode, _) => (None, claude_read::recorded_cwd(&bytes, limits)),
         (ExternalAgent::Codex, false) => codex_read::recorded_head(&bytes, limits),
         (ExternalAgent::Codex, true) => (None, None),
+        (ExternalAgent::Antigravity, _) => {
+            return Err(refused("Antigravity requires a session replay."));
+        }
     };
     let session_id = session_id_of(options.agent, &path, head_thread.as_deref())?;
     let mut notices = Vec::new();
@@ -420,7 +433,7 @@ pub fn prepare_foreign_import(
                 .collect::<Vec<_>>();
             (files, collected.skipped)
         }
-        ExternalAgent::Codex => (Vec::new(), 0),
+        ExternalAgent::Codex | ExternalAgent::Antigravity => (Vec::new(), 0),
     };
     if skipped > 0 {
         notices.push(Notice {
@@ -471,6 +484,79 @@ pub fn prepare_foreign_import(
     upload
         .encoded()
         .map_err(|error| refused(error.to_string()))?;
+    Ok(upload)
+}
+
+/// Frame an explicit session/load replay. The CLI has already confirmed
+/// use of the workspace. A user's destination override cannot redirect ACP.
+pub fn prepare_antigravity_import(
+    options: &ForeignImportOptions,
+    workspace: &Path,
+    bytes: Vec<u8>,
+) -> Result<ForeignUpload, ForeignImportError> {
+    let ForeignSource::SessionId(id) = &options.source else {
+        return Err(refused("Antigravity requires an explicit session ID."));
+    };
+    let recorded = utf8_dir(workspace)?;
+    let replay =
+        quip_external_session::antigravity::decode(&bytes).map_err(|e| refused(e.to_string()))?;
+    if options.agent != ExternalAgent::Antigravity
+        || &replay.session_id != id
+        || replay.cwd != recorded
+    {
+        return Err(refused(
+            "Antigravity returned a different session or workspace.",
+        ));
+    }
+    drop(replay);
+    let (cwd, cwd_source) = if let Some(dir) = &options.cwd {
+        (utf8_dir(dir)?, CwdSource::Flag)
+    } else {
+        (
+            recorded.clone(),
+            if options.use_recorded_cwd {
+                CwdSource::RecordedExplicit
+            } else {
+                CwdSource::RecordedMatch
+            },
+        )
+    };
+    let size = bytes.len() as u64;
+    let file = format!("antigravity-{id}.jsonl");
+    let upload = ForeignUpload {
+        agent: ExternalAgent::Antigravity,
+        session_id: id.clone(),
+        path: workspace.to_owned(),
+        recorded_cwd: Some(recorded.clone()),
+        cwd, cwd_source,
+        sidecars: 0,
+        skipped_sidecars: 0,
+        notices: vec![Notice {
+            code: "antigravity.replay",
+            text: "Only replayed messages and displayed tool results are available. Attachments, private reasoning, raw tool data and account metadata are omitted.".into(),
+        }],
+        fit: options.fit,
+        policy: options.policy,
+        recorded_after_inspect: false,
+        header: BundleHeader {
+            agent: BundleAgent::Antigravity,
+            external_session_id: id.clone(),
+            created_by: format!("quip {}", env!("CARGO_PKG_VERSION")),
+        },
+        transcript: Transcript {
+            source: TranscriptSource {
+                source_file: file,
+                source_path_sha256: hex(&Sha256::digest(recorded.as_bytes())),
+                source_size: size,
+                consumed_bytes: size,
+                mtime_ms: 0,
+            },
+            encoding: Encoding::Identity,
+            bytes: Cow::Owned(bytes),
+        },
+        sidecar_files: Vec::new(),
+    };
+    upload.encoded().map_err(|e| refused(e.to_string()))?;
     Ok(upload)
 }
 

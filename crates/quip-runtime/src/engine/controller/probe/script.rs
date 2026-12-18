@@ -20,6 +20,32 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// The service updater needs a refusal it can abort on this exact ticket.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+pub(super) async fn refuse_update_during_transition(
+    paths: &RuntimePaths,
+    client: &mut crate::Client,
+) {
+    use crate::lifecycle::{abort_shutdown, lifecycle_status, prepare_shutdown};
+    use quip_types::{ShutdownPhase, ShutdownTicket};
+    use std::fs;
+
+    let service = paths.config.join("service");
+    fs::create_dir_all(&service).unwrap();
+    fs::write(service.join("update.json"), "{}").unwrap();
+    let ticket = ShutdownTicket::new(&lifecycle_status(client).await.unwrap(), false);
+    let refused = prepare_shutdown(client, &ticket).await.unwrap();
+    assert!(refused.admission_open);
+    let operation = refused.operation.unwrap();
+    assert_eq!(operation.ticket, ticket);
+    assert_eq!(operation.phase, ShutdownPhase::Refused);
+    let aborted = abort_shutdown(client, &ticket).await.unwrap();
+    assert!(aborted.admission_open);
+    let operation = aborted.operation.unwrap();
+    assert_eq!(operation.ticket, ticket);
+    assert_eq!(operation.phase, ShutdownPhase::Aborted);
+}
+
 /// What a scripted measurement reports when it is let finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScriptedResult {

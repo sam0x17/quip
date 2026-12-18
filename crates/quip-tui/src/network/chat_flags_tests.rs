@@ -309,6 +309,66 @@ async fn an_update_leaves_a_saved_chat_alone_and_restricts_the_next_blank_chat()
     .unwrap();
 }
 
+#[tokio::test]
+async fn returning_to_a_parent_keeps_its_flags_even_after_cancelling_a_picker_choice() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for via_panel in [true, false] {
+            let mut case = flags_case(flags(Some(no_tools()), None), &[], &[]).await;
+            let path = case.directory.path().join("gone");
+            let parent = root(path.to_str().unwrap(), "parent");
+            let id = parent.0.id;
+            let (mut child, branch) = root("/", "child");
+            child.parent_id = Some(id);
+            child.root_id = id;
+            {
+                let mut daemon = case.daemon.lock().unwrap();
+                daemon.chats.push(parent);
+                daemon.chats.push((child.clone(), branch));
+            }
+            case.save_tools(id, exclude_foo());
+            let (updates, _) = case.run(Action::Attach(child.id)).await;
+            assert_eq!(shown(&updates).unwrap().id, child.id);
+
+            // Cancelling is local to the editor. The worker sees no answer
+            // before the directory returns and the user follows the link.
+            let (updates, seen) = case.run(Action::Attach(id)).await;
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| matches!(u, Update::DirectoryMissing(_)))
+            );
+            assert!(flag_requests(&seen, id).is_empty());
+            std::fs::create_dir(path).unwrap();
+            let action = if via_panel {
+                Action::AttachAgent(id)
+            } else {
+                Action::AgentActivity {
+                    session: child,
+                    action: crate::agents::Action::Parent,
+                    draft: "/agents parent".into(),
+                    ceiling: None,
+                }
+            };
+            let (updates, seen) = case.run(action).await;
+            assert_eq!(shown(&updates).unwrap().id, id);
+            assert!(flag_requests(&seen, id).is_empty(), "{seen:?}");
+
+            // Selecting the root explicitly still applies the launch flags.
+            let (_, seen) = case.run(Action::Attach(id)).await;
+            assert_eq!(
+                flag_requests(&seen, id),
+                [
+                    "GetChatTools".to_owned(),
+                    "SetChatTools --no-tools".to_owned(),
+                    model_write()
+                ]
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// `/new` creates its chat with the tool flags, in the command that creates
 /// it, so only the model flags are written after it.
 #[tokio::test]

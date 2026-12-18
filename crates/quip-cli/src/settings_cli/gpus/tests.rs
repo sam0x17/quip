@@ -456,6 +456,30 @@ fn percentages_resolve_by_uuid_and_zero_excludes_a_card() {
 }
 
 #[test]
+fn the_gpu_note_checks_the_verified_tier_even_without_a_limit() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = llama();
+    let model = settings.execution.managed_model().unwrap();
+    let directory = settings
+        .model_storage
+        .destination(&paths.config, model)
+        .unwrap();
+    quip_runtime::engine::llama_weights::sparse_tier_fixture(
+        &paths.config,
+        model,
+        &directory,
+        "Q4_K_M",
+    );
+    let engine = prepared("0", two).unwrap().engine.unwrap();
+    let note = engine_note(&paths, &settings, &engine, &fake_host());
+    assert!(note.contains("add a GPU"), "{note}");
+    assert!(!note.contains("32,768"));
+    settings.capacity.allow_partial_offload = true;
+    let note = engine_note(&paths, &settings, &engine, &fake_host());
+    assert!(!note.contains("add a GPU"), "{note}");
+}
+
+#[test]
 fn tiny_limits_do_not_advertise_the_minimum_context() {
     let (_root, paths) = crate::fake_daemon::paths();
     for limits in ["0:1%", "0:1%,1:1%"] {

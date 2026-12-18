@@ -20,8 +20,8 @@ use quip_agent::{
     interchange::{
         fit::{fit_import, index_import, quip_capacity},
         import::{
-            CONVERTER_VERSION, ImportError, ImportOptions, ImportSource, prepare_claude,
-            prepare_codex,
+            CONVERTER_VERSION, ImportError, ImportOptions, ImportSource, prepare_antigravity,
+            prepare_claude, prepare_codex,
         },
         ledger::{
             SourceFacts, claude_facts, codex_facts, finding_counts, ledger_nodes, missing_sidecars,
@@ -177,6 +177,7 @@ fn agent_of(agent: BundleAgent) -> ExternalAgent {
     match agent {
         BundleAgent::ClaudeCode => ExternalAgent::ClaudeCode,
         BundleAgent::Codex => ExternalAgent::Codex,
+        BundleAgent::Antigravity => ExternalAgent::Antigravity,
     }
 }
 
@@ -185,6 +186,7 @@ pub(crate) fn format_of(agent: BundleAgent) -> SessionImportFormat {
     match agent {
         BundleAgent::ClaudeCode => SessionImportFormat::ClaudeCode,
         BundleAgent::Codex => SessionImportFormat::Codex,
+        BundleAgent::Antigravity => SessionImportFormat::Antigravity,
     }
 }
 
@@ -262,7 +264,11 @@ pub(crate) fn transcript_bytes(bundle: &DecodedBundle) -> Reply<Vec<u8>> {
     if bytes.len() as u64 > limit {
         return Err(too_large(limit));
     }
-    bytes.truncate(lines::snapshot_len(&bytes));
+    // A replay is one sealed document. Reject a partial line rather
+    // than accepting a prefix of a corrupted transmission.
+    if bundle.header.agent != BundleAgent::Antigravity {
+        bytes.truncate(lines::snapshot_len(&bytes));
+    }
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Err(invalid("the transcript has no complete lines"));
     }
@@ -429,6 +435,33 @@ fn convert(
     let (lines, window) = (services.lines, services.window);
     let unreadable = |error: lines::ReadError| invalid(error.to_string());
     let (prepared, facts, extras) = match bundle.header.agent {
+        BundleAgent::Antigravity => {
+            let read = quip_external_session::antigravity::decode(&transcript)
+                .map_err(|e| invalid(e.to_string()))?;
+            drop(transcript);
+            if read.session_id != bundle.header.external_session_id {
+                return Err(invalid(
+                    "the replay belongs to a different Antigravity session",
+                ));
+            }
+            check_cwd(inspect, Some(&read.cwd))?;
+            let prepared =
+                prepare_antigravity(&read, source, blobs, &options).map_err(conversion_error)?;
+            let facts = SourceFacts {
+                turns: read.turns,
+                materialized_from_turn: 1,
+                ..SourceFacts::default()
+            };
+            let extras = ReadExtras {
+                recorded: Some(read.cwd),
+                missing_sidecars: 0,
+                prior: false,
+                compacted: 0,
+                unmaterialized: 0,
+                oversized_lines: 0,
+            };
+            (prepared, facts, extras)
+        }
         BundleAgent::ClaudeCode => {
             let read = claude::read(&transcript, &claude::ReadOptions { lines, window })
                 .map_err(unreadable)?;
@@ -699,7 +732,12 @@ fn notices(
                 .into(),
         );
     }
-    if inspect.environment.is_none() {
+    if inspect.environment.is_none() && agent == ExternalAgent::Antigravity {
+        notices.push(
+            "Quip removed token-shaped secrets and known client credentials before staging this preview."
+                .into(),
+        );
+    } else if inspect.environment.is_none() {
         notices.push(
             "This preview redacted token-shaped secrets only; the import also redacts this shell's credential values."
                 .into(),
@@ -857,6 +895,8 @@ pub(crate) async fn commit(
         let sanitized = match agent {
             ExternalAgent::ClaudeCode => sanitize::claude(&transcript),
             ExternalAgent::Codex => sanitize::codex(&transcript),
+            // The validated replay already omits account and client metadata.
+            ExternalAgent::Antigravity => std::borrow::Cow::Borrowed(transcript.as_slice()),
         };
         blobs
             .put(

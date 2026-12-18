@@ -1,12 +1,7 @@
-//! Read-only pages: the inference backend, the MCP servers and the
-//! extensions. Switching backends stays in `quip setup`, and servers and
-//! extensions change in the settings file, so these pages edit nothing.
+//! Inference backend and MCP details, and switches for global extensions.
 
-use super::{ListPage, Modal, context};
-use crate::{
-    app::models::grouped,
-    settings::{BackendMode, Configured},
-};
+use super::{ListPage, Modal, checkbox, context};
+use crate::{app::models::grouped, settings::BackendMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
@@ -24,59 +19,74 @@ impl Page {
                 "Inference backend: Runtime override".into()
             }
             Self::Backend => format!("Inference backend: {}", overview.backend.mode.label()),
-            Self::McpServers => format!("MCP servers: {}", enabled(&overview.mcp_servers)),
-            Self::Extensions => format!("Extensions: {}", enabled(&overview.extensions)),
+            Self::McpServers => format!(
+                "MCP servers: {}",
+                enabled(overview.mcp_servers.iter().map(|server| server.enabled))
+            ),
+            Self::Extensions => format!(
+                "Extensions: {}",
+                enabled(modal.draft.extensions.values().copied())
+            ),
         }
     }
 }
 
-fn enabled(entries: &[Configured]) -> String {
-    let on = entries.iter().filter(|entry| entry.enabled).count();
-    format!("{on} of {} enabled", entries.len())
+fn enabled(flags: impl ExactSizeIterator<Item = bool>) -> String {
+    let total = flags.len();
+    let on = flags.filter(|&enabled| enabled).count();
+    format!("{on} of {total} enabled")
 }
 
 impl Modal {
-    /// The listed servers or extensions, which Enter leaves like the last
-    /// row.
+    /// The entries before the Back row. Extension switches use the draft's
+    /// name order for both display and activation.
     pub(super) fn info_entries(&self, page: Page) -> Vec<String> {
-        let entries = match page {
-            Page::Backend => return Vec::new(),
-            Page::McpServers => &self.overview.mcp_servers,
-            Page::Extensions => &self.overview.extensions,
-        };
-        entries
-            .iter()
-            .map(|entry| {
-                let state = if entry.enabled { "enabled" } else { "disabled" };
-                match entry.transport {
-                    Some(transport) => format!("{} ({transport}) {state}", entry.name),
-                    None => format!("{} {state}", entry.name),
-                }
-            })
-            .collect()
+        match page {
+            Page::Backend => Vec::new(),
+            Page::Extensions => self
+                .draft
+                .extensions
+                .iter()
+                .map(|(name, &enabled)| checkbox(name, enabled))
+                .collect(),
+            Page::McpServers => self
+                .overview
+                .mcp_servers
+                .iter()
+                .map(|entry| {
+                    let state = if entry.enabled { "enabled" } else { "disabled" };
+                    match entry.transport {
+                        Some(transport) => format!("{} ({transport}) {state}", entry.name),
+                        None => format!("{} {state}", entry.name),
+                    }
+                })
+                .collect(),
+        }
     }
 
     pub(super) fn info_page(&self, page: Page) -> ListPage {
         let mut options = self.info_entries(page);
         options.push("Back to settings".into());
-        let none = |entries: &[Configured], text: &str| {
-            entries
-                .is_empty()
-                .then(|| text.to_owned())
-                .into_iter()
-                .collect()
-        };
         let (title, context, note) = match page {
             Page::Backend => ("Inference backend", self.backend_details(), None),
             Page::McpServers => (
                 "MCP servers",
-                none(&self.overview.mcp_servers, "No MCP servers are configured."),
+                if self.overview.mcp_servers.is_empty() {
+                    vec!["No MCP servers are configured.".into()]
+                } else {
+                    Vec::new()
+                },
                 Some("Change servers in [mcp.servers] (quip settings edit)."),
+            ),
+            Page::Extensions if self.draft.extensions.is_empty() => (
+                "Extensions",
+                vec!["No extensions are configured.".into()],
+                Some("Change extensions in [extensions] (quip settings edit)."),
             ),
             Page::Extensions => (
                 "Extensions",
-                none(&self.overview.extensions, "No extensions are configured."),
-                Some("Change extensions in [extensions] (quip settings edit)."),
+                vec!["Global extensions. Saved changes apply on next use.".into()],
+                Some("Project trust and launch restrictions still apply."),
             ),
         };
         ListPage {

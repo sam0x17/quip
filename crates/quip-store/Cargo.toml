@@ -30,6 +30,10 @@ include = [
 [lints]
 workspace = true
 
+[features]
+# Prepare the import ledger in synthetic benchmark journals.
+bench = []
+
 [dependencies]
 quip-types.workspace = true
 base64 = "0.22.1"

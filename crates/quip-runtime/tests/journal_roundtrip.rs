@@ -565,7 +565,7 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    assert_eq!(PROTOCOL_VERSION, 16);
+    assert_eq!(PROTOCOL_VERSION, 17);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     // Protocol 12 uses the same wire form for both choices, but understands

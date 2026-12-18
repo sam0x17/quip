@@ -338,10 +338,15 @@ impl Worker {
                 Some(revision) => format!("installing update {revision}"),
                 None => "installing an update".into(),
             }),
-            _ => queued_update(&self.paths).map(|queued| match queued.revision {
-                Some(revision) => format!("update {revision} queued"),
-                None => "update queued".into(),
-            }),
+            _ => queued_update(&self.paths)
+                .map(|queued| match queued.revision {
+                    Some(revision) => format!("update {revision} queued"),
+                    None => "update queued".into(),
+                })
+                .or_else(|| {
+                    quip_runtime::daemon_state::building_update(&self.paths)
+                        .then(|| "building update".into())
+                }),
         };
         if notice != self.link.notice {
             self.link.notice.clone_from(&notice);

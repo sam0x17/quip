@@ -47,6 +47,8 @@ workspace = true
 
 [dependencies]
 quip-types.workspace = true
+quip-external-session.workspace = true
+quip-secrets.workspace = true
 quip-runtime = { workspace = true, features = ["client", "server"] }
 quip-tools = { workspace = true, features = ["native"] }
 quip-models = { workspace = true, features = ["mirror"] }
@@ -62,7 +64,7 @@ clap.workspace = true
 base64 = "0.22.1"
 indicatif = "0.18.6"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
-rustix = { workspace = true, features = ["stdio"] }
+rustix = { workspace = true, features = ["fs", "stdio"] }
 semver = "1.0.28"
 shell-words = "1.1.1"
 tempfile.workspace = true
@@ -73,7 +75,6 @@ time = { workspace = true, features = ["local-offset"] }
 quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
 # Sparse verified weights with their receipts, for the `quip model list` tests.
 quip-runtime = { workspace = true, features = ["client", "server", "test-fixtures"] }
-quip-external-session.workspace = true
 quip-store.workspace = true
 # Test daemons exercise fault points in a private home.
 quip-types = { workspace = true, features = ["fault-injection"] }

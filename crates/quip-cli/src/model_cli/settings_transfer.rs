@@ -142,6 +142,8 @@ async fn stage_model(
         return Ok(verified);
     }
 
+    quip_runtime::models::storage::check_default_download(config, model, &requested)
+        .map_err(|error| error.to_string())?;
     let manifest = platform_manifest(model).map_err(|error| error.to_string())?;
     let legacy = legacy_sources().map_err(|error| error.to_string())?;
 

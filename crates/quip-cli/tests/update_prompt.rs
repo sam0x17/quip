@@ -485,7 +485,7 @@ fn print_mode_never_asks_or_checks() {
     assert!(fixture.proxied().is_empty());
 }
 
-/// `quip update` on a crates.io install asks the index at once; the hourly
+/// `quip update` on a crates.io install asks the index at once; the periodic
 /// `--automatic` run and a staged binary never do. Without HOME the latter
 /// stop before the Git updater does anything.
 #[test]

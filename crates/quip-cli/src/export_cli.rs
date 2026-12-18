@@ -30,9 +30,15 @@ pub const AFTER_HELP: &str = "\
 Examples:
   quip session export CHAT ./chat.html
   quip session export CHAT --to claude --dry-run
+  quip session export CHAT --to antigravity --budget-tokens 32000 --dry-run
   quip session export \"$QUIP_SESSION_ID\" --to codex --yes --json
 
-With --to, Quip sizes the history for the model Claude Code or Codex would use
+With --to antigravity, choose how many tokens to reserve for the history with
+--budget-tokens. Quip writes a private Markdown file in the current folder.
+Select it from Antigravity's @ menu and give the new chat a fresh instruction.
+Quip never launches Antigravity or uploads the file.
+
+With --to claude or --to codex, Quip sizes the history for the model Claude Code or Codex would use
 in the current folder (--model names another) and writes a new session for that
 folder, keeping the newest turns and summarizing the rest within half the
 usable window unless --fill or --budget-tokens says otherwise. Nothing existing
@@ -54,7 +60,7 @@ pub struct ExportArgs {
     /// The file format, when the destination's extension does not say.
     #[arg(long, value_enum, conflicts_with = "to")]
     pub format: Option<ExportFormat>,
-    /// Write the chat as a new Claude Code session or Codex thread.
+    /// Write a new Claude Code session, Codex thread or Antigravity handoff file.
     #[arg(long, value_enum)]
     pub to: Option<ExternalSource>,
     /// The model to size the export for. A Claude Code export also records
@@ -132,8 +138,14 @@ pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn E
         return Ok(());
     };
     let agent = ExternalAgent::from(to);
-    if agent == ExternalAgent::ClaudeCode && args.codex_provider.is_some() {
+    if agent != ExternalAgent::Codex && args.codex_provider.is_some() {
         return Err(usage("--codex-provider applies to --to codex"));
+    }
+    let handoff = agent == ExternalAgent::Antigravity;
+    if handoff && (args.model.is_some() || args.fill.is_some() || args.budget_tokens.is_none()) {
+        return Err(usage(
+            "The Antigravity handoff needs --budget-tokens instead of --model or --fill.",
+        ));
     }
     let policy = FitPolicy::with_fill(args.fill.unwrap_or(0.5), args.budget_tokens)
         .ok_or_else(|| usage("--fill must be from 0.2 to 0.95"))?;
@@ -141,10 +153,14 @@ pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn E
     if !args.dry_run && !args.yes && !interactive {
         return Err(Box::new(CliExit::new(
             ExitCode::ChoiceNeeded,
-            format!(
-                "exporting writes a new {} session and needs confirmation; pass --yes to export, or --dry-run to preview",
-                agent.display_name()
-            ),
+            if handoff {
+                "Writing the private Markdown file requires confirmation. Pass --yes to write it or --dry-run to preview.".to_owned()
+            } else {
+                format!(
+                    "exporting writes a new {} session and needs confirmation; pass --yes to export, or --dry-run to preview",
+                    agent.display_name()
+                )
+            },
         )));
     }
     let options = ExternalExportOptions {
@@ -156,7 +172,14 @@ pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn E
     let here = std::env::current_dir()?;
     let env = EnvView::from_vars(std::env::vars_os());
     let resolve_paths = paths.clone();
+    let budget = args.budget_tokens;
     let resolved = tokio::task::spawn_blocking(move || {
+        if handoff {
+            return quip_runtime::interchange_client::antigravity_target(
+                &here,
+                budget.expect("checked the handoff budget"),
+            );
+        }
         let spawner = ProcessSpawner::new(std::env::temp_dir());
         resolve_export_target(&env, &options, &here, &resolve_paths, &spawner)
     })
@@ -196,7 +219,11 @@ pub async fn run(paths: &RuntimePaths, args: ExportArgs) -> Result<(), Box<dyn E
 }
 
 fn confirm(agent: ExternalAgent) -> Result<bool, Box<dyn Error>> {
-    eprint!("Write this {} session? [y/N] ", agent.display_name());
+    if agent == ExternalAgent::Antigravity {
+        eprint!("Write this private Markdown file? [y/N] ");
+    } else {
+        eprint!("Write this {} session? [y/N] ", agent.display_name());
+    }
     std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer)?;
@@ -218,12 +245,16 @@ fn safe(text: &str) -> String {
 }
 
 fn describe(resolved: &ResolvedExport, prepared: &ExternalExportPrepared) {
-    eprintln!(
-        "{} session {} ({})",
-        prepared.agent.display_name(),
-        prepared.external_session_id,
-        safe(&prepared.file_name)
-    );
+    if prepared.agent == ExternalAgent::Antigravity {
+        eprintln!("Antigravity handoff file {}", safe(&prepared.file_name));
+    } else {
+        eprintln!(
+            "{} session {} ({})",
+            prepared.agent.display_name(),
+            prepared.external_session_id,
+            safe(&prepared.file_name)
+        );
+    }
     eprintln!(
         "  model {} ({}); about {} of {} tokens; {} turns{}",
         safe(&resolved.model),
@@ -277,12 +308,16 @@ fn report(
         return Ok(());
     };
     if written.written {
-        println!("Exported to {}.", written.path.display());
+        println!("Exported to {}.", safe(&written.path.to_string_lossy()));
     } else {
         println!(
             "Already exported to {}; nothing was written.",
-            written.path.display()
+            safe(&written.path.to_string_lossy())
         );
+    }
+    if prepared.agent == ExternalAgent::Antigravity {
+        println!("In Antigravity, select this file from the @ menu and give a new instruction.");
+        return Ok(());
     }
     let resume = resume_command(resolved, prepared, Some(written));
     println!(

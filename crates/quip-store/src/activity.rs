@@ -21,6 +21,22 @@ macro_rules! standalone_timers {
     };
 }
 
+macro_rules! running_job {
+    () => {
+        "EXISTS(SELECT 1 FROM tool_jobs WHERE session_id=?1 AND state='running')"
+    };
+}
+
+macro_rules! waiting_timer {
+    () => {
+        concat!(
+            "EXISTS(SELECT 1",
+            standalone_timers!(),
+            " AND w.session_id=?1)"
+        )
+    };
+}
+
 /// One cached read of the live indexes within the card's snapshot.
 pub(super) fn background(c: &Connection, id: SessionId) -> Result<SessionBackground> {
     let version = schema::version(c)?;
@@ -28,14 +44,9 @@ pub(super) fn background(c: &Connection, id: SessionId) -> Result<SessionBackgro
         return Ok(SessionBackground::default());
     }
     let sql = if version >= schema::TIMER_SCHEMA_VERSION {
-        concat!(
-            "SELECT EXISTS(SELECT 1 FROM tool_jobs WHERE session_id=?1 AND state='running'),
-                    EXISTS(SELECT 1",
-            standalone_timers!(),
-            " AND w.session_id=?1)"
-        )
+        concat!("SELECT ", running_job!(), ", ", waiting_timer!())
     } else {
-        "SELECT EXISTS(SELECT 1 FROM tool_jobs WHERE session_id=?1 AND state='running'), 0"
+        concat!("SELECT ", running_job!(), ", 0")
     };
     Ok(c.prepare_cached(sql)?.query_row([id.to_string()], |row| {
         Ok(SessionBackground {
@@ -43,6 +54,62 @@ pub(super) fn background(c: &Connection, id: SessionId) -> Result<SessionBackgro
             standalone_timer: row.get(1)?,
         })
     })?)
+}
+
+/// Most picker rows have no agent, goal or mail. Probe the indexes together
+/// with the shell and job flags, then load details only where present. Both
+/// steps must use the same card transaction, including the schema check.
+pub(super) struct PickerPresence {
+    pub running_shell: bool,
+    pub background: SessionBackground,
+    pub agent: bool,
+    pub goal: bool,
+    pub mail: bool,
+}
+
+macro_rules! picker_probes {
+    ($timer:expr) => {
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM user_shells WHERE session_id=?1 AND state='running'),
+                    ", running_job!(), ", ", $timer, ",
+                    EXISTS(SELECT 1 FROM agents WHERE id=?1),
+                    EXISTS(SELECT 1 FROM goal_heads WHERE session_id=?1),
+                    EXISTS(SELECT 1 FROM mail WHERE recipient=?1)
+                    OR EXISTS(SELECT 1 FROM agent_turns WHERE session_id=?1 AND mail_started=1)"
+        )
+    };
+}
+
+pub(super) fn picker_presence(
+    snapshot: &rusqlite::Transaction<'_>,
+    id: SessionId,
+) -> Result<Option<PickerPresence>> {
+    let version = schema::version(snapshot)?;
+    // Before the current agent tables were activated, use the individual
+    // readers. Even a read-only query must not reference a missing table.
+    if version < schema::AGENT_OWED_TURN_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    let sql = if version >= schema::TIMER_SCHEMA_VERSION {
+        picker_probes!(waiting_timer!())
+    } else {
+        picker_probes!("0")
+    };
+    let presence = snapshot
+        .prepare_cached(sql)?
+        .query_row([id.to_string()], |row| {
+            Ok(PickerPresence {
+                running_shell: row.get(0)?,
+                background: SessionBackground {
+                    running_job: row.get(1)?,
+                    standalone_timer: row.get(2)?,
+                },
+                agent: row.get(3)?,
+                goal: row.get(4)?,
+                mail: row.get(5)?,
+            })
+        })?;
+    Ok(Some(presence))
 }
 
 impl Store {
@@ -187,6 +254,48 @@ fn activity_sql(version: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_probes_seek_by_session_across_lazy_schema_steps() {
+        let store = Store::in_memory().unwrap();
+        let tx = store.connection.unchecked_transaction().unwrap();
+        let id = SessionId::new();
+        assert!(picker_presence(&tx, id).unwrap().is_none());
+        schema::activate_agents(&tx, None).unwrap();
+        for timers in [false, true] {
+            let sql = if timers {
+                schema::activate_timers(&tx, None).unwrap();
+                picker_probes!(waiting_timer!())
+            } else {
+                picker_probes!("0")
+            };
+            let flags = picker_presence(&tx, id).unwrap().unwrap();
+            assert!(flags.background.is_empty());
+            assert!(!flags.running_shell && !flags.agent && !flags.goal && !flags.mail);
+            let plan = tx
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([id.to_string()], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            for table in [
+                "user_shells",
+                "tool_jobs",
+                "agents",
+                "goal_heads",
+                "mail",
+                "agent_turns",
+            ] {
+                assert!(
+                    plan.iter()
+                        .any(|step| step.starts_with(&format!("SEARCH {table} "))),
+                    "{table}: {plan:?}"
+                );
+            }
+            assert_eq!(plan.iter().any(|step| step.starts_with("SEARCH w ") && step.contains("agent_live_timers")), timers, "{plan:?}");
+        }
+    }
 
     #[test]
     fn activity_poll_uses_live_indexes_and_session_key_lookups() {

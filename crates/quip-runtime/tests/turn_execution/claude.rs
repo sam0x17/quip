@@ -1560,9 +1560,94 @@ async fn restricted_fable_delegation_requires_the_attached_users_decision() {
     delegate_to_fable(Some(false)).await;
 }
 
+fn fable_messages(claude: &FakeAnthropic) -> Vec<Value> {
+    let bearer = format!("Bearer {SNAPSHOT_TOKEN}");
+    claude
+        .requests()
+        .into_iter()
+        .filter_map(|request| {
+            assert_eq!(request.header("authorization"), Some(bearer.as_str()));
+            assert!(!request.target.contains(SNAPSHOT_TOKEN));
+            for (name, value) in &request.headers {
+                if name != "authorization" {
+                    assert!(!value.contains(SNAPSHOT_TOKEN));
+                }
+            }
+            let body = request.json();
+            assert!(!body.to_string().contains(SNAPSHOT_TOKEN));
+            (request.path() == "/v1/messages").then_some(body)
+        })
+        .collect()
+}
+
+async fn check_fable_read(client: &mut Client, child: &AgentRecord) {
+    let ServerResult::Runs(runs) = ask(
+        client,
+        ClientAction::ListRuns {
+            session_id: Some(child.id),
+            after: None,
+            limit: 2,
+        },
+    )
+    .await
+    else {
+        panic!("expected child runs");
+    };
+    let [run] = runs.as_slice() else {
+        panic!("expected one child run");
+    };
+    let tools = invocations(client, run.id).await;
+    let [read] = tools.as_slice() else {
+        panic!("expected one child tool");
+    };
+    assert_eq!(read.name, "read");
+    assert!(!read.outcome.as_ref().unwrap().is_error);
+    let ServerResult::TurnPreview(Some(preview)) = ask(
+        client,
+        ClientAction::GetTurnPreview {
+            run_id: run.id,
+            after: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected the child's retained preview");
+    };
+    let nodes = history(client, child.branch_id).await;
+    for text in [
+        serde_json::to_string(&nodes).unwrap(),
+        serde_json::to_string(read).unwrap(),
+    ] {
+        assert!(text.contains("<redacted:ANTHROPIC_AUTH_TOKEN>"));
+        assert!(!text.contains(SNAPSHOT_TOKEN));
+    }
+    assert!(
+        !serde_json::to_string(&(child, preview))
+            .unwrap()
+            .contains(SNAPSHOT_TOKEN)
+    );
+}
+
 async fn delegate_to_fable(decision: Option<bool>) {
     use super::agents::{child_at, list, say};
     let (local, endpoint) = listener().await;
+    let read_parent = async |mut stream: TcpStream| {
+        let request = quip_test_support::http::receive(&mut stream).await;
+        assert!(!request.target.contains(SNAPSHOT_TOKEN));
+        assert!(
+            request
+                .headers
+                .iter()
+                .all(|(_, value)| !value.contains(SNAPSHOT_TOKEN))
+        );
+        let body = request.chat_request();
+        assert!(!body.to_string().contains(SNAPSHOT_TOKEN));
+        (stream, body)
+    };
+    let parent_request = async || {
+        let (stream, _) = bounded(local.accept()).await.unwrap();
+        read_parent(stream).await
+    };
     let claude = FakeAnthropic::start().await;
     let fixture = Fixture::new();
     let mut config = local_config(&endpoint);
@@ -1587,7 +1672,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
         .await;
     let initial = state(&mut client, parent.id).await;
     let before = turn(&mut client, &parent, "Keep this chat on the local model.").await;
-    let (mut first, _) = request(&local).await;
+    let (mut first, _) = parent_request().await;
     say(&mut first, "OK.").await;
     assert_eq!(
         finished_run(&mut client, before.id).await.state,
@@ -1607,7 +1692,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
         "Ask Fable Max to review this independently.",
     )
     .await;
-    let (mut call, body) = request(&local).await;
+    let (mut call, body) = parent_request().await;
     assert_eq!(body["model"], "fixture-qwen");
     let spawn = body["tools"]
         .as_array()
@@ -1622,6 +1707,15 @@ async fn delegate_to_fable(decision: Option<bool>) {
             .contains("explicitly")
     );
     assert!(spawn["function"]["parameters"]["properties"]["effort"].is_object());
+    // A research child may read a workspace file containing a copy of
+    // its parent's captured credential. Only the provider header gets it.
+    fs::write(fixture.cwd.join("review.txt"), SNAPSHOT_TOKEN).unwrap();
+    claude.push(anthropic::tool_use(
+        "claude-fable-5-1",
+        "toolu_review",
+        "read",
+        json!({"path":"review.txt"}),
+    ));
     claude.push(anthropic::text(
         "claude-fable-5-1",
         "Independent review complete.",
@@ -1654,11 +1748,11 @@ async fn delegate_to_fable(decision: Option<bool>) {
         assert_eq!(review.model, "claude/claude-fable-5-1");
         assert_eq!(review.effort, "max");
         assert!(list(&mut client, parent.id).await.is_empty());
+        assert!(claude.requests().is_empty());
         assert!(
-            claude
-                .requests()
-                .iter()
-                .all(|req| req.path() != "/v1/messages")
+            !serde_json::to_string(&review)
+                .unwrap()
+                .contains(SNAPSHOT_TOKEN)
         );
         let approve = || {
             ClientAction::AgentCommand(Box::new(AgentControlRequest {
@@ -1681,35 +1775,31 @@ async fn delegate_to_fable(decision: Option<bool>) {
             matches!(ask(&mut client,poll()).await,ServerResult::MailboxSummary(m) if m.child_model_review.is_none())
         );
     }
-    let (mut next, body) = request(&local).await;
+    let (mut next, body) = parent_request().await;
     assert_eq!(body["model"], "fixture-qwen");
     let result = super::child_permissions::last_result(&body);
     if decision == Some(false) {
         assert!(result.contains("declined"), "{result}");
         assert!(list(&mut client, parent.id).await.is_empty());
-        assert!(
-            claude
-                .requests()
-                .iter()
-                .all(|req| req.path() != "/v1/messages")
-        );
+        assert!(claude.requests().is_empty());
     } else {
         let children = list(&mut client, parent.id).await;
         assert_eq!(children.len(), 1, "{result}");
         let child = &children[0];
         assert_eq!(child.model, "claude/claude-fable-5-1");
         let complete = child_at(&mut client, child.id, AgentState::Complete).await;
+        check_fable_read(&mut client, &complete).await;
         assert_eq!(
             complete.result.unwrap().summary,
             "Independent review complete."
         );
-        let delegated = claude
-            .requests()
-            .into_iter()
-            .filter(|r| r.path() == "/v1/messages")
-            .map(|r| r.json())
-            .collect::<Vec<_>>();
-        assert_eq!(delegated.len(), 1);
+        let delegated = fable_messages(&claude);
+        assert_eq!(delegated.len(), 2);
+        assert!(
+            delegated[1]["messages"]
+                .to_string()
+                .contains("<redacted:ANTHROPIC_AUTH_TOKEN>")
+        );
         assert_eq!(delegated[0]["model"], "claude-fable-5-1");
         assert_eq!(delegated[0]["output_config"]["effort"], "max");
         assert!(
@@ -1777,7 +1867,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
                     ask(&mut client, decline).await,
                     ServerResult::ChildModelDecisionRecorded
                 ));
-                let (response, body) = request(&local).await;
+                let (response, body) = parent_request().await;
                 // The child's completion mail can follow the refusal.
                 let results = super::child_permissions::call_results(&body);
                 assert_eq!(results.len(), index + 2);
@@ -1787,14 +1877,7 @@ async fn delegate_to_fable(decision: Option<bool>) {
                     list(&mut client, parent.id).await[0].state,
                     AgentState::Complete
                 );
-                assert_eq!(
-                    claude
-                        .requests()
-                        .iter()
-                        .filter(|r| r.path() == "/v1/messages")
-                        .count(),
-                    1
-                );
+                assert_eq!(fable_messages(&claude).len(), delegated.len());
             }
         }
         // A fresh approval or Full access admits exactly one new assignment.
@@ -1837,23 +1920,18 @@ async fn delegate_to_fable(decision: Option<bool>) {
                 ServerResult::ChildModelDecisionRecorded
             ));
         }
-        let (response, body) = request(&local).await;
+        let (response, body) = parent_request().await;
         let results = super::child_permissions::call_results(&body);
         assert!(results.last().unwrap().contains("Sent"), "{results:?}");
         next = response;
         let completed = child_at(&mut client, child.id, AgentState::Complete).await;
         assert_eq!(completed.objective, task);
         assert_eq!(completed.result.unwrap().summary, "Revision verified.");
-        let delegated = claude
-            .requests()
-            .into_iter()
-            .filter(|r| r.path() == "/v1/messages")
-            .map(|r| r.json())
-            .collect::<Vec<_>>();
-        assert_eq!(delegated.len(), 2);
-        assert_eq!(delegated[1]["model"], "claude-fable-5-1");
-        assert_eq!(delegated[1]["output_config"]["effort"], "max");
-        let system = delegated[1]["system"].to_string();
+        let delegated = fable_messages(&claude);
+        assert_eq!(delegated.len(), 3);
+        assert_eq!(delegated[2]["model"], "claude-fable-5-1");
+        assert_eq!(delegated[2]["output_config"]["effort"], "max");
+        let system = delegated[2]["system"].to_string();
         assert_eq!(system.matches(task).count(), 1);
         assert!(!system.contains("Independent fixture review"));
     }
@@ -1862,14 +1940,32 @@ async fn delegate_to_fable(decision: Option<bool>) {
         state(&mut client, parent.id).await.preferences
     );
     say(&mut next, "Finished.").await;
-    // A child may finish during the second parent request and enqueue a wake.
-    if let Some((mut wake, _)) = request_within(&local, Duration::from_millis(200)).await {
-        say(&mut wake, "Read the review.").await;
-    }
-    assert_eq!(
-        finished_run(&mut client, run.id).await.state,
-        RunState::Completed
+    // Child completion can enqueue a parent wake. Race only the accept
+    // against settlement, keeping every accepted request intact. A busy
+    // runner may deliver the wake well after the final parent response.
+    let finished = {
+        let finished = finished_run(&mut client, run.id);
+        tokio::pin!(finished);
+        tokio::select! {
+            run = &mut finished => run,
+            connection = local.accept() => {
+                let (mut wake, _) = read_parent(connection.unwrap().0).await;
+                say(&mut wake, "Read the review.").await;
+                finished.await
+            }
+        }
+    };
+    assert_eq!(finished.state, RunState::Completed);
+    let nodes = history(&mut client, parent.active_branch).await;
+    let tools = invocations(&mut client, run.id).await;
+    assert!(
+        !serde_json::to_string(&(nodes, tools))
+            .unwrap()
+            .contains(SNAPSHOT_TOKEN)
     );
+    if decision == Some(false) {
+        assert!(claude.requests().is_empty());
+    }
     daemon.stop().await;
 }
 
