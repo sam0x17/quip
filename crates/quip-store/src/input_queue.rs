@@ -33,6 +33,13 @@ pub enum InputBoundary {
 }
 
 impl Store {
+    /// Whether a tool boundary on this branch could deliver new user input.
+    /// A follow-up waits for the end of the turn. Leave both kinds queued
+    /// for the executor, including any attachments and their original order.
+    pub fn has_queued_steering(&self, branch: BranchId) -> Result<bool> {
+        has_queued_steering(&self.connection, branch)
+    }
+
     /// Return a pending message for editing when a saved root chat
     /// reopens on a blocked goal. Merely looking must never dequeue it.
     pub fn queued_draft(
@@ -310,14 +317,7 @@ pub(super) fn enqueue_goal(
 // Only the settled goal's own stopped turn can yield. Keep ordinary
 // turns, answer runs and already queued steering under their own controls.
 fn held_lease(c: &Connection, goal: &GoalRecord, branch: BranchId) -> Result<Option<RunLease>> {
-    if goal.checkpoint.attempt.is_some()
-        || (enabled(c)?
-            && c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE branch_id = ?1 AND priority = 0)",
-                [branch.to_string()],
-                |row| row.get::<_, bool>(0),
-            )?)
-    {
+    if goal.checkpoint.attempt.is_some() || has_queued_steering(c, branch)? {
         return Err(StoreError::Conflict(
             "The turn or its queue changed. Review the chat and send your message again.".into(),
         ));
@@ -803,6 +803,15 @@ fn enabled(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::INPUT_QUEUE_SCHEMA_VERSION)
 }
 
+fn has_queued_steering(c: &Connection, branch: BranchId) -> Result<bool> {
+    Ok(enabled(c)?
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE branch_id = ?1 AND priority = 0)",
+            [branch.to_string()],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
 pub(super) fn has_queued_inputs(c: &Connection, branch: BranchId) -> Result<bool> {
     if !enabled(c)? {
         return Ok(false);
@@ -1230,6 +1239,25 @@ mod tests {
             ));
         }
         assert_eq!(chat.queue_changes(), before + 1);
+        assert_eq!(chat.queued(), ["later"]);
+    }
+
+    #[test]
+    fn only_steering_on_the_running_branch_can_wake_a_command() {
+        let mut chat = Running::new();
+        let branch = chat.branch_id;
+        chat.queue(QueuedInputKind::FollowUp, "later");
+        assert!(!chat.store.has_queued_steering(branch).unwrap());
+        chat.queue(QueuedInputKind::Steering, "now");
+        let before = chat.queue_changes();
+        assert!(!chat.store.has_queued_steering(BranchId::new()).unwrap());
+        assert!(chat.store.has_queued_steering(branch).unwrap());
+        assert_eq!(chat.queue_changes(), before);
+        assert!(matches!(
+            chat.advance(InputBoundary::Request, all(u64::MAX)),
+            InputAdvance::Appended
+        ));
+        assert!(!chat.store.has_queued_steering(branch).unwrap());
         assert_eq!(chat.queued(), ["later"]);
     }
 

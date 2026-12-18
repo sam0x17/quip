@@ -350,7 +350,7 @@ fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "bash",
-            "Run a command in this chat's environment and working directory. Keep the command in the foreground inside the shell. For background work use background=true instead of nohup, disown or a trailing &: Quip stops remaining group members when the shell exits. A detached job reports its exit to this chat. If unavailable the call waits. Omit timeout for long jobs unless a deadline is required (seconds). Output is bounded, with full captured output available by blob reference.",
+            "Run a command in this chat's environment and working directory. Keep the command in the foreground inside the shell. For long work or a delayed status check, prefer background=true. Keep final goal checks in the foreground. Avoid nohup, disown and trailing &: Quip stops remaining group members when the shell exits. In saved chats a user message can also move a running command to the background. A detached job reports its exit automatically. Respond to new input and end your turn if waiting is all that remains. Do not poll, sleep or rerun a detached job. If unavailable the call waits. Omit timeout for long jobs unless a deadline is required (seconds). Output is bounded, with full captured output available by blob reference.",
             json!({"command":{"type":"string"},"timeout":{"type":"number","exclusiveMinimum":0},"background":{"type":"boolean"}}),
             vec!["command"],
         ),

@@ -25,11 +25,11 @@ pub use evaluate::{
     save_folder_choice,
 };
 pub use identity::{FileRef, IdentityCache};
-pub(crate) use scan::extension_file_error;
 pub use scan::{
     EntryState, ProjectEntry, ProjectLaunch, ProjectScan, ResolvedEntry, ScanError, ScanInput,
     discovery_root, project_base, scan_directory,
 };
+pub(crate) use scan::{extension_file_error, global_mcp_unshadowed};
 pub use store::{
     ApprovedEntry, ApprovedManifest, Change, ChatPresence, DecidedBy, Decider, Eviction, Grant,
     MAX_DERIVED_RECORDS, MAX_ENTRY_BYTES, MAX_EXPLICIT_RECORDS, MAX_GRANTS, MAX_STORE_BYTES,

@@ -1788,6 +1788,92 @@ async fn chat_while_held(finish: Option<&str>) {
     daemon.stop().await;
 }
 
+/// A chat can receive another message after the first answer ends the
+/// attempt. The original job is still running and will wake it on exit.
+#[tokio::test]
+async fn steering_wakes_a_goal_between_attempts_while_the_same_job_runs() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let helper = fixture.paths.config.with_file_name("job-helper");
+    write_executable(
+        &helper,
+        r#"#!/bin/sh
+[ "$1" = "__job-spool" ] && exec /bin/cat
+/bin/cat >/dev/null
+read release < gate && echo gate-released
+"#,
+    );
+    let gate = fixture.cwd.join("gate");
+    assert!(
+        std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    let config = ExecutionConfig::qwen(&endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture.session(&mut client).await;
+    let spec = create(session.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+    let (mut call, _) = request(&listener).await;
+    let args = json!({"command": "check", "background": true, "timeout": 30});
+    reply(&mut call, &tool("check", "bash", args)).await;
+    let (mut call, _) = request(&listener).await;
+    say(&mut call, "The check is running.").await;
+    let first = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert!(first.reason.as_deref().unwrap().starts_with("Job"));
+
+    let queue = |kind, text: &str| {
+        ClientAction::Execute(Box::new(CommandRequest::new(Command::QueueGoalInput {
+            session_id: session.id,
+            branch_id: session.active_branch,
+            goal_id: goal,
+            input: QueuedInput {
+                id: NodeId::new(),
+                kind,
+                text: text.into(),
+                expanded: None,
+                attachments: Vec::new(),
+            },
+        })))
+    };
+    let later = "When done, explain the result.";
+    let now = "Should I supply more samples?";
+    command(ask(&mut client, queue(QueuedInputKind::FollowUp, later)).await);
+    assert!(
+        request_within(&listener, Duration::from_millis(200))
+            .await
+            .is_none()
+    );
+    command(ask(&mut client, queue(QueuedInputKind::Steering, now)).await);
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(body.to_string().matches(now).count(), 1);
+    assert!(!body.to_string().contains(later));
+    say(&mut call, "The existing samples are enough.").await;
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(body.to_string().matches(later).count(), 1);
+    say(&mut call, "I'll explain when the check finishes.").await;
+    let waiting = await_status(&mut client, session.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.reason, first.reason);
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 0);
+
+    std::io::Write::write_all(&mut release, b"go\n").unwrap();
+    let (mut call, body) = request(&listener).await;
+    assert!(body.to_string().contains("gate-released"));
+    assert_eq!(body.to_string().matches(now).count(), 1);
+    assert_eq!(body.to_string().matches(later).count(), 1);
+    say(&mut call, &completion("The check passed.", &[])).await;
+    await_status(&mut client, session.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
 /// Give shell calls explicit success receipts without executing model commands.
 /// The ordinary turn fixture's helper is the test binary itself.
 async fn start_with_checks(fixture: &Fixture, endpoint: &str) -> (Daemon, Client) {

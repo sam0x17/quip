@@ -26,6 +26,7 @@
 //! applying the saved enabled flag clears it.
 
 mod gent;
+mod registration;
 pub(crate) mod view;
 
 use crate::{
@@ -131,6 +132,7 @@ pub(crate) struct McpServers {
     settings_path: String,
     agents_from_settings: bool,
     gent: gent::Discovery,
+    registration: Option<tokio::sync::mpsc::Sender<SessionId>>,
     chats: Chats,
     /// Notified when a turn adds a chat, so the daemon starts its reap tick.
     added: Arc<Notify>,
@@ -664,6 +666,7 @@ impl McpServers {
             settings_path,
             agents_from_settings,
             gent: gent::Discovery::default(),
+            registration: None,
             chats: Chats::default(),
             added,
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),

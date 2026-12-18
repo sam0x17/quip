@@ -757,6 +757,11 @@ impl Supervisor {
             || self.external.has_expiring()
     }
 
+    pub(crate) fn start_chat_discovery(&mut self) {
+        self.mcp
+            .start_registration(self.journal.clone(), self.quip_paths.clone());
+    }
+
     /// Notified when a turn adds a chat to the MCP or extension table, from
     /// its own task, so the daemon evaluates [`Supervisor::has_tool_sessions`]
     /// again.
@@ -1668,6 +1673,9 @@ impl Supervisor {
             external,
             secrets,
         } = prepared;
+        if root_session && ephemeral.is_none() {
+            self.mcp.discover_chat(run.session_id);
+        }
         let directory = tool_context.cwd.clone();
         // An answer run reads and sends mail only, so it writes nothing to a
         // shared checkout.
@@ -1681,8 +1689,7 @@ impl Supervisor {
         // a background job. An answer run's single turn does not run one.
         if ephemeral.is_none() && answer.is_none() {
             tool_context.jobs = Some(self.jobs.host(
-                run.session_id,
-                run.id,
+                run,
                 secrets.clone(),
                 jobs::JobPlace {
                     directory: directory.clone(),

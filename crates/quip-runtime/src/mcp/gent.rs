@@ -1,5 +1,11 @@
 //! The daemon looks for an installed Gent when it reads the servers.
-//! No shell lookup, executable probe, or change to the settings file.
+//! Listing servers makes no executable probe or change to the settings file.
+//! A separate task checks native chat discovery on the trusted node.
+mod registration;
+pub(crate) use registration::Registration;
+
+#[cfg(test)]
+mod tests;
 use super::{McpConnectionScope, McpServerSettings, ServerSettings};
 use crate::settings::McpSettings;
 use std::{
@@ -14,14 +20,15 @@ use std::{
 
 /// Only the daemon supplies locations. A chat or project can supply
 /// neither an executable nor the Gent node the connection talks to.
-#[derive(Clone, Default)]
-pub(super) struct Discovery {
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Discovery {
     node: PathBuf,
     bins: Arc<[PathBuf]>,
+    home: Option<PathBuf>,
 }
 
 impl Discovery {
-    pub(super) fn installed() -> Self {
+    pub(crate) fn installed() -> Self {
         // An installed server can contact a live node even from a daemon
         // with a temporary state directory. Offline tests inject their own
         // server locations and must never discover the host's installation.
@@ -36,7 +43,7 @@ impl Discovery {
         };
         let node = env::var_os("GENT_HOME").map_or_else(|| home.join(".gent"), PathBuf::from);
         let cargo = env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
-        Self::from_paths(
+        let mut discovery = Self::from_paths(
             node,
             &env::var_os("PATH").unwrap_or_default(),
             vec![
@@ -47,12 +54,14 @@ impl Discovery {
                 "/usr/local/bin".into(),
                 "/usr/bin".into(),
             ],
-        )
+        );
+        discovery.home = Some(home);
+        discovery
     }
 
     /// PATH only orders known installation directories. A service may
     /// have a minimal PATH that omits Cargo entirely.
-    pub(super) fn from_paths(node: PathBuf, path: &OsStr, mut bins: Vec<PathBuf>) -> Self {
+    pub(crate) fn from_paths(node: PathBuf, path: &OsStr, mut bins: Vec<PathBuf>) -> Self {
         bins.retain(|dir| dir.is_absolute());
         bins.sort_by_key(|dir| {
             env::split_paths(path)
@@ -62,6 +71,7 @@ impl Discovery {
         Self {
             node,
             bins: bins.into(),
+            home: None,
         }
     }
 

@@ -10,6 +10,12 @@ journal format or the library APIs.
 
 ### Added
 
+- Send a message while a long shell command is running. In a saved chat,
+  Quip can answer while the same command runs in the background. Its
+  output and exit status return to the chat automatically.
+- With native chat discovery enabled on the Gent node, saved Quip chats
+  with full access appear in the Gent directory automatically. Anonymous
+  chats, empty chats and delegated agents stay out of discovery.
 - Models can start tracked background jobs directly. Quip delivers the
   result to the chat when the job ends. A rejected file write or a verified
   shell startup failure returns control to the model.

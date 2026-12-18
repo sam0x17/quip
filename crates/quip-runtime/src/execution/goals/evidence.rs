@@ -832,6 +832,7 @@ pub(super) fn instructions() -> &'static str {
         "\"checks\":{\"last\":1}}},\"limitations\":[]}\n```\n",
         "Use the current revision shown above and include every criterion. ",
         "After all edits and formatting, run the relevant checks in this attempt, one direct bash call per check. Avoid output filters that can hide failure. ",
+        "Run final checks in the foreground. A detached job is not a completed check. After it ends, obtain fresh verification in this attempt without repeating side effects. ",
         "Use last for the final 1 to 32 bash calls in this attempt. All must have succeeded. For two checks, use \"checks\":{\"last\":2}. ",
         "Alternatively, list each entire command exactly, including any prefix. Use \"checks\":[] only if no files changed and no executable check applies. ",
         "Keep working when the evidence does not satisfy a criterion."

@@ -425,7 +425,7 @@ impl SettingsStore {
     }
 
     /// The configuration directory as the store was opened with it.
-    pub(super) fn requested(&self) -> &Path {
+    pub(crate) fn requested(&self) -> &Path {
         &self.inner.requested
     }
 }

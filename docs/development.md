@@ -3243,8 +3243,8 @@ until it restarts, also after the settings stop naming one.
 Quip automatically offers Gent to chats with full MCP access when the daemon
 finds a trusted installation and a private Gent node. Each chat, including a
 child agent with full permissions, gets its own `gent --home <node> mcp serve
---host quip` connection. Private chats skip the `gent` server. Discovery
-starts no process and writes no settings. The daemon checks its own
+--host quip` connection. Private chats skip the `gent` server. Listing
+servers starts no process and writes no settings. The daemon checks its own
 `GENT_HOME` (default `~/.gent`) and looks for the executable in
 `$CARGO_HOME/bin` (default `~/.cargo/bin`), `~/.local/bin`, `~/bin`,
 `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`. Its PATH orders
@@ -3258,6 +3258,23 @@ or set `auto_gent = false` in `[mcp]`. The daemon checks this on next use.
 `[mcp.servers.gent]` always wins, including one with `enabled` omitted or
 false. In that case `/settings`, `/mcp` and the CLI change the server’s
 `enabled` flag and leave `auto_gent` alone.
+
+When the Gent node has native chat discovery enabled, the daemon registers
+saved root chats through the trusted, chat-scoped Gent server. Check this
+with `gent node discovery status` and look for the chats in `gent chats`.
+Discovery works without a model turn. It checks existing chats at startup,
+picks up new conversations as they run and retries missed registrations
+about once a minute. Gent uses the title at first registration or assigns
+a fallback label to an unnamed chat. Renaming the chat in Quip leaves the
+directory label alone. Use Gent to change that label.
+It requires full access and both Gent identity and registration tools.
+It skips empty, anonymous, archived and delegated chats, projects with
+a Gent override, linked project manifests and servers that differ from the
+native binding.
+
+Turning discovery off stops new registrations. Existing entries remain
+in Gent. To enable incoming delivery while a chat is closed, Gent also
+requires its Quip host integration to be installed.
 
 Set up a named server in the global settings file. Stdio uses an absolute
 executable path and working directory and passes arguments directly.
@@ -8111,13 +8128,18 @@ command in the foreground inside its shell. Quip stops remaining group members
 when the shell exits, even if they used `nohup`. Long jobs can omit the timeout.
 Use `/ps` to see the chat's jobs and `/stop` to stop them.
 
-An ordinary `bash` call that has run for 10 seconds moves to the background when mail
-that needs a reply waits for its chat: a question, a redirect, or anything the
-user sent. Updates and status mail wait for the call to end. The call then
-settles with a known, provisional result: `"status": "detached"` with the job
-ID, the PID, the output so far and a note that the exit will be delivered. The
-turn goes on and reads the mail in its next model request. The command keeps
-any explicit timeout across detachment and daemon restarts. When the
+When you press Enter during a long model shell command, Quip can move the
+same process to the background and answer you. Short commands have one
+second to finish inline. Steering already queued at that point or arriving
+later prompts a handoff, as does mail requiring a reply. The chat reads
+the messages in order at the next tool group boundary. Follow-ups, agent
+updates and status mail alone leave the command in the foreground.
+
+A handoff returns `"status": "detached"` with the job ID, PID and output
+so far. Keep the original command running. Answer any new messages and
+end the turn if the only remaining work depends on the result. There is
+no need for a polling loop. Any explicit timeout stays in force through
+detachment and daemon restarts. When the
 command ends, Quip sends its chat a status message about itself, such as
 ``Your background command `cargo build` (job ...) failed with exit code
 101.`` The chat's credential filter runs before Quip quotes the provisional
@@ -8128,7 +8150,8 @@ message wakes the chat like any other mail. While a job runs,
 an agent whose turn ends waits, with the reason `background command running`,
 instead of completing, or `awaiting answer` while a question it asked is
 open; a root chat's turn completes; and a goal waits for the
-job's exit before its next attempt. A chat may run 4 jobs at once, and a root
+job's exit or further steering. Run final goal checks directly in the
+foreground so the attempt has a completed verification result. A chat may run 4 jobs at once, and a root
 chat with all its agents 16; a call over a limit stays in the foreground.
 Answering turns, ephemeral chats and your own `!` commands never move to the
 background. Quip does not stop a model's response or a started call to deliver

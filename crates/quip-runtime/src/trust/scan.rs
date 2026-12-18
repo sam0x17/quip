@@ -317,6 +317,66 @@ pub fn project_base(root: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Check for a project definition before background registration. Use only
+/// the two bounded manifests. A dormant chat must not resolve executables,
+/// read extensions or load its captured environment just to do this check.
+pub(crate) fn global_mcp_unshadowed(cwd: &Path, config: &Path, name: &str) -> bool {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use rustix::io::Errno;
+
+    // A background scan must not open the working directory on macOS
+    // or follow a project link into unrelated folders.
+    if !cwd.is_absolute() || !fs::symlink_metadata(cwd).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    for folder in [".quip", compat::PROJECT_DIR] {
+        let dir = cwd.join(folder);
+        match fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() => {}
+            _ => return false,
+        }
+        if folder == ".quip" && same_file(&dir, config) {
+            continue;
+        }
+        let Ok(parent) = open(&dir, flags | OFlags::DIRECTORY, Mode::empty()) else {
+            return false;
+        };
+        let file = match openat(
+            &parent,
+            "mcp.json",
+            flags | OFlags::NONBLOCK | OFlags::NOCTTY,
+            Mode::empty(),
+        ) {
+            Ok(file) => fs::File::from(file),
+            Err(Errno::NOENT) => continue,
+            Err(_) => return false,
+        };
+        let Ok(parsed) = read_regular(file, mcp_config::MAX_FILE_BYTES)
+            .and_then(|bytes| mcp_config::parse(&bytes))
+        else {
+            return false;
+        };
+        if parsed.servers.iter().any(|server| server.name == name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mcp_files(quip: bool) -> impl Iterator<Item = ProjectFile> {
+    quip.then(|| ProjectFile::quip(QUIP_MCP))
+        .into_iter()
+        .chain([ProjectFile::compat(COMPAT_MCP)])
+}
+
+fn read_mcp(path: &Path) -> Result<Option<mcp_config::Parsed>, String> {
+    read_bounded(path, mcp_config::MAX_FILE_BYTES)?
+        .map(|bytes| mcp_config::parse(&bytes))
+        .transpose()
+}
+
 /// Scans the folder `input.cwd` for project MCP servers and extensions.
 /// Files that are
 /// missing, unreadable or malformed give diagnostics or invalid entries,
@@ -428,17 +488,9 @@ impl Scanner<'_> {
     /// `mcp.json`. A `.quip` server hides a legacy server of the same name.
     fn mcp(&mut self, quip: bool) {
         let mut names = BTreeSet::new();
-        for (file, quip_file) in [
-            (ProjectFile::quip(QUIP_MCP), true),
-            (ProjectFile::compat(COMPAT_MCP), false),
-        ] {
-            if quip_file && !quip {
-                continue;
-            }
+        for file in mcp_files(quip) {
             let source = file.shown.as_str();
-            let parsed = match read_bounded(&self.root.join(&file.path), mcp_config::MAX_FILE_BYTES)
-                .and_then(|bytes| bytes.map(|bytes| mcp_config::parse(&bytes)).transpose())
-            {
+            let parsed = match read_mcp(&self.root.join(&file.path)) {
                 Ok(Some(parsed)) => parsed,
                 Ok(None) => continue,
                 Err(message) => {
@@ -873,6 +925,10 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
         }
         Err(error) => return Err(format!("cannot be read: {}", error.kind())),
     };
+    read_regular(file, max).map(Some)
+}
+
+fn read_regular(file: fs::File, max: u64) -> Result<Vec<u8>, String> {
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot be read: {}", error.kind()))?;
@@ -890,7 +946,7 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// The directories of a `PATH` value that a bare command is searched in,

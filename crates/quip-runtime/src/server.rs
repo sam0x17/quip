@@ -583,6 +583,10 @@ async fn serve_inner(
             ino: meta.ino(),
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
+        // Gent resolves a chat title through this socket during registration.
+        if let Some(supervisor) = &mut supervisor {
+            supervisor.start_chat_discovery();
+        }
         let ephemeral_chats = supervisor.as_ref()
             .map(|supervisor| supervisor.ephemeral_chats.clone()).unwrap_or_default();
         let mut clients = JoinSet::new();
@@ -2206,14 +2210,22 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     quip_store::MailView::STOPPED
                 };
                 let job = crate::perf_trace::daemon::Job::begin();
-                let destination = match &request.action {
-                    ClientAction::Execute(request) => match request.command {
+                // A goal waiting for a background job has no executor to
+                // notice steering. Signal from the journal after commit even
+                // if the terminal disconnects before receiving its receipt.
+                let (destination, wake) = match &request.action {
+                    ClientAction::Execute(request) => match &request.command {
                         Command::CreateSession { id, .. } | Command::ForkSession { id, .. } => {
-                            Some(id)
+                            (Some(*id), None)
                         }
-                        _ => None,
+                        Command::QueueGoalInput { input, .. }
+                            if input.kind == QueuedInputKind::Steering =>
+                        {
+                            (None, mail_views.as_ref().map(|views| views.signal_handle()))
+                        }
+                        _ => (None, None),
                     },
-                    _ => None,
+                    _ => (None, None),
                 };
                 let submitted = ephemeral_chats
                     .enqueue(destination, || {
@@ -2222,6 +2234,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                             let result = crate::perf_trace::daemon::Job::run(job, || {
                                 dispatch(store, &blobs, view, request.action).map_err(store_error)
                             });
+                            if result.is_ok()
+                                && let Some(signal) = wake
+                            {
+                                signal.notify_one();
+                            }
                             let _ = reply.send(result);
                         }))
                     })

@@ -322,6 +322,18 @@ impl Store {
         session(&self.connection, id)
     }
 
+    /// Check whether a saved chat has any messages without loading previews
+    /// or walking the remainder of a long history.
+    pub fn has_saved_message(&self, id: SessionId) -> Result<bool> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM nodes WHERE session_id = ?1
+                 AND json_extract(record, '$.payload.type') = 'message')",
+            )?
+            .query_row([id.to_string()], |row| row.get(0))?)
+    }
+
     /// Summarize a session without walking each branch or reloading any blobs.
     pub fn session_card(&self, id: SessionId) -> Result<SessionCard> {
         let snapshot = self.connection.unchecked_transaction()?;

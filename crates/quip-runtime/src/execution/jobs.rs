@@ -1,8 +1,8 @@
 //! Detached shell jobs. A `bash` call that has run for a while hands its
-//! running command to the [`JobMonitor`] once mail that needs a reply waits
-//! for its chat, and settles with a provisional result, so the turn can read
-//! that mail. The monitor reports the command's end to the chat as status
-//! mail, which wakes it like any other.
+//! running command to the [`JobMonitor`] when the user steers the turn or
+//! mail needs a reply. A provisional result lets the turn read the input.
+//! The monitor reports the command's end to the chat as status mail,
+//! which wakes it like any other.
 //!
 //! A detached command's output goes to a spool file through a spooler
 //! process, so a daemon restart, which every update makes, neither closes
@@ -38,10 +38,9 @@ use tokio::{sync::Notify, task::JoinHandle};
 /// constants, not settings; tests override them here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JobConfig {
-    /// How long a `bash` call runs before mail that needs a reply detaches it.
+    /// Let short commands finish inline before checking for steering or mail.
     pub detach_after: Duration,
-    /// How often a long call looks for such mail, and a job that a restart
-    /// re-attached checks whether it still runs.
+    /// How often to retry a failed journal read or check a recovered job.
     pub poll: Duration,
     pub limits: JobLimits,
 }
@@ -49,7 +48,7 @@ pub struct JobConfig {
 impl Default for JobConfig {
     fn default() -> Self {
         Self {
-            detach_after: Duration::from_secs(10),
+            detach_after: Duration::from_secs(1),
             poll: Duration::from_millis(500),
             limits: JobLimits::default(),
         }
@@ -143,15 +142,15 @@ impl JobMonitor {
     /// The job host of one run's tool calls, which run in `place`.
     pub(super) fn host(
         self: &Arc<Self>,
-        session: SessionId,
-        run: RunId,
+        run: &Run,
         secrets: Arc<SecretRedactor>,
         place: JobPlace,
     ) -> Arc<dyn JobHost> {
         Arc::new(RunJobs {
             monitor: self.clone(),
-            session,
-            run,
+            session: run.session_id,
+            branch: run.branch_id,
+            run: run.id,
             secrets,
             place,
         })
@@ -791,10 +790,11 @@ fn runtime_error(error: quip_store::StoreError) -> RuntimeError {
 }
 
 /// A work turn can request a background job directly. An ordinary long
-/// command also detaches when mail needs a reply.
+/// command also detaches for steering or mail that needs a reply.
 struct RunJobs {
     monitor: Arc<JobMonitor>,
     session: SessionId,
+    branch: BranchId,
     run: RunId,
     secrets: Arc<SecretRedactor>,
     place: JobPlace,
@@ -826,18 +826,37 @@ impl JobHost for RunJobs {
 
     fn wanted(&self) -> JobFuture<'_, ()> {
         Box::pin(async move {
-            loop {
-                let session = self.session;
-                let pending = self
-                    .monitor
-                    .journal
-                    .call(move |store| store.reply_needed_mail(session))
+            let session = self.session;
+            let branch = self.branch;
+            let journal = &self.monitor.journal;
+            // Subscribe first so a commit during the initial read cannot be
+            // missed. A wake only prompts another read. The executor takes
+            // the actual messages once the tool group has settled.
+            let mut commits = journal.watch_commits(session);
+            while !self.monitor.stopping.load(Ordering::SeqCst) {
+                let pending = journal
+                    .call(move |store| {
+                        Ok(store.has_queued_steering(branch)?
+                            || store.reply_needed_mail(session)?)
+                    })
                     .await;
-                if matches!(pending, Ok(true)) && !self.monitor.stopping.load(Ordering::SeqCst) {
-                    return;
+                match pending {
+                    Ok(true) => {
+                        if !self.monitor.stopping.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        break;
+                    }
+                    Ok(false) => {
+                        if commits.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(self.monitor.config.poll).await,
                 }
-                tokio::time::sleep(self.monitor.config.poll).await;
             }
+            // A closed journal or stopping daemon cannot take ownership.
+            std::future::pending().await
         })
     }
 

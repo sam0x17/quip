@@ -650,9 +650,14 @@ impl Supervisor {
                     return Ok((true, false));
                 }
                 let mut goal = read_goal(&blobs, &record)?;
-                let mail_ready = store.agent_wake_pending(session)?;
                 let children = store.goal_child_states(record.id)?;
                 let running = store.running_jobs(Some(session))?;
+                // Between attempts a job can still be running when the next
+                // message arrives. Recheck the active branch in case another
+                // terminal took the message back. Leave delivery to the turn.
+                let input_ready = store.agent_wake_pending(session)?
+                    || (!running.is_empty()
+                        && store.has_queued_steering(store.get_session(session)?.active_branch)?);
                 let waiting = goal
                     .work()
                     .values()
@@ -660,17 +665,17 @@ impl Supervisor {
                         WorkAvailability::Waiting {
                             reason: WaitReason::Child { session },
                         } => {
-                            mail_ready
+                            input_ready
                                 || children
                                     .iter()
                                     .any(|&(id, state)| id == session && state.is_terminal())
                         }
                         WorkAvailability::Waiting {
                             reason: WaitReason::AgentAnswer { .. } | WaitReason::UserAnswer { .. },
-                        } => mail_ready,
+                        } => input_ready,
                         WorkAvailability::Waiting {
                             reason: WaitReason::Job { job },
-                        } => mail_ready || !running.iter().any(|record| record.id == job),
+                        } => input_ready || !running.iter().any(|record| record.id == job),
                         _ => false,
                     })
                     .map(|item| (item.id, item.progress.clone()));

@@ -338,6 +338,14 @@ const CANDIDATES: &str = concat!(
              WHERE g.slot = 'active' AND g.status = 'waiting'
                AND a.state IN ('complete','failed','cancelled')
          UNION
+         SELECT j.session_id FROM tool_jobs j
+             WHERE j.state = 'running' AND j.session_id > ?1
+               AND EXISTS(SELECT 1 FROM goal_heads g JOIN sessions s ON s.id = g.session_id
+                          JOIN queued_inputs q ON q.branch_id = s.active_branch
+                          WHERE g.session_id = j.session_id AND g.slot = 'active'
+                            AND g.status = 'waiting' AND g.attempt_run_id IS NULL
+                            AND q.priority = 0)
+         UNION
          SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
              WHERE a.settled = 0 AND r.state = 'interrupted'
          UNION
