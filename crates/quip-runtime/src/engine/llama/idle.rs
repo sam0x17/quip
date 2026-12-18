@@ -51,8 +51,7 @@ struct ActivityState {
     fixed: usize,
     /// A dispatch is waiting for the GPU. Ordinary leases queue behind it.
     waiting: bool,
-    /// When the last lease ended, a GPU wait began, or the router last showed
-    /// work outside Quip's leases.
+    /// When the last lease ended or a GPU wait began.
     last_activity: Instant,
     unloading: bool,
     /// A capped worker failed validation. Block admission until the
@@ -151,13 +150,17 @@ impl Activity {
     pub(super) async fn release(&self, router: &Router) -> Result<Release, LlamaError> {
         let _reading = self.reading.lock().await;
         self.settled().await;
-        self.release_worker(router).await
+        self.release_worker(router, None).await
     }
 
     /// Both a switch and an idle unload exclude a new dispatch until
     /// this returns. Invalidate the old worker before lifting that fence.
-    async fn release_worker(&self, router: &Router) -> Result<Release, LlamaError> {
-        let outcome = router.release().await?;
+    async fn release_worker(
+        &self,
+        router: &Router,
+        expected: Option<Observation>,
+    ) -> Result<Release, LlamaError> {
+        let outcome = router.release(expected).await?;
         if outcome == Release::Unloaded {
             if let Some(gate) = self.gate.get().and_then(Weak::upgrade) {
                 gate.slots.unloaded();
@@ -181,12 +184,6 @@ impl Activity {
     #[cfg(test)]
     pub fn leases(&self) -> usize {
         self.state.borrow().leases
-    }
-
-    /// Router work outside Quip's leases restarts the idle period.
-    fn touch(&self) {
-        self.state
-            .send_modify(|state| state.last_activity = Instant::now());
     }
 
     fn begin_unload(
@@ -239,7 +236,7 @@ async fn retire_worker(gate: Weak<LlamaGate>, mut changes: watch::Receiver<Activ
             {
                 drop(reading);
                 if matches!(
-                    activity.release_worker(&gate.loader.router).await,
+                    activity.release_worker(&gate.loader.router, None).await,
                     Ok(Release::Unloaded)
                 ) {
                     return;
@@ -325,61 +322,44 @@ pub(super) enum Release {
 /// What the router reported at one check, for telling its own activity apart
 /// from Quip's.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Observation {
-    /// A worker was loaded, loading or sleeping.
-    running: bool,
-    /// The loaded worker's work totals, when `/metrics` reported them.
+struct Observation {
+    state: ModelState,
+    /// A server with only request gauges can still report an idle worker.
     work: Option<WorkCounters>,
 }
 
-impl Observation {
-    /// Whether the router did work between two checks with no Quip lease in
-    /// between: a worker appeared, which only a load Quip did not request can
-    /// start, or the worker's work totals changed. Unknown readings, such as
-    /// an unreadable `/metrics`, show nothing.
-    pub fn shows_activity_since(&self, before: &Self) -> bool {
-        (!before.running && self.running)
-            || matches!((before.work, self.work), (Some(before), Some(after)) if before != after)
-    }
-}
-
 impl Router {
-    /// The model's state and the loaded worker's token totals, or `None`
-    /// when the router cannot be read.
-    pub async fn observe(&self) -> Option<Observation> {
-        let state = self.state().await.ok()?;
-        let work = if state == ModelState::Loaded && self.verify().is_ok() {
-            self.control
-                .metrics(&self.model_id)
-                .await
-                .ok()
-                .and_then(|metrics| metrics.work)
+    /// Keep a busy worker or a failed read distinct from an idle worker
+    /// without cumulative counters.
+    async fn observe(&self) -> Result<Option<Observation>, LlamaError> {
+        let state = self.state().await?;
+        let work = if state == ModelState::Loaded {
+            self.verify()?;
+            let metrics = self.control.metrics(&self.model_id).await?;
+            if metrics.processing != 0 || metrics.deferred != 0 {
+                return Ok(None);
+            }
+            metrics.work
         } else {
             None
         };
-        Some(Observation {
-            running: matches!(
-                state,
-                ModelState::Loaded | ModelState::Loading | ModelState::Sleeping
-            ),
-            work,
-        })
+        Ok(Some(Observation { state, work }))
     }
 
-    /// Unload the model when the router confirms it has no work, then wait
-    /// until the router reports that the child process has exited.
-    pub async fn release(&self) -> Result<Release, LlamaError> {
-        match self.state().await? {
+    /// A switch or retirement only needs the current busy check. An idle
+    /// unload also checks for direct work completed while waiting for
+    /// the GPU reading to finish.
+    async fn release(&self, expected: Option<Observation>) -> Result<Release, LlamaError> {
+        let Some(now) = self.observe().await? else {
+            return Ok(Release::Busy);
+        };
+        match now.state {
             ModelState::Unloaded | ModelState::Failed { .. } => return Ok(Release::Unloaded),
             ModelState::Loading => return Ok(Release::Busy),
-            ModelState::Loaded => {
-                self.verify()?;
-                if self.control.requests(&self.model_id).await? != (0, 0) {
-                    return Ok(Release::Busy);
-                }
-            }
-            // A sleeping child holds no requests; any request wakes it first.
-            ModelState::Sleeping => {}
+            ModelState::Loaded | ModelState::Sleeping => {}
+        }
+        if expected.is_some_and(|before| before != now) {
+            return Ok(Release::Busy);
         }
         self.verify()?;
         self.control.unload(&self.model_id).await?;
@@ -430,7 +410,10 @@ pub(super) async fn run(
             .as_ref()
             .is_none_or(|(since, _)| *since != state.last_activity)
         {
-            baseline = Some((state.last_activity, router.observe().await));
+            baseline = Some((state.last_activity, router.observe().await.ok().flatten()));
+            // A slow read can include work completed during the read.
+            // Only the time after the sample counts as observed idle.
+            last_check = Instant::now();
             // A lease may have started while the router was read.
             continue;
         }
@@ -444,20 +427,21 @@ pub(super) async fn run(
                 continue;
             }
         }
-        let checked = Instant::now();
-        if let (Some((_, Some(before))), Some(now)) = (&baseline, router.observe().await)
-            && now.shows_activity_since(before)
-        {
-            // The baseline follows the new idle period.
-            activity.touch();
-            last_check = checked;
+        // Missing readings, a new worker or changes in reported work
+        // require a fresh observation period.
+        let (Some((_, Some(before))), Ok(Some(now))) = (baseline, router.observe().await) else {
+            baseline = None;
+            continue;
+        };
+        if before != now {
+            baseline = None;
             continue;
         }
         // A GPU wait's reading may be in progress; it ends within seconds
         // unless it loads the model, which then holds it.
         let reading = activity.reading.lock().await;
         let Ok(held) = transition.clone().try_read_owned() else {
-            last_check = checked;
+            last_check = Instant::now();
             continue;
         };
         let unloading = activity.begin_unload(idle, held);
@@ -466,7 +450,7 @@ pub(super) async fn run(
         // next GPU wait starts a new check.
         if let Some(_unloading) = unloading {
             // A failed check leaves the model as it is. The next period retries.
-            let _ = activity.release_worker(&router).await;
+            let _ = activity.release_worker(&router, Some(now)).await;
             last_check = Instant::now();
             baseline = None;
         }

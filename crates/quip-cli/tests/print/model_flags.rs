@@ -543,6 +543,137 @@ fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {
     }
 }
 
+/// Interactive resume validates model flags before offering directory recovery.
+/// Print mode handles the same faults in the opposite order.
+#[test]
+fn terminal_resume_reports_bad_model_flags_before_a_missing_directory() {
+    for selector in ["resume", "--session"] {
+        for (flags, expected) in [
+            (
+                ["--model", "nosuch"],
+                "Error: Model \"nosuch\" not found. Use --list-models to see available models.\n",
+            ),
+            (
+                ["--provider", "oMLX"],
+                "Error: --provider requires --model (for example: --provider oMLX --model <pattern>)\n",
+            ),
+        ] {
+            let mut fixture = Fixture::new();
+            let cwd = state(&fixture);
+            fixture.session.cwd = cwd.join("gone").to_str().unwrap().into();
+            let (controller, terminal) = terminal();
+            let original = rustix::termios::tcgetattr(&terminal).unwrap().local_modes;
+            let mut command = fixture.base_command();
+            command
+                .current_dir(&cwd)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .arg("--offline")
+                .args(flags)
+                .arg(selector)
+                .arg(fixture.session.id.to_string())
+                .stdin(Stdio::from(terminal.try_clone().unwrap()))
+                .stdout(Stdio::from(terminal.try_clone().unwrap()))
+                .stderr(Stdio::piped());
+            let mut child = ChildGuard::spawn(&mut command).unwrap();
+            drop(command);
+            if selector == "--session" {
+                fixture.resolve();
+            }
+            if flags[0] == "--model" {
+                serve_catalog(&fixture.listener);
+            }
+            wait_exit(&mut child);
+            let output = child.wait_with_output().unwrap();
+            let case = format!("{selector} {flags:?}");
+            assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                expected,
+                "{case}"
+            );
+            assert!(drain(&controller).is_empty(), "{case}");
+            assert_eq!(
+                rustix::termios::tcgetattr(&terminal).unwrap().local_modes,
+                original,
+                "{case}"
+            );
+            // No additional connection to bind the chat or start a turn.
+            assert_eq!(
+                fixture.listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_resume_with_a_valid_model_offers_directory_recovery() {
+    use quip_test_support::{
+        fixture_bin::fixture_bin,
+        pty::{Predicate, Spawn, Terminal},
+    };
+
+    let mut fixture = Fixture::new();
+    let cwd = state(&fixture);
+    fixture.session.cwd = cwd.join("gone").to_str().unwrap().into();
+    let mut terminal = Terminal::spawn(
+        Spawn::new(
+            fixture_bin("quip-test-support", "quip-pty-exec"),
+            env!("CARGO_BIN_EXE_quip"),
+        )
+        .cwd(&cwd)
+        .env("HOME", &cwd)
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm-256color")
+        .arg("--state-dir")
+        .arg(&cwd)
+        .arg("--config-dir")
+        .arg(cwd.join("config"))
+        .args(["--offline", "--model", "standard", "resume"])
+        .arg(fixture.session.id.to_string()),
+    )
+    .unwrap();
+    serve_catalog(&fixture.listener);
+    let mut preflight = accept(&fixture.listener);
+    let request = read_any(&mut preflight);
+    assert!(matches!(request.action, ClientAction::GetDisplayProfile));
+    reply(&mut preflight, &request, ServerResult::DisplayProfile(None));
+    let request = read_any(&mut preflight);
+    assert!(
+        matches!(request.action, ClientAction::GetSession { session_id } if session_id == fixture.session.id)
+    );
+    reply(
+        &mut preflight,
+        &request,
+        ServerResult::Session(fixture.session.clone()),
+    );
+    drop(preflight);
+    let mut stream = accept(&fixture.listener);
+    fixture.bind(&mut stream);
+    let limit = Duration::from_secs(10);
+    terminal
+        .wait_for(
+            Predicate::all([
+                Predicate::contains(format!(
+                    "Session cwd does not exist: {}",
+                    fixture.session.cwd
+                )),
+                Predicate::contains("Continue in "),
+                Predicate::contains("Fork into "),
+                Predicate::contains("Cancel"),
+            ]),
+            limit,
+        )
+        .unwrap_or_else(|error| panic!("{error:?}\n{}", terminal.contents()));
+    terminal.write(b"\x1b").unwrap();
+    let finish = terminal.finish(limit).unwrap();
+    assert!(finish.status.is_some_and(|s| s.success()), "{finish:?}");
+    assert!(finish.terminal_restored(), "{finish:?}");
+}
+
 #[test]
 fn a_terminal_launch_with_an_unknown_model_exits_before_the_alternate_screen() {
     let fixture = Fixture::new();

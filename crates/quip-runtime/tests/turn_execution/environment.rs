@@ -586,6 +586,102 @@ async fn a_directory_override_lets_a_goal_blocked_on_its_directory_run_again() {
 }
 
 #[tokio::test]
+async fn a_goal_losing_its_directory_mid_attempt_continues_once_after_reconnect_and_override() {
+    use super::goals::{completion, say, submit};
+
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let chat = chat_in(&fixture, &mut client, &gone).await;
+    let spec = create_goal(chat.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+
+    // Losing the directory while the first request is open only blocks
+    // the next attempt. An ordinary answer leaves the goal unfinished.
+    let (mut call, _) = request(&listener).await;
+    let first = goal_view(&mut client, chat.id, goal).await;
+    let first = first.record.checkpoint.attempt.unwrap().lease;
+    fs::remove_dir(&gone).unwrap();
+    reply(&mut call, &done()).await;
+    assert_eq!(
+        finished_run(&mut client, first.run_id).await.state,
+        RunState::Completed
+    );
+    let blocked = goal_status(&mut client, chat.id, goal, GoalStatusKind::Blocked).await;
+    let reason = blocked.reason.as_deref().unwrap();
+    assert!(reason.contains("DependencyId(2)"), "{reason}");
+    assert!(reason.contains(gone.to_str().unwrap()), "{reason}");
+
+    drop(client);
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let saved = current(&mut client, &chat).await;
+    assert_eq!(saved.active_branch, chat.active_branch);
+    assert_eq!(goal_view(&mut client, saved.id, goal).await, blocked);
+    no_request(&listener).await;
+
+    let repaired = fixture.cwd.join("repaired");
+    fs::create_dir(&repaired).unwrap();
+    fs::write(
+        repaired.join("project.txt"),
+        "only in the repaired directory",
+    )
+    .unwrap();
+    let outcome = change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: saved.id,
+            expected_revision: saved.metadata_revision,
+            cwd: Some(repaired.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!live_run(&outcome));
+
+    // The override alone wakes the same goal. A relative read verifies
+    // the new attempt actually uses the chosen directory.
+    let (mut call, _) = request(&listener).await;
+    let next = goal_view(&mut client, chat.id, goal).await;
+    let next = next.record.checkpoint.attempt.unwrap().lease;
+    assert_ne!(next.run_id, first.run_id);
+    reply(
+        &mut call,
+        &tool("read-project", "read", json!({"path":"project.txt"})),
+    )
+    .await;
+    let (mut call, body) = request(&listener).await;
+    assert!(body["messages"].as_array().unwrap().iter().any(|item| {
+        item["role"] == "tool"
+            && item["content"]
+                .to_string()
+                .contains("only in the repaired directory")
+    }));
+    say(&mut call, &completion("The only file is project.txt.", &[])).await;
+    goal_status(&mut client, chat.id, goal, GoalStatusKind::Complete).await;
+    let ServerResult::Runs(runs) = ask(
+        &mut client,
+        ClientAction::ListRuns {
+            session_id: Some(chat.id),
+            after: None,
+            limit: 3,
+        },
+    )
+    .await
+    else {
+        panic!("expected runs");
+    };
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().any(|run| run.id == first.run_id));
+    assert!(runs.iter().any(|run| run.id == next.run_id));
+    no_request(&listener).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_refresh_during_a_goal_attempt_applies_to_its_automatic_continuation() {
     use super::goals::{completion, say, submit};
 

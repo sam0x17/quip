@@ -1277,10 +1277,12 @@ async fn guarded_background_cleanup_and_bind_failure_preserve_ownership() {
 async fn shell_display_counts_every_output_line_beyond_the_displayed_tail() {
     let mut fixture = Fixture::new();
     fixture.context.limits.max_inline_lines = 3;
+    // Separate pipes may deliver stderr before stdout. Keep the
+    // unterminated line last in the byte stream whose lines we count.
     let result = fixture
         .call(
             "bash",
-            json!({"command": "seq 1 100; printf 'no newline' >&2; exit 4"}),
+            json!({"command": "seq 1 100; printf 'no newline'; exit 4"}),
         )
         .await
         .unwrap();

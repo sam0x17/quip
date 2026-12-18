@@ -104,6 +104,17 @@ fn counting(server: &FakeServer) -> EndpointConfig {
         .unwrap()
 }
 
+/// The fake server returns raw tokenizer bodies. Validate the clock on
+/// each attempt before comparing the prompt across a retry delay.
+fn assert_repeated_count(counts: &mut [Value]) {
+    for count in &mut *counts {
+        quip_test_support::http::check_request_clock(count);
+    }
+    for retry in &counts[1..] {
+        assert_eq!(retry, &counts[0], "the same count was requested");
+    }
+}
+
 /// A stream that reports a context overflow after some text.
 fn overflow_after(text: &str) -> Reply {
     Reply {
@@ -805,9 +816,9 @@ async fn a_transient_token_count_failure_uses_the_same_budget() {
         failures(&fixture),
         [Some((Some(TransientCause::ServerError), Some(1)))]
     );
-    let requests = server.finish().await;
+    let mut requests = server.finish().await;
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0], requests[1], "the count is repeated");
+    assert_repeated_count(&mut requests[..2]);
 }
 
 #[tokio::test]
@@ -846,9 +857,9 @@ async fn token_count_and_generation_failures_share_one_budget() {
             final_transient: true
         }
     );
-    let requests = server.finish().await;
+    let mut requests = server.finish().await;
     assert_eq!(requests.len(), 5);
-    assert_eq!(requests[0], requests[1], "the failed count is repeated");
+    assert_repeated_count(&mut requests[..2]);
     assert_eq!(
         requests[2], requests[4],
         "the failed generation is repeated"
@@ -1503,9 +1514,13 @@ async fn a_model_that_does_not_fit_in_free_memory_is_waited_for_without_compacti
             [Some((Some(TransientCause::Memory), Some(1)))]
         );
         assert_eq!(answers(&fixture, "Loaded once memory was free."), 1);
-        let requests = server.finish().await;
+        let mut requests = server.finish().await;
         assert_eq!(requests.len(), if count { 3 } else { 2 });
-        assert_eq!(requests[0], requests[1], "the same request, no summary");
+        if count {
+            assert_repeated_count(&mut requests[..2]);
+        } else {
+            assert_eq!(requests[0], requests[1], "the same request, no summary");
+        }
     }
 }
 
@@ -1571,12 +1586,9 @@ async fn a_memory_wait_that_outlasts_the_retries_blocks_with_the_engines_sentenc
         quip_types::memory_wait_label(&retry.error),
         "Waiting for memory: the model needs 60.68GB, and 35.73GB is available"
     );
-    let requests = server.finish().await;
+    let mut requests = server.finish().await;
     assert_eq!(requests.len(), 3);
-    assert!(
-        requests.iter().all(|request| *request == requests[0]),
-        "only the count was asked again"
-    );
+    assert_repeated_count(&mut requests);
 }
 
 /// A model that refuses even the smallest summary request blocks the turn
@@ -2041,11 +2053,8 @@ async fn pooled_tokenizer_pressure_retries_alone_without_compaction_or_a_health_
             [Some((Some(TransientCause::Memory), Some(1)))]
         );
         let mut requests = server.finish().await;
-        for count in &mut requests[..2] {
-            quip_test_support::http::check_request_clock(count);
-        }
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0], requests[1]);
+        assert_repeated_count(&mut requests[..2]);
     }
 }
 

@@ -223,6 +223,86 @@ async fn unchanged_token_counters_let_the_idle_period_run_out() {
     assert!(!alive(model));
 }
 
+async fn wait_for_metrics(router: &FakeRouter, ready: impl Fn(&RouterState) -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !router.with(|state| ready(state)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_replacement_sample_cannot_spend_the_new_idle_period() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    drop(infer(&activity, &router).await);
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    router.with(|state| {
+        // Miss the initial reading. Hold the new baseline after the
+        // first deadline until the direct request has completed.
+        state.fail_metric_read = Some(state.metric_reads + 1);
+        state.pause_metric_read = Some((state.metric_reads + 3, paused));
+    });
+    let _controller = control(&activity, &router);
+    wait_for_metrics(&router, |state| state.pause_metric_read.is_none()).await;
+    sleep(IDLE).await;
+    router.request().await;
+    let finished = Instant::now();
+    resume.send(()).unwrap();
+    router.wait_for("unloaded").await;
+    assert!(finished.elapsed() >= IDLE, "counted the slow read as idle");
+    assert_eq!(router.unload_requests(), 1);
+}
+
+#[tokio::test]
+async fn work_while_waiting_for_a_gpu_reading_prevents_idle_release() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    drop(infer(&activity, &router).await);
+    let reading = activity.reading.lock().await;
+    let deadline = router.with(|state| state.metric_reads + 2);
+    let _controller = control(&activity, &router);
+    wait_for_metrics(&router, |state| state.metric_reads >= deadline).await;
+    // The deadline sample has already been taken. The final reading
+    // must compare counters even though both gauges are back to zero.
+    router.request().await;
+    let finished = Instant::now();
+    drop(reading);
+    router.wait_for("unloaded").await;
+    assert!(finished.elapsed() >= IDLE, "missed work after the deadline");
+    assert_eq!(router.unload_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_missing_metric_read_requires_a_fresh_idle_period() {
+    for missed in [1, 2] {
+        let router = FakeRouter::start().await;
+        let activity = Activity::new();
+        drop(infer(&activity, &router).await);
+        let model = router.model_pid().unwrap();
+        let first = router.with(|state| {
+            state.fail_metric_read = Some(state.metric_reads + missed);
+            state.metric_reads + 1
+        });
+        let _controller = control(&activity, &router);
+        wait_for_metrics(&router, |state| state.metric_reads >= first).await;
+        // Both gauges have returned to zero by the deadline. A failed
+        // baseline or expiry check hides this work from a comparison.
+        sleep(IDLE / 2).await;
+        router.request().await;
+        let finished = Instant::now();
+        router.wait_for("unloaded").await;
+        assert!(
+            finished.elapsed() >= IDLE,
+            "premature unload after missed read {missed}"
+        );
+        assert_eq!(router.unload_requests(), 1);
+        assert!(!alive(model));
+    }
+}
+
 #[tokio::test]
 async fn an_unreadable_metrics_page_keeps_the_model_loaded_as_before() {
     let router = FakeRouter::start().await;
@@ -347,14 +427,14 @@ async fn a_sleeping_model_from_an_older_preset_is_unloaded_too() {
     let model = router.model_pid().unwrap();
     router.with(|state| state.status = "sleeping");
     assert_eq!(
-        router.router(true).release().await.unwrap(),
+        router.router(true).release(None).await.unwrap(),
         Release::Unloaded
     );
     assert_eq!(router.status(), "unloaded");
     assert!(!alive(model));
     // Unloaded models need no request to the router.
     assert_eq!(
-        router.router(true).release().await.unwrap(),
+        router.router(true).release(None).await.unwrap(),
         Release::Unloaded
     );
     assert_eq!(router.unload_requests(), 1);
@@ -366,12 +446,12 @@ async fn release_never_sends_the_key_to_an_unverified_listener() {
     let activity = Activity::new();
     drop(infer(&activity, &router).await);
     assert!(matches!(
-        router.router(false).release().await,
+        router.router(false).release(None).await,
         Err(LlamaError::ListenerUnverified)
     ));
     assert_eq!(router.unload_requests(), 0);
     assert_eq!(router.status(), "loaded");
-    router.router(true).release().await.unwrap();
+    router.router(true).release(None).await.unwrap();
 }
 
 #[test]

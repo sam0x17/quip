@@ -283,6 +283,9 @@ pub(super) struct RouterState {
     pub processing: u64,
     pub deferred: u64,
     pub metrics: MetricsScript,
+    pub metric_reads: usize,
+    pub fail_metric_read: Option<usize>,
+    pub pause_metric_read: Option<(usize, tokio::sync::oneshot::Receiver<()>)>,
     pub properties: Value,
     pub slots: Value,
     pub slot_reads: usize,
@@ -354,6 +357,9 @@ impl Default for RouterState {
             processing: 0,
             deferred: 0,
             metrics: MetricsScript::Counters,
+            metric_reads: 0,
+            fail_metric_read: None,
+            pause_metric_read: None,
             properties: Value::Null,
             slots: Value::Null,
             slot_reads: 0,
@@ -683,6 +689,15 @@ impl FakeRouter {
             // Drop the connection without an answer.
             return;
         }
+        if method == "GET"
+            && path.starts_with("/metrics?")
+            && let Some((_, resume)) = self.with(|state| {
+                let next = state.metric_reads + 1;
+                state.pause_metric_read.take_if(|(read, _)| *read == next)
+            })
+        {
+            let _ = resume.await;
+        }
         if method == "POST" && path == "/models/load" {
             let delay = self.with(|state| state.measurement_delay);
             if !delay.is_zero() {
@@ -841,7 +856,13 @@ impl FakeRouter {
                     "llamacpp:requests_processing {}\nllamacpp:requests_deferred {}\n",
                     state.processing, state.deferred
                 );
-                match state.metrics {
+                state.metric_reads += 1;
+                let script = if state.fail_metric_read == Some(state.metric_reads) {
+                    MetricsScript::Unreadable
+                } else {
+                    state.metrics
+                };
+                match script {
                     MetricsScript::Counters => {
                         let counters = [
                             ("prompt_tokens_total", state.prompt_tokens as f64),
