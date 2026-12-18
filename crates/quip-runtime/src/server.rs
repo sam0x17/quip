@@ -2426,6 +2426,7 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         },
         ClientAction::GetChatModels { session_id }
         | ClientAction::CancelScheduledRetry { session_id }
+        | ClientAction::CancelTimer { session_id, .. }
         | ClientAction::CheckProvider { session_id, .. }
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
@@ -2465,6 +2466,7 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::AgentCommand(_)
         | ClientAction::DeliverExternalMail(_)
         | ClientAction::KillJob { .. }
+        | ClientAction::CancelTimer { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
@@ -2711,6 +2713,10 @@ fn dispatch(
             view,
             now_ms(),
         )?),
+        ClientAction::CancelTimer {
+            session_id,
+            invocation,
+        } => ServerResult::TimerCancelled(store.cancel_timer(session_id, invocation)?),
         ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
             store.mailbox_summary(session_id, view, now_ms())?,
         )),

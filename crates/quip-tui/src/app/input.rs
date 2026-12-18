@@ -360,6 +360,7 @@ impl App {
                 return false;
             }
             AppInterrupt if self.is_working() => self.interrupt_or_steer(actions),
+            AppInterrupt if self.standalone_timer().is_some() => self.interrupt(actions),
             AppInterrupt if self.running_shell().is_some() => self.cancel_shell(actions),
             AppInterrupt if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions)

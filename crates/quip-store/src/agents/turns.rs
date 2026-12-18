@@ -6,9 +6,9 @@ use super::*;
 use serde::Deserialize;
 pub(super) use waits::{
     already_resolved, recover_registered_wait, resolved_by as wait_resolved_by, retire_read_answer,
-    time_out_waits,
+    standalone_timer, time_out_waits,
 };
-pub(crate) use waits::{condition as wait_condition, retire_read_child};
+pub(crate) use waits::{condition as wait_condition, retire_read_child, retire_timer};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AgentTurnClaim {
@@ -348,6 +348,16 @@ const CANDIDATES: &str = concat!(
          UNION
          SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
              WHERE a.settled = 0 AND r.state = 'interrupted'
+         UNION
+         SELECT w.session_id FROM agent_waits w
+             WHERE w.retired = 0 AND json_extract(w.wait, '$.kind') = 'timer'
+               AND w.session_id > ?1
+               AND (w.timeout_at IS NULL OR EXISTS(
+                   SELECT 1 FROM goal_heads g JOIN sessions s ON s.id = g.session_id
+                       JOIN queued_inputs q ON q.branch_id = s.active_branch
+                   WHERE g.id = w.goal_id AND g.slot = 'active'
+                     AND g.status = 'waiting' AND g.attempt_run_id IS NULL
+                     AND q.priority = 0))
          UNION
          SELECT w.session_id FROM agent_waits w JOIN agents a ON a.id = w.dependency_id
              WHERE w.retired = 0 AND a.state IN ('complete','failed','cancelled')
@@ -810,7 +820,7 @@ fn work(
             } else {
                 // A resumed agent continues its dormant run for whatever
                 // wakes it now.
-                match take_agent_wake(c, limits, id)? {
+                match take_agent_wake(c, limits, id, now)? {
                     Some(wake) => wake,
                     None if owes_turn(c, id)? => AgentTurnTrigger::DirectoryFree,
                     None => recorded.trigger,
@@ -819,7 +829,7 @@ fn work(
         }
         Some(_) => return Ok(AgentClaim::Idle),
         None if unsettled.is_some() => return Ok(AgentClaim::Idle),
-        None if pending => match take_agent_wake(c, limits, id)? {
+        None if pending => match take_agent_wake(c, limits, id, now)? {
             Some(wake) => wake,
             // Mail it read in an answer run while its directory was busy
             // owes it the turn that mail would have started.
@@ -832,7 +842,7 @@ fn work(
                     agent.state == AgentState::Waiting && agent.reason.as_deref() == Some(reason)
                 })
             };
-            let wake = take_agent_wake(c, limits, id)?;
+            let wake = take_agent_wake(c, limits, id, now)?;
             if matches!(wake, Some(AgentTurnTrigger::Mailbox { .. })) {
                 // Mail held by a rate limit starts nothing else either: the
                 // reasons below may be the very mail that is held.
@@ -974,6 +984,7 @@ pub(crate) fn take_agent_wake(
     c: &Connection,
     limits: &MailLimits,
     id: SessionId,
+    now: TimestampMs,
 ) -> Result<Option<AgentTurnTrigger>> {
     if !schema_available(c)? {
         return Ok(None);
@@ -982,6 +993,20 @@ pub(crate) fn take_agent_wake(
     if let Some(wait) = &wait
         && waits::resolved(c, wait)?
     {
+        if let AgentWait::Timer { timeout_seconds } = wait.condition {
+            // A message may have arrived after the deadline but before
+            // this claim. It takes precedence over the reminder.
+            if let Some((sequence, mail)) = waits::wake_mail(c, limits, id)? {
+                return Ok(Some(AgentTurnTrigger::Mailbox {
+                    sequence,
+                    mail: Some(mail),
+                }));
+            }
+            if input_queue::has_queued_steering(c, session(c, id)?.active_branch)? {
+                return Ok(None);
+            }
+            waits::timer_notice(c, limits, wait, timeout_seconds, now)?;
+        }
         waits::retire(c, id)?;
         return Ok(Some(AgentTurnTrigger::WaitResolved {
             wait: wait.condition,

@@ -2410,6 +2410,26 @@ impl App {
                     self.agent = agent;
                 }
             }
+            Update::TimerCancelled { timer, cancelled } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == timer.session_id)
+                {
+                    self.pending = false;
+                    if let Some(summary) = &mut self.mailbox
+                        && summary.timer == Some(timer.invocation)
+                    {
+                        summary.timer = None;
+                    }
+                    self.status = if cancelled {
+                        "Timer cancelled."
+                    } else {
+                        "That timer is no longer waiting. Check the current work."
+                    }
+                    .into();
+                }
+            }
             Update::MailboxSummary {
                 session_id,
                 summary,

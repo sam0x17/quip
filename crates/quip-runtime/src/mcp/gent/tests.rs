@@ -9,7 +9,9 @@ set -eu
 test "$#" = 6
 test "$1" = --home && test "$2" = "$PWD"
 test "$HOME" = "$PWD/home"
-test -z "${USER-}${SHELL-}"
+# On macOS sh initializes a local SHELL even with a clean environment.
+# Only variables visible to a new process came through the environment.
+if /usr/bin/env | /usr/bin/grep -Eq '^(USER|SHELL)='; then exit 4; fi
 if test "$3 $4 $5 $6" = "--json node discovery status"; then
     test -z "${QUIP_SESSION_ID-}${QUIP_CONFIG_HOME-}${QUIP_HOME-}${QUIP_MCP_SCOPE-}"
     : > checked

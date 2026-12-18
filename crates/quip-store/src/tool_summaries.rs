@@ -52,12 +52,30 @@ impl Store {
         session_id: SessionId,
         call_ids: &[String],
     ) -> Result<(Vec<ToolSummary>, Vec<String>)> {
+        self.summaries_in(&self.copied_from(session_id)?, call_ids)
+    }
+
+    /// Receipts for this chat alone. A fork can display inherited calls,
+    /// but cannot claim them as actions its own executor performed.
+    pub fn checkpoint_tools(
+        &self,
+        session_id: SessionId,
+        call_ids: &[String],
+    ) -> Result<Vec<ToolSummary>> {
+        self.summaries_in(&[session_id.to_string()], call_ids)
+            .map(|(tools, _)| tools)
+    }
+
+    fn summaries_in(
+        &self,
+        chats: &[String],
+        call_ids: &[String],
+    ) -> Result<(Vec<ToolSummary>, Vec<String>)> {
         if call_ids.len() > MAX_TOOL_SUMMARY_IDS {
             return Err(StoreError::Invalid(format!(
                 "tool summaries accept at most {MAX_TOOL_SUMMARY_IDS} call IDs"
             )));
         }
-        let chats = self.copied_from(session_id)?;
         let mut statement = self.connection.prepare(SUMMARY)?;
         let (mut summaries, mut more) = (Vec::new(), Vec::new());
         let mut asked = HashSet::new();
@@ -71,7 +89,7 @@ impl Store {
                 continue;
             }
             let mut found = None;
-            for chat in &chats {
+            for chat in chats {
                 found = statement
                     .query_row(params![chat, call_id], |row| summary(row, call_id))
                     .optional()?;

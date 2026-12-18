@@ -76,6 +76,22 @@ pub(crate) enum QueueTarget {
     Goal(GoalId),
 }
 
+/// Enter steers a goal even between attempts. Alt+Enter leaves a
+/// follow-up on a held goal unless an ordinary turn is already working.
+pub(crate) fn queues_for_goal(
+    status: GoalStatusKind,
+    kind: QueuedInputKind,
+    working: bool,
+) -> bool {
+    match status {
+        GoalStatusKind::Running | GoalStatusKind::Waiting => true,
+        GoalStatusKind::Paused | GoalStatusKind::Blocked => {
+            kind == QueuedInputKind::FollowUp && !working
+        }
+        GoalStatusKind::Complete | GoalStatusKind::Cancelled => false,
+    }
+}
+
 enum PromptOrigin {
     Launch,
     Editor { literal: bool },
@@ -93,6 +109,13 @@ pub(crate) enum FirstInput {
         request: UserShellRequest,
         cancel: CancellationToken,
     },
+}
+
+/// A timer belongs to one saved chat and one specific tool invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Timer {
+    pub session_id: SessionId,
+    pub invocation: ToolInvocationId,
 }
 
 pub(crate) enum Action {
@@ -210,6 +233,9 @@ pub(crate) enum Action {
         text: String,
         attachments: Vec<Attachment>,
         from_queue: Option<QueuedText>,
+        /// On a saved root before the first goal card, keep Enter and
+        /// Alt+Enter distinct so the worker can resolve their destination.
+        check_goal: Option<QueuedInputKind>,
         /// The paused or interrupted turn the new one replaces.
         supersede: Option<RunLease>,
     },
@@ -260,6 +286,7 @@ pub(crate) enum Action {
         ceiling: Option<AgentPermissions>,
     },
     Pause(RunLease),
+    CancelTimer(Timer),
     SteerTurn(SteeringRequest),
     Resume(Run),
     Older(NodeId),
@@ -534,6 +561,10 @@ pub(crate) enum Update {
         session_id: SessionId,
         summary: Option<Box<MailboxSummary>>,
     },
+    TimerCancelled {
+        timer: Timer,
+        cancelled: bool,
+    },
     /// Delivery details can arrive after Accepted released the editor.
     MailDelivery(String),
     AgentNotice(String),
@@ -697,6 +728,7 @@ struct Pending {
 }
 
 enum After {
+    OpeningPrompt(Box<goals::OpeningPrompt>),
     FirstTurn {
         uncertain: bool,
         shell_cancel: Option<CancellationToken>,
@@ -779,6 +811,7 @@ impl Pending {
 
     fn rejected_draft(self) -> Option<String> {
         match self.after {
+            After::OpeningPrompt(opening) => Some(opening.prompt.text),
             After::Submit { draft }
             | After::QueueInput { draft, .. }
             | After::Goal { draft, .. }
@@ -822,6 +855,41 @@ fn prompt_pending(
         supersede,
         from_queue,
     )
+    .with_uploads(uploads.into()))
+}
+
+fn queue_pending(
+    session_id: SessionId,
+    branch_id: BranchId,
+    target: QueueTarget,
+    kind: QueuedInputKind,
+    prompt: &UserPrompt,
+    expanded: Option<&str>,
+) -> Result<Pending, TuiError> {
+    let expanded = freeze_template(prompt, expanded)?;
+    let (input, uploads) = prompt.prepare_queued(kind, expanded.as_deref())?;
+    let command = match target {
+        QueueTarget::Run(lease) => Command::QueueInput {
+            session_id,
+            branch_id,
+            lease,
+            input,
+        },
+        QueueTarget::Goal(goal_id) => Command::QueueGoalInput {
+            session_id,
+            branch_id,
+            goal_id,
+            input,
+        },
+    };
+    Ok(Pending {
+        action: ClientAction::Execute(Box::new(CommandRequest::new(command))),
+        after: After::QueueInput {
+            draft: prompt.text.clone(),
+            steering: (kind == QueuedInputKind::Steering).then_some(branch_id),
+            uncertain: false,
+        },
+    }
     .with_uploads(uploads.into()))
 }
 
@@ -2451,6 +2519,7 @@ impl Worker {
                 attachments,
                 from_queue,
                 supersede,
+                check_goal,
             } => {
                 let mut prompt = self.editor_prompt(session.id, text, attachments);
                 let expanded = match self
@@ -2463,6 +2532,17 @@ impl Worker {
                         return Ok(());
                     }
                 };
+                if let Some(kind) = check_goal {
+                    self.stage_opening_prompt(goals::OpeningPrompt {
+                        session,
+                        branch,
+                        prompt,
+                        expanded,
+                        kind,
+                    })
+                    .await;
+                    return self.finish_pending().await;
+                }
                 let assignment = if self.agent_card.is_some()
                     && self
                         .attached
@@ -2505,7 +2585,7 @@ impl Worker {
                 attachments,
             } => {
                 let prompt = self.editor_prompt(session_id, text, attachments);
-                let expanded = match self
+                let pending = match self
                     .expand_template(
                         session_id,
                         branch_id,
@@ -2513,46 +2593,23 @@ impl Worker {
                         PromptOrigin::Editor { literal },
                     )
                     .await
-                    .and_then(|expanded| freeze_template(&prompt, expanded.as_deref()))
-                {
-                    Ok(expanded) => expanded,
+                    .and_then(|expanded| {
+                        queue_pending(
+                            session_id,
+                            branch_id,
+                            target,
+                            kind,
+                            &prompt,
+                            expanded.as_deref(),
+                        )
+                    }) {
+                    Ok(pending) => pending,
                     Err(error) => {
                         self.error(error, Some(prompt.text)).await;
                         return Ok(());
                     }
                 };
-                let (input, uploads) = match prompt.prepare_queued(kind, expanded.as_deref()) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.error(error.into(), Some(prompt.text)).await;
-                        return Ok(());
-                    }
-                };
-                let command = match target {
-                    QueueTarget::Run(lease) => Command::QueueInput {
-                        session_id,
-                        branch_id,
-                        lease,
-                        input,
-                    },
-                    QueueTarget::Goal(goal_id) => Command::QueueGoalInput {
-                        session_id,
-                        branch_id,
-                        goal_id,
-                        input,
-                    },
-                };
-                self.pending = Some(
-                    Pending {
-                        action: ClientAction::Execute(Box::new(CommandRequest::new(command))),
-                        after: After::QueueInput {
-                            draft: prompt.text,
-                            steering: (kind == QueuedInputKind::Steering).then_some(branch_id),
-                            uncertain: false,
-                        },
-                    }
-                    .with_uploads(uploads.into()),
-                );
+                self.pending = Some(pending);
                 self.finish_pending().await?;
             }
             Action::TakeQueuedInput {
@@ -2691,6 +2748,18 @@ impl Worker {
                     }
                     _ => return Err(TuiError::Message("Unexpected steering reply.".into())),
                 }
+            }
+            Action::CancelTimer(timer) => {
+                // A lost reply can retry only this invocation. It must never
+                // select a new timer or pause a turn that has since started.
+                self.pending = Some(Pending {
+                    action: ClientAction::CancelTimer {
+                        session_id: timer.session_id,
+                        invocation: timer.invocation,
+                    },
+                    after: After::RunControl,
+                });
+                self.finish_pending().await?;
             }
             Action::Pause(lease) => {
                 self.pending = Some(Pending {
@@ -3079,6 +3148,29 @@ impl Worker {
                 return Ok(false);
             }
         };
+        if let After::OpeningPrompt(opening) = pending.after {
+            return Ok(self.opening_prompt_reply(*opening, reply).await);
+        }
+        if let ClientAction::CancelTimer {
+            session_id,
+            invocation,
+        } = pending.action
+        {
+            let ServerResult::TimerCancelled(cancelled) = reply else {
+                return Err(TuiError::Message(
+                    "Unexpected timer cancellation reply.".into(),
+                ));
+            };
+            self.emit(Update::TimerCancelled {
+                timer: Timer {
+                    session_id,
+                    invocation,
+                },
+                cancelled,
+            })
+            .await;
+            return Ok(false);
+        }
         if let ClientAction::StartHeldTurn { request, .. } = &pending.action
             && !goals::matches_held_turn(request, &reply)
         {

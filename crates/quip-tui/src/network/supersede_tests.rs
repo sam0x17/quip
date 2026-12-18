@@ -54,6 +54,7 @@ async fn a_prompt_replacing_a_paused_turn_waits_for_it_and_keeps_the_draft_when_
         worker.branch = Some(branch.clone());
         worker
             .handle(Action::Submit {
+                check_goal: None,
                 from_queue: None,
                 session,
                 branch,
@@ -126,6 +127,7 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
         worker.branch = Some(branch.clone());
         worker
             .handle(Action::Submit {
+                check_goal: None,
                 from_queue: None,
                 session,
                 branch,
@@ -146,6 +148,124 @@ async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are()
     })
     .await
     .unwrap();
+}
+
+/// An attached chat can have a waiting goal and no unfinished turn. The
+/// first prompt must use the same route as one typed after the first poll.
+#[tokio::test]
+async fn enter_before_the_first_goal_card_resolves_the_target_before_sending() {
+    use GoalStatusKind::{Blocked, Complete, Paused, Running, Waiting};
+    use QueuedInputKind::{FollowUp, Steering};
+    for (status, kind, queue) in [
+        (Some(Waiting), Steering, true),
+        (Some(Waiting), FollowUp, true),
+        (Some(Running), Steering, true),
+        (Some(Paused), FollowUp, true),
+        (Some(Blocked), Steering, false),
+        (Some(Complete), FollowUp, false),
+        (None, Steering, false),
+    ] {
+        let (_directory, paths, listener) = fixture();
+        let (chat, branch) = session();
+        let goal = GoalId::new();
+        let daemon = SharedDaemon::default();
+        daemon.lock().unwrap().goal = status.map(|status| GoalCard {
+            id: Some(goal),
+            objective: "Check the build".into(),
+            status,
+            blocked_on: None,
+        });
+        let mut seen = serve_directory(listener, daemon);
+        let mut client = worker(paths);
+        client.attached = Some(chat.clone());
+        client.branch = Some(branch.clone());
+
+        // The fixture refuses the mutation. Only its address and input
+        // matter here, and no fallback to a second command is allowed.
+        let session_id = chat.id;
+        let branch_id = branch.id;
+        client
+            .handle(Action::Submit {
+                check_goal: Some(kind),
+                session: chat,
+                branch,
+                text: "consider this".into(),
+                attachments: Vec::new(),
+                from_queue: None,
+                supersede: None,
+            })
+            .await
+            .unwrap();
+
+        let calls = drain_seen(&mut seen);
+        assert!(
+            matches!(calls.first(), Some(ClientAction::GetGoalCard {session_id: id}) if *id == session_id)
+        );
+        assert_eq!(calls.len(), 2);
+        if queue {
+            let ClientAction::Execute(request) = &calls[1] else {
+                panic!("expected a queued message")
+            };
+            assert!(matches!(&request.command, Command::QueueGoalInput {
+                session_id: chat, branch_id: branch, goal_id, input
+            } if *chat == session_id && *branch == branch_id && *goal_id == goal
+                && input.kind == kind && input.text.complete() == Some("consider this")));
+        } else {
+            assert!(matches!(&calls[1], ClientAction::StartTurn(request)
+                if matches!(&request.command, Command::BeginTurn { expected_revision: 2, message, .. }
+                    if *message == Message::text(Role::User, "consider this"))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn enter_before_the_first_goal_card_retries_a_drop_and_keeps_the_draft_on_refusal() {
+    let (_directory, paths, listener) = fixture();
+    let (chat, branch) = session();
+    let daemon = SharedDaemon::default();
+    daemon.lock().unwrap().disconnect =
+        Some(|request| matches!(request, ClientAction::GetGoalCard { .. }));
+    daemon.lock().unwrap().failures.push((
+        |request| matches!(request, ClientAction::GetGoalCard { .. }),
+        ProtocolError::new(ErrorCode::Conflict, "chat changed"),
+    ));
+    let mut seen = serve_directory(listener, daemon);
+    let mut client = worker(paths);
+    let (updates, mut rx) = mpsc::channel(8);
+    client.updates = updates;
+    client.attached = Some(chat.clone());
+    client.branch = Some(branch.clone());
+    client
+        .handle(Action::Submit {
+            check_goal: Some(QueuedInputKind::FollowUp),
+            session: chat,
+            branch,
+            text: "keep this".into(),
+            attachments: Vec::new(),
+            from_queue: None,
+            supersede: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        drain_seen(&mut seen).as_slice(),
+        [ClientAction::GetGoalCard { .. }]
+    ));
+    assert!(client.pending.is_some());
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|update| matches!(update, Update::Error { .. }))
+    );
+    client.finish_pending().await.unwrap();
+    assert!(matches!(
+        drain_seen(&mut seen).as_slice(),
+        [ClientAction::GetGoalCard { .. }]
+    ));
+    assert!(client.pending.is_none());
+    assert!(drain(&mut rx).iter().any(
+        |update| matches!(update, Update::Error { draft: Some(draft), .. } if draft == "keep this")
+    ));
 }
 
 #[tokio::test]
@@ -174,6 +294,7 @@ async fn a_goal_ownership_conflict_keeps_the_daemons_goal_advice() {
     worker.branch = Some(branch.clone());
     worker
         .handle(Action::Submit {
+            check_goal: None,
             from_queue: None,
             session,
             branch,
@@ -346,6 +467,7 @@ async fn queued_draft_reuses_frozen_body_and_blobs_and_retries_the_exact_turn() 
         worker.launch_prefix = Some((session_id, prefix.into()));
         worker
             .handle(Action::Submit {
+                check_goal: None,
                 session: chat,
                 branch,
                 text: typed.into(),
@@ -413,6 +535,7 @@ async fn queued_draft_that_disappeared_or_changed_never_starts_a_turn() {
     ] {
         worker
             .handle(Action::Submit {
+                check_goal: None,
                 session: chat.clone(),
                 branch: branch.clone(),
                 text: "keep edits".into(),

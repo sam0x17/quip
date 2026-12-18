@@ -170,6 +170,14 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, Option<MailEnvelope>> {
         Box::pin(async { Ok(None) })
     }
+    /// Read a bounded set of tool receipts made by this very session.
+    fn checkpoint_tools(
+        &self,
+        _id: SessionId,
+        _calls: Vec<String>,
+    ) -> JournalFuture<'_, Vec<ToolSummary>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// What a compaction checkpoint restates after the model's summary: the
     /// questions the session owes and awaits, its children and its held
     /// mail. `None` adds nothing.
@@ -1505,6 +1513,7 @@ impl Executor {
                     Some(larger) => policy.choice_shortfall(larger, fixed),
                     None => policy.ceiling_shortfall(maximum, fixed),
                 };
+                costs.reserve_request_clock();
                 if let Some(tokens) = fixed.cached(&self.system_tokens) {
                     costs.count_system(tokens);
                 } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
@@ -1566,7 +1575,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator, &fixed, pool),
+                            (lease, provider, estimator, &fixed, pool, answer_tools),
                             loaded,
                             policy,
                             &costs,
@@ -1609,6 +1618,7 @@ impl Executor {
                     &self.blobs,
                     &options,
                     continuation,
+                    Some(&crate::clock::request_time()),
                 ) {
                     Ok(request) => request,
                     Err(error) => {
@@ -1638,7 +1648,7 @@ impl Executor {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider, estimator, &fixed, pool),
+                                    (lease, provider, estimator, &fixed, pool, answer_tools),
                                     loaded,
                                     policy,
                                     &costs,
@@ -1764,7 +1774,7 @@ impl Executor {
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider, estimator, &fixed, pool),
+                                    (lease, provider, estimator, &fixed, pool, answer_tools),
                                     loaded,
                                     policy,
                                     &costs,
@@ -1862,7 +1872,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator, &fixed, pool),
+                            (lease, provider, estimator, &fixed, pool, answer_tools),
                             loaded,
                             policy,
                             &costs,
@@ -2040,7 +2050,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator, &fixed, pool),
+                            (lease, provider, estimator, &fixed, pool, answer_tools),
                             loaded,
                             policy,
                             &costs,

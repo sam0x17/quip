@@ -363,6 +363,8 @@ impl Supervisor {
         let external = self
             .external_chat(&journal, session, ephemeral.as_ref())
             .await;
+        let observation = external.clone();
+        let coordination = self.coordination.clone();
         let inference = self
             .chat_inference_for(&journal, &turn)
             .with_external(external);
@@ -506,6 +508,9 @@ impl Supervisor {
                     .as_deref()
                     .unwrap_or(LocalEstimator::for_policy(policy));
                 let costs = CompactionCosts {
+                    journal: &journal,
+                    coordination: &coordination,
+                    external: observation.as_ref(),
                     maximum,
                     larger_policies: routed.then_some(larger_policies.as_slice()),
                     block_images,
@@ -708,6 +713,9 @@ async fn load_source(
 
 /// How a manual compaction charges a chat's fixed costs, as its turn does.
 struct CompactionCosts<'a> {
+    journal: &'a JournalHandle,
+    coordination: &'a agents::Coordination,
+    external: Option<&'a chat_models::ExternalChat>,
     /// The daemon's policy, which a chat's lowered ceiling must leave room
     /// for the system prompt and tool schemas below.
     maximum: CompactionPolicy,
@@ -772,6 +780,7 @@ async fn summarize_source(
                 .fixed
                 .other
                 .saturating_add(compaction::notes_tokens(&notes));
+            costs.reserve_request_clock();
             // As a turn does before it compacts, the system prompt and tools
             // are counted first where the backend counts tokens.
             measure_system_costs(&mut costs, &loaded.projection.system, charges.count).await;
@@ -803,6 +812,7 @@ async fn summarize_source(
                 return Ok(PreparedSummary::Compaction(None));
             };
             let marks = provider.marks;
+            let maximum = plan.maximum_summary_tokens;
             let checkpoint = compaction::prepare_checkpoint(
                 plan.with_blob_store(blobs)
                     .with_instructions(instructions)
@@ -811,12 +821,68 @@ async fn summarize_source(
                 cancellation,
             )
             .await?;
+            let mut checkpoint = checkpoint.with_controller_notes(notes);
+            if cancellation.is_cancelled() {
+                return Err(compaction::CompactionError::Cancelled);
+            }
+            let secrets;
+            let access = if let Some(chat) = charges.external
+                && allow_observation(
+                    charges.journal,
+                    charges.coordination,
+                    loaded.branch.session_id,
+                )
+                .await
+            {
+                let (cwd, environment) = chat.environment.checkpoint_environment();
+                secrets = chat_models::secret_redactor(environment, Some(chat));
+                Some(compaction::Observation {
+                    journal: charges.journal,
+                    cwd,
+                    environment,
+                    secrets: &secrets,
+                })
+            } else {
+                None
+            };
+            checkpoint.observe(maximum, &loaded, access).await;
             Ok(PreparedSummary::Compaction(Some(Box::new(
-                checkpoint.with_controller_notes(notes).into_payload(),
+                checkpoint.into_payload(),
             ))))
         }
         SummarySource::Unchanged(result) => Ok(result),
     }
+}
+
+/// Manual compaction runs outside the turn executor. Re-read the same
+/// permissions and chat tool selection before looking at the worktree.
+async fn allow_observation(
+    journal: &JournalHandle,
+    coordination: &agents::Coordination,
+    id: SessionId,
+) -> bool {
+    let Ok((cap, chain)) = journal
+        .call(move |store| {
+            let cap = if store.get_session(id)?.parent_id.is_some() {
+                let agent = store.get_agent(id)?;
+                if agent.workspace == AgentWorkspace::Research {
+                    return Ok((AgentPermissions::RESEARCH, vec![]));
+                }
+                agent.permissions
+            } else {
+                AgentPermissions::FULL
+            };
+            Ok((cap, store.tool_flag_chain(id)?))
+        })
+        .await
+    else {
+        return false;
+    };
+    let quip_agent::executor::Ceiling::Ready(limit) = coordination.ceiling() else {
+        return false;
+    };
+    let filter = ToolFilter::resolve(&coordination.tools(), &chain);
+    compaction::Observation::permitted(cap.intersect(limit), &filter, None)
 }
 
 struct AbandonedEntries {

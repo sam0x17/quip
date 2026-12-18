@@ -171,6 +171,7 @@ impl Store {
         {
             return Ok(InputAdvance::Empty);
         }
+        let lease_session = run.session_id;
         let outcome = if !queued.is_empty() {
             for input in queued {
                 let branch = branch(&tx, run.branch_id)?;
@@ -221,6 +222,9 @@ impl Store {
         } else {
             InputAdvance::Empty
         };
+        if matches!(outcome, InputAdvance::Appended | InputAdvance::Mail) && !answering {
+            agents::turns::retire_timer(&tx, lease_session)?;
+        }
         crate::txn::commit(tx, "input.advance", self.path.as_deref())?;
         Ok(outcome)
     }
@@ -803,7 +807,7 @@ fn enabled(c: &Connection) -> Result<bool> {
     Ok(schema::version(c)? >= schema::INPUT_QUEUE_SCHEMA_VERSION)
 }
 
-fn has_queued_steering(c: &Connection, branch: BranchId) -> Result<bool> {
+pub(super) fn has_queued_steering(c: &Connection, branch: BranchId) -> Result<bool> {
     Ok(enabled(c)?
         && c.query_row(
             "SELECT EXISTS(SELECT 1 FROM queued_inputs WHERE branch_id = ?1 AND priority = 0)",

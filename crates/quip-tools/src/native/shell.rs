@@ -140,13 +140,15 @@ impl OwnedProcess {
     }
 
     fn signal_group(&mut self) -> io::Result<()> {
-        if let Some(guard) = &mut self.guard {
-            return guard.kill_group();
-        }
-        match kill_process_group(self.pid, Signal::KILL) {
+        let guarded = self.guard.as_mut().map_or(Ok(()), ShellGuard::kill_group);
+        // A guarded command can exec a terminal driver that calls setsid.
+        // Its new process group is named by our still-unreaped child PID.
+        // Never signal a different group a command happened to join.
+        let command = match kill_process_group(self.pid, Signal::KILL) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(error) => Err(error.into()),
-        }
+        };
+        guarded.and(command)
     }
 
     fn exited(&mut self) -> io::Result<bool> {
@@ -626,6 +628,11 @@ pub(super) async fn execute_gated(
         drained,
         output_complete,
     } = running.settle(stop).await?;
+    // A short command can already have exited when we first poll it.
+    // Its last pipe buffer is still subject to the output limit.
+    if stop == Stop::Finished && capture.is_limited() {
+        stop = Stop::OutputLimit;
+    }
     let cleanup_failed = cleanup.is_none();
     let background_interrupted = stop == Stop::Finished
         && cleanup
@@ -745,6 +752,11 @@ pub(super) async fn execute_gated(
         result
             .content
             .push(ContentBlock::text("Captured output is incomplete."));
+        if !drained && !cleanup_failed {
+            result.content.push(ContentBlock::text(
+                "A process outside the stopped group may still hold the output pipes. Check for a surviving command before retrying. Run terminal captures in the foreground and make the program inside the terminal exit on its own deadline.",
+            ));
+        }
     }
     Ok(result)
 }
@@ -815,9 +827,6 @@ impl Running {
         let mut stderr_chunk = [0_u8; 8192];
         let mut poll = interval(POLL_INTERVAL);
         loop {
-            if self.shell_exited && !self.stdout_open && !self.stderr_open {
-                return Stop::Finished;
-            }
             let detach_wait = async {
                 match detach.as_deref_mut() {
                     Some(wanted) => wanted.await,
@@ -830,7 +839,14 @@ impl Running {
                 _ = detach_wait => return Stop::Detach,
                 _ = poll.tick() => {
                     match self.process.exited() {
-                        Ok(exited) => self.shell_exited |= exited,
+                        // A background child may have inherited either writer.
+                        // Stop the group first, then drain the buffered output
+                        // with a deadline in settle, even for an untimed call.
+                        Ok(true) => {
+                            self.shell_exited = true;
+                            return Stop::Finished;
+                        }
+                        Ok(false) => {}
                         Err(_) => return Stop::CaptureFailed,
                     }
                 }
@@ -868,7 +884,7 @@ impl Running {
         }
     }
 
-    /// Stop the process group unless the command finished, drain the pipes
+    /// Stop remaining members of the process group, drain the pipes
     /// briefly and reap the shell. Cleanup can block this thread for about
     /// two seconds.
     async fn settle(mut self, stop: Stop) -> Result<Settled, ToolError> {
@@ -1100,13 +1116,8 @@ impl BackgroundJob {
             helper: _,
             started: _,
         } = self;
-        let Running {
-            process,
-            shell_exited,
-            ..
-        } = running;
         Ok(SpooledJob {
-            process,
+            process: running.process,
             spool,
             spooler,
             identity,
@@ -1115,7 +1126,6 @@ impl BackgroundJob {
             timeout,
             artifacts,
             limit,
-            shell_exited,
         })
     }
 }
@@ -1132,7 +1142,6 @@ pub struct SpooledJob {
     timeout: Option<Duration>,
     artifacts: Arc<dyn super::ArtifactSink>,
     limit: u64,
-    shell_exited: bool,
 }
 
 impl SpooledJob {
@@ -1185,17 +1194,14 @@ impl SpooledJob {
                     if !status.is_ok_and(|exit| exit.success()) {
                         break Stop::CaptureFailed;
                     }
-                    if self.shell_exited {
-                        break Stop::Finished;
-                    }
                 }
                 _ = poll.tick() => {
                     match self.process.exited() {
-                        Ok(exited) => self.shell_exited |= exited,
+                        // Waiting for the spooler first can deadlock if a
+                        // descendant holds the pipe until we stop the group.
+                        Ok(true) => break Stop::Finished,
+                        Ok(false) => {}
                         Err(_) => break Stop::CaptureFailed,
-                    }
-                    if self.shell_exited && self.spooler.is_none() {
-                        break Stop::Finished;
                     }
                     if self.spool.len().is_ok_and(|length| length >= self.limit) {
                         break Stop::OutputLimit;
@@ -1225,9 +1231,16 @@ impl SpooledJob {
         if let Some(mut spooler) = self.spooler.take() {
             match wait_for_spooler(&mut spooler, DRAIN_TIMEOUT).await {
                 Ok(Some(status)) if status.success() => {}
-                Ok(None) => notes.push(
-                    "A process outside the stopped group may still hold its output.".to_owned(),
-                ),
+                Ok(None) => {
+                    notes.push(
+                        "A process outside the stopped group may still hold its output.".to_owned(),
+                    );
+                    // The monitor is settling this job, not releasing it for
+                    // restart. Close our helper's read end and spool lock.
+                    if spooler.kill().await.is_err() {
+                        notes.push("Quip could not stop the output spooler.".to_owned());
+                    }
+                }
                 _ => notes.push("The job's output could not be saved completely.".to_owned()),
             }
         }
@@ -1270,8 +1283,8 @@ impl SpooledJob {
     }
 }
 
-/// The child is never killed on drop. On timeout Tokio reaps it when
-/// the last process holding the output pipe closes it.
+/// Wait for the output helper to finish draining, leaving it owned by
+/// the caller if the pipe remains open.
 async fn wait_for_spooler(
     child: &mut tokio::process::Child,
     limit: Duration,
@@ -1494,7 +1507,9 @@ fn linux_group_snapshot(
         if stat.process_group < 0 {
             return Err(io::Error::other("process group identity is unavailable"));
         }
-        if stat.process_group == group.as_raw_nonzero().get() {
+        if stat.process_group == group.as_raw_nonzero().get()
+            || stat.process_group == command.as_raw_nonzero().get()
+        {
             members.push(GroupMember {
                 pid: pid.as_raw_nonzero().get() as u32,
                 start_identity: stat.start_ticks.to_string(),
@@ -1510,20 +1525,38 @@ fn linux_group_snapshot(
 #[cfg(target_os = "macos")]
 fn group_snapshot(group: Pid, command: Pid) -> io::Result<Vec<GroupMember>> {
     use libproc::processes::{ProcFilter, pids_by_type};
-    let group = group.as_raw_nonzero().get() as u32;
+    // Usually the command never created its own group. Avoid asking
+    // libproc for an absent group, where an empty result and an error
+    // share a return value and can be confused by a stale errno.
+    let list = |leader: Pid| {
+        if rustix::process::test_kill_process_group(leader) == Err(rustix::io::Errno::SRCH) {
+            return Ok(Vec::new());
+        }
+        pids_by_type(ProcFilter::ByProgramGroup {
+            pgrpid: leader.as_raw_nonzero().get() as u32,
+        })
+    };
+    let mut pids = list(group)?;
+    if group != command {
+        pids.extend(list(command)?);
+    }
     let mut members = Vec::new();
-    for pid in pids_by_type(ProcFilter::ByProgramGroup { pgrpid: group })? {
-        if pid == 0 || pid == group || pid == command.as_raw_nonzero().get() as u32 {
+    let group = group.as_raw_nonzero().get() as u32;
+    let child = command.as_raw_nonzero().get() as u32;
+    for pid in pids {
+        if pid == 0 || pid == group || pid == child {
             continue;
         }
         // A member can disappear after listing. Retry an unresolved snapshot;
         // never count unknown process state as evidence of completed cleanup.
         match libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid as i32, 0) {
-            Ok(info) if info.pbi_pgid == group => members.push(GroupMember {
-                pid,
-                start_identity: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
-                runnable: info.pbi_status != 5, // Darwin sys/proc.h: SZOMB.
-            }),
+            Ok(info) if info.pbi_pgid == group || info.pbi_pgid == child => {
+                members.push(GroupMember {
+                    pid,
+                    start_identity: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
+                    runnable: info.pbi_status != 5, // Darwin sys/proc.h: SZOMB.
+                })
+            }
             Ok(_) => {}
             Err(_) => {
                 return Err(io::Error::other(
@@ -1723,6 +1756,8 @@ mod tests {
             (102, 100, 'Z', 1, 12),
             (104, 100, 'Z', 2, 14),
             (200, 200, 'S', 1, 20),
+            (201, 200, 'S', 1, 21),
+            (301, 300, 'S', 1, 31),
         ] {
             let entry = proc_root.path().join(pid.to_string());
             std::fs::create_dir(&entry).unwrap();
@@ -1748,6 +1783,13 @@ mod tests {
         assert!(
             members[2].runnable,
             "worker threads can outlive their leader"
+        );
+        let command = Pid::from_raw(200).unwrap();
+        let members = linux_group_snapshot(group, command, proc_root.path()).unwrap();
+        assert_eq!(
+            members.iter().map(|member| member.pid).collect::<Vec<_>>(),
+            [101, 102, 104, 201],
+            "a guarded command's own group is also reserved"
         );
 
         // A process can disappear between enumerating and opening its stat file.

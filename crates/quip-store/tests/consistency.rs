@@ -73,7 +73,7 @@ fn seed(db: &Path, current: bool) {
         },
     );
     if current {
-        // The blob advanced to step 19. Apply the goal input and queued body steps to
+        // The blob advanced to step 19. Apply the goal input, queued body and timer steps to
         // the fixture without adding a goal, turn or command receipt.
         assert_eq!(store.check_consistency().unwrap().schema_version, 19);
         drop(store);
@@ -84,7 +84,10 @@ fn seed(db: &Path, current: bool) {
         connection
             .execute_batch(include_str!("../src/queued_bodies.sql"))
             .unwrap();
-        connection.pragma_update(None, "user_version", 21).unwrap();
+        connection
+            .execute_batch(include_str!("../src/agents/timers.sql"))
+            .unwrap();
+        connection.pragma_update(None, "user_version", 22).unwrap();
         drop(connection);
         store = Store::open(db).unwrap();
     }

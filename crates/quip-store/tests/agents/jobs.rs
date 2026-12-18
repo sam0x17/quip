@@ -6,7 +6,7 @@ use quip_store::{JobEnding, JobLimits, MailView, NewJob};
 
 const VIEW: MailView = MailView::running(PausedRootMail::Hold);
 
-fn started_bash(fixture: &mut Fixture, lease: RunLease, call: &str) -> ToolInvocationId {
+pub(super) fn started_bash(fixture: &mut Fixture, lease: RunLease, call: &str) -> ToolInvocationId {
     let id = ToolInvocationId::new();
     for command in [
         Command::PrepareTool {
@@ -27,7 +27,7 @@ fn started_bash(fixture: &mut Fixture, lease: RunLease, call: &str) -> ToolInvoc
     id
 }
 
-fn job(fixture: &Fixture, lease: RunLease, tool: ToolInvocationId) -> NewJob {
+pub(super) fn job(fixture: &Fixture, lease: RunLease, tool: ToolInvocationId) -> NewJob {
     NewJob {
         id: JobId::new(),
         session_id: fixture.root,

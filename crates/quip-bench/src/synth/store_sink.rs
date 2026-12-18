@@ -20,7 +20,7 @@ use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 6;
+pub const SINK_VERSION: u32 = 7;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
@@ -67,7 +67,7 @@ struct BranchState {
 /// `AppendNode` (with `expected_revision`), `ForkBranch`, `SendMail` and
 /// `ArchiveSession`, plus `BeginRun` and `SetRunState` around interrupted
 /// output, which the journal accepts only under its run's lease, and the
-/// agent spawn of [`StoreSink::activate_schema`]. Blobs go to
+/// schema setup in [`StoreSink::activate_schema`]. Blobs go to
 /// the [`BlobStore`] and must hash to the references the generator computed;
 /// each appended node must get the parent the generator chose.
 pub struct StoreSink<'a> {
@@ -118,8 +118,8 @@ impl<'a> StoreSink<'a> {
     /// system section stored as a blob, since only such a record takes the
     /// system-blobs step. Queue a message between attempts of a synthetic
     /// goal using a stored draft to activate input ownership and queued
-    /// body support. Then clear it and cancel the goal.
-    /// Archiving the chat cancels the child before any turn, so nothing is
+    /// body support. Then clear it, cancel the goal and register a timer.
+    /// Archiving cancels the timer and the child before it runs, so nothing is
     /// left to run. The fixture builder checks that the journal reached
     /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
     /// lists nowhere and records a directory outside the project.
@@ -218,12 +218,78 @@ impl<'a> StoreSink<'a> {
             return Err(mismatch("AppendNode returned another result".into()));
         }
         self.activate_goal_inputs(&mut clock, id, branch_id)?;
+        self.activate_timer(&mut clock, id, branch_id)?;
         let expected_revision = self.store.get_session(id)?.metadata_revision;
         let command = Command::ArchiveSession {
             session_id: id,
             expected_revision,
         };
         self.execute(command, clock.tick())?;
+        if self.store.agent_wait(id)?.is_some() {
+            return Err(mismatch(
+                "the archived schema chat still has a timer".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn activate_timer(
+        &mut self,
+        clock: &mut IdClock,
+        session_id: SessionId,
+        branch_id: BranchId,
+    ) -> Result<(), Error> {
+        use quip_types::{
+            AgentWait, ContentBlock, EffectKind, RunId, ToolInvocationId, ToolOutcome,
+        };
+        let start = self.execute(
+            Command::BeginRun {
+                id: RunId(clock.uuid()),
+                session_id,
+                branch_id,
+            },
+            clock.tick(),
+        )?;
+        let CommandResult::Run(run) = start else {
+            return Err(mismatch("BeginRun returned another result".into()));
+        };
+        let lease = run.lease();
+        let id = ToolInvocationId(clock.uuid());
+        let wait = AgentWait::Timer { timeout_seconds: 1 };
+        self.execute(
+            Command::PrepareTool {
+                lease,
+                id,
+                call_id: id.to_string(),
+                name: "agent_wait".into(),
+                arguments: serde_json::json!(wait),
+                effect: EffectKind::ReadOnly,
+            },
+            clock.tick(),
+        )?;
+        self.execute(Command::StartTool { lease, id }, clock.tick())?;
+        self.store
+            .register_agent_wait(lease, id, &wait, clock.tick())?;
+        self.execute(
+            Command::SettleTool {
+                lease,
+                id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("Waiting for the timer.")],
+                    is_error: false,
+                    structured_content: serde_json::Value::Null,
+                },
+            },
+            clock.tick(),
+        )?;
+        self.execute(
+            Command::SetRunState {
+                lease,
+                state: RunState::Completed,
+                reason: None,
+            },
+            clock.tick(),
+        )?;
         Ok(())
     }
 
@@ -779,8 +845,9 @@ mod tests {
         );
         sink.activate_schema().unwrap();
         // Create the chat and agent, clear the override, write the blob,
-        // create a goal, queue and retrieve input, cancel, then archive.
-        assert_eq!(sink.commands(), 9);
+        // create a goal, queue and retrieve input, cancel, register a timer
+        // in its own run, then archive.
+        assert_eq!(sink.commands(), 14);
         assert_eq!(journal.store.next_goal_wake().unwrap(), None);
         let listed = journal.store.list_sessions(10).unwrap();
         assert!(

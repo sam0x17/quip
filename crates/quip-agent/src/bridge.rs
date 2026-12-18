@@ -123,7 +123,7 @@ pub fn prepare_request_from(
     blobs: &BlobStore,
     options: &RequestOptions,
 ) -> Result<CompletionRequest, BridgeError> {
-    prepare_turn_request(projection, first, blobs, options, None)
+    prepare_turn_request(projection, first, blobs, options, None, None)
 }
 
 /// A goal can start a new attempt with an assistant response at the end
@@ -135,6 +135,7 @@ pub(crate) fn prepare_turn_request(
     blobs: &BlobStore,
     options: &RequestOptions,
     continuation: Option<&str>,
+    timestamp: Option<&str>,
 ) -> Result<CompletionRequest, BridgeError> {
     if !projection.issues.is_empty() {
         return Err(BridgeError::UnresolvedContext(projection.issues.len()));
@@ -554,6 +555,10 @@ pub(crate) fn prepare_turn_request(
         budget.text(instruction.len().saturating_add(128))?;
         messages.push(RequestMessage::user(instruction));
     }
+    if let Some(stamp) = timestamp {
+        budget.text(stamp.len())?;
+        append_time(&mut messages, stamp);
+    }
     let mut request = CompletionRequest {
         messages,
         tools: projection.system.tools.clone(),
@@ -567,6 +572,20 @@ pub(crate) fn prepare_turn_request(
         neutralize_request(&mut request, tokens);
     }
     Ok(request)
+}
+
+/// Keep the stable prefix cacheable and the timestamp out of saved
+/// messages. Place it outside data markers and after the final tool
+/// result, without separating any call from its result.
+fn append_time(messages: &mut Vec<RequestMessage>, stamp: &str) {
+    match messages.last_mut() {
+        Some(RequestMessage::Tool { content, .. }) => content.push_str(stamp),
+        Some(RequestMessage::User { content }) => match content.last_mut() {
+            Some(UserContent::Text(text)) => text.push_str(stamp),
+            _ => content.push(UserContent::Text(stamp.to_owned())),
+        },
+        _ => messages.push(RequestMessage::user(stamp.trim_start())),
+    }
 }
 
 /// The message's provenance, or one derived from its role when the
@@ -1025,6 +1044,7 @@ async fn summarize(
     if let Some(focus) = request.focus {
         messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
     }
+    append_time(&mut messages, &crate::clock::request_time());
     let prompt = request.estimated_input_tokens.tokens;
     let mut request = CompletionRequest {
         messages,

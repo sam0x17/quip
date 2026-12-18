@@ -149,6 +149,10 @@ impl ChatEnvironment {
         }
     }
 
+    pub(super) fn checkpoint_environment(&self) -> (&Path, &[(OsString, OsString)]) {
+        (&self.key.cwd, &self.variables)
+    }
+
     fn view(&self) -> EnvView {
         EnvView::from_vars(self.variables.iter().cloned())
     }

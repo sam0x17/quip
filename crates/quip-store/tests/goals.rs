@@ -307,6 +307,58 @@ fn a_historical_run_receipt_cannot_authorize_a_goal_claim() {
 }
 
 #[test]
+fn a_waiting_goals_timer_is_controlled_by_the_goal_only() {
+    let mut f = Fixture::new();
+    let goal = f.create_goal(GoalSlot::Active, 2);
+    let lease = f.claim(goal.clone(), 3).lease;
+    let id = ToolInvocationId::new();
+    let timer = AgentWait::Timer { timeout_seconds: 1 };
+    for command in [
+        Command::PrepareTool {
+            lease,
+            id,
+            call_id: id.to_string(),
+            name: "agent_wait".into(),
+            arguments: serde_json::json!(timer),
+            effect: EffectKind::ReadOnly,
+        },
+        Command::StartTool { lease, id },
+    ] {
+        f.store.execute(&CommandRequest::new(command), 4).unwrap();
+    }
+    assert!(f.store.register_agent_wait(lease, id, &timer, 5).unwrap());
+    let waiting = checkpoint(&f.blobs, 3, GoalStatusKind::Waiting, None, None);
+    let detail = detail(&f.blobs, "waiting on timer");
+    f.operation(6, |tx| {
+        tx.execute_command(&CommandRequest::new(Command::SettleTool {
+            lease,
+            id,
+            outcome: ToolOutcome {
+                content: vec![ContentBlock::text("Waiting for timer.")],
+                is_error: false,
+                structured_content: serde_json::Value::Null,
+            },
+        }))?;
+        tx.execute_command(&CommandRequest::new(Command::SetRunState {
+            lease,
+            state: RunState::Completed,
+            reason: None,
+        }))?;
+        tx.checkpoint_goal(goal.id, 2, waiting, detail)?;
+        Ok(())
+    })
+    .unwrap();
+    let view = quip_store::MailView::running(PausedRootMail::Hold);
+    assert_eq!(
+        f.store.mailbox_summary(f.session, view, 7).unwrap().timer,
+        None
+    );
+    assert!(!f.store.cancel_timer(f.session, id).unwrap());
+    assert_eq!(f.store.agent_wait(f.session).unwrap(), Some(timer));
+    assert_eq!(f.store.send_due_agent_notices(8).unwrap(), Some(1005));
+}
+
+#[test]
 fn settle_and_backoff_requires_the_attempt_run_to_stop_and_survives_reopen() {
     let mut fixture = Fixture::new();
     let goal = fixture.create_goal(GoalSlot::Active, 2);

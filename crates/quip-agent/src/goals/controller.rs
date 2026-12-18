@@ -172,13 +172,13 @@ impl Goal {
             } => self.settle(lease, progress, directive, now)?,
             GoalCommand::Pause(reason) => {
                 self.require_live_goal()?;
-                self.halt = Some(Halt::Paused { reason });
+                self.stop(Halt::Paused { reason });
                 GoalEvent::Paused { reason }
             }
             GoalCommand::Resume { retry_item } => self.resume(retry_item, now)?,
             GoalCommand::Cancel => {
                 self.require_live_goal()?;
-                self.halt = Some(Halt::Cancelled);
+                self.stop(Halt::Cancelled);
                 GoalEvent::Cancelled
             }
             GoalCommand::Reopen => self.reopen()?,
@@ -566,6 +566,22 @@ impl Goal {
             validate_availability(availability)?;
         }
         Ok(result)
+    }
+
+    fn stop(&mut self, halt: Halt) {
+        // The journal retires the timer with the halt. Nothing will wake
+        // this item until the user resumes or reopens the goal.
+        for item in self.work.values_mut() {
+            if matches!(
+                item.availability,
+                WorkAvailability::Waiting {
+                    reason: WaitReason::Timer
+                }
+            ) {
+                item.availability = WorkAvailability::Ready;
+            }
+        }
+        self.halt = Some(halt);
     }
 
     fn resume(

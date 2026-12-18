@@ -1376,3 +1376,124 @@ async fn goals_continue_after_a_restart_by_default() {
     daemon.stop().await;
     drop(call);
 }
+
+/// A shell or a file tool may work in a checkout below the directory
+/// where the chat started. The model's summary knows nothing about it.
+#[tokio::test]
+async fn compact_restates_own_receipts_and_observed_git_separately() {
+    use super::chat_models::{compact, finish_turn_with};
+    for mode in [
+        "automatic",
+        "manual",
+        "restricted",
+        "chat-local",
+        "no-shell",
+    ] {
+        let (listener, endpoint) = listener().await;
+        let fixture = Fixture::new();
+        let project = fixture.cwd.join("nested project");
+        fs::create_dir(&project).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&project)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &fixture.cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let store = super::permissions_live::saved(&fixture, endpoint, AgentPermissions::FULL);
+        let (daemon, mut client) = super::permissions_live::start(&fixture, &store).await;
+        let session = fixture
+            .session_with_environment(
+                &mut client,
+                vec![
+                    ("HOME".into(), fixture.cwd.as_os_str().into()),
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("SHELL".into(), "/bin/sh".into()),
+                    ("PRIVATE_TOKEN".into(), "checkpoint-example-secret".into()),
+                ],
+            )
+            .await;
+        let run = turn(&mut client, &session, "start").await;
+        let (mut stream, _) = request(&listener).await;
+        reply(
+            &mut stream,
+            &tool(
+                "a",
+                "write",
+                json!({"path":"nested project/work.txt","content":"hello"}),
+            ),
+        )
+        .await;
+        let (mut stream, _) = request(&listener).await;
+        reply(&mut stream, &answer(&long_answer())).await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+        assert!(project.join("work.txt").is_file());
+        fs::write(project.join("checkpoint-example-secret"), "outside work").unwrap();
+        if mode == "chat-local" {
+            command(
+                ask(
+                    &mut client,
+                    ClientAction::Execute(Box::new(CommandRequest::new(Command::SetChatTools {
+                        session_id: session.id,
+                        expected_revision: 0,
+                        flags: ToolFlags {
+                            exclude: vec!["read".into()],
+                            ..Default::default()
+                        },
+                    }))),
+                )
+                .await,
+            );
+        }
+        if mode == "no-shell" {
+            super::permissions_live::set_permissions(&store, super::permissions_live::NO_SHELL);
+        }
+        if mode == "restricted" {
+            let saved = store.load().unwrap();
+            let mut settings = saved.settings.clone();
+            settings.tools.exclude.push("bash".into());
+            store.update(&saved.stamp, settings).unwrap();
+        }
+        let payload = if mode == "automatic" {
+            let next = turn(&mut client, &session, "continue").await;
+            let (mut stream, body) = request(&listener).await;
+            assert!(summarizes(&body));
+            reply(&mut stream, &answer("Previous work.")).await;
+            let (mut stream, body) = request(&listener).await;
+            reply(&mut stream, &stop()).await;
+            assert_eq!(
+                finished_run(&mut client, next.id).await.state,
+                RunState::Completed
+            );
+            body
+        } else {
+            compact(&mut client, &listener, &session, true)
+                .await
+                .unwrap();
+            finish_turn_with(&mut client, &listener, &session, "done").await
+        };
+        let messages = payload["messages"].to_string();
+        assert!(messages.contains("Quip checkpoint observed"), "{mode}");
+        assert!(!messages.contains("checkpoint-example-secret"));
+        let allowed = matches!(mode, "automatic" | "manual");
+        for marker in [
+            "session-receipts",
+            "successful writes 1",
+            "git-checkout",
+            "?? work.txt",
+            "redacted:PRIVATE_TOKEN",
+        ] {
+            assert_eq!(messages.contains(marker), allowed, "{mode} {marker}");
+        }
+        drop(client);
+        daemon.stop().await;
+    }
+}

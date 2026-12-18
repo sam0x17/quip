@@ -616,7 +616,8 @@ async fn a_note_is_taken_back_when_the_permissions_return_before_the_request_is_
         fixture.append(NodePayload::Message(Message::text(role, text)));
     }
     let request = run_turn(&fixture, async {
-        let (stream, counted) = model.next().await;
+        let (stream, mut counted) = model.next().await;
+        quip_test_support::http::check_request_clock(&mut counted);
         assert!(is_count(&counted));
         assert_eq!(
             messages(&counted).last().unwrap()["content"],

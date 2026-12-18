@@ -27,6 +27,10 @@ mod jobs;
 mod obligations;
 #[path = "agents/surfaces.rs"]
 mod surfaces;
+#[path = "agents/timer_jobs.rs"]
+mod timer_jobs;
+#[path = "agents/timers.rs"]
+mod timers;
 
 struct Fixture {
     _directory: tempfile::TempDir,

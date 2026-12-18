@@ -691,8 +691,8 @@ impl Store {
         mail::read_whole(&self.connection, id, mail)
     }
 
-    /// Send the notices due at `now`: each live wait whose timeout passed
-    /// ends with a notice that wakes its waiter; the idle recipient of a
+    /// Mark elapsed timers ready and send the notices due at `now`. A
+    /// delegation timeout wakes its waiter. The idle recipient of a
     /// question whose asker waits gets cycle notices when each waits for the
     /// other, and reminders otherwise. Returns when the next notice is due,
     /// for the scheduler's timer. A retry sends nothing twice.
@@ -1496,6 +1496,9 @@ pub(super) fn put_agent(
             child.id.to_string()
         ],
     )?;
+    if child.state == AgentState::Paused || child.state.is_terminal() {
+        turns::retire_timer(connection, child.id)?;
+    }
     // A work turn owed after a busy answer run is owed only while the agent
     // waits for it: its next turn takes it, and a pause or end drops it.
     if !matches!(child.state, AgentState::Pending | AgentState::Waiting) {

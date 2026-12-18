@@ -342,24 +342,87 @@ async fn capture_limit_stops_a_flooding_command_and_retains_its_prefix() {
     assert_reaped(fixture.observer.processes.lock().unwrap()[0].pid);
 }
 
+#[test]
+fn shell_guidance_covers_zsh_globs_and_owned_background_jobs() {
+    let shell = NativeTools::new()
+        .definitions()
+        .into_iter()
+        .find(|tool| tool.name == "bash")
+        .unwrap();
+    for hint in [
+        "$SHELL",
+        "zsh",
+        "find . -name '*.yml'",
+        "background=true",
+        "kind=timer",
+    ] {
+        assert!(shell.description.contains(hint), "missing {hint}");
+    }
+}
+
+// The shell's exit must start cleanup even if its child holds both pipes.
+const INHERITED_PIPES: &str = r#"/bin/sh -c 'echo $$ > child.pid; sleep 15; echo bad > forbidden' &
+while [ ! -s child.pid ]; do sleep 0.01; done
+echo final-out; echo final-err >&2; exit 0"#;
+
 #[tokio::test]
-async fn timeout_kills_descendants_even_after_leader_exit() {
-    let fixture = Fixture::new();
+async fn shell_exit_stops_inherited_pipe_holders_without_waiting_for_a_deadline() {
+    for guarded in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut args = json!({"command": INHERITED_PIPES});
+        if guarded {
+            fixture.tools = NativeTools::new().with_shell_guard();
+            args["timeout"] = json!(60);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(8), fixture.call("bash", args))
+            .await
+            .expect("cleanup waited for an inherited writer")
+            .unwrap();
+        assert!(result.is_error);
+        let details = &result.structured_content;
+        assert_eq!(details["timed_out"], false);
+        assert_eq!(details["shell_exited_before_stop"], true);
+        assert_eq!(details["background_interrupted"], true);
+        assert_eq!(details["outcome_unknown"], false);
+        assert_eq!(details["output_complete"], true);
+        assert_eq!(details["exit_code"], 0);
+        for expected in ["final-out", "final-err", "background=true"] {
+            assert!(text(&result).contains(expected));
+        }
+        release_after_cleanup(&fixture).await;
+    }
+}
+
+#[tokio::test]
+async fn timeout_stops_the_guarded_commands_own_new_session() {
+    let mut fixture = Fixture::new();
+    fixture.tools = NativeTools::new().with_shell_guard();
+    // Like a terminal driver, exec in the direct child and open a new
+    // session. The child PID still reserves this new group number.
+    let command = r#"exec perl -MPOSIX -e '
+        my $sid = POSIX::setsid(); defined($sid) && $sid == $$ or die;
+        my $child = fork(); defined $child or die;
+        if (!$child) { open(my $f, ">", "child.pid") or die; print $f $$; close($f); }
+        sleep 10;
+    '"#;
     let result = fixture
-        .call(
-            "bash",
-            json!({"command":"/bin/sh -c 'printf \"%s\\n\" \"$$\" > child.pid; while [ ! -e release ]; do sleep 0.01; done; printf bad > forbidden' & while [ ! -s child.pid ]; do sleep 0.01; done; exit 0", "timeout":1.0}),
-        )
+        .call("bash", json!({"command":command, "timeout":1}))
         .await
         .unwrap();
+    let details = &result.structured_content;
     assert!(result.is_error);
-    assert_eq!(result.structured_content["timed_out"], true);
-    assert_eq!(result.structured_content["shell_exited_before_stop"], true);
-    assert_eq!(result.structured_content["outcome_unknown"], false);
-    assert!(text(&result).contains(
-        "Command timed out after 1 seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running."
-    ));
-    release_after_cleanup(&fixture).await;
+    assert_eq!(details["timed_out"], true);
+    assert_eq!(details["cleanup_failed"], false);
+    assert_eq!(details["output_complete"], true);
+    assert_eq!(details["outcome_unknown"], false);
+    let child = fs::read_to_string(fixture.root.path().join("child.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let command = fixture.observer.processes.lock().unwrap()[0].clone();
+    assert_ne!(command.process_group, Some(command.pid));
+    assert!(!descendant_can_run(child, command.pid));
+    assert_reaped(command.pid);
 }
 
 #[tokio::test]
@@ -403,36 +466,51 @@ async fn output_limit_with_verified_cleanup_is_known() {
     .expect("the flooding descendant must be stopped");
 }
 
-/// A timed-out command is a known failure only once its pipes close. A
-/// process that left the group but still holds them may keep acting, so the
-/// outcome stays unknown.
+// This process owns a new session, with neither the command's PID nor
+// its process group. Release it through a private file, never by a PID
+// read from the workspace. A failed test has a bounded fallback.
+const ESCAPED_WRITER: &str = r#"perl -MPOSIX -e '
+    my $sid = POSIX::setsid(); defined($sid) && $sid == $$ or die;
+    open(my $f, ">", "escaped") or die; print $f "ready"; close($f);
+    for (1..600) { last if -e "release"; select(undef, undef, undef, 0.02); }
+    open(my $done, ">", "released") or die;
+' &
+while [ ! -s escaped ]; do sleep 0.01; done
+echo observed"#;
+
+async fn release_writer(fixture: &Fixture) {
+    fs::write(fixture.root.path().join("release"), b"go").unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !fixture.root.path().join("released").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an unowned process was signalled");
+}
+
 #[tokio::test]
-async fn timeout_with_an_escaped_pipe_holder_stays_unknown() {
-    let fixture = Fixture::new();
-    let result = fixture
-        .call(
-            "bash",
-            json!({"command":"perl -e 'open(my $f, \">\", \"escaped.pid\") or die; print $f $$; close($f); setpgrp(0, 0); sleep 3' & while [ ! -s escaped.pid ]; do sleep 0.01; done; sleep 30", "timeout":1.0}),
-        )
-        .await
-        .unwrap();
-    let escaped: i32 = fs::read_to_string(fixture.root.path().join("escaped.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // The escaped process is outside the stopped group; end it here.
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &escaped.to_string()])
-        .status();
-    assert!(result.is_error);
-    assert_eq!(result.structured_content["timed_out"], true);
-    assert_eq!(result.structured_content["cleanup_failed"], false);
-    assert_eq!(result.structured_content["output_complete"], false);
-    assert_eq!(result.structured_content["outcome_unknown"], true);
-    assert!(text(&result).contains(
-        "Command timed out after 1 seconds; partial external effects may require reconciliation."
-    ));
+async fn an_escaped_pipe_holder_stays_unknown_after_timeout_or_shell_exit() {
+    for timeout in [true, false] {
+        let fixture = Fixture::new();
+        let args = if timeout {
+            json!({"command":format!("{ESCAPED_WRITER}; sleep 30"), "timeout":1.0})
+        } else {
+            json!({"command":format!("{ESCAPED_WRITER}; exit 0")})
+        };
+        let result = tokio::time::timeout(Duration::from_secs(8), fixture.call("bash", args)).await;
+        release_writer(&fixture).await;
+        let result = result
+            .expect("a process outside the group held the call open")
+            .unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.structured_content["timed_out"], timeout);
+        assert_eq!(result.structured_content["cleanup_failed"], false);
+        assert_eq!(result.structured_content["output_complete"], false);
+        assert_eq!(result.structured_content["outcome_unknown"], true);
+        assert!(text(&result).contains("observed"));
+        assert!(text(&result).contains("outside the stopped group"));
+    }
 }
 
 async fn release_after_cleanup(fixture: &Fixture) {
@@ -1531,6 +1609,52 @@ fn fifo(fixture: &Fixture) -> std::path::PathBuf {
         .unwrap();
     assert!(status.success());
     path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spooled_job_does_not_wait_for_inherited_output_writers() {
+    for escaped in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.tools = NativeTools::new().with_shell_guard();
+        let host = TestJobs::new(Duration::ZERO, false);
+        fixture.context.jobs = Some(host.clone());
+        let script = if escaped {
+            ESCAPED_WRITER
+        } else {
+            INHERITED_PIPES
+        };
+        let command = format!("while [ ! -e go ]; do sleep 0.01; done; {script}");
+        let result = fixture
+            .call("bash", json!({"command":command,"background":true}))
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content["status"], "detached");
+        let path = fixture.root.path().join("spooled.out");
+        let job = host.take().spool(&path).map_err(|(_, err)| err).unwrap();
+        fs::write(fixture.root.path().join("go"), b"go").unwrap();
+        let end = tokio::time::timeout(
+            Duration::from_secs(8),
+            job.finish(Cancellation::new(), Cancellation::new()),
+        )
+        .await;
+        let closed = quip_tools::Spool::open(&path).unwrap().complete().unwrap();
+        if escaped {
+            release_writer(&fixture).await;
+        } else {
+            release_after_cleanup(&fixture).await;
+        }
+        let end = end.expect("a writer held the spooler open").unwrap();
+        assert!(closed);
+        assert_eq!(end.exit_code, Some(0));
+        assert!(!end.timed_out && !end.killed);
+        let (output, note) = if escaped {
+            ("observed", "outside the stopped group")
+        } else {
+            ("final-err", "Background work remained")
+        };
+        assert!(end.tail.contains(output), "{end:?}");
+        assert!(end.notes.iter().any(|n| n.contains(note)), "{end:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -654,6 +654,59 @@ fn each_agent_tool_is_one_row_with_names_and_no_ids() {
     assert_eq!(shown(&mut full, 120, "⏺"), rows);
 }
 
+/// A timer can end early. Its row records the requested duration and
+/// registration, even when replayed after a newer message.
+#[test]
+fn timer_rows_report_registration_without_claiming_elapsed_time() {
+    let mut chat = Chat::default();
+    let args = json!({ "kind": "timer", "timeout_seconds": 1200 });
+    chat.user("Check again later.")
+        .assistant(vec![call("w1", "agent_wait", args.clone())])
+        .result(
+            "w1",
+            &json!({ "waiting": true, "dependency": args }).to_string(),
+            false,
+        )
+        .user("Check now.");
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    let compact = text(&mut transcript, 120);
+    assert!(
+        compact.contains(&" ⏺ Set timer for 20m 0s".to_owned()),
+        "{compact:#?}"
+    );
+    transcript.set_visibility(false, true);
+    let rows = shown(&mut transcript, 120, "agent_wait");
+    assert_eq!(
+        rows[..3],
+        [
+            " agent_wait timer for 20m 0s",
+            " Wait until the timer expires or a message arrives.",
+            " Timer set",
+        ]
+    );
+    transcript.set_visibility(false, false);
+    assert_eq!(text(&mut transcript, 120), compact);
+}
+
+#[test]
+fn timer_requests_need_a_positive_receipt_to_claim_registration() {
+    for output in [r#"{"waiting":false}"#, "No receipt available"] {
+        let mut chat = Chat::default();
+        chat.user("Check again later.")
+            .assistant(vec![call(
+                "w1",
+                "agent_wait",
+                json!({ "kind": "timer", "timeout_seconds": 5 }),
+            )])
+            .result("w1", output, false);
+        let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+        assert_eq!(
+            shown(&mut transcript, 120, "⏺"),
+            [" ⏺ Requested timer for 5s"]
+        );
+    }
+}
+
 /// `agent_list` and `agent_result` fold into activity rows with `reads`,
 /// and are readable full boxes without it.
 #[test]
@@ -1281,6 +1334,14 @@ fn pending_agent_calls_are_live_rows() {
                 json!({ "kind": "child", "agent_id": family.tester }),
             ),
             "Waiting for Tester",
+        ),
+        (
+            call(
+                "p",
+                "agent_wait",
+                json!({ "kind": "timer", "timeout_seconds": 152 }),
+            ),
+            "Setting timer for 2m 32s",
         ),
         (
             call("p", "agent_interrupt", json!({ "agent_id": family.tester })),

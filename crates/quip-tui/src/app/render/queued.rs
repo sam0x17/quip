@@ -40,9 +40,7 @@ impl App {
                 continue;
             }
             let heading = match item.kind {
-                QueuedInputKind::Steering if self.is_working() => {
-                    "Messages to be submitted after the next tool call"
-                }
+                QueuedInputKind::Steering if self.is_working() => "Queued for the next response",
                 QueuedInputKind::Steering => "Messages for the next turn",
                 QueuedInputKind::FollowUp
                     if item.goal_id.is_some() && item.goal_id != self.displayed_goal_id() =>

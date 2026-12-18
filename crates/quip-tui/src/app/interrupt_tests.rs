@@ -605,3 +605,97 @@ fn requeue_only_expands_a_single_previously_expanded_template() {
         );
     }
 }
+
+fn idle_timer(app: &mut App) -> crate::network::Timer {
+    let timer = crate::network::Timer {
+        session_id: app.session.as_ref().unwrap().id,
+        invocation: quip_types::ToolInvocationId::new(),
+    };
+    app.update(Update::MailboxSummary {
+        session_id: timer.session_id,
+        summary: Some(Box::new(quip_types::MailboxSummary {
+            timer: Some(timer.invocation),
+            ..Default::default()
+        })),
+    });
+    timer
+}
+
+#[test]
+fn idle_timer_can_be_cancelled_by_escape_or_pause_without_sending_a_prompt() {
+    for slash in [false, true] {
+        let mut app = attached();
+        let timer = idle_timer(&mut app);
+        assert!(
+            app.inline_document(100, 32)
+                .iter()
+                .any(|line| line.to_string().contains("Waiting on a timer"))
+        );
+        let (tx, mut rx) = mpsc::channel(2);
+        if slash {
+            app.editor.set_text("/pause").unwrap();
+            assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            assert!(app.editor.is_empty());
+        } else {
+            app.editor.set_text("draft").unwrap();
+            escape(&mut app, &tx);
+            assert_eq!(app.editor.text(), "draft");
+        }
+        assert!(matches!(rx.try_recv(), Ok(Action::CancelTimer(target)) if target == timer));
+        assert!(app.pending);
+        app.update(Update::TimerCancelled {
+            timer,
+            cancelled: true,
+        });
+        assert!(app.standalone_timer().is_none());
+        assert!(!app.pending);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn idle_timer_double_clear_pins_the_first_invocation_and_waits_for_confirmation() {
+    for stale in [false, true] {
+        let mut app = attached();
+        super::super::tests::prime_patch_subscription(&mut app);
+        let timer = idle_timer(&mut app);
+        let (tx, mut rx) = mpsc::channel(2);
+        let clear = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.key(clear, &tx));
+        assert!(rx.try_recv().is_err());
+        let replacement = stale.then(|| idle_timer(&mut app));
+        assert!(!app.key(clear, &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::CancelTimer(target)) if target == timer));
+        assert!(!app.worker_update(Update::Status("Reconnecting…".into()), &tx));
+        assert!(app.input.closing && app.pending);
+        let closed = app.worker_update(
+            Update::TimerCancelled {
+                timer,
+                cancelled: !stale,
+            },
+            &tx,
+        );
+        assert_eq!(closed, !stale);
+        assert_eq!(app.standalone_timer(), replacement);
+        assert!(!app.pending);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn idle_timer_survives_both_detach_shortcuts() {
+    for slash in [false, true] {
+        let mut app = attached();
+        let timer = idle_timer(&mut app);
+        let (tx, mut rx) = mpsc::channel(2);
+        let exit = if slash {
+            app.editor.set_text("/close").unwrap();
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        } else {
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL)
+        };
+        assert!(app.key(exit, &tx));
+        assert_eq!(app.standalone_timer(), Some(timer));
+        assert!(rx.try_recv().is_err());
+    }
+}

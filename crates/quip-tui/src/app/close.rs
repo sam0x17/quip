@@ -2,7 +2,7 @@
 //! EOF, /close and ordinary exit keys never enter this path. Keep the
 //! worker alive until the daemon confirms the exact pause.
 use super::{App, Screen, interrupt::GoalPause};
-use crate::network::{Action, Update};
+use crate::network::{Action, Timer, Update};
 use quip_types::RunLease;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -13,11 +13,43 @@ pub(super) enum Target {
     Idle,
     Turn(RunLease),
     Requested(RunLease),
+    Timer(Timer),
+    CancellingTimer(Timer),
     Goal,
     Confirmed,
 }
 
 impl App {
+    pub(super) fn standalone_timer(&self) -> Option<Timer> {
+        let session = self.session.as_ref()?;
+        if self.ephemeral
+            || session.parent_id.is_some()
+            || self.is_working()
+            || self.active_goal()
+            || self.started_goal.is_some()
+            || self.switching
+        {
+            return None;
+        }
+        Some(Timer {
+            session_id: session.id,
+            invocation: self.mailbox.as_ref()?.timer?,
+        })
+    }
+
+    pub(super) fn cancel_timer(&mut self, actions: &mpsc::Sender<Action>, timer: Timer) -> bool {
+        if self.pending {
+            self.status = "Waiting for the command receipt.".into();
+            return false;
+        }
+        if !self.send(actions, Action::CancelTimer(timer)) {
+            return false;
+        }
+        self.pending = true;
+        self.status = "Cancelling timer…".into();
+        true
+    }
+
     pub(super) fn clear_chat(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         self.clear_for_exit(actions, true)
     }
@@ -65,6 +97,8 @@ impl App {
                 && let Some(run) = &self.run
             {
                 self.input.close_target = Target::Turn(run.lease());
+            } else if let Some(timer) = self.standalone_timer() {
+                self.input.close_target = Target::Timer(timer);
             }
         }
         false
@@ -74,6 +108,7 @@ impl App {
         if self.input.closing
             || self.input.close_hint_until.is_some()
             || self.is_working()
+            || self.standalone_timer().is_some()
             || self.started_goal.is_some()
             || self.input.goal_pause.is_some()
             || self.active_goal()
@@ -103,6 +138,13 @@ impl App {
             {
                 self.input.close_target = Target::Confirmed;
             }
+            Update::TimerCancelled { timer, cancelled } if matches!(self.input.close_target, Target::CancellingTimer(expected) if expected == *timer) => {
+                if *cancelled {
+                    self.input.close_target = Target::Confirmed;
+                } else {
+                    self.input.disarm_close();
+                }
+            }
             Update::GoalNotice(_)
                 if matches!(self.input.goal_pause, Some(GoalPause::Sent))
                     && matches!(self.input.close_target, Target::Goal) =>
@@ -110,8 +152,10 @@ impl App {
                 self.input.close_target = Target::Confirmed;
             }
             Update::Error { .. }
-                if matches!(self.input.close_target, Target::Requested(_))
-                    || matches!(self.input.goal_pause, Some(GoalPause::Sent)) =>
+                if matches!(
+                    self.input.close_target,
+                    Target::Requested(_) | Target::CancellingTimer(_)
+                ) || matches!(self.input.goal_pause, Some(GoalPause::Sent)) =>
             {
                 self.input.disarm_close();
             }
@@ -135,7 +179,15 @@ impl App {
             }
             _ if self.pending || self.switching => false,
             Target::Goal => false,
-            Target::Requested(_) => {
+            Target::Timer(timer) => {
+                if self.cancel_timer(actions, timer) {
+                    self.input.close_target = Target::CancellingTimer(timer);
+                } else {
+                    self.input.disarm_close();
+                }
+                false
+            }
+            Target::Requested(_) | Target::CancellingTimer(_) => {
                 self.input.disarm_close();
                 self.status = "Pause unconfirmed. The chat is still open.".into();
                 false

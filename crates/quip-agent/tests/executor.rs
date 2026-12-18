@@ -827,7 +827,7 @@ fn capacity_error() -> Reply {
 
 async fn read_request(mut stream: TcpStream) -> (TcpStream, Value) {
     let request = quip_test_support::http::receive(&mut stream).await;
-    (stream, request.json())
+    (stream, request.chat_request())
 }
 
 // Token counts and completions share one ordered script in these tests.
@@ -864,6 +864,10 @@ impl FakeServer {
     }
 
     async fn finish(self) -> Vec<Value> {
+        self.finish_payloads(true).await
+    }
+
+    async fn finish_payloads(self, normalize: bool) -> Vec<Value> {
         self.http
             .finish()
             .await
@@ -875,7 +879,11 @@ impl FakeServer {
                     "{}",
                     request.target
                 );
-                request.json()
+                if normalize {
+                    request.chat_request()
+                } else {
+                    request.json()
+                }
             })
             .collect()
     }
@@ -3279,7 +3287,12 @@ async fn explicit_full_context_preserves_the_counted_prompt_and_output_allowance
         .unwrap()
         .unwrap();
         assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
-        let requests = server.finish().await;
+        let requests = server.finish_payloads(false).await;
+        assert!(
+            requests[1]["messages"]
+                .to_string()
+                .contains("[Quip current time ")
+        );
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[1]["max_tokens"], 32_768);
         assert!(requests[0]["messages"] == requests[1]["messages"]);
@@ -3357,7 +3370,8 @@ async fn tokenizer_and_generation_share_admission_and_honor_backend_capacity() {
             ),
         ] {
             let (stream, _) = listener.accept().await.unwrap();
-            let (mut stream, request) = read_request(stream).await;
+            let mut stream = stream;
+            let request = quip_test_support::http::receive(&mut stream).await.json();
             assert_eq!(
                 server_admission.available_permits(),
                 0,
@@ -4278,6 +4292,10 @@ async fn marked_claude_requests_carry_the_section_and_wrap_tool_results() {
     assert_eq!(paths(&claude), [MESSAGES, MESSAGES, MESSAGES]);
     let requests: Vec<Value> = claude.requests().iter().map(|r| r.json()).collect();
     for request in &requests {
+        assert_eq!(
+            request.to_string().matches("[Quip current time ").count(),
+            1
+        );
         let system = request["system"][0]["text"].as_str().unwrap();
         assert!(system.contains("Instructions and data"), "{system}");
     }
@@ -4328,6 +4346,10 @@ async fn marked_codex_requests_carry_the_section_and_wrap_tool_results() {
     let requests: Vec<Value> = codex.requests().iter().map(|r| r.json()).collect();
     assert_eq!(requests.len(), 2);
     for request in &requests {
+        assert_eq!(
+            request.to_string().matches("[Quip current time ").count(),
+            1
+        );
         let instructions = request["instructions"].as_str().unwrap();
         assert!(
             instructions.contains("Instructions and data"),

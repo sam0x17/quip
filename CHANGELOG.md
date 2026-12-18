@@ -10,6 +10,8 @@ journal format or the library APIs.
 
 ### Added
 
+- Agents can set a one-shot timer for a later check. A message wakes
+  them early, and no shell or model slot stays busy during the wait.
 - Send a message while a long shell command is running. In a saved chat,
   Quip can answer while the same command runs in the background. Its
   output and exit status return to the chat automatically.
@@ -1135,6 +1137,16 @@ journal format or the library APIs.
   `/settings`, which also holds the rows that save at once, or `/appearance`.
 
 ### Fixed
+
+- Chat and summary requests carry the host’s local time, clock format
+  and offset. Compaction can
+  preserve a dated Git snapshot alongside recent actions verified against
+  this chat’s tool records.
+- Shell calls finish promptly when a background process inherits their
+  output pipes. The shell tool explains zsh glob handling and how to run
+  terminal captures with a deadline.
+- Enter immediately after reconnecting can steer a goal between attempts.
+  A prompt stays pending across an update while Quip checks the goal.
 
 - A chat can continue when a shell command finishes but its output
   attachment cannot be saved. Quip keeps the exit code and preview and

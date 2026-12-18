@@ -25,7 +25,7 @@ pub(super) const PAGE: u32 = 32;
 pub(crate) struct MailViews(Arc<Coordination>);
 
 impl MailViews {
-    /// Wake the same scheduler for steering while a goal waits on a job.
+    /// Wake the same scheduler for steering while a goal waits on a job or timer.
     pub(crate) fn signal_handle(&self) -> Arc<Notify> {
         self.0.signal_handle()
     }

@@ -245,6 +245,7 @@ impl Store {
             )?,
             cursor,
             sent,
+            timer: turns::standalone_timer(c, id)?,
             running_jobs: u32::try_from(jobs.len()).unwrap_or(u32::MAX),
             jobs: jobs
                 .into_iter()
@@ -258,7 +259,7 @@ impl Store {
             ..MailboxSummary::default()
         };
         // An empty inbox does not imply an idle chat. The user may
-        // have sent mail, spawned agents or started background jobs.
+        // have sent mail, spawned agents, started jobs or set a timer.
         // Read those above in the same snapshot as the cursor.
         if summary.cursor.accepted == 0 {
             return Ok(summary);

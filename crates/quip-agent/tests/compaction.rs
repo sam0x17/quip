@@ -450,6 +450,24 @@ fn overrides_survive_a_lower_ceiling_or_backend_window() {
 }
 
 #[test]
+fn the_clock_can_tip_a_configured_reserve_over_the_trigger() {
+    let policy =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    let counted = policy.trigger_tokens() - policy.summary_room();
+    let mut costs = ContextCosts::default();
+    costs.reserve_request_clock();
+    costs.count_system(counted);
+    assert_eq!(costs.fixed.prompt_and_tools(), counted);
+    let longest = "\n\n[Quip current time 2026-12-18 11:59:59 PM -05:00]";
+    assert!(costs.fixed.other >= estimate_text(longest).tokens);
+    assert!(policy.check_fixed_fit(&costs).is_err());
+    let fitted = policy.with_fixed_costs(costs.fixed);
+    assert_eq!(fitted.reserve_clamp, Some(ContextClamp::SystemPrompt));
+    fitted.check_fixed_fit(&costs).unwrap();
+}
+
+#[test]
 fn a_reserve_that_crowds_out_the_system_prompt_gives_way_to_the_automatic_one() {
     let fixed = |system_prompt| FixedContextCosts {
         system_prompt,

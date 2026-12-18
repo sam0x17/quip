@@ -17,6 +17,7 @@ include = [
     # Tests that read the repository's shared fixtures/, use the workspace's
     # test harness or share quip-models' fake providers need the workspace;
     # they run in CI, not from the package.
+    "!tests/chat_environment.rs",
     "!tests/daemon_service.rs",
     "!tests/doctor.rs",
     "!tests/environment_privacy.rs",
@@ -30,6 +31,7 @@ include = [
     "!tests/reconcile.rs",
     "!tests/resume_gates.rs",
     "!tests/rpc.rs",
+    "!tests/session_flags.rs",
     "!tests/session_transfer.rs",
     "!tests/skill_transfer.rs",
     "Cargo.toml",

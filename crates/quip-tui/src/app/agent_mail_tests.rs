@@ -354,10 +354,7 @@ fn steering_in_a_chat_with_a_blocked_goal_is_pending_for_the_active_turn() {
     items[1].id = Some(NodeId::new());
     items[1].goal_id = Some(goal);
     let shown = screen(&mut app);
-    let heading = row(
-        &shown,
-        "• Messages to be submitted after the next tool call",
-    );
+    let heading = row(&shown, "• Queued for the next response");
     assert_eq!(shown[heading + 1].trim(), "↳ Add charts");
     assert_eq!(shown[heading + 2].trim(), "then test");
     assert_eq!(shown[heading + 3].trim(), "then report");

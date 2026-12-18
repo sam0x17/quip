@@ -249,6 +249,7 @@ pub(crate) fn validate_context(
 pub(crate) fn consumed(
     c: &Connection,
     id: SessionId,
+    run: RunId,
     consumption: MailConsumption,
     now: TimestampMs,
 ) -> Result<()> {
@@ -256,6 +257,11 @@ pub(crate) fn consumed(
         return Ok(());
     }
     turns::retire_read_answer(c, id)?;
+    // Only a full work turn can supersede a timer. A one-turn answer
+    // under a paused ancestor cannot resume the waiting assignment.
+    if consumption.through > consumption.expected_consumed && answer_record(c, run)?.is_none() {
+        turns::retire_timer(c, id)?;
+    }
     let Some(mut child) = find_agent(c, id)? else {
         return Ok(());
     };

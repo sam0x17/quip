@@ -2012,7 +2012,10 @@ async fn pooled_tokenizer_pressure_retries_alone_without_compaction_or_a_health_
             failures(&fixture),
             [Some((Some(TransientCause::Memory), Some(1)))]
         );
-        let requests = server.finish().await;
+        let mut requests = server.finish().await;
+        for count in &mut requests[..2] {
+            quip_test_support::http::check_request_clock(count);
+        }
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0], requests[1]);
     }

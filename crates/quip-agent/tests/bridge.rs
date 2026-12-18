@@ -1091,8 +1091,11 @@ async fn real_summary_transport_splits_after_two_truncated_replies() {
     assert_eq!((checkpoint.chunks, checkpoint.requests), (2, 4));
     assert_eq!(checkpoint.summarized_bytes, source.len() as u64);
 
-    let requests = server.finish().await;
+    let mut requests = server.finish().await;
     assert_eq!(requests.len(), 4);
+    for request in &mut requests {
+        quip_test_support::http::check_request_clock(request);
+    }
     let (first, rest) = source.split_at(source.len() / 2);
     let expected = [
         (4096, "", source.as_str()),

@@ -1180,6 +1180,10 @@ pub struct MailboxSummary {
     /// Up to [`MailboxSummary::LINES`] of this chat's running jobs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jobs: Vec<BackgroundJob>,
+    /// The unclaimed timer of an idle root chat. A cancellation must name
+    /// this exact invocation so a stale terminal cannot cancel a later wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<ToolInvocationId>,
 }
 
 impl MailboxSummary {
@@ -1642,6 +1646,9 @@ pub struct AgentSendArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentWait {
+    /// A one-shot reminder. The first new input or waking event ends
+    /// the wait early. Never reserve a shell process for the delay.
+    Timer { timeout_seconds: u32 },
     Child {
         agent_id: AgentId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1660,6 +1667,7 @@ impl AgentWait {
 
     pub fn timeout_seconds(&self) -> Option<u32> {
         match self {
+            Self::Timer { timeout_seconds } => Some(*timeout_seconds),
             Self::Child {
                 timeout_seconds, ..
             }

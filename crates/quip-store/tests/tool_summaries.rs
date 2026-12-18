@@ -718,12 +718,24 @@ fn forks_and_clones_find_the_calls_they_copied_in_the_chat_they_came_from() {
     let (original, _) = store.tool_summaries(source.id, &ids(&["call_x"])).unwrap();
     assert_eq!(original.len(), 1);
     assert!(original[0].has_patch);
+    assert_eq!(
+        store
+            .checkpoint_tools(source.id, &ids(&["call_x"]))
+            .unwrap(),
+        original
+    );
 
     // Copies take the call's node, with its ID, but not its invocation.
     let clone = copy(&mut store, &source, SessionForkTarget::ActiveLeaf);
     let fork = copy(&mut store, &source, SessionForkTarget::BeforeUser(next));
     let clone_of_fork = copy(&mut store, &fork, SessionForkTarget::ActiveLeaf);
     for chat in [&clone, &fork, &clone_of_fork] {
+        assert!(
+            store
+                .checkpoint_tools(chat.id, &ids(&["call_x"]))
+                .unwrap()
+                .is_empty()
+        );
         let nodes = store.read_branch(chat.active_branch, None, 10).unwrap();
         assert!(nodes.iter().any(|node| matches!(
             &node.payload,

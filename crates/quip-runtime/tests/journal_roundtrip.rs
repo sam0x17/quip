@@ -554,7 +554,8 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// (`ListSessionCards`) and the chat `quip continue` opens
 /// (`LatestSessionAt`). Protocol 13 keeps an explicit local 1M window
 /// distinct from automatic sizing. Protocol 14 introduces anonymous
-/// chats owned by one connection. Protocol 15 adds stored queued text.
+/// chats owned by one connection. Protocol 15 adds stored queued text,
+/// and protocol 16 adds timer waits in the journal.
 /// A client of any earlier protocol
 /// from 3 onward is refused with a mismatch, even for a
 /// request every version knows, and a current client reads the catalog,
@@ -564,7 +565,7 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    assert_eq!(PROTOCOL_VERSION, 15);
+    assert_eq!(PROTOCOL_VERSION, 16);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     // Protocol 12 uses the same wire form for both choices, but understands

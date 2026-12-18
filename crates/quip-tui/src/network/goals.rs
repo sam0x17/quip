@@ -1,9 +1,13 @@
-use super::{After, GOAL_REFRESH_INTERVAL, Pending, Update, Worker};
+use super::{
+    After, GOAL_REFRESH_INTERVAL, Pending, QueueTarget, Update, UserPrompt, Worker, prompt_pending,
+    queue_pending, queues_for_goal,
+};
 use crate::{TuiError, goal};
 use quip_runtime::RuntimeError;
 use quip_types::{
-    ClientAction, Command, CommandId, CommandRequest, ErrorCode, GoalId, GoalRequest, GoalTarget,
-    GoalUserCommand, GoalView, QueuedInputKind, RunId, RunLease, ServerResult, SessionId,
+    Branch, ClientAction, Command, CommandId, CommandRequest, ErrorCode, GoalId, GoalRequest,
+    GoalTarget, GoalUserCommand, GoalView, QueuedInputKind, RunId, RunLease, ServerResult, Session,
+    SessionId,
 };
 use std::time::Instant;
 
@@ -43,7 +47,86 @@ pub(super) fn promoted(
     .filter(|id| *id == GoalId(request.id.0))
 }
 
+/// The first prompt on a saved root can arrive before its first goal
+/// card. Freeze any expansion now, and delay uploads and the mutation
+/// until the owner is known.
+pub(super) struct OpeningPrompt {
+    pub(super) session: Session,
+    pub(super) branch: Branch,
+    pub(super) prompt: UserPrompt,
+    pub(super) expanded: Option<String>,
+    pub(super) kind: QueuedInputKind,
+}
+
 impl Worker {
+    pub(super) async fn stage_opening_prompt(&mut self, opening: OpeningPrompt) {
+        let Some(card) = &self.goal_card else {
+            // Use the same retry path as an ordinary prompt, including
+            // across a daemon update or a lost SSH connection.
+            self.pending = Some(Pending {
+                action: ClientAction::GetGoalCard {
+                    session_id: opening.session.id,
+                },
+                after: After::OpeningPrompt(Box::new(opening)),
+            });
+            return;
+        };
+        let OpeningPrompt {
+            session,
+            branch,
+            prompt,
+            expanded,
+            kind,
+        } = opening;
+        let pending = if let Some(card) = card
+            && queues_for_goal(card.status, kind, false)
+        {
+            match card.id {
+                Some(id) => queue_pending(
+                    session.id,
+                    branch.id,
+                    QueueTarget::Goal(id),
+                    kind,
+                    &prompt,
+                    expanded.as_deref(),
+                ),
+                None => Err(TuiError::Message(
+                    "Goal ID unavailable. Your draft is preserved.".into(),
+                )),
+            }
+        } else {
+            prompt_pending(session, branch, &prompt, expanded.as_deref(), None, None)
+        };
+        match pending {
+            Ok(pending) => self.pending = Some(pending),
+            Err(error) => self.error(error, Some(prompt.text)).await,
+        }
+    }
+
+    pub(super) async fn opening_prompt_reply(
+        &mut self,
+        opening: OpeningPrompt,
+        reply: ServerResult,
+    ) -> bool {
+        let ServerResult::GoalCard(goal) = reply else {
+            self.emit(Update::Error {
+                message: "Could not confirm the goal status. Your draft is preserved.".into(),
+                draft: Some(opening.prompt.text),
+            })
+            .await;
+            return false;
+        };
+        self.goal_refresh = Some(Instant::now() + GOAL_REFRESH_INTERVAL);
+        self.goal_card = Some(goal.clone());
+        self.emit(Update::GoalCard {
+            session_id: opening.session.id,
+            goal,
+        })
+        .await;
+        self.stage_opening_prompt(opening).await;
+        self.pending.is_some()
+    }
+
     /// Clear provisional routing before Accepted unlocks Enter and Ctrl+C.
     /// A slow history refresh must not leave the goal looking active.
     pub(super) async fn show_held_goal(

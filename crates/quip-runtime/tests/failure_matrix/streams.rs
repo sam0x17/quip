@@ -235,7 +235,10 @@ async fn provider_reset_after_a_partial_tool_call_never_prepares_a_tool() {
         assert_eq!(failures, count);
         drop(client);
         daemon.stop().await;
-        let requests = provider.finish().await;
+        let mut requests = provider.finish().await;
+        for body in &mut requests {
+            quip_test_support::http::check_request_clock(body);
+        }
         assert_eq!(requests.len(), count);
         for req in &requests[1..] {
             assert_eq!(req["messages"], requests[0]["messages"]);

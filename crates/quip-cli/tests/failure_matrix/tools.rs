@@ -7,7 +7,7 @@ use quip_runtime::{Client, RuntimeError};
 use quip_test_support::{
     bounded::bounded,
     fault::{Action, FaultPlan, wait_reached},
-    http::{Reply, WireFault},
+    http::{Reply, WireFault, check_request_clock},
     ledger::EffectLedger,
     provider::FakeProvider,
     sse,
@@ -284,7 +284,9 @@ async fn sigkill_after_settlement_replays_the_result_without_rerunning_the_tool(
     receipt(&mut rpc, resume(&interrupted)).await;
     let after = provider.wait_for_request(3).await;
     completed(&mut rpc, run.id).await;
-    let results = |body: &serde_json::Value| {
+    // Recovery builds a new request. Only its clock may differ in the tool result.
+    let results = |mut body: serde_json::Value| {
+        check_request_clock(&mut body);
         body["messages"]
             .as_array()
             .unwrap()
@@ -293,14 +295,14 @@ async fn sigkill_after_settlement_replays_the_result_without_rerunning_the_tool(
             .cloned()
             .collect::<Vec<_>>()
     };
-    let recorded = results(&before);
+    let recorded = results(before);
     assert_eq!(recorded.len(), 1);
     assert!(
         recorded[0]["content"]
             .to_string()
             .contains("fixture result")
     );
-    assert_eq!(results(&after), recorded);
+    assert_eq!(results(after), recorded);
     assert_eq!(tools(&mut rpc, run.id).await, original);
     let nodes = history(&mut rpc, run.branch_id).await;
     let assistants: Vec<_> = nodes

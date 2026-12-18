@@ -446,7 +446,7 @@ async fn request_within(listener: &TcpListener, wait: Duration) -> Option<(TcpSt
 
 async fn read_request(mut stream: TcpStream) -> (TcpStream, Value) {
     let request = quip_test_support::http::receive(&mut stream).await;
-    (stream, request.json())
+    (stream, request.chat_request())
 }
 
 fn delta(value: Value, finish: Value) -> String {

@@ -43,6 +43,8 @@ fn settled(record: &Value) -> bool {
 
 /// The text the user messages of a model request say, in order.
 fn user_texts(body: &Value) -> Vec<String> {
+    let mut body = body.clone();
+    quip_test_support::http::check_request_clock(&mut body);
     body["messages"]
         .as_array()
         .unwrap()

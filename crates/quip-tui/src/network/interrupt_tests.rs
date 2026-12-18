@@ -194,3 +194,50 @@ async fn the_goal_card_is_reported_once_after_each_attach_even_without_a_goal() 
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn idle_timer_cancellation_retries_the_same_invocation_after_a_lost_reply() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let timer = Timer {
+            session_id: SessionId::new(),
+            invocation: ToolInvocationId::new(),
+        };
+        let server = tokio::spawn(async move {
+            for retry in [false, true] {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let request = read_request(&mut stream).await;
+                assert!(
+                    matches!(request.action, ClientAction::CancelTimer { session_id, invocation }
+                    if session_id == timer.session_id && invocation == timer.invocation)
+                );
+                if retry {
+                    reply(&mut stream, &request, ServerResult::TimerCancelled(false)).await;
+                }
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.handle(Action::CancelTimer(timer)).await.unwrap();
+        assert!(worker.pending.is_some());
+        worker.finish_pending().await.unwrap();
+        assert!(worker.pending.is_none());
+        loop {
+            match rx.recv().await.unwrap() {
+                Update::Status(_) => {}
+                Update::TimerCancelled {
+                    timer: target,
+                    cancelled: false,
+                } => {
+                    assert_eq!(target, timer);
+                    break;
+                }
+                _ => panic!("expected the original timer's status"),
+            }
+        }
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

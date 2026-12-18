@@ -149,7 +149,7 @@ impl GoalTransaction<'_> {
     /// Claim a coordinated dependency wake inside the goal scheduler's
     /// existing transaction, so a racing goal update cannot consume it.
     pub fn take_agent_wake(&self, session_id: SessionId) -> Result<Option<AgentTurnTrigger>> {
-        agents::turns::take_agent_wake(self.connection, &self.limits, session_id)
+        agents::turns::take_agent_wake(self.connection, &self.limits, session_id, self.now)
     }
 
     /// A background job of the session that still runs, if any.
@@ -802,11 +802,19 @@ impl GoalTransaction<'_> {
     ) -> Result<GoalRecord> {
         // Attribute any legacy messages before changing which goal
         // owns the chat, including cancellation followed by promotion.
-        if previous.is_some_and(|record| record.slot == GoalSlot::Active)
-            != (goal.slot == GoalSlot::Active)
-            && input_queue::has_legacy_inputs(self.connection, goal.session_id)?
-        {
+        let ownership_changed = previous.is_some_and(|record| record.slot == GoalSlot::Active)
+            != (goal.slot == GoalSlot::Active);
+        if ownership_changed && input_queue::has_legacy_inputs(self.connection, goal.session_id)? {
             schema::activate_goal_inputs(self.connection, self.path)?;
+        }
+        if ownership_changed
+            || (goal.slot == GoalSlot::Active
+                && matches!(
+                    goal.checkpoint.status,
+                    GoalStatusKind::Paused | GoalStatusKind::Blocked
+                ))
+        {
+            agents::turns::retire_timer(self.connection, goal.session_id)?;
         }
         self.update_attempt(previous.and_then(|record| record.checkpoint.attempt), &goal)?;
         let version = GoalRevision {

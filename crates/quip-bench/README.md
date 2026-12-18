@@ -190,8 +190,9 @@ and binds the chat to the directory it records. Tool flags and a system
 section stored as a blob activate the next two steps. Before archiving the
 chat, the builder creates a goal, queues and retrieves a message stored
 in a blob and cancels the goal. This activates input ownership and
-support for stored bodies. Archiving cancels the
-child before any turn. A later step that none of these commands
+support for stored bodies. The builder registers a one-shot timer
+to activate the timer step. Archiving retires this wait and cancels
+the child before its first turn. A later step that none of these commands
 activates fails the build until `activate_schema` covers it.
 `manifest.journal_user_version` records the step. In a release build on an
 M-series Mac, `long` builds in about half a second (15 MB of journal), `xl`

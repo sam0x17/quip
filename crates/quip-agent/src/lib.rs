@@ -1,6 +1,7 @@
 //! Agent execution, goals, and coordination for Quip.
 
 pub mod bridge;
+mod clock;
 pub mod compaction;
 pub mod context;
 pub mod executor;

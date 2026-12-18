@@ -917,6 +917,16 @@ impl App {
             ));
         }
         self.push_queued(lines, width);
+        if self.standalone_timer().is_some() && !self.pending {
+            let hint = format!(
+                "Waiting on a timer{}",
+                self.keymap.hints.instruction(AppInterrupt, "cancel")
+            );
+            lines.push(clip_line(
+                Line::styled(hint, role("dim")),
+                usize::from(width),
+            ));
+        }
         if let Some(summary) = &self.mailbox {
             let agent_lines = crate::agent_lines::pending(summary, self.clock.now_ms());
             if !agent_lines.is_empty() {
@@ -1137,6 +1147,7 @@ impl App {
             && !self.pending
             && !self.switching
             && self.running_shell().is_none()
+            && self.standalone_timer().is_none()
             && self.goal.is_none()
             && self.service_notice.is_none()
             && self.extension_running.is_none()
@@ -1382,6 +1393,9 @@ impl App {
                         self.keymap.text(AppClear),
                         if self.anonymous.active() {
                             "close and discard this anonymous chat"
+                        } else if matches!(self.input.close_target, super::close::Target::Timer(_))
+                        {
+                            "cancel timer and close · /close leaves it running"
                         } else if matches!(self.input.close_target, super::close::Target::Turn(_)) {
                             "pause and close · /close leaves saved work running"
                         } else {

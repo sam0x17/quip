@@ -336,6 +336,7 @@ impl App {
             use network::FirstInput;
             let input = match action.as_ref() {
                 Action::Submit {
+                    check_goal: None,
                     session,
                     branch,
                     text,

@@ -324,7 +324,7 @@ async fn close(client: &mut Client, session: SessionId, mut call: TcpStream, tex
     );
 }
 
-async fn queue_message(
+pub(super) async fn queue_message(
     client: &mut Client,
     run: &Run,
     goal: Option<GoalId>,

@@ -743,6 +743,12 @@ pub enum ClientAction {
     CancelScheduledRetry {
         session_id: SessionId,
     },
+    /// Stop an unclaimed standalone timer. A stale invocation cannot
+    /// cancel the current wait or interrupt a newly started turn.
+    CancelTimer {
+        session_id: SessionId,
+        invocation: ToolInvocationId,
+    },
     GoalCommand(Box<GoalRequest>),
     GetGoal {
         session_id: SessionId,
@@ -1136,6 +1142,7 @@ pub enum ServerResult {
     AgentInbox(Vec<AgentInboxItem>),
     MailboxSummary(Box<MailboxSummary>),
     Jobs(Vec<JobRecord>),
+    TimerCancelled(bool),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,

@@ -1,4 +1,4 @@
-//! Delegation waits with exact run authority and durable wake decisions.
+//! Delegation waits and timers with exact run authority and durable wake decisions.
 
 use super::*;
 
@@ -10,7 +10,8 @@ pub(super) struct StoredWait {
     pub(super) condition: AgentWait,
     goal: Option<GoalId>,
     retired: bool,
-    /// When the wait times out; absent when the call set no timeout.
+    /// A timer always starts with a deadline. Clearing it marks the timer
+    /// due. For delegation waits, absent means no timeout was requested.
     timeout_at: Option<TimestampMs>,
 }
 
@@ -28,7 +29,7 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let waiting = register(&tx, lease, invocation, wait, now)?;
+        let waiting = register(&tx, self.path.as_deref(), lease, invocation, wait, now)?;
         crate::txn::commit(tx, "agent.register_wait", self.path.as_deref())?;
         Ok(waiting)
     }
@@ -61,6 +62,24 @@ impl Store {
         condition(&self.connection, session_id)
     }
 
+    /// Cancel only the idle root timer the caller saw. A due timer remains
+    /// cancellable until the scheduler claims it in its own write transaction.
+    pub fn cancel_timer(
+        &mut self,
+        session_id: SessionId,
+        invocation: ToolInvocationId,
+    ) -> Result<bool> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if standalone_timer(&tx, session_id)? != Some(invocation) {
+            return Ok(false);
+        }
+        retire(&tx, session_id)?;
+        crate::txn::commit(tx, "agent.cancel_timer", self.path.as_deref())?;
+        Ok(true)
+    }
+
     pub fn agent_wait_is_ready(&self, session_id: SessionId) -> Result<bool> {
         let Some(wait) = stored(&self.connection, session_id)? else {
             return Ok(false);
@@ -71,7 +90,8 @@ impl Store {
 }
 
 fn register(
-    c: &Connection,
+    c: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
     lease: RunLease,
     invocation: ToolInvocationId,
     condition: &AgentWait,
@@ -90,7 +110,7 @@ fn register(
             "wait differs from the journaled invocation arguments".into(),
         ));
     }
-    if !schema_available(c)? {
+    if !matches!(condition, AgentWait::Timer { .. }) && !schema_available(c)? {
         return Err(StoreError::Invalid(
             "no coordinated agents are registered".into(),
         ));
@@ -108,11 +128,23 @@ fn register(
         if previous.invocation == invocation && &previous.condition == condition {
             return Ok(!previous.retired && !resolved(c, &previous)?);
         }
-        return Err(StoreError::Conflict(
-            "executor already registered a different wait".into(),
-        ));
+        // A message may have ended a timer and continued the same run.
+        if !previous.retired || !matches!(previous.condition, AgentWait::Timer { .. }) {
+            return Err(StoreError::Conflict(
+                "executor already registered a different wait".into(),
+            ));
+        }
     }
     let dependency = match condition {
+        AgentWait::Timer { .. } => {
+            if answer_record(c, run.id)?.is_some() {
+                return Err(StoreError::Invalid(
+                    "An answer turn cannot schedule a timer.".into(),
+                ));
+            }
+            // A timer depends only on this session, without a child or edge.
+            run.session_id
+        }
         AgentWait::Child { agent_id, .. } => {
             let agent = find_agent(c, *agent_id)?.ok_or_else(|| missing_agent(*agent_id))?;
             if agent.parent_id != run.session_id {
@@ -150,6 +182,17 @@ fn register(
         return Ok(false);
     }
     admit_wait(c, run.session_id, condition, dependency)?;
+    let timeout_at = timeout_at.map(sql_integer).transpose()?;
+    if matches!(condition, AgentWait::Timer { .. }) {
+        // A held goal still owns the scheduler slot. An ordinary turn
+        // can run beside it, but its timer could never wake the chat.
+        if next.goal.is_none() && goals::active_id(c, run.session_id)?.is_some() {
+            return Err(StoreError::Conflict(
+                "this turn cannot schedule a timer while a goal is on hold".into(),
+            ));
+        }
+        schema::activate_timers(c, path)?;
+    }
     c.execute(
         "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, goal_id,
                                  retired, registered_at, timeout_at)
@@ -167,7 +210,7 @@ fn register(
             json(condition)?,
             next.goal.map(|goal| goal.to_string()),
             sql_integer(now)?,
-            timeout_at.map(sql_integer).transpose()?,
+            timeout_at,
         ],
     )?;
     Ok(true)
@@ -205,7 +248,7 @@ fn admit_wait(
     condition: &AgentWait,
     target: SessionId,
 ) -> Result<()> {
-    if matches!(condition, AgentWait::Answer { .. }) {
+    if !matches!(condition, AgentWait::Child { .. }) {
         return Ok(());
     }
     let question = c
@@ -258,6 +301,26 @@ pub(crate) fn condition(c: &Connection, id: SessionId) -> Result<Option<AgentWai
     Ok(stored(c, id)?.map(|wait| wait.condition))
 }
 
+/// Shared by the pending display and its cancellation transaction. A
+/// live wait already belongs to the active branch and current goal slot.
+/// Child assignments and goals have their own stop controls.
+pub(in crate::agents) fn standalone_timer(
+    c: &Connection,
+    id: SessionId,
+) -> Result<Option<ToolInvocationId>> {
+    let Some(wait) = stored(c, id)? else {
+        return Ok(None);
+    };
+    if wait.goal.is_some() || !matches!(wait.condition, AgentWait::Timer { .. }) {
+        return Ok(None);
+    }
+    let chat = session(c, id)?;
+    Ok(
+        (chat.parent_id.is_none() && !chat.archived && commands::live_run(c, id)?.is_none())
+            .then_some(wait.invocation),
+    )
+}
+
 pub(in crate::agents) fn recover_registered_wait(
     c: &Connection,
     run: &Run,
@@ -297,7 +360,7 @@ pub(super) fn stored(c: &Connection, id: SessionId) -> Result<Option<StoredWait>
 /// answer turn handles the child's report. Use the assignment boundary
 /// so a response to an earlier assignment cannot dismiss a new result.
 fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
-    if wait.goal.is_some() {
+    if wait.goal.is_some() || matches!(wait.condition, AgentWait::Timer { .. }) {
         return Ok(false);
     }
     let Some(child) = find_agent(c, wait.dependency)? else {
@@ -318,7 +381,7 @@ fn child_report_read(c: &Connection, wait: &StoredWait) -> Result<bool> {
     let boundary = sql_integer(child.assignment_event)?;
     let after = match wait.condition {
         AgentWait::Child { agent_id, .. } if agent_id == child.id => boundary,
-        AgentWait::Child { .. } => return Ok(false),
+        AgentWait::Child { .. } | AgentWait::Timer { .. } => return Ok(false),
         AgentWait::Answer { correlation_id, .. } => {
             // A terminal notice resolves only an unanswered question
             // which this assignment can no longer answer. Real replies
@@ -411,6 +474,19 @@ fn answer_read(c: &Connection, id: SessionId, condition: &AgentWait) -> Result<b
     )?)
 }
 
+/// A fresh input, a stop or a change in ownership supersedes the one-shot
+/// reminder. Keep the registration for invocation recovery.
+pub(crate) fn retire_timer(c: &Connection, id: SessionId) -> Result<()> {
+    if schema::version(c)? >= schema::TIMER_SCHEMA_VERSION {
+        c.execute(
+            "UPDATE agent_waits SET retired = 1
+             WHERE session_id = ?1 AND retired = 0 AND json_extract(wait, '$.kind') = 'timer'",
+            [id.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn retire(c: &Connection, id: SessionId) -> Result<()> {
     c.execute(
         "UPDATE agent_waits SET retired = 1 WHERE session_id = ?1",
@@ -482,6 +558,7 @@ pub(in crate::agents) fn already_resolved(
     condition: &AgentWait,
 ) -> Result<bool> {
     let dependency = match *condition {
+        AgentWait::Timer { .. } => return Ok(false),
         AgentWait::Child { agent_id, .. } => match find_agent(c, agent_id)? {
             Some(agent) if agent.parent_id == session => agent.id,
             _ => return Ok(false),
@@ -495,9 +572,12 @@ pub(in crate::agents) fn already_resolved(
     resolved_on(c, dependency, condition)
 }
 
-/// Whether the wait is over: its dependency settled, or it timed out, which
-/// the notice that says so records.
+/// Timer deadlines are cleared by the scheduler. Delegation waits end
+/// when their dependency settles or a timeout notice is committed.
 pub(super) fn resolved(c: &Connection, wait: &StoredWait) -> Result<bool> {
+    if matches!(wait.condition, AgentWait::Timer { .. }) {
+        return Ok(wait.timeout_at.is_none());
+    }
     Ok(resolved_on(c, wait.dependency, &wait.condition)? || timed_out(c, wait)?)
 }
 
@@ -517,8 +597,35 @@ fn timed_out(c: &Connection, wait: &StoredWait) -> Result<bool> {
     )?)
 }
 
-/// End each live wait whose timeout has passed at `now` with a notice to its
-/// waiter, which wakes it. Returns when the next live wait times out.
+/// Publish the reminder only when the work turn claims the timer. A
+/// message or pause that wins the race cannot leave a stale wake in mail.
+pub(super) fn timer_notice(
+    c: &Connection,
+    limits: &MailLimits,
+    wait: &StoredWait,
+    seconds: u32,
+    now: TimestampMs,
+) -> Result<()> {
+    let units = if seconds == 1 { "second" } else { "seconds" };
+    // The timer has already started a work turn. The notice is input
+    // to that turn, never a second reason to wake a stopped chat.
+    notices::send_quiet_notice(
+        c,
+        limits,
+        DEFAULT_PENDING_MAIL,
+        (wait.session, wait.session),
+        MailEvent::WaitTimedOut {
+            wait: wait.condition,
+        },
+        &timeout_key(wait),
+        format!("Your timer finished after {seconds} {units}. Continue the task."),
+        now,
+    )?;
+    Ok(())
+}
+
+/// Mark timers due and notify waiters of delegation timeouts. Returns
+/// when the next live wait times out.
 pub(in crate::agents) fn time_out_waits(
     c: &Connection,
     limits: &MailLimits,
@@ -555,6 +662,13 @@ pub(in crate::agents) fn time_out_waits(
         };
         let name = session_label(c, wait.dependency)?;
         let text = match wait.condition {
+            AgentWait::Timer { .. } => {
+                c.execute(
+                    "UPDATE agent_waits SET timeout_at = NULL WHERE session_id = ?1",
+                    [session.to_string()],
+                )?;
+                continue;
+            }
             AgentWait::Child { .. } => format!(
                 "Your wait for {name} timed out after {seconds}; it has not finished. Wait again with agent_wait, or carry on without it."
             ),
@@ -586,6 +700,10 @@ pub(in crate::agents) fn resolved_by(c: &Connection, mail: &AgentMail) -> Result
     let Some(wait) = stored(c, mail.to)? else {
         return Ok(false);
     };
+    if matches!(wait.condition, AgentWait::Timer { .. }) {
+        // A real message supersedes the timer, including at the deadline.
+        return Ok(false);
+    }
     if let AgentWait::Answer { correlation_id, .. } = wait.condition
         && mail.kind == MailKind::Answer
         && mail.reply_to == Some(correlation_id)
@@ -596,9 +714,11 @@ pub(in crate::agents) fn resolved_by(c: &Connection, mail: &AgentMail) -> Result
 }
 
 fn resolved_on(c: &Connection, dependency: SessionId, condition: &AgentWait) -> Result<bool> {
-    let agent = find_agent(c, dependency)?;
     match *condition {
-        AgentWait::Child { .. } => Ok(agent.is_some_and(|agent| agent.state.is_terminal())),
+        AgentWait::Timer { .. } => Ok(false),
+        AgentWait::Child { .. } => {
+            Ok(find_agent(c, dependency)?.is_some_and(|agent| agent.state.is_terminal()))
+        }
         // Never leave an old registration waiting for a question that
         // cannot wake the finished assignment. Use the same predicate as
         // reminders and implicit waits, including on a journal from before

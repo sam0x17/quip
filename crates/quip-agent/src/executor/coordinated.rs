@@ -243,8 +243,8 @@ impl ModelTool {
                 &["kind", "body"],
             ),
             Self::Wait => schema(
-                "Wait for a child to reach a terminal state, or for the answer to a question you sent. The turn closes and Quip wakes it when the dependency settles, or after timeout_seconds if you set it. Answers arrive automatically: ending your turn with an unanswered question already waits for it.",
-                json!({"kind": {"enum": ["child", "answer"]}, "agent_id": id(), "correlation_id": id(),
+                "Yield the turn without running a shell or holding a model slot. For a delayed check use kind=timer with timeout_seconds instead of sleep. You wake once when the timer expires or earlier on new input or waking mail. An early wake cancels the timer. Check what changed before deciding whether to wait again. Use kind=child with agent_id or kind=answer with correlation_id to wait for that dependency, with an optional timeout_seconds. For a background command or an unanswered question, simply end your turn. The result wakes you automatically.",
+                json!({"kind": {"enum": ["child", "answer", "timer"]}, "agent_id": id(), "correlation_id": id(),
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": AgentWait::MAX_TIMEOUT_SECONDS}}),
                 &["kind"],
             ),
@@ -292,7 +292,9 @@ impl ModelTool {
         if matches!(self, Self::Wait) {
             definition.parameters["oneOf"] = json!([
                 {"properties": {"kind": {"const": "child"}}, "required": ["agent_id"], "not": {"required": ["correlation_id"]}},
-                {"properties": {"kind": {"const": "answer"}}, "required": ["correlation_id"], "not": {"required": ["agent_id"]}}
+                {"properties": {"kind": {"const": "answer"}}, "required": ["correlation_id"], "not": {"required": ["agent_id"]}},
+                {"properties": {"kind": {"const": "timer"}}, "required": ["timeout_seconds"],
+                    "not": {"anyOf": [{"required": ["agent_id"]}, {"required": ["correlation_id"]}]}}
             ]);
         }
         definition
@@ -554,6 +556,39 @@ impl Executor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_wait_requires_a_duration_and_no_target() {
+        let tool = ModelTool::Wait;
+        let schema = tool.definition().parameters;
+        assert_eq!(
+            schema["properties"]["timeout_seconds"]["maximum"],
+            AgentWait::MAX_TIMEOUT_SECONDS
+        );
+        assert!(
+            schema["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|variant| variant["properties"]["kind"]["const"] == "timer"
+                    && variant["required"] == json!(["timeout_seconds"]))
+        );
+        let args = json!({"kind":"timer","timeout_seconds":1200});
+        let CoordinatedCall::Wait(timer) = tool.parse(args.clone()).unwrap() else {
+            panic!("expected an interruptible timer");
+        };
+        assert_eq!(timer.timeout_seconds(), Some(1200));
+        assert_eq!(serde_json::to_value(timer).unwrap(), args);
+        for invalid in [
+            json!({"kind":"timer"}),
+            json!({"kind":"timer","timeout_seconds":1,"correlation_id":MailId::new()}),
+            json!({"kind":"timer","timeout_seconds":1,"agent_id":AgentId::new()}),
+            json!({"kind":"timer","timeout_seconds":-1}),
+            json!({"kind":"timer","timeout_seconds":0.1}),
+        ] {
+            assert!(tool.parse(invalid).is_err());
+        }
+    }
 
     #[test]
     fn agent_list_capacity_is_optional_and_typed() {

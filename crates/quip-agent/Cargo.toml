@@ -42,13 +42,17 @@ quip-tools = { workspace = true, features = ["native"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 tokio.workspace = true
 base64 = "0.22.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDateFormatter", "NSFormatter", "NSLocale", "NSString"] }
 
 [dev-dependencies]
 quip-test-support = { path = "../quip-test-support" }
 quip-external-config = { workspace = true, features = ["credentials"] }
-tempfile.workspace = true
 uuid.workspace = true

@@ -3037,6 +3037,8 @@ name = "quip-agent"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "objc2",
+ "objc2-foundation",
  "quip-external-config",
  "quip-external-session",
  "quip-models",

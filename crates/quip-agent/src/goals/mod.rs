@@ -71,6 +71,8 @@ pub enum Authority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum WaitReason {
+    /// The current attempt registered a one-shot wake in the journal.
+    Timer,
     Child {
         session: SessionId,
     },

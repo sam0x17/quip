@@ -588,7 +588,9 @@ fn read_request(stream: &TcpStream) -> Value {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    let mut request = serde_json::from_slice(&body).unwrap();
+    quip_test_support::http::check_request_clock(&mut request);
+    request
 }
 
 fn chunk(delta: Value, finish: Value) -> Value {

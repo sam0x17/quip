@@ -5505,9 +5505,10 @@ Current limits:
   context choice as automatic. Protocol 13 preserves an explicit 1M pin
   even when the default is also 1M. Protocol 14 added acknowledged
   attachment uploads, inspection of the system prompt and anonymous chats
-  tied to one connection. This build uses protocol 15 for large queued
-  messages and their full text when editing. Older daemons still accept
-  lifecycle requests such as `quip restart`. A protocol 3 to 14 daemon
+  tied to one connection. Protocol 15 added large queued messages and
+  their full text when editing. Protocol 16 adds timer notices to the
+  journal. Older daemons still accept lifecycle requests such as
+  `quip restart`. A protocol 3 to 15 daemon
   answers every other request from this client, new
   actions included, with a version mismatch, which the client reports with
   a hint to run `quip restart`. So a daemon from before the providers answers a
@@ -7948,7 +7949,33 @@ the user already, so they are quiet notes in `/agents inbox` that the user can
 answer as the chat. A reminder a full mailbox drops is tried again 5 minutes
 later.
 
-`agent_wait` takes an optional `timeout_seconds`, from 1 to 86,400. When it
+For a delayed check in a saved chat, call `agent_wait` with
+`{"kind":"timer","timeout_seconds":1200}` to check back in 20 minutes.
+Timers accept 1 to 86,400 seconds. The turn ends and the daemon
+keeps the deadline across restarts. No
+shell or model slot stays occupied. The first message or other event
+that wakes the chat ends this wait early. Reassess the task on wake.
+A timer says only that time has passed. Verify the result before
+reporting success.
+
+For a standalone timer, Escape or `/pause` cancels the displayed wait.
+Double Ctrl+C cancels it and closes the terminal after confirmation.
+Ctrl+D and `/close` leave the timer running. A paused or cleared goal
+drops its timer and can continue when explicitly resumed or reopened.
+
+The first timer registration advances the journal to schema 22 with
+a verified backup of the previous schema. Older builds cannot read
+the new timer events. Use a compatible build to reopen a chat after
+that migration. An ordinary wait for a child or answer leaves the
+schema unchanged.
+
+Prefer the actual completion event when one is available. Start a
+long command with `background=true` and end the turn. Its exit
+notification wakes the chat. A child result or a reply to a question
+also arrives automatically. Avoid repeatedly checking from a shell.
+
+For a child or answer, `agent_wait` takes an optional `timeout_seconds`,
+from 1 to 86,400. When it
 passes, the wait ends and wakes its session with a note: a child wait says the
 child has not finished, and an answer wait says the asker no longer waits for
 that answer, which still arrives as mail. The asker can then end its turn and

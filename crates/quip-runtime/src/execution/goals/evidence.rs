@@ -321,6 +321,7 @@ pub(super) fn settle(
 fn pending(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<Option<WaitReason>> {
     if let Some(wait) = tx.agent_wait(session)? {
         return Ok(Some(match wait {
+            AgentWait::Timer { .. } => WaitReason::Timer,
             AgentWait::Child { agent_id, .. } => WaitReason::Child { session: agent_id },
             AgentWait::Answer { correlation_id, .. } => WaitReason::AgentAnswer { correlation_id },
         }));

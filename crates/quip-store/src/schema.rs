@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("system_blobs.sql"),
     include_str!("goal_inputs.sql"),
     include_str!("queued_bodies.sql"),
+    include_str!("agents/timers.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -57,6 +58,7 @@ pub(super) const CHAT_TOOLS_SCHEMA_VERSION: u32 = 18;
 pub(super) const SYSTEM_BLOBS_SCHEMA_VERSION: u32 = 19;
 pub(super) const GOAL_INPUTS_SCHEMA_VERSION: u32 = 20;
 pub(super) const QUEUED_BODIES_SCHEMA_VERSION: u32 = 21;
+pub(super) const TIMER_SCHEMA_VERSION: u32 = 22;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -330,6 +332,18 @@ pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Resu
         path,
         validate(tx, SCHEMA_VERSION)?,
         AGENT_OWED_TURN_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// Timer records are only readable starting with this step. Ordinary agent
+/// and job activity continues to use the earlier coordination schema.
+pub(super) fn activate_timers(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        TIMER_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -1559,6 +1573,33 @@ mod tests {
     }
 
     #[test]
+    fn timer_waits_fence_earlier_readers_only_after_a_verified_backup() {
+        let earlier = QUEUED_BODIES_SCHEMA_VERSION;
+        let released = Released::at(earlier);
+        let mut store = Store::open(&released.path).unwrap();
+        assert_eq!(version(&store.connection).unwrap(), earlier);
+        assert!(released.backups().is_empty());
+        let tx = store.connection.transaction().unwrap();
+        activate_timers(&tx, Some(&released.path)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            schema_objects(&store.connection),
+            schema_objects_at(TIMER_SCHEMA_VERSION)
+        );
+        let backups = released.backups();
+        assert_eq!(backups.len(), 1);
+        let backup = read_only(&released.directory.path().join(&backups[0])).unwrap();
+        assert_eq!(validate(&backup, earlier).unwrap(), earlier);
+        assert!(matches!(
+            validate(&store.connection, earlier),
+            Err(StoreError::UnsupportedSchema {
+                found: TIMER_SCHEMA_VERSION,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn queued_bodies_back_up_the_previous_release_before_fencing_its_readers() {
         let earlier = GOAL_INPUTS_SCHEMA_VERSION;
         let released = Released::at(earlier);
@@ -1658,9 +1699,12 @@ mod tests {
             .unwrap()
     }
 
-    fn current_schema_objects() -> Vec<(String, String)> {
+    /// Lazy activation creates only the objects of the requested step
+    /// and its predecessors. Later indexes may not exist yet.
+    fn schema_objects_at(version: u32) -> Vec<(String, String)> {
         let mut connection = Connection::open_in_memory().unwrap();
-        initialize_with_migrations(&mut connection, None, MIGRATIONS).unwrap();
+        let steps = (version - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, None, &MIGRATIONS[..steps]).unwrap();
         schema_objects(&connection)
     }
 
@@ -1767,7 +1811,10 @@ mod tests {
             version(&store.connection).unwrap(),
             CHAT_TOOLS_SCHEMA_VERSION
         );
-        assert_eq!(schema_objects(&store.connection), current_schema_objects());
+        assert_eq!(
+            schema_objects(&store.connection),
+            schema_objects_at(CHAT_TOOLS_SCHEMA_VERSION)
+        );
         store
             .execute(&set(chat.id, 1, ToolFlags::default()), 4)
             .unwrap();
@@ -1893,7 +1940,10 @@ mod tests {
             version(&store.connection).unwrap(),
             SYSTEM_BLOBS_SCHEMA_VERSION
         );
-        assert_eq!(schema_objects(&store.connection), current_schema_objects());
+        assert_eq!(
+            schema_objects(&store.connection),
+            schema_objects_at(SYSTEM_BLOBS_SCHEMA_VERSION)
+        );
         append(&mut store, blob(SECTION_MEDIA_TYPE)).unwrap();
         let saved = released.backups();
         assert_eq!(saved.len(), 1, "{saved:?}");
@@ -1948,7 +1998,10 @@ mod tests {
             version(&store.connection).unwrap(),
             CHAT_TOOLS_SCHEMA_VERSION
         );
-        assert_eq!(schema_objects(&store.connection), current_schema_objects());
+        assert_eq!(
+            schema_objects(&store.connection),
+            schema_objects_at(CHAT_TOOLS_SCHEMA_VERSION)
+        );
         assert_eq!(
             store.chat_tool_flags(id).unwrap().flags.no_tools,
             Some(NoTools::Builtin)

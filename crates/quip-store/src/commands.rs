@@ -267,7 +267,7 @@ fn apply_with_waiting(
                 run.final_response = Some(*id);
                 put_run(c, &run)?;
             }
-            if let Some(consumption) = consumption {
+            if let (Some(consumption), Some(lease)) = (consumption, lease) {
                 c.execute(
                     "UPDATE mailbox_cursors SET consumed = ?1 WHERE session_id = ?2",
                     params![sql_integer(consumption.through)?, session_id.to_string()],
@@ -280,7 +280,7 @@ fn apply_with_waiting(
                     },
                     now,
                 )?;
-                agents::mail_consumed(c, *session_id, consumption, now)?;
+                agents::mail_consumed(c, *session_id, lease.run_id, consumption, now)?;
             }
             // What a model request returned, in full or cut short.
             let response = match payload {
@@ -341,6 +341,21 @@ fn apply_with_waiting(
                 return Err(StoreError::Busy(
                     "pause the session executor before selecting a branch".into(),
                 ));
+            }
+            if session.active_branch != *branch_id
+                && matches!(
+                    agents::turns::wait_condition(c, *session_id)?,
+                    Some(AgentWait::Timer { .. })
+                )
+            {
+                if goals::has_active_goal(c, *session_id)?
+                    || agents::find_agent(c, *session_id)?.is_some()
+                {
+                    return Err(StoreError::Busy(
+                        "the current branch has a goal or agent waiting on a timer".into(),
+                    ));
+                }
+                agents::turns::retire_timer(c, *session_id)?;
             }
             session.active_branch = *branch_id;
             session.metadata_revision = increment(session.metadata_revision)?;
@@ -600,6 +615,7 @@ fn apply_with_waiting(
         }
         Command::RequestRunPause { lease } | Command::RequestRunStopPause { lease } => {
             let mut run = executing_run(c, *lease, true)?;
+            agents::turns::retire_timer(c, run.session_id)?;
             run.pause_requested = true;
             if matches!(command, Command::RequestRunStopPause { .. }) {
                 run.pause_reason = Some("user_requested_stop".into());
@@ -1058,6 +1074,7 @@ pub(super) fn begin_run(
     }
     // A turn of its own replaces the work turn a busy answer run owed it.
     agents::turns::clear_owed_turn(c, session_id)?;
+    agents::turns::retire_timer(c, session_id)?;
     insert_run(c, id, session_id, branch_id, now)
 }
 
@@ -1178,6 +1195,12 @@ pub(super) fn transition_run(
         ));
     }
     let leaving = !matches!(state, RunState::Running | RunState::Waiting);
+    if matches!(
+        state,
+        RunState::Paused | RunState::Cancelled | RunState::Blocked
+    ) {
+        agents::turns::retire_timer(c, run.session_id)?;
+    }
     if leaving {
         mark_started_unknown(c, run, now)?;
         run.epoch = increment(run.epoch)?;

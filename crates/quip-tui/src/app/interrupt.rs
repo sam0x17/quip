@@ -225,6 +225,10 @@ impl App {
     /// Escape without immediate steering, and `/pause`: pause the turn and, when the user
     /// can start it over, take its queue once the pause is accepted.
     pub(super) fn interrupt(&mut self, actions: &mpsc::Sender<Action>) {
+        if let Some(timer) = self.standalone_timer() {
+            self.cancel_timer(actions, timer);
+            return;
+        }
         let restore = match (&self.session, &self.branch, &self.run) {
             (Some(session), Some(branch), Some(run))
                 if self.goal_loaded

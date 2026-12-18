@@ -327,6 +327,17 @@ impl CapturedRequest {
         })
     }
 
+    /// A turn's Chat Completions payload, checking the request clock
+    /// separately so exact history comparisons can span different seconds.
+    /// Tokenizer-only requests and other protocols keep their raw JSON.
+    pub fn chat_request(&self) -> Value {
+        let mut body = self.json();
+        if self.path() == "/v1/chat/completions" {
+            check_request_clock(&mut body);
+        }
+        body
+    }
+
     /// The body as text, with invalid UTF-8 replaced.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -1233,4 +1244,57 @@ async fn send(stream: &mut TcpStream, reply: Reply, busy: &mut Busy, timing: &mu
             let _ = stream.shutdown().await;
         }
     }
+}
+
+/// Check and remove only the generated suffix on the final input to the
+/// model. Any timestamp duplicated in history still fails snapshot tests.
+pub fn check_request_clock(body: &mut Value) {
+    fn strip(value: &mut Value) -> bool {
+        let Some(text) = value.as_str() else {
+            return false;
+        };
+        let Some((message, stamp)) = text.rsplit_once("[Quip current time ") else {
+            return false;
+        };
+        let digits = stamp
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect::<String>();
+        let (wall, offset) = digits.rsplit_once(' ').unwrap();
+        assert!(matches!(offset, "+00:00]" | "-00:00]"), "{stamp}");
+        assert!(
+            matches!(
+                wall,
+                "0000-00-00 00:00:00" | "0000-00-00 00:00:00 AM" | "0000-00-00 00:00:00 PM"
+            ),
+            "{stamp}"
+        );
+        *value = Value::String(if message.is_empty() {
+            String::new()
+        } else {
+            message.strip_suffix("\n\n").unwrap().to_owned()
+        });
+        true
+    }
+    // The wire encoder can place images after the corresponding tool
+    // output, or reorder parallel replies to match the call order.
+    for message in body["messages"].as_array_mut().unwrap().iter_mut().rev() {
+        if !matches!(message["role"].as_str(), Some("user" | "tool")) {
+            break;
+        }
+        let content = &mut message["content"];
+        if let Some(parts) = content.as_array_mut() {
+            for i in (0..parts.len()).rev() {
+                if parts[i]["type"] == "text" && strip(&mut parts[i]["text"]) {
+                    if i > 0 && parts[i]["text"] == "" {
+                        parts.remove(i);
+                    }
+                    return;
+                }
+            }
+        } else if strip(content) {
+            return;
+        }
+    }
+    panic!("missing clock on model request");
 }

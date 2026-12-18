@@ -171,12 +171,12 @@ async fn exercise(crash: Crash) {
     let chunks: Vec<_> = requests
         .iter()
         .filter(|r| summary(r))
-        .map(|r| r.json())
+        .map(CapturedRequest::chat_request)
         .collect();
     let generations: Vec<_> = requests
         .iter()
         .filter(|r| !summary(r))
-        .map(|r| r.json())
+        .map(CapturedRequest::chat_request)
         .collect();
     assert_eq!(generations.len(), 2);
     assert!(generations[1]["messages"].to_string().contains(committed));

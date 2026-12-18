@@ -652,11 +652,12 @@ impl Supervisor {
                 let mut goal = read_goal(&blobs, &record)?;
                 let children = store.goal_child_states(record.id)?;
                 let running = store.running_jobs(Some(session))?;
-                // Between attempts a job can still be running when the next
-                // message arrives. Recheck the active branch in case another
+                // A job or timer can outlive the attempt that started it.
+                // Recheck the active branch in case another
                 // terminal took the message back. Leave delivery to the turn.
                 let input_ready = store.agent_wake_pending(session)?
-                    || (!running.is_empty()
+                    || ((!running.is_empty()
+                        || matches!(store.agent_wait(session)?, Some(AgentWait::Timer { .. })))
                         && store.has_queued_steering(store.get_session(session)?.active_branch)?);
                 let waiting = goal
                     .work()
@@ -671,7 +672,10 @@ impl Supervisor {
                                     .any(|&(id, state)| id == session && state.is_terminal())
                         }
                         WorkAvailability::Waiting {
-                            reason: WaitReason::AgentAnswer { .. } | WaitReason::UserAnswer { .. },
+                            reason:
+                                WaitReason::Timer
+                                | WaitReason::AgentAnswer { .. }
+                                | WaitReason::UserAnswer { .. },
                         } => input_ready,
                         WorkAvailability::Waiting {
                             reason: WaitReason::Job { job },

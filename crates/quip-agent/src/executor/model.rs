@@ -149,12 +149,13 @@ impl Executor {
     /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider, estimator, fixed, pool): (
+        (lease, provider, estimator, fixed, pool, answer): (
             RunLease,
             &ModelProvider,
             &dyn ContextEstimator,
             &FixedPrompt,
             Option<&dyn PoolAdmission>,
+            Option<AnswerTools>,
         ),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
@@ -219,6 +220,7 @@ impl Executor {
         // The summarizer's input is marked like an agent request, so data
         // cannot forge its turns or pass as the user's request.
         let marks = self.current_security().marks();
+        let maximum = plan.maximum_summary_tokens;
         let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
         let summary_cancellation = compaction::Cancellation::default();
         let mut summarizer = InTurnSummarizer::new(provider, pool).marking(marks);
@@ -259,7 +261,31 @@ impl Executor {
                 return Err(failure);
             }
         };
-        let prepared = prepared.with_controller_notes(notes);
+        let mut prepared = prepared.with_controller_notes(notes);
+        let access = match (
+            self.secrets.as_deref(),
+            self.current_tool_filter(loaded.branch.session_id).await,
+            self.current_permissions(),
+        ) {
+            (Some(secrets), Ok(filter), Ok(Some(permissions)))
+                if !self.research_workspace
+                    && compaction::Observation::permitted(permissions, &filter, answer) =>
+            {
+                Some(compaction::Observation {
+                    journal: self.journal.as_ref(),
+                    cwd: &self.tool_context.cwd,
+                    environment: &self.tool_context.environment,
+                    secrets,
+                })
+            }
+            _ => None,
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(ExecutorError::Invariant("compaction cancelled".into())),
+            _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
+            _ = prepared.observe(maximum, loaded, access) => {}
+        }
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }
@@ -303,7 +329,15 @@ impl Executor {
             .first_kept
             .and_then(|kept| projection.message_source_ids().position(|id| id == kept))
             .unwrap_or(projection.messages.len());
-        bridge::prepare_request_from(projection, kept, &self.blobs, options).is_ok()
+        bridge::prepare_turn_request(
+            projection,
+            kept,
+            &self.blobs,
+            options,
+            None,
+            Some(&crate::clock::request_time()),
+        )
+        .is_ok()
     }
 
     /// Whether the next model request blocks images.

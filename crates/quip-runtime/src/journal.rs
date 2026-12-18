@@ -227,6 +227,14 @@ impl Journal for JournalHandle {
         Box::pin(self.call(move |store| store.mail_envelope(id, &items, crate::now_ms())))
     }
 
+    fn checkpoint_tools(
+        &self,
+        id: SessionId,
+        calls: Vec<String>,
+    ) -> JournalFuture<'_, Vec<ToolSummary>> {
+        Box::pin(self.call(move |store| store.checkpoint_tools(id, &calls)))
+    }
+
     fn controller_notes(&self, id: SessionId) -> JournalFuture<'_, Option<String>> {
         Box::pin(self.call(move |store| store.checkpoint_notes(id)))
     }

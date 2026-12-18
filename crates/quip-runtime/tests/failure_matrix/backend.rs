@@ -155,7 +155,10 @@ async fn refused_endpoint_retries_within_the_configured_budget() {
         }
     ));
     daemon.stop().await;
-    let requests = provider.finish().await;
+    let mut requests = provider.finish().await;
+    for body in &mut requests {
+        quip_test_support::http::check_request_clock(body);
+    }
     assert_eq!(requests.len(), 3);
     assert!(
         requests

@@ -289,6 +289,18 @@ fn clearing_a_blocked_goal_does_not_revive_a_resolved_chat_wait() {
 /// The waiting agent still needs a full work turn to finish its assignment.
 #[test]
 fn a_nested_wait_survives_an_answer_turn_under_a_paused_root() {
+    nested_wait_under_paused_root(|grandchild| AgentWait::Child {
+        agent_id: grandchild,
+        timeout_seconds: None,
+    });
+}
+
+#[test]
+fn a_child_timer_survives_an_answer_turn_under_a_paused_root() {
+    nested_wait_under_paused_root(|_| AgentWait::Timer { timeout_seconds: 1 });
+}
+
+fn nested_wait_under_paused_root(condition: impl FnOnce(AgentId) -> AgentWait) {
     let mut f = Fixture::new();
     let child = f.spawn(f.root);
     let grandchild = f.spawn(child.id);
@@ -298,10 +310,7 @@ fn a_nested_wait_survives_an_answer_turn_under_a_paused_root() {
         .unwrap()
         .unwrap();
     let lease = work.run.lease();
-    let wait = AgentWait::Child {
-        agent_id: grandchild.id,
-        timeout_seconds: None,
-    };
+    let wait = condition(grandchild.id);
     let call = tool_call(
         &mut f,
         lease,
@@ -337,7 +346,7 @@ fn a_nested_wait_survives_an_answer_turn_under_a_paused_root() {
         .claim_agent_turn(child.id, "fixture-qwen", 12)
         .unwrap()
         .unwrap();
-    assert!(answer.answer.is_some());
+    assert!(answer.answer.as_ref().is_some_and(|answer| !answer.busy));
     consume(&mut f, child.id, child.branch_id, answer.run.lease(), 1);
     run_state(&mut f, answer.run.lease(), RunState::Completed);
     f.store.settle_agent_turn(answer.run.id, 13).unwrap();
@@ -351,6 +360,22 @@ fn a_nested_wait_survives_an_answer_turn_under_a_paused_root() {
             .is_none()
     );
 
+    let resume_at = if matches!(wait, AgentWait::Timer { .. }) {
+        assert_eq!(f.store.send_due_agent_notices(1008).unwrap(), Some(1009));
+        assert!(!f.store.agent_wait_is_ready(child.id).unwrap());
+        assert_eq!(f.store.send_due_agent_notices(1009).unwrap(), None);
+        assert!(f.store.agent_wait_is_ready(child.id).unwrap());
+        assert!(
+            f.store
+                .claim_agent_turn(child.id, "fixture-qwen", 1009)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(f.store.mailbox_cursor(child.id).unwrap().accepted, 1);
+        1010
+    } else {
+        15
+    };
     let paused = f.store.get_run(root.run_id).unwrap();
     f.store
         .execute(
@@ -358,13 +383,13 @@ fn a_nested_wait_survives_an_answer_turn_under_a_paused_root() {
                 run_id: paused.id,
                 expected_epoch: paused.epoch,
             }),
-            15,
+            resume_at,
         )
         .unwrap();
     assert!(candidates(&f).contains(&child.id));
     let wake = f
         .store
-        .claim_agent_turn(child.id, "fixture-qwen", 16)
+        .claim_agent_turn(child.id, "fixture-qwen", resume_at + 1)
         .unwrap()
         .unwrap();
     assert!(wake.answer.is_none());

@@ -4,7 +4,7 @@
 
 use super::App;
 use crate::editor::QueuedText;
-use crate::network::{Action, GOAL_RESUME, QueueTarget};
+use crate::network::{Action, GOAL_RESUME, QueueTarget, queues_for_goal};
 use quip_runtime::prompt::Attachment;
 use quip_types::{Branch, GoalStatusKind, QueuedInputKind, RunState, Session};
 
@@ -44,13 +44,10 @@ impl App {
             && session.parent_id.is_none()
             && let Some(id) = self.displayed_goal_id()
             && (self.started_goal.is_some()
-                || self.live_goal().is_some_and(|card| {
-                    matches!(
-                        card.status,
-                        GoalStatusKind::Running | GoalStatusKind::Waiting
-                    )
-                })
-                || (kind == QueuedInputKind::FollowUp && !self.is_working()))
+                || self
+                    .goal
+                    .as_ref()
+                    .is_some_and(|card| queues_for_goal(card.status, kind, self.is_working())))
         {
             return Ok(Action::QueueInput {
                 session_id: session.id,
@@ -67,7 +64,14 @@ impl App {
             .as_ref()
             .filter(|run| self.agent.is_none() && !run.state.is_terminal())
         else {
+            let check_goal = (!self.goal_loaded
+                && !self.ephemeral
+                && self.agent.is_none()
+                && session.parent_id.is_none()
+                && from_queue.and_then(QueuedText::id).is_none())
+            .then_some(kind);
             return Ok(Action::Submit {
+                check_goal,
                 session,
                 branch,
                 text,
@@ -103,6 +107,7 @@ impl App {
                     text,
                     attachments,
                     from_queue,
+                    check_goal: None,
                     supersede: Some(run.lease()),
                 })
             }
@@ -159,6 +164,34 @@ mod tests {
         app.editor.set_text(text).unwrap();
         assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
         rx.try_recv().ok()
+    }
+
+    #[test]
+    fn enter_before_the_first_goal_card_keeps_the_input_kind() {
+        for (modifiers, kind) in [
+            (KeyModifiers::NONE, QueuedInputKind::Steering),
+            (KeyModifiers::ALT, QueuedInputKind::FollowUp),
+        ] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(2);
+            app.editor.set_text("consider this").unwrap();
+            assert!(!app.key(key(KeyCode::Enter, modifiers), &tx));
+            assert!(matches!(rx.try_recv(), Ok(Action::Submit {
+                check_goal: Some(check),
+                text,
+                ..
+            }) if check == kind && text == "consider this"));
+
+            let mut app = attached();
+            app.goal_loaded = true;
+            assert!(matches!(
+                enter(&mut app, "next"),
+                Some(Action::Submit {
+                    check_goal: None,
+                    ..
+                })
+            ));
+        }
     }
 
     /// A stopped chat turn yields under the lease the client last read,

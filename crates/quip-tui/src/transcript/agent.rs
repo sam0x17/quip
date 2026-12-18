@@ -12,7 +12,7 @@
 
 use super::{
     Entry, EntryKind, MAX_SCAN_BYTES, Rows, TRUNCATED,
-    compact::{clip, cut},
+    compact::{clip, cut, running},
     fragment, fragment_of,
     group::{CallView, ToolKind},
     sanitize,
@@ -28,6 +28,7 @@ use ratatui::{
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 /// The names of the chat's parent and child agents, by session ID. The
 /// terminal client asks the daemon for them with the history that shows
@@ -78,6 +79,7 @@ pub(super) enum AgentCall {
     },
     WaitChild(Option<SessionId>),
     WaitAnswer(Option<MailId>),
+    WaitTimer(String),
     Interrupt(Option<SessionId>),
     FollowUp {
         agent: Option<SessionId>,
@@ -136,6 +138,16 @@ impl AgentCall {
             },
             "agent_wait" if text("kind") == Some("answer") => {
                 Self::WaitAnswer(mail("correlation_id"))
+            }
+            "agent_wait" if text("kind") == Some("timer") => {
+                let duration = args
+                    .get("timeout_seconds")
+                    .and_then(Value::as_u64)
+                    .and_then(|seconds| running(Duration::from_secs(seconds)));
+                Self::WaitTimer(match duration {
+                    Some(time) => format!("timer for {time}"),
+                    None => "timer".into(),
+                })
             }
             "agent_wait" => Self::WaitChild(id("agent_id")),
             "agent_interrupt" => Self::Interrupt(id("agent_id")),
@@ -217,6 +229,7 @@ impl AgentCall {
                 ..
             } => text(name) + objective.len() + text(model) + text(workspace) + 16,
             Self::Send { body, .. } => body.len() + 64,
+            Self::WaitTimer(label) => label.len(),
             Self::FollowUp { objective, .. } => objective.len() + 32,
             Self::MailRead(mail) => 16 * mail.len() + 16,
             Self::Plan {
@@ -1139,6 +1152,14 @@ fn single(rows: &mut Rows, width: u16, call: &CallView<'_>) {
                 lead.push(styles.text(format!(" (question {})", short(question))));
             }
         }
+        Some(AgentCall::WaitTimer(label)) => {
+            // The receipt confirms registration, not how long the chat waited.
+            let verb = match call.receipt() {
+                Some(Receipt::Wait(true)) => "Set ",
+                _ => "Requested ",
+            };
+            lead.extend([styles.text(verb), styles.text(label)]);
+        }
         Some(AgentCall::Send {
             recipient,
             kind,
@@ -1305,6 +1326,7 @@ pub(super) fn live_words(call: &CallView<'_>) -> (String, Option<String>) {
         Some(AgentCall::Send { recipient, .. }) => named("Messaging", recipient),
         Some(AgentCall::WaitChild(id)) => named("Waiting for", id),
         Some(AgentCall::WaitAnswer(_)) => ("Waiting for an answer".into(), None),
+        Some(AgentCall::WaitTimer(label)) => ("Setting".into(), Some(label.clone())),
         Some(AgentCall::Interrupt(id)) => named("Pausing", id),
         Some(AgentCall::FollowUp { agent, objective }) if objective.trim().is_empty() => {
             named("Resuming", agent)
@@ -1359,6 +1381,7 @@ pub(super) fn title(call: &CallView<'_>) -> (String, String) {
                 .map(|question| format!(" to question {}", short(question)))
                 .unwrap_or_default(),
         ),
+        Some(AgentCall::WaitTimer(label)) => (label.clone(), String::new()),
         Some(AgentCall::Plan {
             steps, children, ..
         }) => (
@@ -1486,6 +1509,16 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
                 Some(Receipt::Wait(false)) => "The answer had already arrived".into(),
                 _ => "The turn ended; Quip wakes it when the answer arrives".into(),
             });
+        }
+        Some(AgentCall::WaitTimer(_)) => {
+            asked.push("Wait until the timer expires or a message arrives.".into());
+            if let Some(Receipt::Wait(waiting)) = receipt {
+                done.push(if *waiting {
+                    "Timer set".into()
+                } else {
+                    "No wait needed".into()
+                });
+            }
         }
         Some(AgentCall::Interrupt(id)) => {
             let who = name(names, *id);
