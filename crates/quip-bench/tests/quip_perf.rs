@@ -522,6 +522,89 @@ fn a_run_is_ingested_compared_published_and_checked() {
 }
 
 #[test]
+fn republishing_a_sidecar_checks_for_conflicts_before_writing() {
+    let sandbox = Sandbox::new();
+    let docs = sandbox.docs();
+    let reports = docs.join("reports");
+    let run = sandbox.run("source", |_| {});
+    fs::create_dir_all(&reports).unwrap();
+    let alias = sandbox.base.join("alias");
+    std::os::unix::fs::symlink(&reports, &alias).unwrap();
+    let first = sandbox.quip_perf(&[
+        "report",
+        "--keep-verdicts",
+        "--publish",
+        run.to_str().unwrap(),
+        alias.to_str().unwrap(),
+    ]);
+    assert!(first.status.success(), "{}", text(&first));
+    let name = "2026-12-15-mac-m5max-128g-b34ec43.json";
+    let sidecar = reports.join(name);
+    let snapshot = || {
+        [
+            fs::read(&sidecar).unwrap(),
+            fs::read(sidecar.with_extension("md")).unwrap(),
+            fs::read(docs.join("README.md")).unwrap(),
+        ]
+    };
+    let original = snapshot();
+    assert!(
+        String::from_utf8_lossy(&original[2])
+            .contains("reports/2026-12-15-mac-m5max-128g-b34ec43.md")
+    );
+    let link = sandbox.base.join("report.json");
+    std::os::unix::fs::symlink(&sidecar, &link).unwrap();
+    criterion_run(
+        &sandbox.base.join("criterion"),
+        "stream/sse_decode",
+        2_000.0,
+    );
+    let republish = |input: &Path, replace: bool| {
+        let mut args = vec![
+            "report",
+            "--ingest-criterion",
+            "criterion",
+            "--baselines",
+            "docs/performance/baselines",
+            "--publish",
+            input.to_str().unwrap(),
+            reports.to_str().unwrap(),
+        ];
+        if replace {
+            args.push("--replace");
+        }
+        sandbox.quip_perf(&args)
+    };
+    for input in [&sidecar, &alias.join(name), &link] {
+        let refused = republish(input, false);
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--replace"));
+        assert_eq!(snapshot(), original);
+    }
+    assert!(link.is_symlink());
+    assert!(!link.with_extension("md").exists());
+
+    // The reverse alias also matters. A symlink in the destination
+    // must not let a raw rewrite change files before the conflict check.
+    for extension in ["json", "md"] {
+        let out = sidecar.with_extension(extension);
+        fs::remove_file(&out).unwrap();
+        std::os::unix::fs::symlink(run.join(format!("report.{extension}")), &out).unwrap();
+        let refused = republish(&run, false);
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--replace"));
+        assert_eq!(snapshot(), original);
+        assert!(out.is_symlink());
+    }
+
+    let replaced = republish(&alias.join(name), true);
+    assert!(replaced.status.success(), "{}", text(&replaced));
+    assert_ne!(snapshot()[0], original[0]);
+    let check = sandbox.quip_perf(&["report", "--check", docs.to_str().unwrap()]);
+    assert!(check.status.success(), "{}", text(&check));
+}
+
+#[test]
 fn a_user_named_like_a_field_leaves_the_report_intact() {
     let sandbox = Sandbox::new();
     let docs = sandbox.docs();

@@ -942,6 +942,7 @@ mod mail_formats {
             accepted: vec![MailTime {
                 mail: question.id,
                 at: asked,
+                clock: None,
             }],
             answered: Vec::new(),
             owed: vec![MailObligation {
@@ -1072,6 +1073,10 @@ mod mail_formats {
             accepted: vec![MailTime {
                 mail: items[0].item.mail.id,
                 at,
+                clock: Some(MailClock {
+                    offset_seconds: -5 * 3600,
+                    twelve_hour: true,
+                }),
             }],
             ..MailEnvelope::default()
         };
@@ -1081,7 +1086,7 @@ mod mail_formats {
         let expected = format!(
             "Agent mail: 2 messages, delivered automatically. You do not need to check for mail.\n\
              \n\
-             1. update {first} from external sender \"gent:alice@anza\" (outside Quip, message_id {message}), 14:03:05\n   \
+             1. update {first} from external sender \"gent:alice@anza\" (outside Quip, message_id {message}), 1970-01-01 09:03:05 AM -05:00\n   \
              This message expects a reply. agent_send cannot reach this sender; reply with the tools of the service that delivered it, giving message_id {message}.\n   \
              first body line\n   \
              second body line\n\

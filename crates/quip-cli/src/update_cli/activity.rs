@@ -70,7 +70,7 @@ fn status(phase: Phase, elapsed: Duration) -> String {
     let total = match phase {
         Phase::Checking => return format!("Checking for updates · {spent}"),
         Phase::Installing => return format!("Installing Quip · {spent}"),
-        Phase::Waiting => return format!("Waiting for active turns · {spent}"),
+        Phase::Waiting => return format!("Waiting for active turns and background jobs · {spent}"),
         Phase::Building(total) => total,
     };
     if elapsed >= total {

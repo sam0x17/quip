@@ -1805,12 +1805,6 @@ fn preview(text: &str, chars: usize) -> String {
     cut
 }
 
-/// The UTC time of day of `at`, to the minute.
-fn clock_minutes(at: TimestampMs) -> String {
-    let minutes = at / 60_000;
-    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
-}
-
 fn active_agents(active: i64, limit: u16) -> String {
     let plural = if active == 1 { "" } else { "s" };
     format!("you already have {active} active agent{plural} (limit {limit})")

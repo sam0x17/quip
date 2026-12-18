@@ -392,7 +392,7 @@ pub(super) fn send(
     } else {
         mail
     };
-    let correlation_id = correlation(c, mail)?;
+    let correlation_id = correlation(c, mail, now)?;
     let finished = recipient
         .as_ref()
         .filter(|child| matches!(child.state, AgentState::Complete | AgentState::Failed));
@@ -569,7 +569,7 @@ fn follow_up(
     put_agent(c, &mut child, now)
 }
 
-fn correlation(c: &Connection, mail: &AgentMail) -> Result<MailId> {
+fn correlation(c: &Connection, mail: &AgentMail, now: TimestampMs) -> Result<MailId> {
     let Some(reply_to) = mail.reply_to else {
         return Ok(mail.id);
     };
@@ -582,7 +582,7 @@ fn correlation(c: &Connection, mail: &AgentMail) -> Result<MailId> {
         return Err(bad_reply(c, mail, reply_to)?);
     }
     if mail.kind == MailKind::Answer
-        && let Some(refusal) = answered(c, reply_to)?
+        && let Some(refusal) = answered(c, reply_to, now)?
     {
         return Err(StoreError::Conflict(refusal));
     }
@@ -643,7 +643,7 @@ pub(super) fn implicit_answer(
 
 /// Why a second answer to `question` is refused, if it has an answer: who
 /// sent the first, when, and how it began.
-fn answered(c: &Connection, question: MailId) -> Result<Option<String>> {
+fn answered(c: &Connection, question: MailId, now: TimestampMs) -> Result<Option<String>> {
     let first: Option<(String, String, Option<i64>)> = c
         .query_row(
             "SELECT m.record, a.record, a.accepted_at FROM mail m
@@ -666,11 +666,15 @@ fn answered(c: &Connection, question: MailId) -> Result<Option<String>> {
         _ if context.captured => "your final message, which Quip sent as the answer,",
         _ => "you",
     };
-    let at = accepted_at
-        .map(|at| format!(" at {}", clock_minutes(at.max(0) as u64)))
+    let when = accepted_at
+        .and_then(|at| now.checked_sub(u64::try_from(at).ok()?))
+        .map(|age| match age / 1_000 {
+            0 => " just now".into(),
+            seconds => format!(" {} ago", quip_types::models::human_duration(seconds)),
+        })
         .unwrap_or_default();
     Ok(Some(format!(
-        "Not sent: {} was already answered by {by}{at}: '{}'. Send an update with reply_to to add to it.",
+        "Not sent: {} was already answered by {by}{when}: '{}'. Send an update with reply_to to add to it.",
         short_id(question),
         preview(&item.mail.body, 120)
     )))

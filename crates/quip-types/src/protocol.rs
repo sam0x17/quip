@@ -345,6 +345,20 @@ pub enum SessionShellActivity {
     Finished,
 }
 
+/// Work that outlives the model turn that started it. Both can be present.
+/// This is separate from commands the user entered with `!`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBackground {
+    pub running_job: bool,
+    pub standalone_timer: bool,
+}
+
+impl SessionBackground {
+    pub fn is_empty(&self) -> bool {
+        !self.running_job && !self.standalone_timer
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCard {
     pub active_run: Option<Run>,
@@ -353,6 +367,9 @@ pub struct SessionCard {
     /// Shell-only chats can be resumed without exposing commands or output in the picker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<SessionShellActivity>,
+    /// Presence only. The picker never needs commands, output or timer IDs.
+    #[serde(default, skip_serializing_if = "SessionBackground::is_empty")]
+    pub background: SessionBackground,
     /// The active goal, or the most recently updated historical goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalCard>,

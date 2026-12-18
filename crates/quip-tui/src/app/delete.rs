@@ -324,7 +324,7 @@ impl App {
             ]
         } else {
             vec![
-                "Deleting archives the chat and cancels any paused work. Restore it later with:"
+                "Deleting archives the chat and cancels any paused work, timers and background jobs. Restore it later with:"
                     .to_owned(),
                 format!("  quip session unarchive {}", target.id),
             ]
@@ -383,7 +383,19 @@ impl App {
         let (before, after) = if ephemeral {
             ("Discard ephemeral chat ", "? It cannot be restored.")
         } else {
-            ("Delete chat ", "?")
+            let background = self
+                .rows
+                .iter()
+                .find(|row| row.session.id == session.id)
+                .map(|row| row.coordination.background)
+                .unwrap_or_default();
+            let question = match (background.running_job, background.standalone_timer) {
+                (true, true) => "Stop jobs, cancel timer and delete chat ",
+                (true, false) => "Stop background jobs and delete chat ",
+                (false, true) => "Cancel timer and delete chat ",
+                (false, false) => "Delete chat ",
+            };
+            (question, "?")
         };
         let room = width.saturating_sub(before.width() + after.width());
         let label = truncate(&self.chat_label(session), room.max(1), "…");

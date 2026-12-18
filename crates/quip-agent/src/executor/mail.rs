@@ -81,11 +81,10 @@ impl Executor {
             .journal
             .mail_envelope(branch.session_id, items.clone())
             .await?
-            .map(|envelope| {
-                Box::new(MailEnvelope {
-                    staging: Some(staging),
-                    ..envelope
-                })
+            .map(|mut envelope| {
+                crate::clock::date_mail(&mut envelope.accepted);
+                envelope.staging = Some(staging);
+                Box::new(envelope)
             });
         // Append and consume in one transaction. A failed append leaves the
         // delivered prefix unread. After a successful append, retries rebuild

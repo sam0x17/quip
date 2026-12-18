@@ -186,6 +186,9 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     };
     let detached = job(&fixture, lease, first);
     assert!(fixture.store.record_job(&detached, limits, 4).unwrap());
+    let card = fixture.store.session_card(fixture.root).unwrap();
+    assert!(card.background.running_job);
+    assert!(!card.background.standalone_timer);
     assert_eq!(
         version(&fixture),
         16,

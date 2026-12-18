@@ -630,7 +630,7 @@ fn publishing_writes_named_files_and_refreshes_the_index() {
         reports.join("2026-12-15-mac-m5max-128g-b34ec43.json")
     );
     assert_eq!(published.markdown, published.sidecar.with_extension("md"));
-    assert_eq!(published.index.as_deref(), Some(readme.as_path()));
+    assert_eq!(published.index, Some(readme.canonicalize().unwrap()));
     let sidecar = fs::read_to_string(&published.sidecar).unwrap();
     assert!(sidecar.contains("Measured in ~/workspace/quip."));
     assert!(!sidecar.contains("/Users/sam"));

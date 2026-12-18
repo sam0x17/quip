@@ -9,6 +9,7 @@ mod agents;
 mod archive;
 mod blobs;
 mod branch_summary;
+mod card_counts;
 mod chat_models;
 mod chat_tools;
 mod commands;
@@ -104,6 +105,7 @@ pub struct Store {
     connection: Connection,
     path: Option<PathBuf>,
     limits: MailLimits,
+    card_counts: card_counts::Cache,
 }
 
 /// Whether this transaction applied a command or returned its historical receipt.
@@ -151,6 +153,17 @@ impl Store {
         check: impl Fn(&ProcessIdentity) -> bool + Send + Sync + 'static,
     ) {
         self.process_exited = Some(Box::new(check));
+    }
+
+    fn from_connection(connection: Connection, path: Option<PathBuf>) -> Self {
+        Self {
+            connection,
+            path,
+            limits: MailLimits::default(),
+            queue_blobs: None,
+            process_exited: None,
+            card_counts: Default::default(),
+        }
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -219,13 +232,7 @@ impl Store {
                 return Err(StoreError::Invalid("could not set test page limit".into()));
             }
         }
-        Ok(Self {
-            connection,
-            path: Some(path),
-            limits: MailLimits::default(),
-            queue_blobs: None,
-            process_exited: None,
-        })
+        Ok(Self::from_connection(connection, Some(path)))
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -233,13 +240,7 @@ impl Store {
         // Temporary b-trees (including sorts) must stay in this process too.
         connection.pragma_update(None, "temp_store", "MEMORY")?;
         schema::initialize(&mut connection, None)?;
-        Ok(Self {
-            connection,
-            path: None,
-            limits: MailLimits::default(),
-            queue_blobs: None,
-            process_exited: None,
-        })
+        Ok(Self::from_connection(connection, None))
     }
 
     /// Read an existing success before admission checks. This is historical
@@ -359,17 +360,13 @@ impl Store {
         Ok((card, goal))
     }
 
-    fn session_summary(&self, snapshot: &Connection, id: SessionId) -> Result<SessionCard> {
+    fn session_summary(
+        &self,
+        snapshot: &rusqlite::Transaction<'_>,
+        id: SessionId,
+    ) -> Result<SessionCard> {
         let active_run = self.active_run(id)?;
-        let key = id.to_string();
-        let (message_count, saved_shell): (u64, bool) = snapshot
-            .prepare_cached(
-                "SELECT COUNT(*) FILTER (WHERE kind = 'message'),
-                        COUNT(*) FILTER (WHERE kind = 'user_shell') > 0
-                 FROM (SELECT json_extract(record, '$.payload.type') AS kind
-                       FROM nodes WHERE session_id = ?1)",
-            )?
-            .query_row([&key], |row| Ok((read_u64(row, 0)?, row.get(1)?)))?;
+        let (message_count, saved_shell) = self.card_counts.read(snapshot, id)?;
         let shell = if user_shell::running_in_session(snapshot, id)? {
             Some(SessionShellActivity::Running)
         } else {
@@ -382,7 +379,7 @@ impl Store {
                    AND json_extract(record, '$.payload.data.role') = 'user'
                  ORDER BY ordinal LIMIT 1",
             )?
-            .query_row([&key], |row| row.get::<_, String>(0))
+            .query_row([id.to_string()], |row| row.get::<_, String>(0))
             .optional()?;
         let mut first_prompt = None;
         if let Some(record) = record {
@@ -410,6 +407,7 @@ impl Store {
             first_prompt,
             message_count,
             shell,
+            background: activity::background(snapshot, id)?,
             goal: None,
             agent: self.agent_card(id)?,
             mail: None,
@@ -1349,9 +1347,8 @@ fn mailbox(c: &Connection, id: SessionId) -> Result<MailboxCursor> {
 }
 fn last_sequence(c: &Connection) -> Result<EventSequence> {
     Ok(
-        c.query_row("SELECT coalesce(max(sequence), 0) FROM events", [], |r| {
-            read_u64(r, 0)
-        })?,
+        c.prepare_cached("SELECT coalesce(max(sequence), 0) FROM events")?
+            .query_row([], |r| read_u64(r, 0))?,
     )
 }
 fn emit(c: &Connection, id: SessionId, event: Event, now: TimestampMs) -> Result<EventSequence> {

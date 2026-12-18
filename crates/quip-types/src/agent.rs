@@ -1412,6 +1412,17 @@ pub enum MailRelation {
 pub struct MailTime {
     pub mail: MailId,
     pub at: TimestampMs,
+    /// Set when staging new mail. Older nodes retain their original time of day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<MailClock>,
+}
+
+/// The receiving host's clock at staging, with the offset that applied
+/// when this message arrived. Replaying a node never consults the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailClock {
+    pub offset_seconds: i32,
+    pub twelve_hour: bool,
 }
 
 /// A question between the recipient and `peer`.

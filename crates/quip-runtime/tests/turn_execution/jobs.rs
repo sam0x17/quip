@@ -1035,6 +1035,67 @@ async fn explicit_background_bash_detaches_without_mail_and_wakes_once() {
     daemon.stop().await;
 }
 
+/// A service update must wait for the job even after its turn is complete.
+#[tokio::test]
+async fn ordinary_shutdown_waits_for_a_detached_job_without_an_active_turn() {
+    use quip_runtime::{abort_shutdown, lifecycle_status, prepare_shutdown};
+
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let gate = Gate::new(&fixture, "gate");
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    let args = json!({"command": gate.build(0), "background": true});
+    reply(&mut call, &tool("build", "bash", args)).await;
+    let (call, _) = requests.root().await;
+    close(&mut client, root.id, call, "Building.").await;
+    assert!(client_idle(&mut client, root.id).await);
+    let running = jobs(&mut client, None).await;
+    assert_eq!(running.len(), 1);
+
+    let initial = lifecycle_status(&mut client).await.unwrap();
+    let ticket = ShutdownTicket::new(&initial, false);
+    let refused = prepare_shutdown(&mut client, &ticket).await.unwrap();
+    assert!(refused.admission_open);
+    let operation = refused.operation.unwrap();
+    assert_eq!(operation.phase, ShutdownPhase::Refused);
+    assert!(operation.reason.unwrap().contains("background jobs"));
+    assert_eq!(jobs(&mut client, None).await, running);
+
+    gate.open().await;
+    let (call, body) = requests.root().await;
+    let (event, _) = job_notice(&mut client, root.id, &body).await;
+    assert!(matches!(
+        event,
+        MailEvent::JobExited { job, exit_code: Some(0), .. } if job == running[0].id
+    ));
+    close(&mut client, root.id, call, "Built.").await;
+    assert!(jobs(&mut client, None).await.is_empty());
+
+    // The supervisor releases the last turn owner just after recording its exit.
+    let ticket = bounded(async {
+        loop {
+            let status = lifecycle_status(&mut client).await.unwrap();
+            let ticket = ShutdownTicket::new(&status, false);
+            let result = prepare_shutdown(&mut client, &ticket).await.unwrap();
+            match result.operation.unwrap().phase {
+                ShutdownPhase::Prepared => break ticket,
+                ShutdownPhase::Refused => sleep(Duration::from_millis(10)).await,
+                phase => panic!("unexpected shutdown phase {phase:?}"),
+            }
+        }
+    })
+    .await;
+    let aborted = abort_shutdown(&mut client, &ticket).await.unwrap();
+    assert!(aborted.admission_open);
+    daemon.stop().await;
+}
+
 /// A root's turn completes while its command runs in the background, and the
 /// exit starts the root's next turn.
 #[tokio::test]
@@ -2297,6 +2358,128 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
     assert!(!spool(&fixture, survives.id).exists());
     assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
     daemon.stop().await;
+}
+
+/// While the shell is still identifiable, stop its whole group. If it
+/// already exited and was reaped, wait for the last writer instead of
+/// guessing who owns its old group. In either case a slow spool flush
+/// must finish before a single notice wakes the chat.
+#[tokio::test]
+async fn stopping_a_reattached_job_preserves_the_last_output_and_wakes_once() {
+    use quip_tools::process::{Liveness, identity, liveness};
+    use rustix::{
+        fs::{FlockOperation, flock},
+        process::{Pid, WaitId, WaitIdOptions, waitid},
+    };
+    use std::io::Write;
+
+    for shell_exits_first in [false, true] {
+        let fixture = Fixture::new();
+        let (listener, endpoint) = listener().await;
+        let config = job_config(&fixture, &endpoint, (4, 4));
+        let (daemon, mut client) = fixture.start_config(Some(config.clone())).await;
+        let root = fixture.session(&mut client).await;
+        let mut requests = Requests::new(&listener);
+        let run = start_turn(&mut client, &root).await;
+        let (mut call, _) = requests.root().await;
+        let wait = |file: &str| {
+            format!(
+                "n=0; while test ! -e {file} && test $n -lt 600; do n=$((n+1)); sleep 0.05; done"
+            )
+        };
+        let command = format!(
+            "echo started; /bin/sh -c 'echo $$ > writer; {}; echo writer-finished' & {}; exit 0",
+            wait("finish-writer"),
+            wait("finish-shell")
+        );
+        let args = json!({"command": command, "background": true});
+        reply(&mut call, &tool("build", "bash", args)).await;
+        let (call, _) = requests.root().await;
+        let calls = invocations(&mut client, run.id).await;
+        let job = detached(&mut client, &calls[0]).await;
+        close(&mut client, root.id, call, "Running.").await;
+        let writer = bounded(async {
+            loop {
+                if let Ok(pid) = fs::read_to_string(fixture.cwd.join("writer"))
+                    && let Ok(pid) = pid.trim().parse()
+                {
+                    break identity(pid).unwrap().unwrap();
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        drop(client);
+        daemon.stop().await;
+
+        // Simulate the spooler's last write taking longer than 250 ms.
+        let path = spool(&fixture, job.id);
+        let mut pending = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        flock(&pending, FlockOperation::LockShared).unwrap();
+        let (daemon, mut client) = fixture.start_config(Some(config)).await;
+        let wait_for_reaper = || async {
+            let pid = Pid::from_raw(job.process.pid as i32).unwrap();
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            bounded(async {
+                loop {
+                    match waitid(WaitId::Pid(pid), options) {
+                        Err(rustix::io::Errno::CHILD) => break,
+                        Ok(_) => sleep(Duration::from_millis(10)).await,
+                        Err(error) => panic!("unexpected wait error: {error}"),
+                    }
+                }
+            })
+            .await;
+        };
+        if shell_exits_first {
+            fs::write(fixture.cwd.join("finish-shell"), "").unwrap();
+            wait_for_reaper().await;
+            assert!(!quip_tools::process::kill_group(&job.process).unwrap());
+        }
+        let (stopped, ()) = tokio::join!(
+            ask(&mut client, ClientAction::KillJob { job_id: job.id }),
+            async {
+                if shell_exits_first {
+                    requests.none(Duration::from_millis(300)).await;
+                    assert_eq!(liveness(&writer), Liveness::Running);
+                    fs::write(fixture.cwd.join("finish-writer"), "").unwrap();
+                } else {
+                    wait_for_reaper().await;
+                }
+                bounded(async {
+                    while !matches!(liveness(&writer), Liveness::Exited | Liveness::Reused) {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                requests.none(Duration::from_millis(500)).await;
+                assert!(path.exists());
+                writeln!(pending, "last bytes").unwrap();
+                flock(&pending, FlockOperation::Unlock).unwrap();
+            }
+        );
+        let ServerResult::Jobs(stopped) = stopped else {
+            panic!("expected the settled job");
+        };
+        assert_eq!(stopped.len(), 1);
+        let state = if shell_exits_first {
+            JobState::Exited
+        } else {
+            JobState::Killed
+        };
+        assert_eq!((stopped[0].id, stopped[0].state), (job.id, state));
+        let (call, body) = requests.root().await;
+        let (event, notice) = job_notice(&mut client, root.id, &body).await;
+        let output = recovered_output(&fixture, &event, &notice);
+        assert!(output.contains("last bytes"));
+        assert_eq!(output.contains("writer-finished"), shell_exits_first);
+        close(&mut client, root.id, call, "Noted.").await;
+        requests.none(Duration::from_millis(300)).await;
+        assert!(jobs(&mut client, None).await.is_empty());
+        assert_eq!(inbox(&mut client, root.id).await.len(), 1);
+        assert!(!path.exists());
+        daemon.stop().await;
+    }
 }
 
 /// A job that a restarted daemon re-attaches keeps busy the directory its

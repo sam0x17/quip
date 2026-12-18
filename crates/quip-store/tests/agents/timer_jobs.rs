@@ -76,6 +76,45 @@ fn read_exit_and_finish(f: &mut Fixture, lease: RunLease, job: JobId, sequence: 
 }
 
 #[test]
+fn a_timer_and_a_detached_command_share_one_activity_row() {
+    let (mut f, job) = waiting_with_job();
+    f.reopen();
+    let view = quip_store::MailView::running(PausedRootMail::Hold);
+    let card = f.store.picker_card(f.root, view, 13).unwrap().0;
+    assert!(card.active_run.is_none() && card.shell.is_none());
+    assert!(card.background.running_job && card.background.standalone_timer);
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "Running bash");
+    assert_eq!(rows[0].run_id, None);
+    let json = serde_json::to_string(&(rows, card)).unwrap();
+    assert!(!json.contains("cargo build"));
+    assert!(!json.contains(&job.to_string()));
+
+    let timer = f
+        .store
+        .mailbox_summary(f.root, view, 14)
+        .unwrap()
+        .timer
+        .unwrap();
+    assert!(f.store.cancel_timer(f.root, timer).unwrap());
+    f.reopen();
+    let card = f.store.picker_card(f.root, view, 15).unwrap().0;
+    assert!(card.background.running_job && !card.background.standalone_timer);
+    assert_eq!(f.store.list_activity().unwrap().len(), 1);
+    exit(&mut f, job, 16);
+    assert!(
+        f.store
+            .picker_card(f.root, view, 17)
+            .unwrap()
+            .0
+            .background
+            .is_empty()
+    );
+    assert!(f.store.list_activity().unwrap().is_empty());
+}
+
+#[test]
 fn job_exit_wins_before_the_claim_even_if_the_timer_already_expired() {
     for expired in [false, true] {
         let (mut f, job) = waiting_with_job();

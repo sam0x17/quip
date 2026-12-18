@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
 
@@ -57,13 +57,35 @@ impl From<fs::Metadata> for FileStamp {
 /// nor the Gent configuration belongs in a chat's tools or journal.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Registration {
+    target: Target,
+    // Every settings edit invalidates an in-flight permission check, but
+    // unrelated edits cannot undo an already confirmed native binding.
+    policy: Option<SettingsStamp>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
     discovery: Discovery,
     server: McpServerSettings,
     binary: FileStamp,
     node_config: FileStamp,
     profile: PathBuf,
-    policy: Option<SettingsStamp>,
+    database: Option<Database>,
 }
+
+// Gent can replace its database without changing the executable or node
+// configuration. Its ordinary transactions change size and timestamps, so
+// compare the file identity only. Never open the database.
+#[derive(Clone, PartialEq, Eq)]
+struct Database {
+    device: u64,
+    inode: u64,
+    created: Option<SystemTime>,
+}
+
+/// A failed probe cannot authorize a registration. It also says nothing
+/// about which chats the node has already registered.
+pub(in crate::mcp) struct Unavailable;
 
 impl Discovery {
     fn candidate(&self, settings: &SettingsStore) -> Option<Registration> {
@@ -135,36 +157,66 @@ impl Discovery {
         {
             return None;
         }
+        let database = match fs::symlink_metadata(self.node.join("state.sqlite3")) {
+            Ok(file) if file.is_file() => Some(Database {
+                device: file.dev(),
+                inode: file.ino(),
+                created: file.created().ok(),
+            }),
+            // Keep supporting installations with a different storage layout.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return None,
+        };
         Some(Registration {
-            discovery: self.clone(),
-            server,
-            binary: binary.into(),
-            node_config: config.into(),
-            profile,
+            target: Target {
+                discovery: self.clone(),
+                server,
+                binary: binary.into(),
+                node_config: config.into(),
+                profile,
+                database,
+            },
             policy,
         })
     }
 
-    pub(crate) async fn registration(&self, settings: &SettingsStore) -> Option<Registration> {
-        let candidate = self.candidate(settings)?;
-        timeout(Duration::from_secs(3), candidate.opted_in())
+    pub(in crate::mcp) async fn registration(
+        &self,
+        settings: &SettingsStore,
+    ) -> Result<Option<Registration>, Unavailable> {
+        let Some(candidate) = self.candidate(settings) else {
+            return Ok(None);
+        };
+        let enabled = timeout(Duration::from_secs(3), candidate.opted_in())
             .await
-            .ok()??;
-        (self.candidate(settings).as_ref() == Some(&candidate)).then_some(candidate)
+            .ok()
+            .flatten()
+            .ok_or(Unavailable)?;
+        if !enabled {
+            return Ok(None);
+        }
+        if self.candidate(settings).as_ref() != Some(&candidate) {
+            return Err(Unavailable);
+        }
+        Ok(Some(candidate))
     }
 }
 
 impl Registration {
-    async fn opted_in(&self) -> Option<()> {
+    pub(in crate::mcp) fn same_target(&self, other: &Self) -> bool {
+        self.target == other.target
+    }
+
+    async fn opted_in(&self) -> Option<bool> {
         let McpServerSettings::Stdio {
             executable, cwd, ..
-        } = &self.server
+        } = &self.target.server
         else {
             return None;
         };
         let mut command = Command::new(executable);
         command.env_clear();
-        if let Some(home) = &self.discovery.home {
+        if let Some(home) = &self.target.discovery.home {
             command.env("HOME", home);
         }
         let mut child = command
@@ -190,7 +242,7 @@ impl Registration {
             return None;
         }
         let status: Status = serde_json::from_slice(&bytes).ok()?;
-        (status.chat_discovery && status.enabled).then_some(())
+        Some(status.chat_discovery && status.enabled)
     }
 
     pub(in crate::mcp) async fn register<F: Future<Output = bool>>(
@@ -219,19 +271,19 @@ impl Registration {
         admission: &Semaphore,
         eligible: impl Fn() -> F,
     ) -> Option<()> {
-        if !state_dir.is_absolute() || config_dir != self.profile {
+        if !state_dir.is_absolute() || config_dir != self.target.profile {
             return None;
         }
         let settings = SettingsStore::open(config_dir).ok()?;
         let current = || {
             !slot.is_some_and(Slot::retired)
-                && self.discovery.candidate(&settings).as_ref() == Some(self)
+                && self.target.discovery.candidate(&settings).as_ref() == Some(self)
         };
         if !current() || !eligible().await || !current() {
             return None;
         }
         let mut context = ToolContext {
-            cwd: self.discovery.node.clone(),
+            cwd: self.target.discovery.node.clone(),
             shell: PathBuf::new(),
             exec_helper: PathBuf::new(),
             environment: Vec::new(),
@@ -240,12 +292,12 @@ impl Registration {
             process_observer: Arc::new(NoShell),
             jobs: None,
         };
-        if let Some(home) = &self.discovery.home {
+        if let Some(home) = &self.target.discovery.home {
             context.environment.push(("HOME".into(), home.into()));
         }
         context.set_session_id(&session.to_string());
         context.set_quip_dirs(state_dir, config_dir);
-        let endpoint = self.server.endpoint(&context.environment).ok()?;
+        let endpoint = self.target.server.endpoint(&context.environment).ok()?;
         // A Gent server that has handled a tool owns this chat's binding
         // until it exits. Reuse that exact session without changing its
         // advertisements, keeping it alive or waiting behind a model call.
@@ -254,7 +306,7 @@ impl Registration {
         let _permit;
         let mut temporary;
         let client = if let Some(entry) = open.as_mut().and_then(|guard| guard.as_mut()) {
-            if entry.config != self.server || entry.endpoint != endpoint {
+            if entry.config != self.target.server || entry.endpoint != endpoint {
                 return None;
             }
             &mut entry.session

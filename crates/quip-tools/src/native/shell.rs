@@ -277,6 +277,20 @@ impl OwnedProcess {
         self.child.wait().map(drop)
     }
 
+    fn release_job(mut self) {
+        // Disarm Drop and hand group cleanup to the guard. An embedded
+        // daemon can stop while its parent process stays alive. Reap both
+        // children there without holding up shutdown of the Tokio runtime.
+        self.reaped = true;
+        let guard = self.guard.take().map(ShellGuard::release);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _ = self.child.wait();
+            if let Some(mut guard) = guard {
+                let _ = guard.wait();
+            }
+        });
+    }
+
     pub(super) fn reap(&mut self) -> io::Result<ExitStatus> {
         if self.reaped {
             return Err(rustix::io::Errno::CHILD.into());
@@ -955,7 +969,7 @@ impl BackgroundJob {
         if let Some(guard) = &mut self.running.process.guard {
             // If the guard already exited, its cleanup is underway and
             // the monitor must still report the recorded job's outcome.
-            let _ = guard.keep_job();
+            let _ = guard.keep_job(&self.identity);
         }
     }
 
@@ -1060,10 +1074,8 @@ impl BackgroundJob {
     /// Leave the command running without an owner, as when the daemon
     /// stops. Its output pipes close: a command that writes again ends.
     /// A spooled job keeps its output; see [`BackgroundJob::spool`].
-    pub fn release(mut self) {
-        // The PID is no longer reserved for signals from this process.
-        self.running.process.reaped = true;
-        drop(self.running.process.guard.take());
+    pub fn release(self) {
+        self.running.process.release_job();
     }
 
     /// Hand the command's output to a spooler process that appends it,
@@ -1275,9 +1287,7 @@ impl SpooledJob {
     /// Leave the command and its spooler running without an owner, as when
     /// the daemon stops. Its output keeps going to the spool.
     pub fn release(mut self) {
-        // The PID is no longer reserved for signals from this process.
-        self.process.reaped = true;
-        drop(self.process.guard.take());
+        self.process.release_job();
         // The spooler runs on; whoever outlives this daemon reaps it.
         drop(self.spooler.take());
     }
@@ -1458,6 +1468,15 @@ struct GroupMember {
     pid: u32,
     start_identity: String,
     runnable: bool,
+}
+
+/// A group leader by itself is not a writer. In particular the command
+/// can leave its original group and exit while a separate leader remains.
+/// As in owned cleanup, require two matching snapshots with no live members
+/// before releasing the workspace. Inspection never signals the group.
+pub(super) fn group_idle(group: Pid) -> io::Result<bool> {
+    let first = group_snapshot(group, group)?;
+    Ok(!first.iter().any(|member| member.runnable) && first == group_snapshot(group, group)?)
 }
 
 #[cfg(target_os = "linux")]

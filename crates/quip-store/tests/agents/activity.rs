@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn picker_and_status_show_a_standalone_timer_until_cancelled() {
+    let mut f = Fixture::new();
+    let root = f.root;
+    let view = quip_store::MailView::running(PausedRootMail::Hold);
+    let card = f.store.picker_card(root, view, 1).unwrap().0;
+    let original = serde_json::to_value(&card).unwrap();
+    assert!(original.get("background").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionCard>(original).unwrap(),
+        card
+    );
+    assert_eq!(version(&f), 1);
+
+    let lease = f.run(root, f.branch);
+    let timer = timers::arm(&mut f, lease, 10);
+    assert!(f.store.session_card(root).unwrap().background.is_empty());
+    run_state(&mut f, lease, RunState::Completed);
+    f.reopen();
+    let card = f.store.picker_card(root, view, 11).unwrap().0;
+    assert!(card.active_run.is_none());
+    assert!(card.background.standalone_timer);
+    assert!(!card.background.running_job);
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, root);
+    assert_eq!(rows[0].state, "Waiting on timer");
+    assert_eq!(rows[0].started_at, Some(10));
+    assert_eq!(rows[0].run_id, None);
+
+    assert!(f.store.cancel_timer(root, timer).unwrap());
+    assert!(
+        f.store
+            .picker_card(root, view, 12)
+            .unwrap()
+            .0
+            .background
+            .is_empty()
+    );
+    assert!(f.store.list_activity().unwrap().is_empty());
+}
+
+#[test]
 fn activity_projects_live_tools_without_their_input_and_never_upgrades_the_journal() {
     let mut fixture = Fixture::new();
     assert!(fixture.store.list_activity().unwrap().is_empty());

@@ -23,6 +23,7 @@ fn card(prompt: &str) -> SessionCard {
         first_prompt: Some(prompt.into()),
         message_count: 1,
         shell: None,
+        background: Default::default(),
         goal: None,
         agent: None,
         mail: None,

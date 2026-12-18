@@ -585,6 +585,7 @@ mod tests {
         };
         closed.coordination.agent = Some(agent(AgentState::Complete));
         closed.shell = Some(SessionShellActivity::Running);
+        closed.coordination.background.running_job = true;
         let mut live = row(SessionId::new(), Some(root), "/worktree");
         live.session.name = "Live assignment".into();
         live.coordination.agent = Some(agent(AgentState::Running));
@@ -647,6 +648,68 @@ mod tests {
     }
 
     #[test]
+    fn background_jobs_and_timers_move_in_and_out_of_active_without_a_run() {
+        let mut app = App {
+            launch_cwd: "/home".into(),
+            ..Default::default()
+        };
+        let mut local = named("Here", "/home");
+        local.coordination.background.standalone_timer = true;
+        let job = named("Build", "/away");
+        let timer = named("Reminder", "/away");
+        let (build, remind) = (job.session.id, timer.session.id);
+        app.update(super::super::Update::Picker(vec![local, timer, job]));
+        let cards = |active| {
+            [remind, build]
+                .into_iter()
+                .map(|id| SessionCardEntry {
+                    session_id: id,
+                    card: SessionCard {
+                        active_run: None,
+                        first_prompt: None,
+                        message_count: 1,
+                        shell: None,
+                        background: quip_types::SessionBackground {
+                            running_job: active && id == build,
+                            standalone_timer: active && id == remind,
+                        },
+                        goal: None,
+                        agent: None,
+                        mail: None,
+                    },
+                })
+                .collect()
+        };
+        assert!(app.refresh_picker_cards(cards(true)));
+        let listing = app.picker_rows();
+        assert_eq!(
+            listing.sections,
+            [(0, Section::Current), (1, Section::Active)]
+        );
+        assert_eq!(listing.items[1].session.id, build);
+        assert_eq!(listing.items[2].session.id, remind);
+        let screen = drawn_screen(&mut app, 80, 24);
+        for (name, label) in [
+            ("Here", "timer"),
+            ("Build", "background job"),
+            ("Reminder", "timer"),
+        ] {
+            assert!(
+                screen
+                    .lines()
+                    .any(|line| line.contains(name) && line.contains(label)),
+                "{screen}"
+            );
+        }
+        assert!(!app.refresh_picker_cards(cards(true)));
+        assert!(app.refresh_picker_cards(cards(false)));
+        assert_eq!(
+            app.picker_rows().sections,
+            [(0, Section::Current), (1, Section::Remaining)]
+        );
+    }
+
+    #[test]
     fn ordinary_activity_moves_a_row_between_sections_without_losing_selection() {
         let mut app = App {
             launch_cwd: "/home".into(),
@@ -666,6 +729,7 @@ mod tests {
                 first_prompt: None,
                 message_count: 1,
                 shell: Some(shell),
+                background: Default::default(),
                 goal: None,
                 agent: None,
                 mail: None,
@@ -718,6 +782,7 @@ mod tests {
                 first_prompt: None,
                 message_count: 1,
                 shell: None,
+                background: Default::default(),
                 goal: None,
                 agent: Some(AgentCard {
                     state,

@@ -618,6 +618,7 @@ fn refusal(status: &LifecycleStatus) -> String {
         .as_ref()
         .and_then(|operation| operation.reason.as_deref());
     match reason {
+        Some(crate::lifecycle::JOB_REFUSAL) => crate::lifecycle::JOB_REFUSAL.to_owned(),
         Some(reason) if reason.starts_with(crate::lifecycle::GPU_WAIT_REFUSAL) => format!(
             "active work prevents ordinary stop; {reason} Cancel that turn, or use --force to \
              pause it."

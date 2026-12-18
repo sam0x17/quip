@@ -25,6 +25,7 @@ pub(crate) struct PickerRow {
 #[derive(Default)]
 pub(crate) struct PickerCoordination {
     pub agent: Option<AgentCard>,
+    pub background: SessionBackground,
     /// Held mail, open questions, deferred wakes and mail-started turns.
     pub mail: Option<MailBadges>,
     pub child_count: usize,
@@ -96,6 +97,7 @@ impl PickerRow {
         self.first_prompt = card.first_prompt;
         self.message_count = card.message_count;
         self.coordination.agent = card.agent;
+        self.coordination.background = card.background;
         self.coordination.mail = card.mail;
     }
 
@@ -106,6 +108,7 @@ impl PickerRow {
             && self.first_prompt == card.first_prompt
             && self.message_count == card.message_count
             && self.coordination.agent == card.agent
+            && self.coordination.background == card.background
             && self.coordination.mail == card.mail
     }
 
@@ -126,7 +129,9 @@ impl PickerRow {
         if self.assignment_closed() {
             return 4;
         }
-        if self.shell == Some(SessionShellActivity::Running) {
+        if self.shell == Some(SessionShellActivity::Running)
+            || self.coordination.background.running_job
+        {
             return 0;
         }
         let run_rank = match self.run.as_ref().map(|run| run.state) {
@@ -149,7 +154,12 @@ impl PickerRow {
             Some(AgentState::Paused) => 3,
             _ => 4,
         };
-        run_rank.min(goal_rank).min(agent_rank)
+        let timer_rank = if self.coordination.background.standalone_timer {
+            1
+        } else {
+            4
+        };
+        run_rank.min(goal_rank).min(agent_rank).min(timer_rank)
     }
 
     pub(crate) fn last_activity(&self) -> TimestampMs {
@@ -272,6 +282,14 @@ impl PickerWatch {
             }
             WatchPage::Cards(cards, more) => (cards, more),
         };
+        self.track_cards(cards, more)
+    }
+
+    fn track_cards(
+        &mut self,
+        cards: Vec<SessionCardEntry>,
+        more: Vec<SessionId>,
+    ) -> Vec<SessionCardEntry> {
         self.pages += 1;
         let mut page: HashSet<_> = self
             .ids
@@ -297,6 +315,7 @@ impl PickerWatch {
                             .as_ref()
                             .is_some_and(|goal| !goal.status.is_terminal())
                         || card.shell == Some(SessionShellActivity::Running)
+                        || !card.background.is_empty()
                 }
             };
             if unfinished {
@@ -320,9 +339,15 @@ impl PickerRow {
                 if let Some(card) = updates.remove(&row.session.id) {
                     row.show_card(card);
                 }
-                let PickerCoordination { agent, mail, .. } = row.coordination;
+                let PickerCoordination {
+                    agent,
+                    background,
+                    mail,
+                    ..
+                } = row.coordination;
                 row.coordination = PickerCoordination {
                     agent,
+                    background,
                     mail,
                     ..Default::default()
                 };
@@ -466,6 +491,7 @@ impl Worker {
                     || row.message_count > 0
                     || row.run.is_some()
                     || row.shell.is_some()
+                    || !row.coordination.background.is_empty()
                     || row.goal.is_some()
                     || row.coordination.agent.is_some()
                     || row.coordination.child_count > 0
@@ -669,6 +695,7 @@ mod tests {
             card: SessionCard {
                 active_run: None,
                 shell: None,
+                background: SessionBackground::default(),
                 message_count: 1,
                 first_prompt: None,
                 goal: None,
@@ -698,6 +725,44 @@ mod tests {
             .unwrap();
         assert_eq!(result, vec![entry, stopped]);
         assert!(watch.ids.is_empty() && watch.client.is_some() && watch.reading.is_none());
+    }
+
+    #[test]
+    fn picker_watches_job_and_timer_cards_until_each_one_stops() {
+        let job = SessionId::new();
+        let timer = SessionId::new();
+        let card = |session_id, active| SessionCardEntry {
+            session_id,
+            card: SessionCard {
+                active_run: None,
+                shell: None,
+                background: SessionBackground {
+                    running_job: active && session_id == job,
+                    standalone_timer: active && session_id == timer,
+                },
+                message_count: 1,
+                first_prompt: None,
+                goal: None,
+                mail: None,
+                agent: None,
+            },
+        };
+        let chats = [job, timer].map(|id| {
+            let mut chat = row(id, id, None, "/work");
+            chat.show_card(card(id, true).card);
+            chat
+        });
+        let mut watch = PickerWatch::new(&chats);
+        assert_eq!(watch.ids, [job, timer]);
+        let first = watch.track_cards(vec![card(job, true), card(timer, true)], vec![]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(watch.ids, [job, timer]);
+        let second = watch.track_cards(vec![card(job, false), card(timer, true)], vec![]);
+        assert_eq!(second.len(), 2);
+        assert_eq!(watch.ids, [timer]);
+        let last = watch.track_cards(vec![card(timer, false)], vec![]);
+        assert_eq!(last.len(), 1);
+        assert!(watch.ids.is_empty());
     }
 
     #[test]

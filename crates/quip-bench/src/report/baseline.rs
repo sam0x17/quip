@@ -144,7 +144,9 @@ impl Baseline {
     /// another host fingerprint is replaced only with `force`.
     pub fn save(&self, directory: &Path, force: bool) -> Result<PathBuf, Error> {
         let path = Self::path(directory, &self.profile_id);
-        if path.exists() && !force {
+        fs::create_dir_all(directory)?;
+        let _lock = super::lock_parent(&path)?;
+        if !force && path.try_exists()? {
             let existing = Self::load(&path)?;
             if existing.host_fingerprint != self.host_fingerprint {
                 return Err(Error::Report(format!(
@@ -154,7 +156,6 @@ impl Baseline {
                 )));
             }
         }
-        fs::create_dir_all(directory)?;
         write_file(&path, &self.to_json()?)?;
         Ok(path)
     }
@@ -370,6 +371,38 @@ mod tests {
         fs::write(&path, wrong.to_json().unwrap()).unwrap();
         let problems = Baseline::check(&path);
         assert!(problems[0].contains("budget judges p95"), "{problems:?}");
+    }
+
+    #[test]
+    fn concurrent_accepts_keep_one_host_per_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("baselines");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for i in 0..8 {
+                let mut baseline = Baseline::accept(&sample(), false).unwrap();
+                baseline.host_fingerprint = format!("sha256:host-{i}");
+                let directory = &directory;
+                let start = &start;
+                jobs.push(scope.spawn(move || {
+                    start.wait();
+                    (baseline.save(directory, false), baseline)
+                }));
+            }
+            let mut winners = 0;
+            for job in jobs {
+                let (result, baseline) = job.join().unwrap();
+                match result {
+                    Ok(path) => {
+                        winners += 1;
+                        assert_eq!(Baseline::load(&path).unwrap(), baseline);
+                    }
+                    Err(error) => assert!(error.to_string().contains("--force"), "{error}"),
+                }
+            }
+            assert_eq!(winners, 1);
+        });
     }
 
     #[test]

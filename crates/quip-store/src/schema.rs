@@ -619,13 +619,7 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         let legacy_count = (USER_SHELL_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, None, &MIGRATIONS[..legacy_count]).unwrap();
-        let mut store = Store {
-            queue_blobs: None,
-            process_exited: None,
-            connection,
-            path: None,
-            limits: Default::default(),
-        };
+        let mut store = Store::from_connection(connection, None);
         let session_id = SessionId::new();
         let branch_id = BranchId::new();
         store
@@ -706,13 +700,7 @@ mod tests {
             version(&connection).unwrap(),
             LEGACY_RECONVERSION_SCHEMA_VERSION
         );
-        let mut store = Store {
-            queue_blobs: None,
-            process_exited: None,
-            connection,
-            path: Some(path.clone()),
-            limits: Default::default(),
-        };
+        let mut store = Store::from_connection(connection, Some(path.clone()));
         let blobs = crate::BlobStore::open(directory.path().join("blobs")).unwrap();
         let create = |store: &mut Store, name: &str| {
             let CommandResult::Session(session) = store
@@ -833,13 +821,7 @@ mod tests {
             let released = (from - BASE_SCHEMA_VERSION) as usize;
             initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released])
                 .unwrap();
-            let mut store = Store {
-                queue_blobs: None,
-                process_exited: None,
-                connection,
-                path: Some(path.clone()),
-                limits: Default::default(),
-            };
+            let mut store = Store::from_connection(connection, Some(path.clone()));
             let create = |store: &mut Store, parent_id| {
                 let CommandResult::Session(session) = store
                     .execute(
@@ -1022,13 +1004,7 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         let released = (AGENT_COMMS_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
-        let mut store = Store {
-            queue_blobs: None,
-            process_exited: None,
-            connection,
-            path: Some(path.clone()),
-            limits: Default::default(),
-        };
+        let mut store = Store::from_connection(connection, Some(path.clone()));
         let mut create = |parent_id| {
             let CommandResult::Session(session) = store
                 .execute(
@@ -1180,13 +1156,7 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         let released = (INTERCHANGE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
-        let mut store = Store {
-            queue_blobs: None,
-            process_exited: None,
-            connection,
-            path: Some(path.clone()),
-            limits: Default::default(),
-        };
+        let mut store = Store::from_connection(connection, Some(path.clone()));
         let create = |store: &mut Store, parent_id| {
             let CommandResult::Session(session) = store
                 .execute(
@@ -1340,13 +1310,7 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
-        let mut store = Store {
-            queue_blobs: None,
-            process_exited: None,
-            connection,
-            path: Some(path.clone()),
-            limits: Default::default(),
-        };
+        let mut store = Store::from_connection(connection, Some(path.clone()));
         let id = SessionId::new();
         store
             .execute(
@@ -1526,13 +1490,7 @@ mod tests {
         let mut connection = Connection::open(&path).unwrap();
         let released = (LEGACY_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
-        let mut store = Store {
-            queue_blobs: None,
-            process_exited: None,
-            connection,
-            path: Some(path),
-            limits: Default::default(),
-        };
+        let mut store = Store::from_connection(connection, Some(path));
         let id = SessionId::new();
         store
             .execute(

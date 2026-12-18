@@ -157,6 +157,76 @@ fn session_card_can_list_shell_only_chats_without_disclosing_their_contents() {
 }
 
 #[test]
+fn reopened_picker_counts_new_nodes_across_connections_and_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.db");
+    let mut writer = Store::open(&path).unwrap();
+    let scope = chat(&mut writer, None);
+    let other = chat(&mut writer, None);
+    let reader = Store::open_snapshot(&path).unwrap();
+    let card = || {
+        reader
+            .picker_card(scope.session_id, quip_store::MailView::STOPPED, 100)
+            .unwrap()
+            .0
+    };
+    assert_eq!(card().message_count, 0);
+    let shell = request(scope, "echo private", false);
+    writer.start_user_shell(&shell, 10).unwrap();
+    writer
+        .finish_user_shell(&result(&shell, "private"), 11)
+        .unwrap();
+    assert_eq!(card().shell, Some(SessionShellActivity::Finished));
+
+    let current = start_turn(&mut writer, scope);
+    let _ = start_turn(&mut writer, other);
+    assert_eq!(card().message_count, 1);
+    assert_eq!(card().first_prompt.as_deref(), Some("hello"));
+    append(
+        &mut writer,
+        scope,
+        &current,
+        Message::text(Role::Assistant, "done"),
+    );
+    state(&mut writer, &current, RunState::Completed);
+    assert_eq!(card().message_count, 2);
+
+    let branch_id = BranchId::new();
+    apply(
+        &mut writer,
+        Command::ForkBranch {
+            session_id: scope.session_id,
+            id: branch_id,
+            from: None,
+        },
+    );
+    let writer_revision = writer
+        .get_session(scope.session_id)
+        .unwrap()
+        .metadata_revision;
+    apply(
+        &mut writer,
+        Command::SelectBranch {
+            session_id: scope.session_id,
+            branch_id,
+            expected_revision: writer_revision,
+        },
+    );
+    let _ = start_turn(&mut writer, UserShellScope { branch_id, ..scope });
+    let latest = card();
+    assert_eq!(latest.message_count, 3);
+    assert_eq!(latest.shell, Some(SessionShellActivity::Finished));
+    assert_eq!(latest, card());
+    assert_eq!(
+        latest,
+        writer
+            .picker_card(scope.session_id, quip_store::MailView::STOPPED, 100)
+            .unwrap()
+            .0
+    );
+}
+
+#[test]
 fn only_one_admission_survives_a_race_and_receipts_remain_scoped() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("journal.db");

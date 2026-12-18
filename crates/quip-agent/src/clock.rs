@@ -1,5 +1,6 @@
 //! Date model input on the machine doing the work. Keep the offset explicit
 //! for remote terminals and for the repeated hour at the end of summer time.
+use quip_types::{MailClock, MailTime, TimestampMs};
 use time::{OffsetDateTime, UtcOffset};
 
 fn render(at: OffsetDateTime, twelve: bool) -> String {
@@ -24,9 +25,37 @@ fn render(at: OffsetDateTime, twelve: bool) -> String {
     )
 }
 
+fn local_offset(at: OffsetDateTime) -> UtcOffset {
+    // Ask for this instant's offset, including for old commits and delayed mail.
+    UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC)
+}
+
+fn mail_instant(at: TimestampMs) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp((at / 1000) as i64).ok()
+}
+
+pub(crate) fn date_mail(accepted: &mut [MailTime]) {
+    if accepted.is_empty() {
+        return;
+    }
+    let twelve_hour = twelve_hour();
+    for message in accepted {
+        message.clock = mail_instant(message.at).map(|at| MailClock {
+            offset_seconds: local_offset(at).whole_seconds(),
+            twelve_hour,
+        });
+    }
+}
+
+pub(crate) fn mail_time(message: &MailTime) -> Option<String> {
+    let clock = message.clock?;
+    let offset = UtcOffset::from_whole_seconds(clock.offset_seconds).ok()?;
+    let at = mail_instant(message.at)?.checked_to_offset(offset)?;
+    Some(render(at, clock.twelve_hour))
+}
+
 fn local(at: OffsetDateTime) -> String {
-    // Ask for this instant's offset, including when dating old Git commits.
-    let offset = UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC);
+    let offset = local_offset(at);
     render(at.checked_to_offset(offset).unwrap_or(at), twelve_hour())
 }
 
@@ -144,6 +173,36 @@ mod tests {
             render(noon + time::Duration::HOUR, true),
             "2024-01-01 01:00:00 PM -05:00"
         );
+    }
+
+    #[test]
+    fn a_mail_clock_preserves_the_received_date_and_hour_cycle_on_replay() {
+        let old = serde_json::json!({
+            "mail": quip_types::MailId::new(),
+            "at": 1_704_085_199_999_u64
+        });
+        let mut item: MailTime = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(mail_time(&item), None);
+        assert_eq!(serde_json::to_value(item).unwrap(), old);
+
+        for (offset_seconds, twelve_hour, expected) in [
+            (-18_000, true, "2023-12-31 11:59:59 PM -05:00"),
+            (-18_000, false, "2023-12-31 23:59:59 -05:00"),
+            (19_800, true, "2024-01-01 10:29:59 AM +05:30"),
+        ] {
+            item.clock = Some(MailClock {
+                offset_seconds,
+                twelve_hour,
+            });
+            let saved = serde_json::to_vec(&item).unwrap();
+            let replay = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(mail_time(&replay).as_deref(), Some(expected));
+        }
+        item.clock.as_mut().unwrap().offset_seconds = i32::MAX;
+        assert_eq!(mail_time(&item), None);
+        item.at = u64::MAX;
+        date_mail(std::slice::from_mut(&mut item));
+        assert_eq!(item.clock, None);
     }
 
     #[test]

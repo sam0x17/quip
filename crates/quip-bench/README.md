@@ -279,7 +279,8 @@ values rounded to six decimal places so that a report reads back identically.
   and binary hashes, compiler, profile settings and the feature digest.
 - `baseline::Baseline` is the `quip-perf-baseline/1` file: `accept` takes a
   qualified full run, and `apply` compares a report with its profile's
-  baseline when the profile ID and host fingerprint match.
+  baseline when the profile ID and host fingerprint match. Accepting a
+  baseline locks its directory across the host check and the write.
 - `publish` writes `<date>-<profile-id>-<git short>.{md,json}` and refreshes the
   index between the `quip-perf:reports` markers of the README beside the
   destination; `check_published` verifies a publication by its values, and
@@ -553,11 +554,19 @@ outside their run, and a timing fixture without a turn.
 quip-perf smoke --quip-bin PATH [--out DIR] [--check] [--only ID,...] [--keep-screens]
 quip-perf run --mode full|smoke --quip-bin PATH [--samples N] [OPTIONS]
 quip-perf report [--ingest-criterion DIR] [--baselines DIR] RUN
+quip-perf report --keep-verdicts SIDECAR
 quip-perf report ... --publish [--replace] RUN DESTINATION
 quip-perf report --check PATH...
 quip-perf baseline --accept REPORT [--baselines DIR] [--force]
 quip-perf fixtures [--fixture-cache DIR] [--seed N] [--rebuild] [PROFILE]...
 ```
+
+`report` locks the input directory while rewriting the JSON and Markdown.
+Use `report --keep-verdicts SIDECAR` to refresh an existing page without
+recalculating its results. With `--publish`, only a raw `report.json` file
+is written back. Sidecars and file symlinks serve as inputs only. Changing
+the published pair requires `--replace`, including when the input and
+destination refer to the same files through different directory names.
 
 `quip-perf help <command>` describes each. Exit status 0 is success, 1 an
 error or a failed check, 2 a usage error. `tests/quip_perf.rs` drives the

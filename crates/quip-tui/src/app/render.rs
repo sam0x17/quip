@@ -1917,6 +1917,16 @@ impl App {
             } else {
                 format!("{counts} · {right}")
             };
+            // Show what keeps a turnless chat active even when there is
+            // little room for the path, counts and badges.
+            let background = row.coordination.background;
+            let right = match (background.running_job, background.standalone_timer) {
+                _ if row.assignment_closed() => right,
+                (true, true) => format!("background job · timer · {right}"),
+                (true, false) => format!("background job · {right}"),
+                (false, true) => format!("timer · {right}"),
+                (false, false) => right,
+            };
             // Keep the assignment state ahead of counts and mail badges
             // so a narrow screen still distinguishes a finished parent
             // from its active descendants.

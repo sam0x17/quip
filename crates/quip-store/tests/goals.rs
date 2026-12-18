@@ -355,6 +355,16 @@ fn a_waiting_goals_timer_is_controlled_by_the_goal_only() {
     );
     assert!(!f.store.cancel_timer(f.session, id).unwrap());
     assert_eq!(f.store.agent_wait(f.session).unwrap(), Some(timer));
+    assert!(
+        f.store
+            .session_card(f.session)
+            .unwrap()
+            .background
+            .is_empty()
+    );
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, "Waiting");
     assert_eq!(f.store.send_due_agent_notices(8).unwrap(), Some(1005));
 }
 

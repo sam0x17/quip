@@ -756,15 +756,27 @@ fn valid_date(date: &str) -> bool {
         })
 }
 
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Hold the directory lock from the first read through the last write.
+/// Replacing a file leaves the lock attached to the directory, so it also
+/// covers other publishers updating the shared index.
+pub fn lock_parent(path: &Path) -> Result<fs::File, Error> {
+    let directory = fs::File::open(parent_directory(path))?;
+    fs2::FileExt::lock_exclusive(&directory)?;
+    Ok(directory)
+}
+
 /// Writes `contents` through a temporary file in the same directory, so a
 /// reader never sees half a report. An existing file keeps its mode, and a
 /// new one gets the mode any new file would (0666 less the umask), not the
 /// temporary file's owner-only 0600.
 pub fn write_file(path: &Path, contents: &str) -> Result<(), Error> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let directory = parent_directory(path);
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
@@ -821,12 +833,8 @@ pub fn publish(
             json.len()
         )));
     }
-    // A publication also rewrites the shared index. Lock the directory
-    // itself so writers with different stems serialize too, and replacing
-    // a file cannot detach the lock. Keep the guard through the last write.
     fs::create_dir_all(destination)?;
-    let directory = fs::File::open(destination)?;
-    fs2::FileExt::lock_exclusive(&directory)?;
+    let _lock = lock_parent(&sidecar)?;
     if !replace {
         for (path, contents) in [(&sidecar, &json), (&markdown, &rendered)] {
             if path.try_exists()? && fs::read_to_string(path)? != *contents {
@@ -839,9 +847,11 @@ pub fn publish(
     }
     write_file(&sidecar, &json)?;
     write_file(&markdown, &rendered)?;
-    let index = match destination.parent().map(|parent| parent.join("README.md")) {
+    // Directory aliases must update the same index under the same lock.
+    let reports = destination.canonicalize()?;
+    let index = match reports.parent().map(|parent| parent.join("README.md")) {
         Some(readme) if has_index(&readme) => {
-            write_file(&readme, &refresh_index(&readme, destination)?)?;
+            write_file(&readme, &refresh_index(&readme, &reports)?)?;
             Some(readme)
         }
         _ => None,

@@ -88,6 +88,7 @@ fn delete_dialog_names_the_chat_and_defaults_to_no() {
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("Delete this chat?"), "{text}");
     assert!(text.contains("Name  A chat"), "{text}");
+    assert!(text.contains("timers and background jobs"), "{text}");
     assert!(text.contains(&format!("ID    {id}")), "{text}");
     assert!(
         text.contains("y delete  n, enter, esc cancel (default)"),
@@ -535,6 +536,21 @@ fn another_client_deleting_the_chat_returns_to_the_picker() {
     assert_eq!(app.status, "This chat was deleted in another client.");
     app.update(Update::Picker(Vec::new()));
     assert_eq!(app.status, "This chat was deleted in another client.");
+}
+
+#[test]
+fn picker_delete_warns_about_stopping_jobs_and_timers() {
+    let mut app = attached();
+    let other = other_chat(&app, "Build");
+    let mut work = row(other.clone());
+    work.coordination.background.running_job = true;
+    work.coordination.background.standalone_timer = true;
+    app.update(Update::Picker(vec![work]));
+    let [question, _] = app.picker_delete_hint(&other, false, 80);
+    assert_eq!(
+        question.to_string(),
+        "Stop jobs, cancel timer and delete chat Build?"
+    );
 }
 
 #[test]

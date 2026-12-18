@@ -214,12 +214,12 @@ Usage: quip-perf report [OPTIONS] <RUN>
        quip-perf report [OPTIONS] --publish <RUN> <DESTINATION>
        quip-perf report --check <PATH>...
 
-Reads <RUN>/report.json (or <RUN> itself when it is a file, such as a
-published sidecar), settles each result's status, compares it with the
-baseline for its hardware profile, redacts it, and writes it and its .md page
-back. With --publish it also writes
-<DESTINATION>/<date>-<profile-id>-<git short>.md and its .json sidecar, and
-refreshes the report index in the README beside <DESTINATION>.
+Reads <RUN>/report.json or the given file, settles each result's status,
+compares it with its hardware profile's baseline and redacts it. By default
+it rewrites the input and its .md page. With --publish it only rewrites a
+raw report.json. Sidecars and file symlinks serve as inputs only.
+Publication writes <DESTINATION>/<date>-<profile-id>-<git short>.md and
+its .json sidecar and refreshes the index in the README beside <DESTINATION>.
 
 Options:
       --ingest-criterion <DIR>  Replace the microbenchmark results with
@@ -532,6 +532,7 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
         ));
     }
     let path = report::run_report_path(&run);
+    let source_lock = report::lock_parent(&path)?;
     let mut report = Report::load(&path)?;
     if let Some(directory) = options.path("--ingest-criterion") {
         let results = criterion::ingest(&directory)?;
@@ -557,7 +558,30 @@ fn report_command(args: &[OsString]) -> Result<ExitCode, Failure> {
         }
     }
     let report = redactor.report(&report);
-    report.write_files(&path)?;
+    // A published input can also be the destination, even through a
+    // directory alias. Only publish() may replace that pair after checking
+    // for conflicts. Release the input lock before locking any destination.
+    if let Some(destination) = &destination
+        && !options.flag("--replace")
+    {
+        // A link in the published pair could point back at the raw run.
+        // Rewriting it now would change the publication before its check.
+        let stem = report.published_stem()?;
+        for ext in ["json", "md"] {
+            let output = destination.join(format!("{stem}.{ext}"));
+            if output.is_symlink() {
+                return Err(Error::Report(format!(
+                    "{} is a symbolic link; pass --replace to overwrite it",
+                    output.display()
+                ))
+                .into());
+            }
+        }
+    }
+    if !publish || (path.ends_with("report.json") && fs::symlink_metadata(&path)?.is_file()) {
+        report.write_files(&path)?;
+    }
+    drop(source_lock);
     println!("{}", summary(&report));
     for failure in report.failures() {
         println!("  {failure}");

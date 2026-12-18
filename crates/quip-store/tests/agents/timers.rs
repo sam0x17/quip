@@ -67,6 +67,17 @@ fn timer_without_children_survives_restart_and_wakes_exactly_once() {
     );
     assert!(candidates(&f).contains(&root));
     assert!(f.store.agent_wait_is_ready(root).unwrap());
+    assert!(
+        f.store
+            .session_card(root)
+            .unwrap()
+            .background
+            .standalone_timer
+    );
+    assert_eq!(
+        f.store.list_activity().unwrap()[0].state,
+        "Waiting on timer"
+    );
     assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 0);
     assert!(matches!(
         f.store
@@ -81,6 +92,10 @@ fn timer_without_children_survives_restart_and_wakes_exactly_once() {
         .unwrap();
     let wait = AgentWait::Timer { timeout_seconds: 1 };
     assert_eq!(claim.trigger, AgentTurnTrigger::WaitResolved { wait });
+    assert!(f.store.session_card(root).unwrap().background.is_empty());
+    let rows = f.store.list_activity().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].run_id, Some(claim.run.id));
     assert!(claim.answer.is_none());
     assert_eq!(f.store.agent_wait(root).unwrap(), None);
     let inbox = f.store.read_agent_inbox(root, 0, 8).unwrap();
@@ -97,6 +112,7 @@ fn timer_without_children_survives_restart_and_wakes_exactly_once() {
     run_state(&mut f, claim.run.lease(), RunState::Completed);
     f.store.settle_agent_turn(claim.run.id, 5003).unwrap();
     f.reopen();
+    assert!(f.store.list_activity().unwrap().is_empty());
     assert_eq!(f.store.send_due_agent_notices(9999).unwrap(), None);
     assert!(!candidates(&f).contains(&root));
     assert_eq!(f.store.mailbox_cursor(root).unwrap().accepted, 1);
@@ -192,6 +208,7 @@ fn a_child_timer_cannot_be_cancelled_as_a_root_timer() {
     )
     .unwrap();
     for session in [f.root, child.id] {
+        assert!(f.store.session_card(session).unwrap().background.is_empty());
         assert_eq!(
             f.store.mailbox_summary(session, VIEW, 11).unwrap().timer,
             None
@@ -375,6 +392,14 @@ fn switching_branches_cancels_a_root_timer_but_cannot_strand_a_child() {
             assert_eq!(f.store.send_due_agent_notices(15).unwrap(), Some(1010));
         } else {
             result.unwrap();
+            assert!(
+                f.store
+                    .session_card(session_id)
+                    .unwrap()
+                    .background
+                    .is_empty()
+            );
+            assert!(f.store.list_activity().unwrap().is_empty());
             assert_eq!(f.store.send_due_agent_notices(15).unwrap(), None);
         }
         assert_eq!(f.store.agent_wait(session_id).unwrap().is_some(), delegated);

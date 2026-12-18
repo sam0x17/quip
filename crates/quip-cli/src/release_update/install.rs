@@ -537,7 +537,7 @@ impl Update<'_> {
             || {
                 if waiting.is_none() {
                     self.progress.write(
-                        b"Waiting for active turns to finish before restarting the Quip daemon.\n",
+                        b"Waiting for active turns and background jobs to finish before restarting the Quip daemon.\n",
                     );
                     eprintln!("Press Ctrl-C to cancel the update.");
                     waiting = Some(self.progress.start(Phase::Waiting));

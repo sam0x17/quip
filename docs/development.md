@@ -8007,6 +8007,10 @@ Double Ctrl+C cancels it and closes the terminal after confirmation.
 Ctrl+D and `/close` leave the timer running. A paused or cleared goal
 drops its timer and can continue when explicitly resumed or reopened.
 
+Until a new turn starts or the standalone timer is cancelled, the chat
+appears as `Waiting on timer` in `quip status`. A running command takes
+precedence when the chat has both a timer and a background job.
+
 The first timer registration advances the journal to schema 22 with
 a verified backup of the previous schema. Older builds cannot read
 the new timer events. Use a compatible build to reopen a chat after
@@ -8029,7 +8033,10 @@ the agent's answering turn answers; one on an agent that was cancelled, or
 whose chat was deleted, ends at once.
 
 Mail reaches the model as numbered messages. Each says who sent it and when,
-and as whom when the user wrote it. A question shows the exact `agent_send`
+and as whom when the user wrote it. New messages show the date and local
+time on the receiving daemon, with its 12- or 24-hour clock and the offset
+at the time of receipt. Staging saves those clock details, so a move across
+time zones leaves earlier messages unchanged. A question shows the exact `agent_send`
 call that answers it, or says it was already answered. The batch ends with the
 questions its recipient owes and the answers it waits for. Mail staged before
 this change keeps its earlier form. Messages are named by the last eight
@@ -8044,7 +8051,7 @@ names neither `reply_to` nor `recipient` answers the only open question its
 sender owes; with only `recipient`, the only one it owes that recipient. When
 that is not exactly one, the call is refused with the open question IDs. A second answer to the same
 question is refused with the first, for example `Not sent: 7f3a1b2c was already
-answered by the user acting as you at 12:04: '...'. Send an update with
+answered by the user acting as you 2m 05s ago: '...'. Send an update with
 reply_to to add to it.` When the user sends mail as one side of an edge, that
 side gets a quiet copy at its next turn, so it knows what was said in its name.
 
@@ -8206,6 +8213,11 @@ later prompts a handoff, as does mail requiring a reply. The chat reads
 the messages in order at the next tool group boundary. Follow-ups, agent
 updates and status mail alone leave the command in the foreground.
 
+If the journal loses the acknowledgement of a handoff, Quip checks for
+the exact running job, including the original tool and process identities.
+It keeps monitoring that job if the record matches. A rolled-back handoff
+leaves the same command in the foreground. Neither path relaunches it.
+
 A handoff returns `"status": "detached"` with the job ID, PID and output
 so far. Keep the original command running. Answer any new messages and
 end the turn if the only remaining work depends on the result. There is
@@ -8280,11 +8292,19 @@ or deleting a chat kills its jobs.
 When a call detaches, its command's standard output and error, which share one
 pipe, go to a small spooler process, `quip __job-spool`, that appends them to
 `jobs/JOB.out` in the state directory, after the output so far. The daemon
-holds no end of that pipe, so a command keeps writing while the daemon stops,
-as it does at every update. A daemon that stops leaves its jobs and their
-spoolers running, and the next daemon re-attaches each job by its recorded
-process identity, polls whether it still runs, and reads its output from the
-spool, also for a job that ended while no daemon ran. Recovery covers every
+holds no end of that pipe. If the daemon exits unexpectedly, a command
+and its spooler can keep running. The service manager can also stop the
+entire process tree, so an ordinary stop or restart refuses while any job
+is running. Automatic updates and `quip update --wait` wait until the jobs
+finish. Forcing a stop can interrupt them.
+
+The next daemon re-attaches each surviving job by its recorded process
+identity, polls whether it still runs, and reads its output from the
+spool, even for a job that ended while no daemon ran. A detached shell's
+guard keeps the process group reserved across daemon restarts. When the
+original shell exits, the guard stops any remaining members of that group
+so inherited output pipes can close. A command that deliberately leaves
+the group can still outlive it. Recovery covers every
 running job, including those beyond the 256 shown in a listing. The new
 daemon cannot see the exit code or reconstruct the original credential
 filter. The notice reports an unknown exit code and omits the preview.
@@ -10136,7 +10156,11 @@ or Ctrl+T on a long chat, and a terminal resize clear the screen and
 scrollback and print the whole chat again. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` shows all results
 immediately. **Current Folder** comes first. **Active** shows ongoing chats
-elsewhere, including groups with working agents. **All** contains the rest.
+elsewhere, including groups with working agents. A chat waiting on a
+standalone timer or running a background command stays active even after
+its model turn ends. The picker labels these as `timer` and `background job`.
+Deleting the chat cancels its timers and stops its background jobs.
+**All** contains the rest.
 A chat appears in just one section. Empty sections disappear.
 Inside a chat, `/resume` opens Current Folder. Tab switches scopes.
 
@@ -14154,6 +14178,13 @@ it with `cargo test -p quip-bench --test host_cards -- --ignored`, which
 builds the fixture in the default cache when it is missing.
 
 The store reuses prepared SQLite statements on the journal connection.
+Each connection remembers the message count, whether a shell result exists
+and the last counted node ordinal for up to 8,192 chats. Because journal
+nodes are immutable and append-only, subsequent reads can count just the
+new nodes across all branches. The next distinct chat at capacity starts
+a fresh cache. This cache holds no prompt text. The store still reads
+current shell activity, runs, goals, agent state and mail on each request.
+
 For each saved chat in a picker page it reads the summary, goal record
 and mail badges in a single transaction. It releases that snapshot before
 reading a goal blob or starting the next card. A chat without incoming mail

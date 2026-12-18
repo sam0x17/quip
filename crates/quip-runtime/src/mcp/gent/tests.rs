@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Settings, SettingsStore};
+use crate::{Settings, SettingsStore, mcp::registration::Bindings};
 use quip_types::{AgentPermissions, SessionId};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use tokio::sync::Semaphore;
@@ -15,7 +15,9 @@ if /usr/bin/env | /usr/bin/grep -Eq '^(USER|SHELL)='; then exit 4; fi
 if test "$3 $4 $5 $6" = "--json node discovery status"; then
     test -z "${QUIP_SESSION_ID-}${QUIP_CONFIG_HOME-}${QUIP_HOME-}${QUIP_MCP_SCOPE-}"
     : > checked
+    if test -f stall; then exec /bin/sleep 60; fi
     /bin/cat config.toml
+    if test -f replacement; then /bin/mv replacement state.sqlite3; fi
     test ! -f fail
     exit
 fi
@@ -107,8 +109,12 @@ impl Node {
             .unwrap();
     }
 
+    async fn refresh(&self, bindings: &mut Bindings) -> Option<Registration> {
+        bindings.refresh(&self.discovery, &self.settings).await
+    }
+
     async fn registration(&self) -> Option<Registration> {
-        self.discovery.registration(&self.settings).await
+        self.refresh(&mut Bindings::default()).await
     }
 
     async fn bind(&self, registration: &Registration) -> bool {
@@ -164,6 +170,98 @@ async fn native_binding_registers_once_and_recognizes_an_existing_alias() {
         fs::read_to_string(node.file("registered")).unwrap(),
         "register\n"
     );
+}
+
+#[tokio::test]
+async fn a_timeout_suspends_discovery_without_rebinding_confirmed_chats() {
+    let node = Node::new();
+    node.config(OPT_IN);
+    let mut bindings = Bindings::default();
+    let first = node.refresh(&mut bindings).await.unwrap();
+    assert!(node.bind(&first).await);
+    bindings.confirmed.insert(node.id);
+
+    // Quip still needs a fresh affirmative status before doing any work.
+    for problem in ["fail", "stall"] {
+        let marker = node.file(problem);
+        fs::write(&marker, "").unwrap();
+        assert!(node.refresh(&mut bindings).await.is_none());
+        fs::remove_file(&marker).unwrap();
+        assert!(node.refresh(&mut bindings).await.is_some());
+        assert!(bindings.confirmed.contains(&node.id));
+    }
+
+    // Editing an unrelated setting invalidates outstanding permission
+    // checks. The chat remains registered on this node.
+    node.update(|settings| settings.auto_update = !settings.auto_update);
+    assert!(!node.bind(&first).await);
+    let fresh = node.refresh(&mut bindings).await.unwrap();
+    assert!(bindings.confirmed.contains(&node.id));
+    assert_eq!(
+        fs::read_to_string(node.file("sessions")).unwrap(),
+        format!("{}\n", node.id)
+    );
+    assert!(node.bind(&fresh).await);
+}
+
+#[tokio::test]
+async fn replacing_the_node_database_rechecks_bindings_but_ordinary_writes_do_not() {
+    let node = Node::new();
+    node.config(OPT_IN);
+    let database = node.file("state.sqlite3");
+    fs::write(&database, "first").unwrap();
+    let mut bindings = Bindings::default();
+    let first = node.refresh(&mut bindings).await.unwrap();
+    bindings.confirmed.insert(node.id);
+
+    fs::write(&database, "a later transaction").unwrap();
+    assert!(node.refresh(&mut bindings).await.is_some());
+    assert!(bindings.confirmed.contains(&node.id));
+
+    // Keep config.toml, the executable and the server path unchanged.
+    // Replace the file in the middle of the next status check. That
+    // response must not grant access to the replacement node.
+    fs::write(node.file("replacement"), "another node").unwrap();
+    assert!(node.refresh(&mut bindings).await.is_none());
+    assert!(!node.file("replacement").exists());
+    assert!(!node.bind(&first).await);
+    assert!(!node.file("sessions").exists());
+    let fresh = node.refresh(&mut bindings).await.unwrap();
+    assert!(bindings.confirmed.is_empty());
+    assert!(node.bind(&fresh).await);
+    bindings.confirmed.insert(node.id);
+
+    fs::remove_file(node.file("config.toml")).unwrap();
+    assert!(node.refresh(&mut bindings).await.is_none());
+    assert!(bindings.confirmed.is_empty());
+    assert!(!node.bind(&fresh).await);
+}
+
+#[tokio::test]
+async fn disabling_then_reenabling_discovery_rechecks_existing_chats() {
+    let node = Node::new();
+    node.config(OPT_IN);
+    let mut bindings = Bindings::default();
+    for local in [true, false] {
+        let first = node.refresh(&mut bindings).await.unwrap();
+        bindings.confirmed.insert(node.id);
+        if local {
+            node.update(|settings| settings.mcp.auto_gent = false);
+        } else {
+            node.config(r#"{"chat_discovery":true,"enabled":false}"#);
+        }
+        assert!(node.refresh(&mut bindings).await.is_none());
+        assert!(bindings.confirmed.is_empty());
+        assert!(!node.bind(&first).await);
+        if local {
+            node.update(|settings| settings.mcp.auto_gent = true);
+        } else {
+            node.config(OPT_IN);
+        }
+        assert!(node.refresh(&mut bindings).await.is_some());
+        assert!(bindings.confirmed.is_empty());
+    }
+    assert!(!node.file("sessions").exists());
 }
 
 #[tokio::test]
@@ -242,7 +340,10 @@ async fn discovery_uses_defaults_without_creating_a_settings_file() {
     let path = node.file("config/settings.toml");
     fs::remove_file(&path).unwrap();
     let settings = SettingsStore::open(node.file("config")).unwrap();
-    let registration = node.discovery.registration(&settings).await.unwrap();
+    let registration = Bindings::default()
+        .refresh(&node.discovery, &settings)
+        .await
+        .unwrap();
     assert!(node.bind(&registration).await);
     assert!(!path.exists());
 }

@@ -45,13 +45,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
         42
     );
     assert!(table_exists(&migrated, "v3"));
-    let mut migrated = Store {
-        queue_blobs: None,
-        process_exited: None,
-        connection: migrated,
-        path: Some(path.clone()),
-        limits: Default::default(),
-    };
+    let mut migrated = Store::from_connection(migrated, Some(path.clone()));
     assert_eq!(migrated.execute(&request, 99).unwrap(), receipt);
 
     let saved = backups(directory.path());
@@ -63,13 +57,7 @@ fn migration_backs_up_committed_wal_records_before_applying_each_step() {
     assert_eq!(version(&backup), 1);
     assert!(!table_exists(&backup, "v2"));
     assert!(!table_exists(&backup, "v3"));
-    let backup = Store {
-        queue_blobs: None,
-        process_exited: None,
-        connection: backup,
-        path: Some(saved[0].clone()),
-        limits: Default::default(),
-    };
+    let backup = Store::from_connection(backup, Some(saved[0].clone()));
     assert_eq!(backup.get_session(id).unwrap().name, "WAL receipt");
     assert_eq!(backup.replay_command(&request).unwrap(), Some(receipt));
 
@@ -106,13 +94,10 @@ fn failed_upgrade_rolls_back_every_schema_step_and_keeps_the_backup() {
     let saved = backups(directory.path());
     assert_eq!(saved.len(), 1);
     let backup_bytes = fs::read(&saved[0]).unwrap();
-    let backup = Store {
-        queue_blobs: None,
-        process_exited: None,
-        connection: schema::read_only(&saved[0]).unwrap(),
-        path: Some(saved[0].clone()),
-        limits: Default::default(),
-    };
+    let backup = Store::from_connection(
+        schema::read_only(&saved[0]).unwrap(),
+        Some(saved[0].clone()),
+    );
     assert_eq!(backup.get_session(id).unwrap().name, "WAL receipt");
     drop(backup);
 
@@ -167,13 +152,7 @@ fn goal_schema_upgrade_retains_existing_legacy_records_and_receipts() {
     )
     .unwrap();
     assert_eq!(version(&connection), 2);
-    let mut original = Store {
-        queue_blobs: None,
-        process_exited: None,
-        connection,
-        path: Some(path.clone()),
-        limits: Default::default(),
-    };
+    let mut original = Store::from_connection(connection, Some(path.clone()));
     let (session, request) = create_session();
     let receipt = original.execute(&request, 1).unwrap();
     let source_identity = "legacy:goal-migration-fixture";
@@ -243,13 +222,7 @@ fn goal_schema_upgrade_retains_existing_legacy_records_and_receipts() {
     let backup = schema::read_only(&backup[0]).unwrap();
     assert_eq!(version(&backup), 2);
     assert!(!table_exists(&backup, "goal_heads"));
-    let backup = Store {
-        queue_blobs: None,
-        process_exited: None,
-        connection: backup,
-        path: None,
-        limits: Default::default(),
-    };
+    let backup = Store::from_connection(backup, None);
     assert_eq!(backup.last_event_sequence().unwrap(), cursor);
     assert_eq!(
         backup.latest_legacy_import(source_identity).unwrap(),
@@ -305,13 +278,7 @@ fn goal_fixture(directory: &Path) -> (BlobStore, GoalCheckpoint) {
 fn open_v1(path: &Path) -> Store {
     let mut connection = Connection::open(path).unwrap();
     schema::initialize_with_migrations(&mut connection, Some(path), &[]).unwrap();
-    Store {
-        queue_blobs: None,
-        process_exited: None,
-        connection,
-        path: Some(path.to_owned()),
-        limits: Default::default(),
-    }
+    Store::from_connection(connection, Some(path.to_owned()))
 }
 
 fn create_session() -> (SessionId, CommandRequest) {

@@ -428,7 +428,7 @@ async fn update(
             Err(error) if busy(error.as_ref()) && options.wait => {
                 if waiting.is_none() {
                     progress.write(
-                        b"Waiting for active turns to finish before restarting the Quip daemon.\n",
+                        b"Waiting for active turns and background jobs to finish before restarting the Quip daemon.\n",
                     );
                     waiting = Some(progress.start(Phase::Waiting));
                 }

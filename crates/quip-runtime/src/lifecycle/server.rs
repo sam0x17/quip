@@ -238,16 +238,23 @@ impl Lifecycle {
                     let pending = self.admission.pending() != 0
                         || supervisor.is_some_and(Supervisor::has_owners);
                     match journal
-                        .call(|store| store.list_executing_runs(None, 1))
+                        .call(|store| {
+                            // A job can outlive its turn. Service managers may stop the
+                            // whole process tree when replacing an idle daemon.
+                            let runs = !store.list_executing_runs(None, 1)?.is_empty();
+                            Ok((runs, store.has_running_jobs()?))
+                        })
                         .await
                     {
-                        Ok(runs) if pending || !runs.is_empty() => {
-                            let wait = engine.as_deref().and_then(ManagedEngine::gpu_wait);
+                        Ok((runs, jobs)) if pending || runs || jobs => {
+                            let reason = if jobs {
+                                JOB_REFUSAL.to_owned()
+                            } else {
+                                let wait = engine.as_deref().and_then(ManagedEngine::gpu_wait);
+                                active_work(wait.as_deref())
+                            };
                             if self
-                                .transition(
-                                    ShutdownPhase::Refused,
-                                    Some(active_work(wait.as_deref())),
-                                )
+                                .transition(ShutdownPhase::Refused, Some(reason))
                                 .is_ok()
                             {
                                 self.admission.set_open(true);
@@ -449,6 +456,9 @@ impl Lifecycle {
         }
     }
 }
+
+/// The service relays this exact refusal, including the risk of forcing a stop.
+pub(crate) const JOB_REFUSAL: &str = "background jobs are running. Wait for them to finish or check /jobs. Using --force can interrupt them.";
 
 /// Starts the reason for a refused ordinary stop while a turn waits for the
 /// GPU, so the service can tell the user how to end the wait.

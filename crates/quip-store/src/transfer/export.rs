@@ -13,13 +13,7 @@ impl Store {
             (MAX_RECORD_BYTES * 2) as i32,
         )?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        Ok(Self {
-            connection,
-            path: None,
-            queue_blobs: None,
-            process_exited: None,
-            limits: Default::default(),
-        })
+        Ok(Self::from_connection(connection, None))
     }
 
     /// Write every branch of a chat as a native JSONL envelope. Attachments and

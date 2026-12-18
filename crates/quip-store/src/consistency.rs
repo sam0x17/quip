@@ -40,14 +40,7 @@ impl Store {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        Self {
-            connection,
-            path: None,
-            queue_blobs: None,
-            process_exited: None,
-            limits: crate::MailLimits::default(),
-        }
-        .check_consistency()
+        Self::from_connection(connection, None).check_consistency()
     }
 
     /// Inspect the current journal without activating any optional schema,

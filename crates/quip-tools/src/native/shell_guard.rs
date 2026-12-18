@@ -1,14 +1,16 @@
 //! A shell's process group must remain identifiable if its daemon is killed.
-//! The guard owns an unreaped group leader outside the daemon. Until a
-//! recorded job detaches, the guard alone signals the group.
-use super::{Cancellation, shell::OwnedProcess};
+//! The guard owns an unreaped group leader outside the daemon, including
+//! while a replacement daemon watches a detached command.
+use super::{Cancellation, process::SystemInspector, shell::OwnedProcess};
 use crate::ToolError;
+use quip_types::ProcessIdentity;
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
+    time::Duration,
 };
 use tokio::{
     io::AsyncReadExt,
@@ -18,6 +20,9 @@ use tokio::{
 
 const KILL_GROUP: u8 = b'K';
 const KEEP_JOB: u8 = b'J';
+const WATCH_JOB: u8 = b'W';
+// A complete handoff fits in one atomic pipe write even at POSIX PIPE_BUF.
+const MAX_HANDOFF: usize = 512;
 
 pub(super) struct ShellGuard {
     owner: GuardChild,
@@ -25,21 +30,27 @@ pub(super) struct ShellGuard {
 }
 
 struct GuardChild {
-    process: Child,
+    process: Option<Child>,
     ready: bool,
 }
 
 impl Drop for GuardChild {
     fn drop(&mut self) {
-        // EOF stops the group unless a recorded job may survive. Waiting
-        // here ensures a normally exiting daemon leaves no guard behind.
-        drop(self.process.stdin.take());
-        if !self.ready {
+        let Some(mut process) = self.process.take() else {
+            return; // released to watch a recorded job
+        };
+        if self.ready {
+            // The owning daemon finished cleanup. Disarm any job watch
+            // before closing the lifeline so Drop cannot wait on a probe.
+            if let Some(mut control) = process.stdin.take() {
+                let _ = control.write_all(&[KILL_GROUP]);
+            }
+        } else {
             // No user command can have joined an unacknowledged group. Its
             // empty gate also exits on EOF if the guard spawned it already.
-            let _ = self.process.kill();
+            let _ = process.kill();
         }
-        let _ = self.process.wait();
+        let _ = process.wait();
     }
 }
 
@@ -49,21 +60,22 @@ impl ShellGuard {
         cancel: &Cancellation,
         deadline: Instant,
     ) -> Result<Self, ToolError> {
+        let mut process = super::spawning::exclusive(|| {
+            Command::new(helper)
+                .arg("__shell-guard")
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        })?;
+        let ready = process.stdout.take().expect("piped guard stdout");
         let mut owner = GuardChild {
             ready: false,
-            process: super::spawning::exclusive(|| {
-                Command::new(helper)
-                    .arg("__shell-guard")
-                    .env_clear()
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .process_group(0)
-                    .spawn()
-            })?,
+            process: Some(process),
         };
-        let mut ready =
-            ChildStdout::from_std(owner.process.stdout.take().expect("piped guard stdout"))?;
+        let mut ready = ChildStdout::from_std(ready)?;
         let group = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -79,21 +91,60 @@ impl ShellGuard {
     }
 
     pub(super) fn kill_group(&mut self) -> io::Result<()> {
-        self.control(KILL_GROUP)
+        self.control(&[KILL_GROUP])
     }
 
-    pub(super) fn keep_job(&mut self) -> io::Result<()> {
-        self.control(KEEP_JOB)
+    pub(super) fn keep_job(&mut self, job: &ProcessIdentity) -> io::Result<()> {
+        let mut frame = vec![WATCH_JOB, 0, 0];
+        serde_json::to_writer(&mut frame, job)?;
+        if frame.len() > MAX_HANDOFF {
+            return Err(io::Error::other("shell job identity exceeds its limit"));
+        }
+        let length = (frame.len() - 3) as u16;
+        frame[1..3].copy_from_slice(&length.to_be_bytes());
+        self.control(&frame)
     }
 
-    fn control(&mut self, command: u8) -> io::Result<()> {
+    fn control(&mut self, command: &[u8]) -> io::Result<()> {
         self.owner
             .process
+            .as_mut()
+            .expect("owned guard")
             .stdin
             .as_mut()
             .expect("open guard lifeline")
-            .write_all(&[command])
+            .write_all(command)
     }
+
+    pub(super) fn release(mut self) -> Child {
+        let mut guard = self.owner.process.take().expect("owned guard");
+        drop(guard.stdin.take());
+        guard
+    }
+}
+
+enum OnEof {
+    Stop,
+    Release,
+    Watch(ProcessIdentity),
+}
+
+fn read_job(input: &mut impl Read, group: Pid) -> io::Result<ProcessIdentity> {
+    let mut length = [0; 2];
+    input.read_exact(&mut length)?;
+    let mut buffer = [0; MAX_HANDOFF - 3];
+    let bytes = buffer
+        .get_mut(..usize::from(u16::from_be_bytes(length)))
+        .ok_or_else(|| io::Error::other("shell job identity exceeds its limit"))?;
+    input.read_exact(bytes)?;
+    let job: ProcessIdentity = serde_json::from_slice(bytes)?;
+    if job.process_group != Some(group.as_raw_nonzero().get() as u32)
+        || !(1..=i32::MAX as u32).contains(&job.pid)
+        || Some(job.pid) == job.process_group
+    {
+        return Err(io::Error::other("invalid guarded job identity"));
+    }
+    Ok(job)
 }
 
 /// Private helper entry point, run before starting an async runtime. The daemon
@@ -118,14 +169,14 @@ pub fn run_shell_guard() -> io::Result<()> {
     drop(stdout);
     let mut stdin = io::stdin().lock();
     let mut control = [0u8];
-    let mut keep_job = false;
+    let mut on_eof = OnEof::Stop;
     loop {
         match stdin.read(&mut control) {
-            Ok(0) if keep_job => return leader.retire_placeholder(),
-            Ok(0) => return Ok(()), // the owned leader's Drop completes cleanup
-            Ok(_) if control[0] == KEEP_JOB => keep_job = true,
+            Ok(0) => break,
+            Ok(_) if control[0] == KEEP_JOB => on_eof = OnEof::Release,
+            Ok(_) if control[0] == WATCH_JOB => on_eof = OnEof::Watch(read_job(&mut stdin, group)?),
             Ok(_) if control[0] == KILL_GROUP => {
-                keep_job = false;
+                on_eof = OnEof::Stop;
                 match kill_process_group(group, Signal::KILL) {
                     Ok(()) | Err(rustix::io::Errno::SRCH) => {}
                     Err(error) => return Err(error.into()),
@@ -136,4 +187,19 @@ pub fn run_shell_guard() -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
+    match on_eof {
+        OnEof::Stop => {}
+        // A legacy one-byte handoff supplied no command identity.
+        OnEof::Release => return leader.retire_placeholder(),
+        OnEof::Watch(job) => {
+            // Only observe the command. Once it is gone, the unreaped
+            // placeholder still reserves the group for Drop to stop any
+            // remaining pipe holders. Never signal the observed PID.
+            let inspector = SystemInspector::default();
+            while !inspector.job_ended(&job) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    Ok(())
 }

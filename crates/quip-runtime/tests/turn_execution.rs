@@ -54,6 +54,8 @@ mod first_turn;
 mod goals;
 #[path = "turn_execution/imports.rs"]
 mod imports;
+#[path = "turn_execution/job_ack.rs"]
+mod job_ack;
 #[path = "turn_execution/live.rs"]
 mod live;
 #[path = "turn_execution/mcp.rs"]

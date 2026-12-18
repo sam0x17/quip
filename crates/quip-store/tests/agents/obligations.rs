@@ -154,7 +154,7 @@ fn second_answer_is_refused_with_the_first() {
     assert_eq!(
         text,
         format!(
-            "Not sent: {short} was already answered by the user acting as you at 00:00: 'Use the fixture in the tests directory.'. Send an update with reply_to to add to it."
+            "Not sent: {short} was already answered by the user acting as you just now: 'Use the fixture in the tests directory.'. Send an update with reply_to to add to it."
         )
     );
     // An update that replies to the question adds to the answer.
@@ -218,7 +218,8 @@ fn envelopes_list_what_each_side_owes_and_awaits() {
         envelope.accepted,
         vec![MailTime {
             mail: question.context.id,
-            at: 2
+            at: 2,
+            clock: None,
         }]
     );
     let party = |id| {

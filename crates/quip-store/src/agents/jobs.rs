@@ -133,6 +133,18 @@ impl Store {
         get_job(&self.connection, id)
     }
 
+    /// Whether any chat has a running job, without loading commands or process details.
+    pub fn has_running_jobs(&self) -> Result<bool> {
+        if !available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tool_jobs WHERE state = 'running')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Up to 256 running jobs, oldest first, in one session or across sessions.
     pub fn running_jobs(&self, session_id: Option<SessionId>) -> Result<Vec<JobRecord>> {
         running_jobs(&self.connection, session_id)

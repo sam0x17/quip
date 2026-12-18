@@ -235,13 +235,9 @@ fn entry(
             parties.name(mail.from)
         );
     }
-    if let Some(at) = envelope
-        .accepted
-        .iter()
-        .find(|time| time.mail == mail.id)
-        .map(|time| time.at)
-    {
-        let _ = write!(text, ", {}", clock(at));
+    if let Some(time) = envelope.accepted.iter().find(|time| time.mail == mail.id) {
+        let stamp = crate::clock::mail_time(time).unwrap_or_else(|| legacy_clock(time.at));
+        let _ = write!(text, ", {stamp}");
     }
     text.push('\n');
     let instruction = match (mail.kind, external_sender(item)) {
@@ -491,7 +487,7 @@ fn list(entries: &[String]) -> String {
 }
 
 /// The UTC time of day of `at`, to the second.
-fn clock(at: TimestampMs) -> String {
+fn legacy_clock(at: TimestampMs) -> String {
     let seconds = at / 1000;
     format!(
         "{:02}:{:02}:{:02}",

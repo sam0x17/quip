@@ -118,6 +118,7 @@ pub(super) fn envelope(
             accepted.push(MailTime {
                 mail: mail.id,
                 at: at.max(0) as u64,
+                clock: None,
             });
         }
         if mail.kind == MailKind::Question

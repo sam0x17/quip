@@ -333,7 +333,7 @@ impl LifecycleControl for RefusingStop {
 }
 
 #[tokio::test]
-async fn a_refused_stop_names_a_turn_waiting_for_the_gpu() {
+async fn a_refused_stop_identifies_background_jobs_or_a_turn_waiting_for_the_gpu() {
     let wait = "GPU has 1,100 MiB free; the 184,320-token context needs 23,968 MiB.";
     for (reason, expected) in [
         (
@@ -342,6 +342,10 @@ async fn a_refused_stop_names_a_turn_waiting_for_the_gpu() {
                 "active work prevents ordinary stop; a turn is waiting for the GPU: {wait} Cancel \
                  that turn, or use --force to pause it."
             ),
+        ),
+        (
+            crate::lifecycle::JOB_REFUSAL.into(),
+            "background jobs are running. Wait for them to finish or check /jobs. Using --force can interrupt them.".into(),
         ),
         (
             "active or queued work prevents ordinary stop; use force to pause it".into(),

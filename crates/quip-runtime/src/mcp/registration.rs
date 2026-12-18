@@ -27,8 +27,7 @@ impl McpServers {
             discovery: self.gent.clone(),
             admission: self.server_admission.clone(),
             chats: self.chats.clone(),
-            node: None,
-            registered: HashSet::new(),
+            bindings: Bindings::default(),
         };
         // This task is stopped along with other MCP connections at shutdown.
         self.tasks.spawn(directory.run(rx));
@@ -49,8 +48,39 @@ struct Directory {
     discovery: Discovery,
     admission: Arc<Semaphore>,
     chats: Chats,
-    node: Option<Registration>,
-    registered: HashSet<SessionId>,
+    bindings: Bindings,
+}
+
+/// The previous target identifies confirmed sessions. It never grants
+/// permission to make a new registration during a failed status check.
+#[derive(Default)]
+pub(super) struct Bindings {
+    previous: Option<Registration>,
+    pub(super) confirmed: HashSet<SessionId>,
+}
+
+impl Bindings {
+    pub(super) async fn refresh(
+        &mut self,
+        discovery: &Discovery,
+        settings: &SettingsStore,
+    ) -> Option<Registration> {
+        // Suspend new work on a failed probe. Forget registrations only
+        // on opt-out, loss of the native installation, or a changed target.
+        let Some(node) = discovery.registration(settings).await.ok()? else {
+            *self = Self::default();
+            return None;
+        };
+        if self
+            .previous
+            .as_ref()
+            .is_none_or(|old| !node.same_target(old))
+        {
+            self.confirmed.clear();
+            self.previous = Some(node.clone());
+        }
+        Some(node)
+    }
 }
 
 impl Directory {
@@ -58,13 +88,9 @@ impl Directory {
         // The daemon may start before Gent, or discovery may be enabled
         // after an existing chat was saved. Revisit unsuccessful bindings.
         loop {
-            let current = self.discovery.registration(&self.settings).await;
-            if current != self.node {
-                self.registered.clear();
-                self.node = current;
-            }
-            if self.node.is_some() {
-                self.scan(&mut recent).await;
+            let current = self.bindings.refresh(&self.discovery, &self.settings).await;
+            if let Some(node) = &current {
+                self.scan(node, &mut recent).await;
             }
             let next = tokio::time::sleep(RESCAN);
             tokio::pin!(next);
@@ -72,7 +98,9 @@ impl Directory {
                 tokio::select! {
                     _ = &mut next => break,
                     id = recent.recv() => match id {
-                        Some(id) => self.consider(id).await,
+                        Some(id) => if let Some(node) = &current {
+                            self.consider(node, id).await;
+                        },
                         None => return,
                     }
                 }
@@ -80,7 +108,7 @@ impl Directory {
         }
     }
 
-    async fn scan(&mut self, recent: &mut mpsc::Receiver<SessionId>) {
+    async fn scan(&mut self, node: &Registration, recent: &mut mpsc::Receiver<SessionId>) {
         let mut before = None;
         loop {
             let Ok(page) = self
@@ -100,18 +128,17 @@ impl Directory {
             for chat in page {
                 // Give new turns a chance even during a large first scan.
                 if let Ok(id) = recent.try_recv() {
-                    self.consider(id).await;
+                    self.consider(node, id).await;
                 }
                 if chat.parent_id.is_none() {
-                    self.consider(chat.id).await;
+                    self.consider(node, chat.id).await;
                 }
             }
         }
     }
 
-    async fn consider(&mut self, id: SessionId) {
-        let Some(node) = &self.node else { return };
-        if self.registered.contains(&id) {
+    async fn consider(&mut self, node: &Registration, id: SessionId) {
+        if self.bindings.confirmed.contains(&id) {
             return;
         }
         let slot = self
@@ -131,7 +158,7 @@ impl Directory {
             )
             .await
         {
-            self.registered.insert(id);
+            self.bindings.confirmed.insert(id);
         }
     }
 }

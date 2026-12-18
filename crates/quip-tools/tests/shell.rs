@@ -32,6 +32,23 @@ fn assert_reaped(pid: u32) {
     );
 }
 
+async fn wait_until_reaped(pid: u32) {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match waitid(WaitId::Pid(pid), options) {
+                Err(rustix::io::Errno::CHILD) => break,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("unexpected wait error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("released child should be reaped without stopping its host");
+}
+
 #[tokio::test]
 async fn shell_uses_only_snapshot_environment_cwd_and_eof_stdin() {
     let mut fixture = Fixture::new();
@@ -1473,12 +1490,7 @@ async fn a_spooled_job_reports_its_end_and_keeps_writing_when_released() {
     assert_eq!(liveness(&identity), Liveness::Running);
     assert!(!spool.complete().unwrap());
     assert!(kill_group(&identity).unwrap());
-    let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
-    rustix::process::waitid(
-        rustix::process::WaitId::Pid(pid),
-        rustix::process::WaitIdOptions::EXITED,
-    )
-    .unwrap();
+    wait_until_reaped(identity.pid).await;
     // The spooler, which the group's stop spares, ends with the output.
     tokio::time::timeout(Duration::from_secs(10), async {
         while !spool.complete().unwrap() {
@@ -1828,12 +1840,7 @@ async fn a_job_keeps_its_timeout_and_can_be_killed_or_released() {
         quip_tools::process::Liveness::Running
     );
     assert!(quip_tools::process::kill_group(&identity).unwrap());
-    let pid = rustix::process::Pid::from_raw(identity.pid as i32).unwrap();
-    rustix::process::waitid(
-        rustix::process::WaitId::Pid(pid),
-        rustix::process::WaitIdOptions::EXITED,
-    )
-    .unwrap();
+    wait_until_reaped(identity.pid).await;
 }
 
 #[tokio::test]

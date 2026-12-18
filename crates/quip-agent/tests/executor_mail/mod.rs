@@ -194,17 +194,20 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
     );
 
     let history = fixture.history();
-    assert_eq!(
-        history
-            .iter()
-            .filter(|node| matches!(node.payload, NodePayload::AgentMail { .. }))
-            .count(),
-        1
-    );
+    let mut staged = history.iter().filter_map(|node| match &node.payload {
+        NodePayload::AgentMail { envelope, .. } => Some(envelope.as_deref().unwrap()),
+        _ => None,
+    });
+    let times = &staged.next().unwrap().accepted;
+    assert_eq!(times.len(), 1);
+    assert_eq!(times[0].at, 1_002);
+    assert!(times[0].clock.is_some());
+    assert!(staged.next().is_none());
     assert!(
         fixture.tools().is_empty(),
         "the projected mailbox call is never dispatched"
     );
+    let mut first_header = None;
     for request in server.finish().await {
         let messages = request["messages"].as_array().unwrap();
         let mut received = messages
@@ -214,6 +217,11 @@ async fn agent_mail_consumption_and_its_projection_survive_a_failed_request_and_
         assert!(received.next().is_none());
         assert_eq!(received_mail["role"], "tool");
         let data = received_mail["content"].as_str().unwrap();
+        let header = data.lines().find(|line| line.starts_with("1. ")).unwrap();
+        assert_eq!(
+            *first_header.get_or_insert_with(|| header.to_owned()),
+            header
+        );
         // The text shows the body; the record on the last line has the rest.
         let (text, record) = data.rsplit_once('\n').unwrap();
         assert!(text.contains(body));

@@ -75,14 +75,41 @@ impl SystemInspector {
     }
 }
 
-impl ProcessInspector for SystemInspector {
-    fn identity(&self, pid: u32) -> io::Result<Option<ProcessIdentity>> {
+impl SystemInspector {
+    fn inspect(&self, pid: u32) -> io::Result<Probe> {
         let raw = valid_pid(pid).ok_or_else(|| io::Error::other("invalid process ID"))?;
         #[cfg(target_os = "linux")]
         let observed = linux_probe(raw, &self.proc_root)?;
         #[cfg(target_os = "macos")]
         let observed = inspect_macos(raw)?;
-        match observed {
+        // The process can disappear before its stat is read. If a PID
+        // directory still exists, absence of the file is inconclusive.
+        #[cfg(target_os = "linux")]
+        if matches!(observed, Probe::Gone) && self.proc_root.join(pid.to_string()).try_exists()? {
+            return Err(io::Error::other("process stat is unavailable"));
+        }
+        Ok(observed)
+    }
+
+    /// Only a definite exit can trigger the guard's cleanup. In particular,
+    /// a failed BSDInfo lookup plus a successful signal zero on Darwin
+    /// does not prove the command is a zombie.
+    pub(super) fn job_ended(&self, job: &ProcessIdentity) -> bool {
+        let ended = match self.inspect(job.pid) {
+            Ok(Probe::Live(start)) => start != job.start_identity,
+            Ok(Probe::Gone | Probe::Exited(_)) => true,
+            _ => false,
+        };
+        ended
+            && self
+                .boot_identity()
+                .is_ok_and(|boot| boot == job.boot_identity)
+    }
+}
+
+impl ProcessInspector for SystemInspector {
+    fn identity(&self, pid: u32) -> io::Result<Option<ProcessIdentity>> {
+        match self.inspect(pid)? {
             Probe::Live(start_identity) => Ok(Some(ProcessIdentity {
                 pid,
                 start_identity,
@@ -90,12 +117,6 @@ impl ProcessInspector for SystemInspector {
                 // A receipt need not name a process group leader.
                 process_group: None,
             })),
-            // The process can disappear before its stat is read. If a PID
-            // directory still exists, absence of the file is inconclusive.
-            #[cfg(target_os = "linux")]
-            Probe::Gone if self.proc_root.join(pid.to_string()).try_exists()? => {
-                Err(io::Error::other("process stat is unavailable"))
-            }
             Probe::Gone => Ok(None),
             _ => Err(io::Error::other("process identity is unavailable")),
         }
@@ -153,6 +174,63 @@ pub fn liveness(recorded: &ProcessIdentity) -> Liveness {
         Ok(Probe::Zombie) => Liveness::Exited,
         Err(error) => Liveness::Unknown(error.to_string()),
     }
+}
+
+/// A detached job can still own the workspace after its shell exits. A
+/// guarded job has a separate group leader, reaped by the guard only after
+/// it has stopped the shell's descendants, including ones with no output.
+/// Observe that reservation without extending our authority to signal it.
+pub fn job_liveness(recorded: &ProcessIdentity) -> Liveness {
+    let state = liveness(recorded);
+    let Some(group) = recorded.process_group.filter(|&id| id != recorded.pid) else {
+        return state;
+    };
+    if !matches!(state, Liveness::Exited | Liveness::Reused) {
+        return state;
+    }
+    // The ordinary exit probe can include an inconclusive Darwin lookup.
+    if state == Liveness::Exited && !SystemInspector::default().job_ended(recorded) {
+        return Liveness::Unknown("waiting for the shell to exit".into());
+    }
+    let Some(leader) = valid_pid(group) else {
+        return Liveness::Unknown("the recorded process group is invalid".into());
+    };
+    match rustix::process::getpgid(Some(leader)) {
+        Ok(current) if current != leader => state, // PID reused outside the group
+        Err(rustix::io::Errno::SRCH) => state,
+        Err(error) => Liveness::Unknown(error.to_string()),
+        Ok(_) => match probe(leader) {
+            Ok(Probe::Gone) => state,
+            // A group ID can be recycled during an outage. The placeholder
+            // is always started before the shell. Equal ticks prove nothing.
+            Ok(Probe::Live(start) | Probe::Exited(start))
+                if started_later(&start, &recorded.start_identity) =>
+            {
+                state
+            }
+            Err(error) => Liveness::Unknown(error.to_string()),
+            _ => match super::shell::group_idle(leader) {
+                Ok(true) => state,
+                Ok(false) => Liveness::Running,
+                Err(error) => Liveness::Unknown(error.to_string()),
+            },
+        },
+    }
+}
+
+fn started_later(observed: &str, recorded: &str) -> bool {
+    fn stamp(value: &str) -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            Some((value.strip_prefix("linux-start-ticks:")?.parse().ok()?, 0))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (seconds, micros) = value.strip_prefix("macos-start:")?.split_once(':')?;
+            Some((seconds.parse().ok()?, micros.parse().ok()?))
+        }
+    }
+    matches!((stamp(observed), stamp(recorded)), (Some(a), Some(b)) if a > b)
 }
 
 /// Signal the recorded process group only while the recorded command
@@ -246,7 +324,8 @@ fn linux_probe(pid: Pid, root: &std::path::Path) -> io::Result<Probe> {
     }
     let stat = super::shell::parse_linux_stat(&stat)?;
     let start = linux_start(stat.start_ticks);
-    Ok(if matches!(stat.state, b'Z' | b'X') {
+    // A zombie main thread can still have live worker threads.
+    Ok(if stat.threads <= 1 && matches!(stat.state, b'Z' | b'X') {
         Probe::Exited(start)
     } else {
         Probe::Live(start)
@@ -284,7 +363,11 @@ fn inspect_macos(pid: Pid) -> io::Result<Probe> {
         Ok(info) if info.pbi_uid != rustix::process::geteuid().as_raw() => {
             Err(io::ErrorKind::PermissionDenied.into())
         }
-        Ok(info) if info.pbi_start_tvsec == 0 || info.pbi_status == 5 => Ok(Probe::Zombie),
+        Ok(info) if info.pbi_status == 5 => Ok(Probe::Exited(macos_start(
+            info.pbi_start_tvsec,
+            info.pbi_start_tvusec,
+        ))),
+        Ok(info) if info.pbi_start_tvsec == 0 => Ok(Probe::Zombie),
         Ok(info) => Ok(Probe::Live(macos_start(
             info.pbi_start_tvsec,
             info.pbi_start_tvusec,

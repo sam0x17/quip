@@ -3,6 +3,48 @@
 
 use super::*;
 
+// Same conditions as agents::turns::standalone_timer, without hydrating
+// the run or wait. A due timer remains visible until its wake is claimed.
+// Keep the indexed predicate identical for a card and a dashboard poll.
+macro_rules! standalone_timers {
+    () => {
+        " FROM agent_waits w INDEXED BY agent_live_timers
+          CROSS JOIN sessions owner ON owner.id=w.session_id
+          CROSS JOIN runs source ON source.id=w.run_id
+          WHERE w.retired=0 AND json_extract(w.wait, '$.kind')='timer'
+            AND w.goal_id IS NULL AND owner.parent_id IS NULL AND owner.archived=0
+            AND owner.active_branch=source.branch_id
+            AND NOT EXISTS (SELECT 1 FROM goal_heads g
+                            WHERE g.session_id=w.session_id AND g.slot='active')
+            AND NOT EXISTS (SELECT 1 FROM runs live
+                            WHERE live.session_id=w.session_id AND live.state NOT IN ('completed','cancelled'))"
+    };
+}
+
+/// One cached read of the live indexes within the card's snapshot.
+pub(super) fn background(c: &Connection, id: SessionId) -> Result<SessionBackground> {
+    let version = schema::version(c)?;
+    if version < schema::JOB_SCHEMA_VERSION {
+        return Ok(SessionBackground::default());
+    }
+    let sql = if version >= schema::TIMER_SCHEMA_VERSION {
+        concat!(
+            "SELECT EXISTS(SELECT 1 FROM tool_jobs WHERE session_id=?1 AND state='running'),
+                    EXISTS(SELECT 1",
+            standalone_timers!(),
+            " AND w.session_id=?1)"
+        )
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM tool_jobs WHERE session_id=?1 AND state='running'), 0"
+    };
+    Ok(c.prepare_cached(sql)?.query_row([id.to_string()], |row| {
+        Ok(SessionBackground {
+            running_job: row.get(0)?,
+            standalone_timer: row.get(1)?,
+        })
+    })?)
+}
+
 impl Store {
     /// One row per working chat, with each family's root first. A closed
     /// assignment stays in history even during a one-off answer run.
@@ -79,6 +121,12 @@ fn activity_sql(version: u32) -> String {
              WHERE state='running' GROUP BY session_id",
         );
     }
+    if version >= schema::TIMER_SCHEMA_VERSION {
+        sources.push(concat!(
+            "SELECT w.session_id, 6, 'Waiting on timer', w.registered_at, NULL",
+            standalone_timers!()
+        ));
+    }
     let mut excluded = "";
     if version >= schema::AGENT_SCHEMA_VERSION {
         sources.push(
@@ -144,7 +192,7 @@ mod tests {
     fn activity_poll_uses_live_indexes_and_session_key_lookups() {
         let store = Store::in_memory().unwrap();
         let tx = store.connection.unchecked_transaction().unwrap();
-        schema::activate_agents(&tx, None).unwrap();
+        schema::activate_timers(&tx, None).unwrap();
         let query = activity_sql(schema::version(&tx).unwrap());
         let plan = tx
             .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
@@ -160,13 +208,16 @@ mod tests {
             "goal_one_active_session",
             "user_shells_running",
             "tool_jobs_running",
+            "agent_live_timers",
         ] {
             assert!(
                 plan.iter().any(|step| step.contains(index)),
                 "{index}: {plan:?}"
             );
         }
-        for alias in ["s", "root", "closed", "a", "p", "e", "v"] {
+        for alias in [
+            "s", "root", "closed", "a", "p", "e", "v", "owner", "source", "live",
+        ] {
             assert!(
                 plan.iter()
                     .any(|step| step.starts_with(&format!("SEARCH {alias} "))),

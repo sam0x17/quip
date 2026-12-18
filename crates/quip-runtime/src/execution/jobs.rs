@@ -212,7 +212,7 @@ impl JobMonitor {
                 Ok(present) => present,
                 Err(error) => !missing_spool(&error),
             };
-            let reason = match process::liveness(&job.process) {
+            let reason = match process::job_liveness(&job.process) {
                 // A transient inspection error is not evidence that a command
                 // has left its workspace. Keep watching until we know.
                 Liveness::Running | Liveness::Unknown(_) => {
@@ -372,16 +372,8 @@ impl JobMonitor {
             now.saturating_add(ms).min(JobRecord::NO_TIMEOUT - 1)
         });
         let process = job.identity().clone();
-        let new = NewJob {
-            id,
-            session_id: session,
-            run_id: run,
-            tool_id: ToolInvocationId::new(),
-            command: secrets.redact(job.command()).into_owned(),
-            process: process.clone(),
-            started_at: now.saturating_sub(job.elapsed().as_millis() as u64),
-            timeout_at,
-        };
+        let command = secrets.redact(job.command()).into_owned();
+        let started_at = now.saturating_sub(job.elapsed().as_millis() as u64);
         let limits = self.config.limits;
         let recorded = self
             .journal
@@ -391,7 +383,35 @@ impl JobMonitor {
                 let Some(tool_id) = started_call(store, run, &process)? else {
                     return Ok(false);
                 };
-                store.record_job(&NewJob { tool_id, ..new }, limits, now)
+                let new = NewJob {
+                    id,
+                    session_id: session,
+                    run_id: run,
+                    tool_id,
+                    command,
+                    process,
+                    started_at,
+                    timeout_at,
+                };
+                store.record_job(&new, limits, now).or_else(|error| {
+                    // A commit can lose its acknowledgement. Keep ownership
+                    // only if this exact handoff is already durable. Never
+                    // replay the insert or treat a refused job as detached.
+                    if let Some(saved) = store.get_job(id)?
+                        && saved.state == JobState::Running
+                        && saved.session_id == session
+                        && saved.run_id == run
+                        && saved.tool_id == tool_id
+                        && saved.process == new.process
+                        && saved.command == new.command
+                        && saved.started_at == started_at
+                        && saved.timeout_at == timeout_at
+                    {
+                        Ok(true)
+                    } else {
+                        Err(error)
+                    }
+                })
             })
             .await;
         if !matches!(recorded, Ok(true)) {
@@ -477,7 +497,7 @@ impl JobMonitor {
                 let mut spool = None;
                 let ended = || {
                     matches!(
-                        process::liveness(&job.process),
+                        process::job_liveness(&job.process),
                         Liveness::Exited | Liveness::Reused | Liveness::Rebooted
                     )
                 };
@@ -508,14 +528,34 @@ impl JobMonitor {
                     // daemon recorded it. A refused signal or an unconfirmed
                     // exit must never release the workspace to another writer.
                     let sent = process::kill_group(&job.process).is_ok_and(|sent| sent);
-                    if !sent {
-                        if let Some(tracked) = monitor.jobs.lock().expect("job table").get_mut(&id)
-                        {
-                            tracked.stop_failed = true;
-                        }
+                    if !sent && !ended() {
                         notes.push("Quip could not signal the recorded process group.".to_owned());
                     }
-                    while !ended() || (!sent && !poll_spool(&path, &mut spool)) {
+                    // A guard outliving the first daemon clears inherited
+                    // writers when the shell exits, even if its PID is gone
+                    // before our signal. The spooler alone owns the output
+                    // lock. A successful signal does not mean it has finished
+                    // flushing, or that every writer was in that group.
+                    // Tell a caller promptly if the stop cannot be confirmed,
+                    // but keep watching and holding the workspace. Allow time
+                    // for the guard's cleanup and the spooler's last writes.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    let mut failed = false;
+                    loop {
+                        let exited = ended();
+                        if exited && poll_spool(&path, &mut spool) {
+                            break;
+                        }
+                        if !failed
+                            && ((!sent && !exited) || tokio::time::Instant::now() >= deadline)
+                        {
+                            if let Some(tracked) =
+                                monitor.jobs.lock().expect("job table").get_mut(&id)
+                            {
+                                tracked.stop_failed = true;
+                            }
+                            failed = true;
+                        }
                         tokio::select! {
                             () = release.cancelled() => return,
                             () = tokio::time::sleep(poll) => {}
@@ -526,12 +566,6 @@ impl JobMonitor {
                     }
                     break (sent && expired, sent && cancelled);
                 };
-                for _ in 0..25 {
-                    if poll_spool(&path, &mut spool) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
                 if spool.is_none() {
                     notes.push("The output spool was unavailable.".to_owned());
                 }
