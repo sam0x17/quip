@@ -31,7 +31,7 @@
 //!    `max_tokens`; and the step's audit must find nothing.
 //! 3. **Resend probe**, once per binary. A round answered with a 400 naming
 //!    a signature: the audit must report Claude Code's hidden strip and
-//!    resend.
+//!    resend. A change to the model, system or tools fails the calibration.
 //!
 //! A [`CalibrationRecord`] is kept per binary in
 //! `$QUIP_STATE/claude-session/calibration/<version>-<identity>.json`,
@@ -44,7 +44,7 @@
 
 use super::{
     ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings, Profile,
-    audit::{AuditReport, js_normalized},
+    audit::{AuditReport, Verdict, js_normalized},
     context::{Templates, pinned_lines, utc_date},
     loopback::{Loopback, Reply},
     step::private_dir,
@@ -882,15 +882,16 @@ async fn calibrate_inner(target: &CalibrationTarget<'_>) -> Calibration {
             Ok(ran) => ran,
             Err(failure) => return calibration.surroundings(format!("resend probe: {failure}")),
         };
-        let stripped = probed
-            .stream
-            .report()
-            .audit
-            .as_ref()
-            .is_some_and(AuditReport::thinking_stripped);
+        let report = probed.stream.report().audit.as_ref();
+        let stripped = report.is_some_and(AuditReport::thinking_stripped);
         calibration.resend_probe = Some(stripped);
         if !stripped {
             calibration.fail("resend probe: no thinking_stripped");
+        }
+        // A strip proves the binary emits the marker. The request for
+        // this model must also pass the same hard checks as a chat step.
+        if let Some(report) = report.filter(|report| report.verdict() == Verdict::Block) {
+            calibration.fail(format!("resend probe: {}", report.findings[0].name()));
         }
     }
     drop(dirs);

@@ -255,8 +255,14 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                 // blob references and truncation notices in the tool style.
                 if name == "read"
                     && let Some(path) = source_path
-                    && let [section] = result.sections.as_slice()
-                    && section.image.is_none()
+                    && matches!(
+                        result.kind,
+                        super::EntryKind::Tool {
+                            single_text: true,
+                            ..
+                        }
+                    )
+                    && result.sections.len() == 1
                 {
                     source::draw(rows, width, &output, limit, base, Some(path));
                 } else {

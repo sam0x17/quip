@@ -6353,7 +6353,10 @@ max_concurrent_requests = 4
   first-party API) counts as such a refusal when it has no `retry-after`
   and no `x-should-retry: true`, and either its body mentions Claude Code
   or the endpoint has never served Quip and a second request 500 ms later
-  gets the same 503. Whether an endpoint has served Quip is kept by
+  gets the same 503. Unless the body mentions Claude Code, the provider
+  code `service_unavailable_error` identifies an outage even on the first
+  request. Quip skips the 500 ms probe and follows the turn's retry
+  policy. Whether an endpoint has served Quip is kept by
   endpoint key, so a restart does not forget it. A refused request goes
   through the claude CLI session instead, provided the Claude-session
   transport can serve the same configuration as `transport =
@@ -6744,10 +6747,13 @@ a wrapper whose calibration and steps see different versions is refused
 with `claude.session_calibration_failed`. After each step the
 audit (`audit`) reads the request records Claude Code appended to the session
 it resumed (`api-request`, `-shape`, `-blob`, `-route`, `thinking_stripped`),
-or with `audit = "debug-log"` the debug log, and checks one request, Quip's
-system prompt, tools, model, `max_tokens`, thinking and `context_management`,
-and the message digests. The gate (`ClaudeSessionGate::observe`) blocks at
-once on a changed system prompt, tool list or model. A changed conversation
+or reads the debug log with `audit = "debug-log"`. With request records,
+Quip checks the system prompt, tools and model on every recorded request.
+It checks `max_tokens`, thinking, `context_management` and message digests
+on the initial request. A retry may drop a beta or strip rejected thinking
+blocks. The debug log can identify resends but lacks the request bodies.
+The gate (`ClaudeSessionGate::observe`) blocks at once on a changed system
+prompt, tool list or model. A changed conversation
 fails the step transient (`ProviderFinishError`) and recalibrates the
 model's key once per calibration: steps prepared from the same calibration
 all retry on that one recalibration, a verdict from a calibration since
@@ -7699,9 +7705,13 @@ Use `/goal resume` if a goal stops after both retries or an earlier
 build left it blocked at the output limit. The same command works after
 the daemon restarts.
 While the goal is running or waiting, Enter sends guidance for its
-next model request, including between attempts. Steering follows the
-chat branch. The next eligible turn takes it even if the original
-goal stopped or changed. This also applies to previously saved messages.
+next model request, including between attempts. Enter wakes a goal
+waiting for a child, an answer, a background command or a timer.
+A pending child or answer can still wake it later. Alt+Enter leaves
+a follow-up without waking the goal. Both respect provider retry
+delays. Steering follows the chat branch. The next eligible turn takes
+it even if the original goal stopped or changed. This also applies to
+previously saved messages.
 
 While the goal is paused or blocked, Enter starts ordinary conversation
 in the same chat. Resuming the goal uses the latest chat history, including
@@ -9118,12 +9128,18 @@ verified file snapshot and never reads the working file to compute a
 diff. Only the actual edit can check the match and supply surrounding
 lines and file line numbers.
 
-A pending write's box shows a preview of its
-content: the first
-ten lines, without empty lines at the end, then `... (N more lines, M total,
-ctrl+o to expand)`. Quip draws a write's lines in the tool output color,
-without syntax highlighting. Every shortened box ends with a hint: the count muted, then `ctrl+o` dim and
+A pending write's box shows the first ten lines of its content without
+empty lines at the end, then `... (N more lines, M total, ctrl+o to expand)`.
+Every shortened box ends with the count muted, `ctrl+o` dim and
 ` to expand)` muted.
+
+For a small write preview or an expanded text read, the terminal uses
+the file extension to choose syntax colors. It parses Markdown and TOML
+and recognizes common tokens in Rust, Python, JavaScript, TypeScript,
+JSON and shell snippets. These colors are approximate in incomplete
+fragments. They apply only to the sanitized preview. Quip keeps the plain
+tool output color for unsupported files, previews over 4,096 bytes and
+previews with more than 256 highlighted ranges.
 
 After a write, the terminal can show a unified diff against the saved
 pre-write snapshot. Binary, oversized or unreadable files may have no

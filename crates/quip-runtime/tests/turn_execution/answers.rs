@@ -1319,6 +1319,125 @@ async fn goal_at(
     .await
 }
 
+#[tokio::test]
+async fn steering_wakes_a_goal_waiting_for_a_child() {
+    steer_waiting_goal(ParentWait::Child).await;
+}
+
+#[tokio::test]
+async fn steering_preserves_a_required_child_wait_without_a_wait_tool() {
+    steer_waiting_goal(ParentWait::Completion).await;
+}
+
+#[tokio::test]
+async fn steering_wakes_a_goal_waiting_for_an_answer() {
+    steer_waiting_goal(ParentWait::Answer).await;
+}
+
+enum ParentWait {
+    Child,
+    Answer,
+    Completion,
+}
+
+/// Keep the child's request open until a reconnected client has steered
+/// the waiting parent and received a response. Neither side has a shell
+/// job or a timer. The child still owes its result after the exchange.
+async fn steer_waiting_goal(wait: ParentWait) {
+    let answer = matches!(wait, ParentWait::Answer);
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let call = if answer {
+        let child = finished_child(&mut client, &listener, root.id).await;
+        let follow = json!({"agent_id": child.id, "question": QUESTION});
+        tool("ask", "agent_follow_up", follow)
+    } else {
+        let spawn = json!({"workspace": "research", "objective": "Find the fixture value."});
+        tool("spawn", "agent_spawn", spawn)
+    };
+    let goal = create_goal(&mut client, root.id).await;
+    let (mut parent, _) = request(&listener).await;
+    let run = active_run(&mut client, root.id).await;
+    reply(&mut parent, &call).await;
+    let ((mut parent, _), (mut child, _)) = parent_and_child(&listener).await;
+    let id = list(&mut client, root.id).await[0].id;
+    if answer {
+        let question = newest_mail(&mut client, id).await.item.mail.id;
+        wait_for_answer(&mut parent, question).await;
+    } else if matches!(wait, ParentWait::Completion) {
+        say(&mut parent, &goals::completion("Finished early", &[])).await;
+    } else {
+        wait_for_child(&mut parent, id, "wait").await;
+    }
+    let first = goal_at(&mut client, root.id, goal, GoalStatusKind::Waiting).await;
+    let reason = if answer { "AgentAnswer" } else { "Child" };
+    assert!(first.reason.as_deref().unwrap().starts_with(reason));
+    assert_eq!(first.record.checkpoint.wake_at, None);
+    drop(client);
+
+    let mut client = Client::connect(&fixture.paths).await.unwrap();
+    let later = "Please include a brief example.";
+    let now = "What is the remaining work?";
+    jobs::queue_message(
+        &mut client,
+        &run,
+        Some(goal),
+        QueuedInputKind::FollowUp,
+        later,
+    )
+    .await;
+    quiet(&listener).await;
+    jobs::queue_message(
+        &mut client,
+        &run,
+        Some(goal),
+        QueuedInputKind::Steering,
+        now,
+    )
+    .await;
+    drop(client);
+    let (mut parent, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_eq!(text(&body).matches(now).count(), 1);
+    assert!(!text(&body).contains(later));
+    say(&mut parent, "I'm waiting for the fixture value.").await;
+    let (mut parent, body) = request(&listener).await;
+    assert_eq!(text(&body).matches(later).count(), 1);
+    say(&mut parent, "I'll include an example.").await;
+
+    let mut client = Client::connect(&fixture.paths).await.unwrap();
+    let waiting = goal_at(&mut client, root.id, goal, GoalStatusKind::Waiting).await;
+    assert_eq!(waiting.reason, first.reason);
+    assert_eq!(waiting.record.checkpoint.wake_at, None);
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 0);
+    quiet(&listener).await;
+    say(&mut child, if answer { ANSWER } else { RESULT }).await;
+    let (mut parent, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    assert_eq!(text(&body).matches(now).count(), 1);
+    assert_eq!(text(&body).matches(later).count(), 1);
+    if answer {
+        assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
+    }
+    assert_eq!(
+        child_at(&mut client, id, AgentState::Complete)
+            .await
+            .result
+            .unwrap()
+            .summary,
+        RESULT
+    );
+    say(&mut parent, &goals::completion(RESULT, &[])).await;
+    goal_at(&mut client, root.id, goal, GoalStatusKind::Complete).await;
+    assert_no_unknown_effects(&mut client, &[root.id, id]).await;
+    quiet(&listener).await;
+    daemon.stop().await;
+}
+
 /// The goal yields its only slot to a finished child. When the child
 /// spends its request allowance without answering, a reminder gives it
 /// another turn. Only the child's reply should wake the goal.
@@ -1412,6 +1531,7 @@ async fn a_child_answer_during_retry_after_wakes_the_goal_once_after_restart() {
     wait_for_answer(&mut call, question).await;
     let (mut call, body) = request(&listener).await;
     assert_model_mail(&body, NEWS, AgentMailOrigin::User);
+    let run = active_run(&mut client, root.id).await;
     let earliest = quip_runtime::now_ms() + 5_000;
     goals::retry_after(&mut call, 5).await;
 
@@ -1438,12 +1558,23 @@ async fn a_child_answer_during_retry_after_wakes_the_goal_once_after_restart() {
     .await;
     let pending = mailbox(&mut client, root.id).await;
     assert_eq!(pending.consumed + 1, pending.accepted);
+    // Steering remains queued beside the answer through the same delay.
+    let guidance = "Report the units as well.";
+    jobs::queue_message(
+        &mut client,
+        &run,
+        Some(goal),
+        QueuedInputKind::Steering,
+        guidance,
+    )
+    .await;
     drop(client);
     daemon.stop().await;
 
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let (mut call, body) = request(&listener).await;
     assert!(!from_child(&body));
+    assert_eq!(text(&body).matches(guidance).count(), 1);
     assert_captured(&mut client, (root.id, child.id), question).await;
     assert_model_mail(&body, ANSWER, AgentMailOrigin::Agent);
     // Check the daemon's staging time even if the test read the request late.

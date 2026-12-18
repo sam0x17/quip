@@ -322,6 +322,10 @@ impl Store {
     }
 }
 
+// A waiting goal can release its attempt without registering a wait,
+// for example when a required child still owes a result. Look for steering
+// on the goal's active branch independently of jobs and wait records.
+// Timed retries have their own deadline. The controller rechecks the reason.
 const CANDIDATES: &str = concat!(
     "WITH candidates(id) AS (
          SELECT id FROM agents WHERE state = 'pending'
@@ -338,26 +342,19 @@ const CANDIDATES: &str = concat!(
              WHERE g.slot = 'active' AND g.status = 'waiting'
                AND a.state IN ('complete','failed','cancelled')
          UNION
-         SELECT j.session_id FROM tool_jobs j
-             WHERE j.state = 'running' AND j.session_id > ?1
-               AND EXISTS(SELECT 1 FROM goal_heads g JOIN sessions s ON s.id = g.session_id
+         SELECT g.session_id FROM goal_heads g INDEXED BY goal_one_active_session
+             WHERE g.session_id > ?1 AND g.slot = 'active' AND g.status = 'waiting'
+               AND g.attempt_run_id IS NULL AND g.wake_at IS NULL
+               AND EXISTS(SELECT 1 FROM sessions s
                           JOIN queued_inputs q ON q.branch_id = s.active_branch
-                          WHERE g.session_id = j.session_id AND g.slot = 'active'
-                            AND g.status = 'waiting' AND g.attempt_run_id IS NULL
-                            AND q.priority = 0)
+                          WHERE s.id = g.session_id AND q.priority = 0)
          UNION
          SELECT a.session_id FROM agent_turns a JOIN runs r ON r.id = a.run_id
              WHERE a.settled = 0 AND r.state = 'interrupted'
          UNION
          SELECT w.session_id FROM agent_waits w
              WHERE w.retired = 0 AND json_extract(w.wait, '$.kind') = 'timer'
-               AND w.session_id > ?1
-               AND (w.timeout_at IS NULL OR EXISTS(
-                   SELECT 1 FROM goal_heads g JOIN sessions s ON s.id = g.session_id
-                       JOIN queued_inputs q ON q.branch_id = s.active_branch
-                   WHERE g.id = w.goal_id AND g.slot = 'active'
-                     AND g.status = 'waiting' AND g.attempt_run_id IS NULL
-                     AND q.priority = 0))
+               AND w.session_id > ?1 AND w.timeout_at IS NULL
          UNION
          SELECT w.session_id FROM agent_waits w JOIN agents a ON a.id = w.dependency_id
              WHERE w.retired = 0 AND a.state IN ('complete','failed','cancelled')
@@ -1131,6 +1128,16 @@ mod tests {
                 "{name} scans a table:\n  {}",
                 plan.join("\n  ")
             );
+            if name == "candidates" {
+                for index in ["goal_one_active_session", "queued_inputs_branch_order"] {
+                    assert!(
+                        plan.iter()
+                            .any(|step| step.starts_with("SEARCH ") && step.contains(index)),
+                        "steering candidates should search {index}:\n  {}",
+                        plan.join("\n  ")
+                    );
+                }
+            }
             assert!(
                 !replies
                     || plan

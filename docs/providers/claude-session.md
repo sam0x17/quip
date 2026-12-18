@@ -37,7 +37,10 @@ Quip repeats its local checks the next time you use Claude, provided the
 model checks and resend probe had passed. This recovers from differences
 such as an ellipsis in a browser tool description that Claude Code writes as
 three periods. You can keep your existing login. A new mismatch still
-blocks the transport.
+blocks the transport. With the default request audit, Quip checks the model,
+system prompt and tools again if Claude Code resends a request. A tool
+mismatch reports which part changed, such as a description or input
+schema, without printing the tools or their contents.
 
 ## Setup
 
@@ -90,8 +93,11 @@ audit           = "records"   # records | debug-log
   credential Quip could send itself, for testing.
 - Under `transport = "auto"` the transport also stands in for a gateway that refuses Quip. Some gateways serve
   only Claude Code, and answer Quip's direct requests with a 503. When a custom endpoint answers that way
-  without `retry-after`, and either the body mentions Claude Code or the endpoint has never served Quip and
-  refuses a second time half a second later, the request goes through `claude -p` with your configuration, as
+  with `retry-after` or `x-should-retry: true`, Quip follows its retry policy. Otherwise a message naming
+  Claude Code indicates a client restriction. The provider code `service_unavailable_error` without that
+  restriction indicates an outage and uses the normal retry delay. For an ambiguous 503 from a gateway
+  that has never served Quip, Quip tries once more after half a second. An explicit restriction or a
+  repeated ambiguous 503 sends the request through `claude -p` with your configuration, as
   the forced transport would run it, once a step permit is free. If that step fails before any output, the
   turn shows the gateway's error. Once the step is answered, Quip keeps the choice for 24 hours in
   `claude-gateway-routes.json` under its state, as labels only, shows "Claude gateway <host> refuses Quip's

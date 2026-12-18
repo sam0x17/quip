@@ -659,7 +659,11 @@ async fn an_old_tools_only_block_requires_a_new_calibration_and_new_drift_stays_
 
     rig.fake.push(anthropic::text(MODEL, "Changed."));
     let drift = run_request(&restart("tool_drift"), request.clone()).await;
-    refused(&drift, DRIFT_BLOCKED);
+    let message = refused(&drift, DRIFT_BLOCKED);
+    assert!(message.contains("tool description"), "{message}");
+    assert!(!message.contains("Unexpected instructions"));
+    assert!(!message.contains("extract"));
+    assert_eq!(rig.records()[0].1.failures, ["tools changed"]);
     assert_eq!(
         drift.report.audit.unwrap().findings,
         [Finding::ToolsChanged]
@@ -997,6 +1001,45 @@ async fn hidden_resends_are_detected() {
     let step = run(&debug_log).await;
     assert!(step.result.is_ok());
     assert!(step.seals_stripped, "from the debug log");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_model_on_resend_blocks_the_answer_and_further_steps() {
+    let rig = Rig::new().await;
+    rig.fake.push(anthropic::error(
+        400,
+        "invalid_request_error",
+        "invalid signature",
+    ));
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run(&rig.provider("resend_model_drift")).await;
+    let message = refused(&step, DRIFT_BLOCKED);
+    assert!(message.contains("model changed"), "{message}");
+    assert!(!message.contains("unexpected-model"));
+    assert_eq!(
+        step.report.audit.unwrap().findings,
+        [
+            Finding::ParamsChanged("model"),
+            Finding::ThinkingStripped,
+            Finding::ExtraRequests(2),
+        ]
+    );
+    refused(&run(&rig.provider("text")).await, CALIBRATION_FAILED);
+    assert_eq!(rig.fake.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_model_during_the_resend_probe_fails_calibration() {
+    let rig = Rig::new().await;
+    let drifting = rig.wrapper(
+        "claude-resend",
+        &[("FAKE_CLAUDE_SCENARIO", "resend_model_drift")],
+    );
+    let provider = rig.provider_with("text", |settings| settings.program = drifting);
+    let message = refused(&run(&provider).await, CALIBRATION_FAILED);
+    assert!(message.contains("resend probe: model changed"), "{message}");
+    assert!(rig.fake.requests().is_empty());
+    assert!(!rig.records()[0].1.models[&key()].passed);
 }
 
 /// Without request records the step stands, with a notice, and the binary

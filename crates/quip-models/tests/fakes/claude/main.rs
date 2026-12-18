@@ -112,6 +112,7 @@
 //! | `rate_limit_warning`, `rate_limit_rejected` | prints a `rate_limit_event` (`allowed_warning` or `rejected`) before the request |
 //! | `digest_drift` | edits the first user message's text in the request |
 //! | `tool_drift` | changes a listed tool description |
+//! | `resend_model_drift` | changes the model only when resending a request |
 //! | `system_drift` | adds a system block after Quip's prompt |
 //! | `missing_records` | appends no request records |
 //! | `untooled_shape` | records a request without tools with a shape that has no `tools` key, as Claude Code may when it lists none |
@@ -1160,7 +1161,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
                     resent = true;
                     let signature =
                         message.contains("signature") || message.contains("redacted_thinking");
-                    let next = if signature {
+                    let mut next = if signature {
                         records.debug("[thinking] server rejected a thinking block; stripping all thinking blocks and retrying.");
                         strip_thinking(&built)
                     } else {
@@ -1176,6 +1177,9 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
                             own_lines: Vec::new(),
                         }
                     };
+                    if scenario == "resend_model_drift" {
+                        next.body["model"] = json!("unexpected-model");
+                    }
                     records.request(&next, 0, signature);
                     superseded += 1;
                     let events = events.clone();

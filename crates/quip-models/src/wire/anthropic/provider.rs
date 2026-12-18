@@ -155,9 +155,18 @@ pub(crate) enum Opened {
 /// Whether a 503's body says the endpoint serves only Claude Code: a
 /// refusal on its own, without a second 503.
 fn says_claude_code_only(body: &[u8]) -> bool {
-    String::from_utf8_lossy(body)
-        .to_ascii_lowercase()
-        .contains("claude code")
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
+        "claude code only",
+        "claude code clients only",
+        "only claude code",
+        "only accepts claude code",
+        "restricted to claude code",
+        "must use claude code",
+        "requires claude code",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
 }
 
 /// How long a first 503 that may be a refusal waits before the direct
@@ -252,13 +261,11 @@ impl AnthropicProvider {
     }
 
     /// Sends a request this custom endpoint refuses to `fallback`, before
-    /// anything of it was streamed. A refusal is a 503 without `retry-after`
-    /// or `x-should-retry: true` from an endpoint that has never served
-    /// Quip's direct requests (in this daemon or, as `fallback` remembers,
-    /// before), sent again once after `REFUSAL_RECHECK` (500 ms) and
-    /// answered the same way; a 503 whose body says the endpoint serves
-    /// only Claude Code is one at once. Any other 503 is an outage, which fails as before for
-    /// the executor to retry. The first-party API never falls back.
+    /// anything of it was streamed. An explicit Claude Code restriction
+    /// on a 503 is a refusal. For a gateway that has never served a direct
+    /// request, recheck an ambiguous 503 once after 500 ms before using
+    /// the fallback. Leave a reported outage to the executor's retry
+    /// policy. Retry headers and the first-party API rule out fallback.
     pub fn with_fallback(self, fallback: Arc<dyn RefusalFallback>) -> Self {
         Self {
             fallback: Some(fallback),
@@ -283,7 +290,7 @@ impl AnthropicProvider {
     /// Whether `failure` may be a refusal of Quip's direct requests:
     /// `Some(true)` when its body says so, `Some(false)` when only a second
     /// 503 in a row would make it one, `None` when it is not one.
-    fn refusal_shape(&self, failure: &ErrorResponse) -> Option<bool> {
+    fn refusal_shape(&self, failure: &ErrorResponse, api: &ApiError) -> Option<bool> {
         let fallback = self.fallback.as_ref()?;
         if failure.status != 503
             || self.shared.client.plan().base().is_first_party()
@@ -294,6 +301,14 @@ impl AnthropicProvider {
         }
         if says_claude_code_only(&failure.body) {
             return Some(true);
+        }
+        // A gateway can report this even on its first request when the
+        // upstream pool is throttled. A fast recheck would skip the
+        // executor's backoff and could pin a session route for 24 hours.
+        if api.error_type.as_deref() == Some("service_unavailable_error")
+            || api.error_code.as_deref() == Some("service_unavailable_error")
+        {
+            return None;
         }
         (!self.shared.memory.has_answered() && !fallback.served_before()).then_some(false)
     }
@@ -540,7 +555,7 @@ impl AnthropicProvider {
                 continue;
             }
             let error = self.api_error(&api, &failure);
-            match self.refusal_shape(&failure).filter(|_| fallback) {
+            match self.refusal_shape(&failure, &api).filter(|_| fallback) {
                 // One 503 could be a brief outage: the same request goes
                 // once more before it counts as a refusal.
                 Some(false) if !rechecked => {

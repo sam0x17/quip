@@ -652,13 +652,11 @@ impl Supervisor {
                 let mut goal = read_goal(&blobs, &record)?;
                 let children = store.goal_child_states(record.id)?;
                 let running = store.running_jobs(Some(session))?;
-                // A job or timer can outlive the attempt that started it.
-                // Recheck the active branch in case another
-                // terminal took the message back. Leave delivery to the turn.
+                // Recheck steering in case another terminal took it back.
+                // The next attempt delivers it. Unresolved child and answer
+                // waits stay registered while the parent responds.
                 let input_ready = store.agent_wake_pending(session)?
-                    || ((!running.is_empty()
-                        || matches!(store.agent_wait(session)?, Some(AgentWait::Timer { .. })))
-                        && store.has_queued_steering(store.get_session(session)?.active_branch)?);
+                    || store.has_queued_steering(store.get_session(session)?.active_branch)?;
                 let waiting = goal
                     .work()
                     .values()
@@ -693,17 +691,33 @@ impl Supervisor {
                     &(record.id, record.revision, "coordinated_wake"),
                     now,
                     |tx| {
+                        // A completion check can wait for a child without an
+                        // agent_wait tool. Preserve only that implicit wait.
+                        // Explicit ones have their own deadlines and receipts.
+                        let command = if input_ready
+                            && let WorkAvailability::Waiting {
+                                reason: WaitReason::Child { session: child },
+                            } = goal.work()[&item].availability
+                            && children
+                                .iter()
+                                .any(|&(id, state)| id == child && !state.is_terminal())
+                            && tx.agent_wait(session)?.is_none()
+                        {
+                            GoalCommand::WakeDuringChildWait { item }
+                        } else {
+                            GoalCommand::Observe {
+                                item,
+                                progress,
+                                availability: WorkAvailability::Ready,
+                            }
+                        };
                         mutate(
                             tx,
                             &blobs,
                             &record,
                             &mut goal,
                             Authority::Controller,
-                            GoalCommand::Observe {
-                                item,
-                                progress,
-                                availability: WorkAvailability::Ready,
-                            },
+                            command,
                             now,
                         )?;
                         Ok(())

@@ -2766,6 +2766,96 @@ fn source_colors_apply_only_to_successful_read_text_and_leave_the_title_link_alo
 }
 
 #[test]
+fn a_lone_resource_reference_keeps_the_tool_output_color() {
+    let mut chat = Chat::default();
+    chat.assistant(vec![read("a", "file.rs")]);
+    let mut response = Message::text(Role::Tool, "");
+    response.tool_call_id = Some("a".into());
+    response.content = vec![ContentBlock::Resource {
+        description: "fn example()".into(),
+        source: quip_types::BlobRef {
+            sha256: "ab".repeat(32),
+            byte_length: 42,
+            media_type: "text/plain".into(),
+        },
+    }];
+    chat.push(NodePayload::Message(response));
+    let mut transcript = chat.transcript(Appearance {
+        expand_tool_output: true,
+        ..Appearance::full()
+    });
+    assert!(
+        transcript
+            .rows(160)
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span
+                .content
+                .starts_with("[Resource: fn example(); text/plain, 42 bytes; blob ")
+                && span.style == crate::palette::role("toolOutput"))
+    );
+}
+
+#[test]
+fn code_colors_run_on_sanitized_file_text_only() {
+    let _palette = crate::palette::TestPalette::Dark.install();
+    let mut chat = Chat::default();
+    chat.assistant(vec![
+        read("a", "main.rs"),
+        read("b", "bad.rs"),
+        call(
+            "c",
+            "mcp__other__read",
+            serde_json::json!({"path":"other.rs"}),
+        ),
+    ])
+    .result(
+        "a",
+        "\tle\x1b[31mt x = \x1b]8;;https://example.invalid\x078\x1b]8;;\x07;",
+        false,
+    )
+    .result("b", "let y = 2;", true)
+    .result("c", "let z = 3;", false)
+    .assistant(vec![call(
+        "w",
+        "write",
+        serde_json::json!({
+            "path":"work.py", "content":"return \"界\""
+        }),
+    )]);
+    let mut transcript = chat.transcript(Appearance {
+        expand_tool_output: true,
+        ..Appearance::full()
+    });
+    transcript.set_links(true, Some("/work"), None);
+    transcript.set_live(true);
+    assert_eq!(linked_rows(&mut transcript, 80).len(), 2);
+    let rows = transcript.rows(80);
+    assert!(rows.iter().any(|row| row.to_string() == "     let x = 8;"));
+    let spans = || rows.iter().flat_map(|row| &row.spans);
+    for (text, style) in [
+        ("let", "syntaxKeyword"),
+        ("8", "syntaxNumber"),
+        ("let y = 2;", "toolOutput"),
+        ("let z = 3;", "toolOutput"),
+    ] {
+        assert!(
+            spans().any(|span| span.content == text && span.style == crate::palette::role(style)),
+            "{text}: {rows:?}"
+        );
+    }
+    let live = Live { elapsed: &|_| None };
+    let pending = transcript.live_rows(80, &live);
+    assert!(
+        pending
+            .iter()
+            .flat_map(|row| &row.spans)
+            .any(|span| span.content == "\"界\""
+                && span.style == crate::palette::role("syntaxString"))
+    );
+}
+
+#[test]
 fn source_colors_keep_the_live_write_hint_and_expand_the_original_text() {
     let content = (1..=13)
         .map(|n| format!("# Title {n}\n"))

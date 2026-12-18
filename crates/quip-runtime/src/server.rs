@@ -2214,8 +2214,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     quip_store::MailView::STOPPED
                 };
                 let job = crate::perf_trace::daemon::Job::begin();
-                // A goal waiting for a background job has no executor to
-                // notice steering. Signal from the journal after commit even
+                // Between attempts a goal has no executor to notice
+                // steering. Signal from the journal after commit even
                 // if the terminal disconnects before receiving its receipt.
                 let (destination, wake) = match &request.action {
                     ClientAction::Execute(request) => match &request.command {

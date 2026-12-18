@@ -2083,6 +2083,56 @@ async fn a_refusing_gateway_falls_back_after_a_second_refusal_before_any_output(
     assert_eq!(gateway.requests().len(), before + 1);
 }
 
+/// The first response from a new gateway can already identify a service
+/// outage. Leave the next POST to the executor's retry policy.
+#[tokio::test]
+async fn an_explicit_outage_does_not_probe_or_switch_an_untried_gateway() {
+    let gateway = FakeAnthropic::start().await;
+    let session = FakeAnthropic::start().await;
+    let fallback = Fallback::to(ModelProvider::from(provider(&session, settings(OPUS))));
+    let direct = with_fallback(&gateway, &fallback);
+    let code = "service_unavailable_error";
+    for outage in [
+        anthropic::error(503, code, "Service temporarily unavailable"),
+        anthropic::error(503, code, "Claude Code is temporarily unavailable"),
+        Scripted::json(
+            503,
+            json!({"type":"error","error":{"type":"api_error","code":code}}),
+        ),
+    ] {
+        let before = gateway.requests().len();
+        gateway.push(outage);
+        let error = direct.stream(simple()).await.unwrap_err();
+        assert_eq!(error.status, Some(503));
+        assert_eq!(error.provider_code.as_deref(), Some(code));
+        assert_eq!(error.transient, Some(TransientCause::ServerError));
+        assert_eq!(gateway.requests().len(), before + 1);
+        assert!(session.requests().is_empty());
+        assert_eq!(fallback.counts(), (0, 0, 0));
+    }
+
+    // A more specific provider code may accompany a service error.
+    gateway.push(Scripted::json(
+        503,
+        json!({"type":"error","error":{"type":code,"details":{"error_code":"pool_busy"}}}),
+    ));
+    let error = direct.stream(simple()).await.unwrap_err();
+    assert_eq!(error.provider_code.as_deref(), Some("pool_busy"));
+    assert_eq!(error.transient, Some(TransientCause::ServerError));
+    assert_eq!(gateway.requests().len(), 4);
+    assert!(session.requests().is_empty());
+    assert_eq!(fallback.counts(), (0, 0, 0));
+
+    // An actual client restriction still calls for the session transport.
+    gateway.push(anthropic::error(503, code, "Claude Code clients only"));
+    session.push(anthropic::text(OPUS, "through the session"));
+    let mut stream = direct.stream(simple()).await.unwrap();
+    drain_all(&mut stream).await;
+    assert_eq!(stream.into_result().unwrap().text, "through the session");
+    assert_eq!(gateway.requests().len(), 5);
+    assert_eq!(fallback.counts(), (1, 1, 0));
+}
+
 /// What is not a refusal: a 503 that clears on the second request, a 503
 /// with `retry-after` or `x-should-retry: true`, and any 503 from a gateway
 /// that has served Quip, in this daemon or, as the runtime remembers,

@@ -24,8 +24,9 @@
 //! request and no strip; no context line of Claude Code's own, except a
 //! `date` line for today when the step pinned yesterday, the UTC date
 //! having turned while the step ran ([`Finding::DateRolled`]), whose note
-//! after the final message is then no changed message either; the system blocks and the tools; the model,
-//! `max_tokens`, thinking and `context_management`; each message, by the
+//! after the final message is then no changed message either; the system,
+//! tools and model on every request, including resends; the initial
+//! `max_tokens`, thinking and `context_management`; each initial message, by the
 //! digest Claude Code computes ([`digest`]: SHA-256 of `{role, content}`
 //! without `cache_control`, keys sorted, compact, numbers as JavaScript
 //! prints them) or, for the system message, through its blob; and the
@@ -46,7 +47,7 @@
 use super::Audit;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fmt, fmt::Write as _};
+use std::{collections::HashMap, fmt, fmt::Write as _};
 
 /// The debug-log line of the hidden strip-and-resend after a 400 naming a
 /// thinking signature (CT §11.2).
@@ -189,12 +190,38 @@ impl Records {
             .any(|object| object["type"] == "thinking_stripped")
     }
 
-    fn shape(&self, hash: Option<&str>) -> Option<&Value> {
-        let hash = hash?;
-        self.shapes
-            .iter()
-            .find(|(seen, _)| seen == hash)
-            .map(|(_, shape)| shape)
+    /// A resend can drop a beta or thinking blocks. It must still use the
+    /// same model, system and tools. A shape can be shared by many requests.
+    fn check_requests(&self, expected: &Expectations) -> RequestCheck {
+        let mut check = RequestCheck::default();
+        let mut referenced = HashMap::new();
+        for request in &self.requests {
+            check.model_changed |=
+                request.params["model"].as_str() != Some(expected.model.as_str());
+            if let Some(hash) = &request.shape_hash {
+                referenced.insert(hash, false);
+            } else {
+                check.missing_shape = true;
+            }
+        }
+        let tools = js_normalized(&Value::Array(expected.tools.clone()));
+        for (hash, shape) in &self.shapes {
+            let Some(seen) = referenced.get_mut(hash) else {
+                continue;
+            };
+            *seen = true;
+            check.system_changed |= !system_matches(&shape["system"], expected);
+            if check.tool_change.is_none() {
+                check.tool_change = tool_difference(&recorded_tools(shape), &tools);
+            }
+        }
+        check.missing_shape |= referenced.values().any(|seen| !seen);
+        check
+    }
+
+    /// Only for the step's error message. Keep calibration labels stable.
+    pub(super) fn tool_change(&self, expected: &Expectations) -> Option<&'static str> {
+        self.check_requests(expected).tool_change
     }
 
     fn blob(&self, hash: &str) -> Option<&Value> {
@@ -203,6 +230,14 @@ impl Records {
             .find(|(seen, _)| seen == hash)
             .map(|(_, message)| message)
     }
+}
+
+#[derive(Default)]
+struct RequestCheck {
+    missing_shape: bool,
+    system_changed: bool,
+    tool_change: Option<&'static str>,
+    model_changed: bool,
 }
 
 /// What one step should have sent.
@@ -369,6 +404,27 @@ fn recorded_tools(shape: &Value) -> Value {
     }
 }
 
+/// Keep the exact comparison. A diagnostic only names the first differing
+/// field, never a tool name or any part of the definition.
+fn tool_difference(sent: &Value, expected: &Value) -> Option<&'static str> {
+    let (Some(sent), Some(expected)) = (sent.as_array(), expected.as_array()) else {
+        return Some("tool list format");
+    };
+    if sent.len() != expected.len() {
+        return Some("tool count");
+    }
+    let (sent, expected) = sent.iter().zip(expected).find(|(a, b)| a != b)?;
+    Some(if sent.get("name") != expected.get("name") {
+        "tool name or order"
+    } else if sent.get("description") != expected.get("description") {
+        "tool description"
+    } else if sent.get("input_schema") != expected.get("input_schema") {
+        "tool input schema"
+    } else {
+        "other tool fields"
+    })
+}
+
 /// Audits `records` against `expected`, today.
 pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
     audit_on(
@@ -382,6 +438,18 @@ pub fn audit(records: &Records, expected: &Expectations) -> AuditReport {
 pub fn audit_on(records: &Records, expected: &Expectations, today: &str) -> AuditReport {
     let mut findings = Vec::new();
     let requests = records.requests.len();
+    // Put the reason for blocking before notices like "2 requests". The
+    // gate reports the first failure to the user.
+    let check = records.check_requests(expected);
+    if check.system_changed {
+        findings.push(Finding::SystemChanged);
+    }
+    if check.tool_change.is_some() {
+        findings.push(Finding::ToolsChanged);
+    }
+    if check.model_changed {
+        findings.push(Finding::ParamsChanged("model"));
+    }
     for object in &records.attachments {
         if let Some(kind) = object["type"].as_str()
             && super::context::PINNED_KINDS.contains(&kind)
@@ -412,21 +480,10 @@ pub fn audit_on(records: &Records, expected: &Expectations, today: &str) -> Audi
     if requests > 1 {
         findings.push(Finding::ExtraRequests(requests));
     }
-    match records.shape(first.shape_hash.as_deref()) {
-        None => findings.push(Finding::MissingRecords),
-        Some(shape) => {
-            if !system_matches(&shape["system"], expected) {
-                findings.push(Finding::SystemChanged);
-            }
-            if recorded_tools(shape) != js_normalized(&Value::Array(expected.tools.clone())) {
-                findings.push(Finding::ToolsChanged);
-            }
-        }
+    if check.missing_shape {
+        findings.push(Finding::MissingRecords);
     }
     let params = &first.params;
-    if params["model"].as_str() != Some(expected.model.as_str()) {
-        findings.push(Finding::ParamsChanged("model"));
-    }
     if expected
         .max_tokens
         .is_some_and(|tokens| params["max_tokens"].as_u64() != Some(tokens))
@@ -946,6 +1003,72 @@ mod tests {
         );
         assert!(report.thinking_stripped());
         assert_eq!(report.verdict(), Verdict::Notice);
+    }
+
+    #[test]
+    fn every_resend_keeps_the_model_system_and_tools() {
+        let mut lines = clean();
+        let mut resend = lines[4].clone();
+        resend["id"] = json!("r2");
+        resend["base"] = json!("r1");
+        resend["keep"] = json!(4);
+        resend["tail"] = json!([]);
+        resend["params"]["betas"] = json!([]);
+        lines.push(resend.clone());
+        // A dropped beta and the same shape reference are expected.
+        assert_eq!(
+            report(&lines, &expectations()).findings,
+            [Finding::ExtraRequests(2)]
+        );
+
+        // The last request may be clean again. Audit the middle one too.
+        let second = lines.len() - 1;
+        resend["id"] = json!("r3");
+        lines.push(resend);
+        let check = |lines: &[Value], change: Finding| {
+            let result = report(lines, &expectations());
+            assert_eq!(result.verdict(), Verdict::Block);
+            assert_eq!(result.findings, [change, Finding::ExtraRequests(3)]);
+        };
+        let mut model = lines.clone();
+        model[second]["params"]["model"] = json!("other");
+        check(&model, Finding::ParamsChanged("model"));
+
+        lines[second]["shapeHash"] = json!("H2");
+        assert_eq!(report(&lines, &expectations()).verdict(), Verdict::DebugLog);
+        let mut shape = lines[2].clone();
+        shape["shapeHash"] = json!("H2");
+        lines.push(shape);
+        assert_eq!(
+            report(&lines, &expectations()).findings,
+            [Finding::ExtraRequests(3)]
+        );
+
+        let mut system = lines.clone();
+        system.last_mut().unwrap()["shape"]["system"][1]["text"] = json!("other");
+        check(&system, Finding::SystemChanged);
+        lines.last_mut().unwrap()["shape"]["tools"][0]["input_schema"]["type"] = json!("string");
+        check(&lines, Finding::ToolsChanged);
+    }
+
+    #[test]
+    fn tool_change_labels_do_not_include_definition_text() {
+        let expected = json!([tool()]);
+        for (field, label) in [
+            ("name", "tool name or order"),
+            ("description", "tool description"),
+            ("input_schema", "tool input schema"),
+            ("extra", "other tool fields"),
+        ] {
+            let mut sent = expected.clone();
+            sent[0][field] = json!("private");
+            assert_eq!(tool_difference(&sent, &expected), Some(label));
+        }
+        assert_eq!(tool_difference(&json!([]), &expected), Some("tool count"));
+        assert_eq!(
+            tool_difference(&json!({}), &expected),
+            Some("tool list format")
+        );
     }
 
     #[test]

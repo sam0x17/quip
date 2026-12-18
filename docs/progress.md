@@ -12,8 +12,9 @@ fails, the message stays in the editor. Paste files after the chat opens.
 
 The timer and retry countdown share the editor's top border when they
 fit. Long messages and dialogs without an editor keep a separate status
-row. Small Markdown and TOML read and write previews use syntax colors.
-Large previews and unsupported formats keep their usual text color.
+row. Small read and write previews use syntax colors for Markdown, TOML,
+Rust, Python, JavaScript, TypeScript, JSON and shell scripts. Large
+previews and unsupported formats keep their usual text color.
 
 Once the parent has answered a child's final report, clearing a held goal
 no longer starts another turn for that report. A new goal can replace a

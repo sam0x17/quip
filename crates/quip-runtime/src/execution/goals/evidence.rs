@@ -205,7 +205,8 @@ pub(super) fn settle(
     let attempt = goal
         .attempt()
         .ok_or_else(|| StoreError::Corrupt("goal controller is missing its attempt".into()))?;
-    let mut progress = goal.work()[&attempt.item].progress.clone();
+    let work = &goal.work()[&attempt.item];
+    let mut progress = work.progress.clone();
     let mut observed = observe_tools(tx, goal.id(), run, attempt.lease, &mut progress)?;
     if let Some(&invocation) = observed.unknown.first() {
         return Ok((
@@ -221,6 +222,16 @@ pub(super) fn settle(
             None,
         ));
     }
+    // A steering reply can be plain prose. Recheck the dependency that
+    // the earlier completion proposal established without a wait tool.
+    let interrupted_wait = || -> StoreResult<Option<WaitReason>> {
+        if let Some(session) = work.interrupted_child
+            && tx.unresolved_goal_children(goal.id())?.contains(&session)
+        {
+            return Ok(Some(WaitReason::Child { session }));
+        }
+        Ok(None)
+    };
     // A stop racing the final failure can leave a paused run with
     // a provider deadline. The controller keeps the pause uncharged.
     if matches!(run.state, RunState::Blocked | RunState::Paused) {
@@ -237,7 +248,7 @@ pub(super) fn settle(
                     .model_retry
                     .as_ref()
                     .and_then(quip_types::ModelRetry::retry_not_before),
-                pending: pending(tx, run.session_id)?,
+                pending: pending(tx, run.session_id)?.or(interrupted_wait()?),
             };
             return Ok((progress, directive, None));
         }
@@ -309,6 +320,11 @@ pub(super) fn settle(
             directive = proposal;
             proof = Some(audit);
         }
+    }
+    if matches!(directive, AttemptDirective::Continue)
+        && let Some(reason) = interrupted_wait()?
+    {
+        directive = AttemptDirective::Wait(reason);
     }
     let directive =
         permissions.instead_of_charge(goal, attempt.lease, &progress, directive, &refused, now)?;

@@ -40,7 +40,7 @@
 
 use super::{
     Audit, MCP_SERVER, SESSION_DIR,
-    audit::{AuditReport, Expectations, Records, audit, scan_debug_log},
+    audit::{AuditReport, Expectations, Finding, Records, audit, scan_debug_log},
     errors::{Signals, step_failure},
     gate::{ClaudeSessionGate, Prepared},
     process::{KillReason, StepError, StepExit, StepProcess},
@@ -778,8 +778,19 @@ impl ClaudeSessionStream {
     /// Hands the audit and the drift to the gate, once: `Some` fails the
     /// step (CT §12.4).
     fn observe(&mut self) -> Option<ModelError> {
-        let (gate, prepared) = self.audit.as_mut()?.gate.take()?;
-        gate.observe(&prepared, self.report.audit.as_ref(), &self.report.drift)
+        let setup = self.audit.as_mut()?;
+        let (gate, prepared) = setup.gate.take()?;
+        let report = self.report.audit.as_ref();
+        let mut error = gate.observe(&prepared, report, &self.report.drift)?;
+        if report.is_some_and(|report| report.findings.contains(&Finding::ToolsChanged))
+            && let Some(records) = &self.report.records
+            && let Some(field) = records.tool_change(&setup.expectations)
+        {
+            error
+                .message
+                .push_str(&format!(". First tool difference in {field}."));
+        }
+        Some(error)
     }
 
     /// The step's outcome once its process has ended.

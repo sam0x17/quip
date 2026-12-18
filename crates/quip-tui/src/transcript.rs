@@ -415,6 +415,9 @@ enum EntryKind {
     Tool {
         id: Option<String>,
         failed: bool,
+        /// Only a single text block can carry a file's source. A resource
+        /// reference can have the same number of rendered sections.
+        single_text: bool,
         /// A failed result's last non-blank output line, which a failed
         /// command's `⎿` line shows.
         last_line: Option<String>,
@@ -2146,6 +2149,7 @@ fn failed_result(message: &str) -> Entry {
         kind: EntryKind::Tool {
             id: None,
             failed: true,
+            single_text: false,
             last_line: body
                 .lines()
                 .rev()
@@ -3090,6 +3094,7 @@ fn entry(node: &ConversationNode) -> Entry {
                 kind = EntryKind::Tool {
                     id,
                     failed,
+                    single_text: matches!(message.content.as_slice(), [ContentBlock::Text { .. }]),
                     last_line,
                     receipt: receipt.map(Box::new),
                 };

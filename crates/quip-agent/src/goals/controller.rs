@@ -158,6 +158,18 @@ impl Goal {
                 progress,
                 availability,
             } => self.observe(item, progress, availability)?,
+            GoalCommand::WakeDuringChildWait { item } => {
+                let work = self.item(item)?;
+                let WorkAvailability::Waiting {
+                    reason: WaitReason::Child { session },
+                } = work.availability
+                else {
+                    return Err(GoalError::NotRunnable);
+                };
+                let event = self.observe(item, work.progress.clone(), WorkAvailability::Ready)?;
+                self.item_mut(item)?.interrupted_child = Some(session);
+                event
+            }
             GoalCommand::ReconcileEffect {
                 item,
                 invocation,
@@ -285,6 +297,7 @@ impl Goal {
             });
         }
         item.progress.clone_from(&progress);
+        item.interrupted_child = None;
         item.availability.clone_from(&availability);
         Ok(GoalEvent::WorkObserved {
             item: id,
@@ -424,6 +437,7 @@ impl Goal {
             .work
             .get_mut(&start.item)
             .expect("validated attempt item");
+        item.interrupted_child = None;
         if current_delta.has_progress() {
             item.retry.reset(WorkReset::Progress {
                 delta: current_delta,
@@ -838,6 +852,7 @@ fn validate_registration(
         progress: registration.progress,
         availability: registration.availability,
         retry: WorkRetry::default(),
+        interrupted_child: None,
     })
 }
 

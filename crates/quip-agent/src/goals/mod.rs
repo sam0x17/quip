@@ -278,6 +278,10 @@ pub struct WorkItem {
     pub progress: ProgressSnapshot,
     pub availability: WorkAvailability,
     pub retry: WorkRetry,
+    /// Input woke the parent before this required child had finished.
+    /// The wait came from a completion check, so no tool owns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_child: Option<SessionId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +382,11 @@ pub enum GoalCommand {
         item: WorkItemId,
         progress: ProgressSnapshot,
         availability: WorkAvailability,
+    },
+    /// Take input during a completion check's child wait. The runtime
+    /// rechecks the child at settlement, including after a restart.
+    WakeDuringChildWait {
+        item: WorkItemId,
     },
     /// The runtime must look up the durable reconciliation receipt for this
     /// exact invocation before applying this command.
