@@ -76,12 +76,23 @@ impl Executor {
             // A recovered receipt may predate the current credentials. It
             // must match the stored outcome exactly, so a newly recognized
             // credential requires withholding the result before append.
-            if self
-                .secrets
-                .as_ref()
-                .is_some_and(|secrets| !secrets.can_republish(&outcome))
-            {
-                return self.block(lease, "A saved tool result contains a credential. Start a new chat to continue without that result.").await.map(Some);
+            if let Some(secrets) = &self.secrets {
+                let reason = match secrets.can_republish(
+                    &outcome,
+                    &self.blobs,
+                    self.request_options.max_text_bytes,
+                ) {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        "A saved tool result contains a credential. Start a new chat to continue without that result.",
+                    ),
+                    Err(_) => Some(
+                        "Quip could not verify the full text of a saved tool result. Check the stored output before resuming.",
+                    ),
+                };
+                if let Some(reason) = reason {
+                    return self.block(lease, reason).await.map(Some);
+                }
             }
             self.append_outcome(lease, branch, tool.id, outcome, None)
                 .await?;

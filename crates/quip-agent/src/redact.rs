@@ -128,15 +128,25 @@ impl SecretRedactor {
     /// Check complete values against a single snapshot. A storage warning
     /// can change the cut flags *after* filtering, so interpreting them a
     /// second time could reject an ordinary word at the end of a receipt.
-    pub(crate) fn can_republish(&self, outcome: &ToolOutcome) -> bool {
+    pub(crate) fn can_republish(
+        &self,
+        outcome: &ToolOutcome,
+        blobs: &quip_store::BlobStore,
+        max_text_bytes: usize,
+    ) -> Result<bool, crate::bridge::BridgeError> {
         let known = self.current();
         if known.is_empty() {
-            return true;
+            return Ok(true);
         }
         let mut checked = outcome.clone();
         content_with(&known, &mut checked.content);
         json_with(&known, &mut checked.structured_content);
-        &checked == outcome
+        if &checked != outcome {
+            return Ok(false);
+        }
+        crate::bridge::check_stored_tool_text(outcome, blobs, max_text_bytes, |body| {
+            known.redact_values(body) == body
+        })
     }
 
     /// Redacts a settled tool's content and structured details.

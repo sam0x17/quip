@@ -1653,6 +1653,14 @@ async fn a_saved_shell_receipt_with_a_newly_known_credential_is_withheld() {
     check_saved_shell_receipt("completed test", Some("test-credential")).await;
 }
 
+#[tokio::test]
+async fn a_saved_tool_result_checks_credentials_beyond_the_inline_preview() {
+    let prefix = "x".repeat(MAX_TEXT_BLOB_PREVIEW_BYTES);
+    check_saved_shell_receipt(&format!("{prefix} completed test"), None).await;
+    check_saved_shell_receipt(&format!("{prefix} completed test-credential"), None).await;
+    check_saved_shell_receipt(&format!("{}test-credential", &prefix[1..]), None).await;
+}
+
 async fn check_saved_shell_receipt(text: &str, detail: Option<&str>) {
     let withheld = detail.is_some() || text.contains("test-credential");
     let replies = if withheld {
@@ -1684,8 +1692,24 @@ async fn check_saved_shell_receipt(text: &str, detail: Option<&str>) {
     }));
     // The original output was complete before storage failed. Its
     // final word can be a harmless credential prefix or a full match.
+    let block = if text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
+        let source = fixture
+            .executor
+            .blobs
+            .put(text.as_bytes(), "text/plain", text.len() as u64)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source,
+            preview: text[..MAX_TEXT_BLOB_PREVIEW_BYTES].to_owned(),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        }
+    } else {
+        ContentBlock::text(text)
+    };
     let outcome = ToolOutcome {
-        content: vec![ContentBlock::text(text)],
+        content: vec![block],
         is_error: true,
         structured_content: json!({
             "note":detail, "exit_code": 0, "captured_bytes": 20480, "display_truncated": true,

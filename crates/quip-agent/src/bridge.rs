@@ -1284,6 +1284,31 @@ fn resource_text(
     ))
 }
 
+/// The model reads the entire body of a text block. A raw resource is
+/// different: only its reference goes into the prompt. Use the same
+/// decoder and cumulative byte limit as request projection.
+pub(crate) fn check_stored_tool_text(
+    outcome: &ToolOutcome,
+    blobs: &BlobStore,
+    max_bytes: usize,
+    safe: impl Fn(&str) -> bool,
+) -> Result<bool, BridgeError> {
+    let mut budget = Budget {
+        text: max_bytes,
+        images: 0,
+        image_bytes: 0,
+    };
+    for block in &outcome.content {
+        if let ContentBlock::TextBlob { source, .. } = block {
+            let body = load_text(source, "text/plain", None, blobs, &mut budget)?;
+            if !safe(&body) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn load_text(
     source: &BlobRef,
     media_type: &str,
@@ -1366,6 +1391,41 @@ mod tests {
         Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext, ToolLimits,
     };
     use quip_types::ProcessIdentity;
+
+    #[test]
+    fn recovery_checks_full_text_with_a_shared_byte_budget_and_skips_raw_attachments() {
+        let blobs = BlobStore::in_memory();
+        let body = blobs.put("safe".as_bytes(), "text/plain", 4).unwrap();
+        let block = ContentBlock::TextBlob {
+            source: body,
+            preview: "s".into(),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        };
+        let raw = blobs
+            .put(&[0xff][..], "application/octet-stream", 1)
+            .unwrap();
+        let outcome = ToolOutcome {
+            content: vec![
+                block.clone(),
+                ContentBlock::Resource {
+                    source: raw,
+                    description: "raw".into(),
+                },
+                block,
+            ],
+            is_error: false,
+            structured_content: serde_json::Value::Null,
+        };
+        assert!(check_stored_tool_text(&outcome, &blobs, 8, |s| s == "safe").unwrap());
+        assert!(matches!(
+            check_stored_tool_text(&outcome, &blobs, 7, |_| true),
+            Err(BridgeError::Limit("text byte"))
+        ));
+        let empty = BlobStore::in_memory();
+        assert!(check_stored_tool_text(&outcome, &empty, 8, |_| true).is_err());
+    }
 
     struct NoProcess;
 
