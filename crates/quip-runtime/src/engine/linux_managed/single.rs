@@ -28,12 +28,14 @@ pub(in crate::engine) struct SingleCard {
 pub(in crate::engine) struct SplitPressure(Vec<(String, u64)>);
 
 impl SplitPressure {
-    fn clear(&self, free: &[GpuFreeMemory]) -> bool {
-        self.0.iter().all(|(id, need)| {
+    // Only a positive observation can hold up another chat. Missing
+    // or ambiguous data leaves the normal loader in charge of admission.
+    fn blocked(&self, free: &[GpuFreeMemory]) -> bool {
+        self.0.iter().any(|(id, need)| {
             let mut rows = free.iter().filter(|r| r.uuid.eq_ignore_ascii_case(id));
             rows.next()
                 .and_then(|r| r.free_mib)
-                .is_some_and(|mib| mib >= *need)
+                .is_some_and(|mib| mib < *need)
                 && rows.next().is_none()
         })
     }
@@ -94,26 +96,29 @@ impl ManagedLlamaPlan {
             // A one-card load requires exclusive compute access even if
             // another process holds only a small fraction of its VRAM.
             let apps = inventory.compute_apps().ok()?;
-            free.retain(|row| {
-                !apps
+            for row in &mut free {
+                if apps
                     .iter()
                     .any(|app| app.gpu_uuid.eq_ignore_ascii_case(&row.uuid))
-            });
+                {
+                    // A busy device has no usable space for a new load.
+                    row.free_mib = Some(0);
+                }
+            }
             Some(free)
         })
         .await
         .ok()?
     }
 
-    pub(in crate::engine) async fn split_available(&self, pressure: SplitPressure) -> bool {
+    pub(in crate::engine) async fn split_blocked(&self, pressure: &SplitPressure) -> bool {
         self.unoccupied()
             .await
-            .is_some_and(|free| pressure.clear(&free))
+            .is_some_and(|free| pressure.blocked(&free))
     }
 
     pub(in crate::engine) async fn single_card(
         &self,
-        paths: &RuntimePaths,
         ordinary: &LaunchedGpus,
     ) -> Option<SingleCard> {
         if self.settings.capacity.allow_partial_offload
@@ -134,7 +139,8 @@ impl ManagedLlamaPlan {
         {
             return None;
         }
-        let (capacity, applied, measured) = self.resolve_launch(&paths.state, self.tier, &launch);
+        let (capacity, applied, measured) =
+            self.resolve_launch(&self.state_dir, self.tier, &launch);
         let measurement = measured?;
         if ordinary.limit != Some(capacity.limit)
             || ordinary.profile.as_deref() != Some(&measurement.0.profile.digest())
@@ -183,7 +189,8 @@ impl ManagedLlamaPlan {
                 host: launch.host.clone(),
                 reading: Some(Arc::new(member)),
             };
-            let (mut capacity, _, Some(check)) = self.resolve_launch(&paths.state, self.tier, &gpu)
+            let (mut capacity, _, Some(check)) =
+                self.resolve_launch(&self.state_dir, self.tier, &gpu)
             else {
                 continue;
             };
@@ -221,7 +228,7 @@ impl ManagedLlamaPlan {
                     .collect(),
             );
             return Some(SingleCard {
-                pressure: (!others.clear(&free)).then_some(others),
+                pressure: others.blocked(&free).then_some(others),
                 card,
                 previous: ordinary.used.clone(),
                 needed,

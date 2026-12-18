@@ -1476,10 +1476,16 @@ choices for other chats stay the same.
 
 Compatible requests can reuse the same worker. When another program
 occupies a GPU the split needs, several small chats can take turns on
-one free card. Quip checks for available capacity while they work.
-Once the split fits, competing requests can use it after active answers
-finish. A different model or a larger window also restores the ordinary
-placement. Requests keep their place while the worker changes.
+one free card. For example, if a 256K request is waiting for both GPUs,
+a later 128K request can use the free GPU. The 256K request keeps its
+full window and queue position. This works in either arrival order.
+
+Quip checks for capacity while chats are running or waiting. When the
+other card is free, the current answer can finish before the split
+resumes. A missing or ambiguous reading leaves admission to the ordinary
+loader. A different model or a dedicated 1M request still requires the
+ordinary placement first.
+
 If the proposed card loses its memory
 budget during launch, Quip checks for another free card before falling
 back to the ordinary placement. If a different program takes the card

@@ -1299,6 +1299,9 @@ pub(crate) mod linux {
             let slot = fs::read_to_string("fixed-slot")
                 .ok()
                 .map(|text| text.parse::<u32>().unwrap());
+            let slots = fs::read_to_string("shared-slots")
+                .map(|text| text.parse::<usize>().unwrap())
+                .unwrap_or(1);
             let state = fs::read_to_string("model-state").unwrap_or_else(|_| "unloaded".into());
             let (status, body) = if !authorized {
                 ("401 Unauthorized", "{}".to_owned())
@@ -1488,7 +1491,7 @@ pub(crate) mod linux {
             {
                 (
                     "200 OK",
-                    serde_json::json!({"model_alias": resident, "total_slots":1,
+                    serde_json::json!({"model_alias": resident, "total_slots":slots,
                     "endpoint_slots":true, "is_sleeping":false,
                     "default_generation_settings":{"n_ctx":window}})
                     .to_string(),
@@ -1501,7 +1504,9 @@ pub(crate) mod linux {
                 }
                 (
                     "200 OK",
-                    serde_json::json!([{"id":0, "is_processing":false,"n_ctx":window}]).to_string(),
+                    serde_json::Value::Array((0..slots).map(|id|
+                        serde_json::json!({"id":id, "is_processing":false, "n_ctx":window})
+                    ).collect()).to_string(),
                 )
             } else if path == format!("/metrics?model={resident}&autoload=false") {
                 ("200 OK", fs::read_to_string("metrics").unwrap())
@@ -1624,6 +1629,7 @@ pub(crate) mod linux {
             .iter()
             .map(|g| g.device.uuid.clone())
             .collect::<Vec<_>>();
+        let split_pool = layout.shared_pool().filter(|_| selected.len() == 2);
         let devices = listing(&selected.iter().map(String::as_str).collect::<Vec<_>>());
         let gpu = GpuSet::of(
             first.gpu_reading.as_deref().unwrap(),
@@ -1661,10 +1667,22 @@ pub(crate) mod linux {
             generation.join("metrics"),
             "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n",
         )?;
-        fs::write(
-            generation.join("memory"),
-            memory(17_157_376_512, 12_060_602_368).to_string(),
-        )?;
+        let report = if let Some(pool) = split_pool {
+            // Two equal 4090s. The shared pool spans five attention and
+            // fifteen recurrent blocks per card, with PLE on CUDA0.
+            let slots = u64::from(layout.sequences());
+            fs::write(generation.join("fixed-slot"), pool.to_string())?;
+            fs::write(generation.join("shared-slots"), slots.to_string())?;
+            let mut report = split_memory(&[20, 22], u64::from(pool), 1);
+            for (index, extra) in [294_912_u64, 0].into_iter().enumerate() {
+                let context = &mut report["devices"][index]["context"];
+                *context = (context.as_u64().unwrap() + slots * (15 * 2_195_456 + extra)).into();
+            }
+            report
+        } else {
+            memory(17_157_376_512, 12_060_602_368)
+        };
+        fs::write(generation.join("memory"), report.to_string())?;
         Ok(engine)
     }
 

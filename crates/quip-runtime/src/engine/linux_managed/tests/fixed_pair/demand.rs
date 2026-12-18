@@ -14,10 +14,14 @@ use std::{
 };
 use tokio::time::timeout;
 
+mod mixed;
+
 #[derive(Default)]
 struct Pressure {
     inventory: FakeGpus,
     short: AtomicBool,
+    duplicate: bool,
+    unreadable: AtomicBool,
     foreign: AtomicBool,
     preempt: Mutex<Option<Arc<EngineRoutes>>>,
 }
@@ -56,9 +60,15 @@ impl GpuInventory for Pressure {
         self.inventory.available_ram_kib()
     }
     fn free_memory(&self) -> std::io::Result<Vec<GpuFreeMemory>> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("driver unavailable"));
+        }
         let mut free = self.inventory.free_memory()?;
         if self.short.load(Ordering::SeqCst) {
             free[0].free_mib = Some(512);
+        }
+        if self.duplicate {
+            free.push(free[0].clone());
         }
         Ok(free)
     }
@@ -174,6 +184,10 @@ enum Demand {
     Cancel,
     Simultaneous,
     Sharing,
+    SmallFirst,
+    LargeFirst,
+    Unreadable,
+    StopParked,
     CancelLaunch,
     Exit,
     Capped,
@@ -186,23 +200,14 @@ enum Demand {
 }
 
 async fn switches(case: Demand) {
-    let (first_free, second_free) = (
-        24_564,
-        if case == Demand::LessFree {
-            512
-        } else {
-            24_564
-        },
-    );
-    let preferred = if matches!(
-        case,
-        Demand::Busy
-            | Demand::Sharing
-            | Demand::LessFree
-            | Demand::Reverse
-            | Demand::Capped
-            | Demand::Duplicate
-    ) {
+    let mixed = matches!(case, Demand::SmallFirst | Demand::LargeFirst);
+    let parked = matches!(case, Demand::Unreadable | Demand::StopParked);
+    let competing = mixed || parked || case == Demand::Sharing;
+    let preferred = if competing
+        || matches!(
+            case,
+            Demand::Busy | Demand::LessFree | Demand::Reverse | Demand::Capped | Demand::Duplicate
+        ) {
         FIRST
     } else {
         SECOND
@@ -211,20 +216,17 @@ async fn switches(case: Demand) {
     let (mut plan, paths) = fixture(root.path());
     let mut inventory = two_rtx_4090s();
     inventory.details = Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]);
-    if case == Demand::Busy {
-        inventory.apps = vec![foreign_job()];
-    }
     if case == Demand::Reverse {
         inventory.details = Some(vec![indexed(SECOND, 0), indexed(FIRST, 1)]);
     }
     inventory.free = vec![
         GpuFreeMemory {
             uuid: SECOND.into(),
-            free_mib: Some(second_free),
+            free_mib: Some(24_564),
         },
         GpuFreeMemory {
             uuid: FIRST.into(),
-            free_mib: Some(first_free),
+            free_mib: Some(24_564),
         },
     ];
     if case == Demand::Capped {
@@ -233,19 +235,16 @@ async fn switches(case: Demand) {
             GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 60)].into()),
         ));
     }
-    if case == Demand::Duplicate {
-        inventory.free.push(inventory.free[0].clone());
-    }
     if case == Demand::AfterIdle {
         plan.managed.idle_timeout_seconds = 1;
     }
     let pressure = Arc::new(Pressure {
         inventory,
+        foreign: AtomicBool::new(competing || case == Demand::Busy),
+        short: AtomicBool::new(case == Demand::LessFree),
+        duplicate: case == Demand::Duplicate,
         ..Default::default()
     });
-    pressure
-        .foreign
-        .store(case == Demand::Sharing, Ordering::SeqCst);
     plan = plan.with_inventory(pressure.clone());
     let launches = Arc::new(AtomicUsize::new(0));
     let secondary = Arc::new(Mutex::new(None));
@@ -286,8 +285,8 @@ async fn switches(case: Demand) {
                 assert_eq!(cards.len(), 2);
                 assert_eq!(u64::from(primary.context_tokens), LARGE);
             }
-            let busy = (case == Demand::Sharing && index == 0)
-                .then(|| primary.working_directory.join("foreign-job"));
+            let busy =
+                (competing && index == 0).then(|| primary.working_directory.join("foreign-job"));
             let runtime = private(root.join(format!("worker-{index}")));
             let slot = (cards.len() == 1).then(|| primary.working_directory.join("fixed-slot"));
             Box::pin(async move {
@@ -310,6 +309,15 @@ async fn switches(case: Demand) {
             .unwrap();
     let routes = controller.routes().unwrap();
     let capacity = crate::capacity::read_applied(&paths.state).unwrap();
+    if parked {
+        mixed::parked(&mut controller, &paths, &pressure, case).await;
+        return;
+    }
+    if mixed {
+        mixed::exercise(&mut controller, &paths, &pressure, case).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        return finish(controller, &paths, capacity.unwrap(), case).await;
+    }
     let first = request(&routes, Some(SMALL));
     tokio::task::yield_now().await;
     assert!(!first.is_finished());
@@ -469,6 +477,13 @@ async fn switches(case: Demand) {
                 controller.exited();
                 assert!(again.revoked.is_cancelled());
             }
+            if matches!(case, Demand::Busy | Demand::LessFree | Demand::LostSpace) {
+                pressure.foreign.store(false, Ordering::SeqCst);
+                pressure.short.store(false, Ordering::SeqCst);
+                let mut watcher = controller.gpu_watch().unwrap();
+                watcher.changed().await;
+                watcher.changed().await;
+            }
             let wanted = (case == Demand::Concurrent).then_some(SMALL);
             let next = request(&routes, wanted);
             tokio::task::yield_now().await;
@@ -494,12 +509,20 @@ async fn switches(case: Demand) {
             drop(large);
         }
     }
+    finish(controller, &paths, capacity.unwrap(), case).await;
+}
+
+async fn finish(
+    mut controller: EngineController,
+    paths: &RuntimePaths,
+    expected: crate::capacity::AppliedCapacity,
+    case: Demand,
+) {
     // Reloading the ordinary router records its new activation time.
     // Everything else, including the measured configuration, must agree.
     let mut restored = crate::capacity::read_applied(&paths.state)
         .unwrap()
         .unwrap();
-    let expected = capacity.unwrap();
     if case == Demand::Edited {
         assert_eq!(expected.gpus, [FIRST, SECOND]);
         assert_eq!(restored.gpus, [FIRST]);
@@ -510,7 +533,7 @@ async fn switches(case: Demand) {
         assert_eq!(restored, expected);
     }
     controller
-        .command(&paths, EngineCommand::Stop { force: true })
+        .command(paths, EngineCommand::Stop { force: true })
         .await
         .unwrap();
 }

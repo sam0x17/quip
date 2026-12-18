@@ -8,6 +8,9 @@ use crate::{
 };
 use tokio::time::{Interval, MissedTickBehavior};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod pressure;
+
 const CHECK: Duration = Duration::from_secs(2);
 const HOLD: Duration = Duration::from_secs(600);
 
@@ -31,6 +34,12 @@ struct State {
     tickets: Vec<(u64, Owner, std::sync::Weak<Ticket>)>,
     serial: u64,
     revoked_through: u64,
+    // A pressure change may release pre-send assignments. Keep their
+    // relative order while requests needing both devices step aside.
+    redirect_through: u64,
+    parked: std::collections::BTreeSet<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pressure: Option<crate::engine::linux_managed::single::SplitPressure>,
 }
 
 struct Pending {
@@ -80,8 +89,16 @@ impl State {
     fn priority_owner(&self) -> Option<Owner> {
         self.tickets
             .iter()
-            .find(|(serial, ..)| *serial > self.revoked_through)
+            .find(|(serial, ..)| *serial > self.revoked_through && !self.parked.contains(serial))
             .map(|(_, owner, _)| *owner)
+    }
+
+    fn resume_split(&mut self) {
+        self.parked.clear();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.pressure = None;
+        }
     }
 
     fn clear(&mut self) {
@@ -106,6 +123,12 @@ impl State {
     }
 
     fn needs_read(&mut self, choice: &GpuChoice) -> bool {
+        if self.saved.as_ref() != Some(choice) {
+            // A different selection invalidates the pressure forecast.
+            // A routine poll of the same choice must preserve parked work.
+            self.resume_split();
+            self.revision += 1;
+        }
         self.saved = Some(choice.clone());
         if self
             .ordinary
@@ -289,6 +312,7 @@ impl GpuSwitch {
         }
         state.ordinary = engine.launched_on.clone();
         state.revision += 1;
+        state.resume_split();
         // Restoring the current GPUs does not consume a different saved
         // edit, including an edit that arrived during the inventory drain.
         if !matches!((&state.ordinary, &state.pending),
@@ -307,6 +331,7 @@ impl GpuSwitch {
         if let Some(ordinary) = &mut state.ordinary {
             ordinary.replace_primary(profile, limit);
             state.revision += 1;
+            state.resume_split();
             drop(state);
             self.wake();
         }
@@ -319,6 +344,7 @@ impl GpuSwitch {
         state.saved = None;
         state.revoked_through = state.serial;
         state.revision += 1;
+        state.resume_split();
         state.clear();
         drop(state);
         self.wake();
@@ -355,7 +381,11 @@ impl GpuSwitch {
     }
 
     pub(super) fn has_tickets(&self) -> bool {
-        self.state().priority_owner().is_some()
+        let state = self.state();
+        state
+            .tickets
+            .iter()
+            .any(|(serial, ..)| *serial > state.revoked_through)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -419,7 +449,7 @@ pub(crate) struct GpuWatch {
     tick: Interval,
     reading: Option<tokio::task::JoinHandle<LaunchGpus>>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pressure: Option<tokio::task::JoinHandle<Option<Arc<GenerationActivity>>>>,
+    pressure: Option<tokio::task::JoinHandle<pressure::Observation>>,
     choice: GpuChoice,
     revision: u64,
 }
@@ -453,28 +483,14 @@ impl EngineController {
             return;
         };
         let switch = &managed.routes.gpus;
-        // A previously idle single worker may lose its free device to
-        // another program. Release only its unsent ticket for re-selection.
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if managed.routes.small_worker()
-            && managed
-                .process
-                .as_ref()
-                .and_then(ManagedEngine::gpu_wait)
-                .is_some()
-        {
-            managed.routes.retire_single(true);
-            return;
-        }
-        if !switch.pending() || switch.state().rerouting {
-            return;
-        }
-        if managed
+        let waiting = managed
             .process
             .as_ref()
             .and_then(ManagedEngine::gpu_wait)
-            .is_some()
-        {
+            .is_some();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        managed.routes.observe_pressure(waiting);
+        if waiting && switch.pending() && !switch.state().rerouting {
             switch.release_waiters();
         }
     }
@@ -506,17 +522,8 @@ impl GpuWatch {
         if let Some(task) = &mut self.pressure {
             let result = task.await;
             self.pressure = None;
-            if let Ok(Some(checked)) = result
-                && self
-                    .routes
-                    .sharing_card()
-                    .is_some_and(|live| Arc::ptr_eq(&live, &checked))
-            {
-                *checked.pressure.lock().expect("split pressure") = None;
-                let (active, queued) = self.routes.local_activity();
-                if active + queued > 1 {
-                    self.routes.restore_single();
-                }
+            if let Ok(checked) = result {
+                self.routes.apply_pressure(checked);
             }
             return;
         }
@@ -548,18 +555,8 @@ impl GpuWatch {
             switch.wake();
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if self.reading.is_none()
-            && self.routes.local_activity() != (0, 0)
-            && let Some(activity) = self.routes.sharing_card()
-        {
-            let plan = self.plan.clone();
-            self.pressure = Some(tokio::spawn(async move {
-                let EnginePlan::Llama(plan) = plan.as_ref() else {
-                    return None;
-                };
-                let blocked = activity.pressure.lock().expect("split pressure").clone()?;
-                plan.split_available(blocked).await.then_some(activity)
-            }));
+        if self.reading.is_none() {
+            self.pressure = self.routes.check_pressure(self.plan.clone());
         }
     }
 }
@@ -888,10 +885,18 @@ impl Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.switch
-            .state()
+        let mut state = self.switch.state();
+        // A new reference may already have replaced this expired weak
+        // ticket. Never unpark its successor with the same serial.
+        if let Some(index) = state
             .tickets
-            .retain(|(_, _, ticket)| !std::ptr::eq(ticket.as_ptr(), self));
+            .iter()
+            .position(|(_, _, ticket)| std::ptr::eq(ticket.as_ptr(), self))
+        {
+            state.tickets.remove(index);
+            state.parked.remove(&self.serial);
+        }
+        drop(state);
         self.switch.wake();
     }
 }
@@ -938,7 +943,7 @@ impl DispatchOrder {
                 self.switch.wake();
             }
         }
-        if !recheck_due && !state.redirecting() {
+        if !recheck_due && self.serial > state.redirect_through && !state.redirecting() {
             return None;
         }
         Some(Box::new(self.ticket(&mut state)))
@@ -1014,7 +1019,12 @@ impl GpuSwitch {
 
     pub(super) fn ahead(&self, owner: Owner) -> bool {
         let state = self.state();
-        state.redirecting() || state.priority_owner().is_some_and(|next| next != owner)
+        state.redirecting()
+            || state.priority_owner().is_some_and(|next| next != owner)
+            || state
+                .tickets
+                .iter()
+                .any(|(serial, next, _)| *next == owner && state.parked.contains(serial))
     }
 
     /// Only a previously assigned request can bypass the window queue.

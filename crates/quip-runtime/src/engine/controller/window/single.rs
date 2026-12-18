@@ -19,6 +19,7 @@ impl EngineRoutes {
             .filter(|g| g.profile == Profile::SingleCard)
         {
             generation.profile = Profile::Draining;
+            self.gpus.release_split();
             self.windows.reselect.store(pressure, Ordering::Release);
             // Only admission futures poll this signal. A stream that
             // already dispatched retains its lease until it finishes.
@@ -27,24 +28,19 @@ impl EngineRoutes {
         }
     }
 
-    fn accepts_single(&self, model: &str, requested: Option<u64>) -> bool {
-        let catalog = self.capacity();
-        requested.is_some_and(|n| (1..=SMALL).contains(&n))
-            && (model.is_empty() || catalog.serves(model) && catalog.is_configured(model))
-            && !self.removals.withdrawn(model)
-            && self.health_cap(&catalog, model).is_none()
+    pub(in crate::engine::controller) fn accepts_single(
+        &self,
+        model: &str,
+        requested: Option<u64>,
+    ) -> bool {
+        requested.is_some_and(|n| (1..=SMALL).contains(&n)) && self.single_model(model)
     }
 
-    pub(in crate::engine::controller) fn sharing_card(&self) -> Option<Arc<GenerationActivity>> {
-        let current = self.current.lock().expect("engine routes mutex");
-        let g = current.as_ref()?;
-        (g.profile == Profile::SingleCard
-            && g.activity
-                .pressure
-                .lock()
-                .expect("split pressure")
-                .is_some())
-        .then(|| g.activity.clone())
+    pub(in crate::engine::controller) fn single_model(&self, model: &str) -> bool {
+        let catalog = self.capacity();
+        (model.is_empty() || catalog.serves(model) && catalog.is_configured(model))
+            && !self.removals.withdrawn(model)
+            && self.health_cap(&catalog, model).is_none()
     }
 
     // Check while holding the transition and the head ticket. An
@@ -56,7 +52,7 @@ impl EngineRoutes {
     ) {
         if self.small_worker()
             && (!self.accepts_single(model, requested)
-                || (self.sharing_card().is_none()
+                || (!self.gpus.sharing()
                     && (self.local_activity() != (0, 0) || self.windows.waiters() > 1))
                 || self.gpus.pending()
                 || self.gpus.tightened()
@@ -64,6 +60,14 @@ impl EngineRoutes {
         {
             self.restore_single();
         }
+    }
+
+    pub(in crate::engine::controller) fn placement_deferred(&self) -> bool {
+        self.windows
+            .backoff
+            .lock()
+            .expect("placement backoff")
+            .is_some_and(|until| Instant::now() < until)
     }
 
     pub(in crate::engine::controller) fn small_request(
@@ -78,17 +82,12 @@ impl EngineRoutes {
             || self.gpus.pending()
             || self.gpus.tightened()
             || self.dispatch_closed()
-            || self
-                .windows
-                .backoff
-                .lock()
-                .expect("placement backoff")
-                .is_some_and(|until| Instant::now() < until)
+            || self.placement_deferred()
             || !self.inventory().added.is_empty()
             || self.local_activity() != (0, 0)
             || self.has_orphaned_rows()
             || self.retiring_fixed()
-            || self.resident().is_some()
+            || (self.resident().is_some() && !self.gpus.sharing())
             || !self.accepts_single(model, Some(requested))
         {
             return None;
@@ -180,7 +179,7 @@ impl Managed {
         });
         let selected = if cold && eligible() {
             let ordinary = routes.gpus.ordinary().expect("checked GPU set");
-            plan.single_card(paths, &ordinary).await
+            plan.single_card(&ordinary).await
         } else {
             None
         };
@@ -206,6 +205,7 @@ impl Managed {
         }
         let Some((card, permit)) = ready.filter(|_| eligible()) else {
             routes.placement_backoff();
+            routes.gpus.release_split();
             routes.deliver(request);
             return Ok(SwapEnd::Unchanged);
         };
@@ -237,7 +237,7 @@ impl Managed {
                     let Some(ordinary) = routes.gpus.ordinary() else {
                         break None;
                     };
-                    let Some(next) = plan.single_card(paths, &ordinary).await else {
+                    let Some(next) = plan.single_card(&ordinary).await else {
                         break None;
                     };
                     if card.card == next.card {
@@ -272,11 +272,9 @@ impl Managed {
                             .managed_inference
                             .take()
                             .expect("single managed inference"),
-                        activity: Arc::new(GenerationActivity {
-                            pressure: Mutex::new(card.pressure),
-                            ..Default::default()
-                        }),
+                        activity: Arc::default(),
                     });
+                    routes.gpus.single_started(card.pressure);
                     true
                 } else {
                     false

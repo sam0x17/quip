@@ -693,7 +693,9 @@ struct Generation {
 #[derive(Default)]
 struct GenerationActivity {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pressure: Mutex<Option<super::linux_managed::single::SplitPressure>>,
+    small: Arc<()>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    gpu_wait: AtomicBool,
     revoked: Cancellation,
     // Unlike revocation, retirement only redirects unsent work.
     retiring: Cancellation,
@@ -1524,7 +1526,8 @@ impl EngineRoutes {
             } else {
                 None
             };
-            let turn = (ticket, priority);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let (mut ticket, mut priority) = (ticket, priority);
             // Subscribed before looking, so a generation published in
             // between is not missed.
             let mut generations = self.generations.subscribe();
@@ -1533,12 +1536,12 @@ impl EngineRoutes {
                 // A GPU waiter can give up its assignment while this
                 // request waits. Hold our place behind older assignments
                 // so new arrivals cannot pass us during the switch.
-                if turn.1.as_ref().is_some_and(|ticket| ticket.revoked()) {
+                if priority.as_ref().is_some_and(|ticket| ticket.revoked()) {
                     return None.into();
                 }
                 if self.gpus.ahead((session, run)) {
                     drop(transition);
-                    self.gpus.wait((session, run), turn.1.as_deref()).await;
+                    self.gpus.wait((session, run), priority.as_deref()).await;
                     continue;
                 }
                 // Keep incoming assignments outside the draining solo
@@ -1556,7 +1559,22 @@ impl EngineRoutes {
                     continue;
                 }
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                self.check_single_demand(model, requested);
+                {
+                    if let Some(place) = self.park_split((session, run), model, requested) {
+                        // Keep the older dispatch rank, never the sole window permit.
+                        priority = Some(place);
+                        drop(ticket.take());
+                        drop(transition);
+                        continue;
+                    }
+                    if self.draining_split() {
+                        name_route_wait(TurnWait::Model);
+                        drop(transition);
+                        tokio::time::sleep(IDLE_POLL).await;
+                        continue;
+                    }
+                    self.check_single_demand(model, requested);
+                }
                 if !self.temporary_window() && !self.retiring_fixed() {
                     break transition;
                 }
@@ -1569,6 +1587,7 @@ impl EngineRoutes {
                     return None.into();
                 }
             };
+            let turn = (ticket, priority);
             if let Some(reason) = self.refusal(model) {
                 return Routing::Blocked(reason);
             }
@@ -1720,6 +1739,8 @@ impl EngineRoutes {
             .into_iter()
             .chain(self.placement_retry(model, requested))
             .min();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let small = self.accepts_single(model, requested);
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let full_context = requested == Some(FULL_CONTEXT_TOKENS);
@@ -1803,7 +1824,14 @@ impl EngineRoutes {
             full_context,
             larger_policies: Vec::new(),
             revoked: generation.activity.revoked.clone(),
-            assignment: Box::new((route.assignment, run, claim)),
+            assignment: Box::new((
+                route.assignment,
+                run,
+                claim,
+                // Only a live small assignment can justify recalling a blocked split.
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                small.then(|| generation.activity.small.clone()),
+            )),
             notices: Vec::new(),
         })
     }

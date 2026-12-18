@@ -25,7 +25,9 @@ journal format or the library APIs.
   Over `quip connect`, the sliders control the remote host's GPUs.
 - On managed Linux, one chat requesting up to 128K tokens can start
   on a single free GPU. Quip prefers the secondary card on a tie and
-  returns to the shared configuration as demand grows.
+  returns to the shared configuration as demand grows. If a 256K chat
+  is waiting for both GPUs, 128K chats can use the free card. The larger
+  chat keeps its place in line and its full context window.
 
 - Shell commands can wait for completion or use a timeout longer than
   two minutes. When an edit cannot find the exact text, Quip asks the
