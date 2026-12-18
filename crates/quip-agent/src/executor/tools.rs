@@ -73,7 +73,18 @@ impl Executor {
             let outcome = tool
                 .outcome
                 .ok_or_else(|| ExecutorError::Invariant("settled tool has no outcome".into()))?;
-            self.settle(lease, branch, tool.id, outcome, None).await?;
+            // A recovered receipt may predate the current credentials. It
+            // must match the stored outcome exactly, so a newly recognized
+            // credential requires withholding the result before append.
+            if self
+                .secrets
+                .as_ref()
+                .is_some_and(|secrets| !secrets.can_republish(&outcome))
+            {
+                return self.block(lease, "A saved tool result contains a credential. Start a new chat to continue without that result.").await.map(Some);
+            }
+            self.append_outcome(lease, branch, tool.id, outcome, None)
+                .await?;
             return Ok(None);
         }
         if tool.state != ToolState::Prepared {
@@ -92,7 +103,7 @@ impl Executor {
             && !answer_permits(tools, &name, &arguments)
         {
             let refused = answer_run_refusal(answer_refusal(tools));
-            self.settle(lease, branch, tool.id, bridge::tool_outcome(refused), None)
+            self.settle(lease, branch, &tool, bridge::tool_outcome(refused), None)
                 .await?;
             return Ok(None);
         }
@@ -122,7 +133,7 @@ impl Executor {
             match decided {
                 Dispatch::Run => break chain,
                 Dispatch::Refuse(result) => {
-                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result), None)
+                    self.settle(lease, branch, &tool, bridge::tool_outcome(result), None)
                         .await?;
                     return Ok(None);
                 }
@@ -357,7 +368,7 @@ impl Executor {
                 structured_content: serde_json::Value::Null,
             },
         };
-        self.settle(lease, branch, tool.id, outcome, Some(step_ms))
+        self.settle(lease, branch, &tool, outcome, Some(step_ms))
             .await?;
         Ok(None)
     }
@@ -366,14 +377,23 @@ impl Executor {
         &self,
         lease: RunLease,
         branch: &mut Branch,
-        id: ToolInvocationId,
+        tool: &ToolInvocation,
         mut outcome: ToolOutcome,
         step_ms: Option<u64>,
     ) -> Result<(), ExecutorError> {
         if let Some(secrets) = &self.secrets {
             secrets.redact_outcome(&mut outcome);
         }
-        outcome.content = self.bound_content(outcome.content)?;
+        let id = tool.id;
+        if tool.name == "bash"
+            && outcome.structured_content["exit_code"].is_number()
+            && outcome.structured_content["outcome_unknown"] == false
+            && outcome.structured_content["cleanup_failed"] == false
+        {
+            self.bound_shell_preview(&mut outcome)?;
+        } else {
+            outcome.content = self.bound_content(outcome.content)?;
+        }
         if serialized_size(&outcome.structured_content, 32 * 1024).is_none() {
             let bytes = serde_json::to_vec(&outcome.structured_content)
                 .map_err(|error| ExecutorError::Invariant(error.to_string()))?;
@@ -382,6 +402,18 @@ impl Executor {
                     .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
             outcome.structured_content = moved_details(&outcome.structured_content, source);
         }
+        self.append_outcome(lease, branch, id, outcome, step_ms)
+            .await
+    }
+
+    async fn append_outcome(
+        &self,
+        lease: RunLease,
+        branch: &mut Branch,
+        id: ToolInvocationId,
+        outcome: ToolOutcome,
+        step_ms: Option<u64>,
+    ) -> Result<(), ExecutorError> {
         let result = self
             .command_timed(
                 Command::SettleToolAndAppend {
@@ -425,8 +457,7 @@ impl Executor {
     ) -> Result<(), ExecutorError> {
         let mut result = result.clone();
         if let Some(secrets) = &self.secrets {
-            secrets.redact_content(&mut result.content);
-            secrets.redact_json(&mut result.structured_content);
+            secrets.redact_tool(&mut result.content, &mut result.structured_content);
         }
         let bytes = serde_json::to_vec(&result)
             .map_err(|error| ExecutorError::Invariant(error.to_string()))?;

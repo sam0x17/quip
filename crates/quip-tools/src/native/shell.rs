@@ -689,10 +689,14 @@ pub(super) async fn execute_gated(
             ..ToolDisplay::default()
         }),
     });
+    // Losing the attachment does not erase the verified exit of a model
+    // command. Keep the bounded preview, never a passing goal check.
+    let retain_on_failure = detachable.is_some() && !uncertain && !cleanup_failed && drained;
     let mut result = capture
-        .finish(
+        .finish_with_storage(
             metadata,
             !status.success() || uncertain || recovered.is_some() || stop != Stop::Finished,
+            retain_on_failure,
         )
         .map_err(|_| {
             ToolError::Uncertain(
@@ -713,7 +717,7 @@ pub(super) async fn execute_gated(
         Stop::TimedOut if running_setup => Some("Shell startup timed out. Check the helper process before retrying.".to_owned()),
         Stop::TimedOut if verified_stop => Some(format!("Command timed out after {} seconds and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.", timeout.as_secs_f64())),
         Stop::TimedOut => Some(format!("Command timed out after {} seconds; partial external effects may require reconciliation.", timeout.as_secs_f64())),
-        Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped; captured bytes are available. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
+        Stop::OutputLimit if verified_stop => Some("Command reached its output capture limit and its process group was stopped. Changes made before the stop remain, and a process that left the group may still be running; check both before re-running.".to_owned()),
         Stop::OutputLimit => Some("Command stopped at its output capture limit; captured bytes are available, and external effects may require reconciliation.".to_owned()),
         Stop::BindFailed if verified_stop => Some("Quip could not record the shell process. No command was started.".to_owned()),
         Stop::BindFailed => Some("The spawned process identity could not be recorded; its group was stopped before releasing the command.".to_owned()),
@@ -1844,6 +1848,27 @@ mod tests {
             jobs: None,
         };
         super::OutputCapture::new(&context, super::DisplayMode::Head).unwrap()
+    }
+
+    #[test]
+    fn a_pending_character_cannot_hide_an_omitted_job_prefix() {
+        let limit = super::JOB_TAIL_BYTES;
+        for size in [limit + 1, limit + 2] {
+            let mut output = capture();
+            let mut bytes = b"example-credential".to_vec();
+            bytes.resize(size - 1, b'x');
+            bytes.push(0xc3);
+            assert!(output.push(&bytes).unwrap());
+            let preview = output.tail(limit);
+            assert!(preview.starts_with(&"example-credential"[size - limit..]));
+            assert!(preview.len() >= size);
+            assert!(output.omits(preview.len()));
+        }
+        let mut output = capture();
+        assert!(output.push(&[0xc3]).unwrap());
+        assert!(output.omits(output.tail(limit).len()));
+        assert!(output.push(&[0xa9]).unwrap());
+        assert!(!output.omits(output.tail(limit).len()));
     }
 
     /// The read ends of a command's two pipes, as a call holds them, and

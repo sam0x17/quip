@@ -11066,6 +11066,13 @@ It receives the output, shell exit code and a warning to check for partial
 effects. Quip records a failed tool call even if the shell exited zero,
 so it cannot count as a passing goal check. Quip does not replay the command.
 
+If the output pipes have closed and Quip knows the result of a model's
+foreground `bash` command, a failure to save the raw output attachment
+keeps the exit code and the bounded preview. Quip sets `output_store_failed`
+to true and `output_complete` to false. The failed call cannot satisfy a
+goal check. The model can inspect the effects and continue without a replay.
+An uncertain process stop or incomplete pipe drain still requires review.
+
 A `bash` call that Quip stops at its timeout or output limit is a failed
 result, not an unknown effect, once its whole process group is verified
 stopped and its output pipes are closed. The model reads the result, which

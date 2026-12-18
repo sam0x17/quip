@@ -125,11 +125,50 @@ impl SecretRedactor {
         json_with(&self.current(), value);
     }
 
+    /// Check complete values against a single snapshot. A storage warning
+    /// can change the cut flags *after* filtering, so interpreting them a
+    /// second time could reject an ordinary word at the end of a receipt.
+    pub(crate) fn can_republish(&self, outcome: &ToolOutcome) -> bool {
+        let known = self.current();
+        if known.is_empty() {
+            return true;
+        }
+        let mut checked = outcome.clone();
+        content_with(&known, &mut checked.content);
+        json_with(&known, &mut checked.structured_content);
+        &checked == outcome
+    }
+
     /// Redacts a settled tool's content and structured details.
     pub fn redact_outcome(&self, outcome: &mut ToolOutcome) {
+        self.redact_tool(&mut outcome.content, &mut outcome.structured_content);
+    }
+
+    pub(crate) fn redact_tool(&self, content: &mut [ContentBlock], details: &mut Value) {
         let known = self.current();
-        content_with(&known, &mut outcome.content);
-        json_with(&known, &mut outcome.structured_content);
+        // A foreground shell can keep only its tail, including when the
+        // attachment store failed. Filter fragments at the preview edges
+        // before the bounded result enters the journal or the next turn.
+        let rest = match content {
+            [ContentBlock::Text { text, .. }, rest @ ..]
+                if details["exit_code"].is_number() && details["captured_bytes"].is_number() =>
+            {
+                let cut_start = details["display_truncated"] == true;
+                let cut_end = details["output_complete"] == false
+                    || details["timed_out"] == true
+                    || details["setup_timed_out"] == true
+                    || details["cancelled"] == true
+                    || details["background_interrupted"] == true;
+                let filtered = known.redact_excerpt(text, cut_start, cut_end);
+                if filtered.as_ref() != text.as_str() {
+                    *text = filtered.into_owned();
+                }
+                rest
+            }
+            blocks => blocks,
+        };
+        content_with(&known, rest);
+        json_with(&known, details);
     }
 }
 
@@ -168,6 +207,83 @@ fn json_with(known: &KnownSecrets, value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_shell_can_cut_a_value_even_when_the_pipes_drained() {
+        let redactor =
+            SecretRedactor::new([("API_TOKEN", "a-very-long-value")], &Credentials::new());
+        for flag in [
+            "timed_out",
+            "setup_timed_out",
+            "cancelled",
+            "background_interrupted",
+        ] {
+            let mut details = serde_json::json!({
+                "exit_code": 143,
+                "captured_bytes": 14,
+                "output_complete": true
+            });
+            details[flag] = true.into();
+            let mut content = [ContentBlock::text("result a-very�")];
+            redactor.redact_tool(&mut content, &mut details);
+            assert_eq!(content[0], ContentBlock::text("result <redacted>"));
+        }
+    }
+
+    #[test]
+    fn a_shell_preview_can_be_entirely_a_cut_value() {
+        let redactor =
+            SecretRedactor::new([("API_TOKEN", "a-very-long-value")], &Credentials::new());
+        for (text, start, end) in [
+            ("long-value", true, false),
+            ("a-very", false, true),
+            ("very-long", true, true),
+            ("��long-value", true, true),
+            ("long-valuea-very", true, true),
+        ] {
+            let mut outcome = ToolOutcome {
+                content: vec![ContentBlock::text(text)],
+                is_error: true,
+                structured_content: serde_json::json!({
+                    "exit_code": 7,
+                    "captured_bytes": 256,
+                    "display_truncated": start,
+                    "output_complete": !end
+                }),
+            };
+            redactor.redact_outcome(&mut outcome);
+            assert_eq!(outcome.content[0], ContentBlock::text("<redacted>"));
+        }
+    }
+
+    #[test]
+    fn a_shell_preview_filters_cut_values_even_if_the_attachment_was_lost() {
+        let redactor =
+            SecretRedactor::new([("API_TOKEN", "a-very-long-value")], &Credentials::new());
+        let mut outcome = ToolOutcome {
+            content: vec![
+                ContentBlock::text("long-value result a-very"),
+                ContentBlock::text("a-very-long-value"),
+            ],
+            is_error: true,
+            structured_content: serde_json::json!({
+                "exit_code": 0,
+                "captured_bytes": 256,
+                "display_truncated": true,
+                "output_complete": false,
+                "output_store_failed": true
+            }),
+        };
+        redactor.redact_outcome(&mut outcome);
+        assert_eq!(
+            outcome.content[0],
+            ContentBlock::text("<redacted> result <redacted>")
+        );
+        assert_eq!(
+            outcome.content[1],
+            ContentBlock::text("<redacted:API_TOKEN>")
+        );
+    }
 
     #[test]
     fn credential_values_are_removed_wherever_tool_output_carries_them() {

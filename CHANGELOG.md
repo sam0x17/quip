@@ -1125,6 +1125,9 @@ journal format or the library APIs.
 
 ### Fixed
 
+- A chat can continue when a shell command finishes but its output
+  attachment cannot be saved. Quip keeps the exit code and preview and
+  reports the missing attachment.
 - Background jobs filter known credentials from output previews and exit
   notices. After a restart, captured output stays in a separate attachment.
   Quip reports incomplete captures, recovers jobs beyond the first 256 and

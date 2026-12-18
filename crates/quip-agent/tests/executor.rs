@@ -1643,6 +1643,181 @@ async fn moved_edit_details_keep_their_display_facts_beside_the_blob() {
 }
 
 #[tokio::test]
+async fn an_already_filtered_shell_receipt_is_appended_exactly_once_after_storage_loss() {
+    check_saved_shell_receipt("completed test", None).await;
+}
+
+#[tokio::test]
+async fn a_saved_shell_receipt_with_a_newly_known_credential_is_withheld() {
+    check_saved_shell_receipt("completed test-credential", None).await;
+    check_saved_shell_receipt("completed test", Some("test-credential")).await;
+}
+
+async fn check_saved_shell_receipt(text: &str, detail: Option<&str>) {
+    let withheld = detail.is_some() || text.contains("test-credential");
+    let replies = if withheld {
+        vec![]
+    } else {
+        vec![answer("Reviewed the output.")]
+    };
+    let server = FakeServer::start(replies).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    fixture.executor.secrets = Some(Arc::new(quip_agent::redact::SecretRedactor::new(
+        [("API_TOKEN", "test-credential")],
+        &quip_agent::secrets::Credentials::new(),
+    )));
+    let lease = fixture.run.lease();
+    let id = ToolInvocationId::new();
+    let arguments = json!({"command":"inspect files"});
+    let call_id = "stored-bash".to_owned();
+    fixture.append(NodePayload::Message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolCall {
+            call_id: call_id.clone(),
+            name: "bash".into(),
+            arguments: arguments.clone(),
+            item: None,
+        }],
+        tool_call_id: None,
+        model: None,
+        usage: None,
+    }));
+    // The original output was complete before storage failed. Its
+    // final word can be a harmless credential prefix or a full match.
+    let outcome = ToolOutcome {
+        content: vec![ContentBlock::text(text)],
+        is_error: true,
+        structured_content: json!({
+            "note":detail, "exit_code": 0, "captured_bytes": 20480, "display_truncated": true,
+            "output_complete": false, "output_store_failed": true,
+            "cleanup_failed": false, "outcome_unknown": false
+        }),
+    };
+    for command in [
+        Command::PrepareTool {
+            lease,
+            id,
+            call_id,
+            name: "bash".into(),
+            arguments,
+            effect: EffectKind::Mutating,
+        },
+        Command::StartTool { lease, id },
+        Command::SettleTool {
+            lease,
+            id,
+            outcome: outcome.clone(),
+        },
+    ] {
+        fixture
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .execute(&CommandRequest::new(command), 1000)
+            .unwrap();
+    }
+    let result = fixture
+        .executor
+        .execute(lease, Cancellation::new())
+        .await
+        .unwrap();
+    let tools = fixture.tools();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].outcome.as_ref(), Some(&outcome));
+    assert_eq!(fixture.journal.starts.load(Ordering::SeqCst), 0);
+    let requests = server.finish().await;
+    if withheld {
+        assert!(
+            matches!(result, TurnOutcome::Blocked { reason } if reason.contains("credential") && !reason.contains("test-credential"))
+        );
+        assert!(tools[0].result_node_id.is_none());
+        assert!(requests.is_empty());
+        return;
+    }
+    assert_eq!(result, TurnOutcome::Completed);
+    assert!(tools[0].result_node_id.is_some());
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]["messages"]
+            .to_string()
+            .contains("completed test")
+    );
+}
+
+#[tokio::test]
+async fn a_shell_exit_survives_a_persistent_blob_outage_without_replay() {
+    for count in [7000, 20000] {
+        let server = FakeServer::start(vec![
+            tool_reply("shell-1", "bash", json!({"command":"run the checks"})),
+            answer("I checked the output."),
+        ])
+        .await;
+        let mut fixture = Fixture::new(server.endpoint.clone());
+        let helper = fixture.root.path().join("test-exec-helper");
+        write_executable(
+            &helper,
+            &format!(
+                "#!/bin/sh\n/bin/cat >/dev/null\nprintf x >>count\nawk 'BEGIN {{ for (i=0;i<{count};i++) printf \"🦀\" }}'\nprintf 'done sentinel-key-value'\n"
+            ),
+        );
+        fixture.executor.tool_context.exec_helper = helper;
+        fixture.executor.secrets = Some(Arc::new(quip_agent::redact::SecretRedactor::new(
+            [("API_TOKEN", "sentinel-key-value")],
+            &quip_agent::secrets::Credentials::new(),
+        )));
+        // Removing this fixture's empty, pinned directory prevents both
+        // the raw attachment and the journal preview from being stored.
+        std::fs::remove_dir(fixture.root.path().join("blobs")).unwrap();
+        assert!(
+            fixture
+                .executor
+                .blobs
+                .put(&b"x"[..], "text/plain", 1)
+                .is_err()
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(result, TurnOutcome::Completed));
+        assert_eq!(
+            std::fs::read(fixture.root.path().join("count")).unwrap(),
+            b"x"
+        );
+        let tools = fixture.tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].state, ToolState::Settled);
+        let outcome = tools[0].outcome.as_ref().unwrap();
+        assert!(outcome.is_error);
+        let details = &outcome.structured_content;
+        assert_eq!(details["exit_code"], 0);
+        assert_eq!(details["outcome_unknown"], false);
+        assert_eq!(details["output_complete"], false);
+        assert_eq!(details["output_store_failed"], true);
+        assert_eq!(details["display_truncated"], true);
+        let ContentBlock::Text { text, .. } = &outcome.content[0] else {
+            panic!("missing inline output")
+        };
+        assert!(
+            text.len() <= MAX_TEXT_BLOB_PREVIEW_BYTES
+                && text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES - 4
+        );
+        assert_eq!(details["display_bytes"], text.len());
+        assert!(text.ends_with("done <redacted:API_TOKEN>"));
+        let requests = server.finish().await;
+        let next = requests[1]["messages"].to_string();
+        assert!(!next.contains("sentinel-key-value"));
+        assert!(next.contains("before retrying"));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count() {
     let server = FakeServer::start(vec![
         tool_reply("shell-1", "bash", json!({"command":"run the checks"})),

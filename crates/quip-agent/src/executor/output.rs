@@ -8,6 +8,47 @@ impl Executor {
         Ok(bound_content(&self.blobs, blocks)?)
     }
 
+    // A normal shell preview can be larger than the journal's inline
+    // limit. If storage is unavailable, keep a UTF-8 tail after filtering
+    // secrets, including when the first failure is this preview itself.
+    pub(super) fn bound_shell_preview(
+        &self,
+        outcome: &mut ToolOutcome,
+    ) -> Result<(), ExecutorError> {
+        let details = &mut outcome.structured_content;
+        if let Some(ContentBlock::Text { text, .. }) = outcome.content.first_mut()
+            && text.len() > MAX_TEXT_BLOB_PREVIEW_BYTES
+        {
+            if details["output_store_failed"] != true {
+                if let Ok(content) = self.bound_content(outcome.content.clone()) {
+                    outcome.content = content;
+                    return Ok(());
+                }
+                outcome.is_error = true;
+                details["output_complete"] = false.into();
+                details["output_store_failed"] = true.into();
+                outcome.content.push(ContentBlock::text(
+                    "Quip could not save the full preview. Check the command's effects before retrying and continue with the remaining work.",
+                ));
+            }
+            let ContentBlock::Text { text, .. } = &mut outcome.content[0] else {
+                unreachable!()
+            };
+            let mut start = text.len() - MAX_TEXT_BLOB_PREVIEW_BYTES;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            text.drain(..start);
+            details["display_truncated"] = true.into();
+            details["display_bytes"] = text.len().into();
+            details["display_lines"] = text.lines().count().into();
+            details["display_complete_lines"] =
+                text.bytes().filter(|&byte| byte == b'\n').count().into();
+        }
+        outcome.content = self.bound_content(std::mem::take(&mut outcome.content))?;
+        Ok(())
+    }
+
     pub(super) fn bound_message(&self, message: &mut Message) -> Result<(), ExecutorError> {
         bound_message(&self.blobs, message)
     }

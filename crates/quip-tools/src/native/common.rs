@@ -218,7 +218,12 @@ impl OutputCapture {
 
     /// Whether `tail` showing `shown` bytes leaves captured output out.
     pub(crate) fn omits(&self, shown: usize) -> bool {
-        self.bytes > shown as u64 || self.limited || self.utf8.invalid
+        // Lossy decoding can expand even an unfinished character to three
+        // bytes, hiding a cut at the opposite end of the preview.
+        self.bytes > shown as u64
+            || self.limited
+            || self.utf8.invalid
+            || !self.utf8.pending.is_empty()
     }
 
     /// Write every captured byte to `writer`.
@@ -244,11 +249,23 @@ impl OutputCapture {
     }
 
     pub(crate) fn finish(
+        self,
+        structured_content: Value,
+        is_error: bool,
+    ) -> Result<ToolResult, ToolError> {
+        self.finish_with_storage(structured_content, is_error, false)
+    }
+
+    /// Only a shell with an independently verified stop can retain a failed
+    /// receipt when storing the raw output fails. Other callers need the
+    /// attachment itself, so they propagate the storage error.
+    pub(crate) fn finish_with_storage(
         mut self,
         mut structured_content: Value,
         is_error: bool,
+        retain_on_failure: bool,
     ) -> Result<ToolResult, ToolError> {
-        let display: Vec<u8> = self.display.into_iter().collect();
+        let display: Vec<u8> = std::mem::take(&mut self.display).into();
         let invalid_utf8 = self.utf8.invalid || !self.utf8.pending.is_empty();
         let mut visible = display.as_slice();
         if !invalid_utf8 {
@@ -308,13 +325,16 @@ impl OutputCapture {
             || line_count > self.limits.max_inline_lines
             || shortened_bytes
             || self.limited;
+        let mut storage_failed = false;
         let full_output = if truncated || invalid_utf8 {
-            let reader = self.raw.reader()?;
-            Some(self.artifacts.store(
-                "application/octet-stream",
-                reader,
-                self.limits.max_artifact_bytes,
-            )?)
+            match self.store_all() {
+                Ok(reference) => Some(reference),
+                Err(_) if retain_on_failure => {
+                    storage_failed = true;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -335,6 +355,13 @@ impl OutputCapture {
         if !structured_content.is_object() {
             structured_content = serde_json::json!({});
         }
+        if storage_failed {
+            structured_content["output_complete"] = false.into();
+            structured_content["output_store_failed"] = true.into();
+            content.push(ContentBlock::text(
+                "Quip could not save the raw output. Only the preview is available. Check the command's effects before retrying and continue with the remaining work.",
+            ));
+        }
         structured_content["captured_bytes"] = self.bytes.into();
         structured_content["display_truncated"] = truncated.into();
         structured_content["output_limit"] = self.limited.into();
@@ -344,7 +371,7 @@ impl OutputCapture {
         structured_content["display_complete_lines"] = complete_lines.into();
         Ok(ToolResult {
             content,
-            is_error: is_error || self.limited,
+            is_error: is_error || self.limited || storage_failed,
             full_output,
             structured_content,
         })

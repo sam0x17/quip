@@ -369,35 +369,48 @@ impl KnownSecrets {
         cut_start: bool,
         cut_end: bool,
     ) -> Cow<'a, str> {
-        let redacted = self.redact_values(text);
+        // Find the clipped spans on the original input. Substituting
+        // a shorter credential first can hide the clipped match and
+        // expose the remainder of a longer credential.
         if self.values.is_empty()
             || !(cut_start || cut_end)
-            || redacted.chars().take(MIN_CUT_CHARS).count() < MIN_CUT_CHARS
+            || text.chars().take(MIN_CUT_CHARS).count() < MIN_CUT_CHARS
         {
-            return redacted;
+            return self.redact_values(text);
         }
-        // A cut inside a multibyte character leaves a trailing replacement
-        // character in a lossy preview. Match up to the last intact byte.
-        let intact = if cut_end {
-            redacted.trim_end_matches(char::REPLACEMENT_CHARACTER)
+        // A cut inside a multibyte character can leave replacement
+        // characters in a lossy preview. Match against the intact bytes.
+        let start = if cut_start {
+            text.len() - text.trim_start_matches(char::REPLACEMENT_CHARACTER).len()
         } else {
-            &redacted
+            0
+        };
+        let intact = &text[start..];
+        let intact = if cut_end {
+            intact.trim_end_matches(char::REPLACEMENT_CHARACTER)
+        } else {
+            intact
         };
         let mut left = 0;
-        let mut right = redacted.len();
+        let mut right = text.len();
         for value in &self.values {
-            if cut_start && cut_end && !intact.is_empty() && value.contains(intact) {
+            if cut_start
+                && cut_end
+                && !intact.is_empty()
+                && intact != value.as_str()
+                && value.contains(intact)
+            {
                 return Cow::Borrowed(REDACTED);
             }
             if cut_start {
                 // A proper suffix of a credential at the beginning.
                 for (offset, _) in value.char_indices().rev().skip(MIN_CUT_CHARS - 1) {
                     let fragment = &value[offset..];
-                    if offset == 0 || fragment.len() > redacted.len() {
+                    if offset == 0 || fragment.len() > text.len() {
                         break;
                     }
-                    if fragment.len() > left && redacted.starts_with(fragment) {
-                        left = fragment.len();
+                    if start + fragment.len() > left && intact.starts_with(fragment) {
+                        left = start + fragment.len();
                     }
                 }
             }
@@ -407,8 +420,8 @@ impl KnownSecrets {
                     if end > intact.len() {
                         break;
                     }
-                    if intact.len() - end < right && intact.ends_with(&value[..end]) {
-                        right = intact.len() - end;
+                    if start + intact.len() - end < right && intact.ends_with(&value[..end]) {
+                        right = start + intact.len() - end;
                     }
                 }
             }
@@ -416,15 +429,30 @@ impl KnownSecrets {
         if left >= right {
             return Cow::Borrowed(REDACTED);
         }
-        if left == 0 && right == redacted.len() {
-            return redacted;
+        if left == 0 && right == text.len() {
+            return self.redact_values(text);
+        }
+        // A clipped span can end inside a complete match. Include the
+        // entire match before filtering the untouched middle.
+        if let Some(matcher) = &self.matcher {
+            for found in matcher.find_iter(text) {
+                if found.start() < left {
+                    left = left.max(found.end());
+                }
+                if found.end() > right {
+                    right = right.min(found.start());
+                }
+            }
+        }
+        if left >= right {
+            return Cow::Borrowed(REDACTED);
         }
         let mut out = String::new();
         if left != 0 {
             out.push_str(REDACTED);
         }
-        out.push_str(&redacted[left..right]);
-        if right < redacted.len() {
+        out.push_str(&self.redact_values(&text[left..right]));
+        if right < text.len() {
             out.push_str(REDACTED);
         }
         Cow::Owned(out)
@@ -601,6 +629,34 @@ mod tests {
     }
 
     #[test]
+    fn cut_edges_are_matched_before_nested_or_crossing_values() {
+        let secrets = KnownSecrets::from_vars([
+            ("SHORT_TOKEN", "abcdefgh"),
+            ("LONG_TOKEN", "front-abcdefgh-private-material"),
+            ("CROSS_TOKEN", "material-extra"),
+        ]);
+        for (text, start, end, expected) in [
+            ("abcdefgh-private-material ok", true, false, "<redacted> ok"),
+            ("ok front-abcdefgh-private", false, true, "ok <redacted>"),
+            ("��abcdefgh-private�", true, true, REDACTED),
+            (
+                "abcdefgh-private-material-extra ok",
+                true,
+                false,
+                "<redacted> ok",
+            ),
+            (
+                "abcdefgh-private-material abcdefgh front-abcdefgh",
+                true,
+                true,
+                "<redacted> <redacted:SHORT_TOKEN> <redacted>",
+            ),
+        ] {
+            assert_eq!(secrets.redact_excerpt(text, start, end), expected);
+        }
+    }
+
+    #[test]
     fn output_excerpts_hide_known_values_and_both_cut_edges() {
         let secrets = KnownSecrets::from_vars([("API_TOKEN", "café-long-秘密1234")]);
         let text = "秘密1234 ok café-long-秘密1234 café";
@@ -618,6 +674,16 @@ mod tests {
         assert_eq!(secrets.redact_excerpt("1234", true, false), REDACTED);
         let cut = String::from_utf8_lossy(b"ok caf\xc3\xa9-long-\xe7");
         assert_eq!(secrets.redact_excerpt(&cut, false, true), "ok <redacted>");
+        let edges = "��1234 ok café�";
+        assert_eq!(
+            secrets.redact_excerpt(edges, true, true),
+            "<redacted> ok <redacted>"
+        );
+        assert_eq!(
+            secrets.redact_excerpt(edges, true, false),
+            "<redacted> ok café�"
+        );
+        assert_eq!(secrets.redact_excerpt(edges, false, false), edges);
         assert_eq!(secrets.redact_excerpt(&cut, false, false), cut);
     }
 

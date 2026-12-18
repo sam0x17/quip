@@ -6,11 +6,15 @@ use common::{Fixture, text};
 use quip_tools::{
     Cancellation, NativeTools, ObserverFuture, ProcessObserver, SESSION_ID_VARIABLE, ToolError,
 };
-use quip_types::ProcessIdentity;
+use quip_types::{BlobRef, ContentBlock, ProcessIdentity};
 use serde_json::json;
 use std::{
     fs,
-    sync::{Arc, atomic::Ordering},
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -134,6 +138,140 @@ async fn truncation_and_invalid_utf8_keep_full_raw_bytes() {
             .bytes(invalid.full_output.as_ref().unwrap()),
         b"\xff\0raw"
     );
+}
+
+#[derive(Default)]
+struct FailingSink {
+    attempted: AtomicBool,
+}
+
+impl quip_tools::ArtifactSink for FailingSink {
+    fn store(&self, _: &str, _: &mut dyn Read, _: u64) -> Result<BlobRef, ToolError> {
+        self.attempted.store(true, Ordering::SeqCst);
+        Err(ToolError::Artifact("injected storage failure".into()))
+    }
+
+    fn open(&self, _: &BlobRef) -> Result<Box<dyn Read + Send>, ToolError> {
+        unreachable!("no output was stored")
+    }
+}
+
+fn failing_storage() -> (Fixture, Arc<FailingSink>) {
+    let mut fixture = Fixture::new();
+    fixture.context.limits.max_inline_bytes = 128;
+    let sink = Arc::new(FailingSink::default());
+    fixture.context.artifacts = sink.clone();
+    (fixture, sink)
+}
+
+fn assert_failed_storage(result: &quip_tools::ToolResult, tail: &str) {
+    assert!(result.is_error);
+    let details = &result.structured_content;
+    assert_eq!(details["outcome_unknown"], false);
+    assert_eq!(details["output_complete"], false);
+    assert_eq!(details["output_store_failed"], true);
+    assert_eq!(details["display_truncated"], true);
+    assert_eq!(details["display_bytes"], tail.len());
+    assert!(result.full_output.is_none());
+    assert!(
+        result
+            .content
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Text { .. }))
+    );
+    assert_eq!(result.content[0], ContentBlock::text(tail));
+}
+
+#[tokio::test]
+async fn failed_output_storage_keeps_the_model_shell_exit_and_tail_without_replay() {
+    for code in [0, 7] {
+        for tools in [NativeTools::new(), NativeTools::new().with_shell_guard()] {
+            let (mut fixture, sink) = failing_storage();
+            fixture.tools = tools;
+            let command = format!("printf x >> runs; printf '%0256d-END' 0; exit {code}");
+            let result = fixture
+                .call("bash", json!({"command": command}))
+                .await
+                .unwrap();
+            assert!(sink.attempted.load(Ordering::SeqCst));
+            assert_eq!(fs::read(fixture.context.cwd.join("runs")).unwrap(), b"x");
+            assert_eq!(fixture.observer.processes.lock().unwrap().len(), 1);
+            assert_failed_storage(&result, &format!("{}-END", "0".repeat(124)));
+            assert_eq!(result.structured_content["exit_code"], code);
+            assert_eq!(result.structured_content["output_limit"], false);
+            assert_eq!(result.structured_content["captured_bytes"], 260);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_output_storage_preserves_a_verified_capture_limit_stop() {
+    let (mut fixture, sink) = failing_storage();
+    fixture.context.limits.max_artifact_bytes = 1024;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.call(
+            "bash",
+            json!({"command":"while :; do printf abcdefgh01234567; done"}),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(sink.attempted.load(Ordering::SeqCst));
+    assert_failed_storage(&result, &"abcdefgh01234567".repeat(8));
+    assert_eq!(result.structured_content["output_limit"], true);
+    assert_eq!(result.structured_content["cleanup_failed"], false);
+    assert_eq!(result.structured_content["captured_bytes"], 1024);
+    assert_reaped(fixture.observer.processes.lock().unwrap()[0].pid);
+}
+
+#[tokio::test]
+async fn failed_output_storage_stays_uncertain_for_user_shells() {
+    let (fixture, sink) = failing_storage();
+    let error = fixture
+        .tools
+        .user_shell(
+            "printf '%0256d' 0".into(),
+            &fixture.context,
+            Cancellation::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(sink.attempted.load(Ordering::SeqCst));
+    assert!(matches!(error, ToolError::Uncertain(_)));
+}
+
+#[tokio::test]
+async fn failed_output_storage_stays_uncertain_for_a_git_worktree_change() {
+    let (mut fixture, sink) = failing_storage();
+    let command = concat!(
+        "git init -q -b main parent && cd parent && ",
+        "git config user.name Fixture && git config user.email fixture@example.invalid && ",
+        "git commit -qm initial --allow-empty && git rev-parse HEAD"
+    );
+    let setup = fixture
+        .call("bash", json!({"command": command}))
+        .await
+        .unwrap();
+    assert!(!setup.is_error, "{}", text(&setup));
+    assert!(!sink.attempted.load(Ordering::SeqCst));
+    let directory = fixture.context.cwd.join("child");
+    fixture.context.cwd.push("parent");
+    // The branch name alone makes the worktree creation message exceed the display limit.
+    let args = quip_tools::GitWorktreeArgs::Create {
+        directory: directory.clone(),
+        branch: format!("quip/{}", "x".repeat(128)),
+        base_commit: text(&setup).trim().to_owned(),
+    };
+    let error = fixture
+        .tools
+        .git_worktree(args, &fixture.context, Cancellation::new())
+        .await
+        .unwrap_err();
+    assert!(directory.join(".git").is_file());
+    assert!(sink.attempted.load(Ordering::SeqCst));
+    assert!(matches!(error, ToolError::Uncertain(_)));
 }
 
 #[tokio::test]
