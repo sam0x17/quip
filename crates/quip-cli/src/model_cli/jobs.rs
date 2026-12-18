@@ -49,6 +49,8 @@ use std::{
     time::Duration,
 };
 
+mod monitor;
+pub(crate) use monitor::monitor;
 #[cfg(test)]
 mod tests;
 
@@ -1319,28 +1321,32 @@ pub(crate) struct StatusModels {
 
 /// Only the newest job of each model can still need attention. A later
 /// attempt supersedes a failure even if that attempt was cancelled.
-fn status_block(list: ModelJobList, obsolete: impl Fn(&ModelJob) -> bool) -> Option<StatusModels> {
+fn status_jobs(list: &ModelJobList) -> Vec<&ModelJob> {
     let mut seen = std::collections::HashSet::new();
-    let jobs: Vec<&ModelJob> = list
-        .jobs
+    list.jobs
         .iter()
         .filter(|job| seen.insert(job.model.as_str()))
         .filter(|job| match job.phase {
-            ModelJobPhase::Failed => {
-                job.failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.resumable)
-                    && !obsolete(job)
-            }
-            ModelJobPhase::NeedsTerminal => !obsolete(job),
+            ModelJobPhase::Failed => job
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.resumable),
+            ModelJobPhase::NeedsTerminal => true,
             phase => !ends(phase),
         })
-        .collect();
-    if jobs.is_empty() {
-        return None;
-    }
-    let mut lines = vec!["Models:".to_owned()];
-    for job in &jobs {
+        .collect()
+}
+
+fn check_location(job: &ModelJob) -> bool {
+    matches!(
+        job.phase,
+        ModelJobPhase::Failed | ModelJobPhase::NeedsTerminal
+    )
+}
+
+fn status_lines(jobs: &[&ModelJob]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for job in jobs {
         lines.push(crate::terminal_safe(&format!(
             "  {}  {}  {}",
             job.model,
@@ -1360,6 +1366,17 @@ fn status_block(list: ModelJobList, obsolete: impl Fn(&ModelJob) -> bool) -> Opt
             lines.push(crate::terminal_safe(&format!("    Next: {step}")));
         }
     }
+    lines
+}
+
+fn status_block(list: ModelJobList, obsolete: impl Fn(&ModelJob) -> bool) -> Option<StatusModels> {
+    let mut jobs = status_jobs(&list);
+    jobs.retain(|job| !check_location(job) || !obsolete(job));
+    if jobs.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Models:".to_owned()];
+    lines.extend(status_lines(&jobs));
     Some(StatusModels {
         value: serde_json::json!({ "revision": list.revision, "jobs": jobs }),
         lines,

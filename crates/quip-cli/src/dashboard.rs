@@ -3,14 +3,15 @@ mod gpus;
 
 use crate::{ENGINE_STATUS_TIMEOUT, exit};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
-use quip_tui::dashboard::{Snapshot, watch};
+use quip_tui::dashboard::{ModelJobs, Snapshot, watch};
 use quip_types::{ClientAction, EngineBackend, EngineStatus, ErrorCode, ServerResult};
 use std::error::Error;
 use tokio::time::timeout;
 
 pub(super) async fn run(paths: &RuntimePaths) -> Result<(), Box<dyn Error>> {
     let mut client = Some(exit::connect(paths).await?);
-    watch(async || {
+    let (publish, models) = tokio::sync::watch::channel(ModelJobs::Loading);
+    let dashboard = watch(async || {
         let current = match client.take() {
             Some(client) => client,
             None => timeout(ENGINE_STATUS_TIMEOUT, Client::connect(paths))
@@ -18,11 +19,19 @@ pub(super) async fn run(paths: &RuntimePaths) -> Result<(), Box<dyn Error>> {
                 .ok()?
                 .ok()?,
         };
-        let (snapshot, next) = read(current).await;
+        let (mut snapshot, next) = read(current).await;
         client = next;
+        if let Some(view) = &mut snapshot {
+            view.models = models.borrow().clone();
+        }
         snapshot
-    })
-    .await?;
+    });
+    // Job reads have their own socket and deadline. Leaving the view
+    // drops the reader, including any request still waiting for a reply.
+    tokio::select! {
+        result = dashboard => result?,
+        () = crate::model_cli::jobs::monitor(paths, publish) => {}
+    }
     Ok(())
 }
 
@@ -69,6 +78,7 @@ async fn read(mut client: Client) -> (Option<Snapshot>, Option<Client>) {
             daemon_pid,
             cursor,
             chats,
+            models: ModelJobs::Loading,
             engine,
             cards,
             unified,

@@ -621,6 +621,56 @@ async fn a_binary_the_calibration_cannot_reach_is_refused() {
     assert_eq!(rig.records()[0].1.at_ms, again, "and not again");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_tools_only_block_requires_a_new_calibration_and_new_drift_stays_blocked() {
+    let rig = Rig::new().await;
+    let mut request = conversation();
+    request.tools.push(ToolDefinition {
+        name: "mcp__example__extract".into(),
+        description: "Extract [{…}]".into(),
+        parameters: json!({"type":"object","properties":{}}),
+    });
+    rig.fake.push(anthropic::text(MODEL, "Nine."));
+    let step = run_request(&rig.provider("text"), request.clone()).await;
+    assert!(step.result.is_ok(), "{:?}", step.result);
+    assert_eq!(
+        rig.fake.requests()[0].json()["tools"][0]["description"],
+        "Extract [{...}]"
+    );
+
+    // Reproduce the prior disk format with the unsuccessful verdict.
+    let (path, mut old) = rig.records().pop().unwrap();
+    old.passed = false;
+    old.failures = vec!["tools changed".into()];
+    old.at_ms = 1;
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let restart = |scenario| {
+        ClaudeSessionProvider::new(rig.host.clone(), rig.settings(scenario)).with_gate(
+            ClaudeSessionGate::new(&rig.path("state/claude-session"), "test"),
+        )
+    };
+    rig.fake.push(anthropic::text(MODEL, "Fresh."));
+    let step = run_request(&restart("text"), request.clone()).await;
+    assert_eq!(step.result.unwrap().text, "Fresh.");
+    assert!(step.report.audit.unwrap().findings.is_empty());
+    let fresh = rig.records().pop().unwrap().1;
+    assert!(fresh.passed && fresh.resend_probe && fresh.at_ms > old.at_ms);
+    assert_eq!(rig.fake.requests().len(), 2);
+
+    rig.fake.push(anthropic::text(MODEL, "Changed."));
+    let drift = run_request(&restart("tool_drift"), request.clone()).await;
+    refused(&drift, DRIFT_BLOCKED);
+    assert_eq!(
+        drift.report.audit.unwrap().findings,
+        [Finding::ToolsChanged]
+    );
+    refused(
+        &run_request(&restart("text"), request).await,
+        CALIBRATION_FAILED,
+    );
+    assert_eq!(rig.fake.requests().len(), 3);
+}
+
 /// A conversation Claude Code changed fails the step for a retry and
 /// recalibrates the model; a clean step after that resets the allowance;
 /// a second change in a row blocks the binary, kept on disk.

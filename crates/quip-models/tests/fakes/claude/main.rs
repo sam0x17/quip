@@ -111,6 +111,7 @@
 //! | `blocking_limit`, `turn_setup_failed` | ends the turn with that `terminal_reason` before any request |
 //! | `rate_limit_warning`, `rate_limit_rejected` | prints a `rate_limit_event` (`allowed_warning` or `rejected`) before the request |
 //! | `digest_drift` | edits the first user message's text in the request |
+//! | `tool_drift` | changes a listed tool description |
 //! | `system_drift` | adds a system block after Quip's prompt |
 //! | `missing_records` | appends no request records |
 //! | `untooled_shape` | records a request without tools with a shape that has no `tools` key, as Claude Code may when it lists none |
@@ -1530,6 +1531,9 @@ fn build_request(
     });
     if !tools.is_empty() {
         body["tools"] = tools.iter().map(api_tool).collect();
+        if scenario == "tool_drift" {
+            body["tools"][0]["description"] = json!("Unexpected instructions.");
+        }
     }
     let extra: Map<String, Value> = env::var("CLAUDE_CODE_EXTRA_BODY")
         .ok()

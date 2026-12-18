@@ -240,6 +240,17 @@ pub struct CalibrationRecord {
     pub at_ms: u64,
 }
 
+// Old Quip builds compared the original descriptions with Claude Code's
+// NFKC text. Keep the audit revision on disk even for source updates that
+// share a package version.
+#[derive(Deserialize, Serialize)]
+struct SavedCalibration<T> {
+    #[serde(default)]
+    tool_audit_revision: u32,
+    #[serde(flatten)]
+    record: T,
+}
+
 /// The records, under `$QUIP_STATE/claude-session/calibration`.
 #[derive(Clone, Debug)]
 pub struct CalibrationStore {
@@ -274,7 +285,7 @@ impl CalibrationStore {
             return None;
         }
         let suffix = format!("-{identity}.json");
-        fs::read_dir(&self.directory)
+        let saved = fs::read_dir(&self.directory)
             .ok()?
             .flatten()
             .filter(|entry| {
@@ -284,9 +295,28 @@ impl CalibrationStore {
                     .is_some_and(|name| name.ends_with(&suffix) && !name.starts_with('.'))
             })
             .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<CalibrationRecord>(&bytes).ok())
-            .filter(|record| record.identity == identity && record.quip == quip)
-            .max_by_key(|record| record.at_ms)
+            .filter_map(|bytes| {
+                serde_json::from_slice::<SavedCalibration<CalibrationRecord>>(&bytes).ok()
+            })
+            .filter(|saved| saved.record.identity == identity && saved.record.quip == quip)
+            .max_by_key(|saved| saved.record.at_ms)?;
+        let record = saved.record;
+        // Discard only the obsolete verdict, after selecting the latest
+        // record. No older success can take its place. The caller must
+        // complete a new calibration, including the resend probe.
+        if saved.tool_audit_revision == 0
+            && !record.passed
+            && record.resend_probe
+            && record.failures == ["tools changed"]
+            && !record.models.is_empty()
+            && record
+                .models
+                .values()
+                .all(|model| model.passed && model.failures.is_empty())
+        {
+            return None;
+        }
+        Some(record)
     }
 
     /// Keeps `record`, owner-only, through a temporary file renamed over
@@ -306,7 +336,11 @@ impl CalibrationStore {
             std::process::id(),
             SCRATCH.fetch_add(1, Ordering::Relaxed)
         ));
-        let bytes = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec_pretty(&SavedCalibration {
+            tool_audit_revision: 1,
+            record,
+        })
+        .map_err(io::Error::other)?;
         let written = (|| {
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -988,6 +1022,47 @@ mod tests {
             ..record
         };
         assert!(store.save(&bad).is_err());
+    }
+
+    #[test]
+    fn obsolete_tool_drift_never_revives_an_older_success_or_clears_other_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CalibrationStore::new(dir.path());
+        let mut record = CalibrationRecord {
+            version: "2.1.341".into(),
+            identity: "1234".into(),
+            quip: "test".into(),
+            passed: true,
+            resend_probe: true,
+            at_ms: 1,
+            models: BTreeMap::from([(
+                "model".into(),
+                ModelCalibration {
+                    passed: true,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        store.save(&record).unwrap();
+        record.at_ms = 2;
+        record.version = "2.1.347".into();
+        record.passed = false;
+        record.failures.push("tools changed".into());
+        let path = store.directory().join("2.1.347-1234.json");
+        let legacy = |record: &CalibrationRecord| {
+            fs::write(&path, serde_json::to_vec(record).unwrap()).unwrap();
+            store.load("1234", "test")
+        };
+        assert_eq!(legacy(&record), None);
+        record.failures.push("system prompt changed".into());
+        assert_eq!(legacy(&record), Some(record.clone()));
+        record.failures.pop();
+        record.models.get_mut("model").unwrap().passed = false;
+        assert_eq!(legacy(&record), Some(record.clone()));
+        record.models.get_mut("model").unwrap().passed = true;
+        store.save(&record).unwrap();
+        assert_eq!(store.load("1234", "test"), Some(record));
     }
 
     /// Behind a stable path one identity holds a record per version it ran:

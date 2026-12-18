@@ -112,6 +112,7 @@ quip-codex-pipe.workspace = true
 # The claude-session transport writes each step's session file with the
 # Claude session writer (CT §4.2).
 quip-external-session.workspace = true
+unicode-normalization.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `process`: calibration runs a private `codex app-server` (CP §12.2).

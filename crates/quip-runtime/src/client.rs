@@ -48,6 +48,12 @@ impl Client {
         Ok(client)
     }
 
+    /// True when a cancelled or failed exchange already closed this stream.
+    /// A false result does not guarantee that the peer is still reachable.
+    pub fn needs_reconnect(&self) -> bool {
+        self.stream.is_none()
+    }
+
     /// Whether this connection reaches a remote daemon over SSH.
     pub fn is_remote(&self) -> bool {
         self.paths.is_remote()

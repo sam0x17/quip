@@ -1087,11 +1087,20 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         Action::Status { json } => {
             let mut client = exit::connect(&paths).await?;
-            let mut status = serde_json::to_value(client.request(ClientAction::Status).await?)?;
-            // Read jobs and live capacity before the engine. Its status
-            // can wait on a model load and a timeout closes the connection.
+            let reply = client.request(ClientAction::Status).await?;
+            let ServerResult::Status { daemon_pid, .. } = &reply else {
+                return Err("unexpected response to status".into());
+            };
+            let mut status = serde_json::to_value(&reply)?;
+            // These reads are optional. A timeout closes the stream, so
+            // recover it for the next read without repeating the slow one.
             let models = model_cli::jobs::status_models(&mut client, &paths).await;
+            reconnect_status(&paths, &mut client, *daemon_pid).await;
+            let connected = !client.needs_reconnect();
             let capacity = capacity_line(&paths, &mut client).await;
+            if connected {
+                reconnect_status(&paths, &mut client, *daemon_pid).await;
+            }
             let engine = engine_status(&mut client).await;
             if let Some(data) = status
                 .get_mut("data")
@@ -1211,6 +1220,26 @@ const ENGINE_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// external backend or a daemon from before the GPU wait shows nothing.
 async fn engine_gpu_wait(client: &mut Client) -> Option<String> {
     engine_status(client).await?.gpu_wait
+}
+
+/// On a lost stream only, check the replacement still serves the same daemon
+/// before combining optional status fields. This must never start a daemon.
+async fn reconnect_status(paths: &RuntimePaths, client: &mut Client, daemon_pid: u32) {
+    if !client.needs_reconnect() {
+        return;
+    }
+    let connect = async {
+        let mut next = Client::connect(paths).await.ok()?;
+        match next.request(ClientAction::Status).await.ok()? {
+            ServerResult::Status {
+                daemon_pid: pid, ..
+            } if pid == daemon_pid => Some(next),
+            _ => None,
+        }
+    };
+    if let Ok(Some(next)) = tokio::time::timeout(ENGINE_STATUS_TIMEOUT, connect).await {
+        *client = next;
+    }
 }
 
 async fn engine_status(client: &mut Client) -> Option<EngineStatus> {

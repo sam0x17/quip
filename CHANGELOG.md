@@ -1138,6 +1138,15 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Claude agents can use browser tools whose descriptions contain an
+  ellipsis or other text that Claude Code normalizes. Quip reruns its
+  local checks after a previous tool-only failure and continues to block
+  unexpected changes.
+- Claude gateway retries for a temporary service failure now wait 5 and
+  10 seconds by default, within the configured retry limits.
+- The live `quip status` dashboard shows model jobs below the chat list.
+  A slow job or capacity query no longer hides later fields in the JSON
+  snapshot when the same daemon is still available.
 - Chat and summary requests carry the host’s local time, clock format
   and offset. Compaction can
   preserve a dated Git snapshot alongside recent actions verified against

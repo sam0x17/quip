@@ -153,6 +153,20 @@ pub(super) fn decide(policy: RetryPolicy, request: &RequestRetry, error: &ModelE
                 .unwrap_or(0)
                 .max(OVERLOADED_RETRY_FLOOR_MS),
         ),
+        // A gateway may return 503 when every upstream is throttled.
+        // Space these retries out without assuming the user's quota is
+        // exhausted or changing the configured attempt and delay limits.
+        Some(TransientCause::ServerError)
+            if error.status == Some(503)
+                && error.provider_code.as_deref() == Some("service_unavailable_error") =>
+        {
+            let floor = if request.attempt == 0 {
+                OVERLOADED_RETRY_FLOOR_MS
+            } else {
+                2 * OVERLOADED_RETRY_FLOOR_MS
+            };
+            Some(error.retry_after_ms.unwrap_or(0).max(floor))
+        }
         _ => error.retry_after_ms,
     };
     // A server that asks for a longer wait than the policy allows is not
@@ -456,6 +470,48 @@ mod tests {
             ..policy
         };
         assert_eq!(unbounded.delay_ms(u32::MAX, None), MAX_RETRY_DELAY_MS);
+    }
+
+    #[test]
+    fn unavailable_gateway_backs_off_within_the_user_retry_policy() {
+        let mut error = ModelError {
+            status: Some(503),
+            provider_code: Some("service_unavailable_error".into()),
+            ..transient(None)
+        };
+        let delay = |attempt, policy, error: &ModelError| {
+            let request = RequestRetry {
+                attempt,
+                ..Default::default()
+            };
+            match decide(policy, &request, error) {
+                Decision::Retry { delay_ms, .. } => Some(delay_ms),
+                Decision::Final { .. } => None,
+            }
+        };
+        let default = RetryPolicy::BASELINE;
+        assert_eq!(delay(0, default, &error), Some(5000));
+        assert_eq!(delay(1, default, &error), Some(10000));
+        assert_eq!(delay(2, default, &error), None);
+        assert_eq!(delay(0, RetryPolicy::DISABLED, &error), None);
+        assert_eq!(
+            delay(
+                0,
+                RetryPolicy {
+                    max_delay_ms: 900,
+                    ..default
+                },
+                &error
+            ),
+            Some(900)
+        );
+        error.retry_after_ms = Some(8000);
+        assert_eq!(delay(0, default, &error), Some(8000));
+        error.retry_after_ms = Some(12000);
+        assert_eq!(delay(0, default, &error), None);
+        error.retry_after_ms = None;
+        error.provider_code = None;
+        assert_eq!(delay(0, default, &error), Some(2000));
     }
 
     #[test]

@@ -52,6 +52,7 @@ use quip_external_session::claude::write::{
 use quip_types::{SealFamily, SealKind, ToolDefinition};
 use serde_json::{Value, json};
 use std::{fmt, path::Path};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 /// stdin's content when the final user message stays in the file: Claude
@@ -100,7 +101,7 @@ pub struct Encoded {
     /// Quip's system prompt: the request's leading system messages, joined.
     pub system_prompt: String,
     /// The request's tools as the Messages API takes them
-    /// ([`crate::wire::tools::api_tool`]), sorted by name, which
+    /// ([`crate::wire::tools::api_tool`]), with normalized descriptions, sorted by name, which
     /// the step's MCP server lists (CT §7).
     pub tools: Vec<ToolDefinition>,
     /// stdin's content, a block list: the session file's last line's, with
@@ -228,11 +229,7 @@ pub fn encode(request: &CompletionRequest, plan: &SessionPlan<'_>) -> Result<Enc
     }
     // As the Messages API takes them, so Claude Code, which would rewrite a
     // top-level oneOf itself, lists them as Quip does.
-    let mut tools: Vec<ToolDefinition> = request
-        .tools
-        .iter()
-        .map(crate::wire::tools::api_tool)
-        .collect();
+    let mut tools: Vec<ToolDefinition> = request.tools.iter().map(session_tool).collect();
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(Encoded {
         session,
@@ -246,6 +243,59 @@ pub fn encode(request: &CompletionRequest, plan: &SessionPlan<'_>) -> Result<Enc
         seals: built.seals,
         drops,
     })
+}
+
+/// Claude Code applies Unicode NFKC to the MCP listing. Send normalized
+/// prose to both the SDK and the audit. Never rewrite a property name,
+/// pattern, enum or other input constraint to make a changed tool pass.
+fn session_tool(tool: &ToolDefinition) -> ToolDefinition {
+    let mut tool = crate::wire::tools::api_tool(tool);
+    normalize_text(&mut tool.description);
+    normalize_annotations(&mut tool.parameters);
+    tool
+}
+
+fn normalize_text(text: &mut String) {
+    if !text.is_ascii() {
+        *text = text.nfkc().collect();
+    }
+}
+
+// Follow schema positions only. In particular, a "description" field in
+// an example, a default or a constant is data, not a schema annotation.
+fn normalize_annotations(value: &mut Value) {
+    let Value::Object(schema) = value else { return };
+    for (keyword, child) in schema {
+        match (keyword.as_str(), child) {
+            ("description" | "title", Value::String(text)) => normalize_text(text),
+            (
+                "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+                | "dependencies",
+                Value::Object(map),
+            ) => {
+                map.values_mut().for_each(normalize_annotations);
+            }
+            ("anyOf" | "oneOf" | "allOf" | "prefixItems" | "items", Value::Array(list)) => {
+                list.iter_mut().for_each(normalize_annotations);
+            }
+            (
+                "items"
+                | "additionalItems"
+                | "contains"
+                | "additionalProperties"
+                | "propertyNames"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "if"
+                | "then"
+                | "else"
+                | "not"
+                | "contentSchema",
+                schema,
+            ) => normalize_annotations(schema),
+            _ => {}
+        }
+    }
 }
 
 /// The request with every Anthropic seal of another endpoint key or model
@@ -467,6 +517,40 @@ mod tests {
             limits,
             started_at_ms: 1_765_000_000_000,
         }
+    }
+
+    #[test]
+    fn session_normalizes_tool_prose_without_changing_inputs() {
+        let tool = ToolDefinition {
+            name: "mcp__example__extract".into(),
+            description: "Extract [{…}] → one row per ﬁle.".into(),
+            parameters: json!({
+                "type":"object", "title":"Table ①",
+                "properties": {
+                    "Ｆoo": {"type":"string", "enum":["…"], "description":"A value…"},
+                    "description": {"type":"array","items":{"anyOf":[{"description":"ﬂag"}]}}
+                },
+                "dependencies": {
+                    "Ｆoo": {"description":"Hint…"},
+                    "description":["Ｆoo"]
+                },
+                "required":["Ｆoo"],
+                "const":{"description":"…"},
+                "default":{"description":"…"},
+                "examples":[{"description":"…"}]
+            }),
+        };
+        let actual = session_tool(&tool);
+        let mut expected = tool.clone();
+        expected.description = "Extract [{...}] → one row per file.".into();
+        expected.parameters["title"] = json!("Table 1");
+        expected.parameters["dependencies"]["Ｆoo"]["description"] = json!("Hint...");
+        expected.parameters["properties"]["Ｆoo"]["description"] = json!("A value...");
+        expected.parameters["properties"]["description"]["items"]["anyOf"][0]["description"] =
+            json!("flag");
+        assert_eq!(actual, expected);
+        assert_eq!(session_tool(&actual), actual);
+        assert_eq!(crate::wire::tools::api_tool(&tool), tool);
     }
 
     fn pinned() -> Vec<AttachmentLine> {

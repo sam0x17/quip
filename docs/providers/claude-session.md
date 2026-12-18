@@ -32,6 +32,13 @@ older than the transport's minimum (`claude.session_version`), Claude is unavail
 `/login`, `/model`, `quip provider show`, `list` and `session` and `quip setup` give the code, and `quip
 provider check claude` fails with exit 3.
 
+If an earlier build blocked Claude only because the tool list changed,
+Quip repeats its local checks the next time you use Claude, provided the
+model checks and resend probe had passed. This recovers from differences
+such as an ellipsis in a browser tool description that Claude Code writes as
+three periods. You can keep your existing login. A new mismatch still
+blocks the transport.
+
 ## Setup
 
 1. Sign in to Claude Code as usual: run `claude` in a terminal and follow its sign-in.

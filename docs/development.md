@@ -4497,11 +4497,20 @@ installation before withdrawing the receipt, so restarting the service
 cannot revive the old failure. The original job and its message remain in
 `quip model jobs` under the usual history limit.
 
-The JSON field `data.models` holds the revision and matching jobs, newest
-first. At a terminal, stderr also shows the model, state, progress and any
-next step. Quip skips the block if there is nothing to show or the service
-does not answer within two seconds. It requests jobs before engine status,
-so a slow model load cannot hide them. `quip model list` and
+In a terminal, `quip status` shows these jobs below the live chat list.
+Scroll down to see the model, progress and next step. The dashboard reads
+jobs on a separate connection, so a slow response leaves the GPU and chat
+displays available. If the read fails, the dashboard shows “Model jobs
+unavailable” until it gets a fresh response. Receipt checks for jobs that
+might have finished outside the daemon are cached for up to 30 seconds.
+
+Use `quip status --json` for a single snapshot. The field `data.models`
+holds the revision and matching jobs, newest first. Quip skips the block
+if there is nothing to show or the service does not answer within two
+seconds. If a timeout closes a connection, Quip checks the daemon PID
+before asking for the remaining fields on a new connection.
+
+`quip model list` and
 `quip model available` show unfinished jobs alongside their models and
 can read the saved records offline ([Prepare model files](#prepare-model-files)).
 
@@ -6472,8 +6481,12 @@ max_concurrent_requests = 4
   footer shows the provider before the model: `(Claude) claude-opus-5-5 •
   medium`. While a daemon retry waits, the working row reads
   "Retrying (1/2) in 5s... (escape to cancel)", since an overloaded
-  provider is waited for at least 5 seconds, and a retry that fails adds
-  "Error: Retry failed after 2 attempts: <error>" to the transcript.
+  provider gets at least 5 seconds within the configured cap. For HTTP 503
+  with provider code `service_unavailable_error`, a gateway may have
+  exhausted its upstream capacity. Quip waits at least 5 seconds before
+  the first retry and 10 seconds for later retries, subject to the same
+  cap, attempt limit and server delay rules. The error remains a server
+  error. The transcript records a final failure after retries.
 
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
 these paths against `FakeAnthropic` with sentinel credentials.
@@ -6735,7 +6748,21 @@ saved in the record. A strip after a signature 400 sets the stream's
 so a tool call's input goes into the session as JavaScript holds it
 (`js_normalized`), with an integer beyond 2^53 rounded as Claude Code would
 send it, the digests print numbers as JavaScript does, and tool schemas are
-compared after the same normalization; the canary carries both kinds.
+compared after the same normalization. The canary carries both kinds.
+
+Claude Code 2.1.347 also applies Unicode NFKC when reading the MCP list.
+Quip normalizes tool descriptions and schema titles and descriptions
+before both advertising and auditing them. Identifiers, enum values,
+defaults and other input constraints retain their original spelling.
+A change to those still blocks the session. For example, the ellipsis in
+the browser extraction tool becomes three periods in the listing.
+
+The saved record includes a tool audit revision. An older binary-level
+failure for changed tools alone, with successful model checks and a
+completed resend probe, now requires fresh calibration. Quip selects the
+latest record first, so an older success cannot replace that failure.
+The new calibration repeats the resend probe. A new failure remains
+blocked across restarts.
 
 `crates/quip-models/tests/claude_session_provider.rs` runs the provider
 against the fake, which also answers the MCP handshake before `system/init`,

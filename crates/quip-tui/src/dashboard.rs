@@ -35,12 +35,25 @@ use tokio::{
 };
 use unicode_width::UnicodeWidthStr;
 
+/// Job progress arrives independently of the rest of the dashboard.
+#[derive(Clone, Default)]
+pub enum ModelJobs {
+    #[default]
+    Loading,
+    Unavailable,
+    Ready {
+        daemon_pid: u32,
+        lines: Vec<String>,
+    },
+}
+
 #[derive(Default)]
 pub struct Snapshot {
     pub daemon_pid: u32,
     pub cursor: EventSequence,
     /// None if the daemon predates the activity query.
     pub chats: Option<Vec<ChatActivity>>,
+    pub models: ModelJobs,
     pub engine: Option<EngineStatus>,
     pub cards: Vec<Card>,
     pub unified: Option<String>,
@@ -302,9 +315,45 @@ impl Snapshot {
             ));
         }
         lines.push(Line::default());
+        self.chat_lines(&mut lines, width, now);
+        match &self.models {
+            ModelJobs::Unavailable => lines.push(Line::from(" Model jobs unavailable".dark_gray())),
+            // The two samples may straddle a daemon restart.
+            ModelJobs::Ready {
+                daemon_pid,
+                lines: jobs,
+            } if *daemon_pid == self.daemon_pid => {
+                if jobs.is_empty() {
+                    return lines;
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(" MODELS".bold().cyan()));
+                for job in jobs {
+                    // Keep continuations indented and include wrapped lines in
+                    // the scroll range so the whole resume command is visible.
+                    let detail = job.starts_with("    ");
+                    let indent = if detail { "    " } else { "  " };
+                    let indent = &indent[..indent.len().min(width.saturating_sub(1))];
+                    let content = Span::raw(clean(job.trim_start()));
+                    let content = if detail { content } else { content.bold() };
+                    let available = (width - indent.len()) as u16;
+                    for mut line in crate::transcript::text_lines(&[content], available) {
+                        line.spans.insert(0, Span::raw(indent));
+                        lines.push(line);
+                    }
+                }
+            }
+            ModelJobs::Loading | ModelJobs::Ready { .. } => {
+                lines.push(Line::from(" Reading model jobs…".dark_gray()))
+            }
+        }
+        lines
+    }
+
+    fn chat_lines(&self, lines: &mut Vec<Line<'static>>, width: usize, now: u64) {
         let Some(rows) = &self.chats else {
             lines.push(Line::from(" Update the daemon to see live chats.".yellow()));
-            return lines;
+            return;
         };
         let agents = rows.iter().filter(|r| r.id != r.root_id).count();
         let roots = rows.len() - agents;
@@ -323,7 +372,7 @@ impl Snapshot {
         lines.push(Line::from(heading));
         if rows.is_empty() {
             lines.push(Line::from(" No chats running".dark_gray()));
-            return lines;
+            return;
         }
         let compact = width < 52;
         let wide = width >= 74;
@@ -420,7 +469,6 @@ impl Snapshot {
                 ));
             }
         }
-        lines
     }
 }
 
@@ -429,6 +477,15 @@ impl View {
         let size = term.terminal.size()?;
         let height = usize::from(size.height).saturating_sub(2);
         let width = usize::from(size.width);
+        let frame = self.frame(width, height);
+        term.draw_synchronized(|t| {
+            t.draw(|f| f.render_widget(Paragraph::new(frame), f.area()))
+                .map(|_| ())
+        })?;
+        Ok(height)
+    }
+
+    fn frame(&mut self, width: usize, height: usize) -> Vec<Line<'static>> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -474,11 +531,7 @@ impl View {
         frame.push(Line::from(
             format!(" q quit   r refresh{scroll}").dark_gray(),
         ));
-        term.draw_synchronized(|t| {
-            t.draw(|f| f.render_widget(Paragraph::new(frame), f.area()))
-                .map(|_| ())
-        })?;
-        Ok(height)
+        frame
     }
 }
 
@@ -562,6 +615,112 @@ mod tests {
             started_at: Some(1_000),
             run_id: Some(RunId::new()),
         }
+    }
+
+    fn screen(view: &mut View, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let frame = view.frame(usize::from(width), usize::from(height) - 2);
+        terminal
+            .draw(|f| f.render_widget(Paragraph::new(frame), f.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn model_jobs_wrap_and_scroll_below_gpu_and_chat_activity() {
+        let mut view = View {
+            sample: Some(Snapshot {
+                cards: vec![Card {
+                    index: Some(0),
+                    name: "RTX".into(),
+                    ..Default::default()
+                }],
+                chats: Some(vec![activity("Build")]),
+                models: ModelJobs::Ready {
+                    daemon_pid: 0,
+                    lines: vec![
+                        "  qwen4  Downloading  23%".into(),
+                        "  other  Paused  57%".into(),
+                        "    Keeps the partial download.".into(),
+                        "    Next: quip model resume other to finish downloading.".into(),
+                    ],
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let top = screen(&mut view, 40, 13);
+        assert!(
+            top.contains("GPU 0") && top.contains("Build") && top.contains("↑↓ scroll"),
+            "{top}"
+        );
+        assert!(!top.contains("finish downloading."));
+        view.offset = usize::MAX;
+        let end = screen(&mut view, 40, 13);
+        assert!(
+            end.contains("MODELS") && end.contains("qwen4  Downloading  23%"),
+            "{end}"
+        );
+        assert!(
+            end.contains("other  Paused  57%") && end.contains("    Next: quip model resume other"),
+            "{end}"
+        );
+        assert!(end.contains("    finish downloading."), "{end}");
+        let wide = screen(&mut view, 120, 24);
+        assert_eq!(view.offset, 0);
+        assert!(
+            wide.contains("Build") && wide.contains("finish downloading."),
+            "{wide}"
+        );
+    }
+
+    #[test]
+    fn model_jobs_are_independent_of_the_chat_list() {
+        let mut view = View {
+            sample: Some(Snapshot::default()),
+            ..Default::default()
+        };
+        assert!(screen(&mut view, 80, 24).contains("Reading model jobs"));
+        view.sample.as_mut().unwrap().models = ModelJobs::Ready {
+            daemon_pid: 123,
+            lines: vec!["old sample".into()],
+        };
+        let reconnecting = screen(&mut view, 80, 24);
+        assert!(
+            reconnecting.contains("Reading model jobs") && !reconnecting.contains("old sample")
+        );
+        view.sample.as_mut().unwrap().models = ModelJobs::Unavailable;
+        assert!(screen(&mut view, 80, 24).contains("Model jobs unavailable"));
+        view.sample.as_mut().unwrap().models = ModelJobs::Ready {
+            daemon_pid: 0,
+            lines: Vec::new(),
+        };
+        let empty = screen(&mut view, 80, 24);
+        assert!(!empty.contains("Model jobs unavailable") && !empty.contains("MODELS"));
+        view.sample.as_mut().unwrap().models = ModelJobs::Ready {
+            daemon_pid: 0,
+            lines: vec!["  qwen4  Failed\n\x1b\u{202e}".into()],
+        };
+        let text = screen(&mut view, 80, 24);
+        assert!(
+            text.contains("Update the daemon") && text.contains("qwen4  Failed"),
+            "{text}"
+        );
+        assert!(!text.contains(['\x1b', '\u{202e}']));
+        view.sample.as_mut().unwrap().chats = Some(Vec::new());
+        let text = screen(&mut view, 80, 24);
+        assert!(
+            text.contains("No chats running") && text.contains("qwen4  Failed"),
+            "{text}"
+        );
     }
 
     #[test]

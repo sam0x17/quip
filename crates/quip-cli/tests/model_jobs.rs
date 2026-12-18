@@ -7,6 +7,9 @@
 //! which stops instead. `quip status` with jobs also runs against a
 //! scripted daemon whose engine does not answer in time.
 
+#[path = "support/pty.rs"]
+mod pty;
+
 use quip_runtime::settings::SettingsStore;
 use quip_types::{
     ClientAction, ClientRequest, ErrorCode, ModelJob, ModelJobId, ModelJobList, ModelJobPhase,
@@ -40,9 +43,9 @@ const BASE: [(&str, &str); 4] = [
     ("__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"),
 ];
 
-struct Daemon(Child);
+struct Guard(Child);
 
-impl Drop for Daemon {
+impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -94,8 +97,8 @@ impl Fixture {
         self.command(arguments).output().unwrap()
     }
 
-    fn daemon(&self) -> Daemon {
-        let mut daemon = Daemon(
+    fn daemon(&self) -> Guard {
+        let mut daemon = Guard(
             self.command(&["daemon", "run"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -135,6 +138,52 @@ impl Fixture {
             .unwrap()
             .clone();
         (available["service"].clone(), standard)
+    }
+
+    /// Check the interactive path while the isolated daemon holds a
+    /// paused job. The client can leave without touching that job.
+    fn dashboard(&self) {
+        let (controller, terminal) = pty::terminal();
+        rustix::termios::tcsetwinsize(
+            &terminal,
+            rustix::termios::Winsize {
+                ws_row: 40,
+                ws_col: 124,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        let mut child = Guard(
+            self.command(&["status"])
+                .env("TERM", "xterm-256color")
+                .stdin(Stdio::from(terminal.try_clone().unwrap()))
+                .stdout(Stdio::from(terminal.try_clone().unwrap()))
+                .stderr(Stdio::from(terminal.try_clone().unwrap()))
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(12);
+        let mut output = Vec::new();
+        let mut quitting = false;
+        loop {
+            output.extend(pty::drain(&controller));
+            let shown = String::from_utf8_lossy(&output);
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(quitting && status.success(), "{status}: {shown:?}");
+                return;
+            }
+            assert!(Instant::now() < until, "dashboard timed out: {shown:?}");
+            if !quitting
+                && ["MODELS", "qwen4-standard", "paused", "resume"]
+                    .iter()
+                    .all(|part| shown.contains(part))
+            {
+                rustix::io::write(&controller, b"q").unwrap();
+                quitting = true;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
     }
 
     /// `quip status`'s `data`.
@@ -315,6 +364,7 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
         "paused",
         "a paused job is in the status"
     );
+    fixture.dashboard();
     drop(daemon);
     assert_eq!(fixture.jobs()["jobs"][0]["phase"], "paused");
     // Without the service, `available` reads its records: the same shape.
@@ -418,10 +468,35 @@ fn model_jobs_start_wait_for_the_lock_and_cancel_through_the_daemon() {
     );
 }
 
-/// A timeout reading the engine closes the connection. Both the model jobs
-/// and the live capacity must already be in hand.
 #[test]
 fn a_slow_engine_status_leaves_the_models_block_and_live_capacity_in_the_status() {
+    check_partial_status("engine", false, &["status", "models", "capacity", "engine"]);
+}
+
+#[test]
+fn status_keeps_live_capacity_and_engine_when_jobs_time_out() {
+    check_partial_status(
+        "models",
+        false,
+        &["status", "models", "status", "capacity", "engine"],
+    );
+}
+
+#[test]
+fn status_keeps_model_jobs_and_engine_when_capacity_times_out() {
+    check_partial_status(
+        "capacity",
+        false,
+        &["status", "models", "capacity", "status", "engine"],
+    );
+}
+
+#[test]
+fn status_never_combines_fields_from_a_replacement_daemon() {
+    check_partial_status("models", true, &["status", "models", "status"]);
+}
+
+fn check_partial_status(slow: &'static str, replaced: bool, expected: &[&str]) {
     let fixture = Fixture::new();
     let listener = UnixListener::bind(fixture.path("state").join("daemon.sock")).unwrap();
     let downloading = ModelJob {
@@ -448,23 +523,53 @@ fn a_slow_engine_status_leaves_the_models_block_and_live_capacity_in_the_status(
         revision: 7,
         jobs: vec![downloading.clone()],
     };
-    // Answers each request at once, except the engine's status, which it
-    // never answers, as an engine busy loading a model does not in time.
+    // Ignore just one request. A timeout drops its stream, so check
+    // that later reads use a fresh connection to the same service.
     let daemon = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
         let mut asked = Vec::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return asked;
-            }
-            let request: ClientRequest = serde_json::from_str(&line).unwrap();
-            let result = match &request.action {
+        listener.set_nonblocking(true).unwrap();
+        for attempt in 0..=usize::from(slow != "engine") {
+            let start = Instant::now();
+            let (mut writer, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < Duration::from_secs(10) =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("status connection: {e}"),
+                }
+            };
+            writer.set_nonblocking(false).unwrap();
+            writer
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                let name = match &request.action {
+                    ClientAction::Status => "status",
+                    ClientAction::Models(_) => "models",
+                    ClientAction::Capacity(_) => "capacity",
+                    ClientAction::Engine(_) => "engine",
+                    _ => "other",
+                };
+                asked.push(name);
+                if name == slow {
+                    assert_eq!(attempt, 0);
+                    continue;
+                }
+                let pid = if attempt > 0 && replaced { 100 } else { 99 };
+                let result = match &request.action {
                 ClientAction::Status => Ok(serde_json::from_value(serde_json::json!({
                     "type": "status",
-                    "data": {"journal_version": 7, "last_event": 12, "daemon_pid": 99}
+                    "data": {"journal_version": 7, "last_event": 12, "daemon_pid": pid}
                 }))
                 .unwrap()),
                 ClientAction::Models(_) => Ok(ServerResult::Models(Box::new(ModelReply::Jobs(
@@ -481,51 +586,49 @@ fn a_slow_engine_status_leaves_the_models_block_and_live_capacity_in_the_status(
                     }
                 }))
                 .unwrap()),
-                ClientAction::Engine(_) => {
-                    asked.push("engine");
-                    continue;
-                }
+                ClientAction::Engine(_) => Ok(serde_json::from_value(serde_json::json!({
+                    "type": "engine",
+                    "data": {"backend":"external","inhibited":false,"affected_runs":[],"gpu_wait":"live engine"}
+                })).unwrap()),
                 _ => Err(ProtocolError::new(
                     ErrorCode::InvalidRequest,
                     "this fixture answers nothing else",
                 )),
             };
-            asked.push(match &request.action {
-                ClientAction::Status => "status",
-                ClientAction::Models(_) => "models",
-                ClientAction::Capacity(_) => "capacity",
-                _ => "other",
-            });
-            let response = ServerResponse {
-                version: request.version,
-                request_id: request.request_id,
-                result,
-            };
-            let mut bytes = serde_json::to_vec(&response).unwrap();
-            bytes.push(b'\n');
-            if writer.write_all(&bytes).is_err() {
-                return asked;
+                let response = ServerResponse {
+                    version: request.version,
+                    request_id: request.request_id,
+                    result,
+                };
+                writeln!(writer, "{}", serde_json::to_string(&response).unwrap()).unwrap();
             }
         }
+        asked
     });
 
     let data = fixture.status();
     assert_eq!(data["daemon_pid"], 99);
-    assert_eq!(data["models"]["revision"], 7);
-    assert_eq!(
-        data["models"]["jobs"],
-        serde_json::to_value([&downloading]).unwrap()
-    );
-    assert_eq!(data.get("gpu_wait"), None);
-    assert_eq!(
-        data["capacity"],
-        "Capacity: 65,536 tokens (live limit) · 2 instances · no probe running"
-    );
-    // The engine's status timed out, and nothing was asked after it.
-    assert_eq!(
-        daemon.join().unwrap(),
-        ["status", "models", "capacity", "engine"]
-    );
+    if slow == "models" {
+        assert!(data.get("models").is_none());
+    } else {
+        assert_eq!(data["models"]["revision"], 7);
+        assert_eq!(
+            data["models"]["jobs"],
+            serde_json::to_value([&downloading]).unwrap()
+        );
+    }
+    if slow == "engine" || replaced {
+        assert_eq!(data.get("gpu_wait"), None);
+    } else {
+        assert_eq!(data["gpu_wait"], "live engine");
+    }
+    if slow != "capacity" && !replaced {
+        assert_eq!(
+            data["capacity"],
+            "Capacity: 65,536 tokens (live limit) · 2 instances · no probe running"
+        );
+    }
+    assert_eq!(daemon.join().unwrap(), expected);
 }
 
 #[test]

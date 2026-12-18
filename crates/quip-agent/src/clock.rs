@@ -44,11 +44,19 @@ pub(crate) fn request_time() -> String {
 
 #[cfg(target_os = "macos")]
 fn twelve_hour() -> bool {
-    use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
+    use objc2_foundation::{NSDateFormatter, NSLocale, NSString, NSUserDefaults};
 
-    // The 'j' skeleton asks Foundation for the user's preferred hour cycle,
-    // including the System Settings override, even in a launchd service.
     objc2::rc::autoreleasepool(|_| {
+        // An explicit clock preference can differ from Foundation's
+        // localized hour pattern. Fall back to that pattern when unset.
+        let defaults = NSUserDefaults::standardUserDefaults();
+        if defaults.boolForKey(&NSString::from_str("AppleICUForce24HourTime")) {
+            return false;
+        }
+        if defaults.boolForKey(&NSString::from_str("AppleICUForce12HourTime")) {
+            return true;
+        }
+
         NSDateFormatter::dateFormatFromTemplate_options_locale(
             &NSString::from_str("j"),
             0,
