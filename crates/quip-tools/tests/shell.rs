@@ -1322,6 +1322,7 @@ impl ProcessObserver for Printed {
 struct TestJobs {
     after: Duration,
     refuse: bool,
+    full: usize,
     /// Wanted only once the call printed this, as captured output.
     printed: Option<(Arc<Printed>, &'static str)>,
     offered: std::sync::atomic::AtomicUsize,
@@ -1341,6 +1342,7 @@ impl TestJobs {
         Arc::new(Self {
             after,
             refuse,
+            full: 0,
             printed,
             offered: Default::default(),
             adopted: Default::default(),
@@ -1389,7 +1391,13 @@ impl quip_tools::JobHost for TestJobs {
         job: quip_tools::BackgroundJob,
     ) -> quip_tools::JobFuture<'_, Result<String, quip_tools::BackgroundJob>> {
         Box::pin(async move {
-            self.offered.fetch_add(1, Ordering::SeqCst);
+            if self.offered.fetch_add(1, Ordering::SeqCst) < self.full {
+                // The vacancy arrives before the pump has polled its
+                // receiver. Another chat can win the slot the first time.
+                let (vacancy, slot) = tokio::sync::watch::channel(());
+                vacancy.send_replace(());
+                return Err(job.wait_for_slot(slot));
+            }
             if self.refuse {
                 return Err(job);
             }
@@ -1716,6 +1724,36 @@ async fn a_long_call_detaches_and_its_job_reports_the_exit() {
     assert_eq!(end.output, None);
     assert!(end.notes.is_empty(), "{:?}", end.notes);
     assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn an_explicit_request_survives_competing_claims_on_a_full_job_table() {
+    let mut fixture = Fixture::new();
+    let mut jobs = TestJobs::new(Duration::from_secs(60), false);
+    Arc::get_mut(&mut jobs).unwrap().full = 2;
+    fixture.context.jobs = Some(jobs.clone());
+    let command = "echo started; while [ ! -e release ]; do sleep 0.01; done; echo done";
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.call(
+            "bash",
+            json!({
+                "command": command, "background": true, "timeout": 30
+            }),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.structured_content["status"], "detached");
+    assert_eq!(jobs.offered.load(Ordering::SeqCst), 3);
+    let job = jobs.take();
+    assert_eq!(job.timeout(), Some(Duration::from_secs(30)));
+    let end = tokio::spawn(job.finish(Cancellation::new(), Cancellation::new()));
+    fs::write(fixture.root.path().join("release"), b"go").unwrap();
+    let end = end.await.unwrap().unwrap();
+    assert_eq!(end.exit_code, Some(0));
+    assert_eq!(end.tail, "started\ndone\n");
 }
 
 #[tokio::test]

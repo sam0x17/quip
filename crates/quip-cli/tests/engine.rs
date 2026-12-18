@@ -32,6 +32,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpu_switch_error: None,
         gpu_budgets: Vec::new(),
         assignments: Vec::new(),
+        pool: None,
         gpu_wait: None,
         probe: None,
     };
@@ -46,6 +47,7 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpu_switch_error: None,
         gpu_budgets: Vec::new(),
         assignments: Vec::new(),
+        pool: None,
         gpu_wait: None,
         probe: None,
     };
@@ -168,6 +170,16 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
             launched_percent: Some(100),
         }],
         assignments: Vec::new(),
+        pool: Some(Box::new(quip_types::EnginePool {
+            slots: 5,
+            limit: 5,
+            occupied: 2,
+            queued: 1,
+            storing: 0,
+            draining: 1,
+            shared_tokens: Some(655_360),
+            reserved_tokens: Some(524_288),
+        })),
         gpu_wait: Some(message.into()),
         probe: None,
     };
@@ -259,6 +271,10 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
         assert_eq!(printed["type"], "status");
         assert_eq!(printed["data"]["daemon_pid"], 99);
         if engine.is_ok() {
+            let pool = &printed["data"]["pool"];
+            assert_eq!(pool["reserved_tokens"], 524_288);
+            assert_eq!(pool["occupied"], 2);
+            assert_eq!(pool["queued"], 1);
             let cap = &printed["data"]["gpu_budgets"][0];
             assert_eq!(cap["percent"], 75);
             assert_eq!(cap["budget_mib"], 18432);
@@ -272,6 +288,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
                 serde_json::json!(["GPU 0"])
             );
         } else {
+            assert!(printed["data"].get("pool").is_none());
             assert!(printed["data"].get("gpus").is_none());
             assert!(printed["data"].get("gpu_budgets").is_none());
             assert!(printed["data"].get("next_gpus").is_none());

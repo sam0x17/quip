@@ -86,6 +86,18 @@ fn measurements(profile: &CapacityProfile, plan: &CapacityPlan) -> Measurements 
     }
 }
 
+fn mac_measurements(
+    host: &CapacityProfile,
+    spec: &CapacityPlan,
+    memory: &MemoryBudget,
+) -> Measurements {
+    let mut data = measurements(host, spec);
+    data.validated_plan = Some(spec.validation_digest(host, memory));
+    data.validated_window = evaluate(spec, memory).unwrap().largest_routable;
+    data.full_context = None;
+    data
+}
+
 #[test]
 fn a_gpu_keeps_the_memory_reserve_and_never_multiplies_fixed_slots() {
     for (n, tokens) in [(1, 184_320), (2, 172_032), (4, 159_744)] {
@@ -130,17 +142,12 @@ fn only_a_measured_gain_at_the_larger_count_earns_priority() {
     let host = profile("omlx");
     let make = |n: u8, slower: bool| {
         let spec = plan(n, Memory::Resident);
-        let mut data = measurements(&host, &spec);
+        let memory = mac_memory(n, Memory::Resident, 729_088);
+        let mut data = mac_measurements(&host, &spec, &memory);
         if slower {
             data.aggregate.insert(n, 100.);
         }
-        Candidate::new(
-            &host,
-            spec,
-            &mac_memory(n, Memory::Resident, 729_088),
-            &data,
-        )
-        .unwrap()
+        Candidate::new(&host, spec, &memory, &data).unwrap()
     };
     let candidates = [
         make(1, false),
@@ -198,11 +205,12 @@ async fn a_separately_validated_full_window_keeps_the_normal_plan_and_admits_one
     let profile = profile("omlx");
     let resident = plan(8, Memory::Resident);
     let ssd = plan(1, Memory::SsdPle);
+    let memory = mac_memory(8, Memory::Resident, 729_088);
     let normal = Candidate::new(
         &profile,
         resident.clone(),
-        &mac_memory(8, Memory::Resident, 729_088),
-        &measurements(&profile, &resident),
+        &memory,
+        &mac_measurements(&profile, &resident, &memory),
     )
     .unwrap();
     let alternative = Candidate::new(
@@ -658,3 +666,4 @@ fn linux_layout_limits_the_split_to_its_weakest_member_and_binds_device_order() 
 }
 
 mod linux_demand;
+mod mac_rows;

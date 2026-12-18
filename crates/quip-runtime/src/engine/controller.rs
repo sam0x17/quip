@@ -709,6 +709,13 @@ struct RouteStatus {
     admitted: bool,
 }
 
+#[derive(Default)]
+struct RequestSnapshot {
+    counts: (u64, u64),
+    assignments: Vec<EngineAssignment>,
+    pool: Option<EnginePool>,
+}
+
 impl EngineRoutes {
     fn new(capacity: Arc<GenerationCapacity>, health: Arc<HealthMonitor>) -> Self {
         Self {
@@ -1388,13 +1395,22 @@ impl EngineRoutes {
             .is_some_and(|generation| generation.inference.retiring_fixed())
     }
 
+    #[cfg(test)]
+    pub(in crate::engine) fn requested_activity(&self) -> ((u64, u64), Vec<EngineAssignment>) {
+        let snapshot = self.request_snapshot();
+        (snapshot.counts, snapshot.assignments)
+    }
+
     /// Join live requests to slots without touching admission or cache
     /// affinity. Release the activity lock before inspecting any ledger.
-    pub(in crate::engine) fn requested_activity(&self) -> ((u64, u64), Vec<EngineAssignment>) {
+    fn request_snapshot(&self) -> RequestSnapshot {
         let current = self.current.lock().expect("engine routes mutex");
         let waiting = self.windows.waiters();
         let Some(generation) = current.as_ref() else {
-            return ((0, waiting), Vec::new());
+            return RequestSnapshot {
+                counts: (0, waiting),
+                ..Default::default()
+            };
         };
         let runs = generation
             .activity
@@ -1402,14 +1418,14 @@ impl EngineRoutes {
             .lock()
             .expect("engine activity mutex")
             .clone();
-        let mut slots = Vec::new();
+        let mut slots = crate::engine::pool::SlotSnapshot::default();
         let (active, queued) = generation.inference.snapshot(&mut slots);
         let assignments = runs
             .into_iter()
             .filter_map(|(run, row)| {
                 let session = row.session?;
                 let slot = if row.pooled {
-                    let mut matches = slots.iter().filter(|(owner, _)| *owner == session);
+                    let mut matches = slots.owners.iter().filter(|(owner, _)| *owner == session);
                     let first = matches.next().map(|(_, slot)| *slot);
                     if matches.next().is_some() {
                         return None;
@@ -1429,7 +1445,13 @@ impl EngineRoutes {
                 })
             })
             .collect();
-        ((active, queued.saturating_add(waiting)), assignments)
+        RequestSnapshot {
+            counts: (active, queued.saturating_add(waiting)),
+            assignments,
+            pool: slots
+                .pool
+                .filter(|_| generation.profile != Profile::Draining),
+        }
     }
 
     fn local_activity(&self) -> (u64, u64) {
@@ -2330,6 +2352,7 @@ impl EngineController {
             gpu_switch_error: None,
             gpu_budgets: Vec::new(),
             assignments: Vec::new(),
+            pool: None,
             gpu_wait: None,
             probe: None,
         }
@@ -2608,7 +2631,11 @@ impl Managed {
         activity: Option<EngineActivity>,
         affected_runs: Vec<RunId>,
     ) -> EngineStatus {
-        let ((active, queued), assignments) = self.routes.requested_activity();
+        let RequestSnapshot {
+            counts: (active, queued),
+            assignments,
+            pool,
+        } = self.routes.request_snapshot();
         let mut status = EngineStatus {
             backend: self.plan.backend(),
             inhibited: self.inhibited,
@@ -2626,6 +2653,7 @@ impl Managed {
             gpu_switch_error: None,
             gpu_budgets: Vec::new(),
             assignments,
+            pool: pool.map(Box::new),
         };
         if let EnginePlan::Llama(plan) = self.plan.as_ref() {
             let live = match self.process.as_ref() {

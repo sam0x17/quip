@@ -622,14 +622,28 @@ pub(super) async fn execute_gated(
                 started,
                 timeout,
                 helper: context.exec_helper.clone(),
+                slot: None,
             };
             match host.adopt(job).await {
                 Ok(job) => {
                     host.filter_preview(&mut output_so_far, cut_start);
                     return Ok(detached(job, pid, output_so_far, started));
                 }
-                // Over a limit, the command finishes in the foreground.
-                Err(job) => running = job.running,
+                Err(job) => {
+                    running = job.running;
+                    if let Some(mut slot) = job.slot {
+                        // Keep draining output and honor the original deadline
+                        // while waiting. Steering may have been withdrawn.
+                        wanted = Some(Box::pin(async move {
+                            if slot.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                            if !(background && host.allows_background_request()) {
+                                host.wanted().await;
+                            }
+                        }));
+                    }
+                }
             }
         }
     }
@@ -942,6 +956,7 @@ pub struct BackgroundJob {
     started: Instant,
     /// Runs the spooler.
     helper: PathBuf,
+    slot: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 /// How a background job ended.
@@ -963,6 +978,14 @@ pub struct JobEnd {
 }
 
 impl BackgroundJob {
+    /// Return the same command to the foreground until a slot opens. Use
+    /// only after confirming no job was recorded, with a subscription
+    /// established before checking the limit.
+    pub fn wait_for_slot(mut self, slot: tokio::sync::watch::Receiver<()>) -> Self {
+        self.slot = Some(slot);
+        self
+    }
+
     /// Call only after the journal has committed the job. Losing the daemon
     /// may now leave the command running for a replacement to reattach.
     pub fn keep_on_restart(&mut self) {
@@ -1126,6 +1149,7 @@ impl BackgroundJob {
             deadline,
             timeout,
             helper: _,
+            slot: _,
             started: _,
         } = self;
         Ok(SpooledJob {

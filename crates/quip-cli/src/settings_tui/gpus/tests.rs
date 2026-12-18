@@ -246,6 +246,7 @@ fn gpu_status_never_substitutes_the_checked_set_for_an_unknown_running_set() {
         gpu_switch_error: None,
         gpu_budgets: Vec::new(),
         assignments: Vec::new(),
+        pool: None,
     };
     let read = devices(GpuChoice::All, false);
     let rows = rows(&read);

@@ -319,6 +319,9 @@ pub(super) async fn sustained(
     pending(&mut retry).await;
     let second = reserve(second.await.unwrap(), LARGE).await;
     assert_eq!(routes.requested_activity().0, (2, 3));
+    let pool = controller.monitor().pool.unwrap();
+    assert_eq!(pool.occupied, 2);
+    assert_eq!(pool.reserved_tokens, Some(2 * LARGE));
     pending(&mut third).await;
     let resumed = retry.await.unwrap();
     drop(ticket);
@@ -337,6 +340,11 @@ pub(super) async fn sustained(
         let next_full = next(LARGE).await.unwrap();
         let next_short = next(SMALL).await.unwrap();
         assert_eq!(routes.requested_activity().0, (3, 2));
+        // Neither newly assigned request has entered the ledger yet.
+        let pool = controller.monitor().pool.unwrap();
+        assert_eq!((pool.occupied, pool.queued), (3, 0));
+        assert_eq!(pool.reserved_tokens, Some(LARGE + 2 * SMALL));
+        assert!(pool.shared_tokens.unwrap() >= LARGE + 2 * SMALL);
         drop(full);
         full = reserve(next_full, LARGE).await;
         drop(short);
@@ -346,6 +354,9 @@ pub(super) async fn sustained(
     assert_eq!(routes.requested_activity().0, (3, 0));
     drop((resumed, full, short));
     assert_eq!(routes.requested_activity().0, (0, 0));
+    let pool = controller.monitor().pool.unwrap();
+    assert_eq!((pool.occupied, pool.queued), (0, 0));
+    assert_eq!(pool.reserved_tokens, Some(0));
 }
 
 #[tokio::test]

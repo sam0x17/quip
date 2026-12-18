@@ -4,6 +4,12 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+`quip status` shows occupied slots, queued reservations and the shared
+context budget on a running worker. Slot assignments and counts come
+from the same observation. The terminal drops stale tool previews when
+a reply ends. A successful `/reload` applies Quiet startup to the resource
+listing while keeping the original header.
+
 Official Git installs following `main` now check for updates every five
 minutes while a terminal chat is open. The setting is on by default.
 Checks share a timestamp and build lock across terminals. With

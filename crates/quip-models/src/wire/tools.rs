@@ -61,7 +61,7 @@ pub fn api_tool(tool: &ToolDefinition) -> ToolDefinition {
             merge_alternatives(&mut schema, &alternatives);
             let labels: Vec<String> = alternatives
                 .iter()
-                .filter_map(|alternative| label(alternative))
+                .filter_map(|alternative| label(&tool.name, alternative))
                 .collect();
             if !labels.is_empty() {
                 constraints.push(format!(
@@ -86,7 +86,7 @@ pub fn api_tool(tool: &ToolDefinition) -> ToolDefinition {
 }
 
 /// `(a, b)`: the alternative's required parameters, else its properties.
-fn label(alternative: &Map<String, Value>) -> Option<String> {
+fn label(tool: &str, alternative: &Map<String, Value>) -> Option<String> {
     let names: Vec<&str> = match alternative.get("required").and_then(Value::as_array) {
         Some(required) if !required.is_empty() => {
             required.iter().filter_map(Value::as_str).collect()
@@ -97,6 +97,15 @@ fn label(alternative: &Map<String, Value>) -> Option<String> {
             .map(|properties| properties.keys().map(String::as_str).collect())
             .unwrap_or_default(),
     };
+    // A timeout is required for a timer and optional for both other
+    // waits. The keys alone would rule out a child or answer timeout.
+    if tool == "agent_wait"
+        && let Some(kind) = alternative
+            .get("properties")
+            .and_then(|properties| properties["kind"]["const"].as_str())
+    {
+        return Some(format!("(kind={kind}, {})", names.join(", ")));
+    }
     (!names.is_empty()).then(|| format!("({})", names.join(", ")))
 }
 

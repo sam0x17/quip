@@ -177,6 +177,29 @@ pub struct EngineStatus {
     /// Managed requests in this generation, excluding private sessions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<EngineAssignment>,
+    /// The current worker's checked reservation pool, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<Box<EnginePool>>,
+}
+
+/// A single scheduler observation. Counts describe reservations, including
+/// slots retained while cache writes or cancelled streams finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnginePool {
+    pub slots: usize,
+    /// Current limit for new admissions. Pressure can lower this below occupancy.
+    pub limit: usize,
+    pub occupied: usize,
+    /// Requests waiting inside this pool, excluding other engine queues.
+    pub queued: usize,
+    pub storing: usize,
+    pub draining: usize,
+    /// Usable context after the safety margin on a shared cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_tokens: Option<u64>,
+    /// Reserved context windows in that cache, independent of prompt length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_tokens: Option<u64>,
 }
 
 /// Per-device limits, independent of current usage or free memory.

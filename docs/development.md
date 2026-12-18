@@ -371,7 +371,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update` | At each automatic check in every terminal using this installation |
-| `client` | `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths`, Show thinking and `[ui]` except `ui.tui_mode` and `ui.quiet_startup` also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | Terminals read these settings at startup. `/settings` applies interface and Show thinking changes in the current terminal. `/reload` reads the theme, `theme_paths`, Show thinking and `[ui]` again, keeping the current layout. Quiet startup affects the resource listing on reload and the header at the next startup |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus`, `capacity.plan`, `[retry]`, `steering_mode`, `follow_up_mode` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `[retry]` at the next failed model request, also in running chats; `steering_mode` and `follow_up_mode` at the next point where a run takes queued input, also in a running turn; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` when the engine next becomes idle or starts. The next Mac engine launch checks `capacity.plan` |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]`, and `execution.model` when both settings use the same managed engine | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels. A new default model applies to new chats and to chats without a model of their own; one the engine does not serve yet joins it first, as described under [Installed models in managed engines](#installed-models-in-managed-engines) |
@@ -2270,10 +2270,19 @@ A request waiting for a slot shows `Queued`. Missing readings stay
 unavailable. On macOS the view shows unified memory and the oMLX process
 footprint when available.
 
+When a worker shares capacity, **Slots** shows occupied slots and the total.
+A slot stays occupied during a cache write or while cancellation finishes.
+A lower **limit** means memory pressure has reduced new admissions. The
+**slot queue** counts requests waiting for reservations. Other chats can
+still be waiting for a model or GPU. For a shared context cache, the token
+counts show reserved windows and the usable budget across all cards. The
+same reservation counts once even when two cards share the work.
+
 Use `quip status --json` or redirect output for one snapshot. The JSON
 reports the daemon and its durable event cursor, with the engine's `gpu_wait`
 while a turn waits for the GPU. The terminal chat shows that reason in
-its footer. Status reports capacity in `data.capacity`. Look for
+its footer. Status reports capacity in `data.capacity` and live slot counts in
+`data.pool` when the worker reports them. Look for
 `data.models` for unfinished [model installs](#model-install-jobs),
 resumable failures and downloads that require a terminal.
 
@@ -8323,7 +8332,10 @@ instead of completing, or `awaiting answer` while a question it asked is
 open; a root chat's turn completes; and a goal waits for the
 job's exit or further steering. Run final goal checks directly in the
 foreground so the attempt has a completed verification result. A chat may run 4 jobs at once, and a root
-chat with all its agents 16; a call over a limit stays in the foreground.
+chat with all its agents can run 16. While either limit is full, the call
+keeps running in the foreground. When a job frees a slot, Quip rechecks
+whether you still have pending input or the model requested a background
+job. The same process can then move to the background without restarting.
 Answering turns, ephemeral chats and your own `!` commands never move to the
 background. Quip does not stop a model's response or a started call to deliver
 mail; only `bash` moves aside.
@@ -10329,17 +10341,18 @@ The daemon restarts the chat's MCP connections, unless a turn runs in the
 chat, and its extension processes, and lists the chat's context files,
 templates, skills and extensions again. Other chats keep their MCP connections
 and extension processes, and Lightpanda keeps running, as the reload request
-above describes. Nothing changes until both halves answer. Then the chat is
-rebuilt: earlier status, warning and error lines leave the transcript, a Show
-thinking choice changed in the settings file since this terminal last applied
-or saved one takes effect, while a Ctrl+T choice whose save was refused (for
-example without a settings file) and the Ctrl+O state stay, the keymap and
-the theme files are replaced, the saved `[ui]` applies, all but `tui_mode`
-and `quiet_startup`, with its `[ui.terminal]`, and then the saved theme, with
-`--use-theme`
-kept and the fallback notice for a theme that cannot load, the terminal asks
-for its colors again and keeps the earlier value of any it does not report,
-and the slash menu and startup listing follow the new resources. If the
+above describes. Nothing changes until both halves answer. Quip then
+rebuilds the chat, clearing earlier status, warning and error lines from
+the transcript. A saved Show thinking choice takes effect if it has changed
+since this terminal last applied or saved it. Otherwise a Ctrl+T choice
+whose save was refused stays in effect. Ctrl+O keeps its current state.
+Quip replaces the keymap and theme files and applies the saved `[ui]` table,
+including `[ui.terminal]`, while keeping the layout and startup header.
+The resource listing uses the new `quiet_startup` value. Quip applies the
+saved theme, keeps `--use-theme` and shows a fallback notice if a theme
+cannot load.
+The terminal asks for its colors again and keeps the earlier value of any it
+does not report. The slash menu and listing follow the new resources. If the
 keybindings file fails to load, the previous shortcuts stay active. Expand
 the resource counts for `[Theme conflicts]` and `[Keybinding issues]`.
 A warning
@@ -10420,14 +10433,14 @@ or a three-second timeout can leave counts unavailable.
 ### Terminal preferences
 
 Chat terminals read the `[ui]` table of `~/.quip/settings.toml` when they
-start. The **Terminal interface** page of `/settings` changes it at once in
-the terminal that uses it. `quip settings set`, as in `quip settings set
-ui.quiet_startup true`, or an edit of the file changes them for terminals
-started afterward, and in an open chat at `/reload`, which applies every key
-but `tui_mode` and `quiet_startup`: the layout and the header keep what the
-terminal started with. If the settings cannot be read, the terminal uses the
-defaults and says why once a chat opens, and `/reload` keeps the values in
-use.
+start. Use **Terminal interface** in `/settings` to change preferences in
+the current terminal. After editing the file or using `quip settings set`,
+run `/reload` in an open chat to apply the saved preferences. The current
+layout and startup header stay in place. For example, after
+`quip settings set ui.quiet_startup true`, `/reload` hides the loaded resource
+counts and leaves diagnostics visible. The next terminal also hides the
+header. If settings cannot be read, startup uses the defaults and reports
+the problem once a chat opens. A reload keeps the values in use.
 
 | Key | Values | Effect |
 |---|---|---|
@@ -10537,8 +10550,9 @@ newer change to a key replaces its save that has not started. Automatic
 compaction changes the footer's `(auto)` and the next turn's compaction, Block
 images the next model request, Editor padding and Autocomplete rows the editor
 and its menu, and Show thinking the transcript. The double-Escape action and
-the tree filter apply when they are next used, and Quiet startup when a
-terminal next starts. Default project trust is read by the daemon at its next
+the tree filter apply when they are next used. Quiet startup changes the
+resource listing at the next `/reload` and the header at the next terminal
+start. Default project trust is read by the daemon at its next
 trust check, in every chat; once it is saved, the terminal reads the chat's
 project trust, inventory and extension commands again without a status, so
 the startup listing and the slash menu follow resources the new fallback

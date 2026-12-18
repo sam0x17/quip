@@ -180,6 +180,10 @@ impl ProbeHandle {
     /// a process once the probe has stopped it, and the probe.
     pub fn engine_status(&self) -> EngineStatus {
         let mut status = self.engine.clone();
+        // The probe holds a snapshot from before the drain. Never present
+        // those assignments or reservations as live, even while waiting.
+        status.assignments.clear();
+        status.pool = None;
         let stopped = self
             .progress
             .borrow()
@@ -700,6 +704,7 @@ impl EngineController {
                 gpu_switch_error: None,
                 gpu_budgets: Vec::new(),
                 assignments: Vec::new(),
+                pool: None,
                 gpu_wait: None,
                 probe: None,
             },
@@ -1371,5 +1376,44 @@ fn remove_generation(path: &Path) {
             path.display()
         ),
         _ => {}
+    }
+}
+
+#[test]
+fn a_probe_never_reports_reservations_from_before_the_drain() {
+    let (updates, progress) = watch::channel(ProbeProgress::default());
+    let handle = ProbeHandle {
+        run_id: "check".into(),
+        started_at: crate::now_ms(),
+        cancel: ProbeCancel::new(),
+        progress,
+        flags: Arc::default(),
+        engine: serde_json::from_value(serde_json::json!({
+            "backend": "omlx", "inhibited": false, "process_id": 42, "affected_runs": [],
+            "assignments": [{"run": RunId::new(), "admitted": true, "slot": 0}],
+            "pool": {"slots": 2, "limit": 2, "occupied": 1, "queued": 0, "storing": 0, "draining": 0}
+        }))
+        .unwrap(),
+        probe_model: "local".into(),
+        before: None,
+        auto_probe: AutoProbe::Off,
+        automatic: false,
+    };
+    assert!(handle.engine.pool.is_some());
+    assert_eq!(handle.engine.assignments.len(), 1);
+    for phase in [
+        ProbePhase::Pending,
+        ProbePhase::Measuring,
+        ProbePhase::Restoring,
+    ] {
+        updates.send_modify(|progress| progress.phase = Some(phase));
+        let status = handle.engine_status();
+        assert_eq!(status.probe.unwrap().phase, wire_phase(phase));
+        assert_eq!(
+            status.process_id,
+            (phase == ProbePhase::Pending).then_some(42)
+        );
+        assert!(status.pool.is_none());
+        assert!(status.assignments.is_empty());
     }
 }

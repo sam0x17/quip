@@ -244,8 +244,17 @@ async fn draining_and_orphaned_slots_are_charged_but_do_not_prevent_restart() {
     assert!(!drain.orphaned);
     let mut b = Box::pin(ledger.acquire(request(100)));
     assert!(poll(&mut b).is_pending());
+    let snapshot = || {
+        let mut slots = SlotSnapshot::default();
+        ledger.snapshot(&mut slots);
+        slots.pool
+    };
+    let held = snapshot().unwrap();
+    assert_eq!((held.occupied, held.draining, held.queued), (1, 1, 1));
+    assert_eq!(held.reserved_tokens, Some(100));
     ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
     assert!(ledger.drains()[0].orphaned);
+    assert_eq!(snapshot(), Some(held));
     assert!(poll(&mut b).is_pending());
     ledger.confirm_idle(drain);
     let mut b = granted(&mut b);
@@ -263,6 +272,7 @@ async fn draining_and_orphaned_slots_are_charged_but_do_not_prevent_restart() {
     ));
     assert_eq!(ledger.activity().orphaned, 1);
     assert!(ledger.activity().drained());
+    assert_eq!(snapshot(), None);
     assert!(matches!(
         ledger.acquire(request(10)).await,
         Err(Refusal::Draining)
@@ -829,6 +839,10 @@ async fn repeated_pressure_limits_only_new_grants_and_abandoned_streams_cannot_l
     assert_eq!(ledger.lock().row_cap, Some(3));
     assert!(b.stream_ended(Some(ErrorKind::MemoryAdmission)));
     assert_eq!(ledger.lock().row_cap, Some(1));
+    let mut snapshot = SlotSnapshot::default();
+    ledger.snapshot(&mut snapshot);
+    let pool = snapshot.pool.unwrap();
+    assert_eq!((pool.slots, pool.limit, pool.occupied), (4, 1, 2));
     let mut next = Box::pin(ledger.acquire(request(65_536)));
     drop(a);
     assert!(poll(&mut next).is_pending());
@@ -1171,9 +1185,9 @@ async fn display_observes_granted_slots_without_granting_the_queue() {
     let mut next = Box::pin(pool.acquire(second));
     assert!(poll(&mut next).is_pending());
     let snapshot = || {
-        let mut rows = Vec::new();
+        let mut rows = SlotSnapshot::default();
         pool.snapshot(&mut rows);
-        rows
+        rows.owners
     };
     assert_eq!(snapshot(), vec![(first.session, row.slot())]);
     assert!(poll(&mut next).is_pending());
@@ -1195,13 +1209,13 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
     let mut first = ledger.acquire(current).await.unwrap();
     first.dispatched();
     first.stream_ended(None);
-    let mut slots = Vec::new();
+    let mut slots = SlotSnapshot::default();
     assert_eq!(ledger.snapshot(&mut slots).in_flight, 1);
-    assert_eq!(slots, vec![(current.session, first.slot())]);
+    assert_eq!(slots.owners, vec![(current.session, first.slot())]);
     first.writing();
-    slots.clear();
+    slots.owners.clear();
     assert_eq!(ledger.snapshot(&mut slots).storing, 1);
-    assert!(slots.is_empty());
+    assert!(slots.owners.is_empty());
     let ticket = first.order.ticket;
     first.finish(65_536);
     let mut next = Box::pin(ledger.acquire(Request {
@@ -1213,7 +1227,13 @@ async fn display_does_not_attribute_or_expire_an_old_writer_for_the_same_chat() 
     for _ in 0..2 {
         let seen = ledger.snapshot(&mut slots);
         assert_eq!((seen.storing, seen.in_flight, seen.queued), (1, 0, 1));
-        assert!(slots.is_empty());
+        assert!(slots.owners.is_empty());
+        let pool = slots.pool.unwrap();
+        assert_eq!(
+            (pool.slots, pool.occupied, pool.queued, pool.storing),
+            (2, 1, 1, 1)
+        );
+        assert_eq!((pool.shared_tokens, pool.reserved_tokens), (None, None));
     }
     assert_eq!(ledger.activity().in_flight, 1);
     drop(granted(&mut next));
@@ -1232,6 +1252,15 @@ async fn shared_admission_keeps_the_margin_and_the_exact_window_on_retry() {
         .unwrap();
     let mut surplus = Box::pin(ledger.acquire(request(1)));
     assert!(poll(&mut surplus).is_pending());
+    let mut slots = SlotSnapshot::default();
+    ledger.snapshot(&mut slots);
+    let pool = slots.pool.unwrap();
+    assert_eq!(
+        (pool.slots, pool.limit, pool.occupied, pool.queued),
+        (4, 4, 2, 1)
+    );
+    assert_eq!(pool.shared_tokens, Some(usable));
+    assert_eq!(pool.reserved_tokens, Some(usable));
     drop(held.prepare_fixed(130_048, 1024).unwrap());
     assert!(held.prepare_fixed(130_049, 1024).is_err());
     let position = held.position();

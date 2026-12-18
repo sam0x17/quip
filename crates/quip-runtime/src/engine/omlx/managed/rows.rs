@@ -99,10 +99,17 @@ impl StoreGate {
     pub(super) fn activity(
         &self,
         include_orphans: bool,
-        slots: Option<&mut Vec<(SessionId, usize)>>,
+        slots: Option<&mut crate::engine::pool::SlotSnapshot>,
     ) -> (u64, u64) {
         let activity = match slots {
-            Some(rows) => self.ledger.snapshot(rows),
+            Some(rows) => {
+                let activity = self.ledger.snapshot(rows);
+                // The worker may have exited before its routes are revoked.
+                if !self.admission.0.open.load(Ordering::Acquire) {
+                    rows.pool = None;
+                }
+                activity
+            }
             None => self.ledger.activity(),
         };
         let orphans = if include_orphans {

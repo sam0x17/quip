@@ -600,6 +600,7 @@ impl EngineRoutes {
             gpu_switch_error: None,
             gpu_budgets: Vec::new(),
             assignments: Vec::new(),
+            pool: None,
         })
     }
 

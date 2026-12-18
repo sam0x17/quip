@@ -7806,6 +7806,11 @@ mod tests {
         app.preview = Some(preview.clone());
         assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 1);
         assert_eq!(count(&mut app, &mut terminal, "$ make build"), 2);
+        // If dispatch waits for settings, the preview still names backend-1
+        // while the journal names call_build. Show the pending box once.
+        preview.phase = TurnPhase::WaitingForSettings;
+        app.preview = Some(preview.clone());
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
         // Once the generation ends, the committed message holds them: while
         // the call runs, and after it settles while the executor waits for
         // the model, counts tokens or compacts before the next generation
@@ -7829,10 +7834,15 @@ mod tests {
             assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
             assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
             assert_eq!(count(&mut app, &mut terminal, "$ make next"), 0);
-            // A running call the window lacks is drawn from the preview.
+            // Only an executing call missing from the window needs a
+            // fallback. Other phases can still carry its old arguments.
             preview.tools = vec![call("call_paged", "make paged")];
             app.preview = Some(preview.clone());
-            assert_eq!(count(&mut app, &mut terminal, "$ make paged"), 1);
+            assert_eq!(
+                count(&mut app, &mut terminal, "$ make paged"),
+                usize::from(phase == TurnPhase::ExecutingTool),
+                "{phase:?}"
+            );
         }
         // After the call settles, the executor loops back with the committed
         // message's text, thinking and settled call still in the preview

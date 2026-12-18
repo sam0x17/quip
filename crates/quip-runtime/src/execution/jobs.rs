@@ -19,7 +19,7 @@
 
 use super::*;
 use quip_agent::redact::SecretRedactor;
-use quip_store::{JobEnding, JobLimits, NewJob, Store};
+use quip_store::{JobAdmission, JobEnding, JobLimits, NewJob, Store};
 use quip_tools::{
     ArtifactSink, BackgroundJob, JOB_TAIL_BYTES, JobEnd, JobFuture, JobHost, Spool, SpooledJob,
     SpooledOutput,
@@ -116,6 +116,9 @@ pub(crate) struct JobMonitor {
     /// A job ended since the scheduler last asked, so work that waited for
     /// its directory may start.
     freed: AtomicBool,
+    /// A sibling chat can release a family slot without committing in
+    /// the waiting chat's journal stream.
+    slot_freed: tokio::sync::watch::Sender<()>,
 }
 
 impl JobMonitor {
@@ -136,6 +139,7 @@ impl JobMonitor {
             jobs: StdMutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             freed: AtomicBool::new(false),
+            slot_freed: tokio::sync::watch::channel(()).0,
         })
     }
 
@@ -351,8 +355,7 @@ impl JobMonitor {
         }
     }
 
-    // A job that is not adopted goes back to its call once, unboxed, as the
-    // `JobHost` contract has it.
+    // A declined handoff gives the caller its running process back unboxed.
     #[allow(clippy::result_large_err)]
     async fn adopt(
         self: &Arc<Self>,
@@ -375,13 +378,16 @@ impl JobMonitor {
         let command = secrets.redact(job.command()).into_owned();
         let started_at = now.saturating_sub(job.elapsed().as_millis() as u64);
         let limits = self.config.limits;
+        // Subscribe before the transaction so a vacancy between a full
+        // result and resuming the output pump cannot be missed.
+        let freed = self.slot_freed.subscribe();
         let recorded = self
             .journal
             .call(move |store| {
                 // The call's own tool row is the started one bound to this
                 // process.
                 let Some(tool_id) = started_call(store, run, &process)? else {
-                    return Ok(false);
+                    return Ok(JobAdmission::Refused);
                 };
                 let new = NewJob {
                     id,
@@ -393,7 +399,7 @@ impl JobMonitor {
                     started_at,
                     timeout_at,
                 };
-                store.record_job(&new, limits, now).or_else(|error| {
+                store.try_record_job(&new, limits, now).or_else(|error| {
                     // A commit can lose its acknowledgement. Keep ownership
                     // only if this exact handoff is already durable. Never
                     // replay the insert or treat a refused job as detached.
@@ -407,15 +413,17 @@ impl JobMonitor {
                         && saved.started_at == started_at
                         && saved.timeout_at == timeout_at
                     {
-                        Ok(true)
+                        Ok(JobAdmission::Recorded)
                     } else {
                         Err(error)
                     }
                 })
             })
             .await;
-        if !matches!(recorded, Ok(true)) {
-            return Err(job);
+        match recorded {
+            Ok(JobAdmission::Recorded) => {}
+            Ok(JobAdmission::Full) => return Err(job.wait_for_slot(freed)),
+            Ok(JobAdmission::Refused) | Err(_) => return Err(job),
         }
         job.keep_on_restart();
         // Spool its output, so that it outlives this daemon; failing that,
@@ -701,6 +709,7 @@ impl JobMonitor {
                 tracked.place = None;
             }
             self.freed.store(true, Ordering::SeqCst);
+            self.slot_freed.send_replace(());
             self.signal.notify_one();
         }
     }

@@ -382,14 +382,22 @@ impl FixedPool {
 
     pub(in crate::engine) fn activity(
         &self,
-        slots: Option<&mut Vec<(quip_types::SessionId, usize)>>,
+        slots: Option<&mut crate::engine::pool::SlotSnapshot>,
     ) -> (u64, u64) {
         let current = self.0.slots.current();
         let Some(worker) = current.as_ref() else {
             return (0, 0);
         };
         let a = match slots {
-            Some(rows) => worker.ledger.snapshot(rows),
+            Some(rows) => {
+                let activity = worker.ledger.snapshot(rows);
+                if self.0.slots.closed.load(Ordering::Acquire)
+                    || !self.0.accepting.load(Ordering::Acquire)
+                {
+                    rows.pool = None;
+                }
+                activity
+            }
             None => worker.ledger.activity(),
         };
         // An orphan is never reused. Once its drain lease ends a graceful

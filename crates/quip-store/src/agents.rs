@@ -245,7 +245,7 @@ mod obligations;
 pub(super) mod recovery;
 mod surfaces;
 pub use external::{external_mail_id, external_reply_node_id};
-pub use jobs::{JobEnding, JobLimits, NewJob};
+pub use jobs::{JobAdmission, JobEnding, JobLimits, NewJob};
 pub use obligations::FinalReply;
 pub use surfaces::{AgentListEntry, InboxQuery, MailView};
 pub(super) mod turns;

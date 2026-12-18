@@ -1263,7 +1263,13 @@ fn a_reload_reads_ui_again_but_keeps_the_layout_and_the_header() {
         });
         assert!(app.poll_reload(&tx));
     };
+    let lists_skill = |app: &mut App| {
+        text(app.loaded_resources(200))
+            .iter()
+            .any(|row| row.contains("Loaded 1 skill"))
+    };
     reload(&mut app, Some(UiPreferences::default()));
+    assert!(lists_skill(&mut app));
     assert_eq!(
         menu_rows(&mut app, "/skill:"),
         ["→ skill:fix-slop  [u] Use fix-slop"]
@@ -1294,13 +1300,16 @@ fn a_reload_reads_ui_again_but_keeps_the_layout_and_the_header() {
     assert_eq!(menu_rows(&mut app, "/").len(), 4);
     assert_eq!(app.fullscreen, fullscreen);
     assert_eq!(app.preferences.quiet_startup, quiet);
+    assert!(!lists_skill(&mut app));
 
     // Settings that cannot be read keep the table in use, and saved defaults
     // apply again.
     reload(&mut app, None);
     assert_eq!(app.preferences.ui, saved_ui);
+    assert!(!lists_skill(&mut app));
     assert!(menu_rows(&mut app, "/skill:").is_empty());
     reload(&mut app, Some(UiPreferences::default()));
+    assert!(lists_skill(&mut app));
     assert_eq!(app.preferences.ui, UiPreferences::default());
     assert_eq!(app.editor_columns(80).padding, 0);
     assert_eq!(app.input.menu.max_visible.rows(), 5);
@@ -1308,6 +1317,57 @@ fn a_reload_reads_ui_again_but_keeps_the_layout_and_the_header() {
         menu_rows(&mut app, "/skill:"),
         ["→ skill:fix-slop  [u] Use fix-slop"]
     );
+}
+
+#[test]
+fn only_a_successful_reload_quiets_the_expanded_listing_and_keeps_diagnostics() {
+    use quip_types::QuietStartup;
+
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let inventory = ResourceInventory {
+        instructions: vec!["/project/AGENTS.md".into()],
+        diagnostics: vec!["Context file is too large".into()],
+        ..Default::default()
+    };
+    app.resources = inventory.clone();
+    app.startup_expanded = true;
+    let ui = UiPreferences {
+        quiet_startup: QuietStartup::Header,
+        ..UiPreferences::default()
+    };
+    // A settings edit alone leaves the current listing on screen.
+    app.apply_ui(ui);
+    let listed = |app: &mut App| {
+        let rows = text(app.loaded_resources(100));
+        assert!(rows.iter().any(|row| row == "[Resource diagnostics]"));
+        rows.iter().any(|row| row == "[Context]")
+    };
+    assert!(listed(&mut app));
+
+    for success in [false, true] {
+        while rx.try_recv().is_ok() {}
+        let mut client = client_load(config.path(), None);
+        client.ui = Some(ui);
+        reload_with(&mut app, &tx, client);
+        assert!(!app.poll_reload(&tx));
+        assert!(listed(&mut app));
+        let result = if success {
+            reloaded(inventory.clone(), McpReload::Restarted)
+        } else {
+            Err("reload refused".into())
+        };
+        app.update(Update::Reloaded {
+            session_id: id,
+            result,
+        });
+        assert!(app.poll_reload(&tx));
+        assert!(app.startup_expanded);
+        assert_eq!(app.preferences.quiet_startup, QuietStartup::Off);
+        assert_eq!(listed(&mut app), !success);
+    }
 }
 
 #[test]

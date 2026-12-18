@@ -131,6 +131,10 @@ impl App {
         // which the chat's snapshot captured.
         let agent = crate::presentation::compat_agent_dir(|name| std::env::var_os(name));
         let trust = self.trust_listing();
+        let quiet_startup = self
+            .preferences
+            .reloaded_quiet_startup
+            .unwrap_or(self.preferences.quiet_startup);
         let listing = Listing {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
@@ -142,7 +146,7 @@ impl App {
                 .map(|session| Path::new(session.effective_cwd())),
             home: home.as_deref(),
             agent: agent.as_deref(),
-            quiet: self.preferences.quiet_startup != quip_types::QuietStartup::Off,
+            quiet: quiet_startup != quip_types::QuietStartup::Off,
             fullscreen: self.fullscreen,
             expand: self.keymap.text(crate::keymap::Action::AppToolsExpand),
         };
@@ -251,9 +255,8 @@ struct Listing<'a> {
     /// project directory, shows as that directory's label and the rest of
     /// the path, such as `compatible agent directory/AGENTS.md`.
     agent: Option<&'a Path>,
-    /// A quiet startup, `[ui].quiet_startup` `header` or `true`, which the
-    /// terminal read when it started: only the diagnostics show, as count
-    /// rows or, expanded, in full.
+    /// With `quiet_startup` set to `header` or `true` at startup or reload,
+    /// hide the loaded resources and keep diagnostics and trust notices.
     quiet: bool,
     /// Whether the listing is drawn in fullscreen. There the mouse is
     /// captured, so a click on a row expands or collapses the listing and

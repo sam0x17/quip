@@ -16,9 +16,11 @@ use ratatui::text::{Line, Span};
 pub(super) struct Preferences {
     /// The saved `[ui]` table, as this terminal last read it.
     pub(super) ui: UiPreferences,
-    /// Upstream reads `quietStartup` only when it starts, so the header keeps the
-    /// value read then.
+    /// The header keeps the value read when the terminal started.
     pub(super) quiet_startup: QuietStartup,
+    /// The listing follows the header until a successful `/reload` reads
+    /// this setting. Editing it in `/settings` alone leaves both in place.
+    pub(super) reloaded_quiet_startup: Option<QuietStartup>,
     /// Why the settings could not be read at startup. The status line shows
     /// it once a chat opens, since attaching replaces the status.
     pub(super) startup_error: Option<String>,
@@ -165,10 +167,10 @@ impl App {
     /// padding, the menu's rows, copy on select and the terminal overrides,
     /// rebuilds the slash menu with its skill switch and reads the
     /// double-Escape action and the tree filter when they are next used.
-    /// `tui_mode` and `quiet_startup` are stored, but only a terminal's start
-    /// reads them, so the layout and the header stay. Returns whether 24-bit
-    /// color changed: `/reload` installs the theme after this, which draws
-    /// the change, and [`App::apply_ui`] draws it at once.
+    /// The layout and the header stay in place. Only `/reload` also applies
+    /// `quiet_startup` to the resource listing. Returns whether 24-bit color
+    /// changed. `/reload` installs the theme next, while [`App::apply_ui`]
+    /// draws the change at once.
     pub(super) fn reload_ui(&mut self, ui: UiPreferences) -> bool {
         let terminal = ui.terminal;
         self.preferences.ui = UiPreferences {

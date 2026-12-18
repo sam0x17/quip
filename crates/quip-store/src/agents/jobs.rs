@@ -55,6 +55,14 @@ impl Default for JobLimits {
     }
 }
 
+/// Only a full job table can authorize another handoff attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobAdmission {
+    Recorded,
+    Full,
+    Refused,
+}
+
 /// The most of a command a job's notice quotes, in characters.
 const COMMAND_CHARS: usize = 120;
 /// The most running jobs one listing returns.
@@ -74,13 +82,24 @@ impl Store {
         limits: JobLimits,
         now: TimestampMs,
     ) -> Result<bool> {
+        Ok(self.try_record_job(job, limits, now)? == JobAdmission::Recorded)
+    }
+
+    /// As for [Self::record_job], distinguishing a capacity refusal before
+    /// any insert from a pause, archived chat or uncertain outcome.
+    pub fn try_record_job(
+        &mut self,
+        job: &NewJob,
+        limits: JobLimits,
+        now: TimestampMs,
+    ) -> Result<JobAdmission> {
         sql_integer(now)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let chat = session(&tx, job.session_id)?;
         if chat.archived {
-            return Ok(false);
+            return Ok(JobAdmission::Refused);
         }
         let running = tool(&tx, job.tool_id)?;
         if running.state != ToolState::Started
@@ -94,7 +113,7 @@ impl Store {
         // A pause may commit after the shell checked cancellation but before
         // this transaction. Once detached, the job would outlive that pause.
         if run(&tx, job.run_id)?.pause_requested {
-            return Ok(false);
+            return Ok(JobAdmission::Refused);
         }
         schema::activate_jobs(&tx, self.path.as_deref())?;
         let (in_session, in_root): (u32, u32) = tx.query_row(
@@ -104,7 +123,7 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if in_session >= u32::from(limits.per_session) || in_root >= u32::from(limits.per_root) {
-            return Ok(false);
+            return Ok(JobAdmission::Full);
         }
         tx.execute(
             "INSERT INTO tool_jobs(job_id, session_id, root_id, run_id, tool_id, command, pid,
@@ -126,7 +145,7 @@ impl Store {
             ],
         )?;
         crate::txn::commit(tx, "agent.record_job", self.path.as_deref())?;
-        Ok(true)
+        Ok(JobAdmission::Recorded)
     }
 
     pub fn get_job(&self, id: JobId) -> Result<Option<JobRecord>> {

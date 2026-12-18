@@ -21,7 +21,8 @@ use crate::{TerminalMode, TuiError, app::render::truncate, terminal::TerminalGua
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures_util::StreamExt;
 use quip_types::{
-    ChatActivity, EngineBackend, EngineStatus, EventSequence, GpuBudget, MAX_ACTIVITY_ROWS,
+    ChatActivity, EngineBackend, EnginePool, EngineStatus, EventSequence, GpuBudget,
+    MAX_ACTIVITY_ROWS,
 };
 use ratatui::{
     style::{Color, Stylize},
@@ -99,6 +100,42 @@ fn gauge(width: usize, value: u64, total: u64, worker: Option<u64>) -> Vec<Span<
         }),
         "░".repeat(width - used).dark_gray(),
     ]
+}
+
+/// The pool counts reservations across the worker, including slots that
+/// are draining or storing. Its queue covers only requests waiting for slots.
+fn pool_lines(pool: &EnginePool, width: usize) -> Vec<Line<'static>> {
+    // Keep a count with its label when the whole field fits on a fresh row.
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut field = |span: Span<'static>| {
+        if let Some(line) = lines.last_mut()
+            && line.width() + 2 + span.width() <= width
+        {
+            line.spans.extend(["  ".into(), span]);
+        } else if span.width() < width {
+            lines.push(Line::from(vec![" ".into(), span]));
+        } else {
+            lines.extend(crate::transcript::text_lines(&[span], width as u16));
+        }
+    };
+
+    let phases = match (pool.draining, pool.storing) {
+        (0, 0) => String::new(),
+        (d, 0) => format!(" ({d} draining)"),
+        (0, s) => format!(" ({s} storing)"),
+        (d, s) => format!(" ({d} draining, {s} storing)"),
+    };
+    field(format!("Slots {}/{}{phases}", pool.occupied, pool.slots).cyan());
+    if pool.limit < pool.slots {
+        field(format!("limit {}", pool.limit).yellow());
+    }
+    if pool.queued > 0 {
+        field(format!("slot queue {}", pool.queued).yellow());
+    }
+    if let (Some(reserved), Some(shared)) = (pool.reserved_tokens, pool.shared_tokens) {
+        field(format!("{reserved}/{shared} tokens reserved").cyan());
+    }
+    lines
 }
 
 fn budget_lines(
@@ -275,7 +312,12 @@ impl Snapshot {
         if let Some(reason) = self.engine.as_ref().and_then(|e| e.gpu_wait.as_deref()) {
             lines.push(Line::from(format!(" {}", clean(reason)).yellow()));
         }
-        lines.push(Line::default());
+        // Reuse the spacer so the pool normally costs no chat rows.
+        if let Some(pool) = self.engine.as_ref().and_then(|e| e.pool.as_deref()) {
+            lines.extend(pool_lines(pool, width));
+        } else {
+            lines.push(Line::default());
+        }
         if let Some(text) = &self.unified {
             lines.push(Line::from(format!(" {}", clean(text)).cyan()));
         } else if self.cards.is_empty() {
@@ -723,8 +765,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_split_worker_and_queued_child_share_no_fictitious_memory_totals() {
+    fn split_worker() -> Snapshot {
         let chat = activity("Build");
         let mut child = activity("Hinton");
         child.parent_id = Some(chat.id);
@@ -734,6 +775,7 @@ mod tests {
             backend: EngineBackend::LlamaCpp,
             process_id: Some(1),
             activity: None,
+            pool: None,
             affected_runs: vec![],
             gpu_wait: None,
             probe: None,
@@ -772,7 +814,7 @@ mod tests {
                 },
             ],
         };
-        let mut snapshot = Snapshot {
+        Snapshot {
             engine: Some(engine),
             cards: (0..2)
                 .map(|index| Card {
@@ -786,11 +828,82 @@ mod tests {
                     worker: true,
                 })
                 .collect(),
-            chats: Some(vec![chat.clone(), child.clone()]),
+            chats: Some(vec![chat, child]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn slot_pressure_and_shared_reservations_are_shown_once_above_both_cards() {
+        let mut view = View {
+            sample: Some(split_worker()),
             ..Default::default()
         };
-        assert_eq!(snapshot.placement(&chat), "GPU 0+1 · S2");
-        assert_eq!(snapshot.placement(&child), "Queued");
+        let before = screen(&mut view, 80, 24);
+        assert!(!before.contains("Slots") && !before.contains("tokens reserved"));
+        let engine = view.sample.as_mut().unwrap().engine.as_mut().unwrap();
+        // An engine waiter can still be outside the reservation queue.
+        engine.assignments.push(EngineAssignment {
+            run: RunId::new(),
+            admitted: false,
+            slot: None,
+        });
+        engine.pool = Some(Box::new(EnginePool {
+            slots: 4,
+            limit: 1,
+            occupied: 2,
+            draining: 1,
+            storing: 0,
+            queued: 1,
+            reserved_tokens: Some(393_216),
+            shared_tokens: Some(523_776),
+        }));
+
+        let slots = "Slots 2/4 (1 draining)  limit 1";
+        let tokens = "393216/523776 tokens reserved";
+        for width in [40, 80, 120] {
+            let text = screen(&mut view, width, 24);
+            assert!(text.contains("1 active  2 queued"), "{text}");
+            assert!(
+                text.contains(slots) && text.contains("slot queue 1"),
+                "{text}"
+            );
+            assert_eq!(text.matches(tokens).count(), 1, "{text}");
+            if width >= 80 {
+                assert!(text.contains(&format!("{slots}  slot queue 1  {tokens}")));
+                assert!(text.contains("↳ Hinton") && text.contains("GPU 0+1 · S2"));
+            }
+            if width == 80 {
+                let chats = |s: &str| s.lines().position(|row| row.contains("ACTIVE CHATS"));
+                assert_eq!(chats(&text), chats(&before));
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_slots_include_drains_and_stores_without_a_shared_token_count() {
+        let pool = EnginePool {
+            slots: 4,
+            limit: 4,
+            occupied: 3,
+            draining: 1,
+            storing: 1,
+            queued: 0,
+            reserved_tokens: None,
+            shared_tokens: None,
+        };
+        let rows = pool_lines(&pool, 80);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to_string(), " Slots 3/4 (1 draining, 1 storing)");
+        assert!(pool_lines(&pool, 16).iter().all(|row| row.width() <= 16));
+    }
+
+    #[test]
+    fn a_split_worker_and_queued_child_share_no_fictitious_memory_totals() {
+        let mut snapshot = split_worker();
+        let chats = snapshot.chats.as_ref().unwrap();
+        assert_eq!(snapshot.placement(&chats[0]), "GPU 0+1 · S2");
+        assert_eq!(snapshot.placement(&chats[1]), "Queued");
         for width in [40, 80, 120] {
             let lines = snapshot.lines(width, 153_000);
             let text = lines

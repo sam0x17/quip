@@ -1260,6 +1260,15 @@ async fn goal_job(steer: bool) {
 /// A chat at its job limit keeps a long call in the foreground.
 #[tokio::test]
 async fn job_limit_prevents_detach() {
+    limited_jobs(false).await;
+}
+
+#[tokio::test]
+async fn pending_steering_can_detach_the_same_command_when_a_job_finishes() {
+    limited_jobs(true).await;
+}
+
+async fn limited_jobs(free_slot_first: bool) {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let mut config = job_config(&fixture, &endpoint, (4, 4));
@@ -1279,20 +1288,50 @@ async fn job_limit_prevents_detach() {
 
     // The second long call stays in the foreground despite the news.
     reply(&mut call, &bash("second", &second.build(0))).await;
-    let (_, held) = running_bash(&mut client, root.id).await;
-    user_mail(
-        &mut client,
-        (child.id, root.id),
-        MailKind::Update,
-        MORE_NEWS,
-    )
-    .await;
+    let (run, held) = running_bash(&mut client, root.id).await;
+    if free_slot_first {
+        queue_message(
+            &mut client,
+            &run,
+            None,
+            QueuedInputKind::Steering,
+            MORE_NEWS,
+        )
+        .await;
+    } else {
+        user_mail(
+            &mut client,
+            (child.id, root.id),
+            MailKind::Update,
+            MORE_NEWS,
+        )
+        .await;
+    }
     sleep(Duration::from_millis(600)).await;
     assert_eq!(tool_now(&mut client, &held).await.state, ToolState::Started);
     assert_eq!(
         jobs(&mut client, Some(root.id)).await,
         std::slice::from_ref(&job)
     );
+    if free_slot_first {
+        first.open().await;
+        let (call, body) = requests.root().await;
+        assert_eq!(text(&body).matches(MORE_NEWS).count(), 1);
+        let (event, _) = job_notice(&mut client, root.id, &body).await;
+        assert!(matches!(event, MailEvent::JobExited { job: id, .. } if id == job.id));
+        let next = detached(&mut client, &held).await;
+        assert_eq!(held.process.as_ref(), Some(&next.process));
+        close(&mut client, root.id, call, "The second build is running.").await;
+
+        second.open().await;
+        let (call, body) = requests.root().await;
+        let (event, _) = job_notice(&mut client, root.id, &body).await;
+        assert!(matches!(event, MailEvent::JobExited { job: id, .. } if id == next.id));
+        close(&mut client, root.id, call, "Both built.").await;
+        assert_no_unknown_effects(&mut client, &[root.id, child.id]).await;
+        daemon.stop().await;
+        return;
+    }
     second.open().await;
     let (call, body) = requests.root().await;
     assert_model_mail(&body, MORE_NEWS, AgentMailOrigin::User);

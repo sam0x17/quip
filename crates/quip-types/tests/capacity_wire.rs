@@ -421,6 +421,7 @@ fn engine_status_carries_a_running_probe_and_reads_older_daemons() {
         gpu_switch_error: None,
         gpu_budgets: Vec::new(),
         assignments: Vec::new(),
+        pool: None,
         gpu_wait: None,
         probe: Some(Box::new(CapacityRun {
             run_id: "run-1".into(),

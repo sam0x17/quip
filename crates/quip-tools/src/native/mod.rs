@@ -93,8 +93,8 @@ pub trait JobHost: Send + Sync {
     fn wanted(&self) -> JobFuture<'_, ()>;
 
     /// Takes the running command and returns the job's ID, or gives the
-    /// command back when it may not detach, as over a job limit. A command
-    /// given back keeps running in the foreground and does not detach again.
+    /// command back when it may not detach. Only a definite capacity
+    /// refusal marked with [BackgroundJob::wait_for_slot] may be retried.
     fn adopt(&self, job: BackgroundJob) -> JobFuture<'_, Result<String, BackgroundJob>>;
 }
 

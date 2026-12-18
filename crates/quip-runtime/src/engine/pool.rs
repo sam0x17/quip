@@ -42,7 +42,7 @@ pub enum Layout {
     Fixed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct MacCopy {
     pub sequences: usize,
     pub weights: u64,
@@ -72,7 +72,7 @@ impl MacCopy {
             .saturating_mul(rows as u128)
     }
 
-    fn store_time(&self, tokens: u64) -> Duration {
+    pub(crate) fn store_time(&self, tokens: u64) -> Duration {
         self.store_fixed.saturating_add(
             self.store_per_token
                 .saturating_mul(u32::try_from(tokens).unwrap_or(u32::MAX)),
@@ -108,6 +108,14 @@ pub struct Activity {
     pub storing: usize,
     pub draining: usize,
     pub orphaned: usize,
+}
+
+/// Read slot owners and pool usage under the same ledger lock. Monitoring
+/// must never expire a reservation or promote a waiting request.
+#[derive(Default)]
+pub(in crate::engine) struct SlotSnapshot {
+    pub owners: Vec<(SessionId, usize)>,
+    pub pool: Option<quip_types::EnginePool>,
 }
 
 impl Activity {
@@ -340,6 +348,16 @@ impl State {
         self.wake_group();
         for (_, waiter) in std::mem::take(&mut self.waiting) {
             let _ = waiter.ready.send(Err(Refusal::Draining));
+        }
+    }
+
+    fn shared_tokens(&self) -> Option<u64> {
+        match &self.plan {
+            Plan::Llama {
+                layout: Layout::Unified { .. },
+                ..
+            } if self.accepting => self.plan.window(0),
+            _ => None,
         }
     }
 
@@ -697,14 +715,7 @@ impl Ledger {
     /// A split cache stores the same tokens on each participating GPU.
     /// Only the smallest usable budget counts, and fixed slots cannot pool it.
     pub(in crate::engine) fn shared_tokens(&self) -> Option<u64> {
-        let state = self.lock();
-        match &state.plan {
-            Plan::Llama {
-                layout: Layout::Unified { .. },
-                ..
-            } if state.accepting => state.plan.window(0),
-            _ => None,
-        }
+        self.lock().shared_tokens()
     }
 
     pub fn activity(&self) -> Activity {
@@ -715,8 +726,28 @@ impl Ledger {
 
     /// Sample slots and counters under one lock. Unlike scheduler activity
     /// checks a display refresh never expires a row or grants a waiter.
-    pub(in crate::engine) fn snapshot(&self, slots: &mut Vec<(SessionId, usize)>) -> Activity {
-        Self::summarize(&self.lock(), Some(slots))
+    pub(in crate::engine) fn snapshot(&self, snapshot: &mut SlotSnapshot) -> Activity {
+        let state = self.lock();
+        let activity = Self::summarize(&state, Some(&mut snapshot.owners));
+        let slots = state.copies.iter().map(|copy| copy.slots.len()).sum();
+        let shared_tokens = state.shared_tokens();
+        snapshot.pool = state.accepting.then(|| quip_types::EnginePool {
+            slots,
+            limit: state.row_cap.unwrap_or(slots).min(slots),
+            occupied: state.rows.len(),
+            queued: activity.queued,
+            storing: activity.storing,
+            draining: activity.draining + activity.orphaned,
+            shared_tokens,
+            reserved_tokens: shared_tokens.map(|_| {
+                state
+                    .rows
+                    .values()
+                    .map(|row| row.order.request.tokens)
+                    .sum()
+            }),
+        });
+        activity
     }
 
     fn summarize(state: &State, mut slots: Option<&mut Vec<(SessionId, usize)>>) -> Activity {

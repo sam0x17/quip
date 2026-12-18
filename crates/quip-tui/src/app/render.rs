@@ -1482,19 +1482,14 @@ impl App {
         let mut lines = Vec::new();
         let mut calls = Vec::new();
         let mut sources = Vec::new();
-        // Every generation starts by clearing the preview, and only a
-        // generating stream holds text no window row shows yet. In any other
-        // phase the text, thinking and calls are left over from a generation
-        // that has ended: the committed message, or a partial the next
-        // attempt replaces. That holds for `ExecutingTool`, and equally for
-        // `WaitingForModel`, `CountingTokens` and `Compacting` after a call
-        // settles. The executor keeps only the latest call in the preview,
-        // under its durable ID (P4).
+        // Only execution replaces streamed tool IDs with the durable ID of
+        // the current call. A settings hold can keep the old ID before
+        // dispatch, and compaction can keep a discarded or settled call.
+        // Neither should add a live row alongside the journal.
         if preview.phase != TurnPhase::Generating {
-            if let Some(tool) = preview
-                .tools
-                .first()
-                .filter(|tool| !self.transcript.shows_call(&tool.call_id))
+            if preview.phase == TurnPhase::ExecutingTool
+                && let Some(tool) = preview.tools.first()
+                && !self.transcript.shows_call(&tool.call_id)
             {
                 let spaced = !self.transcript.ends_with_row();
                 let (rows, row_sources, _) = self.transcript.tool_preview_rows(

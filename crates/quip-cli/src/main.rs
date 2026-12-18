@@ -1129,6 +1129,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                         "next_gpus",
                         "gpu_switch_error",
                         "gpu_budgets",
+                        "pool",
                     ] {
                         if let Some(value) = fields.get_mut(key) {
                             data.insert(key.into(), value.take());

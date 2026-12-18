@@ -432,6 +432,7 @@ impl App {
             // `[ui.terminal]`, so the theme below draws with its 24-bit
             // color.
             if let Some(ui) = client.ui {
+                self.preferences.reloaded_quiet_startup = Some(ui.quiet_startup);
                 self.reload_ui(ui);
             }
             // The theme files and the saved setting read again, with

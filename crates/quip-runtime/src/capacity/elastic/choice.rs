@@ -43,6 +43,9 @@ impl FullContextCheck {
 #[derive(Clone, Debug)]
 pub struct Measurements {
     pub basis: Basis,
+    /// The allocation digest from the measured run. For variable Mac
+    /// rows this requires recall at the long window, a mixed batch and
+    /// complete memory readings through the burst and sequential checks.
     pub validated_plan: Option<String>,
     pub validated_window: u64,
     /// A load or a short recall probe alone cannot authorize 1M.
@@ -109,11 +112,26 @@ impl Candidate {
         let four = aggregate(n.min(4));
         let validation_digest = plan.allocation_digest(profile, memory, Some(&evaluation));
         let same_profile = data.validated_plan.as_deref() == Some(validation_digest.as_str());
-        // A split needs an actual check on these devices. Derived
-        // single-card or other-layout costs are useful for forecasts.
-        let verified = data.basis == Basis::Measured
-            || (data.basis == Basis::Derived
-                && matches!(memory, MemoryBudget::Mac(_) | MemoryBudget::Gpu(_)));
+        // A staged Mac row cap also changes the number of finished
+        // caches oMLX can retain. A single-request measurement cannot
+        // establish the writer delay or the overlap at that cap.
+        let verified = match &evaluation.admission {
+            pool::Plan::Mac { copies, .. } if plan.stages_rows() => {
+                data.basis == Basis::Measured
+                    && plan.copies.iter().zip(copies).all(|(spec, copy)| {
+                        let staged = spec.staged_sequences;
+                        staged == 1
+                            || (rows_check::bounded_store(copy)
+                                && aggregate(staged).is_some()
+                                && aggregate(staged / 2).is_some())
+                    })
+            }
+            _ => {
+                data.basis == Basis::Measured
+                    || (data.basis == Basis::Derived
+                        && matches!(memory, MemoryBudget::Mac(_) | MemoryBudget::Gpu(_)))
+            }
+        };
         let validation = same_profile
             && verified
             && data.validated_window >= evaluation.largest_routable

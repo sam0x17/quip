@@ -20,6 +20,9 @@ use std::{io, path::Path, time::Duration};
 
 pub(crate) const STEPS: u32 = 5;
 const MAX_BYTES: usize = 16 * 1024;
+const MAX_HOLD: Duration = Duration::from_secs(120);
+const STORE_FIXED: Duration = Duration::from_secs(2);
+const MIN_NS_PER_TOKEN: u64 = 1_000_000_000u64.div_ceil(32_768);
 const INVALID: &str = "the Mac rows check is incomplete or invalid";
 const MISSING: &str = "the Mac rows check needs an explicit full probe";
 const STALE: &str = "the Mac rows check does not match this receipt and plan";
@@ -269,13 +272,20 @@ impl Record {
                 return Err(INVALID);
             }
         }
-        if check.store_ns_per_token != check.store_bound()
-            || check.hold() > Duration::from_secs(120)
-        {
+        if check.store_ns_per_token != check.store_bound() || check.hold() > MAX_HOLD {
             return Err(INVALID);
         }
         Ok(())
     }
+}
+
+/// A variable window uses the ledger's own writer delay. Check the floor
+/// for short requests and the upper bound at the longest routable window.
+/// Fixed rows keep their separate writer and recorded hold.
+pub(super) fn bounded_store(copy: &MacCopy) -> bool {
+    copy.store_fixed >= STORE_FIXED
+        && copy.store_per_token >= Duration::from_nanos(MIN_NS_PER_TOKEN)
+        && copy.store_time(copy.window) <= MAX_HOLD
 }
 
 impl Check {
@@ -286,13 +296,11 @@ impl Check {
             .after_burst
             .first_token_ms
             .saturating_sub(self.sequential.first_token_ms);
-        1_000_000_000u64
-            .div_ceil(32_768)
-            .max(delay.saturating_mul(1_000_000).div_ceil(self.rows.window))
+        MIN_NS_PER_TOKEN.max(delay.saturating_mul(1_000_000).div_ceil(self.rows.window))
     }
 
     fn hold(&self) -> Duration {
-        Duration::from_secs(2).saturating_add(Duration::from_nanos(
+        STORE_FIXED.saturating_add(Duration::from_nanos(
             self.store_ns_per_token.saturating_mul(self.rows.window),
         ))
     }
@@ -825,6 +833,21 @@ mod tests {
             }
             assert!(check.save(root.path(), &base()).is_err());
             assert!(!root.path().join("capacity").exists());
+        }
+    }
+
+    #[test]
+    fn a_consistent_fixed_row_rate_must_still_keep_the_hold_under_the_limit() {
+        for (delay, accepted) in [(117_999, true), (118_001, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let mut check = check();
+            check.after_burst.first_token_ms = check.sequential.first_token_ms + delay;
+            check.store_ns_per_token = check.store_bound();
+            let base = base();
+            assert_eq!(check.save(root.path(), &base).is_ok(), accepted);
+            let lookup = ReceiptLookup::Matched(base);
+            let resolved = check.rows.resolve(root.path(), &lookup, false);
+            assert_eq!(resolved.is_ok(), accepted);
         }
     }
 

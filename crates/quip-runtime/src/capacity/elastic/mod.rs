@@ -205,11 +205,15 @@ impl CapacityPlan {
         ])
     }
 
-    /// Bind a check to the device actually used. Two automatic selections
-    /// on one host can resolve to different cards without changing a pin.
+    /// Bind a check to the allocation actually used. A Mac with several
+    /// staged rows must also retain the checked budget and store timings.
     pub fn validation_digest(&self, profile: &CapacityProfile, memory: &MemoryBudget) -> String {
         let evaluation = evaluate(self, memory).ok();
         self.allocation_digest(profile, memory, evaluation.as_ref())
+    }
+
+    fn stages_rows(&self) -> bool {
+        self.copies.iter().any(|copy| copy.staged_sequences > 1)
     }
 
     fn allocation_digest(
@@ -222,6 +226,27 @@ impl CapacityPlan {
         // pool actually staged. Ignore free-space fluctuation only while
         // each worker still fits exactly the same allocation.
         let groups: Vec<&[GpuMemory]> = match memory {
+            MemoryBudget::Mac(mac) if self.stages_rows() => {
+                // Bind all costs and the actual limits after the margin.
+                // Fixed-row receipts use the separate load digest.
+                let allocation = evaluation.map(|value| {
+                    let pool::Plan::Mac { bytes, .. } = &value.admission else {
+                        unreachable!()
+                    };
+                    (
+                        *bytes,
+                        value.largest_routable,
+                        value.window_each,
+                        value.child_window,
+                    )
+                });
+                return digest(&[
+                    "mac-rows-validation-v1",
+                    &self.digest(profile),
+                    &serde_json::to_string(&(mac.budget, &mac.copies, allocation))
+                        .expect("Mac allocations serialize"),
+                ]);
+            }
             MemoryBudget::Mac(_) => return self.digest(profile),
             MemoryBudget::Gpu(device) => vec![std::slice::from_ref(device)],
             MemoryBudget::Split(devices) => vec![devices],

@@ -235,7 +235,7 @@ impl Group {
 
     pub(in crate::engine) fn activity(
         &self,
-        mut slots: Option<&mut Vec<(SessionId, usize)>>,
+        mut slots: Option<&mut crate::engine::pool::SlotSnapshot>,
     ) -> (u64, u64) {
         let mut active = 0;
         let mut serving = 0;
@@ -247,13 +247,14 @@ impl Group {
             .enumerate()
         {
             let Some(endpoint) = item else { continue };
-            let start = slots.as_ref().map_or(0, |rows| rows.len());
+            let start = slots.as_ref().map_or(0, |rows| rows.owners.len());
             let counts = endpoint.pool.activity(slots.as_deref_mut());
             active += counts.0;
             serving += counts.1;
             if let Some(rows) = slots.as_deref_mut() {
                 // Each independent worker owns one local slot numbered zero.
-                for (_, slot) in &mut rows[start..] {
+                rows.pool = None;
+                for (_, slot) in &mut rows.owners[start..] {
                     *slot = index;
                 }
             }

@@ -558,6 +558,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosted_wait_choices_distinguish_a_timer_from_a_dependency_with_a_timeout() {
+        let tool = ModelTool::Wait;
+        let sent = quip_models::wire::tools::api_tool(&tool.definition());
+        assert!(sent.parameters.get("oneOf").is_none());
+        assert_eq!(sent.parameters["required"], json!(["kind"]));
+        assert!(
+            sent.description.contains(
+                "(kind=child, agent_id) or (kind=answer, correlation_id) or (kind=timer, timeout_seconds)"
+            ),
+            "{}",
+            sent.description
+        );
+        for args in [
+            json!({"kind":"child","agent_id":AgentId::new(),"timeout_seconds":10}),
+            json!({"kind":"answer","correlation_id":MailId::new(),"timeout_seconds":10}),
+        ] {
+            let CoordinatedCall::Wait(wait) = tool.parse(args).unwrap() else {
+                panic!("expected a wait");
+            };
+            assert_eq!(wait.timeout_seconds(), Some(10));
+        }
+    }
+
+    #[test]
     fn timer_wait_requires_a_duration_and_no_target() {
         let tool = ModelTool::Wait;
         let schema = tool.definition().parameters;

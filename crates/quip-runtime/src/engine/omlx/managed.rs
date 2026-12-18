@@ -1372,7 +1372,8 @@ impl ManagedInference {
             return None;
         }
         // Request a snapshot, so observation cannot grant work or expire a row.
-        let (running, waiting) = self.count_activity(false, Some(&mut Vec::new()), Some(model));
+        let (running, waiting) =
+            self.count_activity(false, Some(&mut Default::default()), Some(model));
         let chats_at_once = self.checked_sequences(model).unwrap_or(count as u32);
         Some(ChildLoad {
             pool_tokens: self.fixed_pool(model).and_then(FixedPool::shared_tokens),
@@ -1382,7 +1383,10 @@ impl ManagedInference {
         })
     }
 
-    pub(crate) fn snapshot(&self, slots: &mut Vec<(SessionId, usize)>) -> (u64, u64) {
+    pub(in crate::engine) fn snapshot(
+        &self,
+        slots: &mut crate::engine::pool::SlotSnapshot,
+    ) -> (u64, u64) {
         self.count_activity(false, Some(slots), None)
     }
 
@@ -1399,7 +1403,7 @@ impl ManagedInference {
     fn count_activity(
         &self,
         include_orphans: bool,
-        mut slots: Option<&mut Vec<(SessionId, usize)>>,
+        mut slots: Option<&mut crate::engine::pool::SlotSnapshot>,
         model: Option<&str>,
     ) -> (u64, u64) {
         #[cfg(test)]
@@ -1606,6 +1610,33 @@ mod tests {
             let (admission, provider) = row_fixture();
             Self::new(admission, provider, None, Some((rows, Duration::ZERO, 1))).unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn closing_mac_admission_hides_the_pool_before_routes_are_revoked() {
+        let (admission, provider) = row_fixture();
+        let rows = Rows::new(2, 65_536).unwrap();
+        let routes = ManagedInference::new(
+            admission.clone(),
+            provider,
+            None,
+            Some((rows, Duration::ZERO, 1)),
+        )
+        .unwrap();
+        let route = routes
+            .route_model(SessionId::new(), "qwen4-abliterated")
+            .unwrap();
+        let _engine = route.gate.acquire().unwrap();
+        let _slot = route.permit.clone().try_acquire_owned().unwrap();
+        route.gate.check_dispatch().await.unwrap();
+
+        let mut live = Default::default();
+        assert_eq!(routes.snapshot(&mut live), (1, 0));
+        assert_eq!(live.pool.unwrap().occupied, 1);
+        admission.0.open.store(false, Ordering::Release);
+        let mut stopped = Default::default();
+        assert_eq!(routes.snapshot(&mut stopped), (1, 0));
+        assert!(stopped.pool.is_none());
     }
 
     #[tokio::test]

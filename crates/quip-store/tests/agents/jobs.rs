@@ -198,11 +198,19 @@ fn jobs_detach_under_limits_and_their_end_wakes_the_chat_once() {
     // foreground, as is one over its root's limit.
     let over = job(&fixture, lease, second);
     assert!(!fixture.store.record_job(&over, limits, 5).unwrap());
+    assert_eq!(
+        fixture.store.try_record_job(&over, limits, 5).unwrap(),
+        quip_store::JobAdmission::Full
+    );
     let root_limit = JobLimits {
         per_session: 4,
         per_root: 1,
     };
     assert!(!fixture.store.record_job(&over, root_limit, 5).unwrap());
+    assert_eq!(
+        fixture.store.try_record_job(&over, root_limit, 5).unwrap(),
+        quip_store::JobAdmission::Full
+    );
     // Only a started call of the job's run detaches.
     let mut stray = job(&fixture, lease, first);
     stray.run_id = RunId::new();

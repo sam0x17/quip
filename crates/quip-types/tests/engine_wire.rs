@@ -55,11 +55,23 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
         gpu_switch_error: None,
         gpu_budgets: Vec::new(),
         assignments: Vec::new(),
+        pool: Some(Box::new(quip_types::EnginePool {
+            slots: 4,
+            limit: 3,
+            occupied: 3,
+            queued: 2,
+            storing: 0,
+            draining: 1,
+            shared_tokens: Some(524_288),
+            reserved_tokens: Some(393_216),
+        })),
         gpu_wait: Some(message.into()),
         probe: None,
     };
     let value = serde_json::to_value(&waiting).unwrap();
     assert_eq!(value["gpu_wait"], json!(message));
+    assert_eq!(value["pool"]["reserved_tokens"], json!(393_216));
+    assert_eq!(value["pool"]["draining"], json!(1));
     assert_eq!(
         serde_json::from_value::<EngineStatus>(value).unwrap(),
         waiting
@@ -69,10 +81,12 @@ fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
     // know.
     let idle = EngineStatus {
         gpu_wait: None,
+        pool: None,
         ..waiting
     };
     let value = serde_json::to_value(&idle).unwrap();
     assert!(value.get("gpu_wait").is_none(), "{value}");
+    assert!(value.get("pool").is_none(), "{value}");
 
     // A daemon from before this field reports no wait.
     let older: EngineStatus = serde_json::from_value(json!({
