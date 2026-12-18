@@ -243,6 +243,9 @@ pub struct ServeOptions {
     pub managed_llama: Option<ManagedLlamaPlan>,
     pub service_id: Option<String>,
     pub on_ready: Option<ReadyCallback>,
+    /// Read-only inventory for /model. Omit to let local clients use
+    /// their own reader. A reader returning None means no catalog here.
+    pub model_catalog: Option<crate::models::CatalogReader>,
     /// The saved settings the daemon started from. With a baseline, turns read
     /// the custom prompt and skill settings from the saved file when they
     /// start, and inspections report both applied revisions.
@@ -557,12 +560,13 @@ async fn serve_inner(
         let stats_admission = Arc::new(tokio::sync::Semaphore::new(2));
         let staging = crate::transfer::prepare_staging(&paths.state)?;
         #[cfg(test)]
-        let model_environment = options
+        let mut model_environment = options
             .models
             .take()
             .unwrap_or_else(ModelEnvironment::system);
         #[cfg(not(test))]
-        let model_environment = ModelEnvironment::system();
+        let mut model_environment = ModelEnvironment::system();
+        model_environment.catalog = options.model_catalog;
         let models = ModelService::start(&paths, model_environment).await;
         // Models installed while the engine runs join it (design section 7.3).
         let mut inventory = InventoryWatch::new(models.installs(), engine_routes.clone());

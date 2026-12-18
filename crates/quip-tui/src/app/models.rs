@@ -56,6 +56,7 @@ use tests::role;
 
 pub(super) mod allocation;
 pub(super) mod install;
+mod inventory;
 mod removal;
 
 const VISIBLE_ITEMS: usize = 10;
@@ -101,6 +102,8 @@ struct CatalogRead {
     /// which is not asked again.
     latest: Option<Option<ModelCatalog>>,
     reading: Option<oneshot::Receiver<Option<ModelCatalog>>>,
+    /// A job finished after the outstanding snapshot began.
+    refresh: bool,
     /// When the running read started.
     started: Option<Instant>,
 }
@@ -703,21 +706,26 @@ impl App {
         if matches!(self.models.catalog.latest, Some(None)) {
             return false;
         }
-        let (Some(paths), Some(source)) = (self.paths.clone(), self.settings_source.clone()) else {
+        let Some(paths) = self.paths.clone() else {
             return false;
         };
-        let (sender, receiver) = oneshot::channel();
-        let spawned = std::thread::Builder::new()
-            .name("quip-model-catalog".into())
-            .spawn(move || {
-                let _ = sender.send(source.model_catalog(&paths));
-            });
-        if spawned.is_err() {
+        if paths.is_remote() && self.connection.is_some() {
             return false;
         }
+        let Some(receiver) = inventory::start(paths, self.settings_source.clone()) else {
+            return false;
+        };
         self.models.catalog.reading = Some(receiver);
         self.models.catalog.started = Some(Instant::now());
         true
+    }
+
+    fn refresh_model_catalog(&mut self) {
+        if self.models.catalog.reading.is_some() {
+            self.models.catalog.refresh = true;
+        } else {
+            self.read_model_catalog();
+        }
     }
 
     /// Stand in for the host's answer, as tests and goldens without a
@@ -776,19 +784,23 @@ impl App {
                     _ => false,
                 };
             }
-            // The read panicked: keep what the panel shows.
-            Err(TryRecvError::Closed) => self.models.catalog.latest.clone(),
+            // A failed read is retryable. Do not cache it as an unsupported platform.
+            Err(TryRecvError::Closed) => None,
         };
         self.models.catalog.reading = None;
         self.models.catalog.started = None;
-        if catalog.is_some() {
-            self.models.catalog.latest = catalog;
+        if std::mem::take(&mut self.models.catalog.refresh) && self.read_model_catalog() {
+            return true;
         }
+        self.models.catalog.latest = catalog;
         let latest = self.models.catalog.latest.clone().flatten();
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state)
             && matches!(modal.mode, Mode::Panel(_))
         {
             modal.set_catalog(state, latest);
+            if self.models.catalog.latest.is_none() {
+                modal.checking = Checking::Slow;
+            }
         }
         // `/model install ID` waited for this read.
         self.open_pending_install();
@@ -802,6 +814,10 @@ impl App {
     fn catalog_notice(&mut self, row: CatalogRow, state: Option<String>) {
         self.models.modal = None;
         self.status.clear();
+        if self.remote_model_host() {
+            self.notice(safe_text(&row.remote_detail()));
+            return;
+        }
         if let Some(command) = row.command() {
             self.models
                 .installs
@@ -813,6 +829,12 @@ impl App {
             notice.push_str(&state);
         }
         self.notice(safe_text(&notice));
+    }
+
+    fn remote_model_host(&self) -> bool {
+        self.paths
+            .as_ref()
+            .is_some_and(quip_runtime::RuntimePaths::is_remote)
     }
 
     fn open_model_modal(&mut self, mode: Mode, query: &str) {
@@ -840,7 +862,7 @@ impl App {
             navigated: false,
             catalog: None,
             checking: Checking::Done,
-            installs: self.models.installs.panel_view(),
+            installs: self.models.installs.panel_view(self.remote_model_host()),
             probe_model: self.probe.model().map(str::to_owned),
             pending_default: None,
         };
@@ -1755,7 +1777,8 @@ impl Modal {
     /// or absent because the search has no matches.
     fn default_target<'a>(&self, state: &'a ChatModelState) -> Option<&'a ChatModel> {
         let target = self.panel_target(state)?;
-        if target.external.is_some()
+        if self.installs.remote
+            || target.external.is_some()
             || target.provider == INFERENCE_SERVER
             || self.highlighted_id(state).as_deref() != Some(&target.id)
         {
@@ -1785,7 +1808,8 @@ impl Modal {
 
     /// The daemon can still measure the previous default after a hot save.
     fn probe_targets(&self, model: Option<&ChatModel>) -> bool {
-        self.is_saved_default(model)
+        !self.installs.remote
+            && self.is_saved_default(model)
             && self.probe_model.as_deref() == model.map(|model| model.id.as_str())
     }
 
@@ -1994,7 +2018,13 @@ impl Modal {
             return match items.get(selected).and_then(Item::change) {
                 Some(
                     change @ (ChatModelChange::Thinking(_) | ChatModelChange::Effort(Some(_))),
-                ) => Effect::OpenDefault(change.clone()),
+                ) => {
+                    if self.installs.remote {
+                        Effect::Change(change.clone())
+                    } else {
+                        Effect::OpenDefault(change.clone())
+                    }
+                }
                 _ => Effect::Stay,
             };
         }
@@ -2195,7 +2225,10 @@ impl Modal {
                     return Effect::Probe(model.id);
                 }
             }
-            _ if action == Some(TuiSelectConfirm) && catalog.is_some() => {
+            _ if catalog.is_some()
+                && (action == Some(TuiSelectConfirm)
+                    || self.installs.remote && action == Some(AppModelsSave)) =>
+            {
                 return catalog.map_or(Effect::Stay, |row| Effect::Catalog(Box::new(row)));
             }
             _ if matches!(action, Some(TuiSelectConfirm | AppModelsSave)) && catalog.is_none() => {
@@ -2300,6 +2333,9 @@ impl Modal {
                         };
                         Line::styled(
                         match panel.focus {
+                            Focus::List if self.installs.remote && catalog.is_some() => {
+                                hint("", "host instructions")
+                            }
                             Focus::List
                                 if catalog.as_ref().is_some_and(|row| row.job.is_some()) =>
                             {
@@ -2325,6 +2361,9 @@ impl Modal {
                             Focus::List if catalog.is_some() => hint("", "copy command"),
                             Focus::List => self.apply_hint(state, keymap),
                             Focus::Context if local_context && options.probing => hint("probing…", "apply"),
+                            Focus::Context if local_context && self.installs.remote => {
+                                hint("←/→ ceiling · Home automatic", "apply")
+                            }
                             Focus::Context
                                 if local_context
                                     && keymap.matches(AppModelsSave, &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)) =>
@@ -2361,12 +2400,16 @@ impl Modal {
                     keymap.display(AppThinkingCycle)
                 ),
                 Line::styled(
-                    format!(
-                        "  {} to select · {} to set as default in /settings · {} to cancel",
-                        keymap.display(TuiSelectConfirm),
-                        keymap.display(AppThinkingSave),
-                        keymap.display(TuiSelectCancel)
-                    ),
+                    if self.installs.remote {
+                        super::dialog::compact_selector_hint(keymap, "", "select")
+                    } else {
+                        format!(
+                            "  {} to select · {} to set as default in /settings · {} to cancel",
+                            keymap.display(TuiSelectConfirm),
+                            keymap.display(AppThinkingSave),
+                            keymap.display(TuiSelectCancel)
+                        )
+                    },
                     role("dim"),
                 ),
             ),
@@ -2677,7 +2720,9 @@ impl Modal {
         rows.push(Line::raw(""));
         let detail = match panel.focus {
             Focus::List if catalog.is_some() => catalog.as_ref().map(|row| {
-                if row.job.is_some() || row.installable() {
+                if self.installs.remote {
+                    row.remote_detail()
+                } else if row.job.is_some() || row.installable() {
                     row.install_detail(keymap.display(TuiSelectConfirm))
                 } else {
                     row.detail()
@@ -2757,10 +2802,11 @@ impl Modal {
                 }
                 notes.push(note);
                 if let Some(memory) = memory {
-                    notes.push(format!(
-                        "Model memory: {}. Change it in /settings.",
-                        memory.label()
-                    ));
+                    let mut note = format!("Model memory: {}.", memory.label());
+                    if !self.installs.remote {
+                        note.push_str(" Change it in /settings.");
+                    }
+                    notes.push(note);
                 }
             }
             None => {}

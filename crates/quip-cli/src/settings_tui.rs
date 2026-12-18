@@ -57,6 +57,10 @@ impl Source for SettingsSource {
         Some(self)
     }
 
+    fn catalog_commands(&self) -> Option<fn(&RuntimePaths, &mut quip_tui::settings::ModelCatalog)> {
+        Some(crate::model_cli::catalog_commands)
+    }
+
     fn model_catalog(&self, paths: &RuntimePaths) -> Option<quip_tui::settings::ModelCatalog> {
         crate::model_cli::inventory(&paths.config, &crate::model_cli::Host::current()).catalog()
     }

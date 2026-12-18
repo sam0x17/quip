@@ -63,7 +63,14 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
+
+/// Read the curated inventory under the daemon's config directory. The
+/// reader runs on a dedicated thread and must not change the installation.
+pub type CatalogReader = fn(&std::path::Path) -> Option<quip_types::models::ModelCatalog>;
+
+/// Leave time to return a busy state within the client's two-second wait.
+const CATALOG_WAIT: Duration = Duration::from_millis(1500);
 
 /// How long a job waits before it asks again for a model lock another Quip
 /// process holds.
@@ -90,6 +97,7 @@ fn installed_next_step() -> &'static str {
 /// What the service downloads from, and how. Production uses the catalog,
 /// `statvfs` and the downloader's defaults (four workers per download).
 pub(crate) struct ModelEnvironment {
+    pub(crate) catalog: Option<CatalogReader>,
     pub(crate) source: Arc<dyn ModelSource>,
     pub(crate) disk: Arc<dyn DiskSpace>,
     pub(crate) download: DownloadOptions,
@@ -101,6 +109,7 @@ pub(crate) struct ModelEnvironment {
 impl ModelEnvironment {
     pub(crate) fn system() -> Self {
         Self {
+            catalog: None,
             source: Arc::new(CatalogSource),
             disk: Arc::new(SystemDisk),
             download: DownloadOptions::default(),
@@ -117,6 +126,7 @@ pub(crate) struct ModelService(Arc<Inner>);
 struct Inner {
     config: PathBuf,
     environment: ModelEnvironment,
+    catalog_reads: Arc<Semaphore>,
     /// The jobs directory, or why it cannot be used; installs are refused
     /// then, since their jobs would not survive a restart.
     store: Result<Arc<JobStore>, String>,
@@ -501,6 +511,7 @@ impl ModelService {
         let service = Self(Arc::new(Inner {
             config: paths.config.clone(),
             environment,
+            catalog_reads: Arc::new(Semaphore::new(1)),
             store,
             changes: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
@@ -524,12 +535,42 @@ impl ModelService {
         service
     }
 
+    /// A mounted model store can stall indefinitely. The detached reader
+    /// keeps the one permit even after the caller times out. It holds no
+    /// job locks, client data or daemon ownership.
+    async fn inventory(&self) -> Result<ModelReply, ProtocolError> {
+        let read = self.0.environment.catalog.ok_or_else(|| {
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "the daemon cannot read this request (model inventory unavailable)",
+            )
+        })?;
+        let config = self.0.config.clone();
+        let cancellation = quip_tools::native::Cancellation::new();
+        let work =
+            crate::preparation::readonly(self.0.catalog_reads.clone(), &cancellation, move |_| {
+                Ok(read(&config).map(Box::new))
+            });
+        match tokio::time::timeout(CATALOG_WAIT, work).await {
+            Ok(Ok(Some(catalog))) => Ok(ModelReply::Inventory(catalog)),
+            Ok(Err(_)) => Err(ProtocolError::new(
+                ErrorCode::Internal,
+                "Could not check downloaded models. Reopen /model to retry.",
+            )),
+            Ok(Ok(None)) | Err(_) => Err(ProtocolError::new(
+                ErrorCode::Busy,
+                "Checking downloaded models took too long. Reopen /model to retry.",
+            )),
+        }
+    }
+
     /// Answer a client's request.
     pub(crate) async fn handle(
         &self,
         command: ModelCommand,
     ) -> Result<ServerResult, ProtocolError> {
         let reply = match command {
+            ModelCommand::Inventory => self.inventory().await?,
             ModelCommand::Jobs { since_revision } => {
                 let state = self.state();
                 let revision = state.revision();

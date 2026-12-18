@@ -1696,6 +1696,13 @@ impl App {
             ));
             (Line::from(help), Line::from(key_spans))
         };
+        // The scope is already shown on the right. Drop its duplicate
+        // before clipping the title on narrower terminals.
+        let title = if title.width() + 1 + right.width() <= usize::from(width) {
+            title
+        } else {
+            "Resume Session"
+        };
         let title = pair(
             Line::styled(title, Style::new().add_modifier(Modifier::BOLD)),
             right,

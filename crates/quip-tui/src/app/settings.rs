@@ -300,7 +300,6 @@ pub(super) struct Modal {
     hit_rows: Vec<(usize, usize)>,
     pub(super) body_origin: i64,
     mode: Mode,
-    external_alias: Option<String>,
     error: Option<String>,
     result: Option<PendingSave>,
     themes: Themes,
@@ -458,7 +457,6 @@ impl Modal {
             hit_rows: Vec::new(),
             body_origin: 0,
             mode: Mode::Main,
-            external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
             themes: Themes::default(),
@@ -1600,11 +1598,18 @@ impl Modal {
         self.back();
     }
 
+    fn running_model(&self) -> Option<&str> {
+        self.live
+            .profile
+            .as_ref()
+            .map(|profile| profile.model.as_str())
+    }
+
     fn model_alias(&self) -> Option<&str> {
         self.draft
             .model_alias
             .as_deref()
-            .or(self.external_alias.as_deref())
+            .or_else(|| self.running_model())
     }
 
     fn unmanaged_hint(&self, external: &'static str) -> &'static str {
@@ -1678,8 +1683,7 @@ impl Modal {
             }
             MainRow::Model if self.model_alias().is_some() => {
                 let active = self
-                    .external_alias
-                    .as_deref()
+                    .running_model()
                     .filter(|running| *running != model)
                     .map_or_else(String::new, |running| format!(" (running: {running})"));
                 format!("External model: {model}{active}")
@@ -1729,7 +1733,7 @@ impl Modal {
                 }
                 None => format!("Unload after idle: {unmanaged}"),
             },
-            MainRow::Backend => info::Page::Backend.row(&self.overview),
+            MainRow::Backend => info::Page::Backend.row(self),
             MainRow::Lightpanda => self.draft.lightpanda.map_or_else(
                 || "Lightpanda: not configured".into(),
                 |enabled| checkbox("Lightpanda browsing", enabled),
@@ -1770,8 +1774,8 @@ impl Modal {
             MainRow::Interface => "Terminal interface".into(),
             MainRow::Agents => agents::Page::Permissions.title().into(),
             MainRow::Gent => checkbox("Gent MCP", self.draft.gent_enabled),
-            MainRow::McpServers => info::Page::McpServers.row(&self.overview),
-            MainRow::Extensions => info::Page::Extensions.row(&self.overview),
+            MainRow::McpServers => info::Page::McpServers.row(self),
+            MainRow::Extensions => info::Page::Extensions.row(self),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
             MainRow::AutoRetry => checkbox("Automatic model retry", self.draft.auto_retry),
             MainRow::Save if dirty => "Save and apply changes".into(),
@@ -5141,14 +5145,36 @@ mod tests {
     }
 
     #[test]
-    fn a_journal_only_backend_says_it_runs_no_model() {
+    fn a_live_model_overrides_the_saved_journal_only_setting() {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = None;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, Some(&small_window())).unwrap();
+        assert_eq!(
+            modal.main_label(MainRow::Model),
+            "External model: local-qwen4"
+        );
+        assert_eq!(
+            modal.main_label(MainRow::Backend),
+            "Inference backend: Runtime override"
+        );
+        let details = modal.info_page(info::Page::Backend).context;
+        assert_eq!(
+            details[..2],
+            ["Saved mode: Journal only", "Running model: local-qwen4"]
+        );
+        assert!(!details.iter().any(|line| line.contains("without running")));
+    }
+
+    #[test]
+    fn a_journal_only_backend_describes_the_saved_mode() {
         let (_, mut modal) = fixture(false);
         select_row(&mut modal, MainRow::Backend);
         assert_eq!(
             modal.info_page(info::Page::Backend).context,
             [
                 "Mode: Journal only",
-                "This daemon records chats without running a model.",
+                "This mode records chats without running a model.",
                 "Change the backend with quip setup.",
             ]
         );
@@ -5190,6 +5216,7 @@ mod tests {
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
         let mut stale = small_window();
         stale.context_tokens = 1_048_576;
+        stale.model = "earlier-model".into();
         for answer in [Some(small_window()), None] {
             let source = Answering(answer.clone());
             let mut modal = Modal::open(&source, &paths, Some(&stale)).unwrap();
@@ -5207,6 +5234,16 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(changed, answer.is_some());
+            let current = answer.as_ref().unwrap_or(&stale);
+            assert_eq!(modal.running_model(), Some(current.model.as_str()));
+            assert_eq!(
+                modal.main_label(MainRow::Model),
+                if answer.is_some() {
+                    "External model: local-qwen4"
+                } else {
+                    "External model: local-qwen4 (running: earlier-model)"
+                }
+            );
             let limit = if answer.is_some() {
                 "32,768"
             } else {

@@ -413,7 +413,8 @@ impl Worker {
                     ModelReply::Unchanged { .. } => {
                         self.model_jobs.forgotten_jobs(&[]);
                     }
-                    ModelReply::Job(_)
+                    ModelReply::Inventory(_)
+                    | ModelReply::Job(_)
                     | ModelReply::Removed { .. }
                     | ModelReply::RemovalPreview(_) => {}
                 }

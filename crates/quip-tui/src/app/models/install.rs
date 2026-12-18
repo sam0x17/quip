@@ -1,7 +1,10 @@
 //! `/model`'s install screens (model-install MIA6a: design section 6.2 as
 //! the revision for main has it).
 //!
-//! Enter on an Available row, or `/model install ID`, opens "Install
+//! Over SSH, inventory and job progress are read-only. Install or
+//! manage the files in a terminal on the model host.
+//!
+//! Locally, Enter on an Available row, or `/model install ID`, opens "Install
 //! model": the model's name and ID, the repository and commit its files
 //! come from, what is left to download and what is already here, the free
 //! disk space after the install, the license when the catalog names one and,
@@ -119,6 +122,9 @@ pub(in crate::app) struct Installs {
 /// What `/model`'s list shows of the jobs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PanelView {
+    /// Connected clients can change the chat, but file and default
+    /// controls belong to the host running the model.
+    pub(super) remote: bool,
     /// The service may take installs: it has not said it cannot.
     pub(super) installs: bool,
     /// The jobs that still run, newest first.
@@ -138,18 +144,22 @@ fn matches_job(job: &ModelJob, model: &str, facts: &InstallFacts) -> bool {
 }
 
 impl PanelView {
-    /// The newest job that still runs for `model`.
-    pub(super) fn job(&self, model: &CatalogModel) -> Option<&ModelJob> {
-        self.jobs
-            .iter()
-            .find(|job| matches_job(job, &model.id, &model.install))
+    fn matches(&self, job: &ModelJob, model: &CatalogModel) -> bool {
+        // Remote progress and failure states are informational. The
+        // terminal cannot compare or act on remote destination paths.
+        if self.remote {
+            job.model == model.id
+        } else {
+            matches_job(job, &model.id, &model.install)
+        }
     }
 
-    /// `model`'s newest job, when it failed.
+    pub(super) fn job(&self, model: &CatalogModel) -> Option<&ModelJob> {
+        self.jobs.iter().find(|job| self.matches(job, model))
+    }
+
     pub(super) fn failed(&self, model: &CatalogModel) -> Option<&ModelJob> {
-        self.failed
-            .iter()
-            .find(|job| matches_job(job, &model.id, &model.install))
+        self.failed.iter().find(|job| self.matches(job, model))
     }
 }
 
@@ -299,7 +309,7 @@ impl Installs {
         self.outbox.push(action);
     }
 
-    pub(super) fn panel_view(&self) -> PanelView {
+    pub(super) fn panel_view(&self, remote: bool) -> PanelView {
         // The jobs are newest first, so a model's first is its newest.
         let mut seen = std::collections::HashSet::new();
         let failed = self
@@ -315,7 +325,8 @@ impl Installs {
             .cloned()
             .collect();
         PanelView {
-            installs: self.supported(),
+            remote,
+            installs: !remote && self.supported(),
             jobs: self
                 .jobs
                 .iter()
@@ -1292,7 +1303,9 @@ impl App {
     /// Open the screen for `row`, with `failed` its failed job's result
     /// rather than the confirmation.
     fn enter_catalog_row(&mut self, row: CatalogRow, failed: bool) {
-        if row.job.is_some() || row.installable() {
+        if self.remote_model_host() {
+            self.catalog_notice(row, None);
+        } else if row.job.is_some() || row.installable() {
             self.models.installs.open(row, failed);
             self.status.clear();
         } else if !self.models.installs.supported() && row.install_state() {
@@ -1327,6 +1340,10 @@ impl App {
             self.status = "Usage: /model install ID".into();
             return;
         }
+        if self.remote_model_host() {
+            self.status = "Start Quip on the remote host to use /model install ID.".into();
+            return;
+        }
         self.models.installs.pending_open = Some(id.to_owned());
         if self.read_model_catalog() {
             self.status = "Checking downloaded models…".into();
@@ -1343,7 +1360,7 @@ impl App {
             return;
         };
         self.status.clear();
-        let view = self.models.installs.panel_view();
+        let view = self.models.installs.panel_view(self.remote_model_host());
         let row = match self.models.catalog.latest.clone() {
             None => {
                 self.status = format!(
@@ -1612,6 +1629,14 @@ impl App {
     pub(in crate::app) fn model_jobs_update(&mut self, update: ModelJobsUpdate) {
         let installs = &self.models.installs;
         let was_installed = installs.installed_result().is_some();
+        // A short install from another terminal can finish between two
+        // polls. Refresh the open picker even if we never saw it running,
+        // without announcing a historical job as a new completion.
+        let newly_installed = self.models.modal.is_some()
+            && matches!(&update, ModelJobsUpdate::Jobs(jobs) if jobs.iter().any(|job| {
+                job.phase == ModelJobPhase::Installed
+                    && !installs.jobs.iter().any(|old| old.id == job.id && old.phase == job.phase)
+            }));
         let before: Vec<_> = installs
             .jobs
             .iter()
@@ -1643,10 +1668,14 @@ impl App {
         // A service may answer Install with the finished job directly,
         // including for /model install ID with no panel underneath.
         let installed = !was_installed && installs.installed_result().is_some();
-        if installed || (gone || !ended.is_empty()) && self.models.modal.is_some() {
-            self.read_model_catalog();
+        if installed
+            || newly_installed
+            || (gone || !ended.is_empty()) && self.models.modal.is_some()
+        {
+            self.refresh_model_catalog();
         }
         if (installed
+            || newly_installed
             || ended
                 .iter()
                 .any(|job| job.phase == ModelJobPhase::Installed))
@@ -1659,7 +1688,13 @@ impl App {
         let notices: Vec<String> = ended
             .iter()
             .filter(|job| Some(job.id) != followed && Some(job.id) != shown)
-            .filter_map(|job| ended_notice(job, &self.download_command(&job.model)))
+            .filter_map(|job| {
+                if self.remote_model_host() {
+                    remote_ended_notice(job)
+                } else {
+                    ended_notice(job, &self.download_command(&job.model))
+                }
+            })
             .collect();
         match said {
             Some(Said::Older(row, state)) => self.catalog_notice(*row, Some(state)),
@@ -1682,7 +1717,7 @@ impl App {
 
     /// Show the jobs in `/model`'s list.
     pub(super) fn refresh_panel_installs(&mut self) {
-        let view = self.models.installs.panel_view();
+        let view = self.models.installs.panel_view(self.remote_model_host());
         if let Some(modal) = &mut self.models.modal {
             modal.installs = view;
         }
@@ -1734,6 +1769,19 @@ impl App {
     }
 }
 
+/// Job messages and next steps can name paths and commands on the host.
+/// A connected client should not direct the user to run them locally.
+fn remote_ended_notice(job: &ModelJob) -> Option<String> {
+    let model = &job.model;
+    Some(match job.phase {
+        ModelJobPhase::Installed => format!("{model} is installed on the remote host."),
+        ModelJobPhase::Failed | ModelJobPhase::NeedsTerminal | ModelJobPhase::Cancelled => {
+            format!("The install of {model} stopped. Check `quip model jobs` on the remote host.")
+        }
+        _ => return None,
+    })
+}
+
 /// How a job that ended with no screen showing it ended, and what to do
 /// next in this terminal: `download` downloads the model in another one.
 fn ended_notice(job: &ModelJob, download: &str) -> Option<String> {
@@ -1776,6 +1824,39 @@ fn ended_notice(job: &ModelJob, download: &str) -> Option<String> {
 }
 
 impl CatalogRow {
+    /// Advice for a model the connected daemon does not serve. The host
+    /// catalog carries no paths or commands for the client to use.
+    pub(super) fn remote_detail(&self) -> String {
+        use CatalogModelState as State;
+        let id = &self.id;
+        if let Some(job) = &self.job {
+            return format!(
+                "{id} is {}. Check `quip model jobs` on the remote host.",
+                Self::job_state(job)
+            );
+        }
+        if self.shown_failure().is_some() {
+            return format!(
+                "The install of {id} stopped. Check `quip model jobs` on the remote host."
+            );
+        }
+        match (&self.state, &self.switch) {
+            (_, ModelSwitch::UnreadableSettings { .. }) => {
+                "Run `quip doctor` on the remote host to check its settings.".into()
+            }
+            (State::Installed, ModelSwitch::Setup) | (State::EarlierInstall, _) => {
+                format!("Run `quip setup` on the remote host to configure {id}.")
+            }
+            (State::Installed, _) => {
+                format!("{id} is downloaded. Check the default model in Quip on the remote host.")
+            }
+            (_, ModelSwitch::Setup) => {
+                format!("Run `quip setup` on the remote host to download and configure {id}.")
+            }
+            _ => format!("Open Quip on the remote host and use /model to install or verify {id}."),
+        }
+    }
+
     /// Whether confirmation installs the model through the service: the service
     /// may take installs, and its files are not all verified yet.
     pub(super) fn installable(&self) -> bool {

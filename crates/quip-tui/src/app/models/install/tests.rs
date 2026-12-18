@@ -11,6 +11,7 @@ use crate::{
 };
 use quip_types::{ModelFailureKind, ModelJobFailure, ModelJobId, ModelJobProgress};
 
+mod remote;
 mod result;
 pub(in crate::app) mod terminal;
 

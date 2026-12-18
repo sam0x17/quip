@@ -343,6 +343,9 @@ pub(crate) fn prepare_execution(
     };
     Ok(ServeOptions {
         guard_model_shells: true,
+        model_catalog: Some(|config| {
+            crate::model_cli::inventory(config, &crate::model_cli::Host::current()).catalog()
+        }),
         execution,
         managed_omlx,
         managed_llama,

@@ -7,7 +7,7 @@ cursor hidden
 8 1..78 fg=#7f7f7f
 9 1..19 fg=#7f7f7f
 11 0..80 fg=#e45be2
-13 0..28 bold
+13 0..14 bold
 13 29..45 fg=#e45be2
 13 45..53 fg=#9d9d9d
 13 55..61 fg=#9d9d9d

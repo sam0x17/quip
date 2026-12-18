@@ -11,7 +11,7 @@
 
 ────────────────────────────────────────────────────────────────────────────────
 
-Resume Session (Current Fold ◉ Current Folder | ○ All  Name: All  Sort: Threaded
+Resume Session               ◉ Current Folder | ○ All  Name: All  Sort: Threaded
 tab scope · re:<pattern> regex · "phrase" exact
 ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rename ·
 

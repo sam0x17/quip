@@ -781,9 +781,12 @@ file, which may hold an inhibition that keeps a shared GPU released.
 The doctor's `environment_snapshots` check reads every environment snapshot of a
 bound state directory in one pass, from the directory and the journal
 themselves, as `quip env list --offline` does but without pages, whether or not
-the daemon runs; the journal is opened read-only. It also loads the snapshot of
-each root chat, as a turn would, for six seconds at most, and says how many it
-left unread if time runs out. It gives a notice for each chat that cannot load
+the daemon runs. The journal is opened read-only. For the first six seconds
+the reader also tries to load each root chat's snapshot as a turn would.
+It checks the deadline between snapshots and reports how many it skipped.
+After eight seconds the doctor reports a timeout and can exit even if this
+read is still waiting on the filesystem.
+It gives a notice for each chat that cannot load
 its snapshot, because the file is gone, is not a private regular file of this
 user, or, for a root chat, is not a snapshot this build can read, with the `quip
 session refresh-env CHAT_ID` command that binds it again (ten at most, then a
@@ -4427,7 +4430,21 @@ on a Mac, restart the daemon before removal so it uses the new location.
 Use `quip doctor` to check verification receipts, reviewed code, leftover
 downloads and trash.
 
-In the TUI, `/model` starts and follows the same jobs: Enter on an Available
+The `/model` picker asks the service for its inventory over a separate
+connection. The service checks receipts and file metadata on one background
+thread. If that thread stalls, other clients can still read job progress.
+The service accepts no path from the caller. A local client checks the
+service directories before reading the inventory. If an older local service
+does not recognize this request, the client checks local receipts itself.
+
+Over `quip connect`, the picker shows the remote inventory and job progress.
+It clears the previous inventory on disconnect and refreshes an open panel
+after reconnecting. A job finishing during a read triggers another read.
+The client never looks for those weights on local disk. Commands for
+setup, download and diagnosis stay off the wire. Select a served model to
+switch this chat. Manage files and change defaults on the model host.
+
+In a local TUI, `/model` starts and follows the same jobs. Enter on an Available
 row, or `/model install ID`, opens the install screens, and the footer shows a
 running job ([Terminal controls](#terminal-controls) has the screens).
 
@@ -14274,7 +14291,8 @@ behavior outside the four targets.
 | Lost response during a tool call, Git integration or compaction | Settled results appear once. An uncertain side effect stays marked unknown. Raw history survives an incomplete summary. |
 | Full mailbox or lost mail acknowledgment | A refused send can be retried. An accepted send reaches the recipient once. |
 | Disconnected client, malformed stream or unavailable provider | Other connections remain usable and retries respect their budgets. A partial call never becomes runnable. |
-| Environment refresh or lost snapshot | A running turn keeps its environment. A missing snapshot blocks dispatch. A refresh applies to the next turn. |
+| Environment refresh or lost snapshot | A running attempt keeps its environment. A missing snapshot blocks dispatch. A refresh applies to the next turn, including a goal’s automatic continuation. |
+| Memory refusal | A prefill guard refusal (HTTP 500 with `prefill_memory_aborted`) triggers compaction. If oMLX reports insufficient memory for the model itself (HTTP 507), Quip waits within the retry budget and keeps the full prompt. |
 | Full file system | New writes fail safely, reads remain available where possible and a retry after freeing space preserves accepted work. |
 
 An ordinary test run can skip the real storage exercise when there is no

@@ -189,128 +189,9 @@ pub struct ModelSummary {
     pub installed: bool,
 }
 
-/// The curated models `/model` lists beside the daemon's own, from
-/// [`Source::model_catalog`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModelCatalog {
-    /// Quip manages the inference engine, or none is set up yet: every
-    /// curated model offered on this platform.
-    Managed(CuratedModels),
-    /// The saved settings name an inference server Quip does not manage,
-    /// which serves its own models.
-    ExternalEndpoint,
-}
-
-/// The curated models for this platform, in catalog order, and how one
-/// becomes the model every chat uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CuratedModels {
-    pub models: Vec<CatalogModel>,
-    pub switch: ModelSwitch,
-}
-
-/// How a curated model becomes the model every chat uses, which depends on
-/// the engine the saved settings choose.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModelSwitch {
-    /// Choosing a downloaded model in `/settings` on the Model row switches
-    /// to it, as llama.cpp on Linux does; `/settings` refuses files that are
-    /// not verified.
-    Settings,
-    /// Choosing an installed model in `/settings` on the Model row makes it
-    /// every chat's default from its next turn, without a restart, as
-    /// managed oMLX on Apple Silicon does. `/settings` offers only installed
-    /// models; `/model` installs the others.
-    SettingsNextTurn,
-    /// No managed engine is set up, or an inference server Quip does not
-    /// manage is: each model's [`CatalogModel::setup`] command sets up the
-    /// managed engine with it.
-    Setup,
-    /// The settings could not be read, so no model's state is known.
-    UnreadableSettings {
-        /// Short and terminal-safe, such as `settings.toml is invalid`.
-        reason: String,
-        /// The command that says what to fix, such as `quip doctor`.
-        doctor: String,
-    },
-}
-
-/// One curated model for this platform and whether its files are on this
-/// host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CatalogModel {
-    /// The catalog ID `quip model download` takes, such as `qwen4-standard`.
-    pub id: String,
-    /// Such as `Qwen4 35B A3B Standard (8-bit)`.
-    pub name: String,
-    /// The platform download's size, such as `62.1 GB`.
-    pub size: String,
-    pub state: CatalogModelState,
-    /// The command that downloads and verifies it, such as
-    /// `quip model download qwen4-standard`, with `--config-dir` when the
-    /// chat's config directory is not the default one.
-    pub download: String,
-    /// The command that sets up the managed engine with it, such as
-    /// `quip setup --model qwen4-standard`.
-    pub setup: String,
-    /// What `/model`'s install confirmation shows of it.
-    pub install: InstallFacts,
-}
-
-/// What `/model`'s install confirmation shows of a curated model, read with
-/// its state from the catalog, the settings and the file system.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InstallFacts {
-    /// The Hugging Face repository its files come from.
-    pub repository: String,
-    /// The pinned commit of that repository.
-    pub revision: String,
-    /// Every file of the platform's download.
-    pub total_bytes: u64,
-    /// The bytes already at the destination, which an install keeps:
-    /// verified files and partial ones. `None` when they could not be
-    /// counted.
-    pub present_bytes: Option<u64>,
-    /// Where the files go, with existing components resolved as for a
-    /// service job. `None` when the location cannot be determined.
-    pub destination: Option<PathBuf>,
-    /// The bytes free on the file system that holds the destination, or
-    /// its nearest existing parent. `None` when they could not be read.
-    pub free_bytes: Option<u64>,
-    /// The bytes the Quip service keeps free there beyond what a download
-    /// writes.
-    pub margin_bytes: u64,
-    /// The model's license, when the catalog names one.
-    pub license: Option<String>,
-    /// The quantization the platform downloads, where it offers only one,
-    /// as Linux offers `Q3_K_M`.
-    pub quantization: Option<String>,
-    /// The saved settings run this model, so it is every chat's default.
-    pub configured: bool,
-}
-
-/// Where a curated model's files stand, as `quip model download` and the
-/// daemon judge them: from the verification receipt and the files' metadata,
-/// never by hashing them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CatalogModelState {
-    /// The files match their verification receipt.
-    Installed,
-    /// No file of the model is in its directory yet.
-    NotDownloaded,
-    /// A download stopped part way: the bytes present, such as `12.3 GB`.
-    Partial(String),
-    /// Every file is present at its pinned size, but no receipt matches
-    /// them, as after a restore from a backup: verifying them needs no
-    /// download.
-    Unverified,
-    /// Its directory has nothing yet, but the earlier install has its files,
-    /// which `/settings` and `quip setup` verify and reuse.
-    EarlierInstall,
-    /// Its directory or the settings could not be read: a short reason,
-    /// such as `permission denied`.
-    Unknown(String),
-}
+pub use quip_types::models::{
+    CatalogModel, CatalogModelState, CuratedModels, InstallFacts, ModelCatalog, ModelSwitch,
+};
 
 /// What `quip probe --instances-only` decides for the saved settings
 /// before it asks the daemon for anything.
@@ -436,6 +317,13 @@ pub trait Source: Send + Sync {
         _enabled: bool,
     ) -> Result<Revision, String> {
         Err("Global settings are unavailable.".into())
+    }
+
+    /// For a daemon-backed picker, fill in commands from local constants
+    /// and the terminal's config path. Embedded hosts without a daemon
+    /// provide their catalog directly via [`Source::model_catalog`].
+    fn catalog_commands(&self) -> Option<fn(&RuntimePaths, &mut ModelCatalog)> {
+        None
     }
 
     /// The curated models for `/model`'s Installed and Available sections,

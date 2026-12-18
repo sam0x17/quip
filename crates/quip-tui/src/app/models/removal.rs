@@ -87,6 +87,10 @@ impl App {
             self.status = "Usage: /model remove ID".into();
             return;
         }
+        if self.remote_model_host() {
+            self.status = "Start Quip on the remote host to use /model remove ID.".into();
+            return;
+        }
         if self.models.shown()
             || self.models.installs.pending_open.is_some()
             || self.models.requested.is_some()

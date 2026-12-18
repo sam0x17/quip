@@ -586,6 +586,49 @@ async fn a_directory_override_lets_a_goal_blocked_on_its_directory_run_again() {
 }
 
 #[tokio::test]
+async fn a_refresh_during_a_goal_attempt_applies_to_its_automatic_continuation() {
+    use super::goals::{completion, say, submit};
+
+    let fixture = Fixture::new();
+    super::mcp::initialize(&fixture);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture
+        .session_with_environment(&mut client, labelled("before"))
+        .await;
+    let spec = create_goal(chat.id);
+    let goal = GoalId(spec.id.0);
+    submit(&mut client, &spec).await;
+
+    // Hold the first model request open across the refresh. Its tool
+    // still runs with the snapshot bound when this attempt started.
+    let (mut call, _) = request(&listener).await;
+    let first = goal_view(&mut client, chat.id, goal).await;
+    let first = first.record.checkpoint.attempt.unwrap().lease;
+    let outcome = refresh_to(&fixture, &mut client, &chat, labelled("after")).await;
+    assert!(live_run(&outcome));
+    reply(&mut call, &tool("first", NOTE, json!({}))).await;
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(super::mcp::notes_calls(&fixture), ["write_note before"]);
+    reply(&mut call, &done()).await;
+
+    // No new user turn. The goal continues on a new lease and the MCP
+    // server must receive the refreshed value.
+    let (mut call, _) = request(&listener).await;
+    let next = goal_view(&mut client, chat.id, goal).await;
+    assert_ne!(next.record.checkpoint.attempt.unwrap().lease, first);
+    reply(&mut call, &tool("second", NOTE, json!({}))).await;
+    let (mut call, _) = request(&listener).await;
+    assert_eq!(
+        super::mcp::notes_calls(&fixture),
+        ["write_note before", "write_note after"]
+    );
+    say(&mut call, &completion("Listed all project files.", &[])).await;
+    goal_status(&mut client, chat.id, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn a_refresh_lets_a_goal_blocked_on_its_snapshot_run_again() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();

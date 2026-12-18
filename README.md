@@ -73,7 +73,9 @@ Setup installs a private llama.cpp CUDA environment and a systemd user service. 
 
 ### Other models
 
-Open `/model` to see which models are installed and which you can download. Choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
+Open `/model` to see which models are installed and which you can download. With `quip connect`, the list and download progress come from the remote machine. You can switch this chat to a model it serves. To install or remove files or change the default, open Quip on that machine.
+
+In a local chat, choose an available model or type `/model install ID` to review the download size, license and disk space. You can close the screen while the service works. Open the row again to check progress or resume a paused install.
 
 After verification, **Switch this chat** uses the model for this chat when the engine can serve it. **Set as default** opens the Model row in `/settings`. Save there to change the default. On managed Mac and Linux engines, chats following the default switch on their next turn. A running turn keeps its model. Requests for a newly installed model may wait for the current work to finish. If you haven't set up a managed engine, use `quip setup --model ID` on Mac or `quip setup --linux-candidate --model ID` on Linux.
 

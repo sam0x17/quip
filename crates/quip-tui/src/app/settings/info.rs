@@ -5,7 +5,7 @@
 use super::{ListPage, Modal, context};
 use crate::{
     app::models::grouped,
-    settings::{BackendMode, Configured, Overview},
+    settings::{BackendMode, Configured},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +17,12 @@ pub(super) enum Page {
 
 impl Page {
     /// The main page's row.
-    pub(super) fn row(self, overview: &Overview) -> String {
+    pub(super) fn row(self, modal: &Modal) -> String {
+        let overview = &modal.overview;
         match self {
+            Self::Backend if modal.journal_override().is_some() => {
+                "Inference backend: Runtime override".into()
+            }
             Self::Backend => format!("Inference backend: {}", overview.backend.mode.label()),
             Self::McpServers => format!("MCP servers: {}", enabled(&overview.mcp_servers)),
             Self::Extensions => format!("Extensions: {}", enabled(&overview.extensions)),
@@ -83,14 +87,28 @@ impl Modal {
         }
     }
 
+    // A foreground server can supply an endpoint without changing the saved mode.
+    fn journal_override(&self) -> Option<&str> {
+        self.running_model()
+            .filter(|_| self.overview.backend.mode == BackendMode::JournalOnly)
+    }
+
     /// The mode, the model and where it runs, the configured window, the
     /// ceiling the daemon uses and why, and the fixed cost of a request.
     fn backend_details(&self) -> Vec<String> {
         let backend = &self.overview.backend;
-        let mut lines = vec![format!("Mode: {}", backend.mode.label())];
-        if backend.mode == BackendMode::JournalOnly {
-            lines.push("This daemon records chats without running a model.".into());
-        }
+        let mut lines = if let Some(running) = self.journal_override() {
+            vec![
+                format!("Saved mode: {}", backend.mode.label()),
+                format!("Running model: {running}"),
+            ]
+        } else {
+            let mut lines = vec![format!("Mode: {}", backend.mode.label())];
+            if backend.mode == BackendMode::JournalOnly {
+                lines.push("This mode records chats without running a model.".into());
+            }
+            lines
+        };
         if let Some(model) = &backend.model {
             let name = self
                 .models

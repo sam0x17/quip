@@ -2484,7 +2484,13 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
-            Update::Connection(view) => self.connection = view,
+            Update::Connection(view) => {
+                let changed = self.connection.is_some() != view.is_some();
+                self.connection = view;
+                if changed {
+                    self.catalog_connection_changed();
+                }
+            }
             Update::ServiceNotice(notice) => self.service_notice = notice,
             Update::SkillLoadFailed(message) => self.transcript.add_error(message),
             Update::Transferred(message) => {

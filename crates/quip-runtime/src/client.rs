@@ -213,6 +213,13 @@ impl Client {
         // on this very stream before a change or its preview. Two different
         // configurations can even have the same model as their probe target.
         let check_binding = match &request.action {
+            // An SSH tunnel's local directories cannot identify the remote
+            // store. Inventory only reads the service's own configuration.
+            ClientAction::Models(command)
+                if self.paths.is_remote() && matches!(**command, ModelCommand::Inventory) =>
+            {
+                false
+            }
             ClientAction::Models(command) => !matches!(
                 **command,
                 ModelCommand::Jobs { .. } | ModelCommand::Job { .. }

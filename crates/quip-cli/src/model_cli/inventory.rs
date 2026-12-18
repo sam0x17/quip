@@ -238,18 +238,45 @@ pub(crate) struct ServiceJobs {
     pub(crate) jobs: Vec<ModelJob>,
 }
 
-/// Every curated model `host` offers, in catalog order, with its state
-/// under the config directory `config`.
-pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
-    let config = absolute(config);
-    let config_flag = if host.default_config.as_deref().map(absolute).as_ref() == Some(&config) {
+fn config_flag(config: &Path, host: &Host) -> String {
+    if host.default_config.as_deref().map(absolute).as_deref() == Some(config) {
         String::new()
     } else {
         format!(
             " --config-dir {}",
             shell_words::quote(&config.to_string_lossy())
         )
+    }
+}
+
+/// Only offer local commands for known, locally supported models.
+pub(crate) fn catalog_commands(paths: &RuntimePaths, catalog: &mut ModelCatalog) {
+    let ModelCatalog::Managed(curated) = catalog else {
+        return;
     };
+    let host = Host::current();
+    let Some(platform) = host.platform else {
+        return;
+    };
+    let flag = config_flag(&absolute(&paths.config), &host);
+    if let ModelSwitch::UnreadableSettings { doctor, .. } = &mut curated.switch {
+        *doctor = format!("quip doctor{flag}");
+    }
+    curated.models.retain_mut(|row| {
+        if !MODEL_CATALOG.iter().any(|entry| entry.id == row.id) {
+            return false;
+        }
+        row.download = format!("quip model download {}{flag}", row.id);
+        row.setup = format!("{} --model {}{flag}", platform.setup(), row.id);
+        true
+    });
+}
+
+/// Every curated model `host` offers, in catalog order, with its state
+/// under the config directory `config`.
+pub(crate) fn inventory(config: &Path, host: &Host) -> Inventory {
+    let config = absolute(config);
+    let config_flag = config_flag(&config, host);
     let settings = read_settings(&config);
     let backend = match &settings {
         Ok(settings) => match &settings.execution {

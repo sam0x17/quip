@@ -10,6 +10,10 @@ journal format or the library APIs.
 
 ### Added
 
+- The `/model` picker shows the connected machine’s installed models,
+  available downloads and job progress. An open picker refreshes after
+  reconnecting. File management stays on the machine holding the models.
+
 - Agents can set a one-shot timer for a later check. A message wakes
   them early, and no shell or model slot stays busy during the wait.
 - Send a message while a long shell command is running. In a saved chat,

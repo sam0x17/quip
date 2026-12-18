@@ -19,7 +19,7 @@ use std::{
 mod inventory;
 pub(crate) mod jobs;
 mod settings_transfer;
-pub(crate) use inventory::{Host, ModelState, Platform, inventory};
+pub(crate) use inventory::{Host, ModelState, Platform, catalog_commands, inventory};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
     storage::model_name(entry)

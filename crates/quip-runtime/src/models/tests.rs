@@ -97,6 +97,7 @@ async fn fixture() -> Fixture {
 impl Fixture {
     fn environment(&self, disk: FakeDisk) -> ModelEnvironment {
         ModelEnvironment {
+            catalog: None,
             source: Arc::clone(&self.source) as Arc<dyn ModelSource>,
             disk: Arc::new(disk),
             download: DownloadOptions {
@@ -149,12 +150,16 @@ impl Fixture {
         disk: FakeDisk,
         execution: Option<ExecutionConfig>,
     ) -> (Daemon, Client) {
-        let (stop, stopped) = oneshot::channel::<()>();
-        let options = ServeOptions {
+        self.daemon_with_options(ServeOptions {
             execution,
             models: Some(self.environment(disk)),
             ..ServeOptions::default()
-        };
+        })
+        .await
+    }
+
+    async fn daemon_with_options(&self, options: ServeOptions) -> (Daemon, Client) {
+        let (stop, stopped) = oneshot::channel::<()>();
         let paths = self.paths.clone();
         let task = tokio::spawn(async move {
             serve_with_options(paths, options, async {
@@ -1268,6 +1273,90 @@ async fn ask(client: &mut Client, command: ModelCommand) -> ModelReply {
             .await
             .unwrap(),
     )
+}
+
+#[tokio::test]
+async fn a_remote_inventory_reads_the_daemon_config_without_relaxing_model_changes() {
+    use quip_types::models::ModelCatalog;
+
+    let fixture = fixture().await;
+    let (daemon, mut client) = fixture
+        .daemon_with_options(ServeOptions {
+            model_catalog: Some(|config| {
+                config
+                    .ends_with("config dir")
+                    .then_some(ModelCatalog::ExternalEndpoint)
+            }),
+            models: Some(fixture.environment(FakeDisk::free(PLENTY))),
+            ..ServeOptions::default()
+        })
+        .await;
+    let expected = ModelReply::Inventory(Some(Box::new(ModelCatalog::ExternalEndpoint)));
+    assert_eq!(ask(&mut client, ModelCommand::Inventory).await, expected);
+
+    // A forwarded socket has local placeholder paths. Only its read-only
+    // catalog request can omit the usual configuration check.
+    let mut paths = fixture.paths.clone();
+    paths.config = private_directory(&fixture.root.path().join("local config"));
+    let mut local = Client::connect(&paths).await.unwrap();
+    paths.remote = true;
+    let mut remote = Client::connect(&paths).await.unwrap();
+    assert_eq!(ask(&mut remote, ModelCommand::Inventory).await, expected);
+    for (client, command) in [
+        (&mut local, ModelCommand::Inventory),
+        (
+            &mut remote,
+            ModelCommand::PreviewRemoval {
+                model: MODEL.into(),
+            },
+        ),
+    ] {
+        let error = bounded(client.request(ClientAction::Models(Box::new(command))))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, RuntimeError::Remote(error) if error.code == ErrorCode::Conflict));
+    }
+    drop((client, local, remote));
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_busy_inventory_leaves_jobs_available_and_an_empty_catalog_is_an_answer() {
+    let fixture = fixture().await;
+    let mut environment = fixture.environment(FakeDisk::free(PLENTY));
+    environment.catalog = Some(|_| None);
+    let service = ModelService::start(&fixture.paths, environment).await;
+    let held = service.0.catalog_reads.acquire().await.unwrap();
+    let pending = service.handle(ModelCommand::Inventory);
+    tokio::pin!(pending);
+    let revision = tokio::select! {
+        biased;
+        _ = &mut pending => panic!("a second reader ran"),
+        ModelReply::Jobs(jobs) = list(&service, None) => jobs.revision,
+    };
+    let error = bounded(pending).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Busy);
+    assert!(!refused_unread(&error));
+    drop(held);
+    assert_eq!(
+        reply(service.handle(ModelCommand::Inventory).await.unwrap()),
+        ModelReply::Inventory(None)
+    );
+    assert_eq!(
+        list(&service, Some(revision)).await,
+        ModelReply::Unchanged { revision }
+    );
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_daemon_without_an_inventory_reader_refuses_the_request_unread() {
+    let fixture = fixture().await;
+    let service = fixture.start(FakeDisk::free(PLENTY)).await;
+    let error = refused(&service, ModelCommand::Inventory).await;
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(refused_unread(&error));
+    service.shutdown().await;
 }
 
 /// Poll the daemon until job `id` meets `condition`.

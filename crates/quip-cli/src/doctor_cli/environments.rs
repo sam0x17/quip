@@ -37,10 +37,16 @@ const LOAD_BUDGET: Duration = Duration::from_secs(6);
 /// not notice, and one pass costs no more than a page of `quip env list`
 /// through the daemon, so a large store does not run out of time.
 pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
+    let paths = paths.clone();
+    let deadline = Instant::now() + LOAD_BUDGET;
+    check_with_reader(report, READ_TIMEOUT, move || inspect(&paths, deadline)).await;
+}
+
+fn inspect(paths: &RuntimePaths, deadline: Instant) -> Result<Option<Found>, String> {
     // Without a binding to these directories there are no snapshots of
     // theirs to read; the daemon and service checks say why.
     if !matches!(binding::check(paths), BindingCheck::Bound) {
-        return;
+        return Ok(None);
     }
     // Settings that do not load were reported by `desired_settings`.
     let servers: Vec<(String, String)> = SettingsStore::open(&paths.config)
@@ -52,13 +58,23 @@ pub(super) async fn check(report: &mut Report, paths: &RuntimePaths) {
                 .collect()
         })
         .unwrap_or_default();
-    let reading = {
-        let paths = paths.clone();
-        let deadline = Instant::now() + LOAD_BUDGET;
-        tokio::task::spawn_blocking(move || read(&paths, &servers, deadline))
-    };
-    let found = match tokio::time::timeout(READ_TIMEOUT, reading).await {
-        Ok(Ok(Ok(found))) => found,
+    read(paths, &servers, deadline).map(Some)
+}
+
+async fn check_with_reader(
+    report: &mut Report,
+    timeout: Duration,
+    read: impl FnOnce() -> Result<Option<Found>, String> + Send + 'static,
+) {
+    // Dropping a Tokio runtime waits for its blocking pool, even after
+    // timeout. A stalled filesystem must not prevent the doctor exiting.
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = send.send(read());
+    });
+    let found = match tokio::time::timeout(timeout, receive).await {
+        Ok(Ok(Ok(Some(found)))) => found,
+        Ok(Ok(Ok(None))) => return,
         Ok(Ok(Err(error))) => {
             report.record(
                 SNAPSHOTS,
@@ -428,6 +444,41 @@ mod tests {
             .iter()
             .map(|check| (check.name, check.status.label(), check.detail.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn a_stalled_snapshot_read_does_not_keep_the_doctor_alive() {
+        use std::sync::mpsc::channel;
+        let (release, held) = channel::<()>();
+        let (exited, exit) = channel();
+        let doctor = std::thread::spawn(move || {
+            let mut report = empty();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(check_with_reader(
+                &mut report,
+                Duration::from_millis(10),
+                move || {
+                    let _ = held.recv();
+                    Ok(None)
+                },
+            ));
+            drop(runtime);
+            exited.send(report).unwrap();
+        });
+        let result = exit.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        doctor.join().unwrap();
+        assert_eq!(
+            lines(&result.expect("runtime shutdown waited for the snapshot reader")),
+            [(
+                SNAPSHOTS,
+                "notice",
+                "Listing the environment snapshots timed out."
+            )]
+        );
     }
 
     fn item(sessions: u32, archived_sessions: u32, modified_at: TimestampMs) -> EnvironmentSummary {
