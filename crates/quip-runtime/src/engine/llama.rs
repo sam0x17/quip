@@ -380,6 +380,14 @@ impl GpuLayout {
         })
     }
 
+    /// Use the loader's per-device forecast when deciding whether a
+    /// cold split can make progress alongside other applications.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn split_forecast(&self, estimate: &VramModel, context: u64) -> Option<Vec<u64>> {
+        let split = self.split_load(Compute::FullOffload, context.try_into().ok()?)?;
+        Some(load::forecast_mib(estimate, context, Some(&split)))
+    }
+
     /// What a load with `compute` on `gpus` at `context` tokens must put
     /// where. A split's full offload checks each GPU's share and, with
     /// pipeline parallelism on, whether llama.cpp kept it, counting copies

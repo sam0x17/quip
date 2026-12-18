@@ -23,6 +23,9 @@ journal format or the library APIs.
   context windows. Use **GPU Allocation** in `/model` to adjust each
   card's VRAM limit and preview how many 256K and 128K chats fit.
   Over `quip connect`, the sliders control the remote host's GPUs.
+- On managed Linux, one chat requesting up to 128K tokens can start
+  on a single free GPU. Quip prefers the secondary card on a tie and
+  returns to the shared configuration as demand grows.
 
 - Shell commands can wait for completion or use a timeout longer than
   two minutes. When an edit cannot find the exact text, Quip asks the

@@ -1463,6 +1463,30 @@ window require unrestricted memory on participating cards. To remove
 all limits and include newly added cards, run
 `quip settings set capacity.gpus all`.
 
+#### Placement for small chats
+
+On managed x86-64 Linux, a lone request for up to 128K tokens on the
+primary model can start on one eligible card when the ordinary router
+has no loaded weights. Quip checks the model, host RAM, idle compute
+devices, free VRAM, saved limits and reserve before switching. It checks
+the device identities, budgets, measurements and available memory
+again before assigning the request. Among cards with equal total VRAM
+it prefers the higher driver index. The saved selection and context
+choices for other chats stay the same.
+
+Compatible requests can reuse the same worker. When another program
+occupies a GPU the split needs, several small chats can take turns on
+one free card. Quip checks for available capacity while they work.
+Once the split fits, competing requests can use it after active answers
+finish. A different model or a larger window also restores the ordinary
+placement. Requests keep their place while the worker changes.
+If the proposed card loses its memory
+budget during launch, Quip checks for another free card before falling
+back to the ordinary placement. If a different program takes the card
+after idle unload, the waiting request can move to another eligible GPU.
+Only a request still waiting for dispatch can change workers automatically.
+The configured idle timeout still controls when weights unload.
+
 For a switch in progress, `quip engine status` reports the current GPUs in
 `gpus` and the saved choice and reason for waiting in `next_gpus`. If a
 launch fails, Quip can restore the previous GPUs only if that placement

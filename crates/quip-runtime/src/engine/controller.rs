@@ -671,8 +671,18 @@ struct Dispatch {
     progress: Mutex<Option<watch::Receiver<ProbeProgress>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Ordinary,
+    /// Reusable while the primary is serving a single small request.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    SingleCard,
+    /// Closed to new assignments. Restore the ordinary catalog on drain.
+    Draining,
+}
+
 struct Generation {
-    temporary: bool,
+    profile: Profile,
     inference: ManagedInference,
     /// The context capacity, per-chat ceilings and display profile this
     /// generation launched with.
@@ -682,6 +692,8 @@ struct Generation {
 
 #[derive(Default)]
 struct GenerationActivity {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pressure: Mutex<Option<super::linux_managed::single::SplitPressure>>,
     revoked: Cancellation,
     // Unlike revocation, retirement only redirects unsent work.
     retiring: Cancellation,
@@ -842,7 +854,7 @@ impl EngineRoutes {
             .lock()
             .expect("engine routes mutex")
             .replace(Generation {
-                temporary: false,
+                profile: Profile::Ordinary,
                 inference,
                 capacity,
                 activity,
@@ -914,7 +926,10 @@ impl EngineRoutes {
     /// count. An inventory preview or dedicated window cannot do that.
     pub(crate) fn agent_sequences(&self) -> u32 {
         let active = self.current.lock().expect("engine routes mutex");
-        if let Some(current) = active.as_ref().filter(|current| !current.temporary) {
+        if let Some(current) = active
+            .as_ref()
+            .filter(|current| current.profile != Profile::Draining)
+        {
             return current
                 .capacity
                 .models
@@ -1133,6 +1148,9 @@ impl EngineRoutes {
     // replacement both have to expire before we can try again.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn single_until(&self) -> Option<Instant> {
+        if self.small_worker() {
+            return None;
+        }
         let at = self.gpus.retry_pair()?;
         let deferred = self.inventory().retry_at;
         Some(deferred.map_or(at, |later| at.max(later)))
@@ -1333,7 +1351,9 @@ impl EngineRoutes {
     /// inventory changes are pending. A stopped engine has no live limit.
     pub(crate) fn child_load(&self, model: &str) -> Option<super::omlx::ChildLoad> {
         let active = self.current.lock().expect("engine routes mutex");
-        let current = active.as_ref().filter(|current| !current.temporary)?;
+        let current = active
+            .as_ref()
+            .filter(|current| current.profile != Profile::Draining)?;
         let mut load = current.inference.child_load(model)?;
         // Requests blocked by a pending GPU/profile change have no slot yet.
         load.waiting += self.removals.waiting(model);
@@ -1342,7 +1362,9 @@ impl EngineRoutes {
 
     pub(crate) fn pool_status(&self, model: &str) -> Option<PoolStatus> {
         let active = self.current.lock().expect("engine routes mutex");
-        let current = active.as_ref().filter(|current| !current.temporary)?;
+        let current = active
+            .as_ref()
+            .filter(|current| current.profile != Profile::Draining)?;
         current.inference.pool_status(model)
     }
 
@@ -1533,6 +1555,8 @@ impl EngineRoutes {
                     }
                     continue;
                 }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                self.check_single_demand(model, requested);
                 if !self.temporary_window() && !self.retiring_fixed() {
                     break transition;
                 }
@@ -1570,6 +1594,16 @@ impl EngineRoutes {
         drop(waiter);
         if self.removals.withdrawn(model) {
             return Routing::Blocked(format!("{model} was removed. Choose an installed model."));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(tokens) = self.small_request(model, requested) {
+            let answer = self
+                .windows
+                .enqueue(session, run, private, model, claim, Some(tokens));
+            drop(transition);
+            name_route_wait(TurnWait::Model);
+            self.wanted.notify_one();
+            return answer.await.unwrap_or_else(|_| None.into());
         }
         if requested == Some(FULL_CONTEXT_TOKENS)
             && self.offers_full_window(model)
@@ -1681,13 +1715,17 @@ impl EngineRoutes {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         // The thread can be descheduled after the admission check.
         // An elapsed deadline must wake an unsent route immediately.
-        let recheck_at = self.solo_boundary();
+        let recheck_at = self
+            .solo_boundary()
+            .into_iter()
+            .chain(self.placement_retry(model, requested))
+            .min();
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let full_context = requested == Some(FULL_CONTEXT_TOKENS);
         // A request can lower only its own model's ceiling.
         let (_, choices) = generation.capacity.of(model);
-        let health = if generation.temporary {
+        let health = if generation.profile != Profile::Ordinary {
             None
         } else {
             self.model_health(&generation.capacity, model).cloned()
@@ -2006,6 +2044,8 @@ impl EngineController {
 
     pub fn exited(&mut self) {
         if let Some(managed) = &mut self.managed {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            managed.routes.restore_single();
             if managed.routes.temporary_window() {
                 // Keep the window closed to new routes until the regular
                 // engine is restored. Cancel only the interrupted request.

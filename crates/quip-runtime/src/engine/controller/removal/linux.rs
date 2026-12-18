@@ -268,21 +268,47 @@ async fn an_added_linux_model_cannot_replace_a_working_primary_before_the_swap()
 
 #[tokio::test]
 async fn a_running_linux_router_can_remove_its_original_model_and_restart_on_the_other() {
-    use crate::engine::llama::tests::linux::launch_fixture_inventory;
+    replace_primary(false).await;
+}
+
+#[tokio::test]
+async fn primary_removal_waits_for_the_catalog_after_a_small_chat() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), replace_primary(true))
+        .await
+        .unwrap();
+}
+
+async fn replace_primary(small: bool) {
+    use crate::engine::llama::tests::linux::launch_fixture_worker;
 
     let (fixture, plan) = Fixture::new();
     let paths = &fixture.paths;
     fixture.install(SECOND);
+    let plan = if small { plan.with_cold_pair() } else { plan };
     let other = plan.replacing(FIRST, Some(SECOND)).unwrap().unwrap();
     let target = other.probe_target().await.unwrap().0.profile;
     let profile = target.digest();
     let receipt = CapacityReceipt::new(target, 131_072, crate::now_ms(), "fixture");
     write_receipt(&paths.state, &receipt).unwrap();
     let state = paths.state.clone();
-    let plan = plan.with_launch(Arc::new(move |config, others, stores| {
+    let plan = plan.with_worker_launch(Arc::new(move |config, others, stores, layout| {
         let runtime = state.join(format!("runtime-{}", quip_types::CommandId::new()));
         Directory::create(&runtime).unwrap();
-        Box::pin(launch_fixture_inventory(config, others, stores, runtime))
+        let slot = (small && others.is_empty()).then(|| {
+            (
+                config.working_directory.join("fixed-slot"),
+                config.context_tokens,
+            )
+        });
+        Box::pin(async move {
+            let engine = launch_fixture_worker(config, others, stores, runtime, layout).await?;
+            // The single-model test child otherwise keeps sleeping
+            // after router exit. Give it the router-owned slot pipe.
+            if let Some((path, tokens)) = slot {
+                std::fs::write(path, tokens.to_string()).unwrap();
+            }
+            Ok(engine)
+        })
     }));
     let (mut controller, config) =
         EngineController::initialize(paths, Some(EnginePlan::Llama(plan)), None)
@@ -300,18 +326,73 @@ async fn a_running_linux_router_can_remove_its_original_model_and_restart_on_the
         assert_eq!(route.provider.model(), id);
         let gate = route.gate.as_ref().unwrap();
         let _lease = gate.acquire().unwrap();
+        // The split fixture owns a real admission lease but emits only
+        // one mock CUDA row. The single-device case covers dispatch.
+        if small {
+            assert!(!routes.small_worker());
+            assert_eq!(route.context_tokens, Some(131_072));
+            return;
+        }
         tokio::time::timeout(std::time::Duration::from_secs(15), gate.check_dispatch())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(routes.resident().as_deref(), Some(id));
     };
-    dispatch(FIRST).await;
+    if small {
+        let route = tokio::spawn({
+            let routes = routes.clone();
+            async move {
+                routes
+                    .route_model(session, None, false, FIRST, Some(131_072))
+                    .await
+                    .unwrap()
+            }
+        });
+        routes.wanted().await;
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        controller.begin_swap();
+        controller.swap_inventory(paths).await.unwrap();
+        controller.ended_swap();
+        let assignment = route.await.unwrap();
+        assert_eq!(assignment.context_tokens, Some(131_072));
+        assert!(routes.small_worker());
+        assert!(routes.probe_conflict().is_none());
+        {
+            let gate = assignment.gate.as_ref().unwrap();
+            let _lease = gate.acquire().unwrap();
+            gate.check_dispatch().await.unwrap();
+            assert_eq!(routes.resident().as_deref(), Some(FIRST));
+        }
+        drop(assignment);
+    } else {
+        dispatch(FIRST).await;
+    }
     let current = fixture.store.load().unwrap();
     fixture
         .store
         .set(&current.stamp, "execution.model", Some(SECOND))
         .unwrap();
+    if small {
+        for _ in 0..2 {
+            let error = controller
+                .remove_model(
+                    paths,
+                    &service,
+                    Some(&mut supervisor),
+                    FIRST,
+                    Removal::Direct { keep_files: true },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Busy);
+            assert_eq!(routes.local_models().len(), 2);
+        }
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        controller.begin_swap();
+        controller.swap_inventory(paths).await.unwrap();
+        controller.ended_swap();
+    }
     let reply = controller
         .remove_model(
             paths,

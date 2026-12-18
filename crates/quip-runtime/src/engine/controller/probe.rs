@@ -426,7 +426,8 @@ impl EngineController {
             .expect("engine routes mutex")
             .as_ref()
             .filter(|generation| {
-                !generation.temporary && Arc::ptr_eq(&capacity, &generation.capacity)
+                generation.profile != super::Profile::Draining
+                    && Arc::ptr_eq(&capacity, &generation.capacity)
             })
             .and_then(|generation| generation.inference.pool_status(model))
             .and_then(quip_types::PoolStatus::notice);
@@ -1064,7 +1065,9 @@ impl EngineRoutes {
         // A pending window may be yielding to an installation or a GPU
         // change. It still needs its receiver, even when no swap is due.
         if self.temporary_window() || self.windows.pending().is_some() {
-            return Some("A chat needs the 1M profile. Retry the probe after it finishes.");
+            return Some(
+                "A chat needs a different context profile. Retry the probe after it finishes.",
+            );
         }
         if self.inventory().waiters > 0 {
             return Some("A chat is waiting for a new model. Retry the probe after it loads.");

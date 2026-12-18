@@ -411,13 +411,15 @@ impl GpuSwitch {
 }
 
 /// The server polls this alongside the model inventory watch. Keep the
-/// in-progress read across select cancellations. Only changed settings
-/// cause a driver query, and a superseded result cannot schedule a swap.
+/// in-progress read across select cancellations. Check a constrained
+/// worker for recovered capacity independently of settings changes.
 pub(crate) struct GpuWatch {
     plan: Arc<EnginePlan>,
     routes: Arc<EngineRoutes>,
     tick: Interval,
     reading: Option<tokio::task::JoinHandle<LaunchGpus>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pressure: Option<tokio::task::JoinHandle<Option<Arc<GenerationActivity>>>>,
     choice: GpuChoice,
     revision: u64,
 }
@@ -437,6 +439,8 @@ impl EngineController {
             routes: managed.routes.clone(),
             tick,
             reading: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            pressure: None,
             choice: GpuChoice::All,
             revision: 0,
         })
@@ -449,6 +453,19 @@ impl EngineController {
             return;
         };
         let switch = &managed.routes.gpus;
+        // A previously idle single worker may lose its free device to
+        // another program. Release only its unsent ticket for re-selection.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if managed.routes.small_worker()
+            && managed
+                .process
+                .as_ref()
+                .and_then(ManagedEngine::gpu_wait)
+                .is_some()
+        {
+            managed.routes.retire_single(true);
+            return;
+        }
         if !switch.pending() || switch.state().rerouting {
             return;
         }
@@ -485,6 +502,24 @@ impl GpuWatch {
             switch.wake();
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(task) = &mut self.pressure {
+            let result = task.await;
+            self.pressure = None;
+            if let Ok(Some(checked)) = result
+                && self
+                    .routes
+                    .sharing_card()
+                    .is_some_and(|live| Arc::ptr_eq(&live, &checked))
+            {
+                *checked.pressure.lock().expect("split pressure") = None;
+                let (active, queued) = self.routes.local_activity();
+                if active + queued > 1 {
+                    self.routes.restore_single();
+                }
+            }
+            return;
+        }
         self.tick.tick().await;
         let mut state = switch.state();
         self.choice = plan.saved_choice();
@@ -512,11 +547,29 @@ impl GpuWatch {
         if notify {
             switch.wake();
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.reading.is_none()
+            && self.routes.local_activity() != (0, 0)
+            && let Some(activity) = self.routes.sharing_card()
+        {
+            let plan = self.plan.clone();
+            self.pressure = Some(tokio::spawn(async move {
+                let EnginePlan::Llama(plan) = plan.as_ref() else {
+                    return None;
+                };
+                let blocked = activity.pressure.lock().expect("split pressure").clone()?;
+                plan.split_available(blocked).await.then_some(activity)
+            }));
+        }
     }
 }
 
 impl Drop for GpuWatch {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(task) = &self.pressure {
+            task.abort();
+        }
         if let Some(task) = &self.reading {
             task.abort();
         }
@@ -668,10 +721,30 @@ impl Managed {
         self.launch_selected(paths, Some(target)).await
     }
 
-    /// A temporary 1M profile is restored on the original devices when
-    /// a saved edit is blocked or its inventory is still being read.
+    /// Restore the ordinary placement after a temporary profile. A
+    /// tightened limit applies even before the watcher's next poll.
     pub(super) async fn restore_gpus(&mut self, paths: &RuntimePaths) -> Result<SwapEnd> {
-        let target = self.routes.gpus.state().ready().cloned();
+        let switch = &self.routes.gpus;
+        // The previous router has already stopped. A settings save can
+        // precede the watcher by a full poll, or race its inventory read.
+        // Resolve binding reductions here instead of attempting to launch
+        // the old, now forbidden, device set. Never hold state across I/O.
+        if let EnginePlan::Llama(plan) = self.plan.as_ref() {
+            while !self.routes.swap_stop_requested()
+                && !switch.window_allowed(&self.plan)
+                && switch.reading_limit()
+            {
+                let choice = plan.saved_choice();
+                let observed = plan.read_choice(choice.clone()).await;
+                let mut state = switch.state();
+                if plan.saved_choice() == choice && state.ready().is_none() {
+                    state.observed(choice, observed.reading.as_deref());
+                    drop(state);
+                    switch.wake();
+                }
+            }
+        }
+        let target = switch.state().ready().cloned();
         self.launch_selected(paths, target).await
     }
 

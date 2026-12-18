@@ -13,6 +13,8 @@ struct Request {
     private: bool,
     model: String,
     claim: removal::Claim,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    small: Option<u64>,
     reply: oneshot::Sender<Routing>,
 }
 
@@ -29,6 +31,11 @@ pub(super) struct Windows {
     pending: Mutex<Vec<Request>>,
     retry: Mutex<Option<Instant>>,
     restore_by: Mutex<Option<Instant>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    backoff: Mutex<Option<Instant>>,
+    // A live GPU wait needs a fresh choice immediately after draining.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    reselect: AtomicBool,
 }
 
 impl Default for Windows {
@@ -41,6 +48,10 @@ impl Default for Windows {
             pending: Mutex::default(),
             retry: Mutex::default(),
             restore_by: Mutex::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            backoff: Mutex::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            reselect: AtomicBool::default(),
         }
     }
 }
@@ -92,6 +103,26 @@ impl Windows {
         model: &str,
         claim: removal::Claim,
     ) -> oneshot::Receiver<Routing> {
+        self.enqueue(
+            session,
+            run,
+            private,
+            model,
+            claim,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
+        )
+    }
+
+    pub(super) fn enqueue(
+        &self,
+        session: SessionId,
+        run: Option<RunId>,
+        private: bool,
+        model: &str,
+        claim: removal::Claim,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] small: Option<u64>,
+    ) -> oneshot::Receiver<Routing> {
         let (reply, receive) = oneshot::channel();
         let mut pending = self.pending.lock().expect("window queue");
         pending.retain(|request| !request.reply.is_closed());
@@ -101,6 +132,8 @@ impl Windows {
             private,
             model: model.into(),
             claim,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            small,
             reply,
         });
         receive
@@ -108,6 +141,8 @@ impl Windows {
 
     pub(super) fn cancel_pending(&self) {
         self.pending.lock().expect("window queue").clear();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        self.reselect.store(false, Ordering::Release);
         self.reset_deadlines();
     }
 
@@ -167,7 +202,7 @@ impl EngineRoutes {
         let capacity = Arc::new(GenerationCapacity::new(&config));
         let inference = config.managed_inference.take().expect("managed inference");
         *self.current.lock().expect("engine routes mutex") = Some(Generation {
-            temporary: true,
+            profile: Profile::Draining,
             inference,
             capacity,
             activity: Arc::default(),
@@ -191,12 +226,21 @@ impl EngineRoutes {
         true
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn small_worker(&self) -> bool {
+        self.current
+            .lock()
+            .expect("engine routes mutex")
+            .as_ref()
+            .is_some_and(|g| g.profile == Profile::SingleCard)
+    }
+
     pub(super) fn temporary_window(&self) -> bool {
         self.current
             .lock()
             .expect("engine routes mutex")
             .as_ref()
-            .is_some_and(|generation| generation.temporary)
+            .is_some_and(|generation| generation.profile == Profile::Draining)
     }
 
     /// A non-forced stop must refuse pending work before it interrupts a
@@ -311,6 +355,10 @@ impl Managed {
             }
             queue.pop()
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if pending.as_ref().is_some_and(|r| r.small.is_some()) {
+            return self.try_small(paths, pending.expect("small request")).await;
+        }
         // The ordinary generation may still be draining an abandoned
         // stream after its last healthy assignment finished. Release the
         // head of the FIFO without interrupting that generation or marking
@@ -324,7 +372,7 @@ impl Managed {
             return Ok(SwapEnd::Unchanged);
         }
         // Once its sole assignment is gone, a cancelled load or a hung
-        // status read on the private 1M worker must not strand the queue.
+        // status read on a private worker must not strand the queue.
         // The ordinary engine still requires a successful drain.
         let permit = if restore {
             let deadline = *routes
@@ -471,6 +519,13 @@ impl Managed {
             Ok(end @ (SwapEnd::Stopped | SwapEnd::Reverted)) => return Ok(end),
             Ok(_) => {}
         }
+        // Measure the cooldown from publication, even after a slow
+        // startup. A waiting single-card load instead needs an immediate
+        // chance to pick a free card, while keeping its original ticket.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if !routes.windows.reselect.swap(false, Ordering::AcqRel) {
+            routes.placement_backoff();
+        }
         Ok(if restore {
             SwapEnd::WindowChanged
         } else {
@@ -478,6 +533,9 @@ impl Managed {
         })
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod single;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

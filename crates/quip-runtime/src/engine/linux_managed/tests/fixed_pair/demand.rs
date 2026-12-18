@@ -1,0 +1,642 @@
+use super::*;
+use crate::{
+    capacity::host::gpu::{
+        GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage,
+        tests::{FIRST, FakeGpus, SECOND, indexed},
+    },
+    engine::controller::{EngineController, EnginePlan, SwapCheck, SwapEnd},
+};
+use quip_agent::executor::InferenceRoute;
+use quip_types::{EngineCommand, SessionId};
+use std::{
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
+use tokio::time::timeout;
+
+#[derive(Default)]
+struct Pressure {
+    inventory: FakeGpus,
+    short: AtomicBool,
+    foreign: AtomicBool,
+    preempt: Mutex<Option<Arc<EngineRoutes>>>,
+}
+
+fn foreign_job() -> GpuComputeApp {
+    GpuComputeApp {
+        gpu_uuid: SECOND.into(),
+        pid: 24,
+        used_mib: Some(1),
+    }
+}
+
+impl GpuInventory for Pressure {
+    fn devices(&self) -> std::io::Result<Vec<GpuDevice>> {
+        // Run on the inventory thread, after the controller claimed the
+        // pending request and before it can start stopping the old router.
+        if let Some(routes) = self.preempt.lock().unwrap().take() {
+            assert!(routes.stop_swap());
+        }
+        self.inventory.devices()
+    }
+    fn details(&self) -> std::io::Result<Vec<GpuDetails>> {
+        self.inventory.details()
+    }
+    fn usage(&self) -> std::io::Result<Vec<GpuUsage>> {
+        self.inventory.usage()
+    }
+    fn compute_apps(&self) -> std::io::Result<Vec<GpuComputeApp>> {
+        let mut apps = self.inventory.compute_apps()?;
+        if self.foreign.load(Ordering::SeqCst) {
+            apps.push(foreign_job());
+        }
+        Ok(apps)
+    }
+    fn available_ram_kib(&self) -> Option<u64> {
+        self.inventory.available_ram_kib()
+    }
+    fn free_memory(&self) -> std::io::Result<Vec<GpuFreeMemory>> {
+        let mut free = self.inventory.free_memory()?;
+        if self.short.load(Ordering::SeqCst) {
+            free[0].free_mib = Some(512);
+        }
+        Ok(free)
+    }
+}
+
+const SMALL: u64 = 131_072;
+const LARGE: u64 = 262_144;
+
+async fn swap(controller: &mut EngineController, paths: &RuntimePaths) -> SwapEnd {
+    assert_eq!(controller.routes().unwrap().swap_check(), SwapCheck::Due);
+    controller.begin_swap();
+    let end = controller.swap_inventory(paths).await.unwrap();
+    controller.ended_swap();
+    end
+}
+
+async fn dispatch(route: &InferenceRoute, routes: &EngineRoutes) {
+    let gate = route.gate.as_ref().unwrap();
+    let _lease = gate.acquire().unwrap();
+    let _permit = route.permit.acquire().await.unwrap();
+    gate.check_dispatch().await.unwrap();
+    assert_eq!(routes.resident().as_deref(), Some(PRIMARY));
+}
+
+async fn after_idle(
+    controller: &mut EngineController,
+    paths: &RuntimePaths,
+    pressure: &Pressure,
+    worker: &Path,
+) {
+    let routes = controller.routes().unwrap();
+    // Let the real idle task unload the child before changing both the
+    // fake driver's placement inventory and the router's admission read.
+    while !worker.join("unloads").exists() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (_, status) = controller
+        .process()
+        .unwrap()
+        .status()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.loaded_models, 0);
+    pressure.foreign.store(true, Ordering::SeqCst);
+    std::fs::write(worker.join("foreign-job"), []).unwrap();
+
+    let session = SessionId::new();
+    let request = || routes.route_model(session, None, false, PRIMARY, Some(SMALL));
+    let waiting = request().await.unwrap();
+    let ticket = {
+        let gate = waiting.gate.as_ref().unwrap();
+        let _lease = gate.acquire().unwrap();
+        let _permit = waiting.permit.acquire().await.unwrap();
+        let mut check = gate.check_dispatch();
+        while controller.process().unwrap().gpu_wait().is_none() {
+            tokio::select! {
+                result = &mut check => panic!("expected a GPU wait, got {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+        controller.observe_gpu_wait();
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        let ticket = gate.reroute().await;
+        assert!(!waiting.revoked.is_cancelled());
+        ticket
+    };
+    drop(waiting);
+
+    // Keep the original ticket across the ordinary restore and fresh
+    // selection. Neither the blocked secondary nor the split may load.
+    let mut retry = Box::pin(request());
+    for _ in 0..2 {
+        tokio::select! {
+            biased;
+            _ = &mut retry => panic!("assigned before reselecting a free GPU"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(matches!(
+            swap(controller, paths).await,
+            SwapEnd::WindowChanged
+        ));
+    }
+    let route = retry.await.unwrap();
+    drop(ticket);
+    assert_eq!(route.context_tokens, Some(SMALL));
+    assert_eq!(routes.choices_of(PRIMARY).effective(None), LARGE);
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    dispatch(&route, &routes).await;
+}
+
+fn request(
+    routes: &Arc<EngineRoutes>,
+    window: Option<u64>,
+) -> tokio::task::JoinHandle<InferenceRoute> {
+    let routes = routes.clone();
+    tokio::spawn(async move {
+        routes
+            .route_model(SessionId::new(), None, false, PRIMARY, window)
+            .await
+            .expect("routed request")
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demand {
+    Larger,
+    Concurrent,
+    Busy,
+    LessFree,
+    Reverse,
+    Failed,
+    Cancel,
+    Simultaneous,
+    Sharing,
+    CancelLaunch,
+    Exit,
+    Capped,
+    Duplicate,
+    LostSpace,
+    Unsent,
+    Edited,
+    Preempted,
+    AfterIdle,
+}
+
+async fn switches(case: Demand) {
+    let (first_free, second_free) = (
+        24_564,
+        if case == Demand::LessFree {
+            512
+        } else {
+            24_564
+        },
+    );
+    let preferred = if matches!(
+        case,
+        Demand::Busy
+            | Demand::Sharing
+            | Demand::LessFree
+            | Demand::Reverse
+            | Demand::Capped
+            | Demand::Duplicate
+    ) {
+        FIRST
+    } else {
+        SECOND
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (mut plan, paths) = fixture(root.path());
+    let mut inventory = two_rtx_4090s();
+    inventory.details = Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]);
+    if case == Demand::Busy {
+        inventory.apps = vec![foreign_job()];
+    }
+    if case == Demand::Reverse {
+        inventory.details = Some(vec![indexed(SECOND, 0), indexed(FIRST, 1)]);
+    }
+    inventory.free = vec![
+        GpuFreeMemory {
+            uuid: SECOND.into(),
+            free_mib: Some(second_free),
+        },
+        GpuFreeMemory {
+            uuid: FIRST.into(),
+            free_mib: Some(first_free),
+        },
+    ];
+    if case == Demand::Capped {
+        plan = plan.with_gpu_choice(GpuChoiceReader::new(
+            None,
+            GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 60)].into()),
+        ));
+    }
+    if case == Demand::Duplicate {
+        inventory.free.push(inventory.free[0].clone());
+    }
+    if case == Demand::AfterIdle {
+        plan.managed.idle_timeout_seconds = 1;
+    }
+    let pressure = Arc::new(Pressure {
+        inventory,
+        ..Default::default()
+    });
+    pressure
+        .foreign
+        .store(case == Demand::Sharing, Ordering::SeqCst);
+    plan = plan.with_inventory(pressure.clone());
+    let launches = Arc::new(AtomicUsize::new(0));
+    let secondary = Arc::new(Mutex::new(None));
+    plan.launch = Some(Arc::new({
+        let root = root.path().to_path_buf();
+        let count = launches.clone();
+        let pressure = pressure.clone();
+        let store = plan.gpu_choice.store.clone();
+        let secondary = secondary.clone();
+        move |primary, others, stores, layout| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            let cards = primary.gpu_reading.as_ref().unwrap().selection.launched();
+            if index == 1 {
+                assert_eq!(cards.len(), 1);
+                assert_eq!(cards[0].device.uuid, preferred);
+                assert_eq!(u64::from(primary.context_tokens), SMALL);
+                assert!(others.is_empty());
+                if case == Demand::LostSpace {
+                    pressure.short.store(true, Ordering::SeqCst);
+                }
+                if case == Demand::Edited {
+                    choose(store.as_ref().unwrap(), Some(&format!(r#"["{FIRST}"]"#)));
+                }
+                if case == Demand::AfterIdle {
+                    *secondary.lock().unwrap() = Some(primary.working_directory.clone());
+                }
+                if case == Demand::Failed {
+                    return Box::pin(async { Err(LlamaError::StartupExit) });
+                }
+            } else if index == 2 && matches!(case, Demand::LostSpace | Demand::Edited)
+                || index == 3 && case == Demand::AfterIdle
+            {
+                assert_eq!(cards.len(), 1);
+                assert_eq!(cards[0].device.uuid, FIRST);
+                assert_eq!(u64::from(primary.context_tokens), SMALL);
+                assert!(others.is_empty());
+            } else {
+                assert_eq!(cards.len(), 2);
+                assert_eq!(u64::from(primary.context_tokens), LARGE);
+            }
+            let busy = (case == Demand::Sharing && index == 0)
+                .then(|| primary.working_directory.join("foreign-job"));
+            let runtime = private(root.join(format!("worker-{index}")));
+            let slot = (cards.len() == 1).then(|| primary.working_directory.join("fixed-slot"));
+            Box::pin(async move {
+                let engine =
+                    launch_fixture_worker(primary, others, stores, runtime, layout).await?;
+                if let Some(path) = busy {
+                    std::fs::write(path, []).unwrap();
+                }
+                // The fake model should exit on router pipe closure.
+                if let Some(slot) = slot {
+                    std::fs::write(slot, SMALL.to_string()).unwrap();
+                }
+                Ok(engine)
+            })
+        }
+    }));
+    let (mut controller, _) =
+        EngineController::initialize(&paths, Some(EnginePlan::Llama(plan)), None)
+            .await
+            .unwrap();
+    let routes = controller.routes().unwrap();
+    let capacity = crate::capacity::read_applied(&paths.state).unwrap();
+    let first = request(&routes, Some(SMALL));
+    tokio::task::yield_now().await;
+    assert!(!first.is_finished());
+    if case == Demand::Preempted {
+        let original = controller.monitor().process_id.unwrap();
+        *pressure.preempt.lock().unwrap() = Some(routes.clone());
+        assert!(matches!(
+            swap(&mut controller, &paths).await,
+            SwapEnd::Unchanged
+        ));
+        assert!(pressure.preempt.lock().unwrap().is_none());
+        assert_eq!(controller.monitor().process_id, Some(original));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        assert!(!first.is_finished());
+        // The same request now goes through the normal success path.
+    }
+    if case == Demand::Cancel {
+        first.abort();
+        assert!(first.await.err().unwrap().is_cancelled());
+        assert_ne!(routes.swap_check(), SwapCheck::Due);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+    } else if case == Demand::Sharing {
+        let mut ready = vec![first];
+        for _ in 1..5 {
+            ready.push(request(&routes, Some(SMALL)));
+        }
+        tokio::task::yield_now().await;
+        let _ = swap(&mut controller, &paths).await;
+        let mut assigned = Vec::new();
+        for ticket in ready {
+            let route = ticket.await.unwrap();
+            assert_eq!(route.context_tokens, Some(SMALL));
+            assigned.push(route);
+        }
+        // Dispatch through the actual loader. A split that simply
+        // grants every route a window will hang on the foreign process.
+        for route in &assigned {
+            timeout(Duration::from_secs(5), dispatch(route, &routes))
+                .await
+                .unwrap();
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        // An ongoing answer must never be revoked when pressure lifts.
+        // Competing small chats alone should recover the split.
+        let mut watcher = controller.gpu_watch().unwrap();
+        let held = assigned[0].permit.acquire().await.unwrap();
+        watcher.changed().await;
+        watcher.changed().await;
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        pressure.foreign.store(false, Ordering::SeqCst);
+        timeout(Duration::from_secs(8), async {
+            while routes.swap_check() == SwapCheck::None {
+                watcher.changed().await;
+            }
+        })
+        .await
+        .expect("capacity must recover without a new request");
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        assert!(assigned.iter().all(|r| !r.revoked.is_cancelled()));
+        drop(held);
+        drop(assigned);
+        assert_eq!(routes.swap_check(), SwapCheck::Due);
+        let full = request(&routes, Some(LARGE));
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            swap(&mut controller, &paths).await,
+            SwapEnd::WindowChanged
+        ));
+        let full = full.await.unwrap();
+        assert_eq!(full.context_tokens, Some(LARGE));
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+    } else if case == Demand::Simultaneous {
+        let second = request(&routes, Some(SMALL));
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            swap(&mut controller, &paths).await,
+            SwapEnd::Unchanged
+        ));
+        let a = first.await.unwrap();
+        let b = second.await.unwrap();
+        assert_eq!(
+            (a.context_tokens, b.context_tokens),
+            (Some(SMALL), Some(SMALL))
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+    } else if case == Demand::CancelLaunch {
+        let abort = async {
+            while launches.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+            first.abort();
+            assert!(first.await.err().unwrap().is_cancelled());
+        };
+        let (end, ()) = tokio::join!(swap(&mut controller, &paths), abort);
+        assert!(matches!(end, SwapEnd::Reverted));
+        assert_eq!(
+            request(&routes, None).await.unwrap().context_tokens,
+            Some(LARGE)
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+    } else if case == Demand::Edited {
+        // No GPU watcher runs in this test. The launch must reread the
+        // saved selection before choosing what can safely be restored.
+        let end = swap(&mut controller, &paths).await;
+        assert!(matches!(end, SwapEnd::Reverted));
+        let route = first.await.unwrap();
+        assert_eq!(route.context_tokens, Some(SMALL));
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        assert_eq!(routes.choices_of(PRIMARY).effective(None), SMALL);
+        assert!(controller.monitor().next_gpus.is_none());
+        dispatch(&route, &routes).await;
+    } else if case == Demand::Failed {
+        assert!(matches!(
+            swap(&mut controller, &paths).await,
+            SwapEnd::Reverted
+        ));
+        assert_eq!(first.await.unwrap().context_tokens, Some(SMALL));
+        assert_eq!(
+            request(&routes, Some(SMALL)).await.unwrap().context_tokens,
+            Some(SMALL)
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+    } else {
+        assert!(matches!(
+            swap(&mut controller, &paths).await,
+            SwapEnd::WindowChanged
+        ));
+        let first = first.await.unwrap();
+        assert_eq!(first.context_tokens, Some(SMALL));
+        assert_eq!(routes.choices_of(PRIMARY).effective(None), LARGE);
+        assert_eq!(
+            capacity,
+            crate::capacity::read_applied(&paths.state).unwrap()
+        );
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        if matches!(case, Demand::LostSpace | Demand::AfterIdle) {
+            dispatch(&first, &routes).await;
+        }
+        drop(first);
+        if case == Demand::AfterIdle {
+            let worker = secondary.lock().unwrap().take().unwrap();
+            after_idle(&mut controller, &paths, &pressure, &worker).await;
+            assert_eq!(launches.load(Ordering::SeqCst), 4);
+        } else {
+            let again = request(&routes, Some(SMALL)).await.unwrap();
+            assert_eq!(again.context_tokens, Some(SMALL));
+            let launched = if case == Demand::LostSpace { 3 } else { 2 };
+            assert_eq!(launches.load(Ordering::SeqCst), launched);
+            if case == Demand::LostSpace {
+                dispatch(&again, &routes).await;
+            }
+            if case == Demand::Exit {
+                controller.process().unwrap().force_stop().await.unwrap();
+                controller.exited();
+                assert!(again.revoked.is_cancelled());
+            }
+            let wanted = (case == Demand::Concurrent).then_some(SMALL);
+            let next = request(&routes, wanted);
+            tokio::task::yield_now().await;
+            assert!(!next.is_finished());
+            assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+            if case == Demand::Unsent {
+                let guard = again.gate.as_ref().unwrap();
+                let ticket = timeout(Duration::from_secs(1), guard.reroute())
+                    .await
+                    .unwrap();
+                assert!(!again.revoked.is_cancelled());
+                drop(ticket);
+            }
+            assert_eq!(again.revoked.is_cancelled(), case == Demand::Exit);
+            drop(again);
+            assert!(matches!(
+                swap(&mut controller, &paths).await,
+                SwapEnd::WindowChanged
+            ));
+            let large = next.await.unwrap();
+            assert_eq!(large.context_tokens, Some(wanted.unwrap_or(LARGE)));
+            assert_eq!(launches.load(Ordering::SeqCst), launched + 1);
+            drop(large);
+        }
+    }
+    // Reloading the ordinary router records its new activation time.
+    // Everything else, including the measured configuration, must agree.
+    let mut restored = crate::capacity::read_applied(&paths.state)
+        .unwrap()
+        .unwrap();
+    let expected = capacity.unwrap();
+    if case == Demand::Edited {
+        assert_eq!(expected.gpus, [FIRST, SECOND]);
+        assert_eq!(restored.gpus, [FIRST]);
+        assert_eq!(restored.context_tokens, SMALL);
+        assert_eq!(restored.model, expected.model);
+    } else {
+        restored.applied_at_ms = expected.applied_at_ms;
+        assert_eq!(restored, expected);
+    }
+    controller
+        .command(&paths, EngineCommand::Stop { force: true })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cold_small_requests_reuse_the_secondary_until_larger_demand() {
+    timeout(Duration::from_secs(25), switches(Demand::Larger))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_contending_small_chat_restores_the_split_once() {
+    timeout(Duration::from_secs(25), switches(Demand::Concurrent))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_foreign_compute_job_disqualifies_the_secondary() {
+    timeout(Duration::from_secs(25), switches(Demand::Busy))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_small_chat_can_use_the_primary_if_only_it_has_room() {
+    timeout(Duration::from_secs(25), switches(Demand::LessFree))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn driver_index_breaks_ties_independently_of_inventory_order() {
+    timeout(Duration::from_secs(25), switches(Demand::Reverse))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_missed_optional_placement_serves_the_original_ticket() {
+    timeout(Duration::from_secs(25), switches(Demand::Failed))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_before_placement_leaves_the_router_untouched() {
+    timeout(Duration::from_secs(25), switches(Demand::Cancel))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn simultaneous_small_chats_start_on_the_split() {
+    timeout(Duration::from_secs(25), switches(Demand::Simultaneous))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_during_launch_restores_the_ordinary_router() {
+    timeout(Duration::from_secs(25), switches(Demand::CancelLaunch))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unexpected_single_exit_reopens_the_ordinary_queue() {
+    timeout(Duration::from_secs(25), switches(Demand::Exit))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_capped_secondary_can_yield_to_an_uncapped_primary() {
+    timeout(Duration::from_secs(25), switches(Demand::Capped))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_usage_does_not_authorize_a_device() {
+    timeout(Duration::from_secs(25), switches(Demand::Duplicate))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_card_that_loses_space_during_startup_is_never_published() {
+    timeout(Duration::from_secs(25), switches(Demand::LostSpace))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_change_during_launch_restores_only_the_remaining_card_without_a_watcher() {
+    timeout(Duration::from_secs(25), switches(Demand::Edited))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_preempted_inventory_read_keeps_the_original_small_request() {
+    timeout(Duration::from_secs(25), switches(Demand::Preempted))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_foreign_job_after_idle_unload_moves_the_unsent_ticket_to_the_free_card() {
+    timeout(Duration::from_secs(30), switches(Demand::AfterIdle))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn promotion_hands_an_unsent_route_a_priority_ticket_without_revocation() {
+    timeout(Duration::from_secs(25), switches(Demand::Unsent))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_small_chats_share_a_free_card_while_another_program_blocks_the_split() {
+    timeout(Duration::from_secs(30), switches(Demand::Sharing))
+        .await
+        .unwrap();
+}

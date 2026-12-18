@@ -1613,11 +1613,46 @@ pub(crate) mod linux {
             worker.library_directory = runtime.clone();
         }
         write_fixture_router(&first);
+        let foreign = generation.join("foreign-job");
+        let idle = idle_gpu();
+        let selected = first
+            .gpu_reading
+            .as_ref()
+            .unwrap()
+            .selection
+            .launched()
+            .iter()
+            .map(|g| g.device.uuid.clone())
+            .collect::<Vec<_>>();
+        let devices = listing(&selected.iter().map(String::as_str).collect::<Vec<_>>());
         let gpu = GpuSet::of(
             first.gpu_reading.as_deref().unwrap(),
             "595.91.07".into(),
-            idle_gpu(),
-            listing(&FIXTURE_GPUS[..1]),
+            Arc::new(move |devices| {
+                let mut state = idle(devices)?;
+                let template = state.devices.remove(0);
+                for (index, uuid) in selected.iter().enumerate() {
+                    state.devices.push(gpu::DeviceState {
+                        uuid: uuid.clone(),
+                        index: Some(index as u32),
+                        ..template.clone()
+                    });
+                }
+                if foreign.exists() {
+                    state
+                        .devices
+                        .last_mut()
+                        .unwrap()
+                        .foreign
+                        .push(gpu::ComputeApp {
+                            pid: 24,
+                            name: Some("fixture job".into()),
+                            used_mib: Some(1),
+                        });
+                }
+                Ok(state)
+            }),
+            devices,
         )?;
         let engine =
             LlamaEngine::launch_inventory(first, Some(gpu), others, stores, layout).await?;

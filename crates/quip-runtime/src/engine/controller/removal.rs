@@ -337,6 +337,19 @@ impl EngineController {
         let mut replacement = None;
         if let Some(managed) = &mut self.managed {
             replacement = managed.replacement(model, default.as_deref(), &action)?;
+            // Only the ordinary engine pins replacement profiles. Restore
+            // those before withdrawing its primary model or its receipt.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if action != Removal::Preview
+                && replacement.is_some()
+                && (managed.routes.small_worker() || managed.routes.temporary_window())
+            {
+                managed.routes.restore_single();
+                return Err(protocol(
+                    ErrorCode::Busy,
+                    "Restoring the installed models. Retry removal when the engine is ready.",
+                ));
+            }
             if managed.routes.resident().as_deref() == Some(model)
                 && let Some(process) = managed.process.as_mut()
                 && let Some((_, state)) = process.status().await.map_err(|_| {

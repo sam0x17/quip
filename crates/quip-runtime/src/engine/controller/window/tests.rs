@@ -284,6 +284,35 @@ async fn ready(request: tokio::task::JoinHandle<Routing>, tokens: u64) -> Box<In
     route
 }
 
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_small_request_waiting_for_the_split_rechecks_at_the_end_of_the_cooldown() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    // This fixture initially pins the first device, even with two present.
+    fixture.choose(None).await;
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    let routes = &fixture.routes;
+    let session = SessionId::new();
+    let until = Instant::now() + Duration::from_secs(1);
+    *routes.windows.backoff.lock().unwrap() = Some(until);
+    let route =
+        bounded(routes.route_model(session, None, false, &fixture.model, Some(SINGLE_CONTEXT)))
+            .await
+            .unwrap();
+    assert_eq!(route.context_limit, Some(SPLIT_CONTEXT));
+    let ticket = bounded(route.gate.as_ref().unwrap().reroute()).await;
+    assert!(Instant::now() >= until);
+    assert!(!route.revoked.is_cancelled());
+    assert!(routes.gpus.ticket((session, None)).is_some());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+    drop(route);
+    drop(ticket);
+    fixture.stop().await;
+}
+
 #[tokio::test]
 async fn one_full_window_drains_then_restores_the_normal_profile_in_order() {
     let mut fixture = Fixture::start().await;

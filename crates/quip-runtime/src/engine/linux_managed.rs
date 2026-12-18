@@ -243,6 +243,8 @@ pub(super) mod publication;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod recovery;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) mod single;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use recovery::Recovery;
 mod inventory;
 use inventory::{OtherModel, Stores};
@@ -1912,20 +1914,13 @@ mod tests {
 
     /// A two-GPU host whose legacy GPU is `FIRST`, with the settings in
     /// `store` and the GPU inventory `inventory`.
-    fn two_gpu_plan(
-        root: &Path,
-        inventory: crate::capacity::host::gpu::tests::FakeGpus,
-    ) -> (ManagedLlamaPlan, SettingsStore) {
+    fn two_gpu_host() -> HostFacts {
         use crate::capacity::host::{
             LinuxFacts, PlatformFacts,
             gpu::tests::{FIRST, SECOND},
             linux::KernelGpu,
         };
-        let (plan, settings) =
-            fixture_plan(&private(root.join("plan")), ManagedLlamaSettings::default());
-        let store = SettingsStore::open(private(root.join("config"))).unwrap();
-        store.initialize(settings).unwrap();
-        let host = HostFacts {
+        HostFacts {
             os: "linux".into(),
             arch: "x86_64".into(),
             platform: PlatformFacts::Linux(LinuxFacts {
@@ -1940,7 +1935,18 @@ mod tests {
                     .collect(),
                 driver: Some("595.91.07".into()),
             }),
-        };
+        }
+    }
+
+    fn two_gpu_plan(
+        root: &Path,
+        inventory: crate::capacity::host::gpu::tests::FakeGpus,
+    ) -> (ManagedLlamaPlan, SettingsStore) {
+        let (plan, settings) =
+            fixture_plan(&private(root.join("plan")), ManagedLlamaSettings::default());
+        let store = SettingsStore::open(private(root.join("config"))).unwrap();
+        store.initialize(settings).unwrap();
+        let host = two_gpu_host();
         let plan = plan
             .with_host(Arc::new(move || host.clone()))
             .with_inventory(Arc::new(inventory))
@@ -1961,6 +1967,37 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     impl ManagedLlamaPlan {
+        pub(in crate::engine) fn with_worker_launch(mut self, launch: WorkerLaunch) -> Self {
+            self.launch = Some(launch);
+            self
+        }
+
+        pub(in crate::engine) fn with_cold_pair(self) -> Self {
+            use crate::capacity::host::{
+                PlatformFacts,
+                gpu::{
+                    GpuFreeMemory,
+                    tests::{FIRST, SECOND, indexed},
+                },
+            };
+            let mut inventory = two_rtx_4090s();
+            inventory.details = Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]);
+            inventory.free = [FIRST, SECOND]
+                .into_iter()
+                .map(|uuid| GpuFreeMemory {
+                    uuid: uuid.into(),
+                    free_mib: Some(24_564),
+                })
+                .collect();
+            let mut host = two_gpu_host();
+            let PlatformFacts::Linux(linux) = &mut host.platform else {
+                unreachable!()
+            };
+            linux.cpu = Some("fixture cpu".into());
+            self.with_host(Arc::new(move || host.clone()))
+                .with_inventory(Arc::new(inventory))
+        }
+
         /// Verified primary and a single-slot companion on the same fake router.
         pub(in crate::engine) fn pair_for_controller(
             root: &Path,
