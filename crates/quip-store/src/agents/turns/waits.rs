@@ -99,13 +99,13 @@ fn register(
 ) -> Result<bool> {
     let run = commands::executing_run(c, lease, false)?;
     require_admission(c, run.session_id)?;
-    let tool = tool(c, invocation)?;
-    if tool.run_id != run.id || tool.state != ToolState::Started || tool.name != "agent_wait" {
+    let call = tool(c, invocation)?;
+    if call.run_id != run.id || call.state != ToolState::Started || call.name != "agent_wait" {
         return Err(StoreError::Conflict(
             "wait needs a started agent_wait invocation from its executor".into(),
         ));
     }
-    if tool.arguments != serde_json::to_value(condition)? {
+    if call.arguments != serde_json::to_value(condition)? {
         return Err(StoreError::Invalid(
             "wait differs from the journaled invocation arguments".into(),
         ));
@@ -128,8 +128,10 @@ fn register(
         if previous.invocation == invocation && &previous.condition == condition {
             return Ok(!previous.retired && !resolved(c, &previous)?);
         }
-        // A message may have ended a timer and continued the same run.
-        if !previous.retired || !matches!(previous.condition, AgentWait::Timer { .. }) {
+        // A run can consume the reply or report it was waiting for, or
+        // receive input during a timer, then continue on this same lease.
+        // Keep the registration while its call can still need recovery.
+        if !previous.retired || tool(c, previous.invocation)?.state != ToolState::Settled {
             return Err(StoreError::Conflict(
                 "executor already registered a different wait".into(),
             ));

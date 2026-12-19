@@ -1160,6 +1160,25 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When an answer or a child report arrives before the current turn
+  ends, the agent can read it and set another wait in the same turn.
+  Previously, Quip could reject the new wait even after the first
+  one had ended.
+- Both steps of the model picker hide shortcuts that a global key
+  binding already uses.
+- After compaction, Quip shows both the local ID for rereading an
+  external message and the ID for replying through the original service.
+  This lets a chat retrieve a Gent request without guessing which ID to use.
+- When you use a keyboard shortcut to fork or navigate a chat, Quip
+  preserves any unsent edit and its attachments in the original chat.
+  Messages restored from history stay literal, even when they start
+  with a command prefix. After a pause, the Ctrl+D hint returns when
+  the editor is empty and there are no staged files.
+- Cancelling manual compaction stops a pending token count. If you
+  change how Quip marks untrusted data during compaction, Quip rebuilds
+  the summary input before sending the next chunk. On Mac, Quip checks
+  for settings changes after waiting for the previous cache write.
+
 - Pausing a child during compaction now stops a pending summary
   request and leaves the last committed history intact. If you turn
   on Block images while a reply is waiting for memory, Quip rebuilds

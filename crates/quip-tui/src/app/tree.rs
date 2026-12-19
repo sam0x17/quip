@@ -745,9 +745,13 @@ impl App {
                                 selected: 0,
                             });
                         }
-                        Mode::Fork => {
-                            self.apply_tree(session, branch, TreeMutation::Fork(node), actions)
-                        }
+                        Mode::Fork => self.apply_tree(
+                            session,
+                            branch,
+                            TreeMutation::Fork(node),
+                            actions,
+                            None,
+                        ),
                     }
                 }
                 return;
@@ -900,12 +904,16 @@ impl App {
         tree.rebuild(Some(target));
     }
 
-    pub(super) fn clone_session(&mut self, actions: &mpsc::Sender<Action>) {
+    pub(super) fn clone_session(&mut self, command: &str, actions: &mpsc::Sender<Action>) -> bool {
         match (self.session.clone(), self.branch.clone()) {
             (Some(session), Some(branch)) if branch.head.is_some() => {
-                self.apply_tree(session, branch, TreeMutation::Clone, actions);
+                self.apply_tree(session, branch, TreeMutation::Clone, actions, Some(command));
+                self.pending
             }
-            _ => self.notice("Nothing to clone yet".into()),
+            _ => {
+                self.notice("Nothing to clone yet".into());
+                true
+            }
         }
     }
 
@@ -915,6 +923,7 @@ impl App {
         branch: Branch,
         mutation: TreeMutation,
         actions: &mpsc::Sender<Action>,
+        command: Option<&str>,
     ) {
         if self.is_working() {
             self.status =
@@ -922,17 +931,17 @@ impl App {
             self.tree = None;
             return;
         }
-        self.pending = self.send(
+        self.pending = self.send_with_command(
             actions,
             Action::ApplyTree {
                 session,
                 branch,
                 mutation,
             },
+            command,
         );
         if self.pending {
             self.tree = None;
-            self.switching = true;
             self.status = "Opening selected history…".into();
         }
     }
@@ -983,6 +992,202 @@ mod tests {
         app.open_tree(mode, &actions);
         assert!(app.pending);
         receiver
+    }
+
+    fn confirm_history(
+        app: &mut App,
+        mode: Mode,
+        actions: &mpsc::Sender<Action>,
+        receiver: &mut mpsc::Receiver<Action>,
+    ) {
+        let action = if mode == Mode::Tree {
+            AppSessionTree
+        } else {
+            AppSessionFork
+        };
+        app.set_keymap(Keymap::test_bindings(&[(action, "f2")]));
+        app.preferences.ui.tree_filter_mode = TreeFilterMode::UserOnly;
+        app.key(key(KeyCode::F(2), KeyModifiers::NONE), actions);
+        assert!(matches!(receiver.try_recv(), Ok(Action::ReadTree { .. })));
+        app.tree_page(chat(app), None);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions);
+    }
+
+    fn attach(app: &mut App, session: Session, branch: Branch) {
+        app.update(crate::network::Update::Attached {
+            session: Box::new(session),
+            branch,
+            ephemeral: app.anonymous.active(),
+            nodes: vec![],
+            run: None,
+            summaries: vec![],
+            names: Default::default(),
+        });
+    }
+
+    #[test]
+    fn tree_shortcut_keeps_an_unfinished_queue_edit_and_its_files_in_the_source_chat() {
+        use crate::{editor::QueuedText, network::Update};
+        use quip_types::{GoalId, QueuedDraftId};
+
+        let borrowed = QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        };
+        for source in [QueuedText::Literal, QueuedText::Borrowed(borrowed)] {
+            let mut app = attached();
+            let original = app.session.clone().unwrap();
+            let branch = app.branch.clone().unwrap();
+            let id = original.id;
+            let (tx, mut rx) = mpsc::channel(2);
+            let text = "/close\nnotes.txt";
+            let file =
+                quip_runtime::prompt::Attachment::text("notes.txt".into(), "snapshot".into());
+            app.attachments.restore(id, vec![file.clone()]);
+            app.editor.set_draft(text, Some(source)).unwrap();
+            app.editor.record_history("unrelated");
+            app.editor.history_previous();
+            confirm_history(&mut app, Mode::Fork, &tx, &mut rx);
+            let Action::ApplyTree { mutation, .. } = rx.try_recv().unwrap() else {
+                panic!("missing fork")
+            };
+            assert!(matches!(mutation, TreeMutation::Fork(_)));
+            let fork = attached();
+            let session = fork.session.unwrap();
+            let session_id = session.id;
+            attach(&mut app, session, fork.branch.unwrap());
+            app.update(Update::TreeApplied {
+                session_id,
+                mutation,
+                draft: Some("fork prompt".into()),
+            });
+            assert_eq!(app.editor.text(), "fork prompt");
+            assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+            assert!(app.attachments.selected(session_id, text).is_empty());
+            assert!(app.send(&tx, Action::Attach(id)));
+            assert!(matches!(rx.try_recv(), Ok(Action::Attach(target)) if target == id));
+            attach(&mut app, original, branch);
+            assert_eq!(app.editor.text(), text);
+            assert_eq!(app.editor.queued, Some(source));
+            assert!(app.attachments.selected(id, text) == vec![file]);
+            assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+            if source == QueuedText::Literal {
+                assert!(matches!(rx.try_recv(), Ok(Action::Submit {
+                    from_queue: Some(QueuedText::Literal), attachments, ..
+                }) if attachments.len() == 1));
+            } else {
+                // An unverified borrowed item cannot be sent as fresh input.
+                assert_eq!(app.editing_queued(), Some(borrowed));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn tree_navigation_keeps_the_edit_with_or_without_a_branch_summary() {
+        use crate::network::Update;
+        for (summarize, private) in [(false, false), (true, false), (false, true)] {
+            let mut app = attached();
+            let (tx, mut rx) = mpsc::channel(2);
+            if private {
+                app.update(Update::AnonymousOpened(app.session.as_ref().unwrap().id));
+            }
+            app.editor.set_text("draft").unwrap();
+            confirm_history(&mut app, Mode::Tree, &tx, &mut rx);
+            if summarize {
+                app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+            }
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            let mutation = match rx.try_recv().unwrap() {
+                Action::SummarizeBranch(request) if summarize => {
+                    app.key(key(KeyCode::Char('!'), KeyModifiers::NONE), &tx);
+                    TreeMutation::Navigate(request.node_id)
+                }
+                Action::ApplyTree { mutation, .. } if !summarize => mutation,
+                _ => panic!("missing navigation"),
+            };
+            if private {
+                assert!(app.drafts.is_empty());
+            }
+            let mut session = app.session.clone().unwrap();
+            let mut branch = app.branch.clone().unwrap();
+            let session_id = session.id;
+            branch.id = quip_types::BranchId::new();
+            session.active_branch = branch.id;
+            attach(&mut app, session, branch);
+            app.update(Update::TreeApplied {
+                session_id,
+                mutation,
+                draft: Some("original user message".into()),
+            });
+            assert_eq!(
+                app.editor.text(),
+                if summarize { "draft!" } else { "draft" }
+            );
+            assert!(app.editor.queued.is_none() && rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn tree_shortcut_server_refusal_keeps_the_editor_live_and_the_next_switch_saves_new_edits() {
+        use crate::{editor::QueuedText, network::Update};
+
+        let mut app = attached();
+        let session = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor
+            .set_draft("draft", Some(QueuedText::Literal))
+            .unwrap();
+        confirm_history(&mut app, Mode::Fork, &tx, &mut rx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ApplyTree { .. })));
+        app.update(Update::Error {
+            message: "branch changed".into(),
+            draft: None,
+        });
+        assert!(!app.pending && !app.switching);
+        assert_eq!(app.editor.text(), "draft");
+        app.key(key(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        confirm_history(&mut app, Mode::Fork, &tx, &mut rx);
+        assert!(matches!(rx.try_recv(), Ok(Action::ApplyTree { .. })));
+        assert_eq!(app.drafts[&session], "drafts");
+        assert_eq!(app.saved_queue_sources[&session], QueuedText::Literal);
+    }
+
+    #[test]
+    fn tree_shortcut_refusal_keeps_the_edit_and_does_not_overflow_the_cache() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        app.editor.set_text("draft").unwrap();
+        for _ in 0..32 {
+            app.drafts.insert(SessionId::new(), "other".into());
+        }
+        confirm_history(&mut app, Mode::Fork, &tx, &mut rx);
+        assert_eq!(app.editor.text(), "draft");
+        assert_eq!(app.drafts.len(), 32);
+        assert!(rx.try_recv().is_err() && !app.switching && !app.pending);
+        assert!(app.status.contains("Draft cache is full"));
+    }
+
+    #[test]
+    fn tree_shortcut_clone_command_is_consumed_only_on_successful_dispatch() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        app.branch.as_mut().unwrap().head = Some(NodeId::new());
+        app.editor.set_text(" /clone").unwrap();
+        tx.try_send(Action::Picker).unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert_eq!(app.editor.text(), " /clone");
+        assert!(!app.switching);
+        rx.try_recv().unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::ApplyTree {
+                mutation: TreeMutation::Clone,
+                ..
+            })
+        ));
+        assert!(app.switching && app.editor.is_empty() && app.drafts.is_empty());
     }
 
     #[test]

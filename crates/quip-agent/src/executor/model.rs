@@ -65,6 +65,7 @@ impl Executor {
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
+        current: impl FnOnce() -> bool + Send,
     ) -> Generation {
         let mut span = perf::span(perf::Kind::Generate);
         let mut counters = None;
@@ -83,16 +84,17 @@ impl Executor {
                         }
                     }).await.map(Into::into);
                 }
-                if let ModelProvider::OpenAiChat(local) = provider
-                    && local.supports_prompt_progress()
-                {
+                if let ModelProvider::OpenAiChat(local) = provider {
                     // The latest count replaces the previous one. A slow terminal
                     // must never buffer a queue of obsolete progress updates.
-                    let (send, receive) = tokio::sync::watch::channel(None);
-                    counters = Some(receive);
-                    return local.stream_with_progress(request, move |counts| {
-                        send.send_replace(Some(counts));
-                    }).await;
+                    let report = local.supports_prompt_progress().then(|| {
+                        let (send, receive) = tokio::sync::watch::channel(None);
+                        counters = Some(receive);
+                        Box::new(move |counts| {
+                            send.send_replace(Some(counts));
+                        }) as _
+                    });
+                    return local.stream_with_slot_check(request, report, current).await;
                 }
                 provider.stream(request).await
             }) => result,
@@ -224,11 +226,15 @@ impl Executor {
         };
         // The summarizer's input is marked like an agent request, so data
         // cannot forge its turns or pass as the user's request.
-        let marks = self.current_security().marks();
+        let security = || self.current_security();
+        let cancelled = || cancellation.is_cancelled() || stop.is_cancelled();
+        let mut summarizer =
+            LiveSummarizer::new(provider, pool, &security, &cancelled).with_wait(wait);
         let maximum = plan.maximum_summary_tokens;
-        let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
+        let plan = plan
+            .with_blob_store(&self.blobs)
+            .with_data_marking(summarizer.marks());
         let summary_cancellation = compaction::Cancellation::default();
-        let mut summarizer = InTurnSummarizer::new(provider, pool, wait).marking(marks);
         let prepared = {
             let preparation =
                 compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);
@@ -243,6 +249,9 @@ impl Executor {
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
+            Err(CompactionError::Cancelled) if summarizer.marking_changed() => {
+                return Ok(Compacted::Refresh);
+            }
             Err(error) => {
                 // A model that refuses even the smallest chunk blocks the
                 // turn with its own refusal, which says why.
@@ -457,6 +466,8 @@ pub fn blocked_image_costs(
 pub(super) enum Compacted {
     /// A checkpoint was appended; reload the context.
     Committed,
+    /// The marking policy changed before dispatch. Rebuild from the journal.
+    Refresh,
     /// Nothing could be removed.
     Skipped,
     /// A summary request failed transiently. Nothing was appended.

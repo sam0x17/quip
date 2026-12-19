@@ -811,29 +811,27 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
         sections.push(text);
     }
     // gent-host: replies to mail from outside Quip go through the sender's
-    // own tools, so Quip cannot tell whether they were sent. Only the label
-    // and message id are restated: the body is the sender's data and the
-    // notes are not wrapped as data, so it stays in the mail itself, which
-    // agent_mail_read returns wrapped. Each message is restated at the
-    // first checkpoint after the model read it, not at every one.
+    // own tools, so Quip cannot tell whether they were sent. Keep both
+    // the external reply ID and the local ID for agent_mail_read. The body
+    // stays in the mail because these notes are not wrapped as data.
     let since = consumed_at_last_checkpoint(c, id)?;
-    let external: Vec<(String, String)> = {
+    let external: Vec<(String, String, String)> = {
         let mut statement = c.prepare(EXTERNAL_REPLIES)?;
         statement
             .query_map(
                 params![id.to_string(), sql_integer(since)?, EXTERNAL_ENTRIES],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
             .collect::<rusqlite::Result<_>>()?
     };
     if !external.is_empty() {
         let mut text = String::from(
-            "External messages you read since the last checkpoint that expected a reply. Quip cannot see whether you replied; check with the delivering service's tools before replying again, and use agent_mail_read to read one again:\n",
+            "External messages you read since the last checkpoint that expected a reply. Quip cannot see whether you replied. Check with the delivering service before replying. Use message_id for replies through that service and the call below each entry to reread it.\n",
         );
-        for (label, message) in &external {
+        for (label, message, mail) in &external {
             let _ = writeln!(
                 text,
-                "- message_id {message} from external sender \"{}\"",
+                "- message_id {message} from external sender \"{}\"\n  agent_mail_read {{\"mail\":[\"{mail}\"]}}",
                 external_label_for_display(label),
             );
         }
@@ -852,11 +850,11 @@ pub(super) fn checkpoint_notes(c: &Connection, id: SessionId) -> Result<Option<S
 const EXTERNAL_ENTRIES: u32 = 4;
 
 /// External mail to `?1` that expected a reply and that its model was shown
-/// after the mailbox position `?2`, newest first: its sender's label and
-/// message id.
+/// after the mailbox position `?2`, newest first. Return the sender's label,
+/// external message ID and local mail ID.
 const EXTERNAL_REPLIES: &str = "
     SELECT json_extract(a.record, '$.external.label'),
-           json_extract(a.record, '$.external.message_id')
+           json_extract(a.record, '$.external.message_id'), m.id
     FROM mail m JOIN agent_mail a ON a.id = m.id
         JOIN mailbox_cursors b ON b.session_id = m.recipient
     WHERE m.recipient = ?1 AND m.sequence > ?2 AND m.sequence <= b.consumed

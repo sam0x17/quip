@@ -1388,13 +1388,18 @@ pub(crate) mod linux {
                     record("completion-flags");
                     use crate::engine::llama::fake_router::{RecallScript, recall_stream};
                     let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                    assert_eq!(request["id_slot"], 0);
+                    let id = request["id_slot"].as_u64().expect("slot id");
+                    assert!(id < slots as u64);
                     let mut sends = OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open("sends")
                         .unwrap();
-                    writeln!(sends, "sent").unwrap();
+                    if slots == 1 {
+                        writeln!(sends, "sent").unwrap();
+                    } else {
+                        writeln!(sends, "{id}").unwrap();
+                    }
                     let reply = recall_stream(&request, RecallScript::Echo);
                     let _ = write!(
                         incoming,

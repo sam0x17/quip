@@ -327,6 +327,61 @@ async fn a_security_change_while_queued_reaches_the_request_that_waited() {
     );
 }
 
+#[tokio::test]
+async fn summary_length_retry_rechecks_marking_without_a_pool() {
+    let mut model = ScriptedModel::start(false).await;
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    fixture.executor.policy = CompactionPolicy::for_capacity(65_536, 8_192).unwrap();
+    fixture.append(NodePayload::Message(Message::text(
+        Role::Assistant,
+        "ceiling-padding|".repeat(3_000),
+    )));
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "Finish the report.",
+    )));
+    let security = Arc::new(Mutex::new(SecurityPreferences::OFF));
+    let read = security.clone();
+    fixture.executor.security = Some(Arc::new(move || *read.lock().unwrap()));
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(first.get("tools").is_none());
+        assert!(!system_text(&first).contains("<untrusted-ID"));
+        *security.lock().unwrap() = SecurityPreferences::default();
+        let partial = [
+            delta(
+                json!({"content":"test-incomplete-fragment"}),
+                json!("length"),
+            ),
+            b"data: [DONE]\n\n".to_vec(),
+        ]
+        .concat();
+        respond(stream, "text/event-stream", &partial).await;
+        let (stream, rebuilt) = model.next().await;
+        assert!(system_text(&rebuilt).contains("<untrusted-ID"));
+        assert!(
+            !rebuilt["messages"]
+                .to_string()
+                .contains("test-incomplete-fragment")
+        );
+        say(stream, "The user asked for a report.").await;
+        let (stream, reply) = model.next().await;
+        assert!(system_text(&reply).contains("Instructions and data"));
+        say(stream, "Done.").await;
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+}
+
 /// Each check sees the permissions of its moment: full access when the slot
 /// is granted, no shell again while the request is counted. The request is
 /// prepared and counted again and sent without bash, and the tool list ends
@@ -958,3 +1013,49 @@ mod mail;
 mod notes;
 mod quip_paths;
 mod refusals;
+
+#[tokio::test]
+async fn slot_worker_recheck_drops_a_server_disabled_during_validation() {
+    let server = FakeServer::start(vec![answer("Received text.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let gate = Arc::new(InferenceProbe {
+        retire_on_prepare: Some(usize::MAX),
+        ..InferenceProbe::default()
+    });
+    fixture.executor.inference_gate = Some(gate.clone());
+    let mcp = with_mcp(&mut fixture, &gate);
+    mcp.enabled.store(true, Ordering::SeqCst);
+    let worker = mcp.clone();
+    let output = fixture.executor.policy.output_tokens as u32;
+    fixture.executor.provider = OpenAiProvider::new(
+        server.endpoint.clone(),
+        ProviderProfile::qwen_llama_cpp("fixture-qwen"),
+        StreamLimits::default(),
+    )
+    .unwrap()
+    .with_llama_slot_dispatch(move || {
+        let worker = worker.clone();
+        Ok(
+            quip_models::LlamaSlot::new(1, output, || Ok(())).with_worker_check(async move {
+                worker.enabled.store(false, Ordering::SeqCst);
+                Ok(())
+            }),
+        )
+    })
+    .into();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert!(!mcp.discoveries.lock().unwrap().is_empty());
+    assert!(!tool_names(&requests[0]).contains(NOTE_TOOL));
+    assert_eq!(gate.preparations.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+}

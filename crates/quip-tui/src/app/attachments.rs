@@ -125,6 +125,9 @@ impl Attachments {
     }
 
     pub(super) fn restore(&mut self, id: SessionId, files: Vec<Attachment>) {
+        if files.is_empty() {
+            return;
+        }
         let existing = self.drafts.entry(id).or_default();
         for file in files {
             if !existing.iter().any(|f| f.item == file.item) {

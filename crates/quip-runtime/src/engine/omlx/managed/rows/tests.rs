@@ -1,3 +1,4 @@
+mod fixed;
 mod orphan;
 
 use super::*;
@@ -21,14 +22,19 @@ fn model() -> MacCopy {
 }
 
 fn routes() -> ManagedInference {
-    let (admission, provider) = super::super::tests::row_fixture();
-    let model = model();
-    let plan = switching::VariablePlan {
-        pid: 1,
-        bytes: 800_000,
-        copies: vec![(admission.aliases()[0].clone(), model)],
-    };
-    ManagedInference::with_layout(admission, provider, None, None, Some(plan)).unwrap()
+    ManagedInference::variable_row_fixture(8901)
+}
+
+impl ManagedInference {
+    pub(crate) fn variable_row_fixture(port: u16) -> Self {
+        let (admission, provider) = super::super::tests::row_fixture_at(port);
+        let plan = switching::VariablePlan {
+            pid: 1,
+            bytes: 800_000,
+            copies: vec![(admission.aliases()[0].clone(), model())],
+        };
+        Self::with_layout(admission, provider, None, None, Some(plan)).unwrap()
+    }
 }
 
 fn poll<F: Future + ?Sized>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {

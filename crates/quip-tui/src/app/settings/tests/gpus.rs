@@ -507,3 +507,103 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
         }
     }
 }
+
+#[tokio::test]
+async fn model_round_trip_keeps_qwen_effort_when_a_gpu_edit_is_cancelled() {
+    use crate::app::{
+        models::tests::installed_state,
+        tests::{attached, chat_model_update, codex_row, drawn_screen, running, sent_change},
+    };
+    use crate::network::{Action, ModelJobs};
+    use quip_types::{ChatModelChange, ReasoningLevel};
+    use tokio::sync::mpsc;
+
+    for (width, height) in [(80, 24), (100, 32), (120, 40)] {
+        let (mut host, _) = measured_modal();
+        host.overview.backend.mode = BackendMode::ManagedLlamaCpp;
+        host.initial.gpus = Some(GpuDraft::All);
+        let session = host.session.clone();
+        *session.inventory.lock().unwrap() = Some(Box::pin(async { Ok(view(true)) }));
+        let mut app = attached();
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        app.apply_startup_settings(host.open(&paths));
+        app.paths = Some(paths);
+        app.settings_source = Some(Arc::new(host));
+        app.run = Some(running(&app));
+        let mut state = installed_state(&app);
+        state.models.truncate(1);
+        state.models[0].provider = "llama.cpp".into();
+        state.models.push(codex_row("gpt-5.5", "GPT 5.5", false));
+        chat_model_update(&mut app, &state, None);
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let draw = |app: &mut crate::app::App| drawn_screen(app, width, height);
+        let assert_effort = |screen: &str| {
+            for expected in [
+                "  Model  qwen4-abliterated",
+                "→ ●xhigh",
+                "●256K",
+                "Active: (llama.cpp) qwen4-abliterated • high • 256K",
+            ] {
+                assert!(
+                    screen.contains(expected),
+                    "missing {expected} at {width}x{height}\n{screen}"
+                );
+            }
+            assert!(!screen.contains("gpt-5.5"), "{screen}");
+        };
+        let press = |app: &mut crate::app::App, code| {
+            assert!(!app.key(key(code), &tx));
+        };
+        app.editor.set_text("/model").unwrap();
+        press(&mut app, KeyCode::Enter);
+        let list = draw(&mut app);
+        assert!(
+            list.contains("→ ✓ qwen4-abliterated") && list.contains("gpt-5.5"),
+            "{list}"
+        );
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        assert_effort(&draw(&mut app));
+
+        press(&mut app, KeyCode::Tab);
+        assert!(draw(&mut app).contains("[GPU Allocation]"));
+        refresh(app.settings.as_mut().unwrap()).await;
+        press(&mut app, KeyCode::Left);
+        let allocation = draw(&mut app);
+        assert!(
+            allocation.contains("95%") && allocation.contains("GPU 1"),
+            "{allocation}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert_effort(&draw(&mut app));
+        // Opening the picker can refresh install jobs and the local model list.
+        while let Ok(action) = rx.try_recv() {
+            match action {
+                Action::ModelJobs(ModelJobs::Check) => {}
+                Action::ReadChatModels(id) => assert_eq!(id, state.session_id),
+                _ => panic!("unexpected action before confirmation"),
+            }
+        }
+
+        press(&mut app, KeyCode::Enter);
+        let change = sent_change(&mut rx);
+        assert_eq!(change, ChatModelChange::Thinking(ReasoningLevel::Xhigh));
+        state.preferences.revision += 1;
+        state.preferences.thinking = Some(ReasoningLevel::Xhigh);
+        state.display.thinking = "xhigh".into();
+        chat_model_update(&mut app, &state, Some(change));
+        let screen = draw(&mut app);
+        assert!(
+            screen.contains("(llama.cpp) qwen4-abliterated • xhigh • 256K"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("ctrl+d to close without stopping"),
+            "{screen}"
+        );
+        assert!(session.saved.lock().unwrap().is_empty());
+        assert!(session.probed.lock().unwrap().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+}

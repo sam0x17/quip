@@ -78,14 +78,14 @@ impl Executor {
         filter: &ToolFilter,
         block_images: bool,
     ) -> bool {
-        self.current_permissions() == Ok(permissions)
+        // Sample live policies after the journal read, which can wait.
+        self.current_tool_filter(loaded.branch.session_id)
+            .await
+            .is_ok_and(|latest| latest == *filter)
+            && self.current_permissions() == Ok(permissions)
             && self
                 .switched_off_patch(&loaded.projection, permissions)
                 .is_none()
-            && self
-                .current_tool_filter(loaded.branch.session_id)
-                .await
-                .is_ok_and(|latest| latest == *filter)
             && self.images_blocked() == block_images
     }
 }

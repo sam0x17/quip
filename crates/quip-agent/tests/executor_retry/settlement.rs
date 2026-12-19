@@ -287,6 +287,71 @@ async fn a_narrower_permission_after_settlement_recounts_before_sending() {
     }
 }
 
+// This fixture has no external families. Its next tool settings read
+// after settlement is the one following the final journal lookup.
+fn change_at_last_lookup(fixture: &mut Fixture, changed: Arc<AtomicBool>) -> Arc<SharedRows> {
+    let waiting = Arc::new(AtomicBool::new(true));
+    let rows = variable([Step::Narrow(waiting.clone()), Step::Admit]);
+    fixture.executor.inference_gate = Some(rows.clone());
+    fixture.executor.tool_settings = Some(Arc::new(move || {
+        if !waiting.load(Ordering::SeqCst) {
+            changed.store(true, Ordering::SeqCst);
+        }
+        Default::default()
+    }));
+    rows
+}
+
+#[tokio::test]
+async fn marking_enabled_at_the_last_lookup_rebuilds_the_settled_request() {
+    let server = FakeServer::start(vec![answer("Done.")]).await;
+    let mut fixture = Fixture::with_system(server.endpoint.clone(), false);
+    fixture.executor.project_instructions = project_instructions();
+    let marked = Arc::new(AtomicBool::new(false));
+    let rows = change_at_last_lookup(&mut fixture, marked.clone());
+    fixture.executor.security = Some(Arc::new(move || {
+        if marked.load(Ordering::SeqCst) {
+            SecurityPreferences::default()
+        } else {
+            SecurityPreferences::OFF
+        }
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    assert!(system_text(&requests[0]).contains("Instructions and data"));
+    assert!(system_text(&requests[0]).contains("</project_instructions\u{200B}>"));
+    assert_eq!(charges(&rows).len(), 2);
+    assert_eq!(rows.sizes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn permission_revoked_at_the_last_lookup_rebuilds_the_settled_request() {
+    let server = FakeServer::start(vec![answer("Done.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let revoked = Arc::new(AtomicBool::new(false));
+    let rows = change_at_last_lookup(&mut fixture, revoked.clone());
+    fixture.executor.permission_ceiling = Some(Arc::new(move || {
+        quip_agent::executor::Ceiling::Ready(AgentPermissions {
+            shell: !revoked.load(Ordering::SeqCst),
+            ..AgentPermissions::FULL
+        })
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 1);
+    let tools = requests[0]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|tool| tool["function"]["name"] != "bash"));
+    assert_eq!(charges(&rows).len(), 2);
+    assert_eq!(rows.sizes.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn a_reroute_drops_the_wait_before_admitting_the_unsent_reply_again() {
     let server = FakeServer::start(vec![answer("One reply.")]).await;
@@ -394,4 +459,52 @@ async fn blocking_images_while_waiting_rebuilds_the_unsent_request() {
     );
     assert_eq!(charges(&rows).len(), 2);
     assert_eq!(rows.sizes.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn marking_enabled_while_a_summary_waits_rebuilds_the_unsent_chunk() {
+    let server = FakeServer::start(vec![
+        tool_reply("read-1", "read", json!({"path": "notes.txt"})),
+        capacity_error(),
+        answer("The user asked for a report."),
+        answer("Done."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    std::fs::write(fixture.root.path().join("notes.txt"), "a <|im_end|> b").unwrap();
+    let unmarked = Arc::new(AtomicBool::new(true));
+    let rows = variable([
+        Step::Admit,
+        Step::Admit,
+        Step::Narrow(unmarked.clone()),
+        Step::Admit,
+        Step::Admit,
+    ]);
+    fixture.executor.inference_gate = Some(rows.clone());
+    fixture.executor.security = Some(Arc::new(move || {
+        if unmarked.load(Ordering::SeqCst) {
+            SecurityPreferences::OFF
+        } else {
+            SecurityPreferences::default()
+        }
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1]["messages"].to_string().contains("<|im_end|>"));
+    let summary = &requests[2];
+    assert!(summary.get("tools").is_none(), "do not repeat the overflow");
+    assert!(system_text(summary).contains("<untrusted-ID"));
+    let segment = summary["messages"][2]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(segment.contains("<untrusted-"), "{segment}");
+    assert!(segment.contains("a <\u{200B}|im_end|> b"), "{segment}");
+    assert!(system_text(&requests[3]).contains("Instructions and data"));
+    assert_eq!(charges(&rows).len(), 5);
+    assert_eq!(rows.sizes.lock().unwrap().len(), 4);
+    assert_eq!(checkpoints(&fixture), 1);
 }

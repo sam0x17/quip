@@ -262,6 +262,25 @@ mod tests {
     }
 
     #[test]
+    fn detach_hint_returns_after_a_queue_without_attachments_is_restored() {
+        let mut app = attached();
+        let branch = app.branch.as_ref().unwrap().id;
+        app.restore_after_pause(branch, vec![]);
+        assert!(app.working_label(100).contains("ctrl+d to close"));
+        let item = quip_types::QueuedInput {
+            id: quip_types::NodeId::new(),
+            kind: quip_types::QueuedInputKind::Steering,
+            text: "queued message".into(),
+            expanded: None,
+            attachments: vec![],
+        };
+        app.restore_after_pause(branch, vec![item]);
+        assert!(!app.working_label(100).contains("to close"));
+        app.editor.clear();
+        assert!(app.working_label(100).contains("ctrl+d to close"));
+    }
+
+    #[test]
     fn detach_hint_follows_the_local_keymap_and_only_appears_when_available() {
         let mut app = attached();
         let mac = crate::keymap::Platform {

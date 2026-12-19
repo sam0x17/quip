@@ -580,3 +580,93 @@ fn context_shortcuts_keep_distinct_keys_even_when_they_share_an_alias() {
         );
     }
 }
+
+#[test]
+fn context_shortcuts_respect_global_keys_before_the_selector() {
+    let keys = Keymap::test_bindings(&[
+        (KeyAction::AppSuspend, "home f7"),
+        (TuiSelectCancel, "ctrl+shift+d f7 f8"),
+    ]);
+    assert_eq!(
+        effort::selection_hint(&keys, TuiSelectCancel, |_| true),
+        "f8"
+    );
+    let (mut app, _) = fixture();
+    let (tx, _) = mpsc::channel(4);
+    app.set_keymap(keys);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    assert!(!text.contains("Home"), "{text}");
+    assert!(text.contains("f8 cancel"), "{text}");
+    app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+    assert!(app.models.modal.is_none());
+}
+
+#[test]
+fn model_list_shortcuts_show_only_available_keys_through_both_steps() {
+    let (mut app, _) = fixture();
+    let (tx, _rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (KeyAction::AppSuspend, "f7"),
+        (TuiSelectConfirm, "ctrl+shift+d f6"),
+        (TuiSelectCancel, "f7 f6 f8"),
+    ]));
+    app.command("/model", &tx);
+    let list = panel_text(&app, 120);
+    assert!(list.contains("f6 next"), "{list}");
+    assert!(list.contains("f8 cancel"), "{list}");
+    for unavailable in ["f7", "f6/", "shift+d"] {
+        assert!(!list.contains(unavailable), "{list}");
+    }
+    app.key(key(KeyCode::F(6), KeyModifiers::NONE), &tx);
+    let effort = panel_text(&app, 120);
+    assert!(effort.contains("f6 apply · f8 back"), "{effort}");
+    app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+    assert_eq!(list, panel_text(&app, 120));
+    app.key(key(KeyCode::F(8), KeyModifiers::NONE), &tx);
+    assert!(app.models.modal.is_none());
+}
+
+#[test]
+fn model_list_shortcuts_show_available_navigation_and_cancel_aliases() {
+    let (mut app, _) = fixture();
+    let (tx, _rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (KeyAction::AppSuspend, "up"),
+        (TuiSelectConfirm, "ctrl+["),
+    ]));
+    app.command("/model", &tx);
+    let list = panel_text(&app, 120);
+    assert!(list.contains("down navigate · ctrl+[ next"), "{list}");
+    assert!(list.contains("ctrl+c cancel"), "{list}");
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 120).contains("Reasoning effort"));
+}
+
+#[test]
+fn model_list_shortcuts_filter_catalog_instructions_and_default_actions() {
+    let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
+    settings(&mut app);
+    app.gpu_settings = true;
+    let (tx, _rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (KeyAction::AppSuspend, "f7"),
+        (TuiSelectConfirm, "f7 f6"),
+        (AppModelsSave, "tab f6 f8"),
+    ]));
+    app.command("/model", &tx);
+    let list = panel_text(&app, 120);
+    assert!(list.contains("tab to switch"), "{list}");
+    assert!(
+        list.contains("f6 next · f8 set as default · escape cancel"),
+        "{list}"
+    );
+    for _ in 0..2 {
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    }
+    let catalog = panel_text(&app, 120);
+    assert!(catalog.contains("f6 install · escape cancel"), "{catalog}");
+    assert!(catalog.contains("F6 finishes the install"), "{catalog}");
+    assert!(!catalog.to_lowercase().contains("f7"), "{catalog}");
+}

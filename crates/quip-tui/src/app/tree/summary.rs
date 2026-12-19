@@ -224,6 +224,7 @@ impl App {
                                     branch,
                                     TreeMutation::Navigate(target),
                                     actions,
+                                    None,
                                 );
                             }
                         }

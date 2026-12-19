@@ -1,6 +1,6 @@
 use super::*;
 use quip_agent::{
-    bridge::ProviderSummarizer,
+    bridge::LiveSummarizer,
     compaction::{self, CompactionReason},
     context::{ContextEstimator, LocalEstimator},
     executor::{
@@ -501,9 +501,9 @@ impl Supervisor {
                     }
                 }
                 let summarization_cancel = compaction::Cancellation::default();
-                let marks = security().marks();
-                let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
-                summarizer.pool = pool;
+                let cancelled = || token.is_cancelled() || revoked.is_cancelled();
+                let mut summarizer =
+                    LiveSummarizer::new(&provider, pool, security.as_ref(), &cancelled);
                 let estimator = estimator
                     .as_deref()
                     .unwrap_or(LocalEstimator::for_policy(policy));
@@ -531,16 +531,26 @@ impl Supervisor {
                     &summarization_cancel,
                     costs,
                 );
-                tokio::pin!(summary);
+                // The inner cancellation only stops summary requests. Drop
+                // the whole operation to also interrupt a pending system
+                // count or checkout observation. Only the supervisor commits.
                 let result = tokio::select! {
                     biased;
-                    _ = token.cancelled() => {
-                        summarization_cancel.cancel();
-                        summary.await
-                    },
+                    _ = token.cancelled() => return Err(summary_cancelled()),
                     _ = revoked.cancelled() => return Err(engine_disabled()),
-                    result = &mut summary => result,
+                    result = summary => result,
                 };
+                if token.is_cancelled() {
+                    return Err(summary_cancelled());
+                }
+                if revoked.is_cancelled() {
+                    return Err(engine_disabled());
+                }
+                if summarizer.marking_changed() {
+                    // The transcript and prompt must agree on marking. Drop
+                    // the lease and prepare both anew without using a retry.
+                    continue;
+                }
                 if result.is_err()
                     && !token.is_cancelled()
                     && let Some(ticket) = gate.as_ref().and_then(|gate| gate.reassign_refused())
@@ -734,13 +744,13 @@ async fn summarize_source(
     blobs: &BlobStore,
     (policy, estimator): (CompactionPolicy, &dyn ContextEstimator),
     instructions: Option<&str>,
-    provider: &mut ProviderSummarizer<'_>,
+    provider: &mut LiveSummarizer<'_>,
     cancellation: &compaction::Cancellation,
     charges: CompactionCosts<'_>,
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
-            let marks = provider.marks;
+            let marks = provider.marks();
             let mut result = compaction::summarize_abandoned_branch_marked(
                 &entries.nodes,
                 blobs,
@@ -769,7 +779,7 @@ async fn summarize_source(
                 context_costs(
                     &loaded.projection,
                     blobs,
-                    provider.provider.image_tokens(),
+                    charges.count.provider.image_tokens(),
                     estimator,
                     &mut ImageSizes::default(),
                 )
@@ -811,7 +821,7 @@ async fn summarize_source(
             else {
                 return Ok(PreparedSummary::Compaction(None));
             };
-            let marks = provider.marks;
+            let marks = provider.marks();
             let maximum = plan.maximum_summary_tokens;
             let checkpoint = compaction::prepare_checkpoint(
                 plan.with_blob_store(blobs)
@@ -938,3 +948,6 @@ async fn load_entries(
         omitted_older: false,
     })
 }
+
+#[cfg(test)]
+mod tests;

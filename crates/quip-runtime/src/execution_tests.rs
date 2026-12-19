@@ -190,7 +190,7 @@ impl Fixture {
     }
 
     /// A fixture whose paths and configuration `configure` adjusts first.
-    async fn with(configure: impl FnOnce(&RuntimePaths, &mut ExecutionConfig)) -> Self {
+    pub(super) async fn with(configure: impl FnOnce(&RuntimePaths, &mut ExecutionConfig)) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(
             directory.path().join("state"),

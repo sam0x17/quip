@@ -219,11 +219,26 @@ fn a_child_timer_cannot_be_cancelled_as_a_root_timer() {
 }
 
 #[test]
-fn steering_at_the_wait_boundary_cancels_only_that_timer() {
+fn a_second_invocation_cannot_replace_a_live_timer() {
     let mut f = Fixture::new();
     let (root, branch) = (f.root, f.branch);
     let lease = f.run(root, branch);
-    let call = arm(&mut f, lease, 10);
+    let first = arm(&mut f, lease, 10);
+    let second = timer(&mut f, lease, 2);
+    let wait = AgentWait::Timer { timeout_seconds: 2 };
+    assert!(matches!(
+        f.store.register_agent_wait(lease, second, &wait, 20),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(
+        f.store.registered_agent_wait(lease, first).unwrap(),
+        Some(true)
+    );
+    assert_eq!(f.store.registered_agent_wait(lease, second).unwrap(), None);
+}
+
+fn steer(f: &mut Fixture, lease: RunLease) {
+    let (root, branch) = (f.root, f.branch);
     f.store
         .execute(
             &CommandRequest::new(Command::QueueInput {
@@ -245,6 +260,47 @@ fn steering_at_the_wait_boundary_cancels_only_that_timer() {
         f.store.advance_input(lease, true, 12).unwrap(),
         InputAdvance::Appended
     ));
+}
+
+#[test]
+fn a_retired_timer_keeps_its_receipt_until_the_call_settles() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let lease = f.run(root, branch);
+    let first = timer(&mut f, lease, 1);
+    let wait = AgentWait::Timer { timeout_seconds: 1 };
+    assert!(
+        f.store
+            .register_agent_wait(lease, first, &wait, 10)
+            .unwrap()
+    );
+    steer(&mut f, lease);
+    assert_eq!(f.store.agent_wait(root).unwrap(), None);
+    let second = timer(&mut f, lease, 1);
+    assert!(matches!(
+        f.store.register_agent_wait(lease, second, &wait, 13),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(
+        !f.store
+            .register_agent_wait(lease, first, &wait, 14)
+            .unwrap()
+    );
+    settle_wait_call(&mut f, lease, first);
+    assert!(
+        f.store
+            .register_agent_wait(lease, second, &wait, 15)
+            .unwrap()
+    );
+}
+
+#[test]
+fn steering_at_the_wait_boundary_cancels_only_that_timer() {
+    let mut f = Fixture::new();
+    let (root, branch) = (f.root, f.branch);
+    let lease = f.run(root, branch);
+    let call = arm(&mut f, lease, 10);
+    steer(&mut f, lease);
     assert_eq!(f.store.agent_wait(root).unwrap(), None);
     assert_eq!(
         f.store.registered_agent_wait(lease, call).unwrap(),

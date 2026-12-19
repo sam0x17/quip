@@ -14,6 +14,9 @@ struct Shortcuts<'a> {
 impl Shortcuts<'_> {
     fn action(&self, code: KeyCode) -> Option<KeyAction> {
         let key = KeyEvent::new(code, KeyModifiers::NONE);
+        if self.keymap.matches(KeyAction::AppSuspend, &key) {
+            return Some(KeyAction::AppSuspend);
+        }
         self.keymap.first_match(order::SELECT, &key).or_else(|| {
             (self.allocation && self.keymap.matches(KeyAction::TuiInputTab, &key))
                 .then_some(KeyAction::TuiInputTab)
@@ -23,7 +26,7 @@ impl Shortcuts<'_> {
     fn edits(&self, code: KeyCode) -> bool {
         !matches!(
             self.action(code),
-            Some(TuiSelectCancel | KeyAction::TuiInputTab)
+            Some(TuiSelectCancel | KeyAction::TuiInputTab | KeyAction::AppSuspend)
         )
     }
 
@@ -77,26 +80,50 @@ impl Shortcuts<'_> {
     fn navigation(&self) -> String {
         let up = self.binding(TuiSelectUp);
         let down = self.binding(TuiSelectDown);
-        match (up.as_str(), down.as_str()) {
-            ("up", "down") => "↑↓".into(),
-            ("", key) | (key, "") => key.into(),
-            _ => format!("{up}/{down}"),
-        }
+        navigation(&up, &down)
     }
 }
 
-// The GPU tab gets a key only if no action in SELECT matched it.
-// For a selector action, only earlier actions can have claimed it.
+pub(super) fn navigation(up: &str, down: &str) -> String {
+    match (up, down) {
+        ("up", "down") => "↑↓".into(),
+        ("", key) | (key, "") => key.into(),
+        _ => format!("{up}/{down}"),
+    }
+}
+
+// Global keys run before the picker. The GPU tab runs after SELECT,
+// and a selector action yields to earlier actions in SELECT.
 pub(super) fn selection_hint(
     keymap: &Keymap,
     action: KeyAction,
     active: impl Fn(&str) -> bool,
 ) -> String {
+    binding_hint(keymap, action, active, "esc", false)
+}
+
+// The first step spells out Escape and offers saving a default after
+// the selector and the optional GPU tab have taken their bindings.
+pub(super) fn list_binding(keymap: &Keymap, action: KeyAction, allocation: bool) -> String {
+    binding_hint(keymap, action, |_| true, "escape", allocation)
+}
+
+fn binding_hint(
+    keymap: &Keymap,
+    action: KeyAction,
+    active: impl Fn(&str) -> bool,
+    escape: &str,
+    allocation: bool,
+) -> String {
     let platform = keymap.platform();
+    let tab = allocation.then_some(KeyAction::TuiInputTab);
     let claimed = order::SELECT
         .iter()
+        .chain(tab.iter())
         .take_while(|&&item| item != action)
         .flat_map(|&prior| keymap.keys(prior))
+        .chain(keymap.keys(KeyAction::AppSuspend))
+        .chain(std::iter::once(&*crate::keymap::DEBUG_KEY))
         .flat_map(|key| key.presses(&platform))
         .collect::<crate::keymap::key::PressSet>();
     // Only the advertised press must be free. For example, an earlier
@@ -113,7 +140,7 @@ pub(super) fn selection_hint(
         .map(|key| key.raw())
         .collect::<Vec<_>>();
     if action == TuiSelectCancel && !keymap.configured(action) && keys.contains(&"escape") {
-        return "esc".into();
+        return escape.into();
     }
     crate::keymap::key::format_key_text(&keys.join("/"), platform.darwin, false)
 }

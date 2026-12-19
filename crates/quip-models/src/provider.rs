@@ -245,7 +245,7 @@ pub struct OpenAiProvider {
     client: Client,
     skip_cache_store: bool,
     row_stores: Option<Arc<RowStores>>,
-    row_dispatch: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    row_dispatch: Option<Arc<dyn Fn(bool) -> Result<()> + Send + Sync>>,
     slot: Option<Arc<SlotBinding>>,
     dispatch_guard: Option<Arc<DispatchGuard>>,
     prompt_progress: bool,
@@ -427,15 +427,24 @@ impl OpenAiProvider {
             hold,
             pending: Arc::default(),
         }));
-        self.row_dispatch = Some(Arc::new(dispatch));
+        self.row_dispatch = Some(Arc::new(move |_| dispatch()));
         self
     }
 
     /// The managed pool already holds each row through its cache write.
     /// Mark the stream sent only after encoding, even if writes are disabled.
     pub fn with_omlx_pool_dispatch(
-        mut self,
+        self,
         dispatch: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_omlx_store_dispatch(move |_| dispatch())
+    }
+
+    /// The managed pool owns the writer. Report whether this request
+    /// enables cache storage, including for a private clone of the route.
+    pub fn with_omlx_store_dispatch(
+        mut self,
+        dispatch: impl Fn(bool) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
         self.row_stores = None;
         self.row_dispatch = Some(Arc::new(dispatch));
@@ -604,9 +613,7 @@ impl OpenAiProvider {
 
     /// Dropping this future or the returned stream cancels its network work.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CompletionStream> {
-        self.chat_stream(request, None)
-            .await
-            .map(CompletionStream::from)
+        self.stream_with_slot_check(request, None, || true).await
     }
 
     /// Ask a managed oMLX or llama.cpp engine for prompt progress.
@@ -618,11 +625,23 @@ impl OpenAiProvider {
         request: CompletionRequest,
         progress: impl Fn(PromptProgress) + Send + Sync + 'static,
     ) -> Result<CompletionStream> {
-        let observer = ProgressObserver {
-            report: Box::new(progress),
-            last: None,
-        };
-        self.chat_stream(request, Some(observer))
+        self.stream_with_slot_check(request, Some(Box::new(progress)), || true)
+            .await
+    }
+
+    /// Stream with an optional progress observer and a final policy check
+    /// for a bound llama.cpp slot. After successful worker validation,
+    /// `current` must still approve the prepared input before the slot is
+    /// marked sent. Returning false cancels locally without notifying the
+    /// worker's refusal hook. Unbound routes never call `current`.
+    pub async fn stream_with_slot_check(
+        &self,
+        request: CompletionRequest,
+        progress: Option<Box<dyn Fn(PromptProgress) + Send + Sync>>,
+        current: impl FnOnce() -> bool + Send,
+    ) -> Result<CompletionStream> {
+        let observer = progress.map(|report| ProgressObserver { report, last: None });
+        self.chat_stream(request, observer, current)
             .await
             .map(CompletionStream::from)
     }
@@ -631,6 +650,7 @@ impl OpenAiProvider {
         &self,
         mut request: CompletionRequest,
         progress: Option<ProgressObserver>,
+        current: impl FnOnce() -> bool + Send,
     ) -> Result<ChatStream> {
         self.check_slot_route(&request)?;
         let slot = if let Some(binding) = &self.slot {
@@ -670,7 +690,7 @@ impl OpenAiProvider {
             _ => None,
         };
         if let Some(dispatch) = &self.row_dispatch {
-            dispatch()?;
+            dispatch(!self.skip_cache_store)?;
         }
         if let Some(slot) = slot {
             let checked = match (slot.check, &self.dispatch_guard) {
@@ -685,8 +705,14 @@ impl OpenAiProvider {
                 (Some(check), None) => check.await,
                 (None, _) => Ok(()),
             };
-            // An edit can arrive in the last poll of the worker check.
-            // Once the marker is set, even a missing reply is a sent request.
+            if checked.is_ok() && !current() {
+                return Err(ModelError::new(
+                    ErrorKind::Cancelled,
+                    "request settings changed while waiting for the worker",
+                ));
+            }
+            // GPU assignment can change during the worker check or the
+            // policy read. Check it last, before marking the stream sent.
             self.check_dispatch()?;
             if let Err(error) = checked.and_then(|()| (slot.dispatch)()) {
                 if let Some(refused) = slot.refused {

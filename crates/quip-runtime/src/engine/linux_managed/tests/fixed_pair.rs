@@ -1121,3 +1121,4 @@ async fn early_parallel_exit_retries_once_on_the_same_cards_and_context() {
 }
 
 mod demand;
+mod rotation;

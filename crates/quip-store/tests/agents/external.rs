@@ -237,6 +237,14 @@ fn a_resend_repeats_the_receipt_and_other_content_conflicts() {
     ));
     assert!(!elsewhere.duplicate);
     assert_ne!(elsewhere.mail_id, first.mail_id);
+    // Even a chat that received the same external ID cannot read our copy.
+    let foreign = fixture.store.read_agent_mail(other, &[first.mail_id]);
+    assert!(
+        foreign
+            .unwrap_err()
+            .to_string()
+            .contains("is not a message you sent or received")
+    );
     assert_eq!(
         fixture.store.read_agent_inbox(root, 0, 10).unwrap().len(),
         1
@@ -471,6 +479,42 @@ fn checkpoint_notes_restate_read_external_mail_that_expected_a_reply() {
     let notes = fixture.store.checkpoint_notes(root).unwrap().unwrap();
     assert!(notes.contains(&later.to_string()), "{notes}");
     assert!(!notes.contains(&message.to_string()), "{notes}");
+}
+
+#[test]
+fn checkpoint_pairs_external_reply_ids_with_local_read_calls() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+    let branch = fixture.branch;
+    let mut letters = Vec::new();
+    for n in 1..=5 {
+        let letter = request(root, uuid::Uuid::now_v7(), &format!("Private request {n}"));
+        let accepted = receipt(deliver(&mut fixture, &letter, 4 + n));
+        letters.push((letter, accepted.mail_id));
+    }
+    let lease = fixture.run(root, branch);
+    consume(&mut fixture, root, branch, lease, 5);
+    let notes = fixture.store.checkpoint_notes(root).unwrap().unwrap();
+    assert!(!notes.contains("Private request"));
+    assert!(!notes.contains(&letters[0].0.message_id.to_string()));
+    let calls: Vec<_> = notes
+        .lines()
+        .filter_map(|line| line.strip_prefix("  agent_mail_read "))
+        .collect();
+    assert_eq!(calls.len(), 4, "{notes}");
+    for (call, (letter, local)) in calls.iter().zip(letters.iter().rev()) {
+        let message = letter.message_id;
+        assert!(notes.contains(&format!(
+            "- message_id {message} from external sender \"{LABEL}\"\n  agent_mail_read {call}"
+        )));
+        let args: serde_json::Value = serde_json::from_str(call).unwrap();
+        assert_eq!(args, serde_json::json!({"mail": [local]}));
+        let ids: Vec<MailId> = serde_json::from_value(args["mail"].clone()).unwrap();
+        let read = fixture.store.read_agent_mail(root, &ids).unwrap();
+        assert_eq!(read[0].item.mail.body, letter.body);
+        let wrong_id = fixture.store.read_agent_mail(root, &[MailId(message)]);
+        assert!(wrong_id.is_err());
+    }
 }
 
 /// Stages `session`'s unread mail through `through` in one mail node as

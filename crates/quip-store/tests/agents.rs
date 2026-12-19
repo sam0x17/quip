@@ -3360,11 +3360,7 @@ fn a_wait_that_resolved_at_once_recovers_as_not_waiting() {
     );
 }
 
-/// A run that reads the answer to its answer wait before it ends has seen
-/// everything the wait was for. The wait ends in the transaction that reads
-/// the answer, so the finished run is not woken again with nothing to read.
-#[test]
-fn an_answer_wait_ends_when_its_run_reads_the_answer() {
+fn read_answer_in_waiting_run() -> (Fixture, SessionId, RunLease, ToolInvocationId) {
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
@@ -3438,16 +3434,55 @@ fn an_answer_wait_ends_when_its_run_reads_the_answer() {
             .unwrap(),
         Some(false)
     );
+    (fixture, child.id, lease, invocation)
+}
+
+/// A run that reads the answer to its answer wait before it ends has seen
+/// everything the wait was for. The wait ends in the transaction that reads
+/// the answer, so the finished run is not woken again with nothing to read.
+#[test]
+fn an_answer_wait_ends_when_its_run_reads_the_answer() {
+    let (mut fixture, child, lease, _) = read_answer_in_waiting_run();
     run_state(&mut fixture, lease, RunState::Completed);
     fixture.store.settle_agent_turn(lease.run_id, 3).unwrap();
-    assert!(!candidates(&fixture).contains(&child.id));
+    assert!(!candidates(&fixture).contains(&child));
     assert!(
         fixture
             .store
-            .claim_agent_turn(child.id, "fixture-qwen", 12)
+            .claim_agent_turn(child, "fixture-qwen", 12)
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn a_run_can_set_a_timer_after_reading_its_answer() {
+    let (mut fixture, child, lease, previous) = read_answer_in_waiting_run();
+    let timer = timers::arm(&mut fixture, lease, 20);
+    assert_eq!(
+        fixture.store.agent_wait(child).unwrap(),
+        Some(AgentWait::Timer { timeout_seconds: 1 })
+    );
+    assert_eq!(
+        fixture
+            .store
+            .registered_agent_wait(lease, previous)
+            .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        fixture.store.registered_agent_wait(lease, timer).unwrap(),
+        Some(true)
+    );
+    run_state(&mut fixture, lease, RunState::Completed);
+    fixture.store.settle_agent_turn(lease.run_id, 21).unwrap();
+    assert_eq!(
+        fixture.store.send_due_agent_notices(1019).unwrap(),
+        Some(1020)
+    );
+    assert!(!candidates(&fixture).contains(&child));
+    fixture.store.send_due_agent_notices(1020).unwrap();
+    assert!(candidates(&fixture).contains(&child));
 }
 
 #[test]

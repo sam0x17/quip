@@ -1539,14 +1539,9 @@ impl ManagedInference {
             request: Mutex::new((session, false, None)),
             stores: slot.stores.clone(),
         });
-        if let Some(stores) = &slot.stores {
+        if slot.stores.is_some() {
             let dispatch = gate.clone();
-            let sent = move || quip_agent::executor::PoolAdmission::dispatched(&*dispatch);
-            provider = if stores.variable() {
-                provider.with_omlx_pool_dispatch(sent)
-            } else {
-                provider.with_omlx_row_dispatch(stores.writer.clone(), stores.hold, sent)
-            };
+            provider = provider.with_omlx_store_dispatch(move |store| dispatch.send_row(store));
         }
         Some(ManagedRoute {
             provider,
@@ -1630,10 +1625,14 @@ mod tests {
     }
 
     pub(super) fn row_fixture() -> (OmlxAdmission, OpenAiProvider) {
+        row_fixture_at(8901)
+    }
+
+    pub(super) fn row_fixture_at(port: u16) -> (OmlxAdmission, OpenAiProvider) {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),
-            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8901),
+            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
             api_key: "synthetic-managed-key".into(),
             aliases: vec!["local-qwen4".into()],
             models: vec!["qwen4-abliterated".into()],
@@ -1802,6 +1801,7 @@ mod tests {
         let mut refused_count = memory.clone();
         second.end_count(Some(&mut refused_count));
         assert_eq!(refused_count.kind, ErrorKind::PoolPressure);
+        first.settle(1_024, 8_192).unwrap().await.unwrap();
         first.begin(1_024, 8_192).unwrap();
         first.dispatched().unwrap();
         second.begin(32_768, 8_192).unwrap();
@@ -1860,10 +1860,19 @@ mod tests {
         first.end(None);
         sibling.begin(1_024, 4_096).unwrap();
         sibling.dispatched().unwrap();
-        // A second chunk is prepared but its cache write still has to run.
-        first.begin(1_024, 4_096).unwrap();
+        // The second chunk waits for its predecessor's cache write.
+        let mut waiting = first.settle(1_024, 4_096).unwrap();
+        let writer = routes.row_writer();
+        let guard = writer.acquire().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(guard);
         sibling.end(None);
         drop((lease_b, b));
+        waiting.await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while routes.activity() != (1, 0) {
                 tokio::task::yield_now().await;
@@ -1871,6 +1880,7 @@ mod tests {
         })
         .await
         .unwrap();
+        first.begin(1_024, 4_096).unwrap();
         first.dispatched().unwrap();
         let mut error = ModelError::new(ErrorKind::MemoryAdmission, "model does not fit");
         first.end(Some(&mut error));

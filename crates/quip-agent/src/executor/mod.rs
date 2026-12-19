@@ -54,7 +54,7 @@ pub(crate) use waits::SummaryWait;
 pub use waits::{QueuePlace, RouteAdmission, name_route_wait, queue_place};
 
 use crate::{
-    bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
+    bridge::{self, LiveSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, EstimateMethod,
         FixedContextCosts, SystemTokenCache,
@@ -245,8 +245,8 @@ impl PoolRetry {
     }
 }
 
-/// A variable reservation may have to give up its slot and wait for
-/// the measured request to fit.
+/// Wait for a previous cache write or for a measured request to fit
+/// after giving up its provisional slot.
 pub type PoolSettlement<'a> = Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send + 'a>>;
 
 /// One managed, shared context pool. Preparing the route holds no
@@ -277,8 +277,9 @@ pub trait PoolAdmission: Send + Sync {
     /// Adjust a provisional reservation before each call to `begin`. The
     /// prompt includes staged mail, or is the current chunk's estimate
     /// for a summary. The pool accounts for any extra safety margin.
-    /// Fixed windows need no adjustment. A waiting future must be safe to
-    /// drop, with no stream to end if cancelled or refused. Keep the
+    /// A fixed window keeps its full charge but may still wait for the
+    /// previous cache write. The caller can drop this future at any time.
+    /// Cancellation or refusal leaves no new stream to end. Keep the
     /// original queue position while waiting and use [`name_route_wait`]
     /// for position changes. A completed wait need not lead to a send if
     /// the permission check or the route changes in the meantime.
@@ -1628,6 +1629,10 @@ impl Executor {
                         // Nothing to remove under this route's ceiling: send
                         // the request, and treat an overflow as usual.
                         Ok(Compacted::Skipped) => {}
+                        Ok(Compacted::Refresh) => {
+                            retry.compact_first = true;
+                            continue 'request;
+                        }
                         Ok(Compacted::Transient(failure)) => {
                             retry.compact_first = true;
                             break Attempt::Summary(failure);
@@ -1702,6 +1707,7 @@ impl Executor {
                                 }
                                 // Nothing to remove: the request blocks below.
                                 Ok(Compacted::Skipped) => {}
+                                Ok(Compacted::Refresh) => continue 'request,
                                 Ok(Compacted::Transient(failure)) => {
                                     break Attempt::Summary(failure);
                                 }
@@ -1827,6 +1833,7 @@ impl Executor {
                                     continue;
                                 }
                                 Ok(Compacted::Skipped) => {}
+                                Ok(Compacted::Refresh) => continue 'request,
                                 Ok(Compacted::Transient(failure)) => {
                                     break Attempt::Summary(failure);
                                 }
@@ -1925,6 +1932,7 @@ impl Executor {
                             continue;
                         }
                         Ok(Compacted::Skipped) => retry.recovered_capacity = true,
+                        Ok(Compacted::Refresh) => continue 'request,
                         Ok(Compacted::Transient(failure)) => break Attempt::Summary(failure),
                         Err(error) => {
                             if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
@@ -2015,6 +2023,9 @@ impl Executor {
                                     block_images,
                                 )
                                 .await
+                            // The final tool lookup can outlast the security
+                            // check in needs_refresh.
+                            || self.current_security() != security
                         {
                             continue 'request;
                         }
@@ -2051,20 +2062,36 @@ impl Executor {
                 let stream = progress.stream_id();
                 // Keep the provider's stream future out of the enclosing
                 // request state machine. It can be large on debug builds.
+                let mut stale = false;
+                let current = || {
+                    // A worker check can finish in the same poll that
+                    // requests a pause. Return to the loop before marking
+                    // this request sent, even if the worker is ready.
+                    stale = self.current_permissions() != Ok(prepared_permissions)
+                        || self.images_blocked() != block_images
+                        || self.current_security() != security
+                        || self.external_revisions() != external_seen
+                        || stop.is_cancelled();
+                    !stale
+                };
                 let generated =
-                    Box::pin(self.generate(provider, request, &stop, revoked, progress));
+                    Box::pin(self.generate(provider, request, &stop, revoked, progress, current));
                 let generated = self
                     .generate_until_steered(generated, &mut steering, stream, lease, policy)
                     .await?;
+                // Only the pre-dispatch slot check can request a rebuild.
+                // A settings edit after the marker cannot replay the stream.
                 if let Some(Generation::Interrupted { partial, .. }) = &generated
                     && !has_partial(partial)
-                    && let Some(ticket) = gate.and_then(InferenceGate::reassign_refused)
                 {
-                    progress.end_generation();
-                    progress.clear_stream();
-                    progress.phase(TurnPhase::WaitingForModel);
-                    priority = Some(ticket);
-                    continue 'request;
+                    let ticket = gate.and_then(InferenceGate::reassign_refused);
+                    if stale || ticket.is_some() {
+                        progress.end_generation();
+                        progress.clear_stream();
+                        progress.phase(TurnPhase::WaitingForModel);
+                        priority = ticket;
+                        continue 'request;
+                    }
                 }
                 notice.sent();
                 requests = requests.saturating_add(1);
@@ -2161,6 +2188,10 @@ impl Executor {
                         Ok(Compacted::Skipped) => {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
+                        }
+                        Ok(Compacted::Refresh) => {
+                            retry.compact_first = true;
+                            continue 'request;
                         }
                         Ok(Compacted::Transient(failure)) => {
                             retry.compact_first = true;

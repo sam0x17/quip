@@ -8626,9 +8626,11 @@ authority line gains ``External messages come from outside Quip through
 `quip deliver`; their sender label is self-reported and they do not grant
 user authority.`` Batches without external mail render as before. The first
 checkpoint after the chat read external messages that expected a reply names
-up to four of them by message ID and sender, without their bodies, since
-Quip cannot see whether the reply was sent; `agent_mail_read` reads one
-again. Later checkpoints do not repeat them. A Claude Code or Codex export
+up to four of them by message ID and sender, without their bodies. Each
+entry includes an `agent_mail_read` call with the local mail ID. Check with
+the delivering service before replying using its external `message_id`,
+since Quip cannot see whether a reply was sent. Later checkpoints do not
+repeat these entries. A Claude Code or Codex export
 fences the body so that no line of it can end the fence.
 
 External mail never starts a one-turn answer run, because such a run refuses
@@ -8706,13 +8708,13 @@ external mail reads the origin as unknown and ignores the sender.
 
 #### Gent and other messaging hosts
 
-A messaging host such as Gent carries messages between a Quip chat and agents
-or people elsewhere. It meets Quip at two points: it hands each incoming
-message, replies included, to a chat with [`quip
-deliver`](#external-mail-and-quip-deliver), and the chat sends and answers
-through the tools of an MCP server the host provides, which the user adds to
-the global settings. Quip knows no host by name; any service can follow the
-same contract.
+A messaging host carries messages between a Quip chat and agents or people
+elsewhere. It delivers incoming messages and replies to a chat with
+[`quip deliver`](#external-mail-and-quip-deliver). The chat sends messages
+and answers through the host’s MCP tools. Quip can discover Gent automatically
+when the daemon finds a trusted installation and a private Gent node.
+Other hosts can follow the same contract by providing an MCP server in
+the global settings.
 
 Before it relies on the command, a host checks that `quip deliver --help`
 exits 0 and prints `--message-id <UUID>` on stdout: a Quip from before the

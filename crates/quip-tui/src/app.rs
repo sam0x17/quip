@@ -1858,7 +1858,10 @@ impl App {
                 self.extension_issues.clear();
                 self.input.menu.set_extension_commands(&[]);
                 self.input.menu.close();
-                let keep_summary_draft = self.branch_summary_working()
+                // Summary navigation allows typing throughout. Anonymous
+                // navigation cannot use the saved-chat draft cache.
+                let keep_editor = (self.branch_summary_working()
+                    || (ephemeral && self.anonymous.id == Some(session.id)))
                     && self
                         .session
                         .as_ref()
@@ -1872,7 +1875,7 @@ impl App {
                 self.focus = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
-                    if !keep_summary_draft && !first {
+                    if !keep_editor && !first {
                         self.restore_chat_draft(session.id);
                     }
                 }
@@ -2309,7 +2312,9 @@ impl App {
                 if self.editor.is_empty()
                     && let Some(draft) = draft
                 {
-                    let _ = self.editor.set_text(&draft);
+                    // History can contain imported messages and command-like
+                    // text. Only a new draft should interpret command prefixes.
+                    let _ = self.editor.set_draft(&draft, Some(QueuedText::Literal));
                 }
                 self.notice(
                     match mutation {
@@ -2915,6 +2920,7 @@ impl App {
                 | Action::Anonymous { .. }
                 | Action::Attach(_)
                 | Action::AttachAgent(_)
+                | Action::ApplyTree { .. }
                 | Action::AgentActivity {
                     action: agents::Action::Open(_) | agents::Action::Parent,
                     ..
@@ -2928,10 +2934,7 @@ impl App {
         // A navigation shortcut and a typed switch both replace the
         // model controls when the new chat attaches. Check before saving
         // or consuming the current draft.
-        if (switching || matches!(action, Action::ApplyTree { .. }))
-            && !self.switching
-            && self.defer_chat_switch()
-        {
+        if switching && !self.switching && self.defer_chat_switch() {
             return false;
         }
         if switching {
@@ -3296,7 +3299,11 @@ impl App {
             }
             "/tree" => self.open_tree(tree::Mode::Tree, actions),
             "/fork" => self.open_tree(tree::Mode::Fork, actions),
-            "/clone" => self.clone_session(actions),
+            "/clone" => {
+                if !self.clone_session(text, actions) {
+                    return false;
+                }
+            }
             "/share" => self.explain(service::SHARE),
             "/bug" => self.explain(service::BUG),
             "/login" => self.open_login(argument, actions),
@@ -5864,6 +5871,50 @@ mod tests {
             assert_eq!(app.editor.text(), expected);
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn tree_and_fork_restore_message_text_without_running_commands() {
+        for mutation in [
+            network::TreeMutation::Navigate(NodeId::new()),
+            network::TreeMutation::Fork(NodeId::new()),
+        ] {
+            for message in ["/new", " !example", "/skill:fixture hello"] {
+                let mut app = attached();
+                let (tx, mut rx) = mpsc::channel(1);
+                app.update(Update::TreeApplied {
+                    session_id: app.session.as_ref().unwrap().id,
+                    mutation,
+                    draft: Some(message.into()),
+                });
+                assert_eq!(app.editor.text(), message);
+                assert!(!app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Action::Submit { text, from_queue: Some(QueuedText::Literal), .. })
+                        if text == message
+                ));
+                app.update(Update::Accepted);
+                app.key(key(KeyCode::Up, KeyModifiers::NONE), &tx);
+                assert_eq!(app.editor.text(), message);
+                assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+            }
+        }
+    }
+
+    #[test]
+    fn tree_draft_does_not_reclassify_an_existing_command() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(1);
+        app.editor.set_text("/new").unwrap();
+        app.update(Update::TreeApplied {
+            session_id: app.session.as_ref().unwrap().id,
+            mutation: network::TreeMutation::Navigate(NodeId::new()),
+            draft: Some("previous message".into()),
+        });
+        assert_eq!(app.editor.text(), "/new");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::New { .. })));
     }
 
     #[test]

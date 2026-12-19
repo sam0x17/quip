@@ -35,6 +35,7 @@ pub(super) struct Row {
     gate: Arc<StoreGate>,
     reservation: Reservation,
     state: Stream,
+    writes_cache: bool,
     prepared: bool,
     settled: Option<(u64, u64)>,
     copy: usize,
@@ -225,6 +226,7 @@ impl StoreGate {
             gate: self.clone(),
             reservation,
             state: Stream::Unused,
+            writes_cache: false,
             prepared: false,
             settled: None,
             copy,
@@ -262,10 +264,16 @@ impl StoreGate {
 }
 
 impl Row {
+    fn needs_writer(&self) -> bool {
+        matches!(self.state, Stream::Ended) && (self.writes_cache || self.gate.variable())
+    }
+
     pub(super) fn release(mut self, dispatch: Dispatch) {
         match self.state {
             Stream::Unused => {}
             Stream::Ended => {
+                // Retain the conservative final hold even on private
+                // routes. Only a completed intermediate wait clears it.
                 self.reservation.writing();
                 tokio::spawn(async move {
                     self.gate.store(self.hold).await;
@@ -325,6 +333,25 @@ impl StoreGate {
 }
 
 impl ResidencyGate {
+    pub(super) fn send_row(&self, writes_cache: bool) -> Result<(), ModelError> {
+        let mut dispatch = self.admission.lock().expect("residency admission mutex");
+        let row = dispatch
+            .as_mut()
+            .and_then(|current| current.row.as_mut())
+            .filter(|row| row.prepared)
+            .ok_or_else(|| {
+                ModelError::new(ErrorKind::Backend, "Mac row dispatch was not prepared")
+            })?;
+        if !row.gate.open() {
+            return Err(stale());
+        }
+        row.prepared = false;
+        row.reservation.dispatched();
+        row.state = Stream::Sent;
+        row.writes_cache = writes_cache;
+        Ok(())
+    }
+
     async fn adjust(&self, prompt: u64, output: u64) -> Result<(), ModelError> {
         let gate = self.stores.as_ref().ok_or_else(stale)?;
         let Budget::Variable(copies) = &gate.budget else {
@@ -461,8 +488,44 @@ impl PoolAdmission for ResidencyGate {
     }
 
     fn settle(&self, prompt: u64, output: u64) -> Option<quip_agent::executor::PoolSettlement<'_>> {
-        self.stores.as_ref().filter(|gate| gate.variable())?;
-        Some(Box::pin(self.adjust(prompt, output)))
+        let gate = self.stores.as_ref()?;
+        if gate.variable() {
+            return Some(Box::pin(self.adjust(prompt, output)));
+        }
+        // Fixed rows keep their full charge. Only a cache-producing
+        // predecessor needs a hold before another chunk can be prepared.
+        let mut lock = self.admission.lock().expect("residency admission mutex");
+        let dispatch = lock.as_mut()?;
+        let row = dispatch.row.as_ref()?;
+        if !row.needs_writer() {
+            return None;
+        }
+        if dispatch.settling.is_some() || !gate.open() {
+            return Some(Box::pin(async { Err(stale()) }));
+        }
+        let marker = Arc::new(());
+        dispatch.settling = Some(marker.clone());
+        Some(Box::pin(async move {
+            // Until acknowledgement, dropping the lease still owes the
+            // full final store, including cancellation during the sleep.
+            gate.store(gate.hold).await;
+            let mut lock = self.admission.lock().expect("residency admission mutex");
+            let dispatch = lock.as_mut().ok_or_else(stale)?;
+            if !gate.open()
+                || !dispatch
+                    .settling
+                    .as_ref()
+                    .is_some_and(|id| Arc::ptr_eq(id, &marker))
+            {
+                return Err(stale());
+            }
+            let row = dispatch.row.as_mut().ok_or_else(stale)?;
+            row.reservation.stored();
+            row.state = Stream::Unused;
+            row.settled = Some((prompt, output));
+            dispatch.settling = None;
+            Ok(())
+        }))
     }
 
     fn begin(&self, prompt: u64, output: u64) -> Result<(), ModelError> {
@@ -477,9 +540,18 @@ impl PoolAdmission for ResidencyGate {
                 "the previous Mac request is still active",
             ));
         }
-        if row.gate.variable() && row.settled.take() != Some((prompt, output)) {
+        if !row.gate.open() || row.needs_writer() {
             return Err(stale());
         }
+        let size = (prompt, output);
+        if row.gate.variable() {
+            if row.settled.take() != Some(size) {
+                return Err(stale());
+            }
+        } else if row.settled.is_some_and(|settled| settled != size) {
+            return Err(stale());
+        }
+        row.settled = None;
         if output == 0 || prompt.saturating_add(output) > row.reservation.window() {
             return Err(ModelError::new(
                 ErrorKind::ContextOverflow,
@@ -491,21 +563,7 @@ impl PoolAdmission for ResidencyGate {
     }
 
     fn dispatched(&self) -> Result<(), ModelError> {
-        let mut dispatch = self.admission.lock().expect("residency admission mutex");
-        let row = dispatch
-            .as_mut()
-            .and_then(|current| current.row.as_mut())
-            .filter(|row| row.prepared)
-            .ok_or_else(|| {
-                ModelError::new(ErrorKind::Backend, "Mac row dispatch was not prepared")
-            })?;
-        if row.gate.variable() && !row.gate.open() {
-            return Err(stale());
-        }
-        row.prepared = false;
-        row.reservation.dispatched();
-        row.state = Stream::Sent;
-        Ok(())
+        self.send_row(true)
     }
 
     fn end(&self, error: Option<&mut ModelError>) {
@@ -513,8 +571,8 @@ impl PoolAdmission for ResidencyGate {
         let Some(row) = dispatch.as_mut().and_then(|dispatch| dispatch.row.as_mut()) else {
             return;
         };
-        // A provider-side encoding refusal can end a request before
-        // sending. Preserve an earlier store and its original accounting.
+        // An encoding refusal starts no stream. Preserve any earlier
+        // hold that was not already acknowledged during settlement.
         if std::mem::take(&mut row.prepared) {
             return;
         }

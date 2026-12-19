@@ -2336,20 +2336,6 @@ impl Modal {
         true
     }
 
-    fn apply_hint(&self, state: &ChatModelState, keymap: &Keymap, apply: &str) -> String {
-        use super::dialog::compact_selector_hint;
-        let binding = keymap.text(AppModelsSave);
-        if binding.is_empty() || self.default_target(state).is_none() {
-            return compact_selector_hint(keymap, "", apply);
-        }
-        let save = format!("{binding} set as default");
-        if keymap.text(TuiSelectConfirm).is_empty() {
-            compact_selector_hint(keymap, &save, apply)
-        } else {
-            compact_selector_hint(keymap, "", &format!("{apply} · {save}"))
-        }
-    }
-
     fn rows(
         &self,
         state: &ChatModelState,
@@ -2387,7 +2373,10 @@ impl Modal {
                     } else {
                         "Choose a model, then its reasoning effort.".into()
                     },
-                    Line::styled(self.model_list_hint(state, catalog.as_ref(), keymap), muted),
+                    Line::styled(
+                        self.model_list_hint(state, catalog.as_ref(), keymap, options.allocation),
+                        muted,
+                    ),
                 )
             }
             // Both lines are built from the keybindings.
@@ -2571,24 +2560,37 @@ impl Modal {
         state: &ChatModelState,
         catalog: Option<&CatalogRow>,
         keymap: &Keymap,
+        allocation: bool,
     ) -> String {
-        let Some(row) = catalog else {
-            return self.apply_hint(state, keymap, "next");
+        let label = match catalog {
+            None => "next",
+            Some(_) if self.installs.remote => "host instructions",
+            Some(row) if row.job.is_some() => "show progress",
+            Some(row) if row.installable() && row.shown_failure().is_some() => "show result",
+            Some(row) if row.installable() => "install",
+            Some(row) if row.command().is_none() => "how to switch",
+            Some(_) => "copy command",
         };
-        let confirm = if self.installs.remote {
-            "host instructions"
-        } else if row.job.is_some() {
-            "show progress"
-        } else if row.installable() && row.shown_failure().is_some() {
-            "show result"
-        } else if row.installable() {
-            "install"
-        } else if row.command().is_none() {
-            "how to switch"
-        } else {
-            "copy command"
-        };
-        super::dialog::compact_selector_hint(keymap, "", confirm)
+        let key = |action| effort::list_binding(keymap, action, allocation);
+        let navigation = effort::navigation(&key(TuiSelectUp), &key(TuiSelectDown));
+        let confirm = key(TuiSelectConfirm);
+        let cancel = key(TuiSelectCancel);
+        let save = key(AppModelsSave);
+        let mut parts = Vec::new();
+        if !navigation.is_empty() {
+            parts.push(format!("{navigation} navigate"));
+        }
+        if !confirm.is_empty() {
+            parts.push(format!("{confirm} {label}"));
+        }
+        if !save.is_empty() && catalog.is_none() && self.default_target(state).is_some() {
+            let index = if confirm.is_empty() { 0 } else { parts.len() };
+            parts.insert(index, format!("{save} set as default"));
+        }
+        if !cancel.is_empty() {
+            parts.push(format!("{cancel} cancel"));
+        }
+        format!(" {}", parts.join(" · "))
     }
 
     fn model_details(
@@ -2606,7 +2608,13 @@ impl Modal {
             Some(if self.installs.remote {
                 row.remote_detail()
             } else if row.job.is_some() || row.installable() {
-                row.install_detail(keymap.display(TuiSelectConfirm))
+                let key = effort::list_binding(keymap, TuiSelectConfirm, false);
+                let display = if key.is_empty() {
+                    "Confirming".into()
+                } else {
+                    crate::keymap::key::format_key_text(&key, keymap.platform().darwin, true)
+                };
+                row.install_detail(&display)
             } else {
                 row.detail()
             })

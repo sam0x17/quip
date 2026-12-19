@@ -19,7 +19,7 @@ use quip_store::BlobStore;
 use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
 use quip_types::{
     BlobRef, ContentBlock, ItemTag, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message,
-    ReasoningSeal, Role, TextBlobKind, ToolOutcome, TransientCause,
+    ReasoningSeal, Role, SecurityPreferences, TextBlobKind, ToolOutcome, TransientCause,
 };
 use std::{io::Read, sync::Arc};
 
@@ -952,56 +952,67 @@ impl SummaryProvider for ProviderSummarizer<'_> {
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        summarize(
-            self.provider,
-            self.pool,
-            request,
-            &mut None,
-            self.control_tokens,
-            None,
-        )
-        .await
+        summarize(self, request, &mut None, None, || true).await
     }
 }
 
-/// The executor's summarizer for in-turn compaction. It keeps the model error
-/// of a transient summary failure, so the turn backs off and retries instead
-/// of blocking. Its failures read exactly as [`ProviderSummarizer`]'s, and
-/// manual compaction and branch summaries keep using that one.
-pub(crate) struct InTurnSummarizer<'a> {
-    provider: &'a ModelProvider,
-    pool: Option<&'a dyn PoolAdmission>,
-    wait: SummaryWait<'a>,
-    /// The latest request's transient failure, if it had one.
+/// A summary whose data marking follows live settings. If the policy changes
+/// while waiting, abandon this preparation before sending any more chunks.
+/// The caller then replans from the journal with a fresh transcript cursor.
+pub struct LiveSummarizer<'a> {
+    source: ProviderSummarizer<'a>,
+    security: &'a (dyn Fn() -> SecurityPreferences + Send + Sync),
+    cancelled: &'a (dyn Fn() -> bool + Send + Sync),
+    changed: bool,
+    wait: Option<SummaryWait<'a>>,
+    /// An in-turn transient failure backs off rather than blocking the turn.
     pub(crate) transient: Option<ModelError>,
-    control_tokens: Option<&'static [&'static str]>,
 }
 
-impl<'a> InTurnSummarizer<'a> {
-    pub(crate) fn new(
+impl<'a> LiveSummarizer<'a> {
+    /// Take a snapshot of the marking policy and recheck it before each chunk.
+    /// Use [`Self::marks`] when preparing the transcript for this attempt.
+    /// The cancellation check covers a pause during the last worker check,
+    /// even if that check finishes before the caller polls the pause again.
+    pub fn new(
         provider: &'a ModelProvider,
         pool: Option<&'a dyn PoolAdmission>,
-        wait: SummaryWait<'a>,
+        security: &'a (dyn Fn() -> SecurityPreferences + Send + Sync),
+        cancelled: &'a (dyn Fn() -> bool + Send + Sync),
     ) -> Self {
+        let mut source = ProviderSummarizer::new(provider).marking(security().marks());
+        source.pool = pool;
         Self {
-            provider,
-            pool,
-            wait,
+            source,
+            security,
+            cancelled,
+            changed: false,
+            wait: None,
             transient: None,
-            control_tokens: None,
         }
     }
 
-    /// Neutralises the provider's control tokens when `marks` is set.
-    pub(crate) fn marking(mut self, marks: bool) -> Self {
-        self.control_tokens = marks.then(|| self.provider.control_tokens()).flatten();
+    pub(crate) fn with_wait(mut self, wait: SummaryWait<'a>) -> Self {
+        self.wait = Some(wait);
         self
+    }
+
+    /// Use this same snapshot to delimit untrusted data in the transcript.
+    pub fn marks(&self) -> bool {
+        self.source.marks
+    }
+
+    /// True only if a stale request was cancelled locally before dispatch.
+    /// In that case, restart from the journal with a new summarizer and
+    /// plan so a partial summary cannot cross the policy change.
+    pub fn marking_changed(&self) -> bool {
+        self.changed
     }
 }
 
-impl SummaryProvider for InTurnSummarizer<'_> {
+impl SummaryProvider for LiveSummarizer<'_> {
     fn summary_retry(&self) -> Option<crate::compaction::SummaryRetry> {
-        self.pool.and_then(PoolAdmission::summary_retry)
+        self.source.summary_retry()
     }
 
     async fn summarize(
@@ -1010,12 +1021,14 @@ impl SummaryProvider for InTurnSummarizer<'_> {
     ) -> Result<SummaryResponse, SummaryFailure> {
         let mut failed = None;
         let result = summarize(
-            self.provider,
-            self.pool,
+            &self.source,
             request,
             &mut failed,
-            self.control_tokens,
-            Some(&mut self.wait),
+            self.wait.as_mut(),
+            || {
+                self.changed = (self.security)().marks() != self.source.marks;
+                !self.changed && !(self.cancelled)()
+            },
         )
         .await;
         self.transient = failed.filter(ModelError::is_transient);
@@ -1027,13 +1040,14 @@ impl SummaryProvider for InTurnSummarizer<'_> {
 /// `control_tokens`, their spellings are neutralised in every string of the
 /// request, so a file cannot forge a turn of the summarizer's prompt.
 async fn summarize(
-    provider: &ModelProvider,
-    pool: Option<&dyn PoolAdmission>,
+    source: &ProviderSummarizer<'_>,
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
-    control_tokens: Option<&'static [&'static str]>,
     progress: Option<&mut SummaryWait<'_>>,
+    mut current: impl FnMut() -> bool + Send,
 ) -> Result<SummaryResponse, SummaryFailure> {
+    let provider = source.provider;
+    let pool = source.pool;
     if !request.tools.is_empty() {
         return Err(SummaryFailure::InvalidRequest(
             "summaries cannot declare tools".into(),
@@ -1064,7 +1078,7 @@ async fn summarize(
         id_slot: None,
         ignore_eos: false,
     };
-    if let Some(tokens) = control_tokens {
+    if let Some(tokens) = source.control_tokens {
         neutralize_request(&mut request, tokens);
     }
     let mut classify = |error: ModelError| {
@@ -1083,18 +1097,25 @@ async fn summarize(
             summary_failure(error)
         }
     };
-    if let Some(pool) = pool {
-        let output = u64::from(max_output_tokens);
-        if let Some(wait) = pool.settle(prompt, output) {
-            match progress {
-                Some(progress) => progress.settle(wait).await,
-                None => wait.await,
-            }
-            .map_err(|mut error| {
-                crate::executor::mark_pool_retry(&mut error);
-                classify(error)
-            })?;
+    let output = u64::from(max_output_tokens);
+    if let Some(pool) = pool
+        && let Some(wait) = pool.settle(prompt, output)
+    {
+        match progress {
+            Some(progress) => progress.settle(wait).await,
+            None => wait.await,
         }
+        .map_err(|mut error| {
+            crate::executor::mark_pool_retry(&mut error);
+            classify(error)
+        })?;
+    }
+    // Counting, a prior chunk and a pending cache write can all span an
+    // edit. This check also covers providers without a reservation.
+    if !current() {
+        return Err(SummaryFailure::Cancelled);
+    }
+    if let Some(pool) = pool {
         pool.begin(prompt, output).map_err(summary_failure)?;
     }
     // Only a prepared request can end a stream. A refusal while
@@ -1108,7 +1129,13 @@ async fn summarize(
     // A summary's events reach no one, so it leaves the provider's own
     // notices for the next turn step.
     let provider = provider.without_notices();
-    let mut stream = provider.stream(request).await.map_err(&mut fail)?;
+    let mut stream = match &provider {
+        ModelProvider::OpenAiChat(local) => {
+            local.stream_with_slot_check(request, None, current).await
+        }
+        _ => provider.stream(request).await,
+    }
+    .map_err(&mut fail)?;
     loop {
         match stream.next_event().await {
             Ok(Some(_)) => {}
