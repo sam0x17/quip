@@ -182,13 +182,16 @@ pub(super) fn describe(
                 .excluded
                 .iter()
                 .find(|gpu| gpu.device.uuid == device.uuid)
-                .map(|gpu| &gpu.reason)
             {
-                Some(Exclusion::Ineligible(reason)) => {
-                    notice = true;
-                    format!("not used, {reason}")
+                Some(gpu)
+                    if gpu.reason == Exclusion::NotChosen && !choice.includes(&device.uuid) =>
+                {
+                    "not chosen in capacity.gpus".to_owned()
                 }
-                Some(Exclusion::NotChosen) => "not chosen in capacity.gpus".to_owned(),
+                Some(gpu) => {
+                    notice = true;
+                    format!("not used, {}", gpu.reason_for(choice))
+                }
                 None => "not used".to_owned(),
             },
         };

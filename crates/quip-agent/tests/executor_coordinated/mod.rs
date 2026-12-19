@@ -1404,3 +1404,61 @@ async fn answer_run_frames_mail_the_stopped_turn_staged() {
         .unwrap();
     assert_eq!((cursor.consumed, cursor.read), (1, 1));
 }
+
+#[tokio::test]
+async fn read_history_can_recover_the_exact_user_message_before_a_checkpoint() {
+    recall_from_checkpoint(false).await;
+    recall_from_checkpoint(true).await;
+}
+
+async fn recall_from_checkpoint(private: bool) {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "recall",
+            "read_history",
+            json!({"keyword": "report", "role": "user"}),
+        ),
+        answer("Recovered."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    if private {
+        fixture.executor.private = true;
+        fixture.executor.coordinated = None;
+    } else {
+        fixture.executor.coordinated = Some(Refusing::new([]));
+    }
+    fixture.append(NodePayload::Compaction {
+        summary: "Only the plan remains.".into(),
+        first_kept: None,
+        source_revision: fixture.history().len() as u64,
+        system_checkpoint: SystemPatch::default(),
+        controller_notes: None,
+    });
+    fixture.append(NodePayload::Message(Message::text(
+        Role::User,
+        "What did I ask?",
+    )));
+    assert_eq!(
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new())
+            .await
+            .unwrap(),
+        TurnOutcome::Completed
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 2);
+    let original = "Write a file, read it, and report.";
+    assert!(!requests[0]["messages"].to_string().contains(original));
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "read_history")
+    );
+    let messages = tool_contents(&requests[1]);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains(original), "{}", messages[0]);
+}

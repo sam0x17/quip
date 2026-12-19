@@ -73,6 +73,14 @@ impl GpuChoice {
         matches!(self, Self::Budgets(limits) if limits.values().any(|value| (1..100).contains(value)))
     }
 
+    /// A two-card selection with one unrestricted and one capped GPU.
+    /// Older settings may also list disabled devices at zero percent.
+    pub(crate) fn has_capped_peer(&self, unrestricted: &str) -> bool {
+        self.percent(unrestricted) == 100
+            && self.has_limits()
+            && self.chosen().is_some_and(|ids| ids.len() == 2)
+    }
+
     /// Maximum share of physical memory, independent of current free VRAM.
     pub fn percent(&self, uuid: &str) -> u8 {
         match self {

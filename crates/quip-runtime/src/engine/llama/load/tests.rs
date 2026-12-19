@@ -1544,6 +1544,32 @@ async fn without_a_record_or_an_estimate_the_weights_projector_and_overhead_must
 }
 
 #[tokio::test]
+async fn a_skipped_budget_keeps_the_full_reserve_even_after_a_tight_singleton_load() {
+    let harness = recorded_harness_with(
+        Some(full_offload_memory()),
+        FullLoad {
+            worker_mib: WORKER_MIB,
+            free_after_mib: 900,
+        },
+    )
+    .await;
+    harness.fake.with(|state| {
+        state.gpu.limit_mib = Some(24_564);
+        state.gpu.non_compute_mib = FREE_AFTER_MIB - (RESERVE_MIB - 1);
+    });
+    harness
+        .dispatch_while(async {
+            harness.clock.slept(1).await;
+            assert_eq!(harness.fake.load_requests(), 0);
+            harness.fake.with(|state| state.gpu.non_compute_mib -= 1);
+            harness.clock.advance(Duration::from_secs(5));
+        })
+        .await
+        .unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
 async fn a_recorded_load_needs_its_worker_vram_and_at_most_the_reserve_it_left() {
     // That load left only 900 MiB free, so waiting for the full reserve
     // could wait for a GPU the same load already fit.

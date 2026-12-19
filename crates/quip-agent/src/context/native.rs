@@ -27,6 +27,9 @@ pub struct NativeProjection {
     /// Conversation messages only. Pass `system` separately to the model adapter.
     pub messages: Vec<Message>,
     pub checkpoint_summary: Option<String>,
+    /// Original user turns carried alongside the latest checkpoint.
+    #[serde(skip)]
+    pub checkpoint_user_turns: Vec<String>,
     pub system: SystemState,
     pub tool_groups: Vec<MessageGroup>,
     /// An empty list means this context's semantics are supported, not that a run
@@ -185,6 +188,7 @@ impl ProjectionBuilder {
             } = &self.nodes[0].payload
         {
             result.excerpted_mail = notes.excerpted_mail;
+            result.checkpoint_user_turns.clone_from(&notes.user_turns);
         }
         let excerpted = result.excerpted_mail;
         let mut unread = None;
@@ -268,6 +272,7 @@ impl ProjectionBuilder {
                     }
                     Some(checkpoint_message(
                         summary,
+                        &result.checkpoint_user_turns,
                         controller_notes
                             .as_ref()
                             .map_or("", |notes| notes.text.as_str()),

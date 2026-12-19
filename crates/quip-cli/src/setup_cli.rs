@@ -493,7 +493,7 @@ fn gpu_lines(
                 &gpu.device.name,
                 gpu.device.memory_total_mib,
                 &gpu.device.uuid,
-                format!("; not used, {}", gpu.reason.text()),
+                format!("; not used, {}", gpu.reason_for(host.choice)),
             ),
         ));
     }
@@ -1537,6 +1537,22 @@ mod preflight_tests {
             "  GPU 0 (GPU-00000001…): NVIDIA GeForce RTX 4090, 24,564 MiB, 24,066 MiB free"
         );
         assert!(plan.lines[3].starts_with("Disk: "), "{:?}", plan.lines);
+    }
+
+    #[test]
+    fn setup_explains_why_a_selected_gpu_is_unused() {
+        let host = LinuxSetupHost {
+            facts: &linux(64 * 1024 * 1024),
+            gpus: &two_4090s(false),
+            options: EligibilityOptions::default(),
+            choice: &GpuChoice::budgets([(UUID.into(), 1), (SECOND.into(), 100)].into()),
+            quip_process: &|_| false,
+        };
+        let eligible = Eligibility::llama(host.facts, host.gpus, host.options, host.choice);
+        let lines = gpu_lines(&host, &eligible.gpus.unwrap(), &[]);
+        assert!(lines[0].contains("1 of 2 used"));
+        assert!(lines[1].contains("1% VRAM limit is too small for a split"));
+        assert!(lines[2].contains("every layer"));
     }
 
     /// One listed GPU prints no GPU lines.

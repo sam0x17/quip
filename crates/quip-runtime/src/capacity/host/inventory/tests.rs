@@ -204,6 +204,48 @@ fn detection_caches_vram_without_changing_single_gpu_receipt_identity() {
 }
 
 #[test]
+fn an_impossible_split_uses_the_same_singleton_live_and_from_cache() {
+    use crate::capacity::host::gpu::tests::indexed;
+    let state = tempfile::tempdir().unwrap();
+    let host = host(&[FIRST, SECOND], DRIVER);
+    let options = EligibilityOptions::default();
+    for (limited, full) in [(FIRST, SECOND), (SECOND, FIRST)] {
+        // Older settings may still include a disabled and absent card.
+        let choice: GpuChoice =
+            toml_edit::de::from_str(&format!("{limited} = 1\n{full} = 100\n{THIRD} = 0")).unwrap();
+        assert_eq!(choice.percent(THIRD), 0);
+        let expected = set(Some(FIRST), &[full]);
+        for index in [0, 1] {
+            let pair = FakeGpus {
+                devices: vec![rtx_4090(SECOND), rtx_4090(FIRST)],
+                details: Some(vec![indexed(limited, index), indexed(full, 1 - index)]),
+                ..FakeGpus::default()
+            };
+            let live = GpuSetFacts::detect(state.path(), &host, &pair, options, &choice).unwrap();
+            assert_eq!(live.choice, choice);
+            assert_eq!(live.devices, pair.devices);
+            assert_eq!(live.selection.excluded[0].device.uuid, limited);
+            assert_eq!(
+                live.selection.excluded[0].details,
+                Some(indexed(limited, index))
+            );
+            assert_eq!(live.facts(), expected);
+            assert_eq!(live.facts().budget_digest(), None);
+            assert_eq!(live.facts().token(), Some(set_token(&[full.into()])));
+            let cached =
+                |choice: &GpuChoice| GpuSetFacts::cached(state.path(), &host, options, choice);
+            assert_eq!(cached(&choice), live.receipt_facts());
+            assert_eq!(cached(&GpuChoice::listed([full])), live.receipt_facts());
+            assert_ne!(cached(&GpuChoice::All).token(), live.facts().token());
+            assert_ne!(
+                cached(&GpuChoice::listed([limited])).token(),
+                live.facts().token()
+            );
+        }
+    }
+}
+
+#[test]
 fn a_selection_without_a_usable_gpu_cannot_recover_an_old_receipt() {
     let state = tempfile::tempdir().unwrap();
     let one = FakeGpus {

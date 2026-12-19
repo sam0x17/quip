@@ -373,7 +373,9 @@ impl ManagedLlamaPlan {
         let original = single.choice.clone();
         let card = single.card.clone();
         engine.guard_loads(Arc::new(move || {
-            reader.read().percent(&card) >= original.percent(&card)
+            let current = reader.read();
+            current.percent(&card) >= original.percent(&card)
+                && !reader.reserve_tightened(std::slice::from_ref(&card), &original, &current)
         }));
         actual.limit = Some(ROOT_WINDOW);
         actual.profile = single

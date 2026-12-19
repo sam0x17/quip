@@ -618,8 +618,7 @@ async fn parent_reply_without_wait(state: AgentState) {
 }
 
 /// The tools an answer run's framing names when it may only use mail.
-const MAIL_ONLY_TOOLS: &str =
-    "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read";
+const MAIL_ONLY_TOOLS: &str = "agent_send (update, question, answer), read_history, agent_list, agent_result and agent_mail_read";
 
 /// The project instruction in the directory the root runs in, which a
 /// request's system prompt carries only when its run executes there.

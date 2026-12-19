@@ -425,6 +425,16 @@ async fn settings_set_saves_the_chosen_uuids_and_all_removes_them() {
         "capacity.gpus: the engine switches to GPU 1 (GPU-f3a81c52…) when it is next idle."
     );
 
+    super::super::run_with(paths.clone(), set("0:1%,1"), fake_host, fake_gpus)
+        .await
+        .unwrap();
+    let saved = store.load().unwrap().settings;
+    assert_eq!(saved.capacity.gpus.percent(E97), 1);
+    assert_eq!(saved.capacity.gpus.percent(F3A), 100);
+    let selected = prepared("0:1%,1", two).unwrap().engine.unwrap();
+    assert_eq!(selected.gpus, engine.gpus);
+    assert!(!engine_note(&paths, &saved, &selected, &host).contains("tokens"));
+
     super::super::run_with(paths.clone(), set("0:75%,1"), fake_host, fake_gpus)
         .await
         .unwrap();
@@ -518,21 +528,29 @@ fn tiny_limits_do_not_advertise_the_minimum_context() {
 }
 
 #[test]
-fn a_tiny_positive_share_stays_selected_and_the_receipt_explains_zero() {
+fn a_tiny_positive_share_stays_saved_and_the_receipt_explains_the_launch() {
     let (_root, paths) = crate::fake_daemon::paths();
     let settings = llama();
     let host = fake_host();
-    let engine = prepared("0,1:1%", two).unwrap().engine.unwrap();
-    assert_eq!(engine.gpus.known().unwrap().used, [E97, F3A]);
+    let saved = prepared("0,1:1%", two).unwrap();
+    assert_eq!(
+        saved.value,
+        Some(format!(r#"{{ "{E97}" = 100, "{F3A}" = 1 }}"#))
+    );
+    assert!(saved.notes.iter().any(|note| note.contains(
+        "Skipping GPU 1 (GPU-f3a81c52…) because its 1% VRAM limit is too small for a split."
+    )));
+    let engine = saved.engine.unwrap();
+    assert_eq!(engine.gpus.known().unwrap().used, [E97]);
     let note = engine_note(&paths, &settings, &engine, &host);
-    assert!(note.contains("At 1%, GPU-f3a81c52…"), "{note}");
-    assert!(note.contains("0% to skip this card"), "{note}");
-    assert!(!note.contains("tokens"), "{note}");
-
+    assert!(
+        note.contains("GPU 0 (GPU-e97ced9a…) at 100% VRAM"),
+        "{note}"
+    );
+    assert!(note.contains("131,072 tokens"), "{note}");
     for value in ["0,1:0%", "0,1:60%", "1:1%"] {
-        let other = prepared(value, two).unwrap().engine.unwrap();
-        let note = engine_note(&paths, &settings, &other, &host);
-        assert!(!note.contains("skip this card"), "{note}");
+        let other = prepared(value, two).unwrap();
+        assert!(other.notes.iter().all(|note| !note.contains("Skipping")));
     }
 }
 
@@ -550,7 +568,8 @@ fn a_partial_budget_must_cover_the_pin_even_when_the_minimum_fits() {
     };
     assert!(note("0:85%").contains("pinned 131,072-token context may not fit"));
     assert!(note("0:95%").contains("uses a context of 131,072 tokens"));
-    let tiny = note("0:1%,1");
+    assert!(note("0:1%,1").contains("uses a context of 131,072 tokens"));
+    let tiny = note("0:1%,1:99%");
     assert!(tiny.contains("0% to skip this card"), "{tiny}");
     assert!(tiny.contains("pinned at 131,072 tokens"), "{tiny}");
 }

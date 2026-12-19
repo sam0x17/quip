@@ -443,14 +443,7 @@ pub(in crate::agents) fn framing(
                 serde_json::Value::String(reason.to_owned())
             )
         });
-    let tools = match record.tools {
-        AnswerTools::ReadAndMail => {
-            "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
-        }
-        AnswerTools::MailOnly => {
-            "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
-        }
-    };
+    let tools = record.tools.description();
     Ok(cause.framing_with(tools, note.as_deref()))
 }
 

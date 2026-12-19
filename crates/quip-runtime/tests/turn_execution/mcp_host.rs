@@ -327,6 +327,149 @@ async fn configured_instructions_reach_the_model_and_leave_with_their_server() {
 }
 
 #[tokio::test]
+async fn gent_registration_guidance_tracks_the_tools_this_chat_can_call() {
+    // Keep the two daemon lifetimes and the compaction driver off the
+    // test thread's stack.
+    Box::pin(gent_registration_across_restart()).await;
+}
+
+async fn gent_registration_across_restart() {
+    let fixture = Fixture::new();
+    // Place the host-specific section beyond the server instruction limit.
+    let guide = quip_tools::skills::BuiltinSkill::named("gent")
+        .unwrap()
+        .file("guide.md")
+        .unwrap();
+    let instructions = fixture.cwd.join("gent.instructions");
+    fs::write(&instructions, serde_json::to_string(guide).unwrap()).unwrap();
+    fs::write(fixture.paths.config.join("SYSTEM.md"), "custom base").unwrap();
+    let mut server = StdioScript::new("relay").instructions_file(instructions);
+    for tool in [
+        "gent_identity",
+        "gent_register",
+        "gent_rename",
+        "gent_file_paths",
+    ] {
+        server = server.tool(tool, json!({"type": "object"}));
+    }
+    let server = server.on_call(
+        "gent_identity",
+        quip_test_support::mcp::CallBehavior::Text(
+            json!({"chat":{"name":"mev-dev","provider":"quip"}, "registration_generation":42})
+                .to_string(),
+        ),
+    );
+    let store = configure(&fixture, vec![("relay", server_with(&fixture, server))]);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let home = fixture.paths.state.parent().unwrap().join("empty home");
+    fs::create_dir_all(&home).unwrap();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("HOME".into(), home.into_os_string()),
+                ("SHELL".into(), "/bin/sh".into()),
+            ],
+        )
+        .await;
+    let run = super::settings::turn(
+        &mut client,
+        &session,
+        "Please register with Gent as mev-dev if you have not already.",
+    )
+    .await;
+    let (mut call, first) = request(&listener).await;
+    assert!(super::permissions_live::advertised(&first, "load_skill"));
+    assert!(super::permissions_live::advertised(
+        &first,
+        "mcp__relay__gent_identity"
+    ));
+    assert!(system(&first).contains(r#""name":"gent""#));
+    reply(
+        &mut call,
+        &tool("guide", "load_skill", json!({"name":"gent"})),
+    )
+    .await;
+    let (mut call, loaded) = request(&listener).await;
+    let body = loaded["messages"].to_string();
+    assert!(body.contains("Register or rename this chat"));
+    assert!(body.contains("registration_generation"));
+    assert!(body.contains("A separate CLI process"));
+    reply(
+        &mut call,
+        &tool("identity", "mcp__relay__gent_identity", json!({})),
+    )
+    .await;
+    let (mut call, identity) = request(&listener).await;
+    assert!(
+        identity["messages"].as_array().unwrap().last().unwrap()["content"]
+            .to_string()
+            .contains("mev-dev")
+    );
+    reply(&mut call, &super::settings::stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let text = system(&first);
+    assert!(text.contains("load_skill with name gent"));
+    assert!(text.contains("call mcp__relay__gent_identity first"));
+    assert!(text.contains("mcp__relay__gent_register with provider \"quip\""));
+    assert!(text.contains("mcp__relay__gent_rename with name and expected_generation"));
+    assert!(text.contains("custom base"));
+    assert!(!text.contains("Quip chats use provider"));
+    assert!(
+        text.find("mcp__relay__gent_identity").unwrap()
+            < text.find("<mcp_server_instructions server=").unwrap()
+    );
+
+    // Resume the same saved chat with the older tool result behind a checkpoint.
+    use super::chat_models::{compact, finish_turn_with};
+    finish_turn_with(
+        &mut client,
+        &listener,
+        &session,
+        &"old detail ".repeat(1000),
+    )
+    .await;
+    finish_turn_with(&mut client, &listener, &session, "recent detail").await;
+    Box::pin(compact(&mut client, &listener, &session, true))
+        .await
+        .unwrap();
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let resumed = quiet_turn(&listener, &mut client, &session).await;
+    assert!(
+        resumed
+            .to_string()
+            .contains("Summary of the earlier turns.")
+    );
+    assert!(system(&resumed).contains("load_skill with name gent"));
+    assert!(system(&resumed).contains("call mcp__relay__gent_identity first"));
+    assert!(super::permissions_live::advertised(&resumed, "load_skill"));
+
+    save_tools(
+        &mut client,
+        &session,
+        ToolFlags {
+            exclude: vec!["mcp__relay__gent_rename".into()],
+            ..ToolFlags::default()
+        },
+    )
+    .await;
+    let restricted = quiet_turn(&listener, &mut client, &session).await;
+    assert!(system(&restricted).contains("call mcp__relay__gent_identity first"));
+    assert!(!system(&restricted).contains("mcp__relay__gent_rename"));
+    set_enabled(&store, "relay", false);
+    let missing = quiet_turn(&listener, &mut client, &session).await;
+    assert!(!system(&missing).contains("mcp__relay__"));
+    assert!(system(&missing).contains("suggest /mcp"));
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn long_instructions_are_cut_and_the_section_has_a_limit() {
     let fixture = Fixture::new();
     let long = serde_json::to_string(&"x".repeat(20 * 1024)).unwrap();

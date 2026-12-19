@@ -15,6 +15,7 @@ fn projection(messages: Vec<Message>) -> NativeProjection {
         sources: Vec::new(),
         messages,
         checkpoint_summary: None,
+        checkpoint_user_turns: Vec::new(),
         system: SystemState::new("You are Quip.", Vec::new(), Vec::new()),
         tool_groups: Vec::new(),
         issues: Vec::new(),

@@ -530,6 +530,7 @@ fn shell_system_and_context_records_have_their_entry_shapes() {
                 ..SystemPatch::default()
             },
             controller_notes: Some(CheckpointNotes {
+                user_turns: Vec::new(),
                 text: "Owed: an answer".into(),
                 excerpted_mail: None,
             }),

@@ -98,6 +98,105 @@ fn budgets(percent: u8) -> GpuChoice {
     GpuChoice::budgets([(FIRST.into(), 98), (SECOND.into(), percent)].into())
 }
 
+#[tokio::test]
+async fn a_skipped_budget_rechecks_inventory_and_receipts_after_startup() {
+    use crate::{
+        capacity::host::gpu::tests::THIRD, engine::llama::tests::linux::launch_fixture_worker,
+    };
+
+    enum Change {
+        Removed,
+        Replaced,
+        Ineligible,
+        Eligible,
+        Receipt,
+        Reordered,
+    }
+    for change in [
+        Change::Removed,
+        Change::Replaced,
+        Change::Ineligible,
+        Change::Eligible,
+        Change::Receipt,
+        Change::Reordered,
+    ] {
+        let unchanged = matches!(change, Change::Reordered);
+        let root = tempfile::tempdir().unwrap();
+        let choice = GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 1)].into());
+        let (plan, _, reader) = setup(root.path(), choice);
+        reader.0.lock().unwrap().free.clear();
+        if matches!(change, Change::Eligible) {
+            reader.0.lock().unwrap().details.as_mut().unwrap()[1].mig_enabled = Some(true);
+        }
+        let paths = RuntimePaths::new(&plan.state_dir, &plan.config_dir).unwrap();
+        let runtime = private(root.path().join("router"));
+        let prior = measure_on(&plan, 131_072);
+        let changed = crate::capacity::CapacityReceipt::new(
+            prior.profile.clone(),
+            98_304,
+            MEASURED_AT + 1,
+            "updated fixture",
+        );
+        let state = &paths.state;
+        let changed = &changed;
+        let result = plan
+            .start_with(
+                &paths,
+                false,
+                None,
+                None,
+                |first, others, stores, worker| async move {
+                    assert_eq!(first.gpu_reading.as_deref().unwrap().facts().used, [FIRST]);
+                    assert_eq!(worker.sequences(), 1);
+                    let engine =
+                        launch_fixture_worker(first, others, stores, runtime, worker).await?;
+                    // The used UUID stays the same in all cases.
+                    let mut inventory = reader.0.lock().unwrap();
+                    match change {
+                        Change::Removed => {
+                            inventory.devices.retain(|gpu| gpu.uuid == FIRST);
+                            inventory.details = Some(vec![indexed(FIRST, 0)]);
+                        }
+                        Change::Replaced => {
+                            inventory.devices[1].uuid = THIRD.into();
+                            inventory.details = Some(vec![indexed(FIRST, 0), indexed(THIRD, 1)]);
+                        }
+                        Change::Ineligible => {
+                            inventory.details.as_mut().unwrap()[1].mig_enabled = Some(true);
+                        }
+                        Change::Eligible => {
+                            inventory.details.as_mut().unwrap()[1].mig_enabled = Some(false);
+                        }
+                        Change::Receipt => {
+                            crate::capacity::write_receipt(state, changed)?;
+                        }
+                        Change::Reordered => inventory.devices.reverse(),
+                    }
+                    Ok(engine)
+                },
+            )
+            .await;
+        if unchanged {
+            let (_, mut engine) = result.unwrap();
+            // Row order alone is harmless. A new receipt between this
+            // check and controller publication must still stop acceptance.
+            let pending = engine.pending_pair.take().unwrap();
+            drop(pending.check(state).unwrap());
+            crate::capacity::write_receipt(state, changed).unwrap();
+            assert!(pending.commit(state).is_err());
+            engine.stop_owned().await.unwrap();
+            continue;
+        }
+        let Err(error) = result else {
+            panic!("published a stale single-card worker");
+        };
+        assert!(
+            error.to_string().contains("changed during startup"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn cold_pair_stages_single_device_presets_and_preserves_the_split_receipt() {
     let root = tempfile::tempdir().unwrap();

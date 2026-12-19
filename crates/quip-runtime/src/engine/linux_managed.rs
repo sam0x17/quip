@@ -74,6 +74,38 @@ impl GpuChoiceReader {
         }
     }
 
+    // A save can precede the watcher. Re-evaluate just this candidate
+    // against the cached inventory, without a driver query. The selector
+    // only omits qualified pairs regardless of the unqualified override.
+    pub(super) fn reserve_tightened(
+        &self,
+        used: &[String],
+        original: &GpuChoice,
+        saved: &GpuChoice,
+    ) -> bool {
+        // Capped workers already enforce the physical reserve.
+        let [id] = used else { return false };
+        if original == saved || original.percent(id) != 100 || !saved.has_capped_peer(id) {
+            return false;
+        }
+        let inventory = self.inventory.lock().expect("GPU inventory").clone();
+        let Some(read) = inventory else {
+            // Let the watcher resolve an unknown inventory before dispatch.
+            return true;
+        };
+        if &read.choice == saved {
+            return read.selection.skipped_budget(saved);
+        }
+        crate::capacity::host::LLAMA_GPU
+            .select_all(
+                &read.devices,
+                read.details.as_deref(),
+                Default::default(),
+                saved,
+            )
+            .skipped_budget(saved)
+    }
+
     /// The saved choice, or the last one read when the file cannot be read.
     /// While the file is unchanged this costs a few metadata calls.
     pub(crate) fn read(&self) -> GpuChoice {
@@ -118,13 +150,14 @@ impl LaunchGpus {
         )
     }
 
-    fn capped(&self) -> bool {
-        self.reading.as_ref().is_some_and(|read| {
-            read.selection
-                .launched()
-                .iter()
-                .any(|gpu| read.choice.percent(&gpu.device.uuid) < 100)
-        })
+    // Pinning a restore to its actual UUIDs can drop an unused positive
+    // budget. The original choice still governs partial offload.
+    fn capped(&self, expected: Option<&LaunchedGpus>) -> bool {
+        expected.is_some_and(|snapshot| snapshot.choice.has_limits())
+            || self
+                .reading
+                .as_ref()
+                .is_some_and(|read| read.choice.has_limits())
     }
 
     /// Why the saved choice leaves managed llama.cpp no GPU while the
@@ -161,6 +194,8 @@ pub(super) struct LaunchedGpus {
     pub used: Vec<String>,
     pub labels: Vec<String>,
     pub multiple: bool,
+    /// A skipped budget requires the full physical reserve on the sole worker.
+    pub skipped_budget: bool,
     pub profile: Option<String>,
     /// Only an applying probe requires a specific receipt. Its digest
     /// covers the measured profile, including the host fingerprint.
@@ -189,6 +224,7 @@ impl LaunchedGpus {
             used: reading.facts().used,
             labels,
             multiple: reading.selection.listed > 1,
+            skipped_budget: reading.selection.skipped_budget(&reading.choice),
             profile: None,
             probe_receipt: None,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -197,6 +233,18 @@ impl LaunchedGpus {
             recovery: None,
             limit: None,
             snapshot: None,
+        }
+    }
+
+    // Keep both positive budgets when reproving a one-card placement.
+    // The launch still requires exactly the old UUIDs before starting.
+    fn launch_choice(&self) -> GpuChoice {
+        if self.limit.is_none()
+            || matches!(self.used.as_slice(), [id] if self.choice.has_capped_peer(id))
+        {
+            self.choice.clone()
+        } else {
+            self.choice.restricted_to(&self.used)
         }
     }
 
@@ -724,7 +772,8 @@ impl ManagedLlamaPlan {
         }) {
             return false;
         }
-        self.full_window(state, weights.tier, &gpus).is_some()
+        self.full_window(state, weights.tier, &gpus, expected)
+            .is_some()
     }
 
     fn full_window(
@@ -732,10 +781,11 @@ impl ManagedLlamaPlan {
         state: &Path,
         tier: GgufTier,
         gpus: &LaunchGpus,
+        expected: Option<&LaunchedGpus>,
     ) -> Option<(ContextCapacity, KvCache)> {
         // Full-window workers use partial offload. Their device charges
         // are unknown before load, so they cannot replace a capped worker.
-        if gpus.capped() {
+        if gpus.capped(expected) {
             return None;
         }
         gpus.reading.as_ref()?.selection.launched().first()?;
@@ -874,16 +924,11 @@ impl ManagedLlamaPlan {
         // files do, and the GPUs of one inventory reading, on every used
         // GPU of which the router loads.
         let gpus = match expected {
-            Some(snapshot) if snapshot.limit.is_none() => {
-                self.read_choice(snapshot.choice.clone()).await
-            }
-            Some(snapshot) => {
-                self.read_choice(snapshot.choice.restricted_to(&snapshot.used))
-                    .await
-            }
+            Some(snapshot) => self.read_choice(snapshot.launch_choice()).await,
             None => self.read_gpus().await,
         };
-        if gpus.capped() && (full || self.settings.capacity.allow_partial_offload) {
+        let partial = full || self.settings.capacity.allow_partial_offload;
+        if partial && (gpus.capped(expected) || self.saved_choice().has_limits()) {
             return Err(super::state_error(
                 "Partial offload cannot be sized under a GPU memory limit. Use full GPU offload with an ordinary window or remove the limit.",
             ));
@@ -892,11 +937,15 @@ impl ManagedLlamaPlan {
         if let Some(snapshot) = expected {
             let actual = devices
                 .as_mut()
-                .filter(|actual| !actual.used.is_empty() && actual.used == snapshot.used)
+                .filter(|actual| {
+                    !actual.used.is_empty()
+                        && actual.used == snapshot.used
+                        && actual.skipped_budget == snapshot.skipped_budget
+                })
                 .ok_or_else(|| super::state_error("the selected GPUs are no longer available"))?;
             actual.choice = snapshot.choice.clone();
         }
-        let validated = self.full_window(&paths.state, weights.tier, &gpus);
+        let validated = self.full_window(&paths.state, weights.tier, &gpus, expected);
         let has_full_window = validated.is_some();
         let (capacity, launched, cache, resolution) = if full {
             let (capacity, cache) = validated.ok_or_else(|| super::state_error(
@@ -923,6 +972,29 @@ impl ManagedLlamaPlan {
                     "the previous GPU profile or context capacity changed",
                 ));
             }
+        }
+        // An omitted budget can leave just one unrestricted card. Recheck
+        // this placement even if no parallel worker was considered.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let subset = if !full
+            && let (Some(snapshot), Some(reading)) = (&devices, &gpus.reading)
+            && let [id] = snapshot.used.as_slice()
+            && snapshot.choice.has_capped_peer(id)
+            && reading.selection.listed == 2
+            && reading
+                .devices
+                .iter()
+                .all(|gpu| snapshot.choice.includes(&gpu.uuid))
+        {
+            Some(&reading.devices)
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if subset.is_some() && resolution.is_none() {
+            return Err(super::state_error(
+                "the selected GPU has no capacity profile",
+            ));
         }
         // Keep the ordinary per-chat capacity for fallback. Physical
         // cache space is sized independently for this GPU inventory.
@@ -1056,7 +1128,8 @@ impl ManagedLlamaPlan {
         }
         let mut engine = result.map_err(super::state_error)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let checked = candidate.is_some()
+        let checked = subset.is_some()
+            || candidate.is_some()
             || retry.is_some()
             || (!full && expected.is_some_and(|snapshot| snapshot.recovery.is_some()));
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1074,9 +1147,15 @@ impl ManagedLlamaPlan {
                 .await;
             let current = self.resolve_launch(&paths.state, weights.tier, &fresh).2;
             let same = fresh.reading.as_ref().is_some_and(|reading| {
-                devices
-                    .as_ref()
-                    .is_some_and(|previous| previous.used == reading.facts().used)
+                devices.as_ref().is_some_and(|previous| {
+                    previous.used == reading.facts().used
+                        && previous.skipped_budget
+                            == reading.selection.skipped_budget(&reading.choice)
+                }) && subset.is_none_or(|prior| {
+                    // Compare both devices by identity, independent of query order.
+                    prior.len() == reading.devices.len()
+                        && prior.iter().all(|gpu| reading.devices.contains(gpu))
+                })
             }) && current == resolution
                 && others.iter().all(|other| {
                     other
@@ -1265,10 +1344,14 @@ impl ManagedLlamaPlan {
             let reader = self.gpu_choice.clone();
             let original = actual.choice.clone();
             let used = actual.used.clone();
+            let skipped = actual.skipped_budget;
             engine.guard_loads(Arc::new(move || {
                 let current = reader.read();
-                used.iter()
-                    .all(|id| original.percent(id) <= current.percent(id))
+                (!partial || !current.has_limits())
+                    && (skipped || !reader.reserve_tightened(&used, &original, &current))
+                    && used
+                        .iter()
+                        .all(|id| original.percent(id) <= current.percent(id))
             }));
         }
         engine.launched_on = devices;
@@ -1353,7 +1436,10 @@ impl ManagedLlamaPlan {
     where
         Started: Future<Output = Result<ProbeRouter, LlamaError>>,
     {
-        if partial_offload && gpus.as_ref().is_some_and(|read| read.choice.has_limits()) {
+        if partial_offload
+            && (self.saved_choice().has_limits()
+                || gpus.as_ref().is_some_and(|read| read.choice.has_limits()))
+        {
             return Err(super::state_error(
                 "Partial offload probes require an unrestricted GPU budget. Remove the limits before probing.",
             ).into());
@@ -1923,6 +2009,13 @@ mod tests {
         choose(&store, Some(&format!("[\"{SECOND}\"]")));
         let (preset, visible) = staged("second");
         assert_eq!(visible, SECOND);
+        choose(
+            &store,
+            Some(&format!(r#"{{ "{FIRST}" = 1, "{SECOND}" = 100 }}"#)),
+        );
+        let (subset, retained) = staged("subset");
+        assert_eq!(retained, visible);
+        assert_eq!(subset, preset);
         assert!(
             preset.ends_with("device = CUDA0\nn-gpu-layers = all\nfit = off\n"),
             "{preset}"
@@ -2098,7 +2191,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (plan, _) = two_gpu_plan(root.path(), two_rtx_4090s());
         let mut revisions = std::collections::BTreeSet::new();
-        for percent in [100, 95, 1] {
+        for percent in [100, 95, 60] {
             let choice =
                 GpuChoice::budgets([(FIRST.to_owned(), 100), (SECOND.to_owned(), percent)].into());
             let reading = plan.read_choice(choice.clone()).await;
@@ -2106,7 +2199,7 @@ mod tests {
             let set = facts.known().unwrap();
             assert_eq!(set.memory_total_mib, vec![Some(24_564); 2]);
             assert_eq!(set.limits.is_some(), percent < 100);
-            assert_eq!(reading.capped(), percent < 100);
+            assert_eq!(reading.capped(None), percent < 100);
             let cached =
                 GpuSetFacts::cached(&plan.state_dir, &reading.host, plan.gpu_options(), &choice);
             assert_eq!(cached, facts);
@@ -2114,6 +2207,119 @@ mod tests {
                 .capacity_target_on(plan.tier, &reading.host, &facts)
                 .unwrap();
             assert!(revisions.insert(target.profile.backend_revision));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_budget_keeps_its_policy_but_uses_the_single_card_receipt() {
+        use crate::capacity::{
+            ReceiptLookup,
+            host::gpu::tests::{FIRST, SECOND},
+        };
+        for (kept, skipped) in [(FIRST, SECOND), (SECOND, FIRST)] {
+            let root = tempfile::tempdir().unwrap();
+            let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+            let select = |id: &str| choose(&store, Some(&format!(r#"["{id}"]"#)));
+            select(kept);
+            let singleton = plan.read_gpus().await.facts();
+            let measured = measure_on(&plan, 131_072);
+            let edit = format!(r#"{{ "{kept}" = 100, "{skipped}" = 1 }}"#);
+            choose(&store, Some(&edit));
+            let (target, launch) = plan.probe_target().await.unwrap();
+            let raw = plan.saved_choice();
+            let reading = launch.reading.as_deref().unwrap();
+            assert_eq!(reading.choice, raw);
+            assert_eq!(reading.facts().used, [kept]);
+            assert_eq!(launch.facts(), singleton);
+            assert!(launch.capped(None));
+            assert_eq!(target.profile, measured.profile);
+            assert_eq!(next_receipt(&plan), ReceiptLookup::Matched(measured));
+            assert_eq!(
+                GpuSetFacts::cached(&plan.state_dir, &launch.host, plan.gpu_options(), &raw),
+                singleton
+            );
+            assert_eq!(plan.cached_choice(&raw).unwrap().facts(), reading.facts());
+
+            let mut snapshot = LaunchedGpus::selected(reading);
+            snapshot.limit = Some(131_072);
+            assert_eq!(snapshot.launch_choice(), raw);
+            let pinned = plan.read_choice(snapshot.launch_choice()).await;
+            assert!(pinned.capped(None));
+            assert_eq!(pinned.facts(), singleton);
+            assert!(pinned.capped(Some(&snapshot)));
+            let budgets = plan.gpu_budgets(Some(&snapshot));
+            assert_eq!(budgets.len(), 2);
+            assert!(
+                budgets
+                    .iter()
+                    .any(|row| row.percent == 1 && row.launched_percent.is_none())
+            );
+            assert!(
+                budgets
+                    .iter()
+                    .any(|row| row.percent == 100 && row.launched_percent == Some(100))
+            );
+
+            select(skipped);
+            assert!(!matches!(next_receipt(&plan), ReceiptLookup::Matched(_)));
+            choose(&store, None);
+            assert!(!matches!(next_receipt(&plan), ReceiptLookup::Matched(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_skipped_budget_prevents_partial_probes_before_or_after_a_save() {
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        let root = tempfile::tempdir().unwrap();
+        let (plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let paths = RuntimePaths::new(&plan.state_dir, &plan.config_dir).unwrap();
+        let probe = plan.begin_probe(&paths, "run-skipped").await.unwrap();
+        let unrestricted = format!(r#"["{FIRST}"]"#);
+        let limited = format!(r#"{{ "{FIRST}" = 100, "{SECOND}" = 1 }}"#);
+        for (before, after) in [(&unrestricted, &limited), (&limited, &unrestricted)] {
+            choose(&store, Some(before));
+            let reading = plan.read_gpus().await.reading;
+            assert_eq!(reading.as_ref().unwrap().facts().used, [FIRST]);
+            choose(&store, Some(after));
+            let result = plan
+                .start_probe_with(&probe, 131_072, true, reading, |_, _| async {
+                    panic!("staged a partial probe under a saved limit")
+                })
+                .await;
+            assert!(
+                matches!(result, Err(ProbeStartError::Runtime(error)) if error.to_string().contains("Partial offload probes"))
+            );
+        }
+        probe.finish().unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn an_ordinary_restore_cannot_drop_a_skipped_limit_to_enable_partial_offload() {
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, store) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let paths = RuntimePaths::new(&plan.state_dir, &plan.config_dir).unwrap();
+        linux_provision::sparse_installed_fixture(&paths.state.join(ENVIRONMENTS));
+        let edit = format!(r#"{{ "{FIRST}" = 100, "{SECOND}" = 1 }}"#);
+        choose(&store, Some(&edit));
+        let gpus = plan.read_gpus().await;
+        let mut snapshot = LaunchedGpus::selected(gpus.reading.as_deref().unwrap());
+        snapshot.limit = Some(131_072);
+        assert_eq!(snapshot.used, [FIRST]);
+        // A later edit may lift the limit while rollback pins the old placement.
+        choose(&store, Some(&format!(r#"["{FIRST}"]"#)));
+        for full in [true, false] {
+            plan.settings.capacity.allow_partial_offload = !full;
+            let Err(error) = plan
+                .start_with(&paths, full, Some(&snapshot), None, |_, _, _, _| async {
+                    panic!("started a capped offload")
+                })
+                .await
+            else {
+                panic!("accepted a capped offload")
+            };
+            assert!(error.to_string().contains("Partial offload"), "{error}");
         }
     }
 

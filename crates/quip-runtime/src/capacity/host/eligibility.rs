@@ -9,7 +9,8 @@ use super::{
     DetectedGpus, HostFacts,
     gpu::{ComputeMode, GpuDetails, GpuDevice, GpuInventory, driver_version},
 };
-use crate::capacity::{HostFact, grouped};
+use crate::capacity::{HostFact, grouped, split_member_bytes};
+use quip_models::catalog::{MODEL_CATALOG, linux_ladder};
 use std::{collections::HashSet, fmt, io, path::PathBuf};
 
 const GIB: u64 = 1 << 30;
@@ -149,7 +150,9 @@ impl GpuRequirements {
     /// A GPU is used when it misses no requirement of the device query, nor
     /// of the best-effort `details` when they were read; when it is a
     /// qualified model, or `options` allow unqualified ones; and when
-    /// `choice` includes it. Used GPUs are in CUDA order: qualified models
+    /// `choice` includes it. On a qualified pair, if just one budget is
+    /// capped and cannot cover its part of any supported split, the other
+    /// GPU is selected alone. Used GPUs are in CUDA order: qualified models
     /// first, then unqualified ones, each by ascending UUID. The order does
     /// not depend on free memory or the PCI slot, so it survives reboots and
     /// slot moves, and the first used GPU is [`GpuRequirements::legacy_pick`]'s
@@ -198,6 +201,19 @@ impl GpuRequirements {
                 .cmp(&b.unqualified)
                 .then_with(|| a.device.uuid.cmp(&b.device.uuid))
         });
+        // Both physical cards stay listed, including the legacy pick.
+        // Only the effective set changes for planning and receipt identity.
+        if *self == LLAMA_GPU
+            && devices.len() == 2
+            && let Some(index) = unusable_split_member(&used, details, choice)
+        {
+            let gpu = used.remove(index);
+            excluded.push(ExcludedGpu {
+                device: gpu.device,
+                details: gpu.details,
+                reason: Exclusion::NotChosen,
+            });
+        }
         let missing = choice
             .chosen()
             .unwrap_or_default()
@@ -240,6 +256,82 @@ impl GpuRequirements {
     }
 }
 
+/// A physical cap can rule out a split independently of load, context,
+/// model variant or tier. The remaining GPU must still pass normal admission.
+fn unusable_split_member(
+    used: &[SelectedGpu],
+    details: Option<&[GpuDetails]>,
+    choice: &GpuChoice,
+) -> Option<usize> {
+    let [first, last] = used else {
+        return None;
+    };
+    if first.unqualified || last.unqualified || first.device.driver != last.device.driver {
+        return None;
+    }
+    choice.validate().ok()?;
+    let index = match (
+        choice.percent(&first.device.uuid),
+        choice.percent(&last.device.uuid),
+    ) {
+        (1..=99, 100) if choice.has_capped_peer(&last.device.uuid) => 0,
+        (100, 1..=99) if choice.has_capped_peer(&first.device.uuid) => 1,
+        _ => return None,
+    };
+    // Detail rows are optional, but duplicates or a different inventory
+    // could have hidden a shortfall behind the first matching row.
+    let rows = details.unwrap_or_default();
+    if rows.len() > 2
+        || matches!(rows, [a, b] if a.uuid == b.uuid
+            || (a.index.is_some() && a.index == b.index)
+            || !distinct_buses(a, b))
+        || rows
+            .iter()
+            .any(|row| !used.iter().any(|gpu| row.uuid == gpu.device.uuid))
+    {
+        return None;
+    }
+    let device = &used[index].device;
+    let mib = choice.limit_mib(&device.uuid, device.memory_total_mib)?;
+    let bytes = mib.checked_mul(1 << 20)?;
+    split_impossible(index, bytes).then_some(index)
+}
+
+// Driver tools may use different padding, case or an implicit domain.
+fn distinct_buses(a: &GpuDetails, b: &GpuDetails) -> bool {
+    fn address(text: &str) -> Option<[u32; 4]> {
+        let mut parts = text.rsplit(['.', ':']);
+        let mut value = [0; 4];
+        for field in &mut value[1..] {
+            *field = u32::from_str_radix(parts.next()?, 16).ok()?;
+        }
+        if let Some(domain) = parts.next() {
+            value[0] = u32::from_str_radix(domain, 16).ok()?;
+        }
+        parts.next().is_none().then_some(value)
+    }
+    match (&a.pci_bus_id, &b.pci_bus_id) {
+        (Some(a), Some(b)) => address(a).zip(address(b)).is_some_and(|(a, b)| a != b),
+        _ => true,
+    }
+}
+
+/// An unknown or incomplete layout leaves the original selection intact.
+fn split_impossible(index: usize, bytes: u64) -> bool {
+    !MODEL_CATALOG.is_empty()
+        && MODEL_CATALOG.iter().all(|entry| {
+            let ladder = linux_ladder(entry);
+            !ladder.is_empty()
+                && ladder.iter().all(|tier| {
+                    tier.downloadable()
+                        && tier
+                            .linux_files()
+                            .and_then(|files| split_member_bytes(files, 2, index))
+                            .is_some_and(|minimum| bytes < minimum)
+                })
+        })
+}
+
 /// Choices that change what counts as eligible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EligibilityOptions {
@@ -276,6 +368,14 @@ impl GpuSelection {
         &self.used
     }
 
+    // The selector deliberately omits a positive budget only after
+    // proving that the peer cannot hold even its mandatory tensors.
+    pub(crate) fn skipped_budget(&self, choice: &GpuChoice) -> bool {
+        self.excluded
+            .iter()
+            .any(|gpu| gpu.skipped_percent(choice).is_some())
+    }
+
     /// Why `choice` leaves managed llama.cpp no GPU while the driver lists
     /// some, such as `none of the GPUs in capacity.gpus can run managed
     /// llama.cpp: GPU 0 (GPU-e97ced9a…): MIG enabled; GPU-0b3c56a1… is not
@@ -289,7 +389,7 @@ impl GpuSelection {
             .excluded
             .iter()
             .filter(|gpu| choice.includes(&gpu.device.uuid))
-            .map(|gpu| format!("{}: {}", gpu.label(), gpu.reason.text()))
+            .map(|gpu| format!("{}: {}", gpu.label(), gpu.reason_for(choice)))
             .chain(self.missing.iter().map(|uuid| {
                 format!(
                     "{} is not listed by the NVIDIA driver",
@@ -323,6 +423,26 @@ pub struct ExcludedGpu {
 }
 
 impl ExcludedGpu {
+    /// A positive cap remains selected in the editor even when the
+    /// launcher cannot assign the GPU its share. Use the original choice.
+    pub fn budget_reason(&self, choice: &GpuChoice) -> Option<String> {
+        let percent = self.skipped_percent(choice)?;
+        Some(format!(
+            "its {percent}% VRAM limit is too small for a split"
+        ))
+    }
+
+    fn skipped_percent(&self, choice: &GpuChoice) -> Option<u8> {
+        let percent = choice.percent(&self.device.uuid);
+        (self.reason == Exclusion::NotChosen && (1..100).contains(&percent)).then_some(percent)
+    }
+
+    /// Explain this exclusion in the context of the saved or draft choice.
+    pub fn reason_for(&self, choice: &GpuChoice) -> String {
+        self.budget_reason(choice)
+            .unwrap_or_else(|| self.reason.text().to_owned())
+    }
+
     /// Such as `GPU 2 (GPU-1c2d3e4f…)`; see [`HostFact::gpu_label`].
     pub fn label(&self) -> String {
         HostFact::gpu_label(gpu_index(self.details.as_ref()), &self.device.uuid)
@@ -335,7 +455,8 @@ pub enum Exclusion {
     /// It cannot run the model: the text names the first requirement it
     /// misses, from [`GpuVerdict::reason`].
     Ineligible(String),
-    /// It could run the model, but the choice leaves it out.
+    /// Eligible but omitted from the launch. Use [`ExcludedGpu::reason_for`]
+    /// to distinguish a disabled GPU from one whose budget precludes a split.
     NotChosen,
 }
 
@@ -343,9 +464,7 @@ impl Exclusion {
     /// Such as `compute 6.1, needs 8.9` or `it is not chosen in
     /// capacity.gpus`.
     ///
-    /// The second names the setting alone because no `/settings` page lists
-    /// GPUs yet. The page that adds them changes it to `it is unchecked in
-    /// /settings → GPUs (capacity.gpus)`.
+    /// Use [`ExcludedGpu::reason_for`] for a launch with per-card budgets.
     pub fn text(&self) -> &str {
         match self {
             Self::Ineligible(reason) => reason,
@@ -776,7 +895,7 @@ impl Eligibility {
             return Some(detected);
         };
         if detected.devices.len() > 1 {
-            self.notices.extend(several_gpu_notices(selection));
+            self.notices.extend(several_gpu_notices(selection, choice));
         } else {
             self.notices.extend(one_gpu_notices(&selected));
         }
@@ -847,7 +966,7 @@ fn one_gpu_notices(gpu: &SelectedGpu) -> Vec<String> {
 /// The notices of a host that lists several GPUs (design section 3.3):
 /// which GPUs the model uses, whether they are different models, what
 /// each used GPU's state means, and why each other GPU is not used.
-fn several_gpu_notices(selection: &GpuSelection) -> Vec<String> {
+fn several_gpu_notices(selection: &GpuSelection, choice: &GpuChoice) -> Vec<String> {
     let used = &selection.used;
     let labels: Vec<String> = used.iter().map(SelectedGpu::label).collect();
     let mut notices = vec![match labels.as_slice() {
@@ -900,7 +1019,7 @@ fn several_gpu_notices(selection: &GpuSelection) -> Vec<String> {
         notices.push(format!(
             "{} is not used: {}.",
             gpu.label(),
-            gpu.reason.text()
+            gpu.reason_for(choice)
         ));
     }
     for uuid in &selection.missing {

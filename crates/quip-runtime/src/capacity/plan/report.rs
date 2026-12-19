@@ -1470,7 +1470,12 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         .as_ref()
         .filter(|selection| selection.listed > 1)
     {
-        eligibility_view.gpus = listed_gpus(selection, &holdings, &free_of);
+        eligibility_view.gpus = listed_gpus(
+            selection,
+            &context.settings.capacity.gpus,
+            &holdings,
+            &free_of,
+        );
     }
     let (expected_seconds, worst_seconds) = if split {
         (LINUX_SPLIT_EXPECTED_SECONDS, LINUX_SPLIT_WORST_SECONDS)
@@ -1524,6 +1529,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
 /// chosen) and its free memory now from `free_of`.
 fn listed_gpus(
     selection: &crate::capacity::host::GpuSelection,
+    choice: &GpuChoice,
     holdings: &[GpuHolding],
     free_of: &dyn Fn(&str) -> Option<u64>,
 ) -> Vec<PlanListedGpu> {
@@ -1557,7 +1563,7 @@ fn listed_gpus(
             memory_total_mib: gpu.device.memory_total_mib,
             free_mib: free_of(&gpu.device.uuid),
             eligible: !matches!(gpu.reason, Exclusion::Ineligible(_)),
-            reason: Some(gpu.reason.text().to_owned()),
+            reason: Some(gpu.reason_for(choice)),
             used: false,
             cuda_index: None,
             layers: None,

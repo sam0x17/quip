@@ -864,6 +864,94 @@ fn select_all_sorts_every_gpu_into_used_and_excluded_with_its_reason() {
 }
 
 #[test]
+fn only_a_proven_shortfall_on_a_qualified_pair_changes_membership() {
+    // The last block is the last allocated block, before prediction.
+    for (index, required) in [1_400_954_560, 1_148_500_992].into_iter().enumerate() {
+        assert!(split_impossible(index, required - 1));
+        assert!(!split_impossible(index, required));
+    }
+    let mut files = linux_ladder(&MODEL_CATALOG[0])[0].linux_files().unwrap();
+    files.weights_bytes.layer_layout = None;
+    assert_eq!(split_member_bytes(files, 2, 0), None);
+
+    let pair = [rtx_4090(SECOND), rtx_4090(FIRST)];
+    let budgets = |a, b| GpuChoice::budgets([(FIRST.into(), a), (SECOND.into(), b)].into());
+    let select = |choice: &GpuChoice| LLAMA_GPU.select_all(&pair, None, ALLOWED, choice);
+    for (a, b) in [
+        (6, 100),
+        (100, 5),
+        (100, 60),
+        (75, 75),
+        (100, 100),
+        (1, 1),
+        (99, 1),
+    ] {
+        assert_eq!(used(&select(&budgets(a, b))), [FIRST, SECOND]);
+    }
+    assert_eq!(used(&select(&budgets(100, 0))), [FIRST]);
+    assert_eq!(used(&select(&budgets(0, 1))), [SECOND]);
+
+    let choice = budgets(100, 1);
+    assert_eq!(used(&select(&choice)), [FIRST]);
+    assert_eq!(
+        used(&LLAMA_GPU.select_all(&pair, Some(&[]), ALLOWED, &budgets(1, 100))),
+        [SECOND]
+    );
+    let custom = GpuRequirements {
+        min_memory_mib: 20_000,
+        ..LLAMA_GPU
+    };
+    assert_eq!(
+        used(&custom.select_all(&pair, None, ALLOWED, &choice)),
+        [FIRST, SECOND]
+    );
+    for devices in [
+        vec![rtx_4090(FIRST), ada(SECOND)],
+        vec![rtx_4090(FIRST), rtx_4090(SECOND), ada(SECOND)],
+        vec![rtx_4090(FIRST), rtx_4090(SECOND), rtx_4090(THIRD)],
+    ] {
+        assert_eq!(
+            used(&LLAMA_GPU.select_all(&devices, None, ALLOWED, &choice)),
+            [FIRST, SECOND]
+        );
+    }
+    for rows in [
+        [indexed(FIRST, 0), indexed(FIRST, 1)],
+        [indexed(FIRST, 0), indexed(SECOND, 0)],
+        [indexed(SECOND, 0), indexed(THIRD, 1)],
+    ] {
+        assert_eq!(
+            used(&LLAMA_GPU.select_all(&pair, Some(&rows), ALLOWED, &choice)),
+            [FIRST, SECOND]
+        );
+    }
+    for (second_bus, count) in [("0000:0a:00.0", 2), ("0a:00.0", 2), ("0000:0b:00.0", 1)] {
+        let mut rows = [indexed(FIRST, 0), indexed(SECOND, 1)];
+        rows[0].pci_bus_id = Some("00000000:0A:00.0".into());
+        rows[1].pci_bus_id = Some(second_bus.into());
+        assert_eq!(
+            LLAMA_GPU
+                .select_all(&pair, Some(&rows), ALLOWED, &choice)
+                .used
+                .len(),
+            count,
+            "{second_bus}"
+        );
+    }
+    let missing = select(&GpuChoice::budgets(
+        [(FIRST.into(), 100), (SECOND.into(), 1), (THIRD.into(), 75)].into(),
+    ));
+    assert_eq!(used(&missing), [FIRST, SECOND]);
+    assert_eq!(missing.missing, [THIRD]);
+    let mut unknown = pair;
+    unknown[1].memory_total_mib = None;
+    assert_eq!(
+        used(&LLAMA_GPU.select_all(&unknown, None, ALLOWED, &choice)),
+        [SECOND]
+    );
+}
+
+#[test]
 fn cuda_order_puts_qualified_models_first_then_ascending_uuids() {
     // An eligible unqualified card whose UUID sorts below the 4090 is CUDA1,
     // and the 4090, the GPU the engine has always used, is CUDA0.

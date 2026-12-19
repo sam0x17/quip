@@ -278,6 +278,26 @@ fn a_split_names_each_gpus_layers_from_the_installed_tier() {
 }
 
 #[test]
+fn a_selected_gpu_skipped_for_budget_is_a_notice() {
+    let choice = GpuChoice::budgets([(E97.into(), 1), (F3A.into(), 100)].into());
+    let inventory = read(
+        vec![rtx_4090(E97), rtx_4090(F3A)],
+        vec![row(E97, 1, false), row(F3A, 0, false)],
+        &choice,
+    );
+    let (status, detail) = describe(inventory, &choice, None);
+    assert_eq!(status, Status::Notice);
+    assert!(detail.contains("GPU 0 only"), "{detail}");
+    assert!(detail.contains("GPU 1 (GPU-e97ced9a…)"), "{detail}");
+    assert!(detail.contains("VRAM limit 1%"), "{detail}");
+    assert!(
+        detail.contains("1% VRAM limit is too small for a split"),
+        "{detail}"
+    );
+    assert!(!detail.contains("not chosen"), "{detail}");
+}
+
+#[test]
 fn per_card_limits_are_distinct_from_physical_memory() {
     let choice = GpuChoice::budgets([(F3A.to_owned(), 75)].into());
     let inventory = read(

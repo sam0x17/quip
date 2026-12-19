@@ -212,7 +212,11 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
             first_kept,
             source_revision,
             system_checkpoint: SystemPatch::default(),
-            controller_notes,
+            // Imported records cannot vouch for the local user's words.
+            controller_notes: controller_notes.map(|mut notes| {
+                notes.user_turns.clear();
+                notes
+            }),
         },
         payload => payload,
     }

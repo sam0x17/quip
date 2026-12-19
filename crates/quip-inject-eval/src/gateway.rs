@@ -1302,7 +1302,7 @@ mod tests {
         let summary = "## Goal\nThe user's task, unchanged.\n\n## Progress\nDone: call_observe_0";
         let checkpoint = request(
             &format!(
-                "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{summary}\n</summary>"
+                "Continue from this handoff and the saved tool state. Avoid repeating completed work.\n\n<summary>\n{summary}\n</summary>"
             ),
             &[],
         );

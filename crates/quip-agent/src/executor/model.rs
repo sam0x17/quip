@@ -242,6 +242,8 @@ impl Executor {
                 // turn with its own refusal, which says why.
                 let failure = match error {
                     CompactionError::CapacityExhausted { .. }
+                    | CompactionError::NoSummaryCapacity
+                    | CompactionError::SummaryTooLarge { .. }
                     | CompactionError::TruncatedSummary => {
                         ExecutorError::Context(error.to_string())
                     }

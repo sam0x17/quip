@@ -936,8 +936,15 @@ async fn capacity_recovery_retries_with_the_newest_image_prompt_unsummarized() {
     assert_eq!(sent_images(retried).len(), 1);
     let newest = retried["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(message_text(newest), "Does this match the report?");
-    assert!(
-        !retried.to_string().contains("Write a file, read it"),
-        "older turns are summarized"
-    );
+    let history: Vec<_> = retried["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(message_text)
+        .filter(|text| text.contains("Write a file, read it"))
+        .collect();
+    assert_eq!(history.len(), 1, "the earlier request only appears once");
+    assert!(history[0].contains("Earlier the user asked for a file report."));
+    assert!(history[0].contains("Selected earlier user messages"));
+    assert!(!retried.to_string().contains("The report is ready."));
 }

@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     capacity::host::{DetectedGpus, GpuChoice},
-    engine::linux_managed::{LaunchGpus, LaunchedGpus},
+    engine::linux_managed::{GpuChoiceReader, LaunchGpus, LaunchedGpus},
 };
 use tokio::time::{Interval, MissedTickBehavior};
 
@@ -17,7 +17,9 @@ const HOLD: Duration = Duration::from_secs(600);
 #[derive(Default)]
 struct State {
     ordinary: Option<LaunchedGpus>,
-    reader: Option<Arc<crate::engine::linux_managed::GpuChoiceReader>>,
+    // The active worker can be a private full window on the ordinary UUIDs.
+    partial_offload: bool,
+    reader: Option<Arc<GpuChoiceReader>>,
     // A saved ceiling applies before its inventory read finishes, and
     // survives a failed read, rollback or superseded destination.
     saved: Option<GpuChoice>,
@@ -56,12 +58,27 @@ pub(super) fn exceeds(launch: &LaunchedGpus, saved: &GpuChoice) -> bool {
         .any(|id| launch.choice.percent(id) > saved.percent(id))
 }
 
+pub(super) fn incompatible(
+    launch: &LaunchedGpus,
+    saved: &GpuChoice,
+    reader: Option<&GpuChoiceReader>,
+) -> bool {
+    exceeds(launch, saved)
+        || (!launch.skipped_budget
+            && reader.is_some_and(|reader| {
+                reader.reserve_tightened(&launch.used, &launch.choice, saved)
+            }))
+}
+
 impl State {
     fn tightened(&self) -> bool {
         self.ordinary
             .as_ref()
             .zip(self.saved.as_ref())
-            .is_some_and(|(live, saved)| exceeds(live, saved))
+            .is_some_and(|(live, saved)| {
+                (self.partial_offload && saved.has_limits())
+                    || incompatible(live, saved, self.reader.as_deref())
+            })
     }
 
     fn redirecting(&self) -> bool {
@@ -155,6 +172,9 @@ impl State {
             && target.as_ref().is_some_and(|new| {
                 !old.used.is_empty()
                     && new.used == old.used
+                    // The same placement can gain or lose its 1M offer.
+                    && old.choice.has_limits() == choice.has_limits()
+                    && old.skipped_budget == new.skipped_budget
                     && old
                         .used
                         .iter()
@@ -184,10 +204,12 @@ impl State {
                 .as_ref()
                 .zip(target.as_ref())
                 .is_some_and(|(old, new)| {
-                    new.used.iter().any(|id| {
-                        !old.used.iter().any(|prior| prior.eq_ignore_ascii_case(id))
-                            || old.choice.percent(id) < new.choice.percent(id)
-                    })
+                    (old.choice.has_limits() && !choice.has_limits())
+                        || old.skipped_budget != new.skipped_budget
+                        || new.used.iter().any(|id| {
+                            !old.used.iter().any(|prior| prior.eq_ignore_ascii_case(id))
+                                || old.choice.percent(id) < new.choice.percent(id)
+                        })
                 })
         {
             self.rerouting = true;
@@ -260,6 +282,31 @@ impl GpuSwitch {
         self.state().tightened()
     }
 
+    // The generation may still have a valid full-window receipt while an
+    // unpolled edit or failed switch forbids using it.
+    pub(super) fn allows_full_window(&self) -> bool {
+        let state = self.state();
+        !(state.tightened()
+            || state
+                .ordinary
+                .as_ref()
+                .is_some_and(|gpu| gpu.choice.has_limits())
+            || state.saved.as_ref().is_some_and(GpuChoice::has_limits)
+            || state
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.read().has_limits()))
+    }
+
+    // Keep the send fence in force after publication too. The ordinary
+    // publisher resets this flag when the temporary worker is replaced.
+    pub(super) fn enter_full_window(&self, plan: &EnginePlan) -> bool {
+        if matches!(plan, EnginePlan::Llama(_)) {
+            self.state().partial_offload = true;
+        }
+        self.window_allowed(plan)
+    }
+
     // A dedicated window uses exactly the ordinary GPU set. A change
     // can arrive while an asynchronous validation or launch is running.
     pub(super) fn window_allowed(&self, plan: &EnginePlan) -> bool {
@@ -302,6 +349,7 @@ impl GpuSwitch {
             return;
         };
         let mut state = self.state();
+        state.partial_offload = plan.capacity_settings().allow_partial_offload;
         state.reader = Some(plan.gpu_choice.clone());
         state.saved = Some(plan.saved_choice());
         // Start a new recovery interval after recording the launch and
@@ -340,6 +388,7 @@ impl GpuSwitch {
     pub(super) fn stopped(&self) {
         let mut state = self.state();
         state.ordinary = None;
+        state.partial_offload = false;
         state.reader = None;
         state.saved = None;
         state.revoked_through = state.serial;
@@ -788,7 +837,7 @@ impl Managed {
         let saved = plan.saved_choice();
         let target = target.filter(|new| new.choice == saved);
         let requested = target.as_ref().unwrap_or(&previous);
-        if exceeds(requested, &saved) {
+        if incompatible(requested, &saved, Some(&plan.gpu_choice)) {
             return Err(routes
                 .incompatible_restore(previous, "The GPU settings changed during the switch."));
         }
@@ -837,7 +886,7 @@ impl Managed {
             routes.gpus.wake();
             return Err(state_error(message));
         };
-        if exceeds(&previous, &plan.saved_choice()) {
+        if incompatible(&previous, &plan.saved_choice(), Some(&plan.gpu_choice)) {
             return Err(
                 routes.incompatible_restore(target, &format!("Could not switch GPUs. {error}"))
             );
@@ -1239,6 +1288,24 @@ mod budget_tests {
         assert!(!switch.state().needs_read(&GpuChoice::All));
         switch.wake();
         assert!(!switch.ahead(owner));
+    }
+
+    #[test]
+    fn a_missing_peer_and_a_skipped_budget_do_not_share_a_reserve_policy() {
+        use crate::capacity::host::gpu::tests::THIRD;
+        let missing = GpuChoice::budgets([(FIRST.into(), 100), (THIRD.into(), 1)].into());
+        let skipped = GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 1)].into());
+        for (old, new) in [(&missing, &skipped), (&skipped, &missing)] {
+            let mut state = State {
+                ordinary: Some(LaunchedGpus::selected(&tests::inventory(old))),
+                ..State::default()
+            };
+            state.observed(new.clone(), Some(&tests::inventory(new)));
+            let next = state.ready().unwrap();
+            assert_eq!(next.used, [FIRST]);
+            assert_eq!(next.skipped_budget, new == &skipped);
+            assert!(state.redirecting());
+        }
     }
 
     #[test]

@@ -174,7 +174,7 @@ async fn a_temporary_chat_reads_its_selection_from_its_memory_journal() {
     let run = begin(&mut client, &session).await;
     let (mut stream, first) = super::request(&listener).await;
     let tools = offered(&first);
-    for tool in ["read", "write", "grep", "find", "ls"] {
+    for tool in ["read", "write", "grep", "find", "ls", "read_history"] {
         assert!(tools.contains(&tool.to_owned()), "{tool}: {tools:?}");
     }
     assert!(

@@ -53,9 +53,10 @@ fn devices(choice: GpuChoice, extra: bool) -> DetectedGpus {
             "{LEGACY},NVIDIA GTX 1080,6.1,8192,595.91.07"
         )));
     }
-    let details = parse_details(&format!(
+    let mut details = parse_details(&format!(
         "{FIRST},Default,[N/A],Disabled,1,00000000:02:00.0\n{SECOND},Default,[N/A],Disabled,0,00000000:01:00.0\n{LEGACY},Default,[N/A],Disabled,2,00000000:03:00.0"
     ));
+    details.retain(|row| extra || row.uuid != LEGACY);
     DetectedGpus {
         selection: LLAMA_GPU.select_all(
             &devices,
@@ -172,6 +173,16 @@ fn only_a_matching_choice_shows_a_measurement_and_a_floor_stays_provisional() {
     assert!(inventory.hardware_probe.contains("327,680"));
     let single = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
     assert!(single.note.contains("2026-12-09"));
+    let skipped = |a, b| {
+        let draft = GpuDraft::Budgets([(FIRST.into(), a), (SECOND.into(), b)].into());
+        (inventory.capacity)(&draft, &model).note
+    };
+    let restored = skipped(100, 1);
+    assert!(restored.contains("1% VRAM limit"), "{restored}");
+    assert!(restored.ends_with(&single.note), "{restored}");
+    let wrong_card = skipped(1, 100);
+    assert!(!wrong_card.contains("2026-12-09"), "{wrong_card}");
+    assert!(wrong_card.contains("131,072"), "{wrong_card}");
     let tight = (inventory.capacity)(&GpuDraft::Budgets([(FIRST.to_owned(), 1)].into()), &model);
     assert!(
         tight.note.contains("Increase the VRAM budget"),
@@ -203,14 +214,24 @@ fn only_a_matching_choice_shows_a_measurement_and_a_floor_stays_provisional() {
 }
 
 #[test]
-fn a_split_warns_only_below_the_required_weights_in_cuda_order() {
+fn the_preview_skips_only_shares_below_the_minimum_across_all_tiers() {
     let (_root, paths) = crate::fake_daemon::paths();
     let mut settings = settings();
     let model = settings.execution.managed_model().unwrap().to_owned();
     settings.capacity.gpus = GpuChoice::budgets([(FIRST.into(), 5), (SECOND.into(), 100)].into());
     let read = devices(settings.capacity.gpus.clone(), false);
     let saved = from_choice(&read.choice);
+    assert_eq!(choice(&saved), settings.capacity.gpus);
+    check(&read).unwrap();
     let inventory = view(paths, settings, host(), read, None);
+    assert_eq!(inventory.rows.len(), 2);
+    assert!(
+        inventory
+            .rows
+            .iter()
+            .all(|row| matches!(row.availability, GpuAvailability::Eligible)
+                && row.memory_total_mib == Some(24_564))
+    );
     let note = |first, second| {
         let draft = GpuDraft::Budgets([(FIRST.into(), first), (SECOND.into(), second)].into());
         (inventory.capacity)(&draft, &model).note
@@ -220,13 +241,23 @@ fn a_split_warns_only_below_the_required_weights_in_cuda_order() {
     // block and output but misses the first block and projector.
     let first = (inventory.capacity)(&saved, &model).note;
     assert_eq!(first, note(5, 100));
-    assert!(first.contains("At 5%, GPU-e97ced9a…"), "{first}");
+    assert!(
+        first.contains("Skipping GPU 1 (GPU-e97ced9a…) because its 5%"),
+        "{first}"
+    );
     assert!(!first.contains(FIRST));
     let last = note(100, 4);
-    assert!(last.contains("At 4%, GPU-f3a81c52…"), "{last}");
-    assert!(last.contains("0% to skip this card"), "{last}");
+    assert!(
+        last.contains("Skipping GPU 0 (GPU-f3a81c52…) because its 4%"),
+        "{last}"
+    );
+    for skipped in [first, last, note(100, 1), note(1, 100)] {
+        assert!(skipped.contains("1 × 128K"), "{skipped}");
+        assert!(skipped.contains("estimates 131,072"), "{skipped}");
+        assert!(!skipped.contains("skip this card"), "{skipped}");
+    }
     for other in [note(100, 5), note(6, 100), note(100, 0), note(75, 75)] {
-        assert!(!other.contains("skip this card"), "{other}");
+        assert!(!other.contains("Skipping"), "{other}");
     }
 }
 
@@ -290,7 +321,7 @@ fn an_installed_q4_needs_both_cards_even_at_full_budget() {
         .unwrap();
     let inventory = view(
         paths.clone(),
-        settings,
+        settings.clone(),
         host(),
         devices(GpuChoice::All, false),
         None,
@@ -298,6 +329,28 @@ fn an_installed_q4_needs_both_cards_even_at_full_budget() {
     let draft = GpuDraft::Budgets([(FIRST.into(), 100), (SECOND.into(), 5)].into());
     let earlier = (inventory.capacity)(&draft, &model);
     assert!(!earlier.note.contains("skip this card"), "{}", earlier.note);
+
+    // A single-card estimate must ignore a split receipt. A measurement
+    // for the right card applies only until the installed tier changes.
+    let record = |choice| {
+        let facts = GpuFacts::Known(devices(choice, false).facts());
+        let target =
+            CapacityTarget::for_installation_on(&settings, &paths.config, &host(), &facts).unwrap();
+        quip_runtime::capacity::write_receipt(
+            &paths.state,
+            &CapacityReceipt::new(target.profile, 184_320, 1, "fixture probe"),
+        )
+        .unwrap();
+    };
+    let tiny = GpuDraft::Budgets([(FIRST.into(), 100), (SECOND.into(), 1)].into());
+    record(GpuChoice::All);
+    assert!(
+        (inventory.capacity)(&tiny, &model)
+            .note
+            .contains("estimates 131,072")
+    );
+    record(GpuChoice::listed([FIRST]));
+    assert!((inventory.capacity)(&tiny, &model).note.contains("184,320"));
     quip_runtime::engine::llama_weights::sparse_tier_fixture(
         &paths.config,
         &model,
@@ -307,6 +360,10 @@ fn an_installed_q4_needs_both_cards_even_at_full_budget() {
     let one = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
     assert!(one.note.contains("add a GPU"), "{}", one.note);
     assert!(!one.note.contains("32,768"));
+    let warning = (inventory.capacity)(&tiny, &model).note;
+    assert!(!warning.contains("184,320"), "{warning}");
+    assert!(warning.contains("Skipping GPU 0"), "{warning}");
+    assert!(warning.ends_with(&one.note), "{warning}");
     let both = (inventory.capacity)(&GpuDraft::All, &model);
     assert!(both.note.contains("262,144"), "{}", both.note);
     // Q4's last block and output exceed the same 5% that covered Q3.
@@ -497,6 +554,7 @@ fn a_configured_window_is_not_evidence_that_it_fits_the_new_limits() {
     // These budgets cover the minimum window but cannot fit the full pin.
     for limits in [
         GpuDraft::Budgets([(FIRST.into(), 85)].into()),
+        GpuDraft::Budgets([(FIRST.into(), 100), (SECOND.into(), 1)].into()),
         GpuDraft::Budgets([(FIRST.into(), 50), (SECOND.into(), 50)].into()),
     ] {
         let note = (inventory.capacity)(&limits, &model).note;

@@ -451,3 +451,101 @@ async fn a_configured_reserve_gives_way_to_the_count_a_compaction_takes() {
         "the turn's own request"
     );
 }
+
+#[tokio::test]
+async fn a_correction_survives_compaction_reopen_and_fork_in_model_requests() {
+    // Deliberately omit both instructions from the generated summary.
+    let server = FakeServer::start(vec![
+        answer("A report is in progress."),
+        answer("Drafted."),
+        answer("Checked."),
+        answer("Finished."),
+    ])
+    .await;
+    let mut fixture = Fixture::with_storage(server.endpoint.clone(), true, true);
+    fixture.executor.policy = CompactionPolicy::for_capacity(65_536, 4_096).unwrap();
+    let original = "Use Python for the chart.";
+    let correction = "Correction, use only Rust for the chart.";
+    let tail = "Keep the chart in the report.";
+    let followup = "Check the chart labels.";
+    let fork_input = "Finish the report here.";
+    // The older answer alone exceeds the 49,152-token trigger and separates
+    // the correction from the recent tail. It fits in one summary request.
+    for (role, text) in [
+        (Role::User, original.into()),
+        (Role::Assistant, "Understood.".into()),
+        (Role::User, correction.into()),
+        (Role::Assistant, "obsolete trace|".repeat(3_000)),
+        (Role::User, tail.into()),
+    ] {
+        fixture.append(NodePayload::Message(Message::text(role, text)));
+    }
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    assert_eq!(checkpoints(&fixture), 1);
+
+    let database = fixture.root.path().join("sessions.sqlite3");
+    *fixture.journal.store.lock().unwrap() = Store::open(database).unwrap();
+    skill_execution::begin_followup(&mut fixture, followup);
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+
+    fixture.run = {
+        let mut store = fixture.journal.store.lock().unwrap();
+        let source = store.get_session(fixture.run.session_id).unwrap();
+        let branch = store.get_branch(fixture.run.branch_id).unwrap();
+        let session_id = SessionId::new();
+        let branch_id = BranchId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: source.id,
+                    expected_revision: source.metadata_revision,
+                    expected_context_revision: branch.context_revision,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: session_id,
+                    branch_id,
+                    cwd: None,
+                    environment: None,
+                }),
+                1_002,
+            )
+            .unwrap();
+        let fork = store.get_branch(branch_id).unwrap();
+        let result = store
+            .execute(
+                &CommandRequest::new(Command::BeginTurn {
+                    id: RunId::new(),
+                    session_id,
+                    branch_id,
+                    expected_revision: fork.context_revision,
+                    user_node_id: NodeId::new(),
+                    message: Message::text(Role::User, fork_input),
+                    from_queue: None,
+                    supersede: None,
+                }),
+                1_003,
+            )
+            .unwrap();
+        let CommandResult::Run(run) = result.result else {
+            panic!("fork must have its own run");
+        };
+        run
+    };
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].get("tools").is_none());
+    assert!(requests[0]["messages"].to_string().contains(correction));
+    for (request, latest) in requests[1..].iter().zip([tail, followup, fork_input]) {
+        assert!(request.get("tools").is_some());
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"][0]["text"], latest);
+        let wire = request["messages"].to_string();
+        assert!(!wire.contains("obsolete trace|"));
+        for text in [original, correction, tail, "A report is in progress."] {
+            assert_eq!(wire.matches(text).count(), 1, "{text}");
+        }
+        assert!(wire.find(original) < wire.find(correction));
+        assert!(wire.find(correction) < wire.find(tail));
+    }
+}

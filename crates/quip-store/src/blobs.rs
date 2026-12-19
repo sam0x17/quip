@@ -221,7 +221,7 @@ impl BlobStore {
     }
 
     /// Check before opening the source and between digest verification reads.
-    pub(super) fn open_reader_with_cancel(
+    pub fn open_reader_with_cancel(
         &self,
         reference: &BlobRef,
         cancelled: &mut impl FnMut() -> bool,

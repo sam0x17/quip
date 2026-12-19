@@ -581,6 +581,11 @@ pub enum ImportedMetadata {
 /// What Quip adds to a compaction checkpoint beside the model's summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNotes {
+    /// Selected original user messages from the summarized prefix, oldest
+    /// first. Kept separately so the summarizer can neither invent nor edit
+    /// them. Older checkpoints have no such record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_turns: Vec<String>,
     /// Facts the controller restates after the summary, such as the
     /// questions the session owes and awaits. They are written anew at each
     /// checkpoint and never summarized.

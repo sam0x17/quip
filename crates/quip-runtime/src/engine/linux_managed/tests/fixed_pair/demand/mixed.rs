@@ -327,6 +327,107 @@ async fn reserve(route: InferenceRoute, window: u64) -> (InferenceRoute, Box<dyn
     (route, lease)
 }
 
+pub(super) fn save_budget(store: &SettingsStore, percent: u8) {
+    choose(
+        store,
+        Some(&format!(r#"{{ "{FIRST}" = 100, "{SECOND}" = {percent} }}"#)),
+    );
+}
+
+pub(super) async fn tighten(
+    controller: &mut EngineController,
+    paths: &RuntimePaths,
+    pressure: &Pressure,
+    store: &SettingsStore,
+) {
+    let routes = controller.routes().unwrap();
+    let next = |owner| Box::pin(routes.route_model(owner, None, false, PRIMARY, Some(SMALL)));
+    let mut start = next(SessionId::new());
+    pending(&mut start).await;
+    assert!(matches!(
+        swap(controller, paths).await,
+        SwapEnd::WindowChanged
+    ));
+    let active = start.await.unwrap();
+    let gate = active.gate.as_ref().unwrap();
+    let lease = gate.acquire().unwrap();
+    let permit = active.permit.acquire().await.unwrap();
+    gate.check_dispatch().await.unwrap();
+
+    // B is occupied. Both waiters have assignments on the temporary
+    // worker on A but neither can send while the answer holds its permit.
+    let (first, second) = (SessionId::new(), SessionId::new());
+    let older = next(first).await.unwrap();
+    let younger = next(second).await.unwrap();
+    let first_gate = older.gate.as_ref().unwrap();
+    let second_gate = younger.gate.as_ref().unwrap();
+    let unsent = (
+        first_gate.acquire().unwrap(),
+        second_gate.acquire().unwrap(),
+    );
+    let mut one = Box::pin(older.permit.acquire());
+    let mut two = Box::pin(younger.permit.acquire());
+    pending(&mut one).await;
+    pending(&mut two).await;
+    assert_eq!(routes.requested_activity().0, (1, 2));
+
+    // Redirect in reverse order before the watcher observes the edit.
+    save_budget(store, 1);
+    let later = second_gate.reroute().await;
+    let earlier = first_gate.reroute().await;
+    drop((one, two, unsent));
+    drop((older, younger));
+
+    // A failed inventory must keep the fence. Reverting the edit
+    // before either owner retries must preserve their priority.
+    pressure.fail_inventory.store(true, Ordering::SeqCst);
+    let mut watch = controller.gpu_watch().unwrap();
+    watch.changed().await;
+    watch.changed().await;
+    assert!(!pressure.fail_inventory.load(Ordering::SeqCst));
+    assert!(next(SessionId::new()).await.is_none());
+    save_budget(store, 60);
+    controller.gpu_watch().unwrap().changed().await;
+    let mut survivor = next(second);
+    pending(&mut survivor).await;
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+
+    save_budget(store, 1);
+    let mut watch = controller.gpu_watch().unwrap();
+    watch.changed().await;
+    watch.changed().await;
+    let mut cancelled = next(first);
+    pending(&mut cancelled).await;
+    assert_eq!(routes.requested_activity().0, (1, 2));
+    drop((cancelled, earlier));
+    pending(&mut survivor).await;
+    assert_eq!(routes.requested_activity().0, (1, 1));
+    assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+    assert!(!active.revoked.is_cancelled());
+    assert!(gate.reassign_refused().is_none());
+    drop((permit, lease));
+    drop(active);
+    assert!(matches!(
+        swap(controller, paths).await,
+        SwapEnd::GpusChanged
+    ));
+
+    let resumed = survivor.await.unwrap();
+    drop(later);
+    assert_eq!(resumed.context_limit, Some(SMALL));
+    dispatch(&resumed, &routes).await;
+    drop(resumed);
+    assert_eq!(routes.requested_activity().0, (0, 0));
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+}
+
+#[tokio::test]
+async fn a_skipped_budget_preserves_the_pressure_worker_until_the_answer_finishes() {
+    timeout(Duration::from_secs(30), switches(Demand::SkippedBudget))
+        .await
+        .unwrap();
+}
+
 pub(super) async fn sustained(
     controller: &mut EngineController,
     paths: &RuntimePaths,

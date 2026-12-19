@@ -4,6 +4,7 @@
 mod browser;
 mod coordinated;
 mod fixed;
+mod history;
 mod hold;
 mod journal;
 mod mail;
@@ -144,6 +145,18 @@ pub trait Journal: Send + Sync {
         before: Option<NodeId>,
         limit: u32,
     ) -> JournalFuture<'_, Vec<ConversationNode>>;
+    /// A verified walk from the active branch head. The caller derives
+    /// `first` only from the head or a previous page's parent, never from
+    /// the model's cursor. The default supports journals with branch paging.
+    fn history_page(
+        &self,
+        branch: &Branch,
+        before: Option<NodeId>,
+        _first: NodeId,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>> {
+        self.read_branch(branch.id, before, limit)
+    }
     fn list_run_tools(
         &self,
         id: RunId,

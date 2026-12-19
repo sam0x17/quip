@@ -1126,7 +1126,8 @@ async fn real_summary_transport_splits_after_two_truncated_replies() {
     }
     let system = |i: usize| requests[i]["messages"][0]["content"].as_str().unwrap();
     assert!(system(1).len() < system(0).len());
-    assert!(system(1).contains("Rewrite") && system(1).contains("400 words"));
+    assert!(system(1).contains("Merge the previous handoff"));
+    assert!(system(1).contains("under 2048 words"));
     assert_eq!(system(1), system(2));
     assert_eq!(system(0), system(3));
 }

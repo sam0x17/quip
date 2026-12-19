@@ -52,6 +52,22 @@ pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[
         markdown: include_str!("builtin/conversation-transfer/SKILL.md"),
         files: &[],
     },
+    // Gent client skill from DuroSoft's gent-link (84f7699cd611).
+    // Keep the full guide available without loading it for registration.
+    BuiltinSkill {
+        name: "gent",
+        markdown: include_str!("builtin/gent/SKILL.md"),
+        files: &[
+            BuiltinFile {
+                name: "guide.md",
+                contents: include_str!("builtin/gent/guide.md"),
+            },
+            BuiltinFile {
+                name: "LICENSE",
+                contents: include_str!("builtin/gent/LICENSE"),
+            },
+        ],
+    },
     // Its two themes are the terminal's built-in ones and its schema is the
     // one quip-tui generates; quip-cli's tests hold them to both.
     BuiltinSkill {

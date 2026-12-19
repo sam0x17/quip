@@ -233,6 +233,9 @@ impl Executor {
                 let started = std::time::Instant::now();
                 let result = if let Some(refused) = refused {
                     Ok(refused)
+                } else if name == "read_history" && (owner.coordinated.is_some() || owner.private) {
+                    super::history::read(&owner, &worker_branch, arguments, &worker_cancellation)
+                        .await
                 } else if let Some(model_tool) = ModelTool::named(&name) {
                     owner
                         .coordinated_call(
@@ -706,7 +709,7 @@ pub(super) fn pending_calls(
 /// updates, asks or answers. Everything else is refused as a result.
 pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Value) -> bool {
     match name {
-        "agent_list" | "agent_result" | "agent_mail_read" => true,
+        "agent_list" | "agent_result" | "agent_mail_read" | "read_history" => true,
         "agent_send" => matches!(
             arguments.get("kind").and_then(serde_json::Value::as_str),
             Some("update" | "question" | "answer")
@@ -717,14 +720,7 @@ pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Va
 }
 
 fn answer_refusal(tools: AnswerTools) -> String {
-    let allowed = match tools {
-        AnswerTools::ReadAndMail => {
-            "read, grep, find, ls, load_skill, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
-        }
-        AnswerTools::MailOnly => {
-            "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read"
-        }
-    };
+    let allowed = tools.description();
     format!(
         "Not available while you are answering mail. You can use {allowed}. End your turn when you have replied; your task continues when you are resumed."
     )
@@ -735,7 +731,7 @@ fn answer_refusal(tools: AnswerTools) -> String {
 pub fn tool_effect(name: &str) -> EffectKind {
     match name {
         "read" | "grep" | "find" | "ls" | "load_skill" | "agent_list" | "agent_result"
-        | "agent_mail_read" => EffectKind::ReadOnly,
+        | "agent_mail_read" | "read_history" => EffectKind::ReadOnly,
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
         | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,

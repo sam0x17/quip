@@ -22,6 +22,7 @@ struct Pressure {
     short: AtomicBool,
     duplicate: bool,
     unreadable: AtomicBool,
+    fail_inventory: AtomicBool,
     foreign: AtomicBool,
     preempt: Mutex<Option<Arc<EngineRoutes>>>,
 }
@@ -40,6 +41,9 @@ impl GpuInventory for Pressure {
         // pending request and before it can start stopping the old router.
         if let Some(routes) = self.preempt.lock().unwrap().take() {
             assert!(routes.stop_swap());
+        }
+        if self.fail_inventory.swap(false, Ordering::SeqCst) {
+            return Err(std::io::Error::other("inventory unavailable"));
         }
         self.inventory.devices()
     }
@@ -194,6 +198,7 @@ enum Demand {
     CancelLaunch,
     Exit,
     Capped,
+    SkippedBudget,
     Duplicate,
     LostSpace,
     Unsent,
@@ -208,7 +213,12 @@ async fn switches(case: Demand) {
         Demand::SmallFirst | Demand::LargeFirst | Demand::EarlyRecovery | Demand::Sustained
     );
     let parked = matches!(case, Demand::Unreadable | Demand::StopParked);
-    let competing = mixed || parked || matches!(case, Demand::Sharing | Demand::DefaultSmall);
+    let competing = mixed
+        || parked
+        || matches!(
+            case,
+            Demand::Sharing | Demand::DefaultSmall | Demand::SkippedBudget
+        );
     let preferred = if competing
         || matches!(
             case,
@@ -247,6 +257,11 @@ async fn switches(case: Demand) {
     if case == Demand::AfterIdle {
         plan.managed.idle_timeout_seconds = 1;
     }
+    let budget_store = (case == Demand::SkippedBudget).then(|| {
+        let store = plan.gpu_choice.store.clone().unwrap();
+        mixed::save_budget(&store, 60);
+        store
+    });
     let pressure = Arc::new(Pressure {
         inventory,
         foreign: AtomicBool::new(competing || case == Demand::Busy),
@@ -283,7 +298,11 @@ async fn switches(case: Demand) {
                 if case == Demand::Failed {
                     return Box::pin(async { Err(LlamaError::StartupExit) });
                 }
-            } else if index == 2 && matches!(case, Demand::LostSpace | Demand::Edited)
+            } else if index == 2
+                && matches!(
+                    case,
+                    Demand::LostSpace | Demand::Edited | Demand::SkippedBudget
+                )
                 || index == 3 && case == Demand::AfterIdle
             {
                 assert_eq!(cards.len(), 1);
@@ -326,6 +345,11 @@ async fn switches(case: Demand) {
     if case == Demand::DefaultSmall {
         mixed::default_small(&mut controller, &paths).await;
         assert_eq!(launches.load(Ordering::SeqCst), 2);
+        return finish(controller, &paths, capacity.unwrap(), case).await;
+    }
+    if let Some(store) = budget_store {
+        mixed::tighten(&mut controller, &paths, &pressure, &store).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
         return finish(controller, &paths, capacity.unwrap(), case).await;
     }
     if parked {
@@ -547,7 +571,7 @@ async fn finish(
     let mut restored = crate::capacity::read_applied(&paths.state)
         .unwrap()
         .unwrap();
-    if case == Demand::Edited {
+    if matches!(case, Demand::Edited | Demand::SkippedBudget) {
         assert_eq!(expected.gpus, [FIRST, SECOND]);
         assert_eq!(restored.gpus, [FIRST]);
         assert_eq!(restored.context_tokens, SMALL);

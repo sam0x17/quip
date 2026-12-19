@@ -1304,6 +1304,7 @@ async fn reconstructed_checkpoint_fits_including_wrapper_and_output_reserve() {
     let history = projection(vec![Message::text(Role::User, "history")]);
     let mut policy = CompactionPolicy::for_capacity(4_096, 1_000).unwrap();
     policy.reserve_tokens = policy.output_tokens;
+    policy.minimum_chunk_bytes = 64;
     let fixed = FixedContextCosts {
         system_prompt: 2_500,
         ..FixedContextCosts::default()
@@ -1320,7 +1321,7 @@ async fn reconstructed_checkpoint_fits_including_wrapper_and_output_reserve() {
         .unwrap()
         .unwrap()
     };
-    let mut provider = Scripted::new([Ok(SummaryResponse::text("x".repeat(900)))]);
+    let mut provider = Scripted::new((0..2).map(|_| Ok(SummaryResponse::text("x".repeat(900)))));
     assert!(matches!(
         prepare_checkpoint(plan(), &mut provider, &Cancellation::default()).await,
         Err(CompactionError::SummaryTooLarge { .. })
@@ -1659,7 +1660,7 @@ async fn invalid_summaries_never_produce_a_checkpoint() {
         assert_eq!(error, expected);
         assert_eq!(provider.requests.len(), 1);
     }
-    let mut provider = Scripted::new([Ok(SummaryResponse::text("x".repeat(40_000)))]);
+    let mut provider = Scripted::new((0..2).map(|_| Ok(SummaryResponse::text("x".repeat(40_000)))));
     assert!(matches!(
         prepare_checkpoint(
             manual(&history, CompactionPolicy::mac_qwen()),
@@ -1669,7 +1670,7 @@ async fn invalid_summaries_never_produce_a_checkpoint() {
         .await,
         Err(CompactionError::SummaryTooLarge { .. })
     ));
-    assert_eq!(provider.requests.len(), 1);
+    assert_eq!(provider.requests.len(), 2);
 }
 
 #[tokio::test]
@@ -3338,4 +3339,166 @@ async fn pressure_after_repeated_truncation_preserves_the_split() {
     assert_eq!(provider.calls[2], provider.calls[3]);
     assert_eq!(provider.outputs[2], provider.outputs[3]);
     assert_eq!((result.chunks, result.requests), (2, 5));
+}
+
+#[tokio::test]
+async fn a_long_tool_tail_cannot_displace_the_original_correction() {
+    let correction = "Use Rust for the bot too.";
+    let tail = "The harvest is complete.";
+    let history = projection(vec![
+        Message::text(Role::User, correction),
+        Message::text(Role::Assistant, "a".repeat(24_000)),
+        Message::text(Role::User, tail),
+    ]);
+    let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    let plan = manual(&history, policy);
+    assert_eq!(plan.messages_to_summarize().len(), 2);
+    let payload = checkpoint(plan).await;
+    let NodePayload::Compaction {
+        controller_notes: Some(notes),
+        ..
+    } = payload
+    else {
+        panic!("expected the earlier user's words");
+    };
+    assert_eq!(notes.user_turns, [correction]);
+}
+
+#[tokio::test]
+async fn preserved_user_text_is_bounded_and_never_prevents_a_checkpoint() {
+    let recent = "Use the latest branch ✓";
+    let history = projection(vec![
+        Message::text(Role::User, "old ".repeat(15_000)),
+        Message::text(Role::User, "λ".repeat(100_000)),
+        Message::text(Role::User, "new ".repeat(14_000)),
+        Message::text(Role::User, recent),
+    ]);
+    for window in [262_144, 16_384] {
+        let policy = CompactionPolicy::for_capacity(window, 32_768).unwrap();
+        let fixed = FixedContextCosts::default();
+        let plan = plan_compaction(
+            &history,
+            41,
+            policy,
+            fixed,
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        let mut provider = Scripted::new((0..100).map(|_| Ok(SummaryResponse::text("handoff"))));
+        let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(saved.user_turns.last().map(String::as_str), Some(recent));
+        if window == 262_144 {
+            assert_eq!(saved.user_turns, ["new ".repeat(14_000), recent.into()]);
+        } else {
+            assert_eq!(saved.user_turns, [recent]);
+        }
+        let rebuilt = project_native(&nodes(vec![saved.into_payload()])).unwrap();
+        assert!(estimate_messages(&rebuilt.messages).tokens <= policy.trigger_tokens());
+    }
+    let legacy: CheckpointNotes = serde_json::from_str(r#"{"text":"old checkpoint"}"#).unwrap();
+    assert!(legacy.user_turns.is_empty());
+}
+
+#[tokio::test]
+async fn a_length_retry_preserves_prior_work_and_uses_the_available_output_budget() {
+    struct Retry(usize);
+    impl SummaryProvider for Retry {
+        async fn summarize<'a>(
+            &'a mut self,
+            request: SummaryRequest<'a>,
+        ) -> Result<SummaryResponse, SummaryFailure> {
+            assert_eq!(request.previous_summary, "M1 committed. 18 tests passed.");
+            assert_eq!(request.focus, Some("retain test names"));
+            assert!(request.system_prompt.ends_with(SUMMARY_DATA_CLAUSE));
+            self.0 += 1;
+            if self.0 == 1 {
+                assert!(
+                    request
+                        .system_prompt
+                        .contains("Never infer who made a change")
+                );
+                return Ok(SummaryResponse {
+                    finish: SummaryFinish::Length,
+                    content: vec![ContentBlock::text("partial")],
+                });
+            }
+            assert!(request.system_prompt.contains("Keep earlier facts"));
+            assert!(request.system_prompt.contains("under 2048 words"));
+            assert_eq!(request.max_output_tokens, 8192);
+            Ok(SummaryResponse::text(
+                "M1 committed. 18 tests passed. Start M2.",
+            ))
+        }
+    }
+    let history = checkpoint_projection(
+        "M1 committed. 18 tests passed.",
+        vec![Message::text(Role::User, "Continue M2.")],
+    );
+    let plan = manual(&history, CompactionPolicy::mac_qwen())
+        .with_data_marking(true)
+        .with_instructions(Some("retain test names"));
+    let mut retry = Retry(0);
+    let result = prepare_checkpoint(plan, &mut retry, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(retry.0, 2);
+    assert_eq!(result.summary, "M1 committed. 18 tests passed. Start M2.");
+}
+
+#[tokio::test]
+async fn a_large_prior_checkpoint_streams_when_marking_and_focus_use_its_room() {
+    let prior = "p".repeat(9200);
+    let history = checkpoint_projection(&prior, vec![Message::text(Role::User, "new work")]);
+    let policy = CompactionPolicy::for_capacity(16_384, 4096).unwrap();
+    for (marks, focus) in [(true, None), (false, Some("focus ".repeat(100)))] {
+        let plan = plan_compaction(
+            &history,
+            41,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.previous_summary(), prior);
+        let mut provider = Scripted::new((0..8).map(|_| Ok(SummaryResponse::text("carried over"))));
+        prepare_checkpoint(
+            plan.with_data_marking(marks)
+                .with_instructions(focus.as_deref()),
+            &mut provider,
+            &Cancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert!(provider.requests[0].1.is_empty());
+        let chunks: String = provider.requests.iter().map(|r| r.0.as_str()).collect();
+        assert!(chunks.contains(&prior));
+        assert!(chunks.contains("new work"));
+    }
+}
+
+#[tokio::test]
+async fn a_complete_summary_that_does_not_fit_retries_the_same_source() {
+    let history = checkpoint_projection("prior", vec![Message::text(Role::User, "Continue")]);
+    let mut provider = Scripted::new([
+        Ok(SummaryResponse::text("x".repeat(8_000))),
+        Ok(SummaryResponse::text("complete")),
+    ]);
+    let plan = manual(
+        &history,
+        CompactionPolicy::for_capacity(32_768, 32_768).unwrap(),
+    );
+    let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(saved.summary, "complete");
+    assert_eq!(provider.requests.len(), 2);
+    assert_eq!(provider.requests[0].0, provider.requests[1].0);
+    assert_eq!(provider.requests[0].1, "prior");
+    assert_eq!(provider.requests[1].1, "prior");
 }

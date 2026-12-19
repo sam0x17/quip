@@ -63,7 +63,7 @@ fn hash_chunk(hash: &mut Sha256, chunk: &str) {
 
 fn initial(options: &SummaryOptions<'_>) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash_chunk(&mut hash, options.system_prompt);
+    hash_chunk(&mut hash, &options.system_prompt);
     hash_chunk(&mut hash, options.previous);
     hash.update(options.maximum_tokens.to_le_bytes());
     if let Some(focus) = options.focus {

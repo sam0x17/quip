@@ -169,7 +169,7 @@ impl EngineRoutes {
     pub(crate) fn offers_full_window(&self, model: &str) -> bool {
         let capacity = self.capacity();
         capacity.full_window
-            && !self.gpus.tightened()
+            && self.gpus.allows_full_window()
             && !self.removals.withdrawn(model)
             && !self.windows.stale.load(Ordering::Acquire)
             && (model.is_empty() || (capacity.serves(model) && capacity.is_configured(model)))
@@ -208,7 +208,7 @@ impl EngineRoutes {
             capacity,
             activity: Arc::default(),
         });
-        if !self.gpus.window_allowed(plan) {
+        if !self.gpus.enter_full_window(plan) {
             // Keep ownership until restoration. This request never entered the worker.
             let _ = request.reply.send(Routing::Blocked(
                 "The GPU limits changed before the 1M window opened.".into(),

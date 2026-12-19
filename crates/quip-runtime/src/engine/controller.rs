@@ -2291,7 +2291,7 @@ impl EngineController {
             // A settings edit can race a failed upgrade. The original
             // models are still known, but their device set may be forbidden.
             if let (EnginePlan::Llama(plan), Some(live)) = (managed.plan.as_ref(), &devices)
-                && gpu_switch::exceeds(live, &plan.saved_choice())
+                && gpu_switch::incompatible(live, &plan.saved_choice(), Some(&plan.gpu_choice))
             {
                 return Err(routes.incompatible_restore(
                     live.clone(),

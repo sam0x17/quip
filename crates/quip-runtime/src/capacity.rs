@@ -267,6 +267,36 @@ pub struct GpuPacking {
     pub small_only: u8,
 }
 
+/// Mandatory tensors in a full-offload split. Each GPU receives a
+/// contiguous run with at least one allocated block. Prediction blocks
+/// come after the allocated prefix and contribute nothing.
+fn split_member_bytes(
+    files: quip_models::catalog::LinuxModelFiles,
+    count: usize,
+    index: usize,
+) -> Option<u64> {
+    let layout = files.weights_bytes.layer_layout?;
+    let blocks = layout.block_bytes.get(..layout.allocated_blocks as usize)?;
+    let spare = blocks.len().checked_sub(count)?;
+    let projector = files.projector_bytes.gpu_resident;
+    if count < 2
+        || index >= count
+        || projector == 0
+        || layout.output_bytes == 0
+        || blocks.contains(&0)
+    {
+        return None;
+    }
+    if index == 0 {
+        blocks.first()?.checked_add(projector)
+    } else if index + 1 == count {
+        blocks.last()?.checked_add(layout.output_bytes)
+    } else {
+        // Leave at least one block for every other card.
+        blocks[index..=index + spare].iter().min().copied()
+    }
+}
+
 impl GpuPreview {
     /// The first GPU in CUDA order whose configured budget cannot hold
     /// even its mandatory tensors in this full-offload split. Returns its
@@ -282,25 +312,12 @@ impl GpuPreview {
         if set.used.len() < 2 || set.used.len() != set.memory_total_mib.len() {
             return None;
         }
-        let files = self.tier.files;
-        let layout = files.weights_bytes.layer_layout?;
-        let blocks = layout.block_bytes.get(..layout.allocated_blocks as usize)?;
-        let spare = blocks.len().checked_sub(set.used.len())?;
         for (index, (uuid, &total)) in set.used.iter().zip(&set.memory_total_mib).enumerate() {
             let percent = choice.percent(uuid);
             if !(1..100).contains(&percent) || total.is_none() {
                 continue;
             }
-            let bytes = if index == 0 {
-                blocks
-                    .first()?
-                    .checked_add(files.projector_bytes.gpu_resident)?
-            } else if index + 1 == set.used.len() {
-                blocks.last()?.checked_add(layout.output_bytes)?
-            } else {
-                // Leave at least one block for every other card.
-                *blocks[index..=index + spare].iter().min()?
-            };
+            let bytes = split_member_bytes(self.tier.files, set.used.len(), index)?;
             if choice.limit_mib(uuid, total)? < bytes.div_ceil(1 << 20) {
                 return Some((uuid, percent));
             }

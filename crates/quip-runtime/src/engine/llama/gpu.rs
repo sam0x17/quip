@@ -284,7 +284,15 @@ impl NvidiaGpu {
                     uuid: gpu.device.uuid.clone(),
                     index: gpu.details.as_ref().and_then(|details| details.index),
                     total_mib: gpu.device.memory_total_mib,
-                    limit_mib: choice.limit_mib(&gpu.device.uuid, gpu.device.memory_total_mib),
+                    // Skipping a capped peer must keep reserve checks
+                    // on the remaining GPU, including after rollback.
+                    // This is a live admission bound only. Receipts still
+                    // describe the actual single-GPU placement.
+                    limit_mib: if used.len() == 1 && selection.skipped_budget(choice) {
+                        Some(gpu.device.memory_total_mib.unwrap_or(0))
+                    } else {
+                        choice.limit_mib(&gpu.device.uuid, gpu.device.memory_total_mib)
+                    },
                 })
                 .collect(),
             driver: first
@@ -1004,6 +1012,23 @@ mod tests {
         };
         let all = NvidiaGpu::launched_on(&read(&inventory, &GpuChoice::All)).unwrap();
         assert_eq!(all.uuid(), SELECTED);
+        // A skipped budget still requires the ordinary physical reserve
+        // at load and dispatch, even with one uncapped UUID on the wire.
+        for (kept, skipped) in [(SELECTED, OTHER), (OTHER, SELECTED)] {
+            let choice = GpuChoice::budgets([(kept.into(), 100), (skipped.into(), 1)].into());
+            let one = NvidiaGpu::launched_on(&read(&inventory, &choice)).unwrap();
+            assert_eq!(one.uuid(), kept);
+            assert_eq!(one.gpus.len(), 1);
+            assert_eq!(one.gpus[0].limit_mib, Some(24_564));
+            let single = GpuChoice::listed([kept]);
+            assert_eq!(
+                NvidiaGpu::launched_on(&read(&inventory, &single))
+                    .unwrap()
+                    .gpus[0]
+                    .limit_mib,
+                None
+            );
+        }
         // A choice without the legacy pick launches on the GPU it names.
         let other = GpuChoice::listed([OTHER.to_owned()]);
         let gpu = NvidiaGpu::launched_on(&read(&inventory, &other)).unwrap();
@@ -1025,6 +1050,14 @@ mod tests {
             ]),
             ..FakeGpus::default()
         };
+        // A missing or ineligible card has no budget-based omission.
+        // Keeping a positive setting for it must not charge the peer.
+        for id in [OTHER, GONE] {
+            let choice = GpuChoice::budgets([(SELECTED.into(), 100), (id.into(), 1)].into());
+            let live = NvidiaGpu::launched_on(&read(&mig, &choice)).unwrap();
+            assert_eq!(live.uuid(), SELECTED);
+            assert_eq!(live.gpus[0].limit_mib, None);
+        }
         let gone = GpuChoice::listed([OTHER.to_owned(), GONE.to_owned()]);
         match NvidiaGpu::launched_on(&read(&mig, &gone)) {
             Err(error @ LlamaError::ChosenGpusUnavailable(_)) => assert_eq!(
@@ -1370,6 +1403,64 @@ mod tests {
             message.ends_with(" 2 more compute processes are using the GPU."),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_skipped_budget_only_ignores_compute_on_the_omitted_device() {
+        use crate::engine::llama::load::RESERVE_MIB;
+
+        let card = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+        let watcher = NvidiaGpu::select_from(
+            Arc::new(FakeGpus {
+                devices: vec![card(OTHER), card(SELECTED)],
+                ..FakeGpus::default()
+            }),
+            EligibilityOptions::default(),
+            &GpuChoice::budgets([(SELECTED.into(), 100), (OTHER.into(), 1)].into()),
+        )
+        .unwrap();
+        let read = |busy: &str| {
+            let free = [OTHER, SELECTED].map(|uuid| GpuFreeMemory {
+                uuid: uuid.into(),
+                free_mib: Some(24_000),
+            });
+            let apps = vec![GpuComputeApp {
+                gpu_uuid: busy.into(),
+                pid: u32::MAX,
+                used_mib: Some(1),
+            }];
+            GpuState {
+                available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+                devices: devices(&watcher.gpus, &free, apps, |_| false).unwrap(),
+            }
+        };
+        let mut retained = read(OTHER);
+        assert_eq!(retained.devices.len(), 1);
+        assert_eq!(retained.devices[0].uuid, SELECTED);
+        assert!(retained.limited());
+        let busy = read(SELECTED);
+        let mut low = retained.clone();
+        low.available_ram_kib -= 1;
+        for need in [Some(NEED), None] {
+            assert_eq!(decide(&retained, need), Admission::Admit);
+            assert!(matches!(decide(&busy, need), Admission::Wait(_)));
+            assert!(matches!(
+                decide(&low, need),
+                Admission::Refuse(Refusal::HostMemory(_))
+            ));
+        }
+
+        // The companion must have its own measured worker on the same
+        // device and leave the full reserve, just like the primary.
+        retained.devices[0].owned.push(app(7, None, Some(22_944)));
+        retained.devices[0].free_mib = RESERVE_MIB;
+        retained.check_resident_limits(7, RESERVE_MIB).unwrap();
+        assert!(retained.check_resident_limits(8, RESERVE_MIB).is_err());
+        retained.devices[0].owned[0].pid = 8;
+        retained.devices[0].free_mib -= 1;
+        assert!(retained.check_resident_limits(8, RESERVE_MIB).is_err());
+        retained.devices[0].free_mib += 1;
+        retained.check_resident_limits(8, RESERVE_MIB).unwrap();
     }
 
     #[test]

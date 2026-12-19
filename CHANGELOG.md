@@ -24,6 +24,11 @@ journal format or the library APIs.
 - Send a message while a long shell command is running. In a saved chat,
   Quip can answer while the same command runs in the background. Its
   output and exit status return to the chat automatically.
+- The built-in Gent skill explains how to check this chat's identity,
+  register or rename it, send and answer messages, and use the shared
+  Gent client guide. Existing chats pick up the skill on their next turn.
+- `read_history` can search earlier messages on the current branch and
+  retrieve the original wording after compaction.
 - With native chat discovery enabled on the Gent node, saved Quip chats
   with full access appear in the Gent directory automatically. Anonymous
   chats, empty chats and delegated agents stay out of discovery.
@@ -40,6 +45,8 @@ journal format or the library APIs.
   context windows. Use **GPU Allocation** in `/model` to adjust each
   card's VRAM limit and preview how many 256K and 128K chats fit.
   Over `quip connect`, the sliders control the remote host's GPUs.
+  On a supported pair, Quip can leave one card unused when its VRAM
+  limit is too low for any split and the other card is unrestricted.
 - On managed Linux, one chat requesting up to 128K tokens can start
   on a single free GPU. Quip prefers the secondary card on a tie and
   returns to the shared configuration as demand grows. If a 256K chat
@@ -73,6 +80,9 @@ journal format or the library APIs.
   steering immediately. Tab queues a follow-up. With the editor empty,
   Shift+Left lets you choose a queued message to edit. Steering now arrives
   together by default. Explicit delivery settings still apply.
+- Compaction keeps selected earlier user messages alongside the summary.
+  A retry after a long answer preserves more of the handoff, including
+  decisions, test results and work in progress.
 - In `/model`, choose a model first, then its reasoning level. Tab opens
   GPU Allocation from either step where available. `/effort` opens on the
   active model even when the saved scope excludes it.

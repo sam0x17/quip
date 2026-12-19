@@ -2155,6 +2155,34 @@ fn a_plan_lists_every_gpu_and_why_each_unused_one_is_not_used() {
     }
 }
 
+#[test]
+fn a_plan_preserves_a_positive_limit_even_when_the_gpu_cannot_join_the_split() {
+    use crate::capacity::host::{GpuChoice, gpu::tests::SECOND};
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = llama_settings();
+    settings.capacity.gpus = GpuChoice::budgets([(FIRST.into(), 1), (SECOND.into(), 100)].into());
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    let text = plan.render();
+    assert!(text.contains("GPU 0 (GPU-00000001…) up to 1%"), "{text}");
+    assert!(
+        text.contains("1% VRAM limit is too small for a split"),
+        "{text}"
+    );
+    assert!(!text.contains("not chosen"), "{text}");
+    let json = serde_json::to_value(&plan).unwrap();
+    let rows = &json["eligibility"]["gpus"];
+    assert_eq!(rows[0]["eligible"], true);
+    assert_eq!(rows[0]["used"], false);
+    assert_eq!(rows[1]["cuda_index"], 0);
+    assert_eq!(plan.prediction.context_tokens, Some(188_416));
+    assert_eq!(plan.fallback.current, 131_072);
+}
+
 /// One listed GPU keeps the one-GPU plan: no per-GPU lines or fields.
 #[test]
 fn a_plan_on_one_gpu_has_no_per_gpu_lines_or_fields() {

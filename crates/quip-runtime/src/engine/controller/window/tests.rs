@@ -705,6 +705,14 @@ impl Fixture {
             .unwrap();
     }
 
+    fn set_second_budget(&self, percent: u8) {
+        use crate::capacity::host::gpu::tests::SECOND;
+        let store = crate::settings::SettingsStore::open(&self.paths.config).unwrap();
+        let stamp = store.load().unwrap().stamp;
+        let edit = format!(r#"{{ "{FIRST}" = 100, "{SECOND}" = {percent} }}"#);
+        store.set(&stamp, "capacity.gpus", Some(&edit)).unwrap();
+    }
+
     fn lower_budget(&self) {
         // Keep the fixture's original context. A 60% budget cannot fit
         // this model on one card. The test isolates the generation switch.
@@ -1747,6 +1755,235 @@ async fn a_limit_change_during_window_launch_prevents_the_first_dispatch() {
             .percent(FIRST),
         95
     );
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_skipped_budget_supersedes_a_failed_expansion_before_the_next_watch_tick() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let routes = fixture.routes.clone();
+    fixture.set_second_budget(60);
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    // A viable split allows the unrestricted singleton to roll back.
+    assert!(!routes.gpus.tightened());
+    fixture.fail.store(1, Ordering::SeqCst);
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
+    assert!(fixture.status().await.next_gpus.unwrap().blocked.is_some());
+    let active = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    let unsent = ready(fixture.request(false), SINGLE_CONTEXT).await;
+
+    // Replace the held choice without waiting for detection.
+    fixture.set_second_budget(1);
+    let gate = unsent.gate.as_ref().unwrap();
+    assert!(gate.check_dispatch().await.is_err());
+    assert!(routes.gpus.tightened());
+    assert!(!active.revoked.is_cancelled());
+    drop(gate.reassign_before_send().unwrap());
+    drop(unsent);
+
+    let queued = fixture.request(false);
+    bounded(async {
+        while routes.windows.waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    // Reverting the edit releases the waiter on the original generation.
+    fixture.save_choice(Some(FIRST));
+    bounded(fixture.controller.gpu_watch().unwrap().changed()).await;
+    drop(ready(queued, SINGLE_CONTEXT).await);
+    assert!(!routes.gpus.tightened());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 3);
+    drop(active);
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_failed_skipped_budget_switch_cannot_reopen_an_unrestricted_singleton() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    fixture.set_second_budget(1);
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    assert!(fixture.routes.gpus.tightened());
+    fixture.fail.store(1, Ordering::SeqCst);
+    assert!(fixture.swap().await.is_err());
+    assert_eq!(fixture.launches.load(Ordering::SeqCst), 2);
+    assert!(!fixture.controller.has_process());
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_lower_limit_during_failed_expansion_prevents_skipped_budget_rollback() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    for percent in [1, 60] {
+        fixture.set_second_budget(percent);
+        let mut watch = fixture.controller.gpu_watch().unwrap();
+        bounded(watch.changed()).await;
+        bounded(watch.changed()).await;
+        if percent == 1 {
+            assert!(matches!(
+                fixture.swap().await.unwrap(),
+                SwapEnd::GpusChanged
+            ));
+        }
+    }
+    let routes = fixture.routes.clone();
+    assert!(routes.gpus.ordinary().unwrap().skipped_budget);
+    let queued = fixture.request(false);
+    bounded(async {
+        while routes.windows.waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let store = crate::settings::SettingsStore::open(&fixture.paths.config).unwrap();
+    let stamp = store.load().unwrap().stamp;
+    let pause = fixture.pause.clone();
+    let hold = pause.acquire().await.unwrap();
+    let launches = fixture.launches.clone();
+    fixture.fail.store(2, Ordering::SeqCst);
+    let lower = async {
+        while launches.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+        let edit = format!(r#"{{ "{FIRST}" = 95 }}"#);
+        store.set(&stamp, "capacity.gpus", Some(&edit)).unwrap();
+        drop(hold);
+    };
+    let (result, ()) = tokio::join!(fixture.swap(), bounded(lower));
+    assert!(result.is_err());
+    assert_eq!(launches.load(Ordering::SeqCst), 3);
+    assert!(!fixture.controller.has_process());
+    assert!(matches!(
+        bounded(queued).await.unwrap(),
+        Routing::Blocked(_)
+    ));
+    assert!(
+        fixture
+            .status()
+            .await
+            .gpu_switch_error
+            .unwrap()
+            .contains("saved GPU limits")
+    );
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn changing_a_skipped_budget_reflows_only_unsent_requests() {
+    use crate::capacity::host::gpu::tests::SECOND;
+
+    let mut fixture = Fixture::start_on(None, true).await;
+    let routes = fixture.routes.clone();
+    let mut tokens = SINGLE_CONTEXT;
+    for (percent, next) in [
+        (1, SINGLE_CONTEXT),
+        (60, SPLIT_CONTEXT),
+        (1, SINGLE_CONTEXT),
+    ] {
+        let active = ready(fixture.request(false), tokens).await;
+        fixture.set_second_budget(percent);
+        let mut watch = fixture.controller.gpu_watch().unwrap();
+        bounded(watch.changed()).await;
+        bounded(watch.changed()).await;
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        let queued = fixture.request(false);
+        bounded(async {
+            while routes.windows.waiters() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(!queued.is_finished());
+        assert!(!active.revoked.is_cancelled());
+        drop(active);
+        assert!(matches!(
+            fixture.swap().await.unwrap(),
+            SwapEnd::GpusChanged
+        ));
+        tokens = next;
+        drop(ready(queued, tokens).await);
+        let launch = routes.gpus.ordinary().unwrap();
+        assert_eq!(launch.choice.percent(SECOND), percent);
+        assert_eq!(launch.used.contains(&SECOND.to_owned()), percent == 60);
+        assert_eq!(routes.child_load(&fixture.model).unwrap().waiting, 0);
+    }
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_skipped_budget_withdraws_and_restores_the_full_window_on_the_same_gpu() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let ordinary = ready(fixture.request(false), SINGLE_CONTEXT).await;
+    fixture.set_second_budget(1);
+    // The settings read precedes the inventory watch.
+    assert!(!fixture.routes.offers_full_window(&fixture.model));
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    assert_eq!(fixture.routes.swap_check(), SwapCheck::Waiting);
+    assert!(!ordinary.revoked.is_cancelled());
+    drop(ordinary);
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    assert_eq!(fixture.routes.gpus.ordinary().unwrap().used, [FIRST]);
+    assert!(!fixture.routes.capacity().full_window);
+    assert!(matches!(
+        bounded(fixture.request(true)).await.unwrap(),
+        Routing::Blocked(_)
+    ));
+
+    // A failed return to the uncapped choice must keep the old policy
+    // even though rollback restricts the launch to its one used UUID.
+    fixture.fail.store(2, Ordering::SeqCst);
+    fixture.choose(Some(FIRST)).await;
+    assert!(matches!(fixture.swap().await.unwrap(), SwapEnd::Reverted));
+    assert!(!fixture.routes.capacity().full_window);
+    assert!(!fixture.routes.offers_full_window(&fixture.model));
+    drop(ready(fixture.request(false), SINGLE_CONTEXT).await);
+
+    // Supersede the held edit. The next successful change can use the
+    // original single-card trial again.
+    fixture.choose(None).await;
+    fixture.choose(Some(FIRST)).await;
+    assert!(matches!(
+        fixture.swap().await.unwrap(),
+        SwapEnd::GpusChanged
+    ));
+    assert!(fixture.routes.offers_full_window(&fixture.model));
+    fixture.stop().await;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_skipped_budget_fences_an_unsent_full_window_before_the_watch_tick() {
+    let mut fixture = Fixture::start_on(None, true).await;
+    let request = fixture.request(true);
+    fixture.swap().await.unwrap();
+    let full = ready(request, FULL_CONTEXT_TOKENS).await;
+    fixture.set_second_budget(1);
+    let gate = full.gate.as_ref().unwrap();
+    assert!(gate.check_dispatch().await.is_err());
+    assert!(!full.revoked.is_cancelled());
+    drop(gate.reassign_before_send().unwrap());
+    drop(full);
+    let mut watch = fixture.controller.gpu_watch().unwrap();
+    bounded(watch.changed()).await;
+    bounded(watch.changed()).await;
+    fixture.swap().await.unwrap();
+    assert_eq!(fixture.routes.gpus.ordinary().unwrap().used, [FIRST]);
+    assert!(!fixture.routes.offers_full_window(&fixture.model));
+    drop(ready(fixture.request(false), SINGLE_CONTEXT).await);
     fixture.stop().await;
 }
 

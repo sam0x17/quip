@@ -195,6 +195,19 @@ impl Journal for JournalHandle {
         Box::pin(self.call(move |store| store.read_branch(id, before, limit)))
     }
 
+    fn history_page(
+        &self,
+        branch: &Branch,
+        _before: Option<NodeId>,
+        first: NodeId,
+        limit: u32,
+    ) -> JournalFuture<'_, Vec<ConversationNode>> {
+        // Unlike public cursors, these are the verified parents of nodes
+        // already visited. Avoid rewalking to the head for every page.
+        let session = branch.session_id;
+        Box::pin(self.call(move |store| store.read_ancestry(session, first, limit)))
+    }
+
     fn list_run_tools(
         &self,
         id: RunId,

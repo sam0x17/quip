@@ -1554,3 +1554,14 @@ fn automatic_gent_ignores_missing_unsafe_and_redirected_programs() {
     std::os::unix::fs::symlink(fixture.marker("project/gent"), &program).unwrap();
     assert!(fixture.servers.status().unwrap().is_empty());
 }
+
+#[test]
+fn automatic_gent_accepts_a_user_group_writable_cargo_directory() {
+    let mut fixture = Fixture::new(&[]);
+    let program = fake_gent(&mut fixture);
+    let cargo = program.parent().unwrap().parent().unwrap();
+    fs::set_permissions(cargo, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(fixture.status("gent").enabled);
+    fs::set_permissions(cargo, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(fixture.servers.status().unwrap().is_empty());
+}

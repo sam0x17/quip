@@ -7,8 +7,8 @@ use quip_runtime::{
     capacity::{
         CapacityTarget, ContextCapacity, GpuPacking, GpuPreview, HostFact, IgnoredReceipt, grouped,
         host::{
-            DetectedGpus, Exclusion, GpuChoice, GpuFacts, GpuSetFacts, HostFacts, LLAMA_GPU,
-            NvidiaSmi,
+            DetectedGpus, Exclusion, GpuChoice, GpuFacts, GpuSelection, GpuSetFacts, HostFacts,
+            LLAMA_GPU, NvidiaSmi,
             choice::lowercase_uuid,
             gpu::{GpuDetails, GpuDevice},
         },
@@ -289,7 +289,11 @@ fn view(
             {
                 *packing = None;
             }
-            estimate(limit)
+            let mut estimate = estimate(limit);
+            if let Some(note) = skipped_gpu_note(&selection, &desired.capacity.gpus) {
+                estimate.note = format!("{note} {}", estimate.note);
+            }
+            estimate
         }),
     }
 }
@@ -363,6 +367,13 @@ fn estimate(limit: Option<Estimate>) -> GpuCapacity {
         ));
     }
     with_packing(format!("Quip estimates {provisional} for this choice."))
+}
+
+pub(crate) fn skipped_gpu_note(selection: &GpuSelection, choice: &GpuChoice) -> Option<String> {
+    selection.excluded.iter().find_map(|gpu| {
+        let reason = gpu.budget_reason(choice)?;
+        Some(format!("Skipping {} because {reason}.", gpu.label()))
+    })
 }
 
 pub(crate) fn insufficient_note(limit: &ContextCapacity, preview: &GpuPreview) -> String {

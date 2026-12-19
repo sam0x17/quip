@@ -139,7 +139,13 @@ fn trusted_parents(path: &Path) -> bool {
             // directory from being replaced by another user.
             meta.is_dir()
                 && trusted_owner(&meta)
-                && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0)
+                && (meta.mode() & 0o022 == 0
+                    || meta.mode() & 0o1000 != 0
+                    // Cargo commonly creates ~/.cargo with mode 0775
+                    // under a per-user primary group and umask 0002.
+                    || (meta.mode() & 0o002 == 0
+                        && meta.uid() == rustix::process::geteuid().as_raw()
+                        && meta.gid() == rustix::process::getegid().as_raw()))
         })
     })
 }

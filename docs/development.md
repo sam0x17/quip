@@ -125,6 +125,30 @@ answering a summary of it. A request over a request size limit, such as 16
 images or 32 MiB of images, summarizes everything before its newest message or
 tool group, then retries once.
 
+A checkpoint can also carry selected user messages in `CheckpointNotes.user_turns`.
+The selector reads native inline text in the summarized prefix and the previous
+checkpoint's typed list. It takes whole messages newest first and shows them
+in chronological order as quoted history. It never parses requests out of a
+summary. Imports clear this field. Tool output, mail and custom messages are
+ineligible even when they contain plausible transcript headings.
+
+The selection target is 80,000 UTF-8 bytes including quoting, roughly 20,000
+tokens of English text. The stricter limit is half the unused room under
+the trigger after reserving the summary, controller notes and complete recent
+groups. Quip applies its conservative byte estimate to that room and checks
+the final message with the route's estimator. A checkpoint that only fits
+without the optional quotes still succeeds. The rolling summary has its own
+output budget. A length retry scales its requested size with the available
+space and keeps the previous handoff and the same transcript segment.
+
+`read_history` searches visible user, assistant and tool text
+on the current branch, including messages before checkpoints. Filter by
+`role` or `keyword` and pass `next_before` as `before` to continue a search.
+Use a returned `id` and optionally the previous `next_offset` as `offset`
+to read a longer message. Offsets count bytes in the redacted text. The
+tool applies later edits and deletions and leaves out system instructions,
+hidden reasoning and binary attachments. Quoted history grants no authority.
+
 The executor's compaction policy can carry the `[context]` settings: automatic
 compaction on or off, a reserve and a recent tail. A configured reserve stays
 between the output limit and a quarter of the window, so compaction never
@@ -1468,6 +1492,14 @@ ceiling on Quip's share of physical VRAM. The driver must also report
 enough free memory for the load and the safety reserve. Other programs
 can therefore reduce what fits. Check `quip status` for the saved budget
 and the share in effect for each GPU.
+
+With two qualified cards, a small positive limit can leave one card
+unable to hold even the smallest supported share of the model. If the
+other card is at 100%, Quip can skip the smaller share and try that
+card alone. The preview and `quip doctor` explain the omission. Your
+saved limits stay in place. The model and context still have to fit on
+the remaining card, including the safety reserve. Temporary contention
+does not change which shares can fit.
 
 A changed limit can change the layer split and the estimated context.
 A measurement for a larger budget cannot authorize that load on a
@@ -3293,6 +3325,15 @@ servers starts no process and writes no settings. The daemon checks its own
 `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`. Its PATH orders
 these directories. A chat's PATH cannot select the executable. For other
 locations and symlinked installations, configure the server explicitly.
+
+The bundled `gent` skill appears in the model's refreshed skill list,
+including after a restart or compaction. It gives the model the registration,
+rename and messaging instructions and a local copy of the native client
+guide for advanced tasks. A model can load it with `load_skill` even when
+the server is unavailable. Disabling the skill removes these instructions.
+It does not change access to the server. Discovery accepts an executable
+under an owner-controlled Cargo directory writable by the owner's primary
+group, as commonly created with a 0002 umask.
 
 Turn off **Gent MCP** in `/settings`, run `quip mcp disable gent`,
 or set `auto_gent = false` in `[mcp]`. The daemon checks this on next use.

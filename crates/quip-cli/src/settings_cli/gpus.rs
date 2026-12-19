@@ -172,6 +172,9 @@ pub(crate) fn prepare(
         });
     }
     let mut notes = Vec::new();
+    if let Some(note) = crate::settings_tui::gpus::skipped_gpu_note(&selection, &choice) {
+        notes.push(note);
+    }
     if inventory
         .devices
         .iter()

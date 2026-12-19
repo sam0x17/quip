@@ -80,12 +80,15 @@ const BRANCH_PREFIX: &str =
 const BRANCH_SUFFIX: &str = "</summary>";
 
 pub(crate) fn compaction_message(summary: &str) -> Message {
-    checkpoint_message(summary, "")
+    checkpoint_message(summary, &[], "")
 }
 
 /// A checkpoint's summary, then the notes Quip restates after it.
-pub(crate) fn checkpoint_message(summary: &str, notes: &str) -> Message {
+pub(crate) fn checkpoint_message(summary: &str, user_turns: &[String], notes: &str) -> Message {
     let mut text = format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}");
+    if !user_turns.is_empty() {
+        crate::compaction::history::append(&mut text, user_turns);
+    }
     if !notes.trim().is_empty() {
         text.push_str("\n\n");
         text.push_str(notes.trim());

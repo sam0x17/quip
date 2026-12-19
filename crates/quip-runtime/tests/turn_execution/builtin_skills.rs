@@ -100,6 +100,25 @@ async fn the_daemon_writes_the_built_in_skill_at_start_and_offers_it() {
     );
 
     theme_skill_is_offered_by_its_index_entry_alone(&system, &root);
+    let gent = quip_tools::skills::BuiltinSkill::named("gent").unwrap();
+    assert!(system.contains(r#""name":"gent""#));
+    assert!(!system.contains("Register or rename this chat"));
+    assert_eq!(
+        fs::read_to_string(root.join("gent/SKILL.md")).unwrap(),
+        gent.markdown
+    );
+    for file in gent.files {
+        assert_eq!(
+            fs::read_to_string(root.join("gent").join(file.name)).unwrap(),
+            file.contents
+        );
+    }
+    assert!(
+        gent.file("guide.md")
+            .unwrap()
+            .contains("gent_relay_respond")
+    );
+    assert!(gent.file("LICENSE").unwrap().contains("DuroSoft"));
 
     // A restart with the same bytes leaves the file alone.
     let inode = fs::metadata(&file).unwrap().ino();
@@ -173,7 +192,11 @@ async fn turning_the_built_in_skills_off_neither_writes_nor_offers_them() {
     let system = first_request_system(&fixture, false).await;
     assert!(!fixture.paths.state.join("skills").exists());
     for skill in quip_tools::skills::BUILTIN_SKILLS {
-        assert!(!system.contains(skill.name), "{system}");
+        // "gent" also occurs inside "agent" in the default prompt.
+        assert!(
+            !system.contains(&format!(r#""name":"{}""#, skill.name)),
+            "{system}"
+        );
     }
 }
 
@@ -223,7 +246,11 @@ async fn saving_the_built_in_skills_on_offers_them_at_the_next_turn() {
             finished_run(&mut client, run.id).await.state,
             RunState::Completed
         );
-        system(&body).contains(&format!("\"name\":\"{NAME}\""))
+        let prompt = system(&body);
+        let enabled = prompt.contains(&format!(r#""name":"{NAME}""#));
+        assert_eq!(prompt.contains(r#""name":"gent""#), enabled);
+        assert_eq!(prompt.contains("load_skill with name gent"), enabled);
+        enabled
     };
 
     assert!(!offered("off at start").await);

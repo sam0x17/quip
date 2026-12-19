@@ -36,10 +36,15 @@ fn escape(instructions: &str) -> String {
 /// tag that names the server and its tools, so they cannot pass for a
 /// section of Quip's own. The section never exceeds [`MAX_SECTION_BYTES`].
 pub fn section(servers: &[(String, String)]) -> Option<String> {
+    with_guidance(servers, "")
+}
+
+fn with_guidance(servers: &[(String, String)], guidance: &str) -> Option<String> {
     if servers.is_empty() {
         return None;
     }
     let mut text = HEADING.to_owned();
+    text.push_str(guidance);
     let mut omitted = Vec::new();
     // Room for the line that names every server left out, were all of them.
     let reserve = OMITTED_LINE.len()
@@ -78,6 +83,44 @@ fn server_of(name: &str) -> Option<&str> {
         .map(|(server, _)| server)
 }
 
+/// Gent's Quip-specific instructions can fall beyond the server text limit.
+/// Identify a native connection by its offered tools (a remote connector
+/// has no gent_file_paths). Only consider global servers that supplied
+/// instructions, never a project's lookalike tool names or descriptions.
+fn gent_guidance(servers: &[(String, String)], offered: &BTreeSet<&str>) -> String {
+    let mut native = servers
+        .iter()
+        .map(|(name, _)| format!("{MCP_TOOL_PREFIX}{name}__gent_"))
+        .filter(|prefix| offered.contains(format!("{prefix}file_paths").as_str()));
+    let Some(prefix) = native.next() else {
+        return String::new();
+    };
+    if native.next().is_some() {
+        return "\n\nSeveral native Gent connections are available. Confirm the intended connection before registering.".into();
+    }
+    let has = |tool: &str| offered.contains(format!("{prefix}{tool}").as_str());
+    if !has("identity") {
+        return "\n\nGent identity is unavailable. Do not register or rename without checking the existing identity first.".into();
+    }
+    let mut guide = format!(
+        "\n\nFor a requested Gent registration or name change, call {prefix}identity first. Check chat.name on this connection. \
+         Quip may already have registered this chat."
+    );
+    if has("register") {
+        guide.push_str(&format!(
+            " Only if it says \"register this connection first\", call {prefix}register with provider \"quip\". \
+             Include name only for a user-requested alias."
+        ));
+    }
+    if has("rename") {
+        guide.push_str(&format!(
+            " To change an existing label at the user's request, call {prefix}rename with name \
+             and expected_generation from the identity's registration_generation. Never re-register to rename."
+        ));
+    }
+    guide
+}
+
 impl Executor {
     /// The section the MCP adapter's last discovery calls for, kept to the
     /// servers that offer at least one of `offered`, the tools the chat's
@@ -89,7 +132,8 @@ impl Executor {
         offered: impl IntoIterator<Item = &'a str>,
     ) -> Option<String> {
         let mcp = self.mcp.as_ref()?;
-        let servers: BTreeSet<&str> = offered.into_iter().filter_map(server_of).collect();
+        let offered: BTreeSet<&str> = offered.into_iter().collect();
+        let servers: BTreeSet<&str> = offered.iter().copied().filter_map(server_of).collect();
         if servers.is_empty() {
             return None;
         }
@@ -98,7 +142,7 @@ impl Executor {
             .into_iter()
             .filter(|(name, _)| servers.contains(name.as_str()))
             .collect();
-        section(&kept)
+        with_guidance(&kept, &gent_guidance(&kept, &offered))
     }
 
     /// Adds to `patch` the change the instructions section needs after a
@@ -189,6 +233,29 @@ mod tests {
                 "{HEADING}\n\n<mcp_server_instructions server=\"gent\" tools=\"mcp__gent__*\">\nReply with gent_reply.\n</mcp_server_instructions>\n\n<mcp_server_instructions server=\"notes\" tools=\"mcp__notes__*\">\nKeep notes short.\n</mcp_server_instructions>"
             )
         );
+    }
+
+    #[test]
+    fn gent_guidance_never_guesses_a_connection_or_crosses_namespaces() {
+        let servers = [
+            ("native".into(), "notes".into()),
+            ("web".into(), "notes".into()),
+        ];
+        let mut offered = BTreeSet::from([
+            "mcp__project__gent_file_paths",
+            "mcp__project__gent_identity",
+            "mcp__web__gent_identity",
+            "mcp__web__gent_register",
+        ]);
+        assert!(gent_guidance(&servers, &offered).is_empty());
+        offered.insert("mcp__native__gent_file_paths");
+        assert!(gent_guidance(&servers, &offered).contains("identity is unavailable"));
+        offered.insert("mcp__native__gent_identity");
+        let guide = gent_guidance(&servers, &offered);
+        assert!(guide.contains("mcp__native__gent_identity"));
+        assert!(!guide.contains("gent_register") && !guide.contains("gent_rename"));
+        offered.insert("mcp__web__gent_file_paths");
+        assert!(gent_guidance(&servers, &offered).contains("Several native"));
     }
 
     #[test]

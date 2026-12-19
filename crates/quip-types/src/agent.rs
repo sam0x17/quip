@@ -829,6 +829,20 @@ pub enum AnswerTools {
     MailOnly,
 }
 
+impl AnswerTools {
+    /// Use the same list for the initial instructions and later refusals.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ReadAndMail => {
+                "read, grep, find, ls, load_skill, read_history, agent_list, agent_result, agent_mail_read and agent_send (update, question, answer)"
+            }
+            Self::MailOnly => {
+                "agent_send (update, question, answer), read_history, agent_list, agent_result and agent_mail_read"
+            }
+        }
+    }
+}
+
 /// A one-turn run that lets a paused, finished or fenced agent read and
 /// answer its mail without continuing its task, or a chat whose shared
 /// directory is busy read and answer the mail that would start its turn.
