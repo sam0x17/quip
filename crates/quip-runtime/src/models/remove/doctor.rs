@@ -3,6 +3,10 @@
 
 use super::*;
 use crate::models::{read_jobs, storage};
+#[cfg(target_os = "linux")]
+use platform_weights::LlamaWeightsError as VerificationError;
+#[cfg(not(target_os = "linux"))]
+use platform_weights::OmlxError as VerificationError;
 
 /// A storage finding for `quip doctor`.
 #[derive(Debug)]
@@ -106,8 +110,18 @@ pub fn inspect(paths: &RuntimePaths) -> Vec<StoreCheck> {
                     "{id} matches its receipt and remote-code policy."
                 ))),
                 Err(reason) => {
-                    let advice = separate_download(config, entry, &path)
-                        .unwrap_or_else(|| format!("Run quip model download {id} to repair it."));
+                    let advice = separate_download(config, entry, &path).unwrap_or_else(|| {
+                        if let VerificationError::Io(error) = &reason
+                            && crate::engine::is_unpinned_entry(error)
+                        {
+                            format!(
+                                "Check the directory for extra files. To install in an empty \
+                                 directory, run quip model download {id} --destination DIRECTORY."
+                            )
+                        } else {
+                            format!("Run quip model download {id} to repair it.")
+                        }
+                    });
                     checks.push(StoreCheck::Failed(format!(
                         "{id} failed verification: {reason}. {advice}"
                     )));

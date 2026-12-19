@@ -20,7 +20,8 @@ pub use groups::MessageGroup;
 pub use mail::{owed_reply_notice, whole_mail};
 pub(crate) use native::is_quip_custom_kind;
 pub use native::{
-    MailBody, NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
+    MailBody, NativeProjection, NodeContribution, ProjectionBuilder, ReplyNotices, UnreadMail,
+    project_native,
 };
 pub use notices::ImportNotice;
 pub use system::{
@@ -80,11 +81,16 @@ const BRANCH_PREFIX: &str =
 const BRANCH_SUFFIX: &str = "</summary>";
 
 pub(crate) fn compaction_message(summary: &str) -> Message {
-    checkpoint_message(summary, &[], "")
+    checkpoint_message(summary, &[], "", "")
 }
 
 /// A checkpoint's summary, then the notes Quip restates after it.
-pub(crate) fn checkpoint_message(summary: &str, user_turns: &[String], notes: &str) -> Message {
+pub(crate) fn checkpoint_message(
+    summary: &str,
+    user_turns: &[String],
+    notes: &str,
+    pending_replies: &str,
+) -> Message {
     let mut text = format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}");
     if !user_turns.is_empty() {
         crate::compaction::history::append(&mut text, user_turns);
@@ -93,7 +99,15 @@ pub(crate) fn checkpoint_message(summary: &str, user_turns: &[String], notes: &s
         text.push_str("\n\n");
         text.push_str(notes.trim());
     }
-    Message::text(Role::User, text)
+    let mut message = Message::text(Role::User, text);
+    if !pending_replies.is_empty() {
+        // Keep a separate block so even a streamed checkpoint can omit
+        // these instructions from the summarizer without parsing text.
+        message.content.push(quip_types::ContentBlock::text(format!(
+            "\n\n{pending_replies}"
+        )));
+    }
+    message
 }
 
 pub(crate) fn user_shell_message(result: &UserShellResult) -> Option<Message> {

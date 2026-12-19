@@ -554,14 +554,17 @@ fn unmarked_legacy_and_explicitly_kept_files_survive_deregistration() {
         }
         assert_eq!(f.marker().exists(), adopt && !legacy);
         let reply = remove(&f.paths, entry(), keep, None).unwrap();
-        assert!(matches!(
-            reply,
-            ModelReply::Removed {
-                kept_files: true,
-                removed_bytes: 0,
-                ..
-            }
-        ));
+        let ModelReply::Removed {
+            kept_files: true,
+            removed_bytes: 0,
+            message,
+            ..
+        } = reply
+        else {
+            panic!("expected to keep unmarked or explicitly retained files");
+        };
+        assert_eq!(message.contains("could not verify ownership"), !keep);
+        assert_eq!(message.contains("as requested"), keep);
         assert!(!f.verified());
         assert!(f.files.iter().all(|path| path.is_file()));
         recover(&f.paths);
@@ -735,6 +738,26 @@ fn a_shared_projector_survives_the_last_move_of_an_unshared_weight() {
     assert_eq!(bytes, manifest.total_bytes() - projector.size());
     assert!(f.weights.join(projector.path()).is_file());
     assert!(!f.files[0].exists());
+}
+
+#[test]
+fn doctor_suggests_a_clean_directory_for_unpinned_entries() {
+    let f = Fixture::new(Settings::default(), false);
+    let extra = f.weights.join("extra.txt");
+    fs::write(&extra, "unrelated").unwrap();
+    let checks = inspect(&f.paths);
+    assert!(
+        checks.iter().any(|check| matches!(
+            check,
+            StoreCheck::Failed(text) if text.contains("unpinned entry")
+                && text.contains(&format!("quip model download {ID} --destination DIRECTORY"))
+                && !text.contains("to repair it")
+        )),
+        "{checks:?}"
+    );
+    assert_eq!(fs::read(&extra).unwrap(), b"unrelated");
+    fs::remove_file(extra).unwrap();
+    assert!(f.verified());
 }
 
 #[test]

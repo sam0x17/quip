@@ -2747,6 +2747,183 @@ async fn a_second_capacity_recovery_keeps_the_unread_mail() {
     assert_eq!(again.unread_mail.map(|unread| unread.node_id), Some(mail));
 }
 
+fn deferred_notice(text: &str) -> NodePayload {
+    NodePayload::CustomMessage {
+        kind: quip_agent::executor::EXTERNAL_REPLY.into(),
+        content: vec![ContentBlock::text(text)],
+        display: false,
+    }
+}
+
+#[tokio::test]
+async fn deferred_reply_notices_survive_repeated_compaction_until_a_response() {
+    let mut history = nodes(vec![
+        deferred_notice("Answered reminder"),
+        NodePayload::Message(Message::text(Role::Assistant, "Read.")),
+        deferred_notice("First reminder"),
+        deferred_notice("Second reminder"),
+    ]);
+    let second = history[3].id;
+    let mut policy = CompactionPolicy::mac_qwen();
+    // A short manual compaction can still cover the whole history.
+    let original = project_native(&history).unwrap();
+    assert_eq!(manual(&original, policy).first_kept, None);
+    policy.keep_recent_tokens = 1;
+    for reason in [
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+        CompactionReason::Manual,
+    ] {
+        let projected = project_native(&history).unwrap();
+        let plan = plan_compaction(
+            &projected,
+            41,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            reason,
+        )
+        .unwrap()
+        .unwrap();
+        if reason == CompactionReason::RequestLimit {
+            // The last notice stays in the ordinary tail.
+            assert_eq!(plan.first_kept, Some(second));
+        }
+        let mut provider = Scripted::new([Ok(SummaryResponse::text("Prior work."))]);
+        let prepared = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        for (source, previous, _) in &provider.requests {
+            assert!(!source.contains("reminder"));
+            assert!(!previous.contains("reminder"));
+        }
+        let payload = prepared
+            .with_controller_notes("Other notes.".into())
+            .into_payload();
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        append(&mut history, serde_json::from_slice(&bytes).unwrap());
+        let after = project_native(&history).unwrap();
+        let visible = transcript(&after.messages);
+        assert_eq!(visible.matches("First reminder").count(), 1);
+        assert_eq!(visible.matches("Second reminder").count(), 1);
+        assert!(!visible.contains("Answered reminder"));
+        assert!(visible.contains("Other notes."));
+        let NodePayload::Compaction {
+            controller_notes: Some(notes),
+            ..
+        } = quip_store::without_system_prompt(payload)
+        else {
+            panic!("expected checkpoint notes");
+        };
+        assert!(notes.pending_replies.is_empty());
+    }
+    // Synthetic mail is not a model response. Only a real response
+    // allows the next checkpoint to discard the notices.
+    append(&mut history, mail_batch(&["Another message".into()]).0);
+    let with_mail = project_native(&history).unwrap();
+    append(&mut history, checkpoint(manual(&with_mail, policy)).await);
+    let after = project_native(&history).unwrap();
+    assert_eq!(transcript(&after.messages).matches("reminder").count(), 2);
+    append(
+        &mut history,
+        NodePayload::Message(Message::text(Role::Assistant, "Seen.")),
+    );
+    let answered = project_native(&history).unwrap();
+    append(&mut history, checkpoint(manual(&answered, policy)).await);
+    let after = project_native(&history).unwrap();
+    assert!(!transcript(&after.messages).contains("reminder"));
+}
+
+#[tokio::test]
+async fn deferred_replies_do_not_pin_old_mail_or_reexpand_previous_excerpts() {
+    let policy = CompactionPolicy::for_capacity(32_768, 32_768).unwrap();
+    for reason in [
+        CompactionReason::Threshold,
+        CompactionReason::Manual,
+        CompactionReason::RequestLimit,
+        CompactionReason::CapacityRecovery,
+    ] {
+        let mut history = nodes(vec![
+            NodePayload::Message(Message::text(Role::User, "Earlier work.")),
+            deferred_notice("Pending reminder"),
+        ]);
+        for label in ["Batch A", "Batch B"] {
+            let body = format!("{label} {}", "x".repeat(48 * 1024 - 8));
+            let (batch, ids) = mail_batch(&[body]);
+            append(&mut history, batch);
+            let mail = history.last().unwrap().id;
+            let projected = project_native(&history).unwrap();
+            let plan = plan_compaction(
+                &projected,
+                41,
+                policy,
+                FixedContextCosts::default(),
+                LocalEstimator::for_policy(policy),
+                reason,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(plan.first_kept, Some(mail));
+            assert_eq!(plan.excerpted_mail, Some(mail));
+            if label == "Batch B" {
+                let covered = transcript(plan.messages_to_summarize());
+                assert!(covered.contains("Batch A"));
+                assert!(covered.contains("agent_mail_read"));
+                assert!(covered.len() < 8 * 1024);
+            }
+            let retained = plan.estimated_retained_tokens.tokens;
+            append(&mut history, checkpoint(plan).await);
+            let after = project_native(&history).unwrap();
+            assert_eq!(after.excerpted_mail, Some(mail));
+            assert_eq!(after.messages.len(), 3);
+            assert_eq!(estimate_messages(&after.messages[1..]).tokens, retained);
+            assert!(estimate_messages(&after.messages).tokens <= policy.trigger_tokens());
+            let visible = transcript(&after.messages);
+            assert_eq!(visible.matches("Pending reminder").count(), 1);
+            assert!(visible.contains(label));
+            assert!(visible.contains("agent_mail_read"));
+            assert!(visible.contains(&ids[0].to_string()));
+            assert!(!visible.contains(&"x".repeat(2049)));
+        }
+    }
+}
+
+#[test]
+fn deferred_reply_must_fit_beside_the_newest_image_and_minimal_summary() {
+    let policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
+    let history = nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "Earlier work.".repeat(1000))),
+        deferred_notice("Pending reminder"),
+        NodePayload::Message(image_prompt("Compare.", 1)),
+    ]);
+    let projected = project_native(&history).unwrap();
+    let wrapper = estimate_messages(&checkpoint_projection("", vec![]).messages).tokens;
+    let retained = estimate_messages(&projected.messages[2..]).tokens + SCREENSHOT;
+    let fixed = policy.trigger_tokens() - wrapper - retained - policy.summary_initial_output_tokens;
+    let plan = |system| {
+        plan_compaction(
+            &projected,
+            41,
+            policy,
+            image_costs(&projected, system),
+            LocalEstimator::for_policy(policy),
+            CompactionReason::Threshold,
+        )
+    };
+    assert!(matches!(
+        plan(fixed),
+        Err(CompactionError::NewestMessageTooLarge { .. })
+    ));
+    assert!(matches!(
+        plan(fixed + retained),
+        Err(CompactionError::CeilingTooSmall(_))
+    ));
+    let roomier = plan(fixed - 512).unwrap().unwrap();
+    assert_eq!(roomier.first_kept, Some(history[2].id));
+    assert_eq!(roomier.estimated_retained_tokens.tokens, retained);
+    assert!(roomier.maximum_summary_tokens >= policy.summary_initial_output_tokens);
+}
+
 #[test]
 fn request_limit_compaction_keeps_the_newest_unread_mail() {
     let (unread, _) = mail_batch(&["The child found the failing test.".into()]);

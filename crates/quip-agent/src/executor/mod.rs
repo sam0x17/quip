@@ -2723,7 +2723,7 @@ pub const ANSWER_FRAMING: &str = "answer_framing";
 /// The custom message kind of the hidden note that asks a full turn for a
 /// reply to external mail a one-turn answer run read but could not send
 /// (gent-host).
-pub const EXTERNAL_REPLY: &str = "quip_external_reply";
+pub const EXTERNAL_REPLY: &str = quip_types::EXTERNAL_REPLY_KIND;
 
 /// Whether the context after its last final response already carries an
 /// answer run's framing, as a restarted answer run finds it.

@@ -861,6 +861,7 @@ fn a_checkpoint_after_external_mail_carries_none_of_its_body_unwrapped() {
             system_checkpoint: checkpoint,
             controller_notes: Some(CheckpointNotes {
                 user_turns: Vec::new(),
+                pending_replies: String::new(),
                 text: notes,
                 excerpted_mail: None,
             }),

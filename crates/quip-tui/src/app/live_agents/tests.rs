@@ -417,3 +417,24 @@ fn click_to_expand_open_child_and_return_preserves_parent_draft() {
     assert!(app.agent_panel.focus.is_none());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn focused_agents_show_the_rebound_interrupt_only_after_closing() {
+    let (mut app, mut terminal) = fullscreen_chat(0, 120, 32);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(crate::keymap::Keymap::test_bindings(&[(
+        AppInterrupt,
+        "f2",
+    )]));
+    app.update(Update::Run(Some(running(&app))));
+    children(&mut app, vec![child("Hume")]);
+    press(&mut app, &tx, KeyCode::Down);
+    redraw(&mut app, &mut terminal);
+    let rows = screen(&terminal).join("\n");
+    assert!(rows.contains("ctrl+d to close"));
+    assert!(!rows.contains("f2 to interrupt"));
+    press(&mut app, &tx, KeyCode::F(2));
+    redraw(&mut app, &mut terminal);
+    assert!(screen(&terminal).join("\n").contains("f2 to interrupt"));
+    assert!(rx.try_recv().is_err());
+}

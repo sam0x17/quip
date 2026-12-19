@@ -365,8 +365,10 @@ impl NvidiaGpu {
 
 /// Each GPU of `gpus` as the free-memory rows `free` and the compute
 /// processes `apps` show it, with the processes `ours` says belong to the
-/// router's group as owned. `None` when a listed GPU's free memory is not
-/// reported, or when the driver no longer lists a launch's only GPU.
+/// router's group as owned. Launch UUIDs must be unique, ignoring case.
+/// Each listed GPU needs one readable free-memory row within its physical
+/// total when known. A missing GPU fails a single-GPU reading and marks
+/// that member of a split as unlisted.
 fn devices(
     gpus: &[WatchedGpu],
     free: &[GpuFreeMemory],
@@ -374,7 +376,13 @@ fn devices(
     ours: impl Fn(u32) -> bool,
 ) -> Option<Vec<DeviceState>> {
     let mut devices = Vec::with_capacity(gpus.len());
-    for gpu in gpus {
+    for (index, gpu) in gpus.iter().enumerate() {
+        if gpus[..index]
+            .iter()
+            .any(|other| other.uuid.eq_ignore_ascii_case(&gpu.uuid))
+        {
+            return None;
+        }
         let mut device = DeviceState {
             uuid: gpu.uuid.clone(),
             index: gpu.index,
@@ -382,8 +390,17 @@ fn devices(
             limit_mib: gpu.limit_mib,
             ..DeviceState::default()
         };
-        match free.iter().find(|row| row.uuid == gpu.uuid) {
-            Some(row) => device.free_mib = row.free_mib?,
+        let mut rows = free
+            .iter()
+            .filter(|row| row.uuid.eq_ignore_ascii_case(&gpu.uuid));
+        match rows.next() {
+            Some(row) => {
+                let mib = row.free_mib?;
+                if rows.next().is_some() || gpu.total_mib.is_some_and(|total| mib > total) {
+                    return None;
+                }
+                device.free_mib = mib;
+            }
             None if gpus.len() == 1 => return None,
             None => device.unlisted = true,
         }
@@ -392,7 +409,7 @@ fn devices(
     for app in apps {
         let Some(device) = devices
             .iter_mut()
-            .find(|device| !device.unlisted && device.uuid == app.gpu_uuid)
+            .find(|device| !device.unlisted && device.uuid.eq_ignore_ascii_case(&app.gpu_uuid))
         else {
             continue;
         };
@@ -756,7 +773,7 @@ mod tests {
         let apps = inventory::parse_compute_apps(rows)?;
         Some(
             apps.into_iter()
-                .filter(|app| app.gpu_uuid == selected)
+                .filter(|app| app.gpu_uuid.eq_ignore_ascii_case(selected))
                 .map(|app| (app.pid, app.used_mib))
                 .collect(),
         )
@@ -1843,6 +1860,73 @@ mod tests {
         );
     }
 
+    fn watched(uuid: &str, index: u32) -> WatchedGpu {
+        WatchedGpu {
+            uuid: uuid.into(),
+            index: Some(index),
+            total_mib: Some(24_564),
+            limit_mib: None,
+        }
+    }
+
+    #[test]
+    fn admission_reading_requires_unique_free_memory_per_watched_gpu() {
+        let gpus = [watched(SELECTED, 0), watched(OTHER, 1)];
+        for (first, second) in [(23_000, 512), (512, 23_000)] {
+            for uuid in [OTHER.to_owned(), OTHER.to_ascii_uppercase()] {
+                let free = inventory::parse_free_memory(&format!(
+                    "{SELECTED}, 24000\n{OTHER}, {first}\n{uuid}, {second}"
+                ));
+                assert!(devices(&gpus, &free, vec![], |_| false).is_none());
+                // A duplicate outside the launch has no bearing on admission.
+                assert!(devices(&gpus[..1], &free, vec![], |_| false).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn admission_reading_checks_free_against_known_physical_memory() {
+        let gpus = [watched(SELECTED, 0), watched(OTHER, 1)];
+        let read = |mib| {
+            let free = inventory::parse_free_memory(&format!("{SELECTED}, 24000\n{OTHER}, {mib}"));
+            devices(&gpus, &free, vec![], |_| false)
+        };
+        assert!(read(24_565).is_none());
+        assert_eq!(read(24_564).unwrap()[1].free_mib, 24_564);
+    }
+
+    #[test]
+    fn admission_reading_matches_free_memory_by_uuid_regardless_of_case() {
+        let upper = SELECTED.to_ascii_uppercase();
+        let free = inventory::parse_free_memory(&format!("{upper}, 24000"));
+        let gpus = [watched(SELECTED, 0), watched(&upper, 1)];
+        let single = devices(&gpus[..1], &free, vec![], |_| false).unwrap();
+        assert_eq!(single[0].free_mib, 24_000);
+        assert_eq!(single[0].uuid, SELECTED);
+        // A single physical GPU cannot supply two positions in a split.
+        assert!(devices(&gpus, &free, vec![], |_| false).is_none());
+    }
+
+    #[test]
+    fn admission_reading_counts_compute_apps_regardless_of_uuid_case() {
+        let gpus = [watched(SELECTED, 0), watched(OTHER, 1)];
+        let free = inventory::parse_free_memory(&format!("{SELECTED}, 24000\n{OTHER}, 23000"));
+        let upper = OTHER.to_ascii_uppercase();
+        let apps =
+            inventory::parse_compute_apps(&format!("{upper}, 7, 512\n{upper}, {}, 800", u32::MAX))
+                .unwrap();
+        let state = GpuState {
+            available_ram_kib: MINIMUM_AVAILABLE_RAM_KIB,
+            devices: devices(&gpus, &free, apps, |pid| pid == 7).unwrap(),
+        };
+        assert!(matches!(
+            admission(&state, None, MINIMUM_AVAILABLE_RAM_KIB),
+            Admission::Wait(_)
+        ));
+        assert_eq!(state.devices[1].owned, [app(7, None, Some(512))]);
+        assert_eq!(state.foreign(), BTreeSet::from([(1, u32::MAX)]));
+    }
+
     /// One free-memory query and one compute-process query read every GPU
     /// of a launch: each GPU's free memory and total, and its processes,
     /// the router's group's as owned. A GPU of a split missing from the
@@ -1851,12 +1935,6 @@ mod tests {
     #[test]
     fn one_reading_covers_every_gpu_of_the_launch() {
         use inventory::GpuComputeApp;
-        let watched = |uuid: &str, index| WatchedGpu {
-            uuid: uuid.into(),
-            index: Some(index),
-            total_mib: Some(24_564),
-            limit_mib: None,
-        };
         let gpus = [watched(SELECTED, 0), watched(OTHER, 1)];
         let free = |rows: &[(&str, Option<u64>)]| {
             rows.iter()

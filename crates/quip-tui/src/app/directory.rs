@@ -16,6 +16,7 @@ use crate::{
     transcript::safe_text,
 };
 use crossterm::event::KeyEvent;
+use quip_runtime::prompt::Attachment;
 use quip_types::{QueuedInputKind, SessionId};
 use ratatui::text::Line;
 use tokio::sync::mpsc;
@@ -24,12 +25,16 @@ pub(super) struct Prompt {
     question: Box<DirectoryQuestion>,
     selector: Selector,
     queued: Option<QueuedText>,
+    files: Vec<Attachment>,
+    next_files: Option<Vec<Attachment>>,
 }
 
 /// A refused command waiting for the chat a choice opens.
 pub(super) struct Resend {
     source: SessionId,
     queued: Option<QueuedText>,
+    files: Vec<Attachment>,
+    next_files: Option<Vec<Attachment>>,
     refused: Refused,
     shown: bool,
 }
@@ -104,6 +109,8 @@ impl App {
     /// the session picker returns to the chat shown, with its draft.
     pub(super) fn ask_directory(&mut self, question: Box<DirectoryQuestion>) {
         let mut queued = None;
+        let mut files = Vec::new();
+        let mut next_files = None;
         if let Some(refused) = &question.refused {
             // A refusal from a chat no longer shown has nothing to resend.
             if self
@@ -113,10 +120,16 @@ impl App {
             {
                 return;
             }
+            // The new draft can quote the same path, or contain a newer
+            // snapshot. Keep the original selection, even when empty.
+            let text = self.editor.unfinished_draft().0;
+            if !text.is_empty() {
+                next_files = Some(self.attachments.selected(question.session_id(), text));
+            }
             if matches!(refused, Refused::Turn(_)) {
                 queued = self.submitted_queue_source.take();
             }
-            self.take_back(refused, queued);
+            files = self.take_back(refused, queued);
         }
         self.leave_picker_for_question();
         self.directory_startup = question.startup;
@@ -125,6 +138,8 @@ impl App {
             question,
             selector,
             queued,
+            files,
+            next_files,
         });
     }
 
@@ -141,10 +156,14 @@ impl App {
 
     /// The refused command no longer runs: its text returns to the editor,
     /// behind the question, with a prompt's files.
-    fn take_back(&mut self, refused: &Refused, queued: Option<QueuedText>) {
+    fn take_back(&mut self, refused: &Refused, queued: Option<QueuedText>) -> Vec<Attachment> {
+        let mut submitted = Vec::new();
         match refused {
             Refused::Turn(_) => {
                 if let Some((id, files)) = self.attachments.submitted.take() {
+                    if self.session.as_ref().is_some_and(|chat| chat.id == id) {
+                        submitted.clone_from(&files);
+                    }
                     self.attachments.restore(id, files);
                 }
             }
@@ -160,8 +179,9 @@ impl App {
         if self.editor.is_empty() {
             let _ = self.editor.set_draft(&draft, queued);
         } else {
-            self.editor.record_prompt(&draft, queued);
+            self.editor.record_recovered(&draft, queued);
         }
+        submitted
     }
 
     fn leave_picker_for_question(&mut self) {
@@ -228,6 +248,8 @@ impl App {
         let resend = prompt.question.refused.clone().map(|refused| Resend {
             source: prompt.question.session_id(),
             queued: prompt.queued,
+            files: prompt.files,
+            next_files: prompt.next_files,
             refused,
             shown: false,
         });
@@ -265,7 +287,12 @@ impl App {
     pub(super) fn directory_attached(&mut self) {
         self.directory_startup = false;
         if let Some(resend) = &mut self.directory_resend {
-            resend.shown = true;
+            if resend.shown {
+                // A later attachment cannot inherit a pending retry.
+                self.directory_resend = None;
+            } else {
+                resend.shown = true;
+            }
         }
     }
 
@@ -289,10 +316,46 @@ impl App {
             }
             return;
         }
+        if resend.queued.and_then(QueuedText::id).is_some()
+            && self.session.as_ref().is_some_and(|s| s.id == resend.source)
+        {
+            // Attached resets both snapshots. A borrowed message is safe
+            // to retry only once both have arrived for this attachment.
+            // A new action or an edit of the refused text cancels the retry.
+            let reviewing = if resend.next_files.is_some() {
+                // Up can bring the refused message back over the next edit.
+                self.editor.queued == resend.queued
+            } else {
+                self.editor.queued != resend.queued
+                    || !matches!(&resend.refused, Refused::Turn(text) if text == self.editor.text())
+            };
+            if reviewing
+                || self.editor.history_draft().is_some()
+                || self.attachments.paste.is_some()
+                || self.attachments.reading
+                || self.input.edit_external
+                || self.restoring_inputs
+                || self.pending
+                || self.switching
+                || self.screen != Screen::Chat
+            {
+                self.directory_resend = None;
+                self.transcript.add_notice(
+                    "Automatic retry cancelled. Review the queued message before sending.".into(),
+                    false,
+                );
+                return;
+            }
+            if !self.goal_loaded || self.input_queue.is_none() {
+                return;
+            }
+        }
         let Some(Resend {
             source,
             refused,
             queued,
+            files,
+            next_files,
             ..
         }) = self.directory_resend.take()
         else {
@@ -303,25 +366,39 @@ impl App {
         };
         let draft = refused.draft();
         if target != source {
-            let files = self.attachments.selected(source, &draft);
-            self.attachments.forget(source);
-            if !files.is_empty() {
-                self.attachments.restore(target, files);
+            if queued.and_then(QueuedText::id).is_some() {
+                self.transcript
+                    .add_error("This message is still queued in the original chat.".into());
+                return;
             }
-            self.drafts.remove(&source);
-            self.saved_queue_sources.remove(&source);
+            self.attachments.forget(source);
+            self.attachments.restore(target, files.clone());
+            if let Some(keep) = &next_files {
+                self.attachments.restore(source, keep.clone());
+            } else {
+                self.drafts.remove(&source);
+                self.saved_queue_sources.remove(&source);
+            }
             if refused == Refused::RunResume {
                 return;
             }
         }
+        // Continue reattaches the same chat. Resend just the refused
+        // command, preserving the newer editor and its history.
+        let next =
+            (target == source && next_files.is_some()).then(|| std::mem::take(&mut self.editor));
         let _ = self.editor.set_draft(&draft, queued);
-        if target != source && self.editing_queued().is_some() {
-            // A queue item cannot be taken on a different branch.
-            self.status = "This message is still queued in the original chat.".into();
-            return;
-        }
         match refused {
-            Refused::Turn(_) => self.resend_prompt(actions),
+            Refused::Turn(_) => {
+                let sent = self.resend_prompt(actions, files.clone());
+                if sent && next.is_some() {
+                    self.attachments.discard_submitted(
+                        source,
+                        &files,
+                        next_files.as_deref().unwrap_or_default(),
+                    );
+                }
+            }
             Refused::Extension(request) => {
                 self.run_extension_command(
                     request.extension,
@@ -334,21 +411,24 @@ impl App {
                 self.submit(actions, QueuedInputKind::Steering);
             }
         }
+        if let Some(next) = next {
+            self.editor = next;
+        }
     }
 
     /// Sends the editor's text as the prompt it was before the refusal,
     /// queued if the chat shown has a turn running by now, or in place of
     /// one paused there, as `submit` does once it knows the text is a prompt.
-    fn resend_prompt(&mut self, actions: &mpsc::Sender<Action>) {
+    fn resend_prompt(&mut self, actions: &mpsc::Sender<Action>, files: Vec<Attachment>) -> bool {
         let (Some(session), Some(branch)) = (self.session.clone(), self.branch.clone()) else {
-            return;
+            return false;
         };
         if self.pending {
-            self.submit(actions, QueuedInputKind::Steering);
-            return;
+            self.transcript
+                .add_error("Another command is pending. The prompt was not sent.".into());
+            return false;
         }
         let text = self.editor.text().to_owned();
-        let files = self.attachments.selected(session.id, &text);
         let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
         let action = match self.prompt_action(
             session,
@@ -360,8 +440,8 @@ impl App {
         ) {
             Ok(action) => action,
             Err(status) => {
-                self.status = status.into();
-                return;
+                self.transcript.add_error(status.into());
+                return false;
             }
         };
         let queueing = matches!(action, Action::QueueInput { .. });
@@ -379,6 +459,10 @@ impl App {
                 "Submitting prompt..."
             }
             .into();
+            true
+        } else {
+            self.transcript.add_error(self.status.clone());
+            false
         }
     }
 
@@ -805,6 +889,279 @@ mod tests {
             app.resend_after_directory(&tx);
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn reattaching_for_a_refusal_preserves_a_separate_draft_and_its_files() {
+        for fork in [false, true] {
+            let mut app = attached();
+            let source = app.session.clone().unwrap();
+            let first = Attachment::text("[first]".into(), "one".into());
+            let second = Attachment::text("[second]".into(), "two".into());
+            let (tx, mut rx) = mpsc::channel(4);
+            app.attachments.submitted = Some((source.id, vec![first.clone()]));
+            app.attachments.restore(source.id, vec![second.clone()]);
+            app.editor.record_history("older");
+            app.editor
+                .set_draft("next [second]", Some(QueuedText::Literal))
+                .unwrap();
+            app.editor.history_previous();
+            app.update(Update::DirectoryMissing(refused(
+                &app,
+                Refused::Turn("original [first]".into()),
+            )));
+            if fork {
+                app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+            }
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::AnswerDirectory { .. })));
+            let target = if fork { forked(&app) } else { source.clone() };
+            show(&mut app, target.clone(), None);
+            app.resend_after_directory(&tx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::Submit { session, text, attachments, .. })
+                    if session.id == target.id && text == "original [first]" && attachments == vec![first]
+            ));
+            app.update(Update::Accepted);
+            if fork {
+                assert!(app.editor.is_empty());
+                show(&mut app, source.clone(), None);
+            }
+            assert_eq!(app.editor.text(), "next [second]");
+            assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+            assert!(app.attachments.selected(source.id, "both [first] [second]") == vec![second]);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn directory_retry_never_attaches_a_file_from_the_next_edit() {
+        for fork in [false, true] {
+            for had_file in [false, true] {
+                let mut app = attached();
+                let source = app.session.clone().unwrap();
+                let (tx, mut rx) = mpsc::channel(4);
+                let label = "/draft/readme.txt";
+                let original: Vec<_> = had_file
+                    .then(|| Attachment::text(label.into(), "old".into()))
+                    .into_iter()
+                    .collect();
+                let recent = Attachment::text(label.into(), "new".into());
+                if had_file {
+                    app.attachments.submitted = Some((source.id, original.clone()));
+                }
+                app.attachments.restore(source.id, vec![recent.clone()]);
+                app.editor.set_text("later /draft/readme.txt").unwrap();
+                app.update(Update::DirectoryMissing(refused(
+                    &app,
+                    Refused::Turn("review /draft/readme.txt".into()),
+                )));
+                if fork {
+                    app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+                }
+                app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+                assert!(matches!(rx.try_recv(), Ok(Action::AnswerDirectory { .. })));
+                let target = if fork { forked(&app) } else { source.clone() };
+                show(&mut app, target.clone(), None);
+                app.resend_after_directory(&tx);
+                assert!(
+                    matches!(rx.try_recv(), Ok(Action::Submit { session, attachments, .. })
+                    if session.id == target.id && attachments == original)
+                );
+                app.update(Update::Accepted);
+                if fork {
+                    show(&mut app, source.clone(), None);
+                }
+                assert_eq!(app.editor.text(), "later /draft/readme.txt");
+                assert!(app.attachments.selected(source.id, app.editor.text()) == vec![recent]);
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_directory_retry_requires_the_same_goal_and_queue_on_reattachment() {
+        for goal_first in [false, true] {
+            for changed in [false, true] {
+                let mut app = attached();
+                let session = app.session.clone().unwrap();
+                let (tx, mut rx) = mpsc::channel(4);
+                let draft = QueuedDraftId {
+                    input_id: NodeId::new(),
+                    goal_id: GoalId::new(),
+                };
+                let borrowed = QueuedText::Borrowed(draft);
+                app.submitted_queue_source = Some(borrowed);
+                let later = Attachment::text("[second]".into(), "two".into());
+                app.attachments.restore(session.id, vec![later.clone()]);
+                app.editor.set_text("later [second]").unwrap();
+                app.update(Update::DirectoryMissing(refused(
+                    &app,
+                    Refused::Turn("original".into()),
+                )));
+                app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+                assert!(matches!(rx.try_recv(), Ok(Action::AnswerDirectory { .. })));
+                show(&mut app, session.clone(), None);
+                app.resend_after_directory(&tx);
+                assert!(rx.try_recv().is_err());
+                app.update(Update::StatusNotice("Resumed session in /here".into()));
+                app.resend_after_directory(&tx);
+                let goal = Update::GoalCard {
+                    session_id: session.id,
+                    goal: Some(GoalCard {
+                        id: Some(draft.goal_id),
+                        status: GoalStatusKind::Blocked,
+                        objective: "finish".into(),
+                        blocked_on: None,
+                    }),
+                };
+                let queue = Update::InputQueue {
+                    branch_id: session.active_branch,
+                    items: vec![QueuedInputPreview {
+                        id: Some(if changed {
+                            NodeId::new()
+                        } else {
+                            draft.input_id
+                        }),
+                        goal_id: None,
+                        kind: QueuedInputKind::Steering,
+                        preview: "original".into(),
+                    }],
+                };
+                let (first, second) = if goal_first {
+                    (goal, queue)
+                } else {
+                    (queue, goal)
+                };
+                app.update(first);
+                app.resend_after_directory(&tx);
+                assert!(rx.try_recv().is_err());
+                app.update(second);
+                app.resend_after_directory(&tx);
+                assert!(app.directory_resend.is_none());
+                if changed {
+                    app.update(Update::StatusNotice("Directory ready".into()));
+                    assert!(drawn_screen(&mut app, 120, 24).contains("queue or goal changed"));
+                } else {
+                    assert!(
+                        matches!(rx.try_recv(), Ok(Action::Submit { text, from_queue, attachments, .. })
+                        if text == "original" && from_queue == Some(borrowed) && attachments.is_empty())
+                    );
+                    app.update(Update::Accepted);
+                }
+                app.resend_after_directory(&tx);
+                assert!(rx.try_recv().is_err());
+                assert_eq!(app.editor.text(), "later [second]");
+                assert!(app.attachments.selected(session.id, app.editor.text()) == vec![later]);
+            }
+        }
+    }
+
+    #[test]
+    fn reviewing_a_borrowed_message_or_adding_a_file_cancels_the_retry() {
+        use super::super::attachments::Paste;
+        for (recall, reading) in [(true, false), (false, false), (false, true)] {
+            let mut app = attached();
+            let session = app.session.clone().unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let draft = QueuedDraftId {
+                input_id: NodeId::new(),
+                goal_id: GoalId::new(),
+            };
+            let borrowed = QueuedText::Borrowed(draft);
+            app.submitted_queue_source = Some(borrowed);
+            if recall {
+                app.editor.set_text("next").unwrap();
+            }
+            app.update(Update::DirectoryMissing(refused(
+                &app,
+                Refused::Turn("original".into()),
+            )));
+            app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::AnswerDirectory { .. })));
+            show(&mut app, session.clone(), None);
+            app.resend_after_directory(&tx);
+            assert!(app.directory_resend.is_some());
+            if recall {
+                app.editor.navigate_up(80);
+                app.editor.navigate_up(80);
+                assert_eq!(app.editor.text(), "original");
+                app.editor.end();
+                app.editor.insert(" revised").unwrap();
+            } else if reading {
+                app.attachments.reading = true;
+            } else {
+                app.attachments.paste = Some(Paste::Clipboard);
+            }
+            app.resend_after_directory(&tx);
+            assert!(app.directory_resend.is_none());
+            assert_eq!(app.editor.queued, Some(borrowed));
+            let expected = if recall {
+                "original revised"
+            } else {
+                "original"
+            };
+            assert_eq!(app.editor.text(), expected);
+            app.attachments.paste = None;
+            app.attachments.reading = false;
+            app.update(Update::GoalCard {
+                session_id: session.id,
+                goal: Some(GoalCard {
+                    id: Some(draft.goal_id),
+                    status: GoalStatusKind::Blocked,
+                    objective: "finish".into(),
+                    blocked_on: None,
+                }),
+            });
+            app.update(Update::InputQueue {
+                branch_id: session.active_branch,
+                items: vec![QueuedInputPreview {
+                    id: Some(draft.input_id),
+                    goal_id: None,
+                    kind: QueuedInputKind::Steering,
+                    preview: "original".into(),
+                }],
+            });
+            assert!(app.can_send_draft(session.active_branch, draft));
+            app.resend_after_directory(&tx);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.editor.text(), expected);
+        }
+    }
+
+    #[test]
+    fn a_fork_cannot_consume_a_borrowed_message_or_its_files() {
+        let mut app = attached();
+        let source = app.session.clone().unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let draft = QueuedDraftId {
+            input_id: NodeId::new(),
+            goal_id: GoalId::new(),
+        };
+        let borrowed = QueuedText::Borrowed(draft);
+        let file = Attachment::text("[first]".into(), "data".into());
+        app.attachments.submitted = Some((source.id, vec![file.clone()]));
+        app.submitted_queue_source = Some(borrowed);
+        app.update(Update::DirectoryMissing(refused(
+            &app,
+            Refused::Turn("review [first]".into()),
+        )));
+        app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Action::AnswerDirectory { .. })));
+        let target = forked(&app);
+        show(&mut app, target.clone(), None);
+        app.resend_after_directory(&tx);
+        app.update(Update::StatusNotice("Directory ready".into()));
+        assert!(rx.try_recv().is_err());
+        assert!(app.editor.is_empty());
+        assert!(app.attachments.selected(target.id, "[first]").is_empty());
+        assert!(drawn_screen(&mut app, 120, 24).contains("still queued in the original chat"));
+        show(&mut app, source.clone(), None);
+        assert_eq!(app.editor.queued, Some(borrowed));
+        assert_eq!(app.editor.text(), "review [first]");
+        assert!(app.attachments.selected(source.id, app.editor.text()) == vec![file]);
     }
 
     #[test]

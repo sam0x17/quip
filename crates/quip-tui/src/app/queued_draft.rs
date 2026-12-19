@@ -125,6 +125,16 @@ impl App {
         self.editor.queued.and_then(QueuedText::id)
     }
 
+    /// Taking a borrowed message while browsing history would duplicate
+    /// its text and sever the unfinished edit's binding to the queue.
+    pub(super) fn has_borrowed_draft(&self) -> bool {
+        self.editing_queued().is_some()
+            || matches!(
+                self.editor.history_draft(),
+                Some((_, _, Some(QueuedText::Borrowed(_))))
+            )
+    }
+
     pub(super) fn restore_chat_draft(&mut self, session: SessionId) {
         let text = self.drafts.remove(&session).unwrap_or_default();
         let queued = self.saved_queue_sources.remove(&session);
@@ -443,6 +453,48 @@ mod tests {
 
     #[test]
     fn an_upgrade_refusal_after_up_keeps_both_queue_identities_and_the_hidden_edit() {
+        refusal_after_up(|app, _| {
+            app.update(Update::Upgrade {
+                draft: Some("/settings".into()),
+            });
+            let bytes = serde_json::to_vec(&app.snapshot_for_update().unwrap()).unwrap();
+            app.attachments.forget(app.session.as_ref().unwrap().id);
+            app.editor = Editor::new();
+            app.restore_after_update(serde_json::from_slice(&bytes).unwrap());
+        });
+    }
+
+    #[test]
+    fn ordinary_refusal_after_up_keeps_the_queue_id_and_the_hidden_edit() {
+        refusal_after_up(|app, _| {
+            app.update(Update::Error {
+                message: "rejected".into(),
+                draft: Some("/settings".into()),
+            });
+        });
+    }
+
+    #[test]
+    fn cancelled_directory_refusal_after_up_keeps_the_queue_id_and_the_hidden_edit() {
+        use crate::network::{DirectoryQuestion, Refused};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        refusal_after_up(|app, tx| {
+            let question = DirectoryQuestion::refused_for_tests(
+                app.session.as_ref().unwrap().id,
+                Refused::Turn("/settings".into()),
+            );
+            app.update(Update::DirectoryMissing(Box::new(question)));
+            assert!(app.directory_prompt.is_some());
+            app.key(
+                super::super::tests::key(KeyCode::Esc, KeyModifiers::NONE),
+                tx,
+            );
+            assert!(app.directory_prompt.is_none());
+        });
+    }
+
+    fn refusal_after_up(refuse: impl FnOnce(&mut App, &mpsc::Sender<Action>)) {
         let (mut app, draft) = offered("/settings");
         let session = app.session.as_ref().unwrap().id;
         let (tx, mut rx) = mpsc::channel(2);
@@ -461,13 +513,7 @@ mod tests {
         app.editor.history_previous();
         assert_eq!(app.editor.queued, Some(QueuedText::Literal));
 
-        app.update(Update::Upgrade {
-            draft: Some("/settings".into()),
-        });
-        let bytes = serde_json::to_vec(&app.snapshot_for_update().unwrap()).unwrap();
-        app.attachments.forget(session);
-        app.editor = Editor::new();
-        app.restore_after_update(serde_json::from_slice(&bytes).unwrap());
+        refuse(&mut app, &tx);
         assert_eq!(app.editor.text(), "/settings");
         assert_eq!(app.editor.queued, Some(QueuedText::Literal));
         app.editor.history_next();
@@ -480,6 +526,13 @@ mod tests {
         assert_eq!(app.editing_queued(), Some(draft));
         assert!(!app.pending);
         assert!(rx.try_recv().is_err());
+
+        // Another terminal has since taken this message.
+        app.input_queue = None;
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.status, STALE);
+        assert_eq!(app.editing_queued(), Some(draft));
     }
 
     #[test]
@@ -508,5 +561,50 @@ mod tests {
                 if typed_ahead { "next" } else { "original" }
             );
         }
+    }
+
+    #[test]
+    fn borrowed_edit_behind_up_cannot_be_taken_again() {
+        use super::super::tests::{drawn_screen, key};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let (mut app, draft) = offered("!example");
+        let (tx, mut rx) = mpsc::channel(2);
+        app.set_keymap(crate::keymap::Keymap::test_bindings(&[(
+            crate::keymap::Action::AppMessageDequeue,
+            "f2",
+        )]));
+        let session = app.session.as_ref().unwrap().id;
+        let file = quip_runtime::prompt::Attachment::text("[note]".into(), "keep".into());
+        app.attachments.restore(session, vec![file.clone()]);
+        app.editor.insert(" changed [note]").unwrap();
+        app.editor.select(2, 2);
+        app.editor.record_history("!command");
+        app.editor.history_previous();
+        let screen = drawn_screen(&mut app, 120, 32);
+        assert!(screen.contains("Partial"));
+        assert!(!screen.contains("edit all queued messages"));
+        app.key(key(KeyCode::F(2), KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("already being edited"));
+        assert!(rx.try_recv().is_err());
+        app.editor.history_next();
+        assert!(!drawn_screen(&mut app, 120, 32).contains("edit all queued messages"));
+        assert_eq!(app.editing_queued(), Some(draft));
+
+        // Escape cancels a recalled shell command, then leaves the literal alone.
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "!command");
+        for _ in 0..2 {
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.editor.text(), "!example changed [note]");
+            assert_eq!(app.editor.cursor(), 2);
+            assert_eq!(app.editing_queued(), Some(draft));
+        }
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Submit {text, attachments, from_queue: Some(QueuedText::Borrowed(id)), ..})
+                if text == "!example changed [note]" && id == draft && attachments == vec![file])
+        );
     }
 }

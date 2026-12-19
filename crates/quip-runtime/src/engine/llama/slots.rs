@@ -184,6 +184,23 @@ impl Bindings {
         if !reservation.release_fixed(&self.retiring) {
             return false;
         }
+        self.redirect();
+        true
+    }
+
+    pub(super) fn retire_idle(&self) -> bool {
+        let current = self.current();
+        let Some(worker) = current.as_ref() else {
+            return false;
+        };
+        if self.wake.get().is_none() || self.closed() {
+            return false;
+        }
+        worker.ledger.retire_fixed(&self.retiring);
+        true
+    }
+
+    pub(super) fn redirect(&self) {
         // The ledger has closed. Wake the rest of the router's waiters
         // outside its lock, including callers still waiting for memory.
         if let Some((_, retiring)) = self.wake.get() {
@@ -191,7 +208,6 @@ impl Bindings {
         }
         self.close();
         self.notify();
-        true
     }
 
     pub(super) fn recoverable(&self) -> bool {

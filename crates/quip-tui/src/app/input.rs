@@ -370,7 +370,7 @@ impl App {
             AppInterrupt if self.probe.banner.is_some() && self.editor.is_empty() => {
                 self.probe.dismiss_banner()
             }
-            AppInterrupt if self.editor.text().trim_start().starts_with('!') => self.editor.clear(),
+            AppInterrupt if self.shell_draft() => self.editor.cancel_recall_or_clear(),
             AppInterrupt if self.pending || self.switching => self.pause(actions),
             AppInterrupt if self.show_ssh_tip() => self.ssh_tip = false,
             AppInterrupt if self.editor.text().trim().is_empty() => {

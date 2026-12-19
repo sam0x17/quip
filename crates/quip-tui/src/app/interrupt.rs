@@ -325,10 +325,10 @@ impl App {
             .branch
             .as_ref()
             .is_some_and(|shown| shown.id == restore.branch);
-        if !(shown && branch && paused) || self.restoring_inputs {
+        if !(shown && branch && paused) || self.restoring_inputs || self.has_borrowed_draft() {
             return;
         }
-        let draft = self.editor.text();
+        let (draft, _) = self.editor.unfinished_draft();
         let occupied = if draft.trim().is_empty() {
             0
         } else {
@@ -343,6 +343,47 @@ impl App {
         if self.send(actions, action) {
             self.pending = true;
             self.restoring_inputs = true;
+        }
+    }
+
+    /// An explicit take keeps whitespace in the draft. After a pause a
+    /// whitespace-only draft gives way to the queue, as in the size check.
+    pub(super) fn restore_queue_text(&mut self, items: &[QueuedInput], after_pause: bool) {
+        let queued = items
+            .iter()
+            .map(|input| input.text.complete().expect("verified queue reply"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let (draft, _) = self.editor.unfinished_draft();
+        let text = [queued.as_str(), draft]
+            .into_iter()
+            .filter(|part| {
+                if after_pause {
+                    !part.trim().is_empty()
+                } else {
+                    !part.is_empty()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let source = Some(QueuedText::restored(items, draft));
+        if self.editor.set_draft(&text, source).is_err() {
+            // The take already committed. The queue alone fits even if
+            // the draft changed since the request reserved its space.
+            let source = Some(QueuedText::restored(items, ""));
+            self.editor.record_recovered(&queued, source);
+            self.status = "Restored queued messages to input history.".into();
+            return;
+        }
+        self.input.menu.close();
+        if after_pause {
+            self.status.clear();
+        } else {
+            let count = items.len();
+            self.status = format!(
+                "Restored {count} queued message{} to editor",
+                if count == 1 { "" } else { "s" }
+            );
         }
     }
 
@@ -364,24 +405,7 @@ impl App {
         if items.is_empty() {
             return;
         }
-        let queued = items
-            .iter()
-            .map(|input| input.text.complete().expect("verified queue reply"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let text = [queued.as_str(), self.editor.text()]
-            .into_iter()
-            .filter(|part| !part.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let source = Some(QueuedText::restored(&items, self.editor.text()));
-        if self.editor.set_draft(&text, source).is_ok() {
-            self.input.menu.close();
-            self.status.clear();
-        } else {
-            self.editor.record_prompt(&text, source);
-            self.status = "Restored queued messages to input history.".into();
-        }
+        self.restore_queue_text(&items, true);
         // The take emptied the branch's queue, so its lines go at once.
         if let Some((queued, previews)) = &mut self.input_queue
             && *queued == branch

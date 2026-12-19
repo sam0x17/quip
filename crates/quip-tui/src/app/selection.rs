@@ -1330,12 +1330,7 @@ impl App {
         if !self.fullscreen || !self.view.editor_keys || self.search.is_some() {
             return false;
         }
-        let shown = &self.view.shown;
-        let transcript = self
-            .selection
-            .bounds()
-            .is_some_and(|(start, end)| start.row < shown.end && end.row >= shown.start)
-            && !self.selection.pressed;
+        let transcript = self.has_visible_transcript_selection();
         let composer = self.editor.selection().is_some();
         if !transcript && !composer {
             return false;
@@ -1495,6 +1490,14 @@ impl App {
             let style = Style::new().add_modifier(Modifier::REVERSED);
             buffer.set_stringn(x, y, &text, usize::from(width), style);
         }
+    }
+
+    pub(super) fn has_visible_transcript_selection(&self) -> bool {
+        let shown = &self.view.shown;
+        self.selection
+            .bounds()
+            .is_some_and(|(start, end)| start.row < shown.end && end.row >= shown.start)
+            && !self.selection.pressed
     }
 
     /// Clear the selection whenever the transcript is replaced rather than extended, as upstream does

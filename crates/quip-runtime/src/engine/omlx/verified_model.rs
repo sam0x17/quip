@@ -73,6 +73,10 @@ pub(super) fn ready_model_path_for(
             reviewed.check(&verified)?;
             Ok(verified)
         }
+        // Replacing reviewed code cannot make a directory with extra entries safe.
+        Err(OmlxError::Io(error)) if verified_model::is_unpinned_entry(&error) => {
+            Err(OmlxError::Io(error))
+        }
         Err(error) => Err(changed_reviewed_code(config, model, weights, reviewed).unwrap_or(error)),
     }
 }

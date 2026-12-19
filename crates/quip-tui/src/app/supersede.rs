@@ -28,6 +28,17 @@ impl App {
         attachments: Vec<Attachment>,
         from_queue: Option<QueuedText>,
     ) -> Result<Action, &'static str> {
+        // A restored queue can contain a different snapshot of the same
+        // path. Even one remaining label would select both versions.
+        if attachments.iter().enumerate().any(|(index, file)| {
+            attachments[..index].iter().any(|other| {
+                other.item.label == file.item.label && other.item.source != file.item.source
+            })
+        }) {
+            return Err(
+                "Two versions of one attachment share a label. Remove its labels and paste the file again.",
+            );
+        }
         let literal = from_queue == Some(QueuedText::Literal);
         if let Some(draft) = from_queue.and_then(QueuedText::id) {
             if !self.can_send_draft(branch.id, draft) {

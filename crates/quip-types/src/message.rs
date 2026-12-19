@@ -591,6 +591,11 @@ pub struct CheckpointNotes {
     /// checkpoint and never summarized.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// Native deferred reply notices covered by this checkpoint before the
+    /// model could see them. Separate from both generated text and the
+    /// ordinary mailbox recap, which has a different lifetime.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pending_replies: String,
     /// A kept agent mail node too large to keep whole, which is shown as
     /// excerpts. `agent_mail_read` returns its messages in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -43,6 +43,7 @@ struct Dispatch {
     refused: Arc<std::sync::atomic::AtomicBool>,
     residency: Admission,
     engine: Box<dyn Send>,
+    fixed: Arc<super::super::idle::FixedLease>,
 }
 
 struct Lease(Arc<Mutex<State>>);
@@ -77,7 +78,7 @@ impl Drop for Lease {
                     }
                 }
             }
-            drop((dispatch.residency, dispatch.engine));
+            drop((dispatch.residency, dispatch.engine, dispatch.fixed));
             worker.gate.slots.notify();
         });
     }
@@ -297,7 +298,7 @@ impl Route {
         }
         let lease_guard = gate.acquire()?;
         gate.check_dispatch().await?;
-        let engine: Box<dyn Send> = Box::new((lease_guard, gate.activity.hold_fixed()));
+        let fixed = gate.activity.hold_fixed();
         let worker = FixedSlots::bind(gate.clone())
             .await
             .map_err(|err| err.to_string())?;
@@ -308,6 +309,7 @@ impl Route {
             tokens: self.tokens,
             exclusive,
         };
+        let parked = fixed.park();
         let reservation = if let Some(assigned) = &self.assigned {
             let mut grant = assigned
                 .lock()
@@ -333,6 +335,7 @@ impl Route {
                 .await
                 .map_err(|err| err.to_string())?
         };
+        drop(parked);
         let mut state = self.state.lock().expect("fixed slot lease");
         if state.dispatch.is_some()
             || !state
@@ -346,7 +349,8 @@ impl Route {
             worker,
             reservation,
             residency,
-            engine,
+            engine: lease_guard,
+            fixed,
             pending: None,
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             checking: Default::default(),
@@ -427,9 +431,11 @@ impl PoolAdmission for Route {
             dispatch.checking = Arc::downgrade(&checking);
             checking
         };
+        let fixed = Arc::downgrade(&dispatch.fixed);
         dispatch.pending = Some(
             prepared
                 .with_worker_check(async move {
+                    let _parked = fixed.upgrade().map(|lease| lease.park());
                     let check = worker.check(slot).await;
                     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
                     if check.is_err() {

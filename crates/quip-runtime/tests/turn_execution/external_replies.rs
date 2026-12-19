@@ -867,3 +867,111 @@ async fn external_mail_that_joins_a_live_answer_run_waits_for_the_full_turn() {
     quiet(&listener).await;
     daemon.stop().await;
 }
+
+/// Reject a generation before it can respond, then summarize without copying
+/// any IDs, bodies or instructions. Only Quip can recover the missing details.
+async fn recover(call: &mut TcpStream, listener: &TcpListener) -> (TcpStream, Value) {
+    let error = r#"{"error":{"code":"context_length_exceeded","message":"Fixture context capacity exceeded"}}"#;
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+        error.len()
+    );
+    bounded(call.write_all(response.as_bytes())).await.unwrap();
+    bounded(call.shutdown()).await.unwrap();
+    let (mut summary, body) = request(listener).await;
+    assert!(offered(&body).is_empty());
+    say(&mut summary, "Earlier work was summarized.").await;
+    let next = request(listener).await;
+    assert!(contents(&next.1).contains("Earlier work was summarized."));
+    next
+}
+
+#[tokio::test]
+async fn recovery_preserves_deferred_reply_notices_until_the_first_full_response() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let config = configure(&fixture, &endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let root = fixture.session(&mut client).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let run = start_turn(&mut client, &root).await;
+    let (_call, _) = request(&listener).await;
+    pause_run(&mut client, &run).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Paused
+    );
+    user_mail(
+        &mut client,
+        (child.id, root.id),
+        MailKind::Question,
+        QUESTION,
+    )
+    .await;
+    let (mut call, _) = request(&listener).await;
+    let first = letter(root.id, EXTERNAL, true);
+    let second = letter(root.id, "Which build?", true);
+    let notice = letter(root.id, "For information only.", false);
+    let a = accepted(deliver(&mut client, &first).await);
+    let b = accepted(deliver(&mut client, &second).await);
+    accepted(deliver(&mut client, &notice).await);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(contents(&body).contains(EXTERNAL));
+    assert!(contents(&body).contains(&second.body));
+
+    // The restricted turn read both requests. Its checkpoint has already
+    // consumed their one-time mentions in the ordinary mailbox recap.
+    reply(&mut call, &tool("again", "ls", json!({}))).await;
+    let (mut call, _) = request(&listener).await;
+    let (mut call, body) = recover(&mut call, &listener).await;
+    assert!(contents(&body).contains(&a.mail_id.to_string()));
+    say(&mut call, "The value is 42.").await;
+    let paused = stopped_run(&mut client, root.id).await;
+    assert_owed(&mut client, root.id, &first).await;
+    assert_owed(&mut client, root.id, &second).await;
+    assert!(gent_calls(&fixture).is_empty());
+
+    // The full turn gets one reminder per request. Its first generation
+    // fails before taking any action. The retry still needs both reminders.
+    resume_run(&mut client, &paused).await;
+    let (mut call, body) = request(&listener).await;
+    assert_eq!(notes(&body, &first), 1);
+    assert_eq!(notes(&body, &second), 1);
+    let (mut call, body) = recover(&mut call, &listener).await;
+    let text = contents(&body);
+    assert_eq!(notes(&body, &first), 1);
+    assert_eq!(notes(&body, &second), 1);
+    assert_eq!(notes(&body, &notice), 0);
+    assert!(!text.contains(EXTERNAL));
+    assert!(!text.contains(&second.body));
+    for id in [a.mail_id, b.mail_id] {
+        assert!(text.contains(&format!("agent_mail_read {{\"mail\": [\"{id}\"]}}")));
+    }
+    let ids = json!({"mail": [a.mail_id, b.mail_id]});
+    reply(&mut call, &tool("recover", "agent_mail_read", ids)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(contents(&body).contains(EXTERNAL));
+    assert!(contents(&body).contains(&second.body));
+    for letter in [&first, &second] {
+        let args = json!({"message_id": letter.message_id, "body": "Confirmed."});
+        reply(&mut call, &tool("respond", REPLY_TOOL, args)).await;
+        (call, _) = request(&listener).await;
+    }
+    say(&mut call, "Replied.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // A later compaction may retire the notices. Never ask or reply again.
+    let later = start_turn(&mut client, &root).await;
+    let (mut call, _) = request(&listener).await;
+    let (mut call, body) = recover(&mut call, &listener).await;
+    assert!(!contents(&body).contains(OWED));
+    say(&mut call, "Done.").await;
+    finished_run(&mut client, later.id).await;
+    assert_eq!(note_nodes(&mut client, &root).await, 2);
+    assert_eq!(gent_calls(&fixture).len(), 2);
+    daemon.stop().await;
+}

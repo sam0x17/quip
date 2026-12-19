@@ -212,9 +212,11 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
             first_kept,
             source_revision,
             system_checkpoint: SystemPatch::default(),
-            // Imported records cannot vouch for the local user's words.
+            // Imported records cannot vouch for the local user's words
+            // or establish pending replies in a different chat.
             controller_notes: controller_notes.map(|mut notes| {
                 notes.user_turns.clear();
+                notes.pending_replies.clear();
                 notes
             }),
         },
@@ -222,18 +224,18 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
     }
 }
 
-/// The import-boundary kind is reserved for the notices Quip writes. A copied
-/// chat keeps a notice whose text is exactly one Quip writes, so its keep
-/// rule still applies; any other message of that kind is renamed.
+/// A copied chat keeps genuine import boundaries, but no reply obligation
+/// from the original chat. Other reserved notices are treated as data.
 pub fn with_reserved_kinds(payload: NodePayload) -> NodePayload {
     match payload {
         NodePayload::CustomMessage {
             kind,
             content,
             display,
-        } if kind == IMPORT_BOUNDARY_KIND => {
-            let genuine = matches!(content.as_slice(),
-                [ContentBlock::Text { text, .. }] if is_import_boundary_notice(text));
+        } if kind == IMPORT_BOUNDARY_KIND || kind == EXTERNAL_REPLY_KIND => {
+            let genuine = kind == IMPORT_BOUNDARY_KIND
+                && matches!(content.as_slice(),
+                    [ContentBlock::Text { text, .. }] if is_import_boundary_notice(text));
             NodePayload::CustomMessage {
                 kind: if genuine {
                     kind

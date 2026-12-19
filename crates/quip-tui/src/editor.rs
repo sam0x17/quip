@@ -718,13 +718,30 @@ impl Editor {
         self.record_prompt(text, None);
     }
 
+    /// A refusal or queue reply can arrive while Up hides the next draft.
+    /// Keep the recalled entry last so Down still returns to that edit and
+    /// Up reaches the recovered prompt with its own dispatch rules.
+    pub(crate) fn record_recovered(&mut self, text: &str, queued: Option<QueuedText>) {
+        let draft = self.draft.take();
+        self.record_prompt(text, queued);
+        if let Some(draft) = draft {
+            self.push_history(self.text.clone(), self.queued);
+            self.history_index = self.history.len().checked_sub(1);
+            self.draft = Some(draft);
+        }
+    }
+
     pub(crate) fn record_prompt(&mut self, text: &str, queued: Option<QueuedText>) {
-        let Ok(mut text) = normalize(text, MAX_INPUT_BYTES) else {
+        let Ok(text) = normalize(text, MAX_INPUT_BYTES) else {
             return;
         };
         if text.trim().is_empty() {
             return;
         }
+        self.push_history(text, queued);
+    }
+
+    fn push_history(&mut self, mut text: String, queued: Option<QueuedText>) {
         // A command and a literal message may have the same spelling. Keep
         // both so recalling one never gives it the other's dispatch rules.
         let same = |entry: &HistoryEntry| entry.text == text && entry.queued == queued;
@@ -753,6 +770,15 @@ impl Editor {
         self.draft.as_ref()
     }
 
+    /// An unfinished edit behind Up takes precedence when switching chats
+    /// or restoring the queue. With no edit, keep the recalled prompt.
+    pub(crate) fn unfinished_draft(&self) -> (&str, Option<QueuedText>) {
+        match self.history_draft() {
+            Some((draft, _, source)) if !draft.is_empty() => (draft, *source),
+            _ => (self.text(), self.queued),
+        }
+    }
+
     pub fn history_previous(&mut self) {
         self.anchor = None;
         if self.history.is_empty() || self.history_index == Some(0) {
@@ -775,18 +801,32 @@ impl Editor {
         self.preferred_column = None;
     }
 
+    /// Cancelling a recalled command returns to the draft behind it.
+    pub(crate) fn cancel_recall_or_clear(&mut self) {
+        if self.history_index.is_some() {
+            self.show_later_entry(self.history.len());
+        } else {
+            self.clear();
+        }
+    }
+
     pub fn history_next(&mut self) {
+        if let Some(index) = self.history_index {
+            self.show_later_entry(index + 1);
+        } else {
+            self.anchor = None;
+        }
+    }
+
+    fn show_later_entry(&mut self, index: usize) {
         self.anchor = None;
-        let Some(index) = self.history_index else {
-            return;
-        };
         self.reset_undo();
         self.layout.get_mut().clear();
         self.pin.set(None);
-        if index + 1 < self.history.len() {
-            self.history_index = Some(index + 1);
-            self.text.clone_from(&self.history[index + 1].text);
-            self.queued = self.history[index + 1].queued;
+        if index < self.history.len() {
+            self.history_index = Some(index);
+            self.text.clone_from(&self.history[index].text);
+            self.queued = self.history[index].queued;
             self.cursor = self.text.len();
         } else {
             let (text, cursor, queued) = self.draft.take().unwrap_or_default();

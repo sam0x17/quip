@@ -320,17 +320,17 @@ async fn a_confirmed_empty_prefix_changes_the_next_slot_choice() {
     assert!(routes.is_idle());
 }
 
-#[tokio::test]
-async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
+const LARGE: u32 = 262_144;
+const SMALL: u32 = 131_072;
+const TOTAL: u32 = 2 * LARGE + 4096;
+
+async fn shared() -> Harness {
     use crate::capacity::plan::LinuxLayout;
     use crate::engine::llama::{
         staging::{Inventory, Section},
         tests::{fixture, two_gpus, unreadable_gpu},
     };
 
-    const LARGE: u32 = 262_144;
-    const SMALL: u32 = 131_072;
-    const TOTAL: u32 = 2 * LARGE + 4096;
     let root = private_temp();
     let mut model = fixture(root.path());
     model.context_tokens = LARGE;
@@ -373,6 +373,14 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
         .unwrap()
         .unwrap();
 
+    harness
+}
+
+#[tokio::test]
+async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
+    use crate::capacity::plan::LinuxLayout;
+    let layout = LinuxLayout::shared(4, KvCache::F16, TOTAL).unwrap();
+    let harness = shared().await;
     let gate = Arc::new(harness.gate);
     let routes = controller(&gate, &harness.fake);
     let worker = FixedSlots::bind(gate.clone()).await.unwrap();
@@ -446,4 +454,173 @@ async fn shared_slots_reserve_each_chat_window_and_queue_the_surplus() {
     });
     assert!(worker.active().await.is_err());
     assert_eq!(harness.fake.load_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_slot_waiting_on_foreign_compute_yields_only_after_the_last_sibling_goes_idle() {
+    for harness in [loaded().await, shared().await] {
+        yield_idle(harness).await;
+    }
+}
+
+async fn yield_idle(harness: Harness) {
+    let session = SessionId::new();
+    let window = (harness.gate.loader.context_tokens == LARGE).then_some(u64::from(SMALL));
+    let _release = idle_release(&harness);
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+    let a = route(&routes).await;
+    let first = admit(&a).await;
+    let b = route(&routes).await;
+    let sibling = admit(&b).await;
+    let c = routes
+        .route_model(session, None, false, MODEL, window)
+        .await
+        .unwrap();
+    pool(&c).prepare(session, false);
+    let waiting = c.gate.as_ref().unwrap();
+    let lease = waiting.acquire().unwrap();
+    let mut grant = waiting.check_dispatch();
+    tokio::select! {
+        result = &mut grant => panic!("expected a slot wait, got {result:?}"),
+        () = eventually("third request in queue", || worker.ledger().activity().queued == 1) => {}
+    }
+    harness.fake.with(|s| s.more_gpus[0].foreign = python(600));
+    drop(first);
+    tokio::select! {
+        result = &mut grant => panic!("expected a GPU wait, got {result:?}"),
+        () = harness.clock.slept(1) => {}
+    }
+    sleep(Duration::from_millis(450)).await;
+    assert!(worker.ledger().admission_status().0);
+    assert_eq!(harness.fake.unload_requests(), 0);
+
+    drop(sibling);
+    let started = tokio::time::Instant::now();
+    timeout(Duration::from_secs(4), &mut grant)
+        .await
+        .expect("an idle split stayed pinned behind an unsent GPU wait")
+        .unwrap_err();
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(!worker.ledger().admission_status().0);
+    let ticket = waiting.reassign_before_send().expect("unsent ticket");
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
+    drop(grant);
+    drop((lease, a, b, c));
+    assert!(worker.ledger().activity().drained());
+    harness.fake.wait_for("unloaded").await;
+    assert_eq!(harness.fake.unload_requests(), 1);
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+    let replacement = if window.is_some() {
+        shared().await
+    } else {
+        loaded().await
+    };
+    let gate = Arc::new(replacement.gate);
+    let (inference, capacity) = generation(&gate, &replacement.fake);
+    routes.relaunch(inference, capacity);
+    let retry = routes
+        .route_model(session, None, false, MODEL, window)
+        .await
+        .unwrap();
+    drop(ticket);
+    pool(&retry).prepare(session, false);
+    let _lease = admit(&retry).await;
+    pool(&retry).begin(128, 64).unwrap();
+    retry.provider.complete(chat(C)).await.unwrap();
+    pool(&retry).end(None);
+    assert_eq!(
+        replacement.fake.with(|s| s.chat_markers.clone()),
+        ["222222222"]
+    );
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
+}
+
+#[tokio::test]
+async fn a_slot_waiting_at_the_provider_yields_without_sending_or_downgrading_the_pool() {
+    let harness = loaded().await;
+    let _release = idle_release(&harness);
+    let gate = Arc::new(harness.gate);
+    let routes = controller(&gate, &harness.fake);
+    let failed = Arc::new(AtomicBool::new(false));
+    FixedPool::new(&gate)
+        .unwrap()
+        .recover_on_failure(failed.clone());
+    let a = route(&routes).await;
+    let lease = admit(&a).await;
+    let admission = a.gate.as_ref().unwrap();
+    pool(&a).begin(128, 64).unwrap();
+    harness.fake.with(|state| state.gpu.foreign = python(600));
+    assert!(admission.reassign_refused().is_none());
+    timeout(Duration::from_secs(4), a.provider.complete(chat(A)))
+        .await
+        .expect("a waiting provider must yield the idle router")
+        .unwrap_err();
+    assert!(admission.reassign_refused().is_some());
+    assert!(admission.reassign_refused().is_none());
+    assert!(!failed.load(std::sync::atomic::Ordering::Acquire));
+    assert!(harness.fake.with(|s| s.chats.is_empty()));
+    drop((lease, a));
+    assert_eq!(routes.swap_check(), SwapCheck::Due);
+}
+
+#[tokio::test]
+async fn changed_pressure_cancels_the_idle_redirect_before_the_next_provider_poll() {
+    for fault in 0..4 {
+        let harness = loaded().await;
+        let _release = idle_release(&harness);
+        let gate = Arc::new(harness.gate);
+        let routes = controller(&gate, &harness.fake);
+        let worker = FixedSlots::bind(gate.clone()).await.unwrap();
+        let a = route(&routes).await;
+        let _lease = admit(&a).await;
+        pool(&a).begin(128, 64).unwrap();
+        harness.fake.with(|s| s.gpu.foreign = python(600));
+        let mut send = Box::pin(a.provider.complete(chat(A)));
+        tokio::select! {
+            result = &mut send => panic!("expected a compute wait, got {result:?}"),
+            () = harness.clock.slept(1) => {}
+        }
+        let ram = harness.fake.with(|s| {
+            let ram = s.gpu.available_ram_kib;
+            s.gpu.foreign.clear();
+            let other = &mut s.more_gpus[0];
+            match fault {
+                0 => other.unlisted = true,
+                1 => s.gpu.available_ram_kib = 1,
+                2 => s.gpu.unreadable = true,
+                _ => other.worker_mib = Some(other.idle_free_mib - 1_087),
+            }
+            ram
+        });
+        harness.clock.advance(timing().gpu_poll);
+        tokio::select! {
+            result = &mut send => panic!("expected a new wait, got {result:?}"),
+            () = harness.clock.slept(2) => {}
+        }
+        // None of these readings verifies another compute job. Preserve
+        // the existing wait, including its grace and confirmation counts.
+        assert!(
+            timeout(Duration::from_millis(450), &mut send)
+                .await
+                .is_err()
+        );
+        assert!(worker.ledger().admission_status().0);
+        assert_eq!(harness.fake.unload_requests(), 0);
+        assert!(harness.fake.with(|s| s.chats.is_empty()));
+        harness.fake.with(|s| {
+            s.gpu.available_ram_kib = ram;
+            s.gpu.unreadable = false;
+            s.more_gpus[0].unlisted = false;
+            s.more_gpus[0].worker_mib = Some(WORKER_MIB);
+        });
+        harness.clock.advance(timing().gpu_poll);
+        timeout(Duration::from_secs(5), send)
+            .await
+            .unwrap()
+            .unwrap();
+        pool(&a).end(None);
+        assert_eq!(harness.fake.with(|s| s.chat_markers.clone()), ["123456789"]);
+    }
 }

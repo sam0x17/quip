@@ -228,8 +228,8 @@ struct Dispatch {
 /// at the 5-second poll.
 const UNREADABLE_READINGS: u32 = 12;
 
-/// A fixed grant prevents idle unload. Allow two polls for a sibling's
-/// temporary allocation, then release the unsent grant. Waiting longer
+/// Do not yield on low reserve. Allow two polls for a sibling's temporary
+/// allocation, then release the unsent grant. Waiting longer
 /// cannot fix a worker whose own retained allocation is too large.
 const LOW_RESERVE_READINGS: u8 = 3;
 
@@ -242,6 +242,8 @@ enum Target<'a> {
 enum Admit {
     /// Go ahead; with GPU offload, the reading that admitted the dispatch.
     Go(Option<GpuState>),
+    /// A resident worker is waiting solely on another compute job.
+    ForeignCompute(String),
     Wait(String),
 }
 
@@ -586,6 +588,7 @@ impl Loader {
         let _waiting = Waiting(&self.fixed_wait);
         let mut dispatch = Dispatch::default();
         let mut short = 0;
+        let mut foreign = false;
         loop {
             if activity.retiring() {
                 return Err(LlamaError::Busy);
@@ -593,21 +596,23 @@ impl Loader {
             #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
             self.check_approval().map_err(LlamaError::Admission)?;
             let sampled = self.clock.now();
-            let message = match self
+            let result = self
                 .admit(
                     None,
                     Target::Resident(activity, Some(worker)),
                     None,
                     &mut dispatch,
                 )
-                .await
-            {
+                .await;
+            let was_foreign = foreign;
+            foreign = matches!(result, Ok(Admit::ForeignCompute(_)));
+            let message = match result {
                 Err(error @ LoadError::ResidentLimit(_)) => {
                     activity.retire();
                     return Err(LlamaError::Admission(error.to_string()));
                 }
                 _ if activity.retiring() => return Err(LlamaError::Busy),
-                Ok(Admit::Wait(reason)) => {
+                Ok(Admit::Wait(reason) | Admit::ForeignCompute(reason)) => {
                     short = 0;
                     reason
                 }
@@ -633,6 +638,9 @@ impl Loader {
             };
             dispatch.waited = true;
             self.fixed_wait.replace(Some(message));
+            // Only the sleep between consecutive foreign-compute readings
+            // can yield. Clear eligibility before each fresh reading.
+            let _wait = foreign.then(|| activity.wait_for_slot_gpu(was_foreign));
             self.clock.sleep(self.timing.gpu_poll).await;
         }
     }
@@ -963,7 +971,9 @@ impl Loader {
                         u64::from(self.context_tokens) == quip_types::FULL_CONTEXT_TOKENS;
                     let target = Target::Resident(activity, state.worker);
                     return Ok(match self.admit(None, target, None, dispatch).await? {
-                        Admit::Wait(message) => Pass::Wait(message),
+                        Admit::Wait(message) | Admit::ForeignCompute(message) => {
+                            Pass::Wait(message)
+                        }
                         Admit::Go(gpu) => {
                             if let Some(pool) = fixed_pool {
                                 pool.check_reserve(gpu.as_ref(), state.worker)?;
@@ -1022,7 +1032,9 @@ impl Loader {
                         .admit(self.need(), Target::Load, state.failure.as_ref(), dispatch)
                         .await?
                     {
-                        Admit::Wait(message) => return Ok(Pass::Wait(message)),
+                        Admit::Wait(message) | Admit::ForeignCompute(message) => {
+                            return Ok(Pass::Wait(message));
+                        }
                         Admit::Go(gpu) => admitted = gpu,
                     }
                     if let Some((floor, linux)) = &self.host_floor {
@@ -1295,6 +1307,9 @@ impl Loader {
             }
             Admission::Refuse(refusal) => Err(LoadError::Host(refusal.into_message())),
             Admission::Block(message) => Err(LoadError::Host(message)),
+            Admission::Wait(message) if !loading && need.is_none() => {
+                Ok(Admit::ForeignCompute(message))
+            }
             Admission::Wait(message) => Ok(Admit::Wait(message)),
             Admission::Admit => {
                 if let Some(message) = limit_wait {

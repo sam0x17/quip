@@ -877,7 +877,7 @@ fn apply(
             " All files were kept because the model directory is shared.".into()
         } else {
             format!(
-                " Files in {} were not created by Quip and were kept.",
+                " Quip kept the files in {} because it could not verify ownership.",
                 LegacySource::from_environment(None, None)
                     .map(|source| source.shown_path(location))
                     .unwrap_or_else(|_| location.display().to_string())

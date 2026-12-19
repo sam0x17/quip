@@ -20,6 +20,7 @@ fn projection(messages: Vec<Message>) -> NativeProjection {
         tool_groups: Vec::new(),
         issues: Vec::new(),
         unread_mail: None,
+        reply_notices: Default::default(),
         excerpted_mail: None,
         import_notices: Vec::new(),
         import_ends: Vec::new(),

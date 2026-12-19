@@ -39,6 +39,9 @@ pub struct NativeProjection {
     /// compaction that must make room keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_mail: Option<UnreadMail>,
+    /// Hidden reply reminders and checkpoint copies, rebuilt from the journal.
+    #[serde(skip)]
+    pub reply_notices: ReplyNotices,
     /// The mail node the checkpoint shows as excerpts, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpted_mail: Option<NodeId>,
@@ -59,6 +62,15 @@ pub struct NativeProjection {
     /// Requests that mark data wrap them. Runtime only.
     #[serde(skip)]
     pub mail_bodies: BTreeMap<usize, Vec<MailBody>>,
+}
+
+/// The last text block of each of these messages is a Quip reminder.
+/// A real model response ends its lifetime, but the summarizer must
+/// still omit the old instruction when it later covers that message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplyNotices {
+    pub(crate) positions: Vec<usize>,
+    answered: usize,
 }
 
 /// A body in an agent mail message's text that is data.
@@ -93,6 +105,25 @@ impl NativeProjection {
         self.issues.is_empty()
             || (matches!(self.issues.as_slice(), [issue] if issue.kind == IssueKind::IncompleteToolGroup)
                 && self.tool_groups.last().is_some_and(|group| !group.complete))
+    }
+
+    /// Only the notices in the summarized prefix need a checkpoint copy.
+    pub(crate) fn pending_reply_text(&self, end: usize) -> String {
+        let notices = &self.reply_notices;
+        let mut text = String::new();
+        for &index in &notices.positions[notices.answered..] {
+            if index >= end {
+                break;
+            }
+            let message = &self.messages[index];
+            if let Some(ContentBlock::Text { text: note, .. }) = message.content.last() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(note.trim());
+            }
+        }
+        text
     }
 
     pub fn message_source_ids(&self) -> impl Iterator<Item = NodeId> + '_ {
@@ -187,6 +218,9 @@ impl ProjectionBuilder {
                 ..
             } = &self.nodes[0].payload
         {
+            if !notes.pending_replies.is_empty() {
+                result.reply_notices.positions.push(0);
+            }
             result.excerpted_mail = notes.excerpted_mail;
             result.checkpoint_user_turns.clone_from(&notes.user_turns);
         }
@@ -276,6 +310,9 @@ impl ProjectionBuilder {
                         controller_notes
                             .as_ref()
                             .map_or("", |notes| notes.text.as_str()),
+                        controller_notes
+                            .as_ref()
+                            .map_or("", |notes| notes.pending_replies.as_str()),
                     ))
                 }
                 NodePayload::Compaction { .. } => None,
@@ -362,6 +399,18 @@ impl ProjectionBuilder {
                 if message.role == Role::Assistant {
                     unread = None;
                     result.unread_mail = None;
+                    result.reply_notices.answered = result.reply_notices.positions.len();
+                } else if !importing
+                    && edited_by.is_none()
+                    && let NodePayload::CustomMessage {
+                        kind,
+                        display: false,
+                        ..
+                    } = &node.payload
+                    && kind == crate::executor::EXTERNAL_REPLY
+                    && matches!(message.content.as_slice(), [ContentBlock::Text { .. }])
+                {
+                    result.reply_notices.positions.push(result.messages.len());
                 }
                 if let NodePayload::CustomMessage { kind, .. } = &node.payload
                     && kind == IMPORT_BOUNDARY_KIND

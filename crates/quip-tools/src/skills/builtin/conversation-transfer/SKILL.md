@@ -1,6 +1,6 @@
 ---
 name: conversation-transfer
-description: Import Claude Code or Codex conversations into Quip, and export a Quip chat so that `claude --resume` or `codex resume` can continue it. Use when the user asks to bring in, continue, hand off, move or copy a conversation between Quip, Claude Code and Codex. Also import Antigravity CLI history or prepare a private Markdown file to attach in Antigravity.
+description: Move or copy chats between Quip, Claude Code and Codex. Import Antigravity CLI history or export a private Markdown handoff for Antigravity.
 license: MIT
 compatibility: Needs the quip CLI and a running Quip daemon.
 metadata:

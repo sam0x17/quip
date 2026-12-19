@@ -8,6 +8,16 @@ impl App {
             .find(|shell| shell.status == UserShellStatus::Running)
     }
 
+    pub(super) fn shell_draft(&self) -> bool {
+        let input = self.editor.text().trim_start();
+        input.starts_with('!')
+            && self.editor.queued.is_none()
+            && !self
+                .session
+                .as_ref()
+                .is_some_and(|session| self.attachments.starts_with_attachment(session.id, input))
+    }
+
     pub(super) fn submit_shell(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         let text = self.editor.text().trim();
         let Some(after_bang) = text.strip_prefix('!') else {

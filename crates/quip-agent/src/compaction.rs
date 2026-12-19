@@ -5,7 +5,7 @@
 //! preparation future cancels its in-flight summary future and creates no result.
 
 use crate::context::{
-    ContextEstimator, NativeProjection, SystemState, compaction_message,
+    ContextEstimator, NativeProjection, SystemState, checkpoint_message, compaction_message,
     notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
     user_shell_message,
 };
@@ -1145,6 +1145,8 @@ pub struct CompactionPlan<'a> {
     messages: &'a [Message],
     start: usize,
     previous_summary: &'a str,
+    reply_notices: &'a [usize],
+    pending_replies: String,
     user_turns: Vec<String>,
     import_notices: Vec<String>,
     import_end: bool,
@@ -1204,6 +1206,8 @@ pub struct PreparedCheckpoint {
     /// What the controller restates after the summary; empty for nothing.
     /// The plan that produced the checkpoint must have budgeted for it.
     pub controller_notes: String,
+    /// Reply notices the checkpoint covers before the first model response.
+    pub pending_replies: String,
     /// Original user text in source order, outside the generated summary.
     pub user_turns: Vec<String>,
     pub excerpted_mail: Option<NodeId>,
@@ -1229,6 +1233,7 @@ impl PreparedCheckpoint {
     pub fn into_payload(self) -> NodePayload {
         let notes = CheckpointNotes {
             text: self.controller_notes,
+            pending_replies: self.pending_replies,
             user_turns: self.user_turns,
             excerpted_mail: self.excerpted_mail,
         };
@@ -1337,6 +1342,18 @@ pub fn plan_compaction<'a>(
             "tool groups omit messages",
         ));
     }
+    let positions = &projection.reply_notices.positions;
+    if positions.iter().any(|&index| {
+        boundaries.binary_search(&index).is_err()
+            || !projection.messages.get(index).is_some_and(|message| {
+                message.role == Role::User
+                    && matches!(message.content.last(), Some(ContentBlock::Text { .. }))
+            })
+    }) {
+        return Err(CompactionError::InvalidProjection(
+            "invalid deferred reply notice",
+        ));
+    }
     let estimated = estimator.request_tokens(projection, &costs);
     if reason == CompactionReason::Threshold && estimated.tokens <= policy.trigger_tokens() {
         return Ok(None);
@@ -1360,12 +1377,22 @@ pub fn plan_compaction<'a>(
         ))
         .tokens
     };
+    // Price the largest possible reminder block before selecting the
+    // tail. Even the newest image must leave room for a minimal summary.
+    // Only reminders outside the chosen tail are written to the checkpoint.
+    let replies = projection.pending_reply_text(count);
+    let wrapper = checkpoint_message("", &[], "", &replies);
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
-        .and_then(|value| value.checked_sub(estimator.message_tokens(&compaction_message(""))))
+        .and_then(|value| value.checked_sub(estimator.message_tokens(&wrapper)))
         .and_then(|value| value.checked_sub(notice_tokens))
-        .ok_or(CompactionError::FixedContextTooLarge)?;
+        .unwrap_or(0);
+    if !replies.is_empty() && available < policy.summary_initial_output_tokens {
+        return Err(CompactionError::CeilingTooSmall(
+            "Pending replies and a summary need a larger context window.".into(),
+        ));
+    }
     let summary_room = policy
         .context_window
         .checked_sub(summary_fixed_tokens())
@@ -1447,10 +1474,14 @@ pub fn plan_compaction<'a>(
     // starts the projection is summarized as before, since a checkpoint needs
     // something to summarize.
     let mut excerpted_mail = None;
-    if matches!(
-        reason,
-        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
-    ) && let Some(unread) = &projection.unread_mail
+    // Mail may arrive after the reply notices but before any response.
+    // Give that unread batch the same excerpt option on every route.
+    if (!replies.is_empty()
+        || matches!(
+            reason,
+            CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+        ))
+        && let Some(unread) = &projection.unread_mail
         && (unread.start > start || (carry_prior && unread.start == start))
         && unread.start < keep
         && unread.start + 2 <= count
@@ -1522,6 +1553,8 @@ pub fn plan_compaction<'a>(
         messages: &projection.messages[..keep],
         start,
         previous_summary,
+        reply_notices: positions,
+        pending_replies: projection.pending_reply_text(keep),
         // Never displace the complete recent tail, controller notes or
         // the summary to keep extra historical messages.
         user_turns: history::select(
@@ -1688,6 +1721,9 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         None => TranscriptCursor::new(messages),
     }
     .with_replay_thinking(plan.policy.replay_thinking);
+    if !plan.reply_notices.is_empty() {
+        cursor.fragments.reply_notices = Some((plan.reply_notices, start));
+    }
     if plan.mark_data {
         cursor = cursor.with_data_provenance(plan.provenance[start..].to_vec());
     }
@@ -1700,13 +1736,15 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         plan.import_end,
     );
     let mut user_turns = plan.user_turns;
-    let mut checkpoint_tokens = plan
-        .estimator
-        .message_tokens(&crate::context::checkpoint_message(
+    let tokens = |turns: &[String]| {
+        plan.estimator.message_tokens(&checkpoint_message(
             &summary,
-            &user_turns,
+            turns,
             "",
-        ));
+            &plan.pending_replies,
+        ))
+    };
+    let mut checkpoint_tokens = tokens(&user_turns);
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()
@@ -1717,7 +1755,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         // Even an unusual provider estimator cannot make optional history
         // block a checkpoint that fits without it.
         user_turns.clear();
-        checkpoint_tokens = plan.estimator.message_tokens(&compaction_message(&summary));
+        checkpoint_tokens = tokens(&[]);
     }
     if checkpoint_tokens > checkpoint_limit {
         return Err(CompactionError::SummaryTooLarge {
@@ -1730,6 +1768,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         first_kept: plan.first_kept,
         summary,
         controller_notes: String::new(),
+        pending_replies: plan.pending_replies,
         user_turns,
         excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
@@ -2503,6 +2542,8 @@ struct Fragments<'a> {
     stack: Vec<FragmentAction<'a>>,
     replay_thinking: bool,
     marking: Option<Arc<DataMarking>>,
+    /// Only during compaction. Indices are relative to the full projection.
+    reply_notices: Option<(&'a [usize], usize)>,
     /// Inside a data wrapper, whose text has serializer headers escaped.
     inside: bool,
 }
@@ -2513,6 +2554,7 @@ impl<'a> Fragments<'a> {
             stack: vec![FragmentAction::Messages(messages, 0)],
             replay_thinking: true,
             marking: None,
+            reply_notices: None,
             inside: false,
         }
     }
@@ -2521,6 +2563,7 @@ impl<'a> Fragments<'a> {
             stack: vec![FragmentAction::Json(value)],
             replay_thinking: true,
             marking: None,
+            reply_notices: None,
             inside: false,
         }
     }
@@ -2578,9 +2621,14 @@ impl<'a> Iterator for Fragments<'a> {
                         // Quip's appended permissions note follows the footer.
                         let note = wrapper.is_some()
                             && marking.is_some_and(|marking| marking.appended_note(index, message));
-                        let (data, note) = message
-                            .content
-                            .split_at(message.content.len() - usize::from(note));
+                        // Controller reminders never enter the generated summary,
+                        // including when streaming an old checkpoint in chunks.
+                        let reply = self.reply_notices.is_some_and(|(positions, start)| {
+                            positions.binary_search(&(start + index)).is_ok()
+                        });
+                        let visible = message.content.len() - usize::from(reply);
+                        let blocks = &message.content[..visible];
+                        let (data, note) = blocks.split_at(blocks.len() - usize::from(note));
                         let (open, close) = match wrapper {
                             Some((header, footer)) => (A::Open(header, footer), A::Close),
                             None => (text(""), text("")),

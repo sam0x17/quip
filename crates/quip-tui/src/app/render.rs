@@ -1452,7 +1452,7 @@ impl App {
     }
 
     fn border_style(&self) -> Style {
-        if self.editor.text().trim_start().starts_with('!') {
+        if self.shell_draft() {
             return role("bashMode");
         }
         editor_border(

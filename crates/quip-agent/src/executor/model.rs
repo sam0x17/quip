@@ -215,7 +215,7 @@ impl Executor {
             reason,
         )
         .map_err(|error| match error {
-            CompactionError::NewestMessageTooLarge { .. } => {
+            CompactionError::NewestMessageTooLarge { .. } | CompactionError::CeilingTooSmall(_) => {
                 ExecutorError::Context(error.to_string())
             }
             error => ExecutorError::Invariant(error.to_string()),

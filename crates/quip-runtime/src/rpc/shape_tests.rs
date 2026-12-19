@@ -531,6 +531,7 @@ fn shell_system_and_context_records_have_their_entry_shapes() {
             },
             controller_notes: Some(CheckpointNotes {
                 user_turns: Vec::new(),
+                pending_replies: String::new(),
                 text: "Owed: an answer".into(),
                 excerpted_mail: None,
             }),

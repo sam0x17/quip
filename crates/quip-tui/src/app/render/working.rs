@@ -26,6 +26,26 @@ impl App {
         self.turn_label("Working", Some(&elapsed), width)
     }
 
+    /// The first interrupt dismisses a focused panel, menu or selection.
+    pub(super) fn turn_interrupt_hint(&self) -> &str {
+        if self.dialog_open()
+            || self.search.is_some()
+            || self.restoring_inputs
+            || self.attachments.reading
+            || self.agent_panel.focus.is_some()
+            || self.focus.is_some()
+            || self.input.menu.active()
+            || (self.fullscreen
+                && (self.editor.selection().is_some() || self.has_visible_transcript_selection()))
+        {
+            return "";
+        }
+        match self.keymap.text(AppInterrupt) {
+            "escape" => "esc",
+            other => other,
+        }
+    }
+
     pub(in crate::app) fn turn_label(
         &self,
         label: &str,
@@ -42,10 +62,7 @@ impl App {
         if self.dialog_open() || self.search.is_some() || self.restoring_inputs {
             return status("");
         }
-        let interrupt = match self.keymap.text(AppInterrupt) {
-            "escape" => "esc",
-            other => other,
-        };
+        let interrupt = self.turn_interrupt_hint();
         let mut controls = String::new();
         if !interrupt.is_empty() {
             controls = format!("{interrupt} to interrupt");
@@ -303,5 +320,17 @@ mod tests {
         );
         app.set_keymap(crate::keymap::Keymap::test_bindings(&[(AppExit, "")]));
         assert!(!app.working_label(100).contains("to close"));
+    }
+
+    #[test]
+    fn restored_bang_uses_the_prompt_border() {
+        let mut app = attached();
+        let ordinary = app.border_style();
+        app.editor
+            .set_draft("  !example", Some(crate::editor::QueuedText::Literal))
+            .unwrap();
+        assert_eq!(app.border_style(), ordinary);
+        app.editor.set_text("  !example").unwrap();
+        assert_eq!(app.border_style(), role("bashMode"));
     }
 }

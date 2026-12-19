@@ -8665,7 +8665,11 @@ in the mail that staged it. The note is written once, under an ID that
 SHA-256 derives from the chat and the mail, so a daemon killed before that
 turn or during it still asks exactly once, and the message is `read` from
 then on. A new turn that replaces the asking turn after the user paused it
-reads the same note in its history and gets no second one.
+reads the same note in its history and gets no second one. If compaction
+covers a note before the model responds, each new checkpoint carries
+its instructions verbatim until the first response. The summarizer
+never needs to reconstruct them. The original message body stays in
+the mailbox and can be retrieved by ID.
 No turn starts just to ask, and the turn that asks keeps the chat's tools,
 its [saved tool selection](#saved-tool-selections) and its permissions: a
 chat that had the delivering service's tools can reply with them, and a chat

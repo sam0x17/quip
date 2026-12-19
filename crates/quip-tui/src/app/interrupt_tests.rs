@@ -606,6 +606,47 @@ fn requeue_only_expands_a_single_previously_expanded_template() {
     }
 }
 
+#[test]
+fn restoring_different_versions_of_one_path_never_sends_both_from_a_single_label() {
+    let path = "/draft/readme.txt";
+    let old = Attachment::text(path.into(), "old".into());
+    let new = Attachment::text(path.into(), "new".into());
+    for automatic in [false, true] {
+        let mut app = attached();
+        let session = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(2);
+        app.attachments.restore(session, vec![new.clone()]);
+        app.editor.set_text("current /draft/readme.txt").unwrap();
+        let mut item = queued(QueuedInputKind::FollowUp, "old /draft/readme.txt");
+        item.attachments.push(old.item.clone());
+        if automatic {
+            restored(&mut app, vec![item], &tx);
+        } else {
+            app.update(Update::RestoredInputs(vec![item]));
+        }
+        app.editor.set_text("current /draft/readme.txt").unwrap();
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(rx.try_recv().is_err());
+        assert!(app.status.contains("Two versions"));
+        assert_eq!(app.editor.text(), "current /draft/readme.txt");
+        assert_eq!(app.attachments.selected(session, path).len(), 2);
+
+        // Replacing the ambiguous label with a fresh drop recovers
+        // without leaving the earlier stored snapshot selected.
+        app.editor.set_text("current ").unwrap();
+        assert!(app.finish_paste(
+            session,
+            super::super::attachments::Pasted::Files(path.into(), vec![new.clone()]),
+        ));
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit { attachments, .. }) if attachments == vec![new.clone()]
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 fn idle_timer(app: &mut App) -> crate::network::Timer {
     let timer = crate::network::Timer {
         session_id: app.session.as_ref().unwrap().id,
@@ -698,4 +739,138 @@ fn idle_timer_survives_both_detach_shortcuts() {
         assert_eq!(app.standalone_timer(), Some(timer));
         assert!(rx.try_recv().is_err());
     }
+}
+
+#[test]
+fn restore_while_browsing_uses_the_unfinished_edit_and_its_file() {
+    for automatic in [true, false] {
+        let (mut app, run) = working();
+        let session = app.session.as_ref().unwrap().id;
+        let file = Attachment::text("[note]".into(), "contents".into());
+        let draft = "my unfinished edit [note]";
+        let (tx, mut rx) = mpsc::channel(4);
+        app.attachments.restore(session, vec![file.clone()]);
+        app.editor.record_history("old");
+        app.editor
+            .set_draft(draft, Some(QueuedText::Literal))
+            .unwrap();
+        app.editor.history_previous();
+        if automatic {
+            escape(&mut app, &tx);
+            assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+            pause_accepted(&mut app, &run, &tx);
+        } else {
+            app.key(key(KeyCode::Up, KeyModifiers::ALT), &tx);
+        }
+        let Ok(Action::TakeQueuedInputs { max_bytes, .. }) = rx.try_recv() else {
+            panic!("expected a take");
+        };
+        assert_eq!(max_bytes, MAX_INPUT_BYTES - draft.len() - 2);
+        let items = vec![queued(QueuedInputKind::FollowUp, "!example")];
+        if automatic {
+            restored(&mut app, items, &tx);
+        } else {
+            app.update(Update::RestoredInputs(items));
+        }
+        let expected = format!("!example\n\n{draft}");
+        assert_eq!(app.editor.text(), expected);
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(rx.try_recv().is_err());
+        app.update(Update::Run(None));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::Submit {text, attachments, from_queue: Some(QueuedText::Literal), ..}) if text == expected && attachments == vec![file])
+        );
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn overflow_recovers_the_queue_separately_from_the_unfinished_edit() {
+    let body = "q".repeat(MAX_INPUT_BYTES);
+    for automatic in [true, false] {
+        let (mut app, _) = working();
+        let (tx, mut rx) = mpsc::channel(2);
+        let session = app.session.as_ref().unwrap().id;
+        let file = Attachment::text("[note]".into(), "keep".into());
+        app.attachments.restore(session, vec![file.clone()]);
+        // The worker took a queue that fit before new typing arrived.
+        app.editor.record_history("old");
+        app.editor
+            .set_draft("next [note]", Some(QueuedText::Literal))
+            .unwrap();
+        app.editor.select(2, 2);
+        app.editor.history_previous();
+        let mut item = queued(QueuedInputKind::FollowUp, &body);
+        item.expanded = Some("expanded".into());
+        if automatic {
+            restored(&mut app, vec![item], &tx);
+        } else {
+            app.update(Update::RestoredInputs(vec![item]));
+        }
+        assert!(app.status.contains("input history"));
+        assert!(app.editor.text() == "old");
+        app.editor.history_next();
+        assert_eq!(app.editor.text(), "next [note]");
+        assert_eq!(app.editor.cursor(), 2);
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        assert!(app.attachments.selected(session, app.editor.text()) == vec![file]);
+        app.editor.history_previous();
+        app.editor.history_previous();
+        assert!(app.editor.text() == body);
+        assert_eq!(app.editor.queued, Some(QueuedText::Template));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn restored_bang_survives_idle_escape() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(1);
+    let literal = " !example";
+    app.update(Update::RestoredInputs(vec![queued(
+        QueuedInputKind::FollowUp,
+        literal,
+    )]));
+    escape(&mut app, &tx);
+    assert_eq!(app.editor.text(), literal);
+    assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn focused_agents_take_escape_before_immediate_steering() {
+    let (mut app, _, _) = streaming();
+    let (tx, mut rx) = mpsc::channel(2);
+    // An agent that just finished leaves focus on the panel until Esc.
+    app.agent_panel.focus = Some(SessionId::new());
+    let screen = super::super::tests::drawn_screen(&mut app, 120, 32);
+    assert!(!screen.contains("esc to interrupt"));
+    escape(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    let screen = super::super::tests::drawn_screen(&mut app, 120, 32);
+    assert!(screen.contains("esc to interrupt and send immediately"));
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
+}
+
+#[test]
+fn attachment_read_takes_escape_before_immediate_steering() {
+    use super::super::tests::drawn_screen;
+    use crossterm::event::Event;
+
+    let (mut app, _, _) = streaming();
+    let (tx, mut rx) = mpsc::channel(2);
+    app.attachments.reading = true;
+    let screen = drawn_screen(&mut app, 120, 32);
+    assert!(!screen.contains("esc to interrupt"));
+    assert!(!screen.contains("edit all queued messages"));
+    app.event(Event::Key(key(KeyCode::Esc, KeyModifiers::NONE)), &tx);
+    assert!(!app.attachments.reading);
+    assert!(rx.try_recv().is_err());
+    let screen = drawn_screen(&mut app, 120, 32);
+    assert!(screen.contains("esc to interrupt and send immediately"));
+    assert!(screen.contains("edit all queued messages"));
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
 }

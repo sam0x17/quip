@@ -49,6 +49,10 @@ struct ActivityState {
     /// A fixed slot can be streaming or draining while another request
     /// holds the loader and waits for a GPU reading.
     fixed: usize,
+    /// A slot awaiting a grant or the final GPU check cannot send yet.
+    parked: usize,
+    /// Only one final check at a time can be waiting on the GPU.
+    fixed_wait: bool,
     /// A dispatch is waiting for the GPU. Ordinary leases queue behind it.
     waiting: bool,
     /// When the last lease ended or a GPU wait began.
@@ -60,6 +64,13 @@ struct ActivityState {
 }
 
 impl ActivityState {
+    /// Unsent requests can yield their assignments, never their leases.
+    /// The controller must still wait for a normal drain before replacing
+    /// the router. In particular this is not permission to unload it.
+    fn waiting_slots(&self) -> bool {
+        self.fixed_wait && self.fixed > 0 && self.fixed == self.parked
+    }
+
     /// Whether a lease may have work at the router.
     fn holds_model(&self) -> bool {
         self.fixed > 0 || self.leases > 0 && (self.retiring || !self.waiting)
@@ -85,6 +96,8 @@ impl Activity {
         let state = ActivityState {
             leases: 0,
             fixed: 0,
+            parked: 0,
+            fixed_wait: false,
             waiting: false,
             last_activity: Instant::now(),
             unloading: false,
@@ -131,9 +144,41 @@ impl Activity {
         }
     }
 
-    pub(super) fn hold_fixed(self: &Arc<Self>) -> FixedLease {
+    pub(super) fn hold_fixed(self: &Arc<Self>) -> Arc<FixedLease> {
         self.state.send_modify(|state| state.fixed += 1);
-        FixedLease(self.clone())
+        Arc::new(FixedLease {
+            activity: self.clone(),
+            checks: std::sync::Mutex::new(0),
+        })
+    }
+
+    pub(super) fn wait_for_slot_gpu(&self, continuing: bool) -> SlotGpuWait<'_> {
+        self.state.send_modify(|state| {
+            state.fixed_wait = true;
+            if !continuing {
+                state.last_activity = Instant::now();
+            }
+        });
+        SlotGpuWait(self)
+    }
+
+    // Keep the watch guard through the ledger fence. Cancellation, a
+    // fresh GPU poll and a newly active lease must either win before
+    // this decision or observe the closed ledger. Notify after unlocking.
+    fn yield_slots(&self, since: Instant) {
+        let Some(gate) = self.gate.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let state = self.state.borrow();
+        if state.waiting_slots()
+            && !state.retiring
+            && !state.unloading
+            && state.last_activity == since
+            && gate.slots.retire_idle()
+        {
+            drop(state);
+            gate.slots.redirect();
+        }
     }
 
     /// Wait for an idle unload in progress, so a new request cannot reach the
@@ -248,11 +293,52 @@ async fn retire_worker(gate: Weak<LlamaGate>, mut changes: watch::Receiver<Activ
     }
 }
 
-pub(super) struct FixedLease(Arc<Activity>);
+pub(super) struct SlotGpuWait<'a>(&'a Activity);
+
+impl Drop for SlotGpuWait<'_> {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| state.fixed_wait = false);
+    }
+}
+
+pub(super) struct FixedLease {
+    activity: Arc<Activity>,
+    checks: std::sync::Mutex<usize>,
+}
+
+impl FixedLease {
+    pub(super) fn park(self: &Arc<Self>) -> Parked {
+        let mut checks = self.checks.lock().expect("slot checks");
+        if *checks == 0 {
+            self.activity.state.send_modify(|state| state.parked += 1);
+        }
+        *checks += 1;
+        Parked(Arc::downgrade(self))
+    }
+}
+
+// A cancelled caller can release a slot while a stale provider still
+// owns its preparation. Never let that future pin the worker or count
+// against another slot.
+pub(super) struct Parked(Weak<FixedLease>);
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.upgrade() {
+            let mut checks = lease.checks.lock().expect("slot checks");
+            *checks -= 1;
+            if *checks == 0 {
+                lease.activity.state.send_modify(|state| state.parked -= 1);
+            }
+        }
+    }
+}
 
 impl Drop for FixedLease {
     fn drop(&mut self) {
-        self.0.state.send_modify(|state| {
+        let parked = *self.checks.get_mut().expect("slot checks") > 0;
+        self.activity.state.send_modify(|state| {
+            state.parked -= usize::from(parked);
             state.fixed -= 1;
             state.last_activity = Instant::now();
         });
@@ -400,7 +486,7 @@ pub(super) async fn run(
     let mut baseline: Option<(Instant, Option<Observation>)> = None;
     loop {
         let state = *changes.borrow_and_update();
-        if state.retiring || state.holds_model() || state.unloading {
+        if state.retiring || (state.holds_model() && !state.waiting_slots()) || state.unloading {
             if changes.changed().await.is_err() {
                 return;
             }
@@ -444,6 +530,14 @@ pub(super) async fn run(
             last_check = Instant::now();
             continue;
         };
+        // A final check can block after a long slot queue. The split
+        // itself may occupy both cards, hiding cold placement options.
+        // Redirect the unsent work without recording a layout failure.
+        if state.waiting_slots() {
+            activity.yield_slots(state.last_activity);
+            last_check = Instant::now();
+            continue;
+        }
         let unloading = activity.begin_unload(idle, held);
         drop(reading);
         // Without an unload a lease holds the model again, and its end or the

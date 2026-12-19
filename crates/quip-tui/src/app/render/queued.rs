@@ -100,12 +100,11 @@ impl App {
             };
             if last != Some(heading) {
                 lines.push(Line::raw(""));
-                let key = self.keymap.text(AppInterrupt);
+                let key = self.turn_interrupt_hint();
                 let detail = if item.kind == QueuedInputKind::Steering
                     && !key.is_empty()
                     && self.can_steer_now()
                 {
-                    let key = if key == "escape" { "esc" } else { key };
                     format!(" (press {key} to interrupt and send immediately)")
                 } else {
                     String::new()
@@ -121,7 +120,13 @@ impl App {
             }
             push_preview(lines, item, width);
         }
-        if last.is_none() || self.pending || self.switching || self.restoring_inputs {
+        if last.is_none()
+            || self.pending
+            || self.switching
+            || self.restoring_inputs
+            || self.attachments.reading
+            || self.has_borrowed_draft()
+        {
             return;
         }
         let edit = self.keymap.display(AppEditQueued);

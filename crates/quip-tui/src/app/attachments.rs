@@ -99,6 +99,13 @@ impl Attachments {
         self.queued_bytes -= before - self.queued.len();
     }
 
+    /// Check the leading label without cloning staged files on each draw.
+    pub(super) fn starts_with_attachment(&self, id: SessionId, input: &str) -> bool {
+        self.drafts
+            .get(&id)
+            .is_some_and(|files| UserPrompt::starts_with_attachment(input, files))
+    }
+
     pub(super) fn selected(&self, id: SessionId, text: &str) -> Vec<Attachment> {
         self.selected_by_any(id, &[Some(text)])
     }
@@ -118,6 +125,22 @@ impl Attachments {
             })
             .cloned()
             .collect()
+    }
+
+    /// Drop just the snapshots restored for a successful directory retry.
+    /// A newer edit can still refer to the same file.
+    pub(super) fn discard_submitted(
+        &mut self,
+        id: SessionId,
+        sent: &[Attachment],
+        keep: &[Attachment],
+    ) {
+        if let Some(files) = self.drafts.get_mut(&id) {
+            files.retain(|file| !sent.contains(file) || keep.contains(file));
+            if files.is_empty() {
+                self.drafts.remove(&id);
+            }
+        }
     }
 
     pub(super) fn forget(&mut self, id: SessionId) {

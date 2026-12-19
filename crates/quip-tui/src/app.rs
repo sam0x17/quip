@@ -2411,26 +2411,7 @@ impl App {
                             !items.iter().any(|input| Some(input.id) == preview.id)
                         });
                     }
-                    let count = items.len();
-                    let mut parts: Vec<_> = items
-                        .iter()
-                        .map(|input| input.text.complete().expect("verified queue reply"))
-                        .collect();
-                    if !self.editor.is_empty() {
-                        parts.push(self.editor.text());
-                    }
-                    let text = parts.join("\n\n");
-                    let source = Some(QueuedText::restored(&items, self.editor.text()));
-                    if self.editor.set_draft(&text, source).is_ok() {
-                        self.input.menu.close();
-                        self.status = format!(
-                            "Restored {count} queued message{} to editor",
-                            if count == 1 { "" } else { "s" }
-                        );
-                    } else {
-                        self.editor.record_prompt(&text, source);
-                        self.status = "Restored queued messages to input history.".into();
-                    }
+                    self.restore_queue_text(&items, false);
                 }
             }
             Update::RestoredAfterPause { branch_id, items } => {
@@ -2541,6 +2522,7 @@ impl App {
                 self.status = safe_text(&message);
             }
             Update::Error { message, draft } => {
+                self.directory_resend = None;
                 let draft = self.reject_first().or(draft);
                 self.compaction = None;
                 self.delete_dialog = None;
@@ -2572,9 +2554,8 @@ impl App {
                     } else if self.editor.history_draft().is_none()
                         || self.rejected_for_update.is_none()
                     {
-                        // Reopening restores a refused prompt separately. Recording
-                        // it now would end history browsing and drop the hidden edit.
-                        self.editor.record_prompt(&text, queued);
+                        // Reopening restores a refused prompt separately.
+                        self.editor.record_recovered(&text, queued);
                         self.status
                             .push_str(" Previous prompt kept in input history.");
                     }
@@ -2834,13 +2815,7 @@ impl App {
             return true;
         }
         if let Some(session) = &self.session {
-            // Up temporarily hides an unfinished draft. Keep that edit
-            // when the picker takes over the editor. A recalled prompt
-            // without a draft behind it keeps the previous behavior.
-            let (text, source) = match self.editor.history_draft() {
-                Some((draft, _, queued)) if !draft.is_empty() => (draft.as_str(), *queued),
-                _ => (self.editor.text(), self.editor.queued),
-            };
+            let (text, source) = self.editor.unfinished_draft();
             if text.is_empty() {
                 self.saved_queue_sources.remove(&session.id);
                 self.drafts.remove(&session.id);
@@ -3113,8 +3088,8 @@ impl App {
     }
 
     fn restore_queued_inputs(&mut self, actions: &mpsc::Sender<Action>, id: Option<NodeId>) {
-        if self.editing_queued().is_some() && !self.editor.is_empty() {
-            self.status = "The queued message is already in the editor.".into();
+        if self.has_borrowed_draft() {
+            self.status = "This queued message is already being edited.".into();
             return;
         }
         if self.pending {
@@ -3124,7 +3099,7 @@ impl App {
             self.status = "No queued messages to restore".into();
             return;
         };
-        let draft = self.editor.text();
+        let (draft, _) = self.editor.unfinished_draft();
         let occupied = if draft.is_empty() { 0 } else { draft.len() + 2 };
         let max_bytes = MAX_INPUT_BYTES.saturating_sub(occupied);
         let action = match id {

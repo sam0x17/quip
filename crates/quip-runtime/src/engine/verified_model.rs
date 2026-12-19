@@ -25,6 +25,17 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOFOLLOW);
 
+/// Downloading pinned files again cannot remove unrelated directory entries.
+#[derive(Debug, thiserror::Error)]
+#[error("the model directory contains an unpinned entry")]
+struct UnpinnedEntry;
+
+pub(crate) fn is_unpinned_entry(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<UnpinnedEntry>())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ModelVerificationError {
     #[error("{0}")]
@@ -356,9 +367,7 @@ impl<'a> ModelDirectory<'a> {
                 .iter()
                 .any(|file| file.path().as_bytes() == name)
             {
-                return Err(invalid_weights(
-                    "the model directory contains an unpinned entry",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, UnpinnedEntry));
             }
         }
         Ok(())

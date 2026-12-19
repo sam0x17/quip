@@ -488,6 +488,9 @@ pub struct ExternalExportPrepared {
     pub staged: bool,
 }
 
+/// A hidden reminder to reply to mail delivered in the original chat.
+pub const EXTERNAL_REPLY_KIND: &str = "quip_external_reply";
+
 /// The `CustomMessage` kind of both import-boundary notices.
 pub const IMPORT_BOUNDARY_KIND: &str = "quip.import_boundary";
 
@@ -572,10 +575,9 @@ pub fn is_import_boundary_notice(text: &str) -> bool {
     text == IMPORT_END_NOTICE || is_import_start_notice(text)
 }
 
-/// The kind a custom message from another source keeps: the import-boundary
-/// kind is reserved for notices Quip writes, so a foreign one is renamed.
+/// Reserve Quip's import boundaries and local reply notices.
 pub fn foreign_custom_kind(kind: String) -> String {
-    if kind == IMPORT_BOUNDARY_KIND {
+    if kind == IMPORT_BOUNDARY_KIND || kind == EXTERNAL_REPLY_KIND {
         format!("foreign:{kind}")
     } else {
         kind
@@ -672,6 +674,10 @@ mod tests {
         assert_eq!(
             foreign_custom_kind(IMPORT_BOUNDARY_KIND.to_owned()),
             "foreign:quip.import_boundary"
+        );
+        assert_eq!(
+            foreign_custom_kind(EXTERNAL_REPLY_KIND.to_owned()),
+            "foreign:quip_external_reply"
         );
         assert_eq!(foreign_custom_kind("other.note".to_owned()), "other.note");
     }

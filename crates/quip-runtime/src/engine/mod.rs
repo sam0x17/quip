@@ -11,7 +11,7 @@ pub mod pool;
 mod residency;
 pub(crate) mod transitions;
 mod verified_model;
-pub(crate) use verified_model::removal as weight_removal;
+pub(crate) use verified_model::{is_unpinned_entry, removal as weight_removal};
 
 use crate::{Result, RuntimeError, execution::protocol};
 #[cfg(test)]
