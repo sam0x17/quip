@@ -288,3 +288,101 @@ async fn a_shared_scheduler_protects_a_one_row_alias_through_storage_and_cancell
         assert!(!ledger.unloaded(1));
     }
 }
+
+#[tokio::test]
+async fn an_explicit_mac_split_prices_the_requested_number_of_child_rows() {
+    let mut spec = plan(8, Memory::Resident);
+    let memory = mac_memory(8, Memory::Resident, 729_088);
+    let host = profile("omlx");
+    let original = spec.load_digest(&host);
+    for (count, window) in [(1, 524_288), (2, 262_144), (4, 131_072), (8, 65_536)] {
+        spec.sub_agents = Some(count);
+        let limits = evaluate(&spec, &memory).unwrap();
+        assert_eq!(spec.load_digest(&host), original);
+        assert_eq!(limits.largest_single, 702_269);
+        assert_eq!(limits.child_window, window);
+        let ledger = Ledger::new(limits.admission).unwrap();
+        let root = SessionId::new();
+        let mut rows = Vec::new();
+        for _ in 0..count {
+            let mut next = Box::pin(ledger.acquire(Request {
+                root,
+                session: SessionId::new(),
+                copy: 0,
+                tokens: limits.child_window,
+                exclusive: false,
+            }));
+            let Poll::Ready(Ok(row)) = next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("all {count} children must fit at their default");
+            };
+            rows.push(row);
+        }
+    }
+}
+
+#[test]
+fn the_child_split_follows_only_the_aliases_serving_children() {
+    let (mut spec, memory) = mixed_aliases();
+    spec.copies[0].role = Role::Main;
+    spec.copies[1].role = Role::Agents;
+    spec.copies[1].pool_tokens = Some(98_304);
+    spec.sub_agents = Some(1);
+    let limits = evaluate(&spec, &memory).unwrap();
+    assert_eq!(limits.largest_single, ROOT_WINDOW);
+    assert_eq!(limits.child_window, AGENT_WINDOW);
+    // A root-only limit is not an agent limit either.
+    spec.copies[0].pool_tokens = Some(MINIMUM_CONTEXT);
+    let limits = evaluate(&spec, &memory).unwrap();
+    assert_eq!(limits.largest_single, MINIMUM_CONTEXT);
+    assert_eq!(limits.child_window, AGENT_WINDOW);
+}
+
+#[test]
+fn a_child_split_above_the_live_agent_limit_is_invalid() {
+    let (mut spec, memory) = layout();
+    spec.copies[0].sequences = 2;
+    spec.sub_agents = Some(4);
+    assert!(evaluate(&spec, &memory).is_err());
+
+    let (mut spec, memory) = mixed_aliases();
+    spec.copies[0].role = Role::Main;
+    spec.sub_agents = Some(2);
+    assert!(evaluate(&spec, &memory).is_err());
+}
+
+#[test]
+fn two_children_just_over_the_growth_budget_use_the_next_smaller_rung() {
+    // Linear pricing would fit two 262,144-token rows. Overlapping
+    // rows also need the old attention caches until growth completes.
+    let mut spec = plan(4, Memory::Resident);
+    spec.sub_agents = Some(2);
+    let memory = mac_memory(4, Memory::Resident, 589_824);
+    let limits = evaluate(&spec, &memory).unwrap();
+    assert!(limits.largest_single >= 524_288);
+    assert_eq!(limits.child_window, ROOT_WINDOW);
+}
+
+#[test]
+fn a_split_prices_the_most_expensive_agent_rows_in_either_alias_order() {
+    let mut spec = plan(2, Memory::Resident);
+    spec.copies.push(spec.copies[0].clone());
+    spec.sub_agents = Some(2);
+    let MemoryBudget::Mac(mut mac) = mac_memory(2, Memory::Resident, 409_600) else {
+        unreachable!()
+    };
+    mac.budget += mac.copies[0].1.weights;
+    mac.copies.push(mac.copies[0].clone());
+    mac.copies[1].1.bytes_per_token *= 2;
+    for _ in 0..2 {
+        let limits = evaluate(&spec, &MemoryBudget::Mac(mac.clone())).unwrap();
+        // Two 128K rows fit on the cheaper copy only. The measured
+        // model windows alone allow 128K on both.
+        let pool::Plan::Mac { copies, .. } = limits.admission else {
+            unreachable!()
+        };
+        assert!(copies.iter().all(|copy| copy.window >= ROOT_WINDOW));
+        assert_eq!(limits.child_window, AGENT_WINDOW);
+        mac.copies.reverse();
+    }
+}

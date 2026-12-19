@@ -4,6 +4,13 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+impl Ledger {
+    /// Advance only the budget timers, without a ten-second sleep in switch tests.
+    pub(in crate::engine) fn expire_orphans(&self) {
+        self.lock().expire(Instant::now() + ORPHAN_AFTER);
+    }
+}
+
 fn llama(n: usize, pool: u64) -> Ledger {
     Ledger::new(Plan::Llama {
         devices: vec![pool.saturating_add(4096), pool],
@@ -159,6 +166,75 @@ async fn cancellation_before_poll_while_queued_and_after_grant_never_leaks() {
             assert_eq!(ledger.activity(), Activity::default());
         }
     }
+}
+
+#[tokio::test]
+async fn resize_reports_the_original_position_and_cancels_an_unpolled_grant() {
+    use std::sync::atomic::AtomicU32;
+    let ledger = llama(2, 100);
+    let active = ledger.acquire(request(40)).await.unwrap();
+    let mut earlier = Box::pin(ledger.acquire(request(100)));
+    assert!(poll(&mut earlier).is_pending());
+    let row = ledger.acquire(request(50)).await.unwrap();
+    let mut later = Box::pin(ledger.acquire(request(100)));
+    assert!(poll(&mut later).is_pending());
+    let ahead = AtomicU32::new(u32::MAX);
+    let report = |n| ahead.store(n, Ordering::Relaxed);
+    let mut larger = Box::pin(row.settle_reporting(90, Some(&report)));
+    assert!(poll(&mut larger).is_pending());
+    assert_eq!(ahead.load(Ordering::Relaxed), 1);
+    assert_eq!(ledger.activity().in_flight, 1);
+    drop(active);
+    drop(granted(&mut earlier));
+    assert!(poll(&mut later).is_pending());
+    drop(larger);
+    drop(granted(&mut later));
+    assert_eq!(ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
+async fn a_mac_unload_reply_after_closure_cannot_retire_an_orphan() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 800_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut row = ledger.acquire(request(8_192)).await.unwrap();
+    row.dispatched();
+    let drain = row.abandon();
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    ledger.close();
+    assert!(!ledger.unloaded(0));
+    assert_eq!(ledger.activity().orphaned, 1);
+    ledger.confirm_idle(drain);
+    assert_eq!(ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
+async fn resize_behind_an_orphan_returns_control_for_an_engine_switch() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 800_000,
+        copies: vec![mac(2)],
+    })
+    .unwrap();
+    let mut active = ledger.acquire(request(8_192)).await.unwrap();
+    let row = ledger.acquire(request(8_192)).await.unwrap();
+    active.dispatched();
+    let drain = active.abandon();
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    let mut larger = Box::pin(row.settle_reporting(65_536, Some(&|_| {})));
+    assert!(matches!(
+        poll(&mut larger),
+        Poll::Ready(Err(Refusal::Draining))
+    ));
+    assert!(ledger.activity().drained());
+    assert_eq!(ledger.activity().orphaned, 1);
+    assert!(ledger.unloaded(0));
+    let replacement = ledger.acquire(request(65_536)).await.unwrap();
+    ledger.confirm_idle(drain);
+    assert_eq!(ledger.activity().in_flight, 1);
+    drop(replacement);
+    assert_eq!(ledger.activity(), Activity::default());
 }
 
 #[tokio::test]
@@ -359,6 +435,176 @@ async fn only_resident_mac_weights_remain_charged_between_calls() {
     drop(granted(&mut b));
     // B never dispatched, so a new A can run without unloading B.
     drop(ledger.acquire(request(65_536)).await.unwrap());
+}
+
+#[tokio::test]
+async fn confirmed_unload_releases_a_mac_orphan_and_wakes_the_other_alias() {
+    let model = MacCopy {
+        weights: 700_000,
+        ..mac(2)
+    };
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 1_360_000,
+        copies: vec![model.clone(), model],
+    })
+    .unwrap();
+    let mut a = ledger.acquire(request(65_536)).await.unwrap();
+    a.dispatched();
+    let old = a.abandon();
+    let mut b = Box::pin(ledger.acquire(Request {
+        copy: 1,
+        ..request(65_536)
+    }));
+    assert!(poll(&mut b).is_pending());
+    assert!(!ledger.unloaded(0));
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    assert_eq!(ledger.activity().orphaned, 1);
+    assert!(poll(&mut b).is_pending());
+
+    assert!(ledger.unloaded(0));
+    drop(granted(&mut b));
+    assert_eq!(ledger.activity(), Activity::default());
+
+    let mut later = ledger.acquire(request(65_536)).await.unwrap();
+    assert_eq!(old.slot, later.slot());
+    later.dispatched();
+    let fresh = later.abandon();
+    ledger.drain_writing(old);
+    ledger.confirm_idle(old);
+    assert_eq!(ledger.drains(), [fresh]);
+    ledger.confirm_idle(fresh);
+}
+
+#[tokio::test]
+async fn confirmed_unload_is_atomic_for_live_rows_and_specific_to_one_alias() {
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 3_000_000,
+        copies: vec![mac(2), mac(1)],
+    })
+    .unwrap();
+    for copy in 0..2 {
+        let mut row = ledger
+            .acquire(Request {
+                copy,
+                ..request(16_384)
+            })
+            .await
+            .unwrap();
+        row.dispatched();
+        drop(row);
+    }
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    let mut live = ledger.acquire(request(16_384)).await.unwrap();
+    assert!(!ledger.unloaded(0));
+    live.dispatched();
+    assert!(!ledger.unloaded(0));
+    live.stream_ended(None);
+    assert!(!ledger.unloaded(0));
+    live.writing();
+    assert!(!ledger.unloaded(0));
+    assert_eq!(ledger.activity().orphaned, 2);
+    drop(live);
+    assert!(ledger.unloaded(0));
+    let drains = ledger.drains();
+    assert_eq!(drains.len(), 1);
+    assert_eq!(drains[0].copy, 1);
+    assert!(drains[0].orphaned);
+    assert!(ledger.unloaded(1));
+    assert_eq!(ledger.activity(), Activity::default());
+}
+
+#[tokio::test]
+async fn confirmed_unload_allows_a_residency_switch_after_a_cancelled_stream() {
+    use crate::engine::residency::{Residency, Unload, UnloadError, UnloadFuture};
+
+    struct Backend {
+        ledger: Ledger,
+        freed: AtomicBool,
+    }
+    impl Unload for Backend {
+        fn unload<'a>(&'a self, model: &'a str) -> UnloadFuture<'a> {
+            Box::pin(async move {
+                if model != "first" || !self.freed.load(Ordering::Acquire) {
+                    return Err(UnloadError::Pending("still draining".into()));
+                }
+                if !self.ledger.unloaded(0) {
+                    return Err(UnloadError::Pending("ledger still busy".into()));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let ledger = Ledger::new(Plan::Mac {
+        bytes: 700_000,
+        copies: vec![mac(1), mac(6)],
+    })
+    .unwrap();
+    let backend = Arc::new(Backend {
+        ledger: ledger.clone(),
+        freed: AtomicBool::new(false),
+    });
+    let gate = Residency::with_bounds(backend.clone(), Duration::ZERO, Duration::ZERO);
+    let a = request(65_536);
+    let lease = gate.admit_window("first", a.session, false).await.unwrap();
+    let mut row = ledger.acquire(a).await.unwrap();
+    row.dispatched();
+    drop(row);
+
+    let b = Request {
+        copy: 1,
+        ..request(65_536)
+    };
+    let switch = || async {
+        let lease = gate.admit_window("second", b.session, false).await?;
+        let slot = ledger.acquire_reporting(b, Some(&|_| {})).await.unwrap();
+        Ok::<_, String>((lease, slot))
+    };
+    let mut waiting = Box::pin(switch());
+    assert!(poll(&mut waiting).is_pending());
+    assert_eq!(
+        ledger.activity(),
+        Activity {
+            draining: 1,
+            ..Default::default()
+        }
+    );
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    drop(lease);
+    assert!(waiting.await.is_err());
+    assert_eq!(gate.resident().as_deref(), Some("first"));
+    assert_eq!(
+        ledger.activity(),
+        Activity {
+            orphaned: 1,
+            ..Default::default()
+        }
+    );
+
+    backend.freed.store(true, Ordering::Release);
+    let held = switch().await.unwrap();
+    assert_eq!(gate.resident().as_deref(), Some("second"));
+    assert_eq!(
+        ledger.activity(),
+        Activity {
+            in_flight: 1,
+            ..Default::default()
+        }
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn confirmed_unload_does_not_replace_a_llama_slot_idle_reply() {
+    let ledger = llama(2, 65_536);
+    let mut row = ledger.acquire(request(65_536)).await.unwrap();
+    row.dispatched();
+    let old = row.abandon();
+    ledger.lock().expire(Instant::now() + ORPHAN_AFTER);
+    assert!(!ledger.unloaded(0));
+    assert_eq!(ledger.activity().orphaned, 1);
+    ledger.confirm_idle(old);
+    assert_eq!(ledger.activity(), Activity::default());
 }
 
 #[tokio::test]

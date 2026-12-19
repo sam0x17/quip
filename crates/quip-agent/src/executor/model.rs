@@ -161,16 +161,21 @@ impl Executor {
         policy: CompactionPolicy,
         costs: &ContextCosts,
         reason: CompactionReason,
-        (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
+        ((cancellation, revoked), wait): ((&Cancellation, Option<&Cancellation>), SummaryWait<'_>),
     ) -> Result<Compacted, ExecutorError> {
         let started = std::time::Instant::now();
         let span = perf::span(perf::Kind::Compaction);
+        // A parent can pause a child without cancelling its tools. Stop
+        // summary work even after admission, including on a fixed route.
+        let stop = wait.stop;
         let mut costs = costs.clone();
         if !costs.system_counted {
-            match self
-                .count_fixed(provider, fixed, (cancellation, revoked))
-                .await
-            {
+            let count = tokio::select! {
+                biased;
+                _ = stop.cancelled() => FixedCount::Cancelled,
+                count = self.count_fixed(provider, fixed, (cancellation, revoked)) => count,
+            };
+            match count {
                 FixedCount::Counted(tokens) => costs.count_system(tokens),
                 FixedCount::Unavailable => {}
                 FixedCount::Cancelled => {
@@ -223,7 +228,7 @@ impl Executor {
         let maximum = plan.maximum_summary_tokens;
         let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut summarizer = InTurnSummarizer::new(provider, pool).marking(marks);
+        let mut summarizer = InTurnSummarizer::new(provider, pool, wait).marking(marks);
         let prepared = {
             let preparation =
                 compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);
@@ -231,6 +236,7 @@ impl Executor {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => { summary_cancellation.cancel(); preparation.await }
+                _ = stop.cancelled() => { summary_cancellation.cancel(); preparation.await }
                 _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
                 result = &mut preparation => result,
             }
@@ -253,6 +259,7 @@ impl Executor {
                 // request plans compaction again from a stable revision.
                 if matches!(error, CompactionError::Provider(_))
                     && !cancellation.is_cancelled()
+                    && !stop.is_cancelled()
                     && let Some(error) = summarizer.transient.take()
                 {
                     return Ok(Compacted::Transient(ModelFailure {
@@ -285,10 +292,11 @@ impl Executor {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(ExecutorError::Invariant("compaction cancelled".into())),
+            _ = stop.cancelled() => return Err(ExecutorError::Invariant(BOUNDARY_PAUSE.into())),
             _ = wait_for_engine_revoke(revoked) => return Err(ExecutorError::EngineDisabled),
             _ = prepared.observe(maximum, loaded, access) => {}
         }
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || stop.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }
         if revoked.is_some_and(Cancellation::is_cancelled) {
@@ -354,13 +362,15 @@ impl Executor {
         &self,
         lease: RunLease,
         error: ExecutorError,
-        cancellation: &Cancellation,
+        (cancellation, stop): (&Cancellation, &Cancellation),
     ) -> Result<TurnOutcome, ExecutorError> {
         if matches!(error, ExecutorError::Journal(_)) {
             return Err(error);
         }
         if cancellation.is_cancelled() {
             self.pause(lease, "compaction cancelled").await
+        } else if stop.is_cancelled() {
+            self.pause(lease, BOUNDARY_PAUSE).await
         } else if matches!(error, ExecutorError::EngineDisabled) {
             self.block(lease, ENGINE_DISABLED_RUN_REASON).await
         } else {

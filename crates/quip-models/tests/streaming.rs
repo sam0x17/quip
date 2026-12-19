@@ -1144,6 +1144,82 @@ async fn compaction_chunks_and_retries_share_the_store_queue_for_their_row() {
 }
 
 #[tokio::test]
+async fn omlx_pool_dispatch_requires_a_valid_encoding_and_a_live_row() {
+    let server = FakeHttp::start(vec![Exchange::post(
+        "/tokenize",
+        Reply::json(200, json!({"count":1,"tokens":[7]})),
+    )])
+    .await;
+    let config = EndpointConfig::new(&server.url("/v1/chat/completions"))
+        .unwrap()
+        .with_tokenizer_endpoint(&server.url("/tokenize"))
+        .unwrap();
+    let route = provider(config.clone())
+        .with_omlx_pool_dispatch(|| panic!("counting and rejected encodings cannot start a row"));
+    route.count_tokens(&request()).await.unwrap();
+    assert_eq!(
+        route
+            .stream(CompletionRequest::default())
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::InvalidRequest
+    );
+    let closed = provider(config).with_omlx_pool_dispatch(|| {
+        Err(quip_models::ModelError::new(
+            ErrorKind::Cancelled,
+            "row retired",
+        ))
+    });
+    assert_eq!(
+        closed.stream(request()).await.unwrap_err().kind,
+        ErrorKind::Cancelled
+    );
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
+async fn omlx_pool_marks_each_send_before_headers_even_on_cancellation_or_error() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let release = Arc::new(Notify::new());
+    let server = FakeHttp::start(vec![
+        Exchange::any(
+            Reply::sse(vec![]).with_fault(http::WireFault::HoldBeforeReply(release.clone())),
+        ),
+        Exchange::any(Reply::json(503, json!({"error":{"message":"unavailable"}}))),
+    ])
+    .await;
+    let (mark, sent) = std::sync::mpsc::channel();
+    let route = provider(EndpointConfig::new(&server.url("/v1/chat/completions")).unwrap())
+        .with_omlx_pool_dispatch(move || {
+            mark.send(()).unwrap();
+            Ok(())
+        });
+
+    // Drop the pending send after the server sees it, before any response.
+    let private = route.clone().without_cache_store();
+    let mut pending = Box::pin(private.stream_with_progress(request(), |_| {}));
+    let first = tokio::select! {
+        _ = &mut pending => panic!("the server is withholding headers"),
+        request = server.wait_for_request(1) => request,
+    };
+    assert_eq!(first.header("X-oMLX-Cache-Store"), Some("off"));
+    assert_eq!(sent.try_iter().count(), 1);
+    drop(pending);
+    release.notify_one();
+    assert_eq!(sent.try_iter().count(), 0);
+
+    assert_eq!(
+        route.complete(request()).await.unwrap_err().status,
+        Some(503)
+    );
+    assert_eq!(sent.try_iter().count(), 1);
+    assert_eq!(server.finish().await.len(), 2);
+}
+
+#[tokio::test]
 async fn a_managed_omlx_route_limits_thinking_only_for_enabled_requests() {
     let (config, server) = capturing_server(3).await;
     let external = provider(config);
@@ -1408,6 +1484,13 @@ async fn fixed_dispatch_never_claims_a_slot_for_counting_or_rejected_requests() 
     let bound = llama_provider(config.clone()).with_llama_slot_dispatch(take);
     bound.count_tokens(&llama_replay()).await.unwrap();
     assert!(count_server.await.unwrap().get("id_slot").is_none());
+    let conflicting = bound
+        .clone()
+        .with_omlx_pool_dispatch(|| panic!("a slot and a Mac pool cannot share a request"));
+    assert_eq!(
+        conflicting.stream(llama_replay()).await.unwrap_err().kind,
+        ErrorKind::InvalidRequest
+    );
     let mut claimed = llama_replay();
     claimed.id_slot = Some(0);
     assert_eq!(

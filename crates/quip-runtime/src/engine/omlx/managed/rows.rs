@@ -1,6 +1,6 @@
-//! Admission for a validated fixed-row launch. One model, one alias,
-//! one ledger. Charge a whole row across counting, summaries and the final
-//! answer. The measured layout permits no automatic enlargement.
+//! One cache writer and one memory ledger per Mac generation.
+//! Fixed rows stay charged for the full window. Only a variable
+//! layout can settle counts between successive model calls.
 
 use super::*;
 use crate::capacity::health::PoolEventKind;
@@ -9,16 +9,21 @@ use std::sync::OnceLock;
 type Observer = Box<dyn Fn(PoolEventKind) + Send + Sync>;
 use crate::engine::{
     omlx::http::Control,
-    pool::{Ledger, ORPHAN_AFTER, Position, Request, Reservation},
+    pool::{Ledger, MacCopy, ORPHAN_AFTER, Position, Refusal, Request, Reservation},
 };
 use quip_agent::executor::{PoolAdmission, PoolRetry, name_route_wait};
 use quip_models::ErrorKind;
 use quip_types::TurnWait;
 
+enum Budget {
+    Fixed(Rows),
+    Variable(Vec<MacCopy>),
+}
+
 pub(super) struct StoreGate {
     ledger: Ledger,
     observer: OnceLock<Observer>,
-    pub(super) rows: Rows,
+    budget: Budget,
     pub(super) writer: Arc<Semaphore>,
     pub(super) hold: Duration,
     control: Control,
@@ -31,6 +36,9 @@ pub(super) struct Row {
     reservation: Reservation,
     state: Stream,
     prepared: bool,
+    settled: Option<(u64, u64)>,
+    copy: usize,
+    hold: Duration,
 }
 
 enum Stream {
@@ -40,29 +48,75 @@ enum Stream {
 }
 
 impl StoreGate {
-    pub(super) fn new(
-        (rows, hold, pid): (Rows, Duration, u32),
-        admission: OmlxAdmission,
-    ) -> RuntimeResult<Arc<Self>> {
-        // A check measures one alias. A different resident model must
-        // never wait for or consume one of these reservations.
-        if admission.aliases().len() != 1 {
-            return Err(engine_error("the checked Mac rows require one alias"));
-        }
-        let rows = Rows::new(rows.count, rows.window).map_err(engine_error)?;
-        let ledger =
-            Ledger::new(rows.pool()).map_err(|_| engine_error("invalid Mac row capacity"))?;
-        let control = admission.unloader().map_err(engine_error)?.control;
-        Ok(Arc::new(Self {
+    pub(super) fn bind(
+        admission: &OmlxAdmission,
+        idle: Option<Duration>,
+        rows: Option<(Rows, Duration, u32)>,
+        variable: Option<switching::VariablePlan>,
+    ) -> RuntimeResult<(Arc<Residency>, Option<Arc<Self>>)> {
+        let (budget, hold, pid) = match (rows, &variable) {
+            (None, None) => return Ok((switching::bind(admission, idle, None)?.0, None)),
+            (Some((rows, hold, pid)), None) => {
+                if admission.aliases().len() != 1 {
+                    return Err(engine_error("the checked Mac rows require one alias"));
+                }
+                let rows = Rows::new(rows.count, rows.window).map_err(engine_error)?;
+                (Budget::Fixed(rows), hold, pid)
+            }
+            (None, Some(plan)) => {
+                if !plan
+                    .copies
+                    .iter()
+                    .any(|(_, copy)| copy.staged_sequences > 1)
+                {
+                    return Err(engine_error("the variable Mac pool requires staged rows"));
+                }
+                let copies = plan.copies.iter().map(|(_, copy)| copy.clone()).collect();
+                (Budget::Variable(copies), Duration::ZERO, plan.pid)
+            }
+            _ => return Err(engine_error("conflicting Mac row layouts")),
+        };
+        let (residency, variable) = switching::bind(admission, idle, variable)?;
+        let ledger = match (&budget, variable) {
+            (Budget::Fixed(rows), None) => {
+                Ledger::new(rows.pool()).map_err(|_| engine_error("invalid Mac row capacity"))?
+            }
+            (Budget::Variable(_), Some(ledger)) => ledger,
+            _ => return Err(engine_error("missing Mac pool binding")),
+        };
+        let gate = Arc::new(Self {
+            budget,
             ledger,
             observer: OnceLock::new(),
-            rows,
             writer: Arc::new(Semaphore::new(1)),
             hold,
-            control,
+            control: admission.unloader().map_err(engine_error)?.control,
             pid,
-            admission,
-        }))
+            admission: admission.clone(),
+        });
+        Ok((residency, Some(gate)))
+    }
+
+    pub(super) fn fixed_rows(&self) -> Option<Rows> {
+        match self.budget {
+            Budget::Fixed(rows) => Some(rows),
+            Budget::Variable(_) => None,
+        }
+    }
+
+    pub(super) fn variable(&self) -> bool {
+        self.fixed_rows().is_none()
+    }
+
+    pub(super) fn limit(&self, index: usize) -> usize {
+        match &self.budget {
+            Budget::Fixed(rows) => rows.count.into(),
+            Budget::Variable(copies) => copies[index].sequences,
+        }
+    }
+
+    fn index(&self, model: &str) -> Option<usize> {
+        self.admission.models().iter().position(|id| id == model)
     }
 
     pub(super) fn observe(&self, observer: Observer) {
@@ -83,13 +137,22 @@ impl StoreGate {
     /// Use the checked limit even when all slots are occupied. A pressure
     /// cap bounds new work, and a lost stream suspends the extra fan-out
     /// until the engine confirms it has stopped.
-    pub(super) fn agent_sequences(&self) -> u32 {
+    pub(super) fn agent_sequences(&self, model: &str) -> u32 {
         let status = self.pool_status();
         if status.waiting_for_idle {
             return 1;
         }
-        let checked = usize::from(self.rows.count);
+        let checked = self.index(model).map_or(1, |index| self.limit(index));
         status.max_requests.unwrap_or(checked).min(checked) as u32
+    }
+
+    pub(super) fn load(&self, model: &str) -> (u64, u64) {
+        let copy = self.index(model).expect("staged Mac model");
+        let activity = self.ledger.copy_activity(copy);
+        (
+            (activity.in_flight + activity.draining + activity.storing) as u64,
+            activity.in_flight as u64,
+        )
     }
 
     pub(super) fn has_orphans(&self) -> bool {
@@ -129,12 +192,26 @@ impl StoreGate {
         session: SessionId,
         alone: bool,
         position: Option<Position>,
+        model: &str,
+        requested: Option<u64>,
     ) -> Result<Row, String> {
+        let copy = self.index(model).ok_or("unknown Mac model")?;
+        let window = match &self.budget {
+            Budget::Fixed(rows) => rows.window,
+            Budget::Variable(copies) => {
+                let limit = copies[copy].window;
+                match requested {
+                    None => limit,
+                    Some(n) if n != 0 && n <= limit => n,
+                    _ => return Err("the requested window exceeds the Mac pool".into()),
+                }
+            }
+        };
         let request = Request {
             root,
             session,
-            copy: 0,
-            tokens: self.rows.window,
+            copy,
+            tokens: window,
             exclusive: alone,
         };
         let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
@@ -149,6 +226,9 @@ impl StoreGate {
             reservation,
             state: Stream::Unused,
             prepared: false,
+            settled: None,
+            copy,
+            hold: self.hold,
         })
     }
 
@@ -161,25 +241,23 @@ impl StoreGate {
             if !self.admission.0.open.load(Ordering::Acquire) {
                 break;
             }
-            if self
-                .control
-                .inspect(self.pid)
-                .await
-                .is_ok_and(|status| status.discovered_models == 1 && status.is_idle())
-            {
+            if self.control.inspect(self.pid).await.is_ok_and(|status| {
+                status.discovered_models as usize == self.admission.aliases().len()
+                    && status.is_idle()
+            }) {
                 return true;
             }
         }
         false
     }
 
-    async fn store(&self) {
+    async fn store(&self, hold: Duration) {
         let _writer = self
             .writer
             .acquire()
             .await
             .expect("store writer stays open");
-        tokio::time::sleep(self.hold).await;
+        tokio::time::sleep(hold).await;
     }
 }
 
@@ -190,7 +268,7 @@ impl Row {
             Stream::Ended => {
                 self.reservation.writing();
                 tokio::spawn(async move {
-                    self.gate.store().await;
+                    self.gate.store(self.hold).await;
                     drop(dispatch);
                     drop(self.reservation);
                 });
@@ -204,24 +282,129 @@ impl Row {
                     // otherwise observe idle before the next poll and skip the hold.
                     // A forced stop closes admission without waiting on this lease.
                     let mut residency = Some(dispatch.admission);
-                    let idle = match tokio::time::timeout(ORPHAN_AFTER, gate.idle()).await {
-                        Ok(idle) => idle,
-                        Err(_) => {
-                            gate.ledger.activity();
-                            drop(residency.take());
-                            gate.report(PoolEventKind::Orphaned);
-                            gate.idle().await
+                    let wait = async {
+                        match tokio::time::timeout(ORPHAN_AFTER, gate.idle()).await {
+                            Ok(idle) => idle,
+                            Err(_) => {
+                                gate.ledger.activity();
+                                drop(residency.take());
+                                gate.report(PoolEventKind::Orphaned);
+                                gate.idle().await
+                            }
                         }
                     };
-                    if idle && gate.admission.0.open.load(Ordering::Acquire) {
-                        gate.ledger.drain_writing(drain);
-                        gate.store().await;
+                    // A confirmed switch retired this exact orphan. Do not
+                    // wait for another alias or take its writer afterward.
+                    let idle = tokio::select! {
+                        biased;
+                        () = gate.ledger.drain_removed(drain), if gate.variable() => return,
+                        idle = wait => idle,
+                    };
+                    if idle
+                        && gate.admission.0.open.load(Ordering::Acquire)
+                        && gate.ledger.drain_writing(drain)
+                    {
+                        gate.store(self.hold).await;
                     }
                     drop((residency, dispatch.engine));
                     gate.ledger.confirm_idle(drain);
                 });
             }
         }
+    }
+}
+
+fn stale() -> ModelError {
+    ModelError::new(ErrorKind::Backend, "Mac row admission expired")
+}
+
+impl StoreGate {
+    fn open(&self) -> bool {
+        self.admission.0.open.load(Ordering::Acquire) && self.ledger.admission_status().0
+    }
+}
+
+impl ResidencyGate {
+    async fn adjust(&self, prompt: u64, output: u64) -> Result<(), ModelError> {
+        let gate = self.stores.as_ref().ok_or_else(stale)?;
+        let Budget::Variable(copies) = &gate.budget else {
+            return Err(stale());
+        };
+        let marker = Arc::new(());
+        let (tokens, pending) = {
+            let mut lock = self.admission.lock().expect("residency admission mutex");
+            let dispatch = lock.as_mut().ok_or_else(stale)?;
+            let row = dispatch.row.as_ref().ok_or_else(stale)?;
+            if !gate.open()
+                || dispatch.settling.is_some()
+                || row.prepared
+                || row.settled.is_some()
+                || matches!(row.state, Stream::Sent)
+            {
+                return Err(stale());
+            }
+            let total = prompt
+                .checked_add(output)
+                .filter(|n| output != 0 && *n <= row.reservation.window())
+                .ok_or_else(|| {
+                    ModelError::new(
+                        ErrorKind::ContextOverflow,
+                        "the request exceeds the checked Mac row window",
+                    )
+                })?;
+            dispatch.settling = Some(marker.clone());
+            let pending = matches!(row.state, Stream::Ended).then_some(row.hold);
+            (
+                total.saturating_add(64).min(row.reservation.window()),
+                pending,
+            )
+        };
+        // Until this wait finishes the original lease still owns the row.
+        // Dropping the future lets release run the full hold on its behalf.
+        if let Some(hold) = pending {
+            gate.store(hold).await;
+        }
+        let current = |dispatch: &&mut Dispatch| {
+            gate.open()
+                && dispatch
+                    .settling
+                    .as_ref()
+                    .is_some_and(|id| Arc::ptr_eq(id, &marker))
+        };
+        let mut row = self
+            .admission
+            .lock()
+            .expect("residency admission mutex")
+            .as_mut()
+            .filter(current)
+            .and_then(|dispatch| dispatch.row.take())
+            .ok_or_else(stale)?;
+        if pending.is_some() {
+            row.reservation.stored();
+            row.state = Stream::Unused;
+        }
+        // No stream or pending store remains. The reservation itself
+        // cleans up its queue ticket on cancellation, including after grant.
+        let report = |ahead| name_route_wait(TurnWait::Queued { ahead });
+        row.reservation = row
+            .reservation
+            .settle_reporting(tokens, Some(&report))
+            .await
+            .map_err(|error| match error {
+                Refusal::ContextOverflow => ModelError::new(
+                    ErrorKind::ContextOverflow,
+                    "the request exceeds the checked Mac row window",
+                ),
+                _ => stale(),
+            })?;
+        name_route_wait(TurnWait::Model);
+        row.hold = copies[row.copy].store_time(tokens);
+        row.settled = Some((prompt, output));
+        let mut lock = self.admission.lock().expect("residency admission mutex");
+        let dispatch = lock.as_mut().filter(current).ok_or_else(stale)?;
+        dispatch.row = Some(row);
+        dispatch.settling = None;
+        Ok(())
     }
 }
 
@@ -277,6 +460,11 @@ impl PoolAdmission for ResidencyGate {
         }
     }
 
+    fn settle(&self, prompt: u64, output: u64) -> Option<quip_agent::executor::PoolSettlement<'_>> {
+        self.stores.as_ref().filter(|gate| gate.variable())?;
+        Some(Box::pin(self.adjust(prompt, output)))
+    }
+
     fn begin(&self, prompt: u64, output: u64) -> Result<(), ModelError> {
         let mut dispatch = self.admission.lock().expect("residency admission mutex");
         let row = dispatch
@@ -289,7 +477,10 @@ impl PoolAdmission for ResidencyGate {
                 "the previous Mac request is still active",
             ));
         }
-        if output == 0 || prompt.saturating_add(output) > row.gate.rows.window {
+        if row.gate.variable() && row.settled.take() != Some((prompt, output)) {
+            return Err(stale());
+        }
+        if output == 0 || prompt.saturating_add(output) > row.reservation.window() {
             return Err(ModelError::new(
                 ErrorKind::ContextOverflow,
                 "the request exceeds the checked Mac row window",
@@ -308,6 +499,9 @@ impl PoolAdmission for ResidencyGate {
             .ok_or_else(|| {
                 ModelError::new(ErrorKind::Backend, "Mac row dispatch was not prepared")
             })?;
+        if row.gate.variable() && !row.gate.open() {
+            return Err(stale());
+        }
         row.prepared = false;
         row.reservation.dispatched();
         row.state = Stream::Sent;
@@ -336,3 +530,6 @@ impl PoolAdmission for ResidencyGate {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

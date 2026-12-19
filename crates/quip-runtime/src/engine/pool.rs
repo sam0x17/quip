@@ -221,6 +221,9 @@ struct Row {
     order: Order,
     slot: usize,
     phase: Phase,
+    // Removing an orphan on a confirmed unload drops this sender and
+    // interrupts the detached poll even if the next model stays busy.
+    drain_watch: Option<oneshot::Sender<()>>,
     overlap: bool,
     /// A count observes dispatched neighbours but does not itself take
     /// backend sequence memory or require stream cancellation.
@@ -359,6 +362,17 @@ impl Plan {
 }
 
 impl State {
+    fn draining_row(&mut self, drain: Drain) -> Option<&mut Row> {
+        if self.generation != drain.generation {
+            return None;
+        }
+        self.rows.get_mut(&drain.ticket).filter(|row| {
+            row.slot == drain.slot
+                && row.order.request.copy == drain.copy
+                && matches!(row.phase, Phase::Draining(_) | Phase::Orphaned)
+        })
+    }
+
     fn close(&mut self) {
         self.accepting = false;
         self.wake_group();
@@ -604,6 +618,7 @@ impl State {
                 order,
                 slot,
                 phase: Phase::Reserved,
+                drain_watch: None,
                 overlap: false,
                 count_overlap: None,
                 prepared: std::sync::Weak::new(),
@@ -737,15 +752,28 @@ impl Ledger {
     pub fn activity(&self) -> Activity {
         let mut state = self.lock();
         state.expire(Instant::now());
-        Self::summarize(&state, None)
+        Self::summarize(&state, None, None)
     }
 
     /// Sample slots and counters under one lock. Unlike scheduler activity
     /// checks a display refresh never expires a row or grants a waiter.
     pub(in crate::engine) fn snapshot(&self, snapshot: &mut SlotSnapshot) -> Activity {
         let state = self.lock();
-        let activity = Self::summarize(&state, Some(&mut snapshot.owners));
-        let slots = state.copies.iter().map(|copy| copy.slots.len()).sum();
+        let activity = Self::summarize(&state, Some(&mut snapshot.owners), None);
+        // An oMLX worker switches aliases. Show the active alias's cap,
+        // or its largest checked allocation before the first reservation.
+        let slots = if matches!(state.plan, Plan::Mac { .. }) {
+            state
+                .rows
+                .values()
+                .next()
+                .map(|row| &state.copies[row.order.request.copy])
+                .or_else(|| state.copies.iter().find(|copy| copy.resident))
+                .or_else(|| state.copies.iter().max_by_key(|copy| copy.slots.len()))
+                .map_or(0, |copy| copy.slots.len())
+        } else {
+            state.copies.iter().map(|copy| copy.slots.len()).sum()
+        };
         let shared_tokens = state.shared_tokens();
         snapshot.pool = state.accepting.then(|| quip_types::EnginePool {
             slots,
@@ -766,12 +794,31 @@ impl Ledger {
         activity
     }
 
-    fn summarize(state: &State, mut slots: Option<&mut Vec<(SessionId, usize)>>) -> Activity {
+    /// A child requesting one model must not inherit another alias's load.
+    pub(in crate::engine) fn copy_activity(&self, copy: usize) -> Activity {
+        Self::summarize(&self.lock(), None, Some(copy))
+    }
+
+    fn summarize(
+        state: &State,
+        mut slots: Option<&mut Vec<(SessionId, usize)>>,
+        copy: Option<usize>,
+    ) -> Activity {
         let mut activity = Activity {
-            queued: state.waiting.len(),
+            queued: match copy {
+                None => state.waiting.len(),
+                Some(index) => state
+                    .waiting
+                    .values()
+                    .filter(|wait| wait.order.request.copy == index)
+                    .count(),
+            },
             ..Default::default()
         };
         for row in state.rows.values() {
+            if copy.is_some_and(|index| index != row.order.request.copy) {
+                continue;
+            }
             match row.phase {
                 Phase::Reserved | Phase::PendingStore | Phase::Streaming => {
                     activity.in_flight += 1;
@@ -856,17 +903,22 @@ impl Ledger {
         }
     }
 
-    /// Call only after the backend confirmed that this alias was unloaded.
+    /// Call inside the residency switch after the backend confirmed the
+    /// unload, before admitting fresh work on this alias. A freed oMLX
+    /// alias clears even streams that never acknowledged cancellation.
     pub fn unloaded(&self, copy: usize) -> bool {
         let mut state = self.lock();
-        if copy >= state.copies.len()
-            || state
-                .rows
-                .values()
-                .any(|row| row.order.request.copy == copy)
+        let mac = matches!(state.plan, Plan::Mac { .. });
+        if (mac && !state.accepting)
+            || copy >= state.copies.len()
+            || state.rows.values().any(|row| {
+                row.order.request.copy == copy && !(mac && matches!(row.phase, Phase::Orphaned))
+            })
         {
             return false;
         }
+        // Validate the whole alias before releasing any orphan or weight.
+        state.rows.retain(|_, row| row.order.request.copy != copy);
         state.copies[copy].resident = false;
         state.copies[copy].slots.fill(Cache::default());
         state.grant(Instant::now());
@@ -891,18 +943,30 @@ impl Ledger {
             .collect()
     }
 
-    /// The backend is idle, but a stopped stream can still be storing.
-    /// Its measured writer delay is independent of the orphan timeout.
-    pub(crate) fn drain_writing(&self, drain: Drain) {
+    /// Only the detached owner of an abandoned Mac stream watches it.
+    /// A removal before the first poll is also a completed wait.
+    pub(in crate::engine) async fn drain_removed(&self, drain: Drain) {
+        let removed = {
+            let mut state = self.lock();
+            let Some(row) = state.draining_row(drain) else {
+                return;
+            };
+            let (watch, removed) = oneshot::channel();
+            row.drain_watch = Some(watch);
+            removed
+        };
+        let _ = removed.await;
+    }
+
+    /// Claim the writer only if the idle reply still refers to the
+    /// abandoned stream. An unload can race the last poll of that reply.
+    pub(crate) fn drain_writing(&self, drain: Drain) -> bool {
         let mut state = self.lock();
-        if state.generation == drain.generation
-            && let Some(row) = state.rows.get_mut(&drain.ticket)
-            && row.slot == drain.slot
-            && row.order.request.copy == drain.copy
-            && matches!(row.phase, Phase::Draining(_) | Phase::Orphaned)
-        {
-            row.phase = Phase::Writing;
-        }
+        let Some(row) = state.draining_row(drain) else {
+            return false;
+        };
+        row.phase = Phase::Writing;
+        true
     }
 
     pub fn confirm_idle(&self, drain: Drain) {
@@ -969,11 +1033,28 @@ impl Ledger {
             let summary = previous.map(|pos| pos.summary).unwrap_or_default();
             (order, state.enqueue(order), summary)
         };
-        let grant = Reservation::wait(self.clone(), order, receive, summary);
-        let Some(report) = report else {
-            return grant.await;
+        let mut held = Reservation {
+            window: request.tokens,
+            summary,
+            ledger: self.clone(),
+            order,
+            slot: 0,
         };
-        tokio::pin!(grant);
+        held.slot = self.wait_for_slot(order, receive, report).await?;
+        Ok(held)
+    }
+
+    // Initial grants and growth after counting share one queue. The
+    // caller keeps the reservation guard until it collects the grant.
+    async fn wait_for_slot(
+        &self,
+        order: Order,
+        mut receive: oneshot::Receiver<Result<usize, Refusal>>,
+        report: Option<&(dyn Fn(u32) + Sync)>,
+    ) -> Result<usize, Refusal> {
+        let Some(report) = report else {
+            return receive.await.map_err(|_| Refusal::Draining)?;
+        };
         loop {
             let (ahead, orphaned) = {
                 let state = self.lock();
@@ -994,7 +1075,7 @@ impl Ledger {
             };
             tokio::select! {
                 biased;
-                result = &mut grant => return result,
+                result = &mut receive => return result.map_err(|_| Refusal::Draining)?,
                 _ = std::future::ready(()), if orphaned => return Err(Refusal::Draining),
                 _ = async {
                     report(u32::try_from(ahead).unwrap_or(u32::MAX));
@@ -1008,6 +1089,9 @@ impl Ledger {
 /// The guard exists before the first await. Dropping an unanswered wait
 /// and dropping a grant its task has not polled yet both give room back.
 pub struct Reservation {
+    // The live charge may change after counting. Only the original
+    // window identifies a retry, including its saved summary chunks.
+    window: u64,
     pub(crate) summary: SummaryRetry,
     ledger: Ledger,
     order: Order,
@@ -1027,8 +1111,19 @@ impl Reservation {
             && self.ledger.lock().accepting
     }
 
+    pub(in crate::engine) fn window(&self) -> u64 {
+        self.window
+    }
+
+    fn original_request(&self) -> Request {
+        Request {
+            tokens: self.window,
+            ..self.order.request
+        }
+    }
+
     pub(crate) fn resume_summary(&mut self, position: &Position) {
-        if position.matches(&self.ledger, self.order.request) {
+        if position.matches(&self.ledger, self.original_request()) {
             self.summary = position.summary.clone();
         }
     }
@@ -1037,24 +1132,11 @@ impl Reservation {
         Position {
             summary: self.summary.clone(),
             ledger: Arc::downgrade(&self.ledger.0),
-            order: self.order,
+            order: Order {
+                request: self.original_request(),
+                ..self.order
+            },
         }
-    }
-
-    async fn wait(
-        ledger: Ledger,
-        order: Order,
-        receive: oneshot::Receiver<Result<usize, Refusal>>,
-        summary: SummaryRetry,
-    ) -> Result<Self, Refusal> {
-        let mut held = Self {
-            summary,
-            ledger,
-            order,
-            slot: 0,
-        };
-        held.slot = receive.await.map_err(|_| Refusal::Draining)??;
-        Ok(held)
     }
 
     pub fn slot(&self) -> usize {
@@ -1097,7 +1179,15 @@ impl Reservation {
     /// Before sending any model bytes, adjust for the measured count.
     /// Growth that needs more space releases the old reservation and waits
     /// with its original ticket. Two growers cannot deadlock each other.
-    pub async fn settle(mut self, tokens: u64) -> Result<Self, Refusal> {
+    pub async fn settle(self, tokens: u64) -> Result<Self, Refusal> {
+        self.settle_reporting(tokens, None).await
+    }
+
+    pub(crate) async fn settle_reporting(
+        mut self,
+        tokens: u64,
+        report: Option<&(dyn Fn(u32) + Sync)>,
+    ) -> Result<Self, Refusal> {
         let ticket = self.order.ticket;
         let receive = {
             let mut state = self.ledger.lock();
@@ -1124,7 +1214,10 @@ impl Reservation {
             }
         };
         if let Some(receive) = receive {
-            self.slot = receive.await.map_err(|_| Refusal::Draining)??;
+            self.slot = self
+                .ledger
+                .wait_for_slot(self.order, receive, report)
+                .await?;
         }
         Ok(self)
     }
@@ -1330,6 +1423,15 @@ impl Reservation {
             recovery.clean = error.is_none().then(Instant::now);
         }
         overlap
+    }
+
+    /// Only the writer responsible for this reservation may acknowledge
+    /// the previous store. Growth must never give up an unfinished write.
+    pub(crate) fn stored(&mut self) {
+        let mut state = self.ledger.lock();
+        let row = state.rows.get_mut(&self.order.ticket).expect("held row");
+        assert!(matches!(row.phase, Phase::PendingStore));
+        row.phase = Phase::Reserved;
     }
 
     /// A fixed row stays fully charged while it queues for the same

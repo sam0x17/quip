@@ -33,7 +33,7 @@ fn png_file(width: u32, height: u32, total: usize, seed: usize) -> Vec<u8> {
 }
 
 /// A distinct 1 KiB file declaring a 1920 x 1080 screenshot (2,042 tokens).
-fn screenshot(fixture: &Fixture, seed: usize) -> BlobRef {
+pub(super) fn screenshot(fixture: &Fixture, seed: usize) -> BlobRef {
     store(fixture, &png_file(1920, 1080, 1024, seed), "image/png")
 }
 
@@ -67,7 +67,7 @@ fn store(fixture: &Fixture, bytes: &[u8], media_type: &str) -> BlobRef {
         .unwrap()
 }
 
-fn user_image(text: &str, source: BlobRef) -> NodePayload {
+pub(super) fn user_image(text: &str, source: BlobRef) -> NodePayload {
     let mut message = Message::text(Role::User, text);
     message.content.push(ContentBlock::Image { source });
     NodePayload::Message(message)
@@ -135,7 +135,7 @@ fn with_images(fixture: &mut Fixture, endpoint: EndpointConfig, images: ImageTok
         .into();
 }
 
-fn sent_images(request: &Value) -> Vec<usize> {
+pub(super) fn sent_images(request: &Value) -> Vec<usize> {
     request["messages"]
         .as_array()
         .unwrap()

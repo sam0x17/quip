@@ -1,4 +1,5 @@
 mod rows;
+mod switching;
 use rows::{Row, StoreGate};
 
 use super::{
@@ -938,6 +939,7 @@ impl Unload for OmlxUnloader {
 /// unload. The admission lasts as long as the slot's lease. A loaded model
 /// that would not unload refuses the dispatch with the residency's state.
 struct ResidencyGate {
+    window: Option<u64>,
     exclusive: bool,
     gate: Arc<dyn InferenceGate>,
     residency: Arc<Residency>,
@@ -950,6 +952,7 @@ struct ResidencyGate {
 
 struct Dispatch {
     admission: Admission,
+    settling: Option<Arc<()>>,
     engine: Option<Box<dyn Send>>,
     row: Option<Row>,
 }
@@ -1000,20 +1003,41 @@ impl InferenceGate for ResidencyGate {
         &self,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<(), String>> + Send + '_>> {
         Box::pin(async move {
+            // A model switch must never wait behind a row assigned to
+            // the next model. Fixed launches have just one alias.
+            let admit = || {
+                self.residency
+                    .admit_window(&self.model, self.session, self.exclusive)
+            };
+            let early = if self.stores.as_ref().is_some_and(|s| s.variable()) {
+                Some(admit().await?)
+            } else {
+                None
+            };
             let (row, engine) = if let Some(gate) = &self.stores {
                 let (root, alone, position) =
                     self.request.lock().expect("row request mutex").clone();
-                let row = gate.reserve(root, self.session, alone, position).await?;
+                let row = gate
+                    .reserve(
+                        root,
+                        self.session,
+                        alone,
+                        position,
+                        &self.model,
+                        self.window,
+                    )
+                    .await?;
                 (Some(row), Some(self.gate.acquire()?))
             } else {
                 (None, None)
             };
-            let admission = self
-                .residency
-                .admit_window(&self.model, self.session, self.exclusive)
-                .await?;
+            let admission = match early {
+                Some(admission) => admission,
+                None => admit().await?,
+            };
             self.gate.check_dispatch().await?;
             let dispatch = Dispatch {
+                settling: None,
                 admission,
                 engine,
                 row,
@@ -1116,9 +1140,17 @@ impl ManagedInference {
         idle: Option<Duration>,
         rows: Option<(Rows, Duration, u32)>,
     ) -> RuntimeResult<Self> {
-        let stores = rows
-            .map(|settings| StoreGate::new(settings, admission.clone()))
-            .transpose()?;
+        Self::with_layout(admission, first, idle, rows, None)
+    }
+
+    fn with_layout(
+        admission: OmlxAdmission,
+        first: OpenAiProvider,
+        idle: Option<Duration>,
+        rows: Option<(Rows, Duration, u32)>,
+        variable: Option<switching::VariablePlan>,
+    ) -> RuntimeResult<Self> {
+        let (residency, stores) = StoreGate::bind(&admission, idle, rows, variable)?;
         let mut slots = Vec::with_capacity(admission.aliases().len());
         for (slot, (alias, model)) in admission
             .aliases()
@@ -1144,7 +1176,7 @@ impl ManagedInference {
                 model_id: model.clone(),
                 provider: provider.with_omlx_thinking_budget(),
                 permit: Arc::new(Semaphore::new(
-                    rows.map_or(1, |(rows, _, _)| rows.count.into()),
+                    stores.as_ref().map_or(1, |gate| gate.limit(slot)),
                 )),
                 stores: stores.clone(),
                 gate: Arc::new(SlotGate {
@@ -1154,12 +1186,11 @@ impl ManagedInference {
                 assigned: Arc::new(AtomicUsize::new(0)),
             });
         }
-        let unloader = admission.unloader().map_err(engine_error)?;
         Ok(Self {
             #[cfg(test)]
             workers: None,
             slots: slots.into(),
-            residency: Residency::new(Arc::new(unloader), idle),
+            residency,
         })
     }
 
@@ -1298,26 +1329,22 @@ impl ManagedInference {
             .any(|slot| slot.fixed.as_ref().is_some_and(FixedPool::retiring))
     }
 
-    /// Fixed rows currently require one slot serving one model.
+    /// All Mac aliases in this generation share the writer and ledger.
     pub(crate) fn observe_pool(
         &self,
         observer: impl Fn(crate::capacity::health::PoolEventKind) + Send + Sync + 'static,
     ) {
-        if let [slot] = self.slots.as_ref()
-            && let Some(stores) = &slot.stores
-        {
+        if let Some(stores) = self.slots.first().and_then(|slot| slot.stores.as_ref()) {
             stores.observe(Box::new(observer));
         }
     }
 
     fn checked_pool(&self, model: &str) -> Option<&StoreGate> {
-        let [slot] = self.slots.as_ref() else {
-            return None;
-        };
-        if slot.model_id != model {
-            return None;
-        }
-        slot.stores.as_deref()
+        self.slots
+            .iter()
+            .find(|slot| slot.model_id == model)?
+            .stores
+            .as_deref()
     }
 
     pub(crate) fn pool_status(&self, model: &str) -> Option<quip_types::PoolStatus> {
@@ -1330,7 +1357,7 @@ impl ManagedInference {
     /// The original measurement remains the basis for the chat window
     /// when live admission temporarily restricts simultaneous requests.
     pub(crate) fn checked_rows(&self, model: &str) -> Option<Rows> {
-        Some(self.checked_pool(model)?.rows)
+        self.checked_pool(model)?.fixed_rows()
     }
 
     /// Only a checked pool can grant more than one sequence per instance.
@@ -1343,7 +1370,7 @@ impl ManagedInference {
         if let Some(pool) = self.fixed_pool(model) {
             return Some(pool.sequences());
         }
-        Some(self.checked_pool(model)?.agent_sequences())
+        Some(self.checked_pool(model)?.agent_sequences(model))
     }
 
     pub(crate) fn has_orphaned_rows(&self) -> bool {
@@ -1411,6 +1438,21 @@ impl ManagedInference {
             // The controller already counts requests waiting for a route.
             let (active, _) = group.activity(slots);
             return (active, 0);
+        }
+        if let Some(gate) = self.slots.first().and_then(|slot| slot.stores.as_ref())
+            && gate.variable()
+        {
+            let assigned = self
+                .slots
+                .iter()
+                .filter(|slot| model.is_none_or(|id| id == slot.model_id))
+                .map(|slot| slot.assigned.load(Ordering::Relaxed) as u64)
+                .sum::<u64>();
+            let (active, serving) = match model {
+                Some(id) => gate.load(id),
+                None => gate.activity(include_orphans, slots),
+            };
+            return (active, assigned.saturating_sub(serving));
         }
         self.slots
             .iter()
@@ -1487,6 +1529,7 @@ impl ManagedInference {
             });
         }
         let gate = Arc::new(ResidencyGate {
+            window: requested,
             exclusive,
             gate: slot.gate.clone(),
             residency: self.residency.clone(),
@@ -1498,10 +1541,12 @@ impl ManagedInference {
         });
         if let Some(stores) = &slot.stores {
             let dispatch = gate.clone();
-            provider =
-                provider.with_omlx_row_dispatch(stores.writer.clone(), stores.hold, move || {
-                    quip_agent::executor::PoolAdmission::dispatched(&*dispatch)
-                });
+            let sent = move || quip_agent::executor::PoolAdmission::dispatched(&*dispatch);
+            provider = if stores.variable() {
+                provider.with_omlx_pool_dispatch(sent)
+            } else {
+                provider.with_omlx_row_dispatch(stores.writer.clone(), stores.hold, sent)
+            };
         }
         Some(ManagedRoute {
             provider,
@@ -1584,7 +1629,7 @@ mod tests {
         );
     }
 
-    fn row_fixture() -> (OmlxAdmission, OpenAiProvider) {
+    pub(super) fn row_fixture() -> (OmlxAdmission, OpenAiProvider) {
         let admission = OmlxAdmission(Arc::new(AdmissionState {
             open: AtomicBool::new(true),
             transition: Arc::new(tokio::sync::RwLock::new(())),

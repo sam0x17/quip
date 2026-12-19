@@ -6,7 +6,7 @@
 use crate::{
     compaction::{SummaryFailure, SummaryFinish, SummaryProvider, SummaryRequest, SummaryResponse},
     context::NativeProjection,
-    executor::PoolAdmission,
+    executor::{PoolAdmission, SummaryWait},
     untrusted::{self, DataSource, Marking, MessageOrigin, Provenance},
 };
 use quip_models::{
@@ -958,6 +958,7 @@ impl SummaryProvider for ProviderSummarizer<'_> {
             request,
             &mut None,
             self.control_tokens,
+            None,
         )
         .await
     }
@@ -970,16 +971,22 @@ impl SummaryProvider for ProviderSummarizer<'_> {
 pub(crate) struct InTurnSummarizer<'a> {
     provider: &'a ModelProvider,
     pool: Option<&'a dyn PoolAdmission>,
+    wait: SummaryWait<'a>,
     /// The latest request's transient failure, if it had one.
     pub(crate) transient: Option<ModelError>,
     control_tokens: Option<&'static [&'static str]>,
 }
 
 impl<'a> InTurnSummarizer<'a> {
-    pub(crate) fn new(provider: &'a ModelProvider, pool: Option<&'a dyn PoolAdmission>) -> Self {
+    pub(crate) fn new(
+        provider: &'a ModelProvider,
+        pool: Option<&'a dyn PoolAdmission>,
+        wait: SummaryWait<'a>,
+    ) -> Self {
         Self {
             provider,
             pool,
+            wait,
             transient: None,
             control_tokens: None,
         }
@@ -1008,6 +1015,7 @@ impl SummaryProvider for InTurnSummarizer<'_> {
             request,
             &mut failed,
             self.control_tokens,
+            Some(&mut self.wait),
         )
         .await;
         self.transient = failed.filter(ModelError::is_transient);
@@ -1024,6 +1032,7 @@ async fn summarize(
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
     control_tokens: Option<&'static [&'static str]>,
+    progress: Option<&mut SummaryWait<'_>>,
 ) -> Result<SummaryResponse, SummaryFailure> {
     if !request.tools.is_empty() {
         return Err(SummaryFailure::InvalidRequest(
@@ -1058,14 +1067,7 @@ async fn summarize(
     if let Some(tokens) = control_tokens {
         neutralize_request(&mut request, tokens);
     }
-    if let Some(pool) = pool {
-        pool.begin(prompt, u64::from(max_output_tokens))
-            .map_err(summary_failure)?;
-    }
-    let mut fail = |mut error: ModelError| {
-        if let Some(pool) = pool {
-            crate::executor::pool_refusal(pool, &mut error);
-        }
+    let mut classify = |error: ModelError| {
         *failed = Some(error.clone());
         if pool.is_some()
             && matches!(
@@ -1080,6 +1082,28 @@ async fn summarize(
         } else {
             summary_failure(error)
         }
+    };
+    if let Some(pool) = pool {
+        let output = u64::from(max_output_tokens);
+        if let Some(wait) = pool.settle(prompt, output) {
+            match progress {
+                Some(progress) => progress.settle(wait).await,
+                None => wait.await,
+            }
+            .map_err(|mut error| {
+                crate::executor::mark_pool_retry(&mut error);
+                classify(error)
+            })?;
+        }
+        pool.begin(prompt, output).map_err(summary_failure)?;
+    }
+    // Only a prepared request can end a stream. A refusal while
+    // adjusting the reservation shares the same retry budget above.
+    let mut fail = |mut error: ModelError| {
+        if let Some(pool) = pool {
+            crate::executor::pool_refusal(pool, &mut error);
+        }
+        classify(error)
     };
     // A summary's events reach no one, so it leaves the provider's own
     // notices for the next turn step.

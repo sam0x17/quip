@@ -660,6 +660,7 @@ impl Workers {
             index,
             Reservation {
                 ledger: domains[index].worker.ledger.clone(),
+                window: order.request.tokens,
                 order,
                 slot,
                 summary: SummaryRetry::default(),

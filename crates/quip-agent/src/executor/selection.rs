@@ -66,8 +66,8 @@ impl Executor {
         self.tool_permitted(name, permissions) && filter.enables(name)
     }
 
-    /// Whether a request prepared for `permissions` and `filter` may still
-    /// be sent: neither changed, and no external family with tools in its
+    /// Whether the original permissions, tool filter and image policy
+    /// still apply, and no external family with tools in the request's
     /// context was switched off while it was prepared or counted. A
     /// selection that cannot be read is a change; the next check reads it
     /// again and stops the run there.
@@ -76,6 +76,7 @@ impl Executor {
         loaded: &LoadedContext,
         permissions: Option<AgentPermissions>,
         filter: &ToolFilter,
+        block_images: bool,
     ) -> bool {
         self.current_permissions() == Ok(permissions)
             && self
@@ -85,5 +86,6 @@ impl Executor {
                 .current_tool_filter(loaded.branch.session_id)
                 .await
                 .is_ok_and(|latest| latest == *filter)
+            && self.images_blocked() == block_images
     }
 }

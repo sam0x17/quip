@@ -137,7 +137,6 @@ struct RowStores {
     writer: Arc<Semaphore>,
     hold: Duration,
     pending: Arc<Mutex<bool>>,
-    dispatch: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 
 impl RowStores {
@@ -246,6 +245,7 @@ pub struct OpenAiProvider {
     client: Client,
     skip_cache_store: bool,
     row_stores: Option<Arc<RowStores>>,
+    row_dispatch: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     slot: Option<Arc<SlotBinding>>,
     dispatch_guard: Option<Arc<DispatchGuard>>,
     prompt_progress: bool,
@@ -321,6 +321,7 @@ impl OpenAiProvider {
             client,
             skip_cache_store: false,
             row_stores: None,
+            row_dispatch: None,
             slot: None,
             dispatch_guard: None,
             prompt_progress: false,
@@ -396,7 +397,7 @@ impl OpenAiProvider {
         if let Some(binding) = &self.slot
             && (self.profile.protocol != ProviderProtocol::LlamaCpp
                 || self.profile.model != binding.model
-                || self.row_stores.is_some()
+                || self.row_dispatch.is_some()
                 || request.id_slot.is_some())
         {
             return Err(ModelError::new(
@@ -425,8 +426,19 @@ impl OpenAiProvider {
             writer,
             hold,
             pending: Arc::default(),
-            dispatch: Arc::new(dispatch),
         }));
+        self.row_dispatch = Some(Arc::new(dispatch));
+        self
+    }
+
+    /// The managed pool already holds each row through its cache write.
+    /// Mark the stream sent only after encoding, even if writes are disabled.
+    pub fn with_omlx_pool_dispatch(
+        mut self,
+        dispatch: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.row_stores = None;
+        self.row_dispatch = Some(Arc::new(dispatch));
         self
     }
 
@@ -654,17 +666,12 @@ impl OpenAiProvider {
             request = request.bearer_auth(key);
         }
         let row = match &self.row_stores {
-            Some(stores) => {
-                let held = if self.skip_cache_store {
-                    None
-                } else {
-                    Some(stores.begin().await?)
-                };
-                (stores.dispatch)()?;
-                held
-            }
-            None => None,
+            Some(stores) if !self.skip_cache_store => Some(stores.begin().await?),
+            _ => None,
         };
+        if let Some(dispatch) = &self.row_dispatch {
+            dispatch()?;
+        }
         if let Some(slot) = slot {
             let checked = match (slot.check, &self.dispatch_guard) {
                 (Some(check), Some(guard)) => {

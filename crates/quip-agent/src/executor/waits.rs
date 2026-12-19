@@ -1,8 +1,9 @@
 //! What a turn waits for before its model request goes out, so that its
 //! preview can say so: the engine, a free inference slot or the model.
 
-use super::{InferenceGate, PoolAdmission, preview::Progress};
-use quip_types::{TURN_WAIT_GRACE_MS, TurnWait};
+use super::{Cancellation, InferenceGate, PoolAdmission, PoolSettlement, preview::Progress};
+use quip_models::{ErrorKind, ModelError};
+use quip_types::{TURN_WAIT_GRACE_MS, TurnPhase, TurnWait};
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
@@ -27,7 +28,7 @@ tokio::task_local! {
     static ROUTE_WAIT: watch::Sender<TurnWait>;
 }
 
-/// Name what a route or dispatch check waits for. For example,
+/// Name what a route, dispatch check or reservation waits for. For example,
 /// a router whose request waits for the engine to load the model calls it
 /// with [`TurnWait::Model`]. Outside routing or dispatch it does nothing.
 pub fn name_route_wait(wait: TurnWait) {
@@ -56,6 +57,39 @@ pub(super) async fn named<F: Future>(
     initial: TurnWait,
     route: F,
 ) -> F::Output {
+    observe(progress, initial, route, false).await
+}
+
+/// In-turn compaction can queue for more space on each summary chunk.
+/// Leave its phase alone unless the wait actually becomes visible.
+pub(crate) struct SummaryWait<'a> {
+    progress: &'a mut Progress,
+    pub(super) stop: &'a Cancellation,
+}
+
+impl<'a> SummaryWait<'a> {
+    pub(super) fn new(progress: &'a mut Progress, stop: &'a Cancellation) -> Self {
+        Self { progress, stop }
+    }
+
+    pub(crate) async fn settle(&mut self, wait: PoolSettlement<'_>) -> Result<(), ModelError> {
+        // A boundary pause must also drop a queued summary. Compaction
+        // already watches the run cancellation and engine revocation.
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() =>
+                Err(ModelError::new(ErrorKind::Cancelled, "summary cancelled before dispatch")),
+            result = observe(self.progress, TurnWait::Queued { ahead: 0 }, wait, true) => result,
+        }
+    }
+}
+
+async fn observe<F: Future>(
+    progress: &mut Progress,
+    initial: TurnWait,
+    route: F,
+    compacting: bool,
+) -> F::Output {
     let (named, mut wait) = watch::channel(initial);
     let route = ROUTE_WAIT.scope(named, route);
     tokio::pin!(route);
@@ -64,12 +98,19 @@ pub(super) async fn named<F: Future>(
         output = &mut route => return output,
         () = tokio::time::sleep(GRACE) => {}
     }
+    if compacting {
+        progress.phase(TurnPhase::WaitingForModel);
+    }
     loop {
         progress.wait(Some(*wait.borrow_and_update()));
         tokio::select! {
             biased;
             output = &mut route => {
-                progress.wait(None);
+                if compacting {
+                    progress.phase(TurnPhase::Compacting);
+                } else {
+                    progress.wait(None);
+                }
                 return output;
             }
             Ok(()) = wait.changed() => {}

@@ -2,6 +2,122 @@
 //! Only the chosen model supplies levels and context options here.
 use super::*;
 
+// The GPU tab and Cancel run before the panel. On the context row,
+// bare editing keys then take precedence over navigation and Apply.
+struct Shortcuts<'a> {
+    keymap: &'a Keymap,
+    allocation: bool,
+    context: Option<&'a ContextView>,
+    focused: bool,
+}
+
+impl Shortcuts<'_> {
+    fn action(&self, code: KeyCode) -> Option<KeyAction> {
+        let key = KeyEvent::new(code, KeyModifiers::NONE);
+        self.keymap.first_match(order::SELECT, &key).or_else(|| {
+            (self.allocation && self.keymap.matches(KeyAction::TuiInputTab, &key))
+                .then_some(KeyAction::TuiInputTab)
+        })
+    }
+
+    fn edits(&self, code: KeyCode) -> bool {
+        !matches!(
+            self.action(code),
+            Some(TuiSelectCancel | KeyAction::TuiInputTab)
+        )
+    }
+
+    fn detail(&self, view: &ContextView) -> String {
+        let home = self.edits(KeyCode::Home);
+        if view.external {
+            let default = if home {
+                "Home selects the default,"
+            } else {
+                "Default:"
+            };
+            return format!(
+                "{default} {}. Lower ceilings compact this chat sooner.",
+                context_window(view.default)
+            );
+        }
+        let mut detail = if view.full_available() {
+            if self.edits(KeyCode::End) {
+                "End pins 1M for this chat. Other requests may queue."
+            } else {
+                "A 1M context may queue other requests."
+            }
+        } else if view.full_requested {
+            "This chat needs 1M. The current engine offers less."
+        } else if home {
+            return "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner.".into();
+        } else {
+            return "Lower ceilings compact this chat sooner.".into();
+        }.to_owned();
+        if home {
+            detail.push_str(" Home restores automatic sizing.");
+        }
+        detail
+    }
+
+    fn binding(&self, action: KeyAction) -> String {
+        selection_hint(self.keymap, action, |key| {
+            if action == TuiSelectCancel {
+                true
+            } else if self.focused {
+                !matches!(key, "left" | "right" | "home")
+                    && (key != "end" || self.context.is_some_and(|view| view.external))
+            } else {
+                action == TuiSelectConfirm
+                    || (!matches!(key, "left" | "right")
+                        && (key != "end" || self.context.is_none()))
+            }
+        })
+    }
+
+    fn navigation(&self) -> String {
+        let up = self.binding(TuiSelectUp);
+        let down = self.binding(TuiSelectDown);
+        match (up.as_str(), down.as_str()) {
+            ("up", "down") => "↑↓".into(),
+            ("", key) | (key, "") => key.into(),
+            _ => format!("{up}/{down}"),
+        }
+    }
+}
+
+// The GPU tab gets a key only if no action in SELECT matched it.
+// For a selector action, only earlier actions can have claimed it.
+pub(super) fn selection_hint(
+    keymap: &Keymap,
+    action: KeyAction,
+    active: impl Fn(&str) -> bool,
+) -> String {
+    let platform = keymap.platform();
+    let claimed = order::SELECT
+        .iter()
+        .take_while(|&&item| item != action)
+        .flat_map(|&prior| keymap.keys(prior))
+        .flat_map(|key| key.presses(&platform))
+        .collect::<crate::keymap::key::PressSet>();
+    // Only the advertised press must be free. For example, an earlier
+    // Ctrl+J claims one alias of Enter but leaves Enter itself usable.
+    let keys = keymap
+        .keys(action)
+        .iter()
+        .filter(|key| active(key.raw()))
+        .filter(|key| {
+            key.presses(&platform)
+                .next()
+                .is_some_and(|press| !claimed.contains(press))
+        })
+        .map(|key| key.raw())
+        .collect::<Vec<_>>();
+    if action == TuiSelectCancel && !keymap.configured(action) && keys.contains(&"escape") {
+        return "esc".into();
+    }
+    crate::keymap::key::format_key_text(&keys.join("/"), platform.darwin, false)
+}
+
 impl Modal {
     pub(super) fn effort_rows(
         &self,
@@ -129,25 +245,16 @@ impl Modal {
         }
 
         let controls = rows.len();
-        let detail = match panel.focus {
-            Focus::List | Focus::Effort => None,
-            Focus::Context if probing && context.as_ref().is_some_and(|view| !view.external) => None,
-            Focus::Context => context.as_ref().map(|view| {
-                if view.external {
-                    format!(
-                        "Home selects the default, {}. Lower ceilings compact this chat sooner.",
-                        context_window(view.default)
-                    )
-                } else if view.full_available() {
-                    "End pins 1M for this chat. Other requests may queue. Home restores automatic sizing.".into()
-                } else if view.full_requested {
-                    "This chat needs 1M. The current engine offers less. Home restores automatic sizing.".into()
-                } else {
-                    "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner."
-                        .into()
-                }
-            }),
+        let keys = Shortcuts {
+            keymap,
+            focused,
+            context: context.as_ref(),
+            allocation: options.allocation,
         };
+        let detail = context
+            .as_ref()
+            .filter(|view| focused && (!probing || view.external))
+            .map(|view| keys.detail(view));
         let mut notes: Vec<String> = detail.into_iter().collect();
         match &context {
             Some(view) if view.external => notes.push(view.reason.clone()),
@@ -190,7 +297,7 @@ impl Modal {
             rows.push(Line::raw(""));
         }
         rows.push(Line::styled(
-            self.effort_hint(panel, state, context.as_ref(), probing, keymap, width),
+            self.effort_hint(panel, state, probing, &keys, width),
             muted,
         ));
         rows
@@ -200,67 +307,20 @@ impl Modal {
         &self,
         panel: &Panel,
         state: &ChatModelState,
-        context: Option<&ContextView>,
         probing: bool,
-        keymap: &Keymap,
+        keys: &Shortcuts<'_>,
         width: usize,
     ) -> String {
         let model = panel.target(state);
+        let context = keys.context;
         let local = context.is_some_and(|view| !view.external);
-        let probe_key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
-        let adjust = if panel.focus == Focus::Effort {
-            if context.is_some()
-                && !keymap.matches(
-                    TuiSelectConfirm,
-                    &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
-                )
-            {
-                "End context"
-            } else {
-                ""
-            }
-        } else if local && probing {
-            "probing…"
-        } else if !local
-            || self.installs.remote
-            || keymap.first_match(order::SELECT, &probe_key).is_some()
-        {
-            "←/→ ceiling · Home automatic"
-        } else if keymap.matches(AppModelsSave, &probe_key) {
-            if self.default_target(state).is_some() {
-                "←/→ ceiling · Home automatic · p set as default"
-            } else {
-                "←/→ ceiling · Home automatic"
-            }
-        } else if self.probe_targets(model) {
-            "←/→ ceiling · Home automatic · p re-probe hardware"
-        } else if self.probe_model.is_some() && self.is_saved_default(model) {
-            "←/→ ceiling · Home automatic · quip restart before measuring"
+        let focused = keys.focused;
+        let (navigation, label) = if focused {
+            (keys.binding(TuiSelectUp), "levels")
         } else {
-            "←/→ ceiling · Home automatic · /probe to review the engine plan"
+            (keys.navigation(), "choose")
         };
-        // The context slider consumes unmodified editing keys. Only
-        // advertise bindings that still apply from the focused row.
-        let (navigation, label, confirm) = if panel.focus == Focus::Context {
-            let keys = keymap
-                .keys(TuiSelectConfirm)
-                .iter()
-                .map(|id| id.raw())
-                .filter(|key| {
-                    !matches!(*key, "left" | "right" | "home") && (*key != "end" || !local)
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            let confirm =
-                crate::keymap::key::format_key_text(&keys, keymap.platform().darwin, false);
-            (keymap.text(TuiSelectUp).to_owned(), "levels", confirm)
-        } else {
-            (
-                keymap.navigation(),
-                "choose",
-                keymap.text(TuiSelectConfirm).to_owned(),
-            )
-        };
+        let confirm = keys.binding(TuiSelectConfirm);
         let cancel = if panel.direct_effort {
             "cancel"
         } else {
@@ -269,18 +329,62 @@ impl Modal {
         let binding = |key: &str, label: &str| (!key.is_empty()).then(|| format!("{key} {label}"));
         let up = binding(&navigation, label);
         let apply = binding(&confirm, "apply");
-        let back = binding(keymap.compact_cancel("esc"), cancel);
+        let back = binding(&keys.binding(TuiSelectCancel), cancel);
         // Keep whole key bindings. Drop probe guidance first, then shorten
         // the navigation hints before sacrificing confirmation or cancel.
-        let context = panel.focus == Focus::Context;
-        let (slider, arrows) = if context && !(local && probing) {
-            ("←/→ ceiling · Home automatic", "←/→")
-        } else {
-            ("", "")
+        let editing = focused && !(local && probing);
+        let arrows = match (
+            editing && keys.edits(KeyCode::Left),
+            editing && keys.edits(KeyCode::Right),
+        ) {
+            (true, true) => "←/→",
+            (true, false) => "←",
+            (false, true) => "→",
+            (false, false) => "",
         };
+        let mut slider = Vec::new();
+        if !arrows.is_empty() {
+            slider.push(format!("{arrows} ceiling"));
+        }
+        if editing && keys.edits(KeyCode::Home) {
+            slider.push("Home automatic".into());
+        }
+        let slider = slider.join(" · ");
+        let probe_key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        let extra = if !focused {
+            if context.is_some()
+                && keys.edits(KeyCode::End)
+                && keys.action(KeyCode::End) != Some(TuiSelectConfirm)
+            {
+                "End context"
+            } else {
+                ""
+            }
+        } else if local && probing {
+            "probing…"
+        } else if !local || self.installs.remote || keys.action(probe_key.code).is_some() {
+            ""
+        } else if keys.keymap.matches(AppModelsSave, &probe_key) {
+            if self.default_target(state).is_some() {
+                "p set as default"
+            } else {
+                ""
+            }
+        } else if self.probe_targets(model) {
+            "p re-probe hardware"
+        } else if self.probe_model.is_some() && self.is_saved_default(model) {
+            "quip restart before measuring"
+        } else {
+            "/probe to review the engine plan"
+        };
+        let adjust = [slider.as_str(), extra]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         for (detail, navigate) in [
-            (adjust, true),
-            (slider, true),
+            (adjust.as_str(), true),
+            (slider.as_str(), true),
             (arrows, true),
             (arrows, false),
             ("", false),
@@ -290,7 +394,7 @@ impl Modal {
                 parts.insert(0, up.as_deref());
             }
             if !detail.is_empty() {
-                parts.insert(if context { 0 } else { parts.len() }, Some(detail));
+                parts.insert(if focused { 0 } else { parts.len() }, Some(detail));
             }
             let line = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
             if line.width() < width {

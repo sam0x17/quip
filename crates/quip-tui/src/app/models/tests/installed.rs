@@ -406,3 +406,177 @@ fn model_hint_follows_confirmation_and_tab_reaches_effort_only_without_a_scope()
     );
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn context_shortcuts_respect_cancel_before_save_and_slider_keys() {
+    let (mut app, _) = fixture();
+    settings(&mut app);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (AppModelsSave, "p"),
+        (TuiSelectCancel, "home"),
+    ]));
+    app.command("/model", &tx);
+    read_inventory(&mut app, &tx, &mut rx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    for width in [110, 48, 80, 100, 120] {
+        let text = panel_text(&app, width);
+        let hint = text.lines().last().unwrap();
+        assert!(hint.contains("enter apply · home back"), "{hint}");
+        assert!(!text.contains("Home"), "{text}");
+        if width >= 80 {
+            assert!(hint.contains("p set as default"), "{hint}");
+        }
+    }
+    app.key(key(KeyCode::Home, KeyModifiers::NONE), &tx);
+    assert!(!panel_text(&app, 120).contains("Reasoning effort"));
+    assert!(app.models.modal.is_some() && rx.try_recv().is_err());
+}
+
+#[test]
+fn context_shortcuts_hide_cancelled_arrows_and_end() {
+    let (mut app, _) = fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectCancel, "left end")]));
+    app.command("/effort", &tx);
+    assert!(!panel_text(&app, 120).contains("End context"));
+    app.key(key(KeyCode::BackTab, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    let hint = text.lines().last().unwrap();
+    assert!(hint.contains("left/end cancel"), "{hint}");
+    assert!(hint.contains("→ ceiling · Home automatic"), "{hint}");
+    assert!(!text.contains('←') && !text.contains("End pins"), "{text}");
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    assert!(app.models.modal.is_none() && rx.try_recv().is_err());
+}
+
+#[test]
+fn context_shortcuts_filter_claimed_keys_on_an_external_model() {
+    let mut app = attached();
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectUp, "right up"),
+        (TuiSelectConfirm, "end ctrl+end"),
+        (TuiSelectCancel, "end home"),
+    ]));
+    let (tx, _) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::BackTab, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    let hint = text.lines().last().unwrap();
+    assert!(hint.contains("end/ctrl+end apply · home cancel"), "{hint}");
+    assert!(hint.contains("←/→ ceiling · up levels"), "{hint}");
+    assert!(!text.contains("Home"), "{text}");
+}
+
+#[test]
+fn context_shortcuts_do_not_claim_the_gpu_tab_binding() {
+    let (mut app, _) = fixture();
+    settings(&mut app);
+    app.gpu_settings = true;
+    app.set_keymap(Keymap::test_bindings(&[
+        (KeyAction::TuiInputTab, "p home"),
+        (AppModelsSave, "p"),
+    ]));
+    let (tx, _) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    assert!(text.contains("p/home to switch"), "{text}");
+    assert!(
+        !text.contains("Home") && !text.contains("p set as default"),
+        "{text}"
+    );
+}
+
+#[test]
+fn context_shortcuts_show_end_focus_before_custom_effort_navigation() {
+    let (mut app, _) = fixture();
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectDown, "end down")]));
+    let (tx, _) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    let text = panel_text(&app, 120);
+    let hint = text.lines().last().unwrap();
+    assert!(
+        hint.contains("↑↓ choose") && hint.contains("End context"),
+        "{hint}"
+    );
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 120).contains("→ Context"));
+}
+
+#[test]
+fn context_shortcuts_hide_gpu_tab_binding_claimed_by_selector() {
+    let (mut app, _) = fixture();
+    settings(&mut app);
+    app.gpu_settings = true;
+    app.set_keymap(Keymap::test_bindings(&[
+        (KeyAction::TuiInputTab, "p home"),
+        (TuiSelectCancel, "home"),
+    ]));
+    let (tx, _) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    assert!(
+        text.contains("p to switch") && text.contains("home cancel"),
+        "{text}"
+    );
+    app.key(key(KeyCode::Home, KeyModifiers::NONE), &tx);
+    assert!(app.models.modal.is_none());
+}
+
+#[test]
+fn context_shortcuts_offer_ctrl_c_when_escape_confirms() {
+    let (mut app, _) = fixture();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectConfirm, "ctrl+[")]));
+    app.command("/effort", &tx);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
+    let text = panel_text(&app, 120);
+    assert!(text.contains("ctrl+[ apply · ctrl+c cancel"), "{text}");
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+}
+
+#[test]
+fn context_shortcuts_hide_gpu_tab_when_ctrl_i_moves_the_selection() {
+    let (mut app, _) = fixture();
+    settings(&mut app);
+    app.gpu_settings = true;
+    let (tx, _) = mpsc::channel(4);
+    app.command("/effort", &tx);
+    let text = panel_text(&app, 120);
+    assert!(text.contains("tab to switch"), "{text}");
+    assert!(text.contains("enter apply · esc cancel"), "{text}");
+
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectUp, "ctrl+i")]));
+    let text = panel_text(&app, 120);
+    assert!(!text.contains("to switch"), "{text}");
+    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 120).contains("→ ●low"));
+}
+
+#[test]
+fn context_shortcuts_keep_distinct_keys_even_when_they_share_an_alias() {
+    for (up, confirm, expected) in [
+        ("ctrl+m", "enter f8", "f8"),
+        ("ctrl+j", "enter f8", "enter/f8"),
+        ("ctrl+-", "ctrl+_ ctrl+7", "ctrl+_"),
+        ("!", "shift+! f8", "f8"),
+        ("shift+!", "! f8", "!/f8"),
+    ] {
+        let keys = Keymap::test_bindings(&[(TuiSelectUp, up), (TuiSelectConfirm, confirm)]);
+        assert_eq!(
+            effort::selection_hint(&keys, TuiSelectConfirm, |_| true),
+            expected,
+            "{up} before {confirm}"
+        );
+    }
+}

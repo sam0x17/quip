@@ -1094,3 +1094,41 @@ async fn pool_retry_uses_the_final_admission_and_survives_a_settings_refresh() {
         assert_eq!(gate.active.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn enabling_data_marking_during_a_count_rebuilds_the_prompt_before_sending() {
+    let mut model = ScriptedModel::start(true).await;
+    let (mut fixture, _, gate) = queued_fixture(&model, AgentPermissions::FULL);
+    let security = Arc::new(Mutex::new(SecurityPreferences::OFF));
+    let read = security.clone();
+    fixture.executor.security = Some(Arc::new(move || *read.lock().unwrap()));
+    let script = async {
+        let (stream, first) = model.next().await;
+        assert!(is_count(&first));
+        *security.lock().unwrap() = SecurityPreferences::default();
+        count(stream).await;
+        loop {
+            let (stream, request) = model.next().await;
+            if is_count(&request) {
+                count(stream).await;
+            } else {
+                say(stream, "Done.").await;
+                break request;
+            }
+        }
+    };
+    let (outcome, request) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), Cancellation::new()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.unwrap(), TurnOutcome::Completed);
+    assert_eq!(gate.active.load(Ordering::SeqCst), 0);
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Instructions and data"));
+}

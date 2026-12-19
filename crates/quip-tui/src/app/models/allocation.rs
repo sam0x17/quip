@@ -41,7 +41,7 @@ pub(in crate::app) fn header(
         }
         line.push_span(" ");
     }
-    let key = keys.text(TuiInputTab);
+    let key = super::effort::selection_hint(keys, TuiInputTab, |_| true);
     let hint = format!(" {key} to switch");
     if !key.is_empty() && line.width() + hint.width() <= usize::from(width) {
         line.push_span(Span::styled(hint, role("dim")));

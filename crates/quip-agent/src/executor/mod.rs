@@ -50,6 +50,7 @@ use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
+pub(crate) use waits::SummaryWait;
 pub use waits::{QueuePlace, RouteAdmission, name_route_wait, queue_place};
 
 use crate::{
@@ -244,6 +245,10 @@ impl PoolRetry {
     }
 }
 
+/// A variable reservation may have to give up its slot and wait for
+/// the measured request to fit.
+pub type PoolSettlement<'a> = Pin<Box<dyn Future<Output = Result<(), ModelError>> + Send + 'a>>;
+
 /// One managed, shared context pool. Preparing the route holds no
 /// reservation. The dispatch check reserves a row, then every generation
 /// and summary chunk declares its full size before sending model bytes.
@@ -268,6 +273,19 @@ pub trait PoolAdmission: Send + Sync {
     /// A tokenizer refusal can be shared pressure even when a sibling
     /// finished while the count was in flight.
     fn end_count(&self, _error: Option<&mut ModelError>) {}
+
+    /// Adjust a provisional reservation before each call to `begin`. The
+    /// prompt includes staged mail, or is the current chunk's estimate
+    /// for a summary. The pool accounts for any extra safety margin.
+    /// Fixed windows need no adjustment. A waiting future must be safe to
+    /// drop, with no stream to end if cancelled or refused. Keep the
+    /// original queue position while waiting and use [`name_route_wait`]
+    /// for position changes. A completed wait need not lead to a send if
+    /// the permission check or the route changes in the meantime.
+    fn settle(&self, _prompt: u64, _output: u64) -> Option<PoolSettlement<'_>> {
+        None
+    }
+
     fn begin(&self, prompt: u64, output: u64) -> Result<(), ModelError>;
     /// Called by a managed provider after any cache write wait, immediately
     /// before sending model bytes. A cancelled wait has no active stream.
@@ -295,7 +313,7 @@ pub(crate) fn pool_refusal(pool: &dyn PoolAdmission, error: &mut ModelError) {
     }
 }
 
-fn mark_pool_retry(error: &mut ModelError) {
+pub(crate) fn mark_pool_retry(error: &mut ModelError) {
     if matches!(
         error.kind,
         ErrorKind::PoolPressure | ErrorKind::PoolExhausted
@@ -1598,7 +1616,7 @@ impl Executor {
                             policy,
                             &costs,
                             CompactionReason::CapacityRecovery,
-                            signals,
+                            (signals, SummaryWait::new(progress, &stop)),
                         )
                         .await
                     {
@@ -1621,7 +1639,9 @@ impl Executor {
                                 continue 'request;
                             }
                             drop(permit);
-                            return self.compaction_failure(lease, error, &cancellation).await;
+                            return self
+                                .compaction_failure(lease, error, (&cancellation, &stop))
+                                .await;
                         }
                     }
                 }
@@ -1671,7 +1691,7 @@ impl Executor {
                                     policy,
                                     &costs,
                                     CompactionReason::RequestLimit,
-                                    signals,
+                                    (signals, SummaryWait::new(progress, &stop)),
                                 )
                                 .await
                             {
@@ -1694,7 +1714,7 @@ impl Executor {
                                     }
                                     drop(permit);
                                     return self
-                                        .compaction_failure(lease, error, &cancellation)
+                                        .compaction_failure(lease, error, (&cancellation, &stop))
                                         .await;
                                 }
                             }
@@ -1797,7 +1817,7 @@ impl Executor {
                                     policy,
                                     &costs,
                                     CompactionReason::CapacityRecovery,
-                                    signals,
+                                    (signals, SummaryWait::new(progress, &stop)),
                                 )
                                 .await
                             {
@@ -1819,7 +1839,7 @@ impl Executor {
                                     }
                                     drop(permit);
                                     return self
-                                        .compaction_failure(lease, error, &cancellation)
+                                        .compaction_failure(lease, error, (&cancellation, &stop))
                                         .await;
                                 }
                             }
@@ -1895,7 +1915,7 @@ impl Executor {
                             policy,
                             &costs,
                             reason,
-                            signals,
+                            (signals, SummaryWait::new(progress, &stop)),
                         )
                         .await
                     {
@@ -1912,7 +1932,9 @@ impl Executor {
                                 continue 'request;
                             }
                             drop(permit);
-                            return self.compaction_failure(lease, error, &cancellation).await;
+                            return self
+                                .compaction_failure(lease, error, (&cancellation, &stop))
+                                .await;
                         }
                     }
                 }
@@ -1926,11 +1948,16 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
                 if !self
-                    .still_prepared(loaded, prepared_permissions, &prepared_filter)
+                    .still_prepared(loaded, prepared_permissions, &prepared_filter, block_images)
                     .await
                 {
                     // They changed while the request was prepared or counted.
                     continue;
+                }
+                // The system section and data wrappers are built before
+                // admission. A changed marking policy needs both rebuilt.
+                if self.current_security() != security {
+                    continue 'request;
                 }
                 let mut request = request;
                 request.max_output_tokens = provider
@@ -1943,7 +1970,56 @@ impl Executor {
                             .block(lease, "A shared request requires an output limit.")
                             .await;
                     };
-                    if let Err(error) = pool.begin(input_tokens, u64::from(output)) {
+                    let output = u64::from(output);
+                    if let Some(wait) = pool.settle(input_tokens, output) {
+                        progress.phase(TurnPhase::WaitingForModel);
+                        let settled = tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => {
+                                drop(permit);
+                                return self.pause(lease, "turn cancelled while waiting for model admission").await;
+                            }
+                            _ = stop.cancelled() => {
+                                drop(permit);
+                                return self.pause(lease, BOUNDARY_PAUSE).await;
+                            }
+                            _ = wait_for_engine_revoke(revoked) => {
+                                drop(permit);
+                                return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
+                            }
+                            ticket = wait_for_reroute(gate) => {
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
+                            result = waits::named(progress, TurnWait::Queued { ahead: 0 }, wait) => result,
+                        };
+                        if let Err(mut error) = settled {
+                            if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
+                                priority = Some(ticket);
+                                continue 'request;
+                            }
+                            mark_pool_retry(&mut error);
+                            break Attempt::Generated(Generation::Interrupted {
+                                partial: PartialResponse::default(),
+                                error,
+                            });
+                        }
+                        // The measured request can have waited behind other
+                        // turns. Rebuild it if its tools or settings changed.
+                        if needs_refresh().await
+                            || !self
+                                .still_prepared(
+                                    loaded,
+                                    prepared_permissions,
+                                    &prepared_filter,
+                                    block_images,
+                                )
+                                .await
+                        {
+                            continue 'request;
+                        }
+                    }
+                    if let Err(error) = pool.begin(input_tokens, output) {
                         if let Some(ticket) = gate.and_then(InferenceGate::reassign_refused) {
                             priority = Some(ticket);
                             continue 'request;
@@ -2073,7 +2149,7 @@ impl Executor {
                             policy,
                             &costs,
                             CompactionReason::CapacityRecovery,
-                            signals,
+                            (signals, SummaryWait::new(progress, &stop)),
                         )
                         .await
                     {
@@ -2097,7 +2173,9 @@ impl Executor {
                                 continue 'request;
                             }
                             drop(permit);
-                            return self.compaction_failure(lease, error, &cancellation).await;
+                            return self
+                                .compaction_failure(lease, error, (&cancellation, &stop))
+                                .await;
                         }
                     }
                 }

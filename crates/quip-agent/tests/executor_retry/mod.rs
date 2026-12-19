@@ -1823,8 +1823,11 @@ async fn a_queued_gpu_request_can_reroute_before_the_old_permit_is_available() {
     assert_eq!(server.finish().await.len(), 1);
 }
 
+mod settlement;
+
 #[derive(Default)]
 struct SharedRows {
+    settlement: Option<settlement::Script>,
     summary: quip_agent::compaction::SummaryRetry,
     leases: Arc<AtomicUsize>,
     counting: AtomicBool,
@@ -1836,6 +1839,16 @@ struct SharedRows {
 }
 
 impl InferenceGate for SharedRows {
+    fn reroute(&self) -> quip_agent::executor::Reroute<'_> {
+        Box::pin(async move {
+            if let Some(script) = &self.settlement {
+                script.redirect.notified().await;
+                return Box::new(()) as Box<dyn Send>;
+            }
+            std::future::pending().await
+        })
+    }
+
     fn capacity_error(&self, _: u64, _: &quip_models::ModelError) {
         self.capacity_errors.fetch_add(1, Ordering::SeqCst);
     }
@@ -1874,6 +1887,14 @@ impl quip_agent::executor::PoolAdmission for SharedRows {
         {
             error.kind = quip_models::ErrorKind::PoolPressure;
         }
+    }
+
+    fn settle(&self, input: u64, output: u64) -> Option<quip_agent::executor::PoolSettlement<'_>> {
+        let script = self.settlement.as_ref()?;
+        assert_eq!(self.leases.load(Ordering::SeqCst), 1);
+        assert!(!self.counting.load(Ordering::SeqCst));
+        assert!(!self.active.load(Ordering::SeqCst));
+        Some(Box::pin(script.adjust(input, output)))
     }
 
     fn begin(&self, input: u64, output: u64) -> Result<(), quip_models::ModelError> {

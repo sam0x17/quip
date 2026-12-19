@@ -1160,6 +1160,22 @@ journal format or the library APIs.
 
 ### Fixed
 
+- Pausing a child during compaction now stops a pending summary
+  request and leaves the last committed history intact. If you turn
+  on Block images while a reply is waiting for memory, Quip rebuilds
+  the request with text placeholders before sending it. Changes to
+  untrusted data marking during token counting also take effect
+  before the next reply.
+- The model picker now checks custom key bindings before displaying
+  shortcuts for context, reasoning level, confirmation and the GPU
+  tab. If Cancel owns Home, for example, the hint no longer offers
+  Home to reset the context.
+- Mac capacity calculations check explicit child windows against each
+  eligible model and the combined memory cost. Existing fixed layouts
+  keep their measured limits. The shared request queue can account
+  for a larger summary after counting and release cancelled waiters.
+  Variable Mac layouts still need hardware validation before use.
+
 - The context slider, confirmation and footer now show the same
   window size. On narrow terminals, `/model` keeps the apply and
   back shortcuts visible by shortening less important hints.

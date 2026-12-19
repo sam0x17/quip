@@ -466,6 +466,37 @@ fn gpu(copy: &CopySpec, devices: &[GpuMemory]) -> Result<Evaluation, String> {
     })
 }
 
+/// An explicit split promises room for this many equal child windows.
+/// Every eligible alias must accept the default. If their costs differ,
+/// price the most expensive placement within the live grant limits.
+fn mac_child_window(
+    plan: &CapacityPlan,
+    models: &[MacCopy],
+    usable: u64,
+    count: usize,
+) -> Result<u64, String> {
+    let mut slots = Vec::new();
+    for (copy, model) in plan.copies.iter().zip(models) {
+        if copy.role != Role::Main {
+            slots.extend(std::iter::repeat_n(model, model.sequences));
+        }
+    }
+    if count > slots.len() {
+        return Err("the child split exceeds the available Mac agent rows".into());
+    }
+    for window in [524_288, 262_144, ROOT_WINDOW, AGENT_WINDOW, MINIMUM_CONTEXT] {
+        if slots.iter().any(|model| model.window < window) {
+            continue;
+        }
+        let charge = |model: &&MacCopy| model.charge(1, window, count > 1);
+        slots.sort_unstable_by_key(|model| std::cmp::Reverse(charge(model)));
+        if slots.iter().take(count).map(charge).sum::<u128>() <= u128::from(usable) {
+            return Ok(window);
+        }
+    }
+    Err("the selected child split cannot fit the minimum Mac window".into())
+}
+
 fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
     if plan.copies.len() != memory.copies.len() {
         return Err("each alias needs a measured memory cost".into());
@@ -538,7 +569,13 @@ fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
             }) <= u128::from(usable)
     };
     let each = plan::largest_context(FULL_CONTEXT_TOKENS, fits).unwrap_or(0);
-    let child = if each == 0 { 0 } else { 1u64 << each.ilog2() };
+    let child = match plan.sub_agents {
+        Some(count) if plan.stages_rows() => {
+            mac_child_window(plan, &models, usable, usize::from(count))?
+        }
+        _ if each == 0 => 0,
+        _ => 1u64 << each.ilog2(),
+    };
     Ok(Evaluation {
         pool_tokens: tokens,
         largest_single: single,
@@ -581,7 +618,10 @@ pub fn evaluate(plan: &CapacityPlan, memory: &MemoryBudget) -> Result<Evaluation
             result.window_each
         ));
     }
-    if let Some(divisor) = plan.sub_agents {
+    // Variable Mac rows are priced in bytes, before the ledger is built.
+    if let Some(divisor) = plan.sub_agents
+        && !(matches!(memory, MemoryBudget::Mac(_)) && plan.stages_rows())
+    {
         let requested =
             (result.largest_single / u64::from(divisor) / 1024 * 1024).max(MINIMUM_CONTEXT);
         result.child_window = if matches!(memory, MemoryBudget::Copies(_)) {
