@@ -1,7 +1,7 @@
 //! The oMLX oracle against the fake oMLX server.
 
 use crate::{
-    fake_omlx::{FakeOmlx, GIB, Script},
+    fake_omlx::{FakeOmlx, GIB, Script, TextDeltas},
     recall::{oracle, spec},
 };
 use quip_runtime::{
@@ -221,4 +221,18 @@ async fn a_process_memory_unload_is_distinct_from_a_prompt_guard_refusal() {
     server.with(|script| script.pressure = true);
     let error = oracle.ask(&warmup).await.unwrap_err();
     assert!(matches!(error, OracleError::OutOfMemory(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn ordinary_recall_accepts_both_combined_delta_shapes() {
+    let server = FakeOmlx::start(Script::default()).await;
+    let mut oracle = oracle(&server);
+    let prompt = prompt(&oracle, &spec(false), 8_192).await;
+    for shape in [TextDeltas::One, TextDeltas::Two] {
+        server.with(|s| s.next_reply = Some((0..=u64::MAX, shape)));
+        let answer = oracle.ask(&prompt).await.unwrap();
+        assert!(answer.passed(), "{shape:?} {answer:?}");
+        assert_eq!(answer.output_tokens, Some(26));
+        assert!(answer.first_token.is_some());
+    }
 }

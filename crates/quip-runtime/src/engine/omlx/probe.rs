@@ -9,7 +9,9 @@
 //! candidate.
 
 use super::{OmlxEngine, OmlxError, http::Control};
-use crate::capacity::probe::{Answer, GuardRejection, Oracle, OracleError, RecallPrompt, collect};
+use crate::capacity::probe::{
+    Answer, GuardRejection, Oracle, OracleError, RecallPrompt, collect_observed,
+};
 use quip_models::{EndpointConfig, ModelError, OpenAiProvider, ProviderProfile, StreamLimits};
 use std::{
     net::SocketAddrV4,
@@ -119,12 +121,23 @@ impl Oracle for OmlxOracle {
     /// Send `prompt`. A guard refusal reports the guard's numbers, and a
     /// model unloaded by the time the response ends is an eviction.
     async fn ask(&mut self, prompt: &RecallPrompt) -> Result<Answer, OracleError> {
-        let answer =
-            collect(&self.provider, prompt).await.map_err(|error| {
-                match guard_rejection(&error) {
-                    Some(rejection) => OracleError::Guard(rejection),
-                    None => error.into(),
-                }
+        self.ask_observed(prompt, |_| {}).await
+    }
+}
+
+impl OmlxOracle {
+    /// Row probes also time text deltas. Keep the model and memory
+    /// checks identical to those for an ordinary recall request.
+    pub(crate) async fn ask_observed(
+        &self,
+        prompt: &RecallPrompt,
+        text_delta: impl FnMut(Instant),
+    ) -> Result<Answer, OracleError> {
+        let answer = collect_observed(&self.provider, prompt, text_delta)
+            .await
+            .map_err(|error| match guard_rejection(&error) {
+                Some(rejection) => OracleError::Guard(rejection),
+                None => error.into(),
             })?;
         if self.status().await?.loaded_models == 0 {
             return Err(OracleError::Evicted);

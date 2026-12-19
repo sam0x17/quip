@@ -1342,9 +1342,17 @@ Use the exact token count in the file. Every ordinary chat, including
 the parent chat, shares that limit. Quip leaves dedicated 1M chat
 validation and queueing separate.
 
-Run `quip probe` explicitly after saving. Quip checks that the single
-copy has enough room, then tests overlapping replies, recall and
-memory use. Each of these two measurements has its own 45-minute limit.
+Run `quip probe` explicitly after saving. Quip first measures the
+capacity of one copy. It then checks recall, memory use and concurrent
+replies. All requests in a batch must produce visible text during a
+common interval. Quip also checks that the last text from each request
+arrives within a two-second span and that the streams finish within a
+two-second span.
+
+For a 128K or 256K plan, the concurrency check ends with one full
+request alongside 64K requests in the remaining slots. Each chat keeps
+the configured window. Previously checked fixed plans stay valid.
+The capacity and concurrency checks each have a 45-minute limit.
 A dry run, automatic measurement, offload comparison or context-only
 probe cannot enable this plan. The next engine launch requires a matching result. Another
 installed model on the same server prevents activation because oMLX

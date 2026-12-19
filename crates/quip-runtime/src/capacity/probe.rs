@@ -390,6 +390,16 @@ pub(crate) async fn collect(
     provider: &OpenAiProvider,
     prompt: &RecallPrompt,
 ) -> Result<Answer, ModelError> {
+    collect_observed(provider, prompt, |_| {}).await
+}
+
+/// Pass the request's clock origin to the row observer once per nonempty
+/// text delta. A single delta can emit both thinking and text events.
+pub(crate) async fn collect_observed(
+    provider: &OpenAiProvider,
+    prompt: &RecallPrompt,
+    mut text_delta: impl FnMut(Instant),
+) -> Result<Answer, ModelError> {
     let started = Instant::now();
     let mut stream = match prompt.observer.clone() {
         Some(report) => {
@@ -404,16 +414,26 @@ pub(crate) async fn collect(
     let mut first_token = None;
     loop {
         match stream.next_event().await {
-            Ok(Some(ModelEvent::Text(text) | ModelEvent::Thinking(text))) if !text.is_empty() => {
-                if first_token.is_none() {
+            Ok(Some(event)) => {
+                let is_text = match event {
+                    ModelEvent::Text(text) if !text.is_empty() => true,
+                    ModelEvent::Thinking(text) if !text.is_empty() => false,
+                    _ => continue,
+                };
+                // Keep the ordinary first token and throughput inclusive of
+                // thinking. Row overlap needs a separate text interval.
+                let first = first_token.is_none();
+                if first {
                     first_token = Some(started.elapsed());
-                    // A backend may stop sending counters before the last batch.
-                    if let Some(report) = &prompt.observer {
-                        report(PromptUpdate::Reply);
-                    }
+                }
+                if is_text {
+                    text_delta(started);
+                }
+                // A backend may stop sending counters before the last batch.
+                if first && let Some(report) = &prompt.observer {
+                    report(PromptUpdate::Reply);
                 }
             }
-            Ok(Some(_)) => {}
             Ok(None) => break,
             // The provider refuses a response cut at its output limit, which
             // is how every probe response ends once the model keeps counting.

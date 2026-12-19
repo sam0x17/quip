@@ -1825,7 +1825,37 @@ pub(crate) mod linux {
         }
     }
 
-    async fn request(engine: &LlamaEngine, model: &str) {
+    /// Emit the split report for the next load from the verified tier
+    /// and its staged slot counts, independently of the loader's expectation.
+    pub(in crate::engine) fn stage_split_report(
+        work: &Path,
+        section: &str,
+        weights: quip_models::catalog::LinuxFileBytes,
+        context: u64,
+    ) {
+        let counts = section
+            .lines()
+            .find_map(|line| line.strip_prefix("tensor-split = "))
+            .unwrap()
+            .split(',')
+            .map(|count| count.parse::<u32>().unwrap())
+            .collect::<Vec<_>>();
+        let layout = weights.layer_layout.unwrap();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts.iter().sum::<u32>(), layout.slots());
+        // Trailing empty slots alone would leave the second card idle.
+        assert!((1..layout.allocated_blocks).contains(&counts[0]));
+        let memory = super::super::fake_router::split_memory_for(
+            layout,
+            weights.host_resident(),
+            &counts,
+            context,
+            crate::capacity::plan::split::PIPELINE_MODE.copies(),
+        );
+        fs::write(work.join("memory"), memory.to_string()).unwrap();
+    }
+
+    pub(in crate::engine) async fn request(engine: &LlamaEngine, model: &str) {
         let response = engine
             .control
             .client

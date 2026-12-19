@@ -275,8 +275,8 @@ where
     ) {
         let steps = if cx.full_context {
             3
-        } else if self.engines.planned_rows().is_some() {
-            Self::STEPS + crate::capacity::elastic::rows_check::STEPS
+        } else if let Some((_, window)) = self.engines.planned_rows() {
+            Self::STEPS + crate::capacity::elastic::rows_check::steps(window)
         } else {
             Self::STEPS
         };
@@ -1064,10 +1064,17 @@ where
                 .row_client()
                 .ok_or_else(|| End::Failed("The Mac rows probe did not start.".into()))?;
             self.state.rows = Some(
-                rows.check(client, &stepper, cx, self.state.budget_bytes, Self::STEPS)
-                    .await?,
+                rows.check(
+                    client,
+                    &stepper,
+                    cx,
+                    self.state.budget_bytes,
+                    Self::STEPS,
+                    result.context_tokens,
+                )
+                .await?,
             );
-            self.state.progress += crate::capacity::elastic::rows_check::STEPS;
+            self.state.progress += crate::capacity::elastic::rows_check::steps(window);
         }
         let plan = inputs.planned(measured(resident_bytes / u64::from(instances)));
         Ok(self.result(

@@ -1160,6 +1160,12 @@ journal format or the library APIs.
 
 ### Fixed
 
+- On Macs with a fixed plan for simultaneous requests, `quip probe`
+  checks that visible replies overlap. Reasoning and delayed stream
+  endings can no longer make sequential replies look concurrent. Plans
+  with 128K or 256K windows also test one long request alongside 64K
+  requests. Existing validated plans keep their window limits.
+
 - Claude agents can use browser tools whose descriptions contain an
   ellipsis or other text that Claude Code normalizes. Quip reruns its
   local checks after a previous tool-only failure and continues to block

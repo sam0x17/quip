@@ -4,7 +4,7 @@
 //! footprint the admitted requests imply.
 
 use crate::{
-    fake_omlx::{FakeOmlx, GIB, Script},
+    fake_omlx::{FakeOmlx, GIB, Script, TextDeltas},
     recall::{oracle, spec},
 };
 use quip_runtime::{
@@ -39,6 +39,7 @@ const MODEL_LIMIT: u64 = 1_048_576;
 struct Engines {
     server: FakeOmlx,
     rows: Option<(u8, u64)>,
+    row_reply: Option<(u64, TextDeltas)>,
 }
 
 impl ProbeEngines for Engines {
@@ -49,6 +50,16 @@ impl ProbeEngines for Engines {
     }
 
     fn row_client(&self) -> Option<(OmlxOracle, quip_runtime::capacity::probe::RecallSpec)> {
+        use quip_runtime::capacity::probe::{
+            SIZING_WINDOW_TOKENS, search::VALIDATION_MARGIN_TOKENS,
+        };
+        // Arm after warmup. The first short row identifies the mixed
+        // batch regardless of dispatch or completion order.
+        if let Some((window, shape)) = self.row_reply {
+            let target = window - VALIDATION_MARGIN_TOKENS;
+            self.server
+                .with(|s| s.next_reply = Some((target - SIZING_WINDOW_TOKENS..=target, shape)));
+        }
         Some((oracle(&self.server), spec(false)))
     }
 
@@ -204,6 +215,7 @@ async fn probe(
         runaway_above,
         per_token_above_calibration,
         None,
+        None,
     )
     .await
 }
@@ -215,6 +227,7 @@ async fn probe_with_rows(
     runaway_above: Option<u64>,
     per_token_above_calibration: u64,
     rows: Option<(u8, u64)>,
+    row_reply: Option<(u64, TextDeltas)>,
 ) -> Probed {
     let server = FakeOmlx::start(Script {
         resident_bytes: 58 * GIB,
@@ -228,6 +241,7 @@ async fn probe_with_rows(
     let mut measurement = MacMeasurement::new(
         Engines {
             rows,
+            row_reply,
             server: server.clone(),
         },
         Footprints {
@@ -251,7 +265,7 @@ async fn probe_with_rows(
     let outcome = controller
         .run(
             ProbeRequest {
-                run_id: "fake-omlx".into(),
+                run_id: quip_types::RunId::new().to_string(),
                 trigger: ProbeTrigger::Explicit,
                 mode: ProbeMode::Apply,
                 wait: Duration::from_secs(5),
@@ -269,6 +283,10 @@ async fn probe_with_rows(
         assert_eq!(server.with(|s| s.peak_active), n);
         assert!(server.with(|s| s.arrived_during_burst_store));
     }
+    assert!(
+        server.with(|s| s.next_reply.is_none()),
+        "scripted reply was not sent"
+    );
     assert_eq!(controller.host().launches, 1);
     assert!(!controller.host().closed);
     let receipt = match read_receipt(state, &target().profile) {
@@ -431,6 +449,7 @@ async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate
         None,
         BYTES_PER_TOKEN,
         Some((2, 32_768)),
+        None,
     )
     .await;
     assert_eq!(
@@ -467,4 +486,160 @@ async fn a_pinned_rows_probe_checks_overlap_and_keeps_ordinary_capacity_separate
             .unwrap()
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_wide_fixed_launch_checks_one_long_request_among_shorter_requests() {
+    use quip_runtime::{
+        ExecutionSettings, ManagedOmlxSettings, Settings,
+        capacity::{
+            elastic::CapacityPlanSettings,
+            probe::{SIZING_WINDOW_TOKENS, search::VALIDATION_MARGIN_TOKENS},
+        },
+    };
+    const LONG: u64 = 131_072;
+    const SHORT: u64 = 65_536;
+    let (_root, state) = state();
+    let probe = |reply| {
+        probe_with_rows(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Some((3, LONG)),
+            reply,
+        )
+    };
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new("/bin/python".into())),
+        ..Settings::default()
+    };
+    settings.capacity.plan = Some(CapacityPlanSettings::rows(3, LONG));
+    let resolve = || {
+        let lookup = read_receipt(&state, &target().profile);
+        target()
+            .mac_rows(&settings, &state, &state, &lookup)
+            .unwrap()
+            .unwrap()
+    };
+    let rows = || {
+        let mut records = std::fs::read_dir(state.join("capacity"))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("rows-"));
+        let bytes = std::fs::read(records.next().unwrap().path()).unwrap();
+        assert!(records.next().is_none());
+        bytes
+    };
+    // The mixed batch follows the immediate and sequential full-size
+    // checks. Its three requests can arrive in any order.
+    let check_batch = |admitted: &[u64]| {
+        let mut last = admitted[admitted.len() - 5..].to_vec();
+        last[2..].sort_unstable();
+        for (&tokens, window) in last.iter().zip([LONG, LONG, SHORT, SHORT, LONG]) {
+            let target = window - VALIDATION_MARGIN_TOKENS;
+            assert!((target - SIZING_WINDOW_TOKENS..=target).contains(&tokens));
+        }
+        last
+    };
+    let applied = probe(None).await;
+    assert_eq!(
+        applied.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        applied.outcome
+    );
+    let sent = check_batch(&applied.admitted);
+    let checked = resolve();
+    assert_eq!((checked.0, checked.1.context_tokens), (3, LONG));
+    let before = rows();
+    let record: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(record["schema_version"], 2);
+    let mut prompts = record["check"]["mixed"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["window"].as_u64().unwrap(), p["tokens"].as_u64().unwrap()))
+        .collect::<Vec<_>>();
+    prompts.sort_unstable();
+    assert_eq!(
+        prompts,
+        [(SHORT, sent[2]), (SHORT, sent[3]), (LONG, sent[4])]
+    );
+
+    // Only the final batch has a short request. A single text delta
+    // there cannot prove overlap, even after every fixed check passed.
+    let failed = probe(Some((SHORT, TextDeltas::One))).await;
+    check_batch(&failed.admitted);
+    assert_eq!(
+        failed.outcome.phase,
+        ProbePhase::Failed,
+        "{:?}",
+        failed.outcome
+    );
+    assert!(
+        failed
+            .outcome
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("overlapping replies"))
+    );
+    assert_eq!(failed.receipt, applied.receipt);
+    assert_eq!(rows(), before);
+    assert_eq!(resolve(), checked);
+}
+
+#[tokio::test]
+async fn one_combined_delta_cannot_prove_row_overlap() {
+    use quip_runtime::capacity::probe::{SIZING_WINDOW_TOKENS, search::VALIDATION_MARGIN_TOKENS};
+    const WINDOW: u64 = 32_768;
+    let target = WINDOW - VALIDATION_MARGIN_TOKENS;
+
+    // At N = 2 the first batch has one row. A second model event from
+    // the same delta used to count as the end of its decode interval.
+    for (shape, expected) in [
+        (TextDeltas::Two, ProbePhase::Applied),
+        (TextDeltas::One, ProbePhase::Failed),
+    ] {
+        let (_root, state) = state();
+        let probed = probe_with_rows(
+            &state,
+            1,
+            1_000 * GIB,
+            None,
+            BYTES_PER_TOKEN,
+            Some((2, WINDOW)),
+            Some((WINDOW, shape)),
+        )
+        .await;
+        assert_eq!(
+            probed.outcome.phase, expected,
+            "{shape:?} {:?}",
+            probed.outcome
+        );
+        let checked = probed
+            .admitted
+            .iter()
+            .copied()
+            .filter(|n| (target - SIZING_WINDOW_TOKENS..=target).contains(n))
+            .count();
+        match shape {
+            TextDeltas::Two => {
+                assert_eq!(checked, 5);
+                assert!(probed.receipt.is_some());
+            }
+            TextDeltas::One => {
+                assert_eq!(checked, 1, "stop after the first batch");
+                assert!(
+                    probed
+                        .outcome
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("overlapping replies"))
+                );
+                assert!(probed.receipt.is_none());
+            }
+        }
+    }
 }

@@ -3255,9 +3255,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_managed_inventory_launch_routes_each_verified_model_at_its_own_limit() {
+        use crate::capacity::host::gpu::tests::FIRST;
+        Box::pin(inventory_dispatch(&[FIRST], ["Q3_K_M"; 2])).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn split_dispatch_keeps_mixed_tiers_and_their_receipts_separate_in_both_orders() {
+        use crate::capacity::host::gpu::tests::{FIRST, SECOND};
+        for tiers in [["Q3_K_M", "Q4_K_M"], ["Q4_K_M", "Q3_K_M"]] {
+            Box::pin(inventory_dispatch(&[FIRST, SECOND], tiers)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn inventory_dispatch(gpus: &[&str], tiers: [&str; 2]) {
         use crate::{
-            capacity::host::gpu::tests::FIRST,
-            engine::{controller::EngineRoutes, llama::tests::linux::launch_fixture_inventory},
+            capacity::ReceiptLookup,
+            engine::{controller::EngineRoutes, llama::tests::linux},
             execution::GenerationCapacity,
         };
         use std::{fs, time::Duration};
@@ -3272,15 +3287,27 @@ mod tests {
                 ..Default::default()
             },
         );
-        let plan = on_gpus(plan, &[FIRST]);
+        let mut plan = on_gpus(plan, gpus);
         let paths = RuntimePaths::new(&plan.state_dir, &plan.config_dir).unwrap();
         linux_provision::sparse_installed_fixture(&paths.state.join(ENVIRONMENTS));
+        if plan.tier.id != tiers[0] {
+            let previous = measure_on(&plan, 32_768);
+            let old = plan.verified_weights().unwrap();
+            fs::remove_file(old.directory.join(old.tier.files.weights)).unwrap();
+            fs::remove_file(old.directory.join(old.tier.files.projector)).unwrap();
+            llama_weights::sparse_tier_fixture(&paths.config, PRIMARY, &old.directory, tiers[0]);
+            plan.tier = plan.verified_weights().unwrap().tier;
+            assert!(
+                matches!(next_receipt(&plan), ReceiptLookup::Stale { receipt, .. } if receipt == previous)
+            );
+        }
         let directory = settings
             .model_storage
             .destination(&paths.config, SECONDARY)
             .unwrap();
-        llama_weights::sparse_verified_fixture(&paths.config, SECONDARY, &directory);
+        llama_weights::sparse_tier_fixture(&paths.config, SECONDARY, &directory, tiers[1]);
         let other = plan.replacing(PRIMARY, Some(SECONDARY)).unwrap().unwrap();
+        assert_eq!([plan.tier.id, other.tier.id], tiers);
         let receipts = [measure_on(&plan, 65_536), measure_on(&other, 131_072)];
         let primary_only = [PRIMARY.to_owned()];
         for only in [None, Some(primary_only.as_slice())] {
@@ -3299,8 +3326,22 @@ mod tests {
                     only,
                     |first, others, stores, worker| {
                         assert_eq!(worker, LinuxLayout::default());
+                        for (config, tier) in std::iter::once(&first)
+                            .chain(&others)
+                            .zip([plan.tier, other.tier])
+                        {
+                            let files = tier.files;
+                            assert_eq!(config.layer_layout, files.weights_bytes.layer_layout);
+                            assert_eq!(
+                                config.placement,
+                                WeightPlacement::full_offload(
+                                    files.weights_bytes,
+                                    files.projector_bytes
+                                )
+                            );
+                        }
                         work = first.working_directory.clone();
-                        launch_fixture_inventory(first, others, stores, runtime)
+                        linux::launch_fixture_inventory(first, others, stores, runtime)
                     },
                 )
                 .await
@@ -3321,8 +3362,9 @@ mod tests {
             let rows = routes.local_models();
             assert_eq!(rows.len(), expected.len());
             let session = quip_types::SessionId::new();
-            for (row, receipt) in rows.iter().zip(expected) {
+            for ((row, receipt), tier) in rows.iter().zip(expected).zip([plan.tier, other.tier]) {
                 let id = receipt.profile.model.as_str();
+                assert!(receipt.profile.weights.ends_with(&format!(":{}", tier.id)));
                 let tokens = receipt.context_tokens;
                 assert_eq!(row.id, id);
                 assert_eq!(
@@ -3347,6 +3389,11 @@ mod tests {
                     "ctx-size = {tokens}\npredict = {}\n",
                     row.output_tokens
                 )));
+                assert!(section.contains(tier.files.weights));
+                if gpus.len() == 2 && only.is_none() {
+                    assert!(section.contains("device = CUDA0,CUDA1\n"));
+                    linux::stage_split_report(&work, section, tier.files.weights_bytes, tokens);
+                }
                 let route = routes
                     .route_model(session, None, false, id, None)
                     .await
@@ -3362,6 +3409,7 @@ mod tests {
                         .expect("fixture dispatch did not settle")
                         .unwrap();
                     assert_eq!(routes.resident().as_deref(), Some(id));
+                    linux::request(&engine, id).await;
                     let trace = fs::read_to_string(work.join("transitions")).unwrap();
                     assert_eq!(trace.lines().last().unwrap(), format!("load {id}"));
                     assert_eq!(engine.status().await.unwrap().unwrap().loaded_models, 1);
@@ -3382,8 +3430,18 @@ mod tests {
                 assert_eq!(secondary.receipt_digest, Some(receipts[1].digest()));
                 assert_eq!(secondary.context_tokens, receipts[1].context_tokens);
                 engine.release_for_removal(SECONDARY).await.unwrap();
+                assert_eq!(
+                    fs::read_to_string(work.join("transitions")).unwrap(),
+                    format!(
+                        "load {PRIMARY}\nunload {PRIMARY}\nconfirmed {PRIMARY}\n\
+                         load {SECONDARY}\nunload {SECONDARY}\nconfirmed {SECONDARY}\n"
+                    )
+                );
             }
             engine.stop(false).await.unwrap();
+            for (model, receipt) in [&plan, &other].into_iter().zip(&receipts) {
+                assert_eq!(next_receipt(model), ReceiptLookup::Matched(receipt.clone()));
+            }
         }
     }
 }

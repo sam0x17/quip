@@ -18,7 +18,12 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::Duration};
 
-pub(crate) const STEPS: u32 = 5;
+/// Only the explicit fixed launch can run these checks. Shorter pins
+/// cannot exercise a long request beside a normal agent request.
+pub(crate) fn steps(window: u64) -> u32 {
+    5 + u32::from(window > super::AGENT_WINDOW)
+}
+
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_HOLD: Duration = Duration::from_secs(120);
 const STORE_FIXED: Duration = Duration::from_secs(2);
@@ -175,6 +180,28 @@ pub(crate) struct Check {
     after_burst: Sample,
     sequential: Sample,
     store_ns_per_token: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mixed: Option<Mixed>,
+}
+
+/// Supplementary evidence within a fixed launch. The common interval
+/// refers to visible text across all rows, on one batch clock. Only
+/// recalled prompts with confirmed backend counts reach this record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mixed {
+    allocation: String,
+    peak_bytes: u64,
+    prompts: Vec<MixedPrompt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedPrompt {
+    window: u64,
+    tokens: u64,
+    first_text: Duration,
+    last_text: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,7 +267,7 @@ pub(crate) fn removal_files(
             else {
                 return false;
             };
-            record.schema_version == 1
+            matches!(record.schema_version, 1 | 2)
                 && record.receipt.profile.backend == "omlx"
                 && record.receipt.profile.model == model
         })
@@ -251,10 +278,14 @@ impl Record {
     fn validate(&self, base: &CapacityReceipt) -> Result<(), &'static str> {
         let check = &self.check;
         let rows = Rows::new(check.rows.count, check.rows.window)?;
-        if self.schema_version != 1
-            || self.base_digest != base.digest()
-            || self.receipt != rows.receipt(base)?
-        {
+        match (self.schema_version, &check.mixed) {
+            (1, None) => {}
+            (2, Some(batch)) => {
+                batch.validate(rows, check.budget_bytes, &base.profile, base.context_tokens)?;
+            }
+            _ => return Err(INVALID),
+        }
+        if self.base_digest != base.digest() || self.receipt != rows.receipt(base)? {
             return Err(STALE);
         }
         for (sample, count) in [
@@ -267,7 +298,7 @@ impl Record {
                 || !(1..=check.budget_bytes).contains(&sample.peak_bytes)
                 || sample.aggregate_milli_tokens_per_second == 0
                 || sample.first_token_ms == 0
-                || !(rows.window - 1088..=rows.window - 1024).contains(&sample.shortest_prompt)
+                || !sized_for(rows.window, sample.shortest_prompt)
             {
                 return Err(INVALID);
             }
@@ -307,7 +338,7 @@ impl Check {
 
     pub(crate) fn save(&self, state: &Path, base: &CapacityReceipt) -> io::Result<()> {
         let record = Record {
-            schema_version: 1,
+            schema_version: if self.mixed.is_some() { 2 } else { 1 },
             base_digest: base.digest(),
             receipt: self.rows.receipt(base).map_err(io::Error::other)?,
             check: self.clone(),
@@ -337,9 +368,13 @@ impl Check {
 }
 
 use crate::capacity::probe::{
-    Answer, Calibration, MacContract, MacSample, MacWatch, Markers, MeasureContext, Oracle,
-    ProbeSampler, PromptObserver, PromptUpdate, RecallPrompt, RecallSpec, StepProgress,
-    measure::{End, Stepped, Stepper},
+    Abort, Answer, Calibration, MacContract, MacSample, MacWatch, Markers, MeasureContext, Oracle,
+    ProbeSampler, PromptObserver, PromptUpdate, RECALL_OUTPUT_TOKENS, RecallPrompt, RecallSpec,
+    SIZING_WINDOW_TOKENS, StepProgress,
+    contract::Reading,
+    mac_abort,
+    measure::{End, StepWatch, Stepped, Stepper},
+    sample::{Neighbor, Peak, PeakSource},
     search::VALIDATION_MARGIN_TOKENS,
 };
 use crate::engine::omlx::OmlxOracle;
@@ -349,16 +384,108 @@ fn failed() -> End {
     End::Failed("The Mac rows check could not verify overlapping replies and safe memory use. The previous limits stay in place.".into())
 }
 
+fn sized_for(window: u64, counted: u64) -> bool {
+    window
+        .checked_sub(VALIDATION_MARGIN_TOKENS)
+        .is_some_and(|target| {
+            counted != 0
+                && (target.saturating_sub(SIZING_WINDOW_TOKENS)..=target).contains(&counted)
+        })
+}
+
+/// Each batch still has its own peak and resource limits. Keep the
+/// first reading as well so a rising swap count or a new neighbour
+/// cannot hide at the boundary between batches.
+struct RowWatch {
+    initial: MacSample,
+    contract: MacContract,
+    step: MacWatch,
+    baseline_abort: Option<Abort>,
+}
+
+impl RowWatch {
+    fn new(budget_bytes: u64, initial: MacSample) -> Self {
+        let contract = MacContract { budget_bytes };
+        let mut watch = Self {
+            step: MacWatch::new(contract, initial.clone()),
+            initial,
+            contract,
+            baseline_abort: None,
+        };
+        watch.baseline_abort = watch.check(&watch.initial);
+        watch
+    }
+
+    fn next_batch(&mut self, sample: MacSample) {
+        self.baseline_abort = self.check(&sample);
+        self.step = MacWatch::new(self.contract, sample);
+    }
+
+    // A single missed reading invalidates this check, even if the next
+    // reading succeeds. Ordinary single-request probes keep their grace.
+    fn check(&self, sample: &MacSample) -> Option<Abort> {
+        if sample.engine.is_none()
+            || sample.engine != self.initial.engine
+            || sample.footprint.is_none_or(|f| f.current_bytes == 0)
+        {
+            return Some(Abort::Unreadable(Reading::Footprint));
+        }
+        if sample.free_percent.is_none_or(|percent| percent > 100) {
+            return Some(Abort::Unreadable(Reading::FreeLevel));
+        }
+        if sample.swap_used_bytes.is_none() {
+            return Some(Abort::Unreadable(Reading::Swap));
+        }
+        if sample.neighbor == Neighbor::Unreadable {
+            return Some(Abort::Unreadable(Reading::Neighbor));
+        }
+        // The lifetime counter can also rise in between two steps.
+        let peak = sample
+            .footprint
+            .and_then(|f| f.lifetime_max_bytes)
+            .map(|bytes| Peak {
+                bytes,
+                source: PeakSource::LifetimeMaximum,
+            });
+        mac_abort(
+            &self.contract,
+            &self.initial,
+            peak,
+            std::slice::from_ref(sample),
+        )
+    }
+}
+
+impl StepWatch for RowWatch {
+    type Sample = MacSample;
+
+    fn current_abort(&mut self) -> Option<Abort> {
+        StepWatch::current_abort(&mut self.step).or_else(|| self.baseline_abort.clone())
+    }
+
+    fn observe(&mut self, sample: MacSample) -> Option<Abort> {
+        let abort = self.check(&sample);
+        self.step.observe(sample).or(abort)
+    }
+
+    fn cancelled(&mut self, at: Duration) {
+        self.step.cancelled(at);
+    }
+
+    fn must_stop_engine(&self) -> bool {
+        self.step.must_stop_engine()
+    }
+}
+
 async fn guarded<S: ProbeSampler<Sample = MacSample> + 'static, T>(
     stepper: &Stepper<S>,
-    budget_bytes: u64,
+    watch: &mut RowWatch,
     work: impl Future<Output = Result<T, End>>,
 ) -> Result<(T, u64), End> {
-    let mut watch = MacWatch::new(MacContract { budget_bytes }, stepper.sample().await);
-    match stepper.step(&mut watch, work).await {
+    match stepper.step(watch, work).await {
         Stepped::Done(result) => {
-            let peak = watch.peak().ok_or_else(failed)?.bytes;
-            if peak > budget_bytes {
+            let peak = watch.step.peak().ok_or_else(failed)?.bytes;
+            if peak == 0 || peak > watch.contract.budget_bytes {
                 return Err(failed());
             }
             Ok((result?, peak))
@@ -377,12 +504,13 @@ impl Rows {
         cx: &mut MeasureContext<'_>,
         budget_bytes: u64,
         previous_steps: u32,
+        base_context: u64,
     ) -> Result<Check, End> {
         let count = self.count;
         let progress = |cx: &mut MeasureContext<'_>, step: u32, detail| {
             cx.recorder.progress(StepProgress {
                 step: previous_steps + step,
-                steps: previous_steps + STEPS,
+                steps: previous_steps + steps(self.window),
                 detail,
                 ..Default::default()
             });
@@ -390,12 +518,25 @@ impl Rows {
         progress(cx, 1, "Preparing independent Mac row prompts".into());
         // Size all prompts before the first batch so another full request
         // can follow the burst without a token-counting round trip.
-        let (mut prompts, _) = guarded(stepper, budget_bytes, async {
+        let mut watch = RowWatch::new(budget_bytes, stepper.sample().await);
+        let ((mut prompts, mixed), _) = guarded(stepper, &mut watch, async {
             let calibration = Calibration::measure(oracle.provider(), &spec)
                 .await
                 .map_err(|_| failed())?;
             let mut prompts = Vec::new();
-            for _ in 0..(count + count / 2 + 2) {
+            let fixed = usize::from(count + count / 2 + 2);
+            let mixed = if self.window > super::AGENT_WINDOW {
+                usize::from(count)
+            } else {
+                0
+            };
+            for index in 0..fixed + mixed {
+                // The first mixed prompt is the only long one in its batch.
+                let window = if index > fixed {
+                    super::AGENT_WINDOW
+                } else {
+                    self.window
+                };
                 spec.seed = spec.seed.wrapping_add(1);
                 let markers = Markers::random().map_err(|_| failed())?;
                 let prompt = RecallPrompt::build(
@@ -403,13 +544,14 @@ impl Rows {
                     &spec,
                     &calibration,
                     markers,
-                    self.window - VALIDATION_MARGIN_TOKENS,
+                    window - VALIDATION_MARGIN_TOKENS,
                 )
                 .await
                 .map_err(|_| failed())?;
-                prompts.push(prompt);
+                prompts.push((window, prompt));
             }
-            Ok(prompts)
+            let mixed = prompts.split_off(fixed);
+            Ok((prompts, mixed))
         })
         .await?;
         let sequential = vec![prompts.pop().ok_or_else(failed)?];
@@ -423,8 +565,9 @@ impl Rows {
         let half = batch(
             &oracle,
             half,
+            self.window,
             stepper,
-            budget_bytes,
+            &mut watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -432,8 +575,9 @@ impl Rows {
         let full = batch(
             &oracle,
             prompts,
+            self.window,
             stepper,
-            budget_bytes,
+            &mut watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -445,8 +589,9 @@ impl Rows {
         let after_burst = batch(
             &oracle,
             after_burst,
+            self.window,
             stepper,
-            budget_bytes,
+            &mut watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
@@ -454,13 +599,46 @@ impl Rows {
         let sequential = batch(
             &oracle,
             sequential,
+            self.window,
             stepper,
-            budget_bytes,
+            &mut watch,
             cx.recorder.prompt_observer(),
         )
         .await?;
+        // Keep the original burst and sequential measurements adjacent.
+        // This final batch never raises the staged cap or request count.
+        let mixed = if mixed.is_empty() {
+            None
+        } else {
+            progress(
+                cx,
+                6,
+                "Checking a long Mac request alongside shorter requests".into(),
+            );
+            let (answers, peak) = collect_batch(
+                &oracle,
+                mixed,
+                stepper,
+                &mut watch,
+                cx.recorder.prompt_observer(),
+            )
+            .await?;
+            // The single resident launch, like the decision code, uses
+            // the measured count rather than the automatic target's count.
+            let mut profile = cx.profile.clone();
+            profile.instances = 1;
+            Some(Mixed::measure(
+                self,
+                budget_bytes,
+                &profile,
+                base_context,
+                &answers,
+                peak,
+            )?)
+        };
         let mut check = Check {
             rows: self,
+            mixed,
             budget_bytes,
             full,
             half,
@@ -475,24 +653,55 @@ impl Rows {
 
 async fn batch<S: ProbeSampler<Sample = MacSample> + 'static>(
     oracle: &OmlxOracle,
-    mut prompts: Vec<RecallPrompt>,
+    prompts: Vec<(u64, RecallPrompt)>,
+    window: u64,
     stepper: &Stepper<S>,
-    budget_bytes: u64,
+    watch: &mut RowWatch,
     observer: Option<PromptObserver>,
 ) -> Result<Sample, End> {
+    let (answers, peak) = collect_batch(oracle, prompts, stepper, watch, observer).await?;
+    Sample::from_answers(window, &answers, peak)
+}
+
+async fn collect_batch<S: ProbeSampler<Sample = MacSample> + 'static>(
+    oracle: &OmlxOracle,
+    mut prompts: Vec<(u64, RecallPrompt)>,
+    stepper: &Stepper<S>,
+    watch: &mut RowWatch,
+    observer: Option<PromptObserver>,
+) -> Result<(Vec<Reply>, u64), End> {
     if let Some(report) = observer {
         observe_batch(&mut prompts, report);
     }
-    let (answers, peak) = guarded(stepper, budget_bytes, async {
+    watch.next_batch(stepper.sample().await);
+    guarded(stepper, watch, async {
         // Dropping the set cancels every request on a resource abort.
         let mut requests = tokio::task::JoinSet::new();
         let start = Instant::now();
-        for prompt in prompts {
-            let mut oracle = oracle.clone();
+        for (window, prompt) in prompts {
+            let oracle = oracle.clone();
             requests.spawn(async move {
-                let sent = start.elapsed();
-                let answer = oracle.ask(&prompt).await.map_err(|_| failed())?;
-                Ok((sent, answer))
+                // The collector starts its own clock inside the request.
+                // Place each interval on the same batch clock even when
+                // tasks start late or finish in a different order.
+                let mut timing = None;
+                let answer = oracle
+                    .ask_observed(&prompt, |sent| {
+                        let at = sent.elapsed();
+                        let (_, _, last) =
+                            timing.get_or_insert((sent.duration_since(start), at, at));
+                        *last = at;
+                    })
+                    .await
+                    .map_err(|_| failed())?;
+                let (sent, first_text, last_text) = timing.ok_or_else(failed)?;
+                Ok(Reply {
+                    window,
+                    sent,
+                    first_text,
+                    last_text,
+                    answer,
+                })
             });
         }
         let mut answers = Vec::new();
@@ -501,17 +710,16 @@ async fn batch<S: ProbeSampler<Sample = MacSample> + 'static>(
         }
         Ok(answers)
     })
-    .await?;
-    Sample::from_answers(&answers, peak)
+    .await
 }
 
 /// Sum independent counters against one wall clock. Reporting individual
 /// rows would jump backwards as the streams interleave.
-fn observe_batch(prompts: &mut [RecallPrompt], report: PromptObserver) {
+fn observe_batch(prompts: &mut [(u64, RecallPrompt)], report: PromptObserver) {
     use std::sync::{Arc, Mutex};
     let counts = prompts
         .iter()
-        .map(|prompt| quip_models::PromptProgress {
+        .map(|(_, prompt)| quip_models::PromptProgress {
             total: prompt.counted_tokens(),
             processed: 0,
             cache: 0,
@@ -520,7 +728,7 @@ fn observe_batch(prompts: &mut [RecallPrompt], report: PromptObserver) {
         .collect::<Vec<_>>();
     let counts = Arc::new(Mutex::new(counts));
     let start = Instant::now();
-    for (index, prompt) in prompts.iter_mut().enumerate() {
+    for (index, (_, prompt)) in prompts.iter_mut().enumerate() {
         let counts = counts.clone();
         let report = report.clone();
         prompt.observer = Some(Arc::new(move |update| {
@@ -550,44 +758,213 @@ fn observe_batch(prompts: &mut [RecallPrompt], report: PromptObserver) {
     }
 }
 
-impl Sample {
-    fn from_answers(answers: &[(Duration, Answer)], peak_bytes: u64) -> Result<Self, End> {
-        let mut earliest = Duration::MAX;
-        let mut last_first = Duration::ZERO;
-        let mut first_end = Duration::MAX;
-        let mut latest = Duration::ZERO;
-        let mut shortest_prompt = u64::MAX;
+// Keep each requested window paired with its answer until the whole
+// batch passes. A single minimum cannot verify a long row beside short
+// ones, even when the engine confirmed every prompt's own count.
+#[derive(Clone)]
+struct Reply {
+    window: u64,
+    sent: Duration,
+    first_text: Duration,
+    last_text: Duration,
+    answer: Answer,
+}
+
+struct Decode {
+    aggregate_milli_tokens_per_second: u64,
+    first_token_ms: u64,
+}
+
+const MAX_BURST_SPREAD: Duration = Duration::from_secs(2);
+
+/// Live replies and saved mixed observations use the same batch clock.
+struct TextOverlap {
+    latest_start: Duration,
+    earliest_end: Duration,
+    latest_end: Duration,
+}
+
+impl TextOverlap {
+    fn new() -> Self {
+        Self {
+            latest_start: Duration::ZERO,
+            earliest_end: Duration::MAX,
+            latest_end: Duration::ZERO,
+        }
+    }
+
+    fn include(&mut self, first: Duration, last: Duration) {
+        self.latest_start = self.latest_start.max(first);
+        self.earliest_end = self.earliest_end.min(last);
+        self.latest_end = self.latest_end.max(last);
+    }
+
+    fn valid(&self) -> bool {
+        self.latest_start < self.earliest_end
+            && self
+                .latest_end
+                .checked_sub(self.earliest_end)
+                .is_some_and(|spread| spread <= MAX_BURST_SPREAD)
+    }
+}
+
+impl Decode {
+    fn measure(answers: &[Reply]) -> Result<Self, End> {
+        if !(1..=16).contains(&answers.len()) {
+            return Err(failed());
+        }
+        let mut earliest_first_token = Duration::MAX;
+        let mut latest_first_token = Duration::ZERO;
+        let mut text = TextOverlap::new();
+        let mut earliest_finish = Duration::MAX;
+        let mut latest_finish = Duration::ZERO;
         let mut decoded = 0u64;
-        for (sent, answer) in answers {
-            if !answer.passed() {
+        for row in answers {
+            let answer = &row.answer;
+            let first_token = answer.first_token.ok_or_else(failed)?;
+            if !answer.passed()
+                || !sized_for(row.window, answer.counted_tokens)
+                || row.first_text < first_token
+                || row.last_text > answer.elapsed
+            {
                 return Err(failed());
             }
-            let first = *sent + answer.first_token.ok_or_else(failed)?;
-            let end = *sent + answer.elapsed;
-            earliest = earliest.min(first);
-            last_first = last_first.max(first);
-            first_end = first_end.min(end);
-            latest = latest.max(end);
-            shortest_prompt = shortest_prompt.min(answer.counted_tokens);
-            decoded = decoded
-                .checked_add(answer.output_tokens.filter(|&n| n > 1).ok_or_else(failed)? - 1)
+            let at = |elapsed| row.sent.checked_add(elapsed).ok_or_else(failed);
+            let first = at(first_token)?;
+            let end = at(answer.elapsed)?;
+            earliest_first_token = earliest_first_token.min(first);
+            latest_first_token = latest_first_token.max(first);
+            text.include(at(row.first_text)?, at(row.last_text)?);
+            earliest_finish = earliest_finish.min(end);
+            latest_finish = latest_finish.max(end);
+            let output = answer
+                .output_tokens
+                .filter(|n| (2..=u64::from(RECALL_OUTPUT_TOKENS)).contains(n))
                 .ok_or_else(failed)?;
+            decoded += output - 1;
         }
-        // Queued or serialized requests do not demonstrate safe overlap.
-        if answers.is_empty()
-            || last_first >= first_end
-            || latest - first_end > Duration::from_secs(2)
-        {
+        // One text delta starts and ends at the same instant, so it
+        // cannot prove overlap. Count the full response for throughput.
+        if !text.valid() || latest_finish - earliest_finish > MAX_BURST_SPREAD {
             return Err(failed());
         }
         let aggregate_milli_tokens_per_second =
-            (decoded as f64 * 1000.0 / (latest - earliest).as_secs_f64()) as u64;
+            (decoded as f64 * 1000.0 / (latest_finish - earliest_first_token).as_secs_f64()) as u64;
+        let first_token_ms = latest_first_token
+            .as_millis()
+            .try_into()
+            .map_err(|_| failed())?;
+        if aggregate_milli_tokens_per_second == 0 || first_token_ms == 0 {
+            return Err(failed());
+        }
+        Ok(Self {
+            aggregate_milli_tokens_per_second,
+            first_token_ms,
+        })
+    }
+}
+
+impl Mixed {
+    fn allocation(
+        rows: Rows,
+        budget: u64,
+        profile: &crate::capacity::CapacityProfile,
+        context: u64,
+    ) -> String {
+        crate::capacity::digest(&[
+            "mac-fixed-mixed-v1",
+            &profile.digest(),
+            &context.to_string(),
+            &budget.to_string(),
+            &rows.window.to_string(),
+            &rows.count.to_string(),
+            &super::AGENT_WINDOW.to_string(),
+        ])
+    }
+
+    fn measure(
+        rows: Rows,
+        budget: u64,
+        profile: &crate::capacity::CapacityProfile,
+        context: u64,
+        answers: &[Reply],
+        peak_bytes: u64,
+    ) -> Result<Self, End> {
+        Decode::measure(answers)?;
+        let mut prompts = Vec::with_capacity(answers.len());
+        for row in answers {
+            let at = |t| row.sent.checked_add(t).ok_or_else(failed);
+            prompts.push(MixedPrompt {
+                window: row.window,
+                tokens: row.answer.counted_tokens,
+                first_text: at(row.first_text)?,
+                last_text: at(row.last_text)?,
+            });
+        }
+        let batch = Self {
+            allocation: Self::allocation(rows, budget, profile, context),
+            peak_bytes,
+            prompts,
+        };
+        batch
+            .validate(rows, budget, profile, context)
+            .map_err(|_| failed())?;
+        Ok(batch)
+    }
+
+    fn validate(
+        &self,
+        rows: Rows,
+        budget: u64,
+        profile: &crate::capacity::CapacityProfile,
+        context: u64,
+    ) -> Result<(), &'static str> {
+        if rows.window <= super::AGENT_WINDOW
+            || self.prompts.len() != usize::from(rows.count)
+            || !(1..=budget).contains(&self.peak_bytes)
+            || self.allocation != Self::allocation(rows, budget, profile, context)
+        {
+            return Err(INVALID);
+        }
+        // Replies arrive in completion order. Only one must have the
+        // long window, and all must overlap before any one finishes.
+        let mut long = 0;
+        let mut text = TextOverlap::new();
+        for prompt in &self.prompts {
+            if prompt.window == rows.window {
+                long += 1;
+            } else if prompt.window != super::AGENT_WINDOW {
+                return Err(INVALID);
+            }
+            if !sized_for(prompt.window, prompt.tokens) {
+                return Err(INVALID);
+            }
+            text.include(prompt.first_text, prompt.last_text);
+        }
+        if long != 1 || !text.valid() {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+impl Sample {
+    fn from_answers(window: u64, answers: &[Reply], peak_bytes: u64) -> Result<Self, End> {
+        // The fixed-row record can only describe a uniform batch.
+        if answers.iter().any(|row| row.window != window) {
+            return Err(failed());
+        }
+        let decode = Decode::measure(answers)?;
         Ok(Self {
             count: answers.len() as u8,
             peak_bytes,
-            shortest_prompt,
-            aggregate_milli_tokens_per_second,
-            first_token_ms: last_first.as_millis().try_into().map_err(|_| failed())?,
+            shortest_prompt: answers
+                .iter()
+                .map(|row| row.answer.counted_tokens)
+                .min()
+                .ok_or_else(failed)?,
+            aggregate_milli_tokens_per_second: decode.aggregate_milli_tokens_per_second,
+            first_token_ms: decode.first_token_ms,
         })
     }
 }
@@ -640,10 +1017,15 @@ mod tests {
         CapacityReceipt::new(profile, 729_088, 10, "validation")
     }
 
-    fn reply(sent: u64, first: u64) -> (Duration, Answer) {
-        (
-            Duration::from_millis(sent),
-            Answer {
+    const WINDOW: u64 = 131_072;
+
+    fn reply(sent: u64, first: u64) -> Reply {
+        Reply {
+            window: WINDOW,
+            sent: Duration::from_millis(sent),
+            first_text: Duration::from_millis(first),
+            last_text: Duration::from_millis(first + 2000),
+            answer: Answer {
                 recalled: true,
                 complete: true,
                 prompt_tokens: Some(130_048),
@@ -652,13 +1034,15 @@ mod tests {
                 first_token: Some(Duration::from_millis(first)),
                 elapsed: Duration::from_millis(first + 2000),
             },
-        )
+        }
     }
 
     pub(super) fn check() -> Check {
-        let run = |n, first| Sample::from_answers(&vec![reply(0, first); n], 64000).unwrap();
+        let run =
+            |n, first| Sample::from_answers(WINDOW, &vec![reply(0, first); n], 64000).unwrap();
         let mut check = Check {
             rows: Rows::new(4, 131_072).unwrap(),
+            mixed: None,
             budget_bytes: 66000,
             full: run(4, 1000),
             half: run(2, 1000),
@@ -853,11 +1237,332 @@ mod tests {
 
     #[test]
     fn serialized_requests_or_failed_recall_are_not_evidence_of_overlap() {
-        assert!(Sample::from_answers(&[reply(0, 10), reply(3000, 10)], 32).is_err());
+        assert!(Sample::from_answers(WINDOW, &[reply(0, 10), reply(3000, 10)], 32).is_err());
         let mut missed = reply(0, 20);
-        missed.1.recalled = false;
-        assert!(Sample::from_answers(&[reply(0, 10), missed], 32).is_err());
-        let sample = Sample::from_answers(&[reply(0, 10), reply(0, 10)], 32).unwrap();
+        missed.answer.recalled = false;
+        assert!(Sample::from_answers(WINDOW, &[reply(0, 10), missed], 32).is_err());
+        let sample = Sample::from_answers(WINDOW, &[reply(0, 10), reply(0, 10)], 32).unwrap();
         assert_eq!(sample.aggregate_milli_tokens_per_second, 250_000);
+    }
+
+    #[test]
+    fn each_prompt_must_match_its_own_window_before_summarizing_a_batch() {
+        let long = reply(0, 60);
+        let mut short = reply(20, 30);
+        short.window = WINDOW / 2;
+        short.answer.counted_tokens =
+            short.window - VALIDATION_MARGIN_TOKENS - SIZING_WINDOW_TOKENS;
+        short.answer.prompt_tokens = Some(short.answer.counted_tokens);
+        // Completion order need not be dispatch order. Exercise both
+        // edges of the allowed sizing range in the same batch.
+        let mut replies = [short.clone(), long, short.clone()];
+        let timing = Decode::measure(&replies).unwrap();
+        assert_eq!(timing.first_token_ms, 60);
+        assert!(Sample::from_answers(WINDOW, &replies, 32).is_err());
+        assert!(Sample::from_answers(WINDOW / 2, &replies, 32).is_err());
+
+        // A minimum alone would still report the same valid short count.
+        for counted in [
+            short.answer.counted_tokens,
+            WINDOW - VALIDATION_MARGIN_TOKENS - SIZING_WINDOW_TOKENS - 1,
+            WINDOW - VALIDATION_MARGIN_TOKENS + 1,
+        ] {
+            replies[1].answer.counted_tokens = counted;
+            replies[1].answer.prompt_tokens = Some(counted);
+            assert!(replies[1].answer.passed());
+            assert!(Decode::measure(&replies).is_err());
+        }
+        let mut over = reply(0, 10);
+        over.answer.counted_tokens += 1;
+        over.answer.prompt_tokens = Some(over.answer.counted_tokens);
+        assert!(Sample::from_answers(WINDOW, &[reply(0, 10), over], 32).is_err());
+    }
+
+    #[test]
+    fn a_mixed_batch_belongs_to_one_launch_and_keeps_the_fixed_window() {
+        assert_eq!(steps(65_536), 5);
+        assert_eq!(steps(131_072), 6);
+        assert_eq!(steps(262_144), 6);
+        let mut check = check();
+        let rows = check.rows;
+        let base = base();
+        let long = reply(0, 60);
+        let mut short = reply(20, 30);
+        short.window = super::super::AGENT_WINDOW;
+        short.answer.counted_tokens = short.window - VALIDATION_MARGIN_TOKENS;
+        short.answer.prompt_tokens = Some(short.answer.counted_tokens);
+        let replies = [short.clone(), long.clone(), short.clone(), short.clone()];
+        let measure = |answers: &[Reply]| {
+            Mixed::measure(
+                rows,
+                check.budget_bytes,
+                &base.profile,
+                base.context_tokens,
+                answers,
+                64000,
+            )
+        };
+        for invalid in [
+            vec![long.clone(); 4],
+            vec![short.clone(); 4],
+            vec![long.clone(), short.clone(), short.clone()],
+            vec![long.clone(), long.clone(), short.clone(), short.clone()],
+        ] {
+            assert!(measure(&invalid).is_err());
+        }
+        let mut missed = replies.clone();
+        missed[1].answer.recalled = false;
+        assert!(measure(&missed).is_err());
+        check.mixed = Some(measure(&replies).unwrap());
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        check.save(state, &base).unwrap();
+        let lookup = ReceiptLookup::Matched(base.clone());
+        let checked = rows.resolve(state, &lookup, false).unwrap();
+        assert_eq!(checked.receipt, rows.receipt(&base).unwrap());
+        assert_eq!(checked.hold, check.hold());
+        assert!(rows.resolve(state, &lookup, true).is_err());
+        let (slot, record) = saved(state, &base).unwrap();
+        assert_eq!(record.schema_version, 2);
+        assert_eq!(record.check, check);
+        let directory = crate::settings::filesystem::Directory::open(&state.join("capacity"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            removal_files(&directory, &base.profile.model),
+            [names(&base.profile.model)[slot].clone()]
+        );
+
+        // A live observation cannot be saved under a different base,
+        // even if a derived fixed receipt could be built from it.
+        for fault in 0..5 {
+            let mut other = base.clone();
+            match fault {
+                0 => other.profile.host.push('2'),
+                1 => other.profile.weights.push('2'),
+                2 => other.profile.backend_revision.insert(0, '2'),
+                3 => other.profile.model = "qwen4-standard".into(),
+                _ => other.context_tokens -= 4096,
+            }
+            let destination = tempfile::tempdir().unwrap();
+            assert!(
+                check.save(destination.path(), &other).is_err(),
+                "fault {fault}"
+            );
+        }
+
+        let path = state
+            .join("capacity")
+            .join(&names(&base.profile.model)[slot]);
+        // All rows still overlap. The last text from the long row must
+        // also fall within the same two-second burst as the short rows.
+        for (spread, accepted) in [(2000, true), (2001, false)] {
+            let mut altered = record.clone();
+            let prompts = &mut altered.check.mixed.as_mut().unwrap().prompts;
+            prompts[1].last_text = prompts[0].last_text + Duration::from_millis(spread);
+            fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+            assert_eq!(
+                rows.resolve(state, &lookup, false).is_ok(),
+                accepted,
+                "last text spread {spread} ms"
+            );
+        }
+        for fault in 0..11 {
+            let mut altered = record.clone();
+            let mixed = altered.check.mixed.as_mut().unwrap();
+            match fault {
+                0 => mixed.prompts[1].tokens = short.answer.counted_tokens,
+                1 => mixed.prompts[1].window = short.window,
+                2 => mixed.prompts[0].last_text = mixed.prompts[1].first_text,
+                3 => mixed.prompts.clear(),
+                4 => mixed.peak_bytes = check.budget_bytes + 1,
+                5 => altered.check.budget_bytes += 1,
+                6 => mixed.allocation.clear(),
+                7 => altered.schema_version = 1,
+                8 => mixed.prompts[1] = mixed.prompts[0].clone(),
+                9 => mixed.prompts[0] = mixed.prompts[1].clone(),
+                _ => altered.check.mixed = None,
+            }
+            fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+            assert!(
+                rows.resolve(state, &lookup, false).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_finish_events_cannot_turn_serial_output_into_overlap() {
+        let mut early = reply(0, 10);
+        let late = reply(100, 10);
+        early.last_text = Duration::from_millis(110);
+        // The last text of one reply and the first of the next touch.
+        // Both streams stay open for nearly two more seconds.
+        assert!(Decode::measure(&[early.clone(), late.clone()]).is_err());
+        early.last_text += Duration::from_millis(1);
+        assert!(Decode::measure(&[early.clone(), late.clone()]).is_ok());
+        // A chain of overlapping pairs can still lack a common interval.
+        let middle = reply(50, 10);
+        assert!(Decode::measure(&[early, middle, reply(150, 10)]).is_err());
+        // Late metadata can also mask a burst that finished too far apart.
+        let mut early = reply(0, 10);
+        early.last_text = Duration::from_millis(100);
+        let mut late_text = reply(0, 20);
+        late_text.answer.elapsed = Duration::from_millis(2200);
+        late_text.last_text = Duration::from_millis(2101);
+        assert!(Decode::measure(&[early, late_text]).is_err());
+        let mut single = reply(0, 10);
+        single.last_text = single.answer.first_token.unwrap();
+        assert!(Decode::measure(&[single, late]).is_err());
+    }
+
+    #[test]
+    fn thinking_does_not_extend_the_interval_of_visible_text() {
+        let mut early = reply(0, 10);
+        early.last_text = Duration::from_millis(200);
+        let mut late = reply(0, 10);
+        late.first_text = early.last_text;
+        assert!(Decode::measure(&[early.clone(), late.clone()]).is_err());
+        late.first_text -= Duration::from_millis(1);
+        let timing = Decode::measure(&[early, late]).unwrap();
+        assert_eq!(timing.first_token_ms, 10);
+        assert_eq!(timing.aggregate_milli_tokens_per_second, 250_000);
+
+        let mut combined = reply(0, 10);
+        combined.first_text = Duration::from_millis(50);
+        combined.last_text = combined.first_text;
+        assert!(Decode::measure(&[combined]).is_err());
+    }
+
+    #[test]
+    fn only_consistent_timings_counts_and_confirmed_prompts_can_pass() {
+        assert!(Decode::measure(&[]).is_err());
+        let too_many = vec![reply(0, 10); 17];
+        assert!(Decode::measure(&too_many).is_err());
+        assert!(Decode::measure(&[reply(0, 0)]).is_err());
+        for fault in 0..10 {
+            let mut row = reply(0, 10);
+            match fault {
+                0 => row.answer.complete = false,
+                1 => row.answer.prompt_tokens = None,
+                2 => row.answer.first_token = None,
+                3 => row.answer.output_tokens = Some(1),
+                4 => row.answer.output_tokens = Some(u64::from(RECALL_OUTPUT_TOKENS) + 1),
+                5 => row.sent = Duration::MAX,
+                6 => row.last_text += Duration::from_nanos(1),
+                7 => row.answer.elapsed += Duration::from_millis(2001),
+                8 => row.first_text -= Duration::from_millis(1),
+                _ => row.answer.prompt_tokens = Some(row.answer.counted_tokens + 1),
+            }
+            assert!(
+                Decode::measure(&[reply(0, 10), row]).is_err(),
+                "fault {fault}"
+            );
+        }
+    }
+
+    fn reading() -> MacSample {
+        use crate::capacity::host::mac::ProcessFootprint;
+        MacSample {
+            at: Duration::ZERO,
+            free_percent: Some(60),
+            swap_used_bytes: Some(0),
+            engine: Some(42),
+            footprint: Some(ProcessFootprint::from_counters(600, 700)),
+            neighbor: Neighbor::Absent,
+        }
+    }
+
+    #[test]
+    fn one_unreadable_sample_blocks_rows_even_at_a_batch_boundary() {
+        for fault in 0..8 {
+            let mut bad = reading();
+            match fault {
+                0 => bad.free_percent = None,
+                1 => bad.swap_used_bytes = None,
+                2 => bad.engine = None,
+                3 => bad.engine = Some(43),
+                4 => bad.footprint = None,
+                5 => bad.neighbor = Neighbor::Unreadable,
+                6 => bad.footprint.as_mut().unwrap().current_bytes = 0,
+                _ => bad.free_percent = Some(101),
+            }
+            let mut ordinary = MacWatch::new(MacContract { budget_bytes: 800 }, reading());
+            assert_eq!(ordinary.observe(bad.clone()), None);
+            // The initial sample establishes the process identity. A
+            // different process can only be detected on a later read.
+            assert_eq!(
+                RowWatch::new(800, bad.clone()).current_abort().is_none(),
+                fault == 3
+            );
+            let mut rows = RowWatch::new(800, reading());
+            assert!(rows.observe(bad.clone()).is_some(), "fault {fault}");
+            rows.next_batch(bad);
+            assert!(rows.current_abort().is_some(), "fault {fault}");
+        }
+    }
+
+    #[test]
+    fn batches_keep_their_own_peak_and_the_initial_swap_limit() {
+        use crate::capacity::probe::contract::MAC_SWAP_GROWTH_BYTES;
+        let mut rows = RowWatch::new(800, reading());
+        assert_eq!(rows.current_abort(), None);
+        let mut next = reading();
+        next.swap_used_bytes = Some(MAC_SWAP_GROWTH_BYTES);
+        next.footprint.as_mut().unwrap().current_bytes = 750;
+        rows.next_batch(next.clone());
+        assert_eq!(rows.current_abort(), None);
+        assert_eq!(rows.step.peak().unwrap().bytes, 750);
+        next.swap_used_bytes = Some(MAC_SWAP_GROWTH_BYTES + 1);
+        assert!(matches!(rows.observe(next), Some(Abort::SwapGrowth { .. })));
+        let mut spike = reading();
+        spike.footprint.as_mut().unwrap().lifetime_max_bytes = Some(801);
+        rows.next_batch(spike);
+        assert!(matches!(
+            rows.current_abort(),
+            Some(Abort::Footprint { .. })
+        ));
+        rows.next_batch(reading());
+        let mut low = reading();
+        low.free_percent = Some(11);
+        assert!(matches!(rows.observe(low), Some(Abort::FreeMemory { .. })));
+    }
+
+    #[tokio::test]
+    async fn the_row_guard_checks_before_dispatch_and_on_the_last_sample() {
+        use crate::capacity::probe::{
+            ManualClock, ProbeCancel, TimeBudget,
+            sample::tests::{MacFrame, mac_sampler},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let clock = Arc::new(ManualClock::default());
+        let (sampler, mac) = mac_sampler(&clock, MacFrame::new(60, 0).with_footprint(600, 700));
+        let stepper = Stepper::new(
+            Arc::new(Mutex::new(sampler)),
+            ProbeCancel::new(),
+            TimeBudget::mac(clock),
+        );
+        let mut rows = RowWatch::new(800, stepper.sample().await);
+        assert_eq!(
+            guarded(&stepper, &mut rows, async { Ok(()) }).await,
+            Ok(((), 600))
+        );
+        rows.next_batch(stepper.sample().await);
+        let result = guarded(&stepper, &mut rows, async {
+            mac.0.change(|frame| frame.swap = None);
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Err(failed()));
+        rows.next_batch(stepper.sample().await);
+        assert_eq!(
+            guarded::<_, ()>(&stepper, &mut rows, async {
+                panic!("an unsafe row request started")
+            })
+            .await,
+            Err(failed())
+        );
     }
 }

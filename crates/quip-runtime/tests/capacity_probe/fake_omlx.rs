@@ -30,7 +30,17 @@ pub const GIB: u64 = 1 << 30;
 /// Prompt tokens for the given characters of message text and tool schemas.
 pub type Tokens = Arc<dyn Fn(usize) -> u64 + Send + Sync>;
 
+/// Deliver the same short reply in one or two text deltas. The first
+/// delta also contains reasoning, so it produces two model events.
+#[derive(Clone, Copy, Debug)]
+pub enum TextDeltas {
+    One,
+    Two,
+}
+
 pub struct Script {
+    /// Shape just the first reply in the given prompt size range.
+    pub next_reply: Option<(std::ops::RangeInclusive<u64>, TextDeltas)>,
     pub tokens: Tokens,
     /// The server's memory with the model loaded, the guard's `current`.
     pub resident_bytes: u64,
@@ -69,6 +79,7 @@ pub struct Script {
 impl Default for Script {
     fn default() -> Self {
         Self {
+            next_reply: None,
             tokens: Arc::new(|chars| chars.div_ceil(4) as u64),
             resident_bytes: 30 * GIB,
             // 22 GiB per million tokens, the guard's own estimate on the
@@ -232,7 +243,10 @@ impl FakeOmlx {
             script.loaded = true;
             script.admitted.push(prompt);
             let reorder = script.recall_limit.is_some_and(|limit| prompt > limit);
-            let answer = recall_stream(request, prompt, reorder);
+            let shape = script.next_reply
+                .take_if(|(tokens, _)| tokens.contains(&prompt))
+                .map(|(_, shape)| shape);
+            let answer = recall_stream(request, prompt, reorder, shape);
             if std::mem::take(&mut script.evict) {
                 script.loaded = false;
             }
@@ -370,7 +384,7 @@ fn markers(request: &Value) -> Vec<String> {
         .collect()
 }
 
-fn recall_stream(request: &Value, prompt: u64, reorder: bool) -> String {
+fn recall_stream(request: &Value, prompt: u64, reorder: bool, shape: Option<TextDeltas>) -> String {
     let mut markers = markers(request);
     if reorder {
         markers.swap(0, 1);
@@ -382,10 +396,18 @@ fn recall_stream(request: &Value, prompt: u64, reorder: bool) -> String {
             json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
         )
     };
-    let mut stream = chunk(
-        json!({"role": "assistant", "content": format!("{}\n", markers.join(" "))}),
-        Value::Null,
-    );
+    let mut text = format!("{}\n", markers.join(" "));
+    if matches!(shape, Some(TextDeltas::One)) {
+        text.push_str("1\n");
+    }
+    let mut first = json!({"role": "assistant", "content": text});
+    if shape.is_some() {
+        first["reasoning_content"] = json!("Checking the markers.");
+    }
+    let mut stream = chunk(first, Value::Null);
+    if matches!(shape, Some(TextDeltas::Two)) {
+        stream.push_str(&chunk(json!({"content": "1\n"}), Value::Null));
+    }
     let bounded = request["messages"]
         .to_string()
         .contains("Stop after the fourth code.");
@@ -393,14 +415,15 @@ fn recall_stream(request: &Value, prompt: u64, reorder: bool) -> String {
         assert_eq!(limit, 32_768);
         assert!(request["ignore_eos"].is_null());
     }
-    let generated = if bounded { 26 } else { limit };
-    for number in 1..if bounded { 1 } else { limit } {
+    let short = bounded || shape.is_some();
+    let generated = if short { 26 } else { limit };
+    for number in 1..if short { 1 } else { limit } {
         stream.push_str(&chunk(
             json!({"content": format!("{number}\n")}),
             Value::Null,
         ));
     }
-    let finish = if bounded { "stop" } else { "length" };
+    let finish = if short { "stop" } else { "length" };
     stream.push_str(&chunk(json!({}), json!(finish)));
     stream.push_str(&format!(
         "data: {}\n\ndata: [DONE]\n\n",

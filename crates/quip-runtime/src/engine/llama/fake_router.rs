@@ -437,7 +437,10 @@ pub(super) fn q3_layout() -> &'static quip_models::catalog::LayerLayout {
 /// The weight bytes each GPU of a Q3_K_M split into `counts` slots holds
 /// after a full load: its blocks, and the output layer on the last.
 pub(super) fn split_shares(counts: &[u32]) -> Vec<u64> {
-    let layout = q3_layout();
+    split_shares_for(q3_layout(), counts)
+}
+
+fn split_shares_for(layout: &quip_models::catalog::LayerLayout, counts: &[u32]) -> Vec<u64> {
     let mut start = 0;
     counts
         .iter()
@@ -493,14 +496,24 @@ pub(super) fn split_loads_in(
 /// bytes the two-GPU qualification measured for `copies` copies of the
 /// graph inputs, four with pipeline parallelism and one without it.
 pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
+    split_memory_for(q3_layout(), 12_060_602_368, counts, context, copies)
+}
+
+/// Model the worker's own tier even when the preceding load used another.
+pub(super) fn split_memory_for(
+    layout: &quip_models::catalog::LayerLayout,
+    host_model: u64,
+    counts: &[u32],
+    context: u64,
+    copies: u64,
+) -> Value {
     use crate::capacity::plan::split::{
         HOST_COPY_BYTES_PER_TOKEN, HOST_COPY_FIXED_BYTES, HOST_INPUT_FIXED_BYTES,
     };
-    let layout = q3_layout();
     let mut start = 0;
     let mut devices: Vec<Value> = counts
         .iter()
-        .zip(split_shares(counts))
+        .zip(split_shares_for(layout, counts))
         .enumerate()
         .map(|(index, (&count, model))| {
             let attention = (start..start + count)
@@ -514,7 +527,7 @@ pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
         })
         .collect();
     devices.push(json!({
-        "kind": "host", "name": "Host", "model": 12_060_602_368_u64, "context": 0,
+        "kind": "host", "name": "Host", "model": host_model, "context": 0,
         "compute": copies * HOST_COPY_BYTES_PER_TOKEN * context
             + HOST_INPUT_FIXED_BYTES
             + (copies - 1) * HOST_COPY_FIXED_BYTES,
