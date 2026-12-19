@@ -72,29 +72,68 @@ impl SseDecoder {
     /// later byte fails. Event count scales with chunk size, so callers must
     /// cap chunks separately from line/event limits and drain completed events
     /// before reporting an error. Discard this decoder after any error.
+    #[inline]
     pub(crate) fn push_into(
         &mut self,
         bytes: &[u8],
         events: &mut Vec<SseEvent>,
     ) -> Result<(), SseError> {
-        for &byte in bytes {
-            if self.at_start {
-                if byte == UTF8_BOM[self.bom_prefix_len] {
-                    self.bom_prefix_len += 1;
-                    if self.bom_prefix_len == UTF8_BOM.len() {
-                        self.at_start = false;
-                    }
-                    continue;
-                }
-                self.at_start = false;
-                // A non-BOM prefix is ordinary line data, including when its
-                // bytes arrived in an earlier chunk.
-                for &prefix in &UTF8_BOM[..self.bom_prefix_len] {
-                    self.push_byte(prefix, events)?;
-                }
-            }
-            self.push_byte(byte, events)?;
+        // Skip delimiter scanning for a single payload byte.
+        if let [byte] = bytes
+            && !self.at_start
+            && !self.skip_lf
+            && !matches!(byte, b'\n' | b'\r')
+        {
+            return self.append(bytes);
         }
+        self.push_lines(bytes, events)
+    }
+
+    fn push_lines(&mut self, mut bytes: &[u8], events: &mut Vec<SseEvent>) -> Result<(), SseError> {
+        while self.at_start {
+            let Some((&first, rest)) = bytes.split_first() else {
+                return Ok(());
+            };
+            if first != UTF8_BOM[self.bom_prefix_len] {
+                // A partial match is ordinary data, even across chunks.
+                self.append(&UTF8_BOM[..self.bom_prefix_len])?;
+                self.at_start = false;
+                break;
+            }
+            bytes = rest;
+            self.bom_prefix_len += 1;
+            self.at_start = self.bom_prefix_len < UTF8_BOM.len();
+        }
+
+        while !bytes.is_empty() {
+            if std::mem::take(&mut self.skip_lf) {
+                bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+            }
+            let Some(end) = bytes.iter().position(|b| matches!(b, b'\r' | b'\n')) else {
+                return self.append(bytes);
+            };
+            self.append(&bytes[..end])?;
+            self.skip_lf = bytes[end] == b'\r';
+            self.finish_line(events)?;
+            bytes = &bytes[end + 1..];
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn append(&mut self, bytes: &[u8]) -> Result<(), SseError> {
+        let len = self.line.len();
+        if bytes.len() > self.max_line_bytes - len {
+            return Err(SseError::LineTooLarge);
+        }
+        let capacity = self.line.capacity();
+        if bytes.len() > capacity - len {
+            // A bulk append can start the buffer just below the limit.
+            // Keep geometric growth without doubling past that limit.
+            let target = capacity.saturating_mul(2).max(8).min(self.max_line_bytes);
+            self.line.reserve_exact(bytes.len().max(target - len));
+        }
+        self.line.extend_from_slice(bytes);
         Ok(())
     }
 
@@ -112,29 +151,6 @@ impl SseDecoder {
             Ok(())
         } else {
             Err(SseError::Incomplete)
-        }
-    }
-
-    fn push_byte(&mut self, byte: u8, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
-        if self.skip_lf {
-            self.skip_lf = false;
-            if byte == b'\n' {
-                return Ok(());
-            }
-        }
-        match byte {
-            b'\r' => {
-                self.skip_lf = true;
-                self.finish_line(events)
-            }
-            b'\n' => self.finish_line(events),
-            _ => {
-                if self.line.len() >= self.max_line_bytes {
-                    return Err(SseError::LineTooLarge);
-                }
-                self.line.push(byte);
-                Ok(())
-            }
         }
     }
 
@@ -314,6 +330,43 @@ mod tests {
         assert!(decoder.push(b"\xef\xbb").unwrap().is_empty());
         assert!(decoder.push(b"\xbedata: ignored\n\n").unwrap().is_empty());
         decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn a_full_line_can_end_in_a_later_chunk_but_cannot_grow() {
+        for width in [1, 2, 3, 7, 64, 1024] {
+            let mut decoder = SseDecoder::new(64, 64);
+            let mut events = Vec::new();
+            let payload = format!("{}x", "λ".repeat(29));
+            let input = format!("data:{payload}\r");
+            for piece in input.as_bytes().chunks(width) {
+                decoder.push_into(piece, &mut events).unwrap();
+            }
+            decoder.push_into(b"", &mut events).unwrap();
+            decoder.push_into(b"\n", &mut events).unwrap();
+            assert!(events.is_empty());
+            decoder.push_into(b"\r\n", &mut events).unwrap();
+            assert_eq!(events, [event(None, &payload)]);
+            decoder.push_into(&[b'x'; 61], &mut events).unwrap();
+            assert_eq!(
+                decoder.push_into(b"four\n", &mut events),
+                Err(SseError::LineTooLarge)
+            );
+            assert!(decoder.line.len() <= 64);
+        }
+    }
+
+    #[test]
+    fn a_nearly_full_line_does_not_double_its_buffer_on_the_last_piece() {
+        let line = [b':'; 64];
+        for split in [63, 56] {
+            let mut decoder = SseDecoder::new(line.len(), 0);
+            assert!(decoder.push(&line[..split]).unwrap().is_empty());
+            assert!(decoder.push(&line[split..]).unwrap().is_empty());
+            assert_eq!(decoder.line.len(), line.len());
+            assert!(decoder.push(b"\n").unwrap().is_empty());
+            assert!(decoder.line.capacity() <= line.len());
+        }
     }
 
     #[test]
