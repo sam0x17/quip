@@ -1,9 +1,11 @@
 //! Transactional admission for child turns and parent mailbox continuations.
 
+mod setup;
 mod waits;
 
 use super::*;
 use serde::Deserialize;
+pub use setup::AgentSetupFailure;
 pub(super) use waits::{
     already_resolved, recover_registered_wait, resolved_by as wait_resolved_by, retire_read_answer,
     standalone_timer, time_out_waits,

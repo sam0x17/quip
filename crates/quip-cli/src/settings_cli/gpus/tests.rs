@@ -518,6 +518,25 @@ fn tiny_limits_do_not_advertise_the_minimum_context() {
 }
 
 #[test]
+fn a_tiny_positive_share_stays_selected_and_the_receipt_explains_zero() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let settings = llama();
+    let host = fake_host();
+    let engine = prepared("0,1:1%", two).unwrap().engine.unwrap();
+    assert_eq!(engine.gpus.known().unwrap().used, [E97, F3A]);
+    let note = engine_note(&paths, &settings, &engine, &host);
+    assert!(note.contains("At 1%, GPU-f3a81c52…"), "{note}");
+    assert!(note.contains("0% to skip this card"), "{note}");
+    assert!(!note.contains("tokens"), "{note}");
+
+    for value in ["0,1:0%", "0,1:60%", "1:1%"] {
+        let other = prepared(value, two).unwrap().engine.unwrap();
+        let note = engine_note(&paths, &settings, &other, &host);
+        assert!(!note.contains("skip this card"), "{note}");
+    }
+}
+
+#[test]
 fn a_partial_budget_must_cover_the_pin_even_when_the_minimum_fits() {
     let (_root, paths) = crate::fake_daemon::paths();
     let mut settings = llama();
@@ -531,4 +550,7 @@ fn a_partial_budget_must_cover_the_pin_even_when_the_minimum_fits() {
     };
     assert!(note("0:85%").contains("pinned 131,072-token context may not fit"));
     assert!(note("0:95%").contains("uses a context of 131,072 tokens"));
+    let tiny = note("0:1%,1");
+    assert!(tiny.contains("0% to skip this card"), "{tiny}");
+    assert!(tiny.contains("pinned at 131,072 tokens"), "{tiny}");
 }

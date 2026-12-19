@@ -491,6 +491,9 @@ pub(crate) struct Supervisor {
     goal_wake_at: Option<TimestampMs>,
     /// When rate limits let deferred agent mail start its turn.
     agent_wake_at: Option<TimestampMs>,
+    /// One extra pass after a setup failure. Other signals and rate-limit
+    /// checks can run earlier without consuming this retry.
+    setup_retry_at: Option<TimestampMs>,
     /// When the next agent notice is due: a wait timeout, a cycle notice or
     /// a reminder.
     agent_notice_at: Option<TimestampMs>,
@@ -498,8 +501,8 @@ pub(crate) struct Supervisor {
     /// paused for it, next check whether it came back; `None` while none is
     /// known.
     binding_recheck_at: Option<TimestampMs>,
-    /// The root chats whose wake the agent scheduler skipped because the chat
-    /// could not run, by chat and problem kind, each logged once.
+    /// Skipped wakes, by chat and safe problem kind. Forget a diagnostic
+    /// after successful preparation or an explicit binding change.
     binding_skips: std::collections::HashSet<(SessionId, &'static str)>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
@@ -626,6 +629,7 @@ impl Supervisor {
             active: HashMap::new(),
             goal_wake_at: None,
             agent_wake_at: None,
+            setup_retry_at: None,
             agent_notice_at: None,
             binding_recheck_at: None,
             binding_skips: std::collections::HashSet::new(),

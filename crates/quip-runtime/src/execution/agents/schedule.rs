@@ -2,8 +2,11 @@
 
 use super::*;
 use quip_store::{
-    AgentClaim, AgentTurnClaim, AgentTurnTrigger, BindingProblem, FinalReply, RunFence,
+    AgentClaim, AgentSetupFailure, AgentTurnClaim, AgentTurnTrigger, BindingProblem, FinalReply,
+    RunFence,
 };
+
+const SETUP_FAILED: &str = "turn setup failed";
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
@@ -35,7 +38,7 @@ impl Supervisor {
                 .occupies(prepared.session_id, directory, shared_writer)
     }
 
-    /// When deferred agent mail may start its turn, while the scheduler
+    /// When to recheck a skipped wake or deferred mail, while the scheduler
     /// could start it, or when the next agent notice is due. Notices are
     /// sent whether or not a turn could start.
     pub fn agent_deadline(&self) -> Option<TimestampMs> {
@@ -43,6 +46,12 @@ impl Supervisor {
         // still wakes after its rate limit with the local engine stopped.
         let deferred = self
             .agent_wake_at
+            .into_iter()
+            .chain(
+                self.setup_retry_at
+                    .filter(|_| !self.binding_skips.is_empty()),
+            )
+            .min()
             .filter(|_| !self.dispatch_closed() && !self.at_active_work_limit());
         match (deferred, self.agent_notice_at) {
             (Some(deferred), Some(notice)) => Some(deferred.min(notice)),
@@ -94,8 +103,14 @@ impl Supervisor {
     }
 
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
-        // Every pass recomputes the earliest deferral it meets.
+        // Recompute mail deferrals on every pass. A setup retry stays
+        // armed until due, even if a notice wakes the scheduler sooner.
         self.agent_wake_at = None;
+        if self.binding_skips.is_empty()
+            || self.setup_retry_at.is_some_and(|at| at <= crate::now_ms())
+        {
+            self.setup_retry_at = None;
+        }
         // Cancelled agents and deleted chats lose their background jobs.
         self.jobs.kill_orphans().await?;
         // A goal attempt that a shared workspace held waits for the
@@ -167,44 +182,50 @@ impl Supervisor {
                 {
                     continue;
                 }
-                let session = self.journal.get_session(id).await.map_err(runtime_error)?;
-                // A finished child only answers mail. When its directory is
-                // gone it answers with mail tools from where its root runs:
-                // the root's override when it has one that exists, else the
-                // root's stored directory, and never from an override of its
-                // own.
-                let mut mail_only = false;
-                let mut prepared = match self.prepare_execution(session.clone()) {
-                    Ok(prepared) => prepared,
-                    Err(_)
-                        if child.as_ref().is_some_and(|child| {
-                            matches!(child.state, AgentState::Complete | AgentState::Failed)
-                        }) =>
-                    {
-                        let root = self
-                            .journal
-                            .get_session(session.root_id)
-                            .await
-                            .map_err(runtime_error)?;
-                        let mut fallback = session.clone();
-                        fallback.cwd = match root.effective_cwd() {
-                            cwd if std::path::Path::new(cwd).is_dir() => cwd.to_owned(),
-                            _ => root.cwd,
-                        };
-                        if let Some(binding) = fallback.binding.as_mut() {
-                            binding.cwd_override = None;
-                        }
-                        match self.prepare_execution(fallback) {
-                            Ok(prepared) => {
-                                mail_only = true;
-                                prepared
-                            }
-                            Err(_) => continue,
-                        }
+                let mut session = self.journal.get_session(id).await.map_err(runtime_error)?;
+                let mut preparation = self.prepare_execution(session.clone());
+                // A finished child may answer from the root only if the
+                // original directory is missing. An unavailable snapshot
+                // or any other error must not change its working directory.
+                let mail_only = matches!(
+                    &preparation,
+                    Err(ProtocolError {
+                        detail: Some(ErrorDetail::MissingWorkingDirectory { .. }),
+                        ..
+                    })
+                ) && child.as_ref().is_some_and(|child| {
+                    matches!(child.state, AgentState::Complete | AgentState::Failed)
+                });
+                if mail_only {
+                    let root = self
+                        .journal
+                        .get_session(session.root_id)
+                        .await
+                        .map_err(runtime_error)?;
+                    session.cwd = match root.effective_cwd() {
+                        cwd if std::path::Path::new(cwd).is_dir() => cwd.to_owned(),
+                        _ => root.cwd,
+                    };
+                    if let Some(binding) = session.binding.as_mut() {
+                        binding.cwd_override = None;
                     }
+                    preparation = self.prepare_execution(session.clone());
+                }
+                // Both fallback and setup reporting cross the journal again.
+                // Fence the exact assignment and binding before using either.
+                let target = child
+                    .as_ref()
+                    .filter(|_| mail_only || preparation.is_err())
+                    .map(|child| (child.revision, child.branch_id, session.metadata_revision));
+                let mut prepared = match preparation {
+                    Ok(prepared) => prepared,
                     Err(error) => {
-                        self.unprepared(session.id, child, error).await?;
-                        continue;
+                        let Some(recovered) =
+                            self.unprepared(&session, child.clone(), error).await?
+                        else {
+                            continue;
+                        };
+                        recovered
                     }
                 };
                 if !self.binding_skips.is_empty() {
@@ -214,12 +235,23 @@ impl Supervisor {
                 // A one-turn answer run only reads and sends mail, so it may
                 // run while its shared workspace is busy, and mail that would
                 // start a turn there starts one; other work waits.
-                let answers_only = self.workspace_busy(&prepared);
+                let answers_only = mail_only || self.workspace_busy(&prepared);
                 let model = self.coordination.model.clone();
                 let view = self.mail_views().view();
                 match self
                     .journal
                     .call(move |store| {
+                        // A parent may have reopened the child during the
+                        // lookup. Never run that work in the root's directory.
+                        if let Some((revision, branch, metadata)) = target {
+                            let current = store.get_session(id)?;
+                            if current.active_branch != branch
+                                || current.metadata_revision != metadata
+                                || store.get_agent(id)?.revision != revision
+                            {
+                                return Ok(AgentClaim::Idle);
+                            }
+                        }
                         store.try_claim_scheduled_turn(
                             id,
                             &model,
@@ -253,44 +285,94 @@ impl Supervisor {
         Ok(())
     }
 
-    /// What the scheduler does with a chat it could not prepare. An agent
-    /// whose chat cannot run, because its directory is missing or its
-    /// snapshot cannot be used, pauses for that, and its parent hears how to
-    /// fix it; nothing is made terminal. A root's wake waits for the fix,
-    /// and the daemon logs the chat and the problem kind once. A pending
-    /// agent refused for another reason fails.
+    /// Only a fresh assignment can fail here. A pending child may be
+    /// resuming a previous run. Pausing or failing a wake can also retire
+    /// a timer or discard a work turn owed after a one-turn answer.
     async fn unprepared(
         &mut self,
-        session_id: SessionId,
+        session: &Session,
         child: Option<AgentRecord>,
         error: ProtocolError,
-    ) -> Result<()> {
+    ) -> Result<Option<PreparedExecution>> {
+        let session_id = session.id;
         let problem = error.detail.as_ref().and_then(BindingProblem::from_detail);
-        match (child, problem) {
-            (Some(child), Some(problem)) => self
-                .pause_for_environment(&child, problem)
-                .await
-                .map_err(runtime_error),
-            (None, Some(problem)) => {
-                if self.binding_skips.insert((session_id, problem.kind())) {
-                    eprintln!(
-                        "quip: chat {session_id} cannot take the turn it was woken for: {}",
-                        problem.kind()
-                    );
-                }
-                Ok(())
-            }
-            (Some(child), None) if child.state == AgentState::Pending => {
-                self.coordination
-                    .apply(
-                        AgentActor::Controller,
-                        child_update(&child, AgentState::Failed, Some(error.message), None),
-                    )
+        let recheck = child.is_some() || problem.is_none();
+        let kind = problem.as_ref().map_or(SETUP_FAILED, BindingProblem::kind);
+        if let Some(child) = child {
+            if let Some(problem) = problem
+                && !child.state.is_terminal()
+            {
+                self.pause_for_environment(&child, problem)
                     .await
                     .map_err(runtime_error)?;
-                Ok(())
+                return Ok(None);
             }
-            _ => Ok(()),
+            let (outcome, report) = self
+                .report_setup_failure(child, session.metadata_revision)
+                .await?;
+            if matches!(
+                outcome,
+                AgentSetupFailure::Notified | AgentSetupFailure::FailFresh
+            ) {
+                self.notify_agent_scheduler();
+            }
+            if outcome == AgentSetupFailure::FailFresh {
+                self.binding_skips.retain(|(id, _)| *id != session_id);
+                return Ok(None);
+            }
+            if let Some(report) = report
+                && let Some(prepared) = self.report_goal_setup(report, session).await?
+            {
+                return Ok(Some(prepared));
+            }
+        }
+        // Never repeat the provider or workspace error in status mail or logs.
+        if self.binding_skips.insert((session_id, kind)) {
+            eprintln!("quip: chat {session_id} cannot take the turn it was woken for: {kind}");
+            if recheck {
+                self.setup_retry_at.get_or_insert_with(|| {
+                    crate::now_ms().saturating_add(environment::BINDING_RECHECK_MS)
+                });
+            }
+        }
+        Ok(None)
+    }
+
+    /// Check pauses and unread work in the same journal job as the
+    /// controller update. Only a waiting goal may need a separate claim.
+    async fn report_setup_failure(
+        &mut self,
+        child: AgentRecord,
+        metadata: Revision,
+    ) -> Result<(AgentSetupFailure, Option<goals::SetupReport>)> {
+        let policy = self.coordination.policy(self.coordination.settings());
+        let view = self.mail_views().view();
+        let blobs = self.blobs.clone();
+        let outcome = self
+            .journal
+            .call(move |store| {
+                let now = crate::now_ms();
+                let outcome = store.agent_setup_failed(&child, view, now)?;
+                if matches!(outcome, AgentSetupFailure::FailFresh) {
+                    let request =
+                        child_update(&child, AgentState::Failed, Some(SETUP_FAILED.into()), None);
+                    store.execute_agent(&request, AgentActor::Controller, &policy, &blobs, now)?;
+                }
+                let report = match outcome {
+                    AgentSetupFailure::WaitingGoal(receipt) => {
+                        goals::SetupReport::pending(store, &blobs, child, metadata, receipt)?
+                    }
+                    _ => None,
+                };
+                Ok((outcome, report))
+            })
+            .await;
+        match outcome {
+            Ok(result) => Ok(result),
+            Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {
+                Ok((AgentSetupFailure::Held, None))
+            }
+            Err(error) => Err(runtime_error(error)),
         }
     }
 

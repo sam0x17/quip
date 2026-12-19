@@ -1,3 +1,5 @@
+mod setup;
+
 use super::permissions::PermissionView;
 use super::*;
 use quip_store::AgentActor;
@@ -945,6 +947,10 @@ impl Fixture {
     /// Spawns a child of the fixture's chat whose parent gave it
     /// `permissions`.
     fn spawn(&mut self, permissions: AgentPermissions) -> SessionId {
+        self.spawn_as(permissions, AgentActor::User)
+    }
+
+    fn spawn_as(&mut self, permissions: AgentPermissions, actor: AgentActor) -> SessionId {
         let child = SessionId::new();
         self.store
             .execute_agent(
@@ -965,7 +971,7 @@ impl Fixture {
                         workspace: AgentWorkspace::Shared,
                     })),
                 },
-                AgentActor::User,
+                actor,
                 &quip_store::AgentPolicy::new("fixture-qwen".into()),
                 &self.blobs,
                 2,

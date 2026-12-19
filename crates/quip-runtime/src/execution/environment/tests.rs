@@ -382,31 +382,7 @@ async fn a_child_with_mail_waits_for_a_check_that_reads_no_snapshot_while_its_wo
 
         // The user asks the paused child something, which keeps it among the
         // scheduler's candidates.
-        let blobs = fixture.supervisor.blobs.clone();
-        fixture
-            .journal
-            .call(move |store| {
-                store.execute_agent(
-                    &AgentRequest {
-                        id: CommandId::new(),
-                        command: AgentCommand::SendMail(Box::new(AgentMail {
-                            id: MailId::new(),
-                            from: root.id,
-                            to: child,
-                            reply_to: None,
-                            kind: MailKind::Question,
-                            body: "Still there?".into(),
-                            attachments: Vec::new(),
-                        })),
-                    },
-                    quip_store::AgentActor::User,
-                    &quip_store::AgentPolicy::new("supervisor-test".into()),
-                    &blobs,
-                    crate::now_ms(),
-                )
-            })
-            .await
-            .unwrap();
+        ask_child(&fixture, root.id, child).await;
         let candidates = fixture
             .journal
             .call(|store| store.agent_candidates(None, 8))
@@ -577,4 +553,350 @@ async fn a_child_whose_snapshot_is_gone_resumes_when_its_root_is_refreshed_with_
     })
     .await
     .unwrap();
+}
+
+async fn apply_agent(fixture: &Fixture, actor: quip_store::AgentActor, command: AgentCommand) {
+    let blobs = fixture.supervisor.blobs.clone();
+    fixture
+        .journal
+        .call(move |store| {
+            store.execute_agent(
+                &AgentRequest {
+                    id: CommandId::new(),
+                    command,
+                },
+                actor,
+                &quip_store::AgentPolicy::new("supervisor-test".into()),
+                &blobs,
+                crate::now_ms(),
+            )
+        })
+        .await
+        .unwrap();
+}
+
+async fn ask_child(fixture: &Fixture, from: SessionId, to: AgentId) {
+    apply_agent(
+        fixture,
+        quip_store::AgentActor::User,
+        AgentCommand::SendMail(Box::new(AgentMail {
+            id: MailId::new(),
+            from,
+            to,
+            reply_to: None,
+            kind: MailKind::Question,
+            body: "Still there?".into(),
+            attachments: Vec::new(),
+        })),
+    )
+    .await;
+}
+
+async fn set_child_state(fixture: &Fixture, child: AgentId, state: AgentState) {
+    let actor = match state {
+        AgentState::Pending => quip_store::AgentActor::User,
+        _ => quip_store::AgentActor::Controller,
+    };
+    apply_agent(
+        fixture,
+        actor,
+        AgentCommand::Update {
+            id: child,
+            expected_revision: agent(fixture, child).await.revision,
+            state,
+            reason: None,
+            result: None,
+        },
+    )
+    .await;
+}
+
+/// A readable snapshot with a relative skill root fails preparation
+/// without a typed directory or snapshot error.
+async fn change_skill_root(fixture: &mut Fixture, child: AgentId, home: &str) {
+    let session = fixture
+        .journal
+        .call(move |store| store.get_session(child))
+        .await
+        .unwrap();
+    let environment = fixture
+        .supervisor
+        .environments
+        .save([
+            (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            (OsString::from("HOME"), OsString::from(home)),
+        ])
+        .unwrap();
+    fixture
+        .supervisor
+        .change_binding(CommandRequest::new(Command::RefreshSessionEnvironment {
+            session_id: child,
+            expected_revision: session.metadata_revision,
+            environment,
+            cwd: None,
+            descendants: false,
+        }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_preparation_refusal_fails_only_a_fresh_assignment_and_keeps_its_details_private() {
+    let mut fixture = Fixture::new().await;
+    let root = root_chat(&fixture, fixture.directory.path()).await;
+    let child = SessionId::new();
+    spawned(&fixture, root.id, child, AgentWorkspace::Shared).await;
+    change_skill_root(&mut fixture, child, "private-relative-path").await;
+
+    // Pending children are candidates even while a parent is paused.
+    let CommandResult::Run(run) = fixture
+        .command(Command::BeginRun {
+            id: RunId::new(),
+            session_id: root.id,
+            branch_id: root.active_branch,
+        })
+        .await
+    else {
+        panic!("expected a run")
+    };
+    let CommandResult::Run(paused) = fixture
+        .command(Command::SetRunState {
+            lease: run.lease(),
+            state: RunState::Paused,
+            reason: None,
+        })
+        .await
+    else {
+        panic!("expected a paused run")
+    };
+    fixture.supervisor.schedule_agents().await.unwrap();
+    assert_eq!(agent(&fixture, child).await.state, AgentState::Pending);
+    assert!(notices(&fixture, child, root.id).await.is_empty());
+
+    fixture
+        .command(Command::ResumeRun {
+            run_id: paused.id,
+            expected_epoch: paused.epoch,
+        })
+        .await;
+    fixture.supervisor.schedule_agents().await.unwrap();
+    let failed = agent(&fixture, child).await;
+    assert_eq!(failed.state, AgentState::Failed);
+    assert_eq!(failed.reason.as_deref(), Some("turn setup failed"));
+    let sent = notices(&fixture, child, root.id).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains(failed.reason.as_deref().unwrap()));
+    assert!(!sent[0].contains("private-relative-path"));
+    assert!(
+        fixture
+            .supervisor
+            .active
+            .values()
+            .all(|run| run.session_id != child)
+    );
+}
+
+#[tokio::test]
+async fn a_waiting_child_keeps_its_wake_across_a_preparation_refusal_and_its_recheck() {
+    question_before_repair(AgentState::Waiting).await;
+}
+
+#[tokio::test]
+async fn a_pending_child_keeps_questions_received_before_its_first_run() {
+    question_before_repair(AgentState::Pending).await;
+}
+
+async fn question_before_repair(state: AgentState) {
+    let mut fixture = Fixture::new().await;
+    let root = root_chat(&fixture, fixture.directory.path()).await;
+    let child = SessionId::new();
+    spawned(&fixture, root.id, child, AgentWorkspace::Shared).await;
+    if state == AgentState::Waiting {
+        set_child_state(&fixture, child, state).await;
+    }
+    ask_child(&fixture, root.id, child).await;
+    change_skill_root(&mut fixture, child, "private-relative-path").await;
+    let before = agent(&fixture, child).await;
+    assert_eq!(before.state, state);
+
+    fixture.supervisor.schedule_agents().await.unwrap();
+    let due = fixture.supervisor.agent_deadline().unwrap();
+    let now = crate::now_ms();
+    assert!(due > now && due <= now + BINDING_RECHECK_MS);
+    for _ in 0..2 {
+        fixture.supervisor.schedule_agents().await.unwrap();
+        assert_eq!(agent(&fixture, child).await, before);
+        assert_eq!(
+            fixture.supervisor.binding_skips,
+            HashSet::from([(child, "turn setup failed")])
+        );
+        assert_eq!(fixture.supervisor.agent_deadline(), Some(due));
+        assert!(fixture.supervisor.active.is_empty());
+        assert!(
+            fixture
+                .journal
+                .call(move |store| store.agent_wake_pending(child))
+                .await
+                .unwrap()
+        );
+    }
+    assert!(notices(&fixture, child, root.id).await.is_empty());
+    fixture.supervisor.setup_retry_at = Some(crate::now_ms());
+    fixture.supervisor.schedule_agents().await.unwrap();
+    assert_eq!(fixture.supervisor.agent_deadline(), None);
+    assert_eq!(agent(&fixture, child).await, before);
+
+    change_skill_root(&mut fixture, child, "/fixture").await;
+    assert!(fixture.supervisor.binding_skips.is_empty());
+    fixture.supervisor.schedule_agents().await.unwrap();
+    fixture.supervisor.schedule_agents().await.unwrap();
+    assert_eq!(agent(&fixture, child).await.state, AgentState::Running);
+    assert_eq!(fixture.supervisor.active.len(), 1);
+    assert!(
+        fixture
+            .supervisor
+            .active
+            .values()
+            .all(|run| run.session_id == child && !run.answering)
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_or_interrupted_child_keeps_its_run_when_preparation_fails() {
+    for state in [RunState::Paused, RunState::Interrupted] {
+        let mut fixture = Fixture::new().await;
+        let root = root_chat(&fixture, fixture.directory.path()).await;
+        let child = SessionId::new();
+        spawned(&fixture, root.id, child, AgentWorkspace::Shared).await;
+        let claim = fixture
+            .journal
+            .call(move |store| store.claim_agent_turn(child, "supervisor-test", crate::now_ms()))
+            .await
+            .unwrap()
+            .unwrap();
+        let CommandResult::Run(stopped) = fixture
+            .command(Command::SetRunState {
+                lease: claim.run.lease(),
+                state,
+                reason: None,
+            })
+            .await
+        else {
+            panic!("expected a stopped run")
+        };
+        fixture
+            .supervisor
+            .finish_agent_turn(stopped.id, state == RunState::Interrupted)
+            .await
+            .unwrap();
+        change_skill_root(&mut fixture, child, "private-relative-path").await;
+        if state == RunState::Paused {
+            let paused = agent(&fixture, child).await;
+            assert_eq!(paused.paused_by(), Some(PauseCause::User));
+            ask_child(&fixture, root.id, child).await;
+            fixture.supervisor.schedule_agents().await.unwrap();
+            assert_eq!(agent(&fixture, child).await, paused);
+            set_child_state(&fixture, child, AgentState::Pending).await;
+        }
+        let before = agent(&fixture, child).await;
+        fixture.supervisor.schedule_agents().await.unwrap();
+        assert_eq!(agent(&fixture, child).await, before);
+        assert!(
+            fixture
+                .supervisor
+                .binding_skips
+                .contains(&(child, "turn setup failed"))
+        );
+        assert_eq!(
+            fixture
+                .journal
+                .call(move |store| store.active_run(child))
+                .await
+                .unwrap(),
+            Some(stopped.clone())
+        );
+        assert!(!fixture.supervisor.active.contains_key(&stopped.id));
+        change_skill_root(&mut fixture, child, "/fixture").await;
+        fixture.supervisor.schedule_agents().await.unwrap();
+        assert!(fixture.supervisor.active.contains_key(&stopped.id));
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_mail_fallback_preserves_a_finished_child_and_its_question() {
+    let mut fixture = Fixture::new().await;
+    let directory = fixture.directory.path().join("root");
+    std::fs::create_dir(&directory).unwrap();
+    let root = root_chat(&fixture, &directory).await;
+    let child = SessionId::new();
+    spawned(
+        &fixture,
+        root.id,
+        child,
+        AgentWorkspace::Worktree {
+            directory: fixture
+                .directory
+                .path()
+                .join("gone")
+                .to_str()
+                .unwrap()
+                .into(),
+            branch: format!("quip/{child}"),
+            base_commit: "a".repeat(40),
+        },
+    )
+    .await;
+    set_child_state(&fixture, child, AgentState::Failed).await;
+    let closed = agent(&fixture, child).await;
+    ask_child(&fixture, root.id, child).await;
+    // A general setup failure must not authorize a fallback to a valid root.
+    change_skill_root(&mut fixture, child, "private-relative-path").await;
+    fixture.supervisor.schedule_agents().await.unwrap();
+    assert!(
+        fixture
+            .supervisor
+            .binding_skips
+            .contains(&(child, "turn setup failed"))
+    );
+    assert_eq!(agent(&fixture, child).await, closed);
+    // Closing the assignment already sent failure mail to the root.
+    // Only the root may be running, and it must keep that same run.
+    assert_eq!(fixture.supervisor.active.len(), 1);
+    let (&only, run) = fixture.supervisor.active.iter().next().unwrap();
+    assert_eq!(run.session_id, root.id);
+    change_skill_root(&mut fixture, child, "/fixture").await;
+    std::fs::remove_dir(&directory).unwrap();
+    for _ in 0..2 {
+        fixture.supervisor.schedule_agents().await.unwrap();
+        assert!(
+            fixture
+                .supervisor
+                .binding_skips
+                .contains(&(child, "working directory missing"))
+        );
+        assert_eq!(agent(&fixture, child).await, closed);
+        assert!(
+            fixture
+                .journal
+                .call(move |store| store.agent_wake_pending(child))
+                .await
+                .unwrap()
+        );
+        assert_eq!(fixture.supervisor.active.len(), 1);
+        assert!(fixture.supervisor.active.contains_key(&only));
+    }
+    std::fs::create_dir(&directory).unwrap();
+    fixture.supervisor.schedule_agents().await.unwrap();
+    assert_eq!(agent(&fixture, child).await, closed);
+    assert!(fixture.supervisor.binding_skips.is_empty());
+    let answer = fixture
+        .journal
+        .call(move |store| {
+            let run = store.active_run(child)?.unwrap();
+            store.answer_run(run.id)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.tools, AnswerTools::MailOnly);
 }

@@ -228,7 +228,7 @@ pub(crate) fn engine_note(
             .target
             .resolve_earlier(&paths.state, &host.fingerprint_facts());
         if preview.insufficient_budget && capacity.measured.is_none() {
-            let warning = crate::settings_tui::gpus::insufficient_note(&capacity);
+            let warning = crate::settings_tui::gpus::insufficient_note(&capacity, &preview);
             return format!("{KEY}: {engine}. {warning}");
         }
         if !matches!(lookup, ReceiptLookup::Matched(_)) {

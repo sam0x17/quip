@@ -39,7 +39,7 @@ mod txn;
 mod user_shell;
 
 pub use agents::delivery::MailLimits;
-pub use agents::turns::{AgentClaim, AgentTurnClaim};
+pub use agents::turns::{AgentClaim, AgentSetupFailure, AgentTurnClaim};
 pub use agents::{
     AgentActor, AgentExecution, AgentListEntry, AgentPolicy, BindingProblem, ChildFollowUp,
     ChildModelSelection, ContextGrantTable, FinalReply, InboxQuery, JobAdmission, JobEnding,

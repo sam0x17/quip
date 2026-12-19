@@ -128,6 +128,122 @@ async fn fresh_goal(
     root_is_idle(client, listener, root).await;
 }
 
+/// One run slot keeps the child from dispatching before its parent has
+/// registered the answer wait. A finished child cannot answer without its
+/// snapshot, even though its ordinary directory and the parent still work.
+#[tokio::test]
+async fn a_held_child_question_reports_once_to_the_goal_and_stays_quiet_after_clear() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut config = s6_config(&endpoint, (1, 1));
+    config.mail_limits.spacing_ms = 0;
+    let (daemon, mut client) = fixture.start_config(Some(config.clone())).await;
+    let root = fixture.session(&mut client).await;
+    let child = answers::finished_child(&mut client, &listener, root.id).await;
+    let child_runs = runs(&mut client, child.id).await;
+    let inbox = no_pending_input(&mut client, &root).await;
+
+    // Give just the child a disposable snapshot. Losing the directory
+    // alone would allow a finished child to answer from the root.
+    let ServerResult::Session(chat) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: child.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected child chat");
+    };
+    let snapshots = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let environment = snapshots
+        .save([("SHELL".into(), "/bin/sh".into())])
+        .unwrap();
+    crate::environment::change_binding(
+        &mut client,
+        Command::RefreshSessionEnvironment {
+            session_id: child.id,
+            expected_revision: chat.metadata_revision,
+            environment,
+            cwd: None,
+            descendants: false,
+        },
+    )
+    .await
+    .unwrap();
+    snapshots.discard(environment).unwrap();
+
+    let start = goals::create(root.id);
+    let goal = GoalId(start.id.0);
+    goals::submit(&mut client, &start).await;
+    let (mut call, _) = request(&listener).await;
+    let follow = json!({"agent_id": child.id, "question": QUESTION});
+    reply(&mut call, &tool("ask", "agent_follow_up", follow)).await;
+    let (mut call, _) = request(&listener).await;
+    let question = newest_mail(&mut client, child.id).await.item.mail;
+    assert_eq!(question.body, QUESTION);
+    let pending = mailbox(&mut client, child.id).await;
+    assert!(pending.read < pending.accepted);
+    let before = runs(&mut client, root.id).await.len();
+    wait_for_answer(&mut call, question.id).await;
+
+    let (mut report, body) = request(&listener).await;
+    let notice = format!("Turn setup failed for agent {}", child.id);
+    assert!(!from_child(&body));
+    assert_eq!(answers::text(&body).matches(&notice).count(), 1);
+    assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+        message["role"] == "system" && message["content"].to_string().contains(&notice)
+    }));
+    let current = goals::view(&mut client, root.id, goal).await;
+    let lease = current.record.checkpoint.attempt.unwrap().lease;
+    assert_eq!(lease, active_run(&mut client, root.id).await.lease());
+    assert!(run_origin(&mut client, lease.run_id).await.is_none());
+    say(&mut report, "Still waiting for the answer.").await;
+    let waiting = goals::await_status(&mut client, root.id, goal, GoalStatusKind::Waiting).await;
+    assert!(
+        waiting
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("AgentAnswer")
+    );
+    assert_eq!(waiting.work_items[0].consecutive_unchanged, 0);
+    let reported = runs(&mut client, root.id).await;
+    assert_eq!(reported.len(), before + 1);
+    drop(client);
+    daemon.stop().await;
+
+    // Revisit the very same unread question on startup, then clear its goal.
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    assert_eq!(
+        goals::view(&mut client, root.id, goal).await.record,
+        waiting.record
+    );
+    let clear = GoalRequest {
+        id: CommandId::new(),
+        session_id: root.id,
+        command: GoalUserCommand::Cancel {
+            target: GoalTarget {
+                id: goal,
+                revision: waiting.record.revision,
+            },
+        },
+    };
+    goals::submit(&mut client, &clear).await;
+    goals::await_status(&mut client, root.id, goal, GoalStatusKind::Cancelled).await;
+    root_is_idle(&mut client, &listener, root.id).await;
+    assert_eq!(runs(&mut client, root.id).await, reported);
+    assert_eq!(no_pending_input(&mut client, &root).await, inbox);
+    assert_eq!(runs(&mut client, child.id).await, child_runs);
+    assert_eq!(mailbox(&mut client, child.id).await, pending);
+    assert_eq!(
+        answers::agent(&mut client, child.id).await.result,
+        child.result
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn clearing_a_blocked_goal_does_not_repeat_a_finished_cold_read() {
     let fixture = Fixture::new();

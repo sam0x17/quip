@@ -97,8 +97,7 @@ pub(super) fn capture(dirs: &RuntimeDirs, secrets: &[Canary]) -> (Session, Outpu
     (chat, output)
 }
 
-fn recorders(dirs: &RuntimeDirs) {
-    let mut settings = Settings::default();
+fn recorders(dirs: &RuntimeDirs, mut settings: Settings) {
     let (executable, args) = StdioScript::new("catalog")
         .tool("list", json!({"type":"object"}))
         .env_dump(dirs.cwd.join("mcp"))
@@ -280,7 +279,7 @@ fn check_dump(dirs: &RuntimeDirs, chat: &Session, private: &Canary, kind: &str) 
 async fn shell_user_shell_mcp_and_extension_see_one_snapshot_before_and_after_restart() {
     for crash in [false, true] {
         let dirs = RuntimeDirs::new("env");
-        recorders(&dirs);
+        recorders(&dirs, Settings::default());
         let secret = Canary::new("private");
         let dump = sse::tool(
             "dump",
@@ -328,7 +327,7 @@ async fn shell_user_shell_mcp_and_extension_see_one_snapshot_before_and_after_re
 async fn a_missing_snapshot_blocks_dispatch_without_falling_back() {
     for problem in [EnvironmentProblem::Missing, EnvironmentProblem::Invalid] {
         let dirs = RuntimeDirs::new("bad-env");
-        recorders(&dirs);
+        recorders(&dirs, Settings::default());
         let provider = FakeProvider::start(vec![]).await;
         let mut first = boot(&dirs, &provider, "A").await;
         let (chat, _) = capture(&dirs, &[]);
@@ -383,15 +382,25 @@ async fn a_missing_snapshot_blocks_dispatch_without_falling_back() {
     }
 }
 
+#[tokio::test]
+async fn child_agent_dispatch_inherits_the_parent_snapshot() {
+    worktree_child(None).await;
+}
+
+#[tokio::test]
+async fn child_agent_dispatch_on_another_model_inherits_the_parent_snapshot() {
+    worktree_child(Some("alternate")).await;
+}
+
 // Research agents cannot use shell or MCP. Exercise both through a child
 // with full permissions in an isolated checkout. The server has a fixed
 // directory and a per-chat connection, while the shell uses the checkout.
-#[tokio::test]
-async fn child_agent_dispatch_inherits_the_parent_snapshot() {
+async fn worktree_child(requested: Option<&str>) {
     use super::{
         agents::git,
         mail::{active, next, send},
     };
+    use quip_runtime::{ExecutionSettings, ExternalQwenSettings};
     use quip_test_support::provider::COMPLETIONS_PATH;
     use quip_types::{AgentPermissions, AgentWorkspace};
     use tokio::net::TcpListener;
@@ -403,33 +412,46 @@ async fn child_agent_dispatch_inherits_the_parent_snapshot() {
         &["config", "user.email", "fixture@example.invalid"],
     );
     git(&dirs.cwd, &["commit", "-qm", "initial", "--allow-empty"]);
-    recorders(&dirs);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}{COMPLETIONS_PATH}",
         listener.local_addr().unwrap()
     );
+    recorders(
+        &dirs,
+        Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                endpoint,
+                model: "primary".into(),
+                additional_models: vec!["alternate".into()],
+                ..Default::default()
+            }),
+            ..Settings::default()
+        },
+    );
     let mut owner = ProcessDaemon::spawn(
         Path::new(QUIP),
         &dirs,
         &[("QUIP_A_ONLY".into(), "1".into())],
-        &["--endpoint", &endpoint],
+        &[],
         None,
     );
     owner.ready().await;
     let secret = Canary::new("child");
     let (root, _) = capture(&dirs, std::slice::from_ref(&secret));
-    success(
-        cli(&dirs).args([
-            "agents",
-            &root.id.to_string(),
-            "spawn",
-            "Check the fixture.",
-            "--workspace",
-            "worktree",
-        ]),
-        &[],
-    );
+    let mut spawn = cli(&dirs);
+    spawn.args([
+        "agents",
+        &root.id.to_string(),
+        "spawn",
+        "Check the fixture.",
+        "--workspace",
+        "worktree",
+    ]);
+    if let Some(model) = requested {
+        spawn.args(["--model", model]);
+    }
+    success(&mut spawn, &[]);
     let (call, first) = next(&listener).await;
     let mut rpc = client(&dirs).await;
     let ServerResult::Agents(children) = request(
@@ -447,6 +469,9 @@ async fn child_agent_dispatch_inherits_the_parent_snapshot() {
     let [child] = children.as_slice() else {
         panic!("expected one child")
     };
+    let expected = requested.unwrap_or("primary");
+    assert_eq!(child.model, expected);
+    assert_eq!(first["model"], expected);
     assert_eq!(child.permissions, AgentPermissions::FULL);
     let AgentWorkspace::Worktree { directory, .. } = &child.workspace else {
         panic!("expected a worktree")
@@ -474,9 +499,15 @@ async fn child_agent_dispatch_inherits_the_parent_snapshot() {
     )
     .await;
     let (call, second) = next(&listener).await;
+    assert_eq!(second["model"], expected);
     check_dump(&dirs, &chat, &secret, "shell");
     send(call, sse::answer("Checked.")).await;
     let (call, parent) = next(&listener).await;
+    assert_eq!(parent["model"], "primary");
+    assert_eq!(
+        stored(&mut rpc, root.id).await.environment,
+        root.environment
+    );
     completed(&mut rpc, child_run.id).await;
     let run = active(&mut rpc, root.id).await;
     send(call, sse::answer("Complete.")).await;

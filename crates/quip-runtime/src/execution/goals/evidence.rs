@@ -215,15 +215,8 @@ pub(super) fn settle(
             None,
         ));
     }
-    if run.state == RunState::Blocked && run.reason.as_deref() == Some(ENGINE_DISABLED_RUN_REASON) {
-        return Ok((
-            progress,
-            AttemptDirective::Wait(WaitReason::EngineDisabled),
-            None,
-        ));
-    }
-    // A steering reply can be plain prose. Recheck the dependency that
-    // the earlier completion proposal established without a wait tool.
+    // A steering reply or a setup report can be plain prose. Recheck
+    // the dependency established by a proposal without a wait tool.
     let interrupted_wait = || -> StoreResult<Option<WaitReason>> {
         if let Some(session) = work.interrupted_child
             && tx.unresolved_goal_children(goal.id())?.contains(&session)
@@ -232,6 +225,21 @@ pub(super) fn settle(
         }
         Ok(None)
     };
+    // Starting the engine must not release an unrelated child, answer or
+    // job wait. Settlement consumes interrupted_child, so preserve the
+    // dependency here even when interrupted before provider admission.
+    if (run.state == RunState::Blocked && run.reason.as_deref() == Some(ENGINE_DISABLED_RUN_REASON))
+        || (run.state == RunState::Interrupted && !engine_available)
+    {
+        // Steering can already have left the queue before the engine
+        // stopped. Its first reply takes precedence over the old wait.
+        let dependency = pending(tx, run.session_id)?.or(interrupted_wait()?);
+        let reason = match dependency {
+            Some(reason) if !tx.goal_run_awaits_reply(goal.id(), run)? => reason,
+            _ => WaitReason::EngineDisabled,
+        };
+        return Ok((progress, AttemptDirective::Wait(reason), None));
+    }
     // A stop racing the final failure can leave a paused run with
     // a provider deadline. The controller keeps the pause uncharged.
     if matches!(run.state, RunState::Blocked | RunState::Paused) {
@@ -266,13 +274,6 @@ pub(super) fn settle(
     }
     if let Some(reason) = pending(tx, run.session_id)? {
         return Ok((progress, AttemptDirective::Wait(reason), None));
-    }
-    if run.state == RunState::Interrupted && !engine_available {
-        return Ok((
-            progress,
-            AttemptDirective::Wait(WaitReason::EngineDisabled),
-            None,
-        ));
     }
     let refused = std::mem::take(&mut observed.refused);
     let mut directive = AttemptDirective::Continue;

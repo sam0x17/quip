@@ -616,6 +616,12 @@ The new message preserves the unknown result without rerunning the tool.
 Installed service handoff and recovery under a live model load still need
 separate verification.
 
+Environment tests check that a running turn keeps its snapshot across a
+refresh and the next turn sees the new values. A child in a Git worktree
+inherits the parent's snapshot even when it uses a different model. The
+tests check the child's shell directory and the variables passed to its
+MCP server.
+
 The journal checker follows final responses, node parents, nested run
 and node references in saved responses and compactions, saved branch
 heads, agent and mail references, and the event bounds of agent commands

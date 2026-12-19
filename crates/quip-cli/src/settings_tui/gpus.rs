@@ -5,7 +5,7 @@ use super::connect;
 use quip_runtime::{
     ExecutionSettings, RuntimePaths, Settings,
     capacity::{
-        CapacityTarget, ContextCapacity, GpuPacking, HostFact, IgnoredReceipt, grouped,
+        CapacityTarget, ContextCapacity, GpuPacking, GpuPreview, HostFact, IgnoredReceipt, grouped,
         host::{
             DetectedGpus, Exclusion, GpuChoice, GpuFacts, GpuSetFacts, HostFacts, LLAMA_GPU,
             NvidiaSmi,
@@ -294,6 +294,8 @@ fn view(
     }
 }
 
+type Estimate = (ContextCapacity, Option<String>, Option<GpuPacking>);
+
 /// Use the launcher's own receipt, validation and provisional floor
 /// resolution. Never publish a receipt from the settings editor.
 fn resolve(
@@ -301,7 +303,7 @@ fn resolve(
     settings: &Settings,
     host: &HostFacts,
     set: GpuSetFacts,
-) -> Option<(ContextCapacity, bool, Option<GpuPacking>)> {
+) -> Option<Estimate> {
     if set.used.is_empty() {
         return None;
     }
@@ -312,11 +314,13 @@ fn resolve(
         .resolve_earlier(&paths.state, &host.fingerprint_facts())
         .1;
     let packing = preview.packing(&capacity);
-    Some((capacity, preview.insufficient_budget, packing))
+    let warning = (preview.insufficient_budget && capacity.measured.is_none())
+        .then(|| insufficient_note(&capacity, &preview));
+    Some((capacity, warning, packing))
 }
 
-fn estimate(limit: Option<(ContextCapacity, bool, Option<GpuPacking>)>) -> GpuCapacity {
-    let Some((limit, insufficient, packing)) = limit else {
+fn estimate(limit: Option<Estimate>) -> GpuCapacity {
+    let Some((limit, warning, packing)) = limit else {
         return GpuCapacity {
             note: "No capacity estimate for this model.".into(),
         };
@@ -341,10 +345,8 @@ fn estimate(limit: Option<(ContextCapacity, bool, Option<GpuPacking>)>) -> GpuCa
         }
         return with_packing(note);
     }
-    if insufficient {
-        return GpuCapacity {
-            note: insufficient_note(&limit),
-        };
+    if let Some(note) = warning {
+        return GpuCapacity { note };
     }
     if !limit.automatic {
         return with_packing(format!(
@@ -363,7 +365,21 @@ fn estimate(limit: Option<(ContextCapacity, bool, Option<GpuPacking>)>) -> GpuCa
     with_packing(format!("Quip estimates {provisional} for this choice."))
 }
 
-pub(crate) fn insufficient_note(limit: &ContextCapacity) -> String {
+pub(crate) fn insufficient_note(limit: &ContextCapacity, preview: &GpuPreview) -> String {
+    if let Some((uuid, percent)) = preview.undersized_share() {
+        let mut note = format!(
+            "At {percent}%, {} cannot hold its share of the model. Increase the VRAM budget \
+             or set 0% to skip this card.",
+            HostFact::short_gpu_uuid(uuid)
+        );
+        if !limit.automatic {
+            note.push_str(&format!(
+                " The context is pinned at {} tokens.",
+                grouped(limit.limit)
+            ));
+        }
+        return note;
+    }
     if limit.automatic {
         "The model is unlikely to fit. Increase the VRAM budget or add a GPU.".into()
     } else {

@@ -268,6 +268,46 @@ pub struct GpuPacking {
 }
 
 impl GpuPreview {
+    /// The first GPU in CUDA order whose configured budget cannot hold
+    /// even its mandatory tensors in this full-offload split. Returns its
+    /// full UUID and percentage. A missing result does not establish a fit.
+    /// Recompute the preview when inputs change. A matching measurement
+    /// takes precedence over this estimate.
+    pub fn undersized_share(&self) -> Option<(&str, u8)> {
+        if !self.insufficient_budget || self.target.allow_partial_offload {
+            return None;
+        }
+        let set = self.target.gpus.known()?;
+        let choice = set.limits.as_ref()?;
+        if set.used.len() < 2 || set.used.len() != set.memory_total_mib.len() {
+            return None;
+        }
+        let files = self.tier.files;
+        let layout = files.weights_bytes.layer_layout?;
+        let blocks = layout.block_bytes.get(..layout.allocated_blocks as usize)?;
+        let spare = blocks.len().checked_sub(set.used.len())?;
+        for (index, (uuid, &total)) in set.used.iter().zip(&set.memory_total_mib).enumerate() {
+            let percent = choice.percent(uuid);
+            if !(1..100).contains(&percent) || total.is_none() {
+                continue;
+            }
+            let bytes = if index == 0 {
+                blocks
+                    .first()?
+                    .checked_add(files.projector_bytes.gpu_resident)?
+            } else if index + 1 == set.used.len() {
+                blocks.last()?.checked_add(layout.output_bytes)?
+            } else {
+                // Leave at least one block for every other card.
+                *blocks[index..=index + spare].iter().min()?
+            };
+            if choice.limit_mib(uuid, total)? < bytes.div_ceil(1 << 20) {
+                return Some((uuid, percent));
+            }
+        }
+        None
+    }
+
     /// Apply the same per-chat limit and split as launch. Do not read the
     /// driver here. Free memory can reduce concurrency at load time.
     pub fn packing(&self, capacity: &ContextCapacity) -> Option<GpuPacking> {

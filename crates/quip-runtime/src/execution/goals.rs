@@ -6,6 +6,7 @@ pub(super) mod control;
 pub(crate) use control::apply_at;
 mod evidence;
 mod permissions;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,7 @@ use quip_store::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalTransaction, Store, StoreError,
 };
 use serde::Serialize;
+pub(super) use setup::SetupReport;
 use sha2::{Digest as _, Sha256};
 use std::time::Duration;
 
@@ -795,7 +797,9 @@ pub(crate) fn get_goal(
                     reason: WaitReason::EngineDisabled,
                     ..
                 } => Some(ENGINE_DISABLED_RUN_REASON.into()),
-                GoalStatus::Waiting { reason, .. } => Some(format!("{reason:?}")),
+                GoalStatus::Waiting { reason, .. } => {
+                    Some(SetupReport::wait_reason(store, &record, reason)?)
+                }
                 GoalStatus::Paused { reason } => Some(format!("{reason:?}")),
                 // What the work needs and how to give it.
                 GoalStatus::Blocked {
@@ -1008,28 +1012,43 @@ fn claim(
     blobs: &BlobStore,
     previous: &GoalRecord,
 ) -> StoreResult<Option<GoalClaim>> {
+    claim_turn(store, blobs, previous, None)
+}
+
+fn claim_turn(
+    store: &mut Store,
+    blobs: &BlobStore,
+    previous: &GoalRecord,
+    setup: Option<&SetupReport>,
+) -> StoreResult<Option<GoalClaim>> {
     let id = previous.id;
     let feedback = evidence::completion_feedback(store, blobs, previous);
     let now = crate::now_ms();
     let mut spawn = None;
     let result = store.execute_goal_operation(
         blobs,
-        CommandId::new(),
-        &(id, previous.revision, "claim"),
+        setup.map_or_else(CommandId::new, |report| report.receipt),
+        &setup.map_or((id, previous.revision, "claim"), |report| report.intent),
         now,
         |tx| {
-            let record = tx.get_goal(id)?;
+            let mut record = tx.get_goal(id)?;
             if record.revision != previous.revision || record.slot != GoalSlot::Active {
                 return Err(StoreError::Conflict(
                     "scheduler observed an older goal revision".into(),
                 ));
             }
             let mut goal = read_goal(blobs, &record)?;
+            if let Some(report) = setup {
+                record = report.wake(tx, blobs, &mut goal, now)?;
+            }
             let item = goal
                 .next_runnable(now)
                 .ok_or_else(|| StoreError::Conflict("goal is no longer runnable".into()))?;
             let session = tx.get_session(record.session_id)?;
             let trigger = tx.take_agent_wake(session.id)?;
+            if setup.is_some() && trigger.is_some() {
+                return Err(StoreError::Conflict("the goal already has input".into()));
+            }
             // A summary retry keeps the normal answer budget and steering.
             let mut retry_output = false;
             let command = if let Some(run) = tx.active_run(session.id)? {
@@ -1086,6 +1105,10 @@ fn claim(
                 now,
             )?;
             let mut instruction = prompt(&goal);
+            if let Some(report) = setup {
+                instruction.push_str("\n\n");
+                instruction.push_str(&report.reason());
+            }
             if let Some(feedback) = feedback {
                 instruction.push_str("\n\n");
                 instruction.push_str(feedback);

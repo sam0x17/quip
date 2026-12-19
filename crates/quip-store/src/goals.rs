@@ -367,6 +367,38 @@ impl GoalTransaction<'_> {
         )?)
     }
 
+    /// Has a user message reached this goal run without an assistant reply?
+    /// Read back to its first lease. Repeated engine stops can resume the
+    /// same run without another queue delivery or a new user node.
+    pub fn goal_run_awaits_reply(&self, goal: GoalId, run: &Run) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT json_extract(event, '$.data.node.payload.data.role') = 'user'
+             FROM events
+             WHERE session_id = ?1 AND sequence > (
+                 SELECT r.event_sequence FROM goal_attempts a JOIN goal_revisions r
+                 ON r.goal_id = a.goal_id AND r.revision = a.started_revision
+                 WHERE a.goal_id = ?2 AND a.run_id = ?3
+                 ORDER BY a.epoch LIMIT 1
+             )
+             AND json_extract(event, '$.type') = 'node_appended'
+             AND json_extract(event, '$.data.node.branch_id') = ?4
+             AND json_extract(event, '$.data.node.payload.type') = 'message'
+             AND json_extract(event, '$.data.node.payload.data.role') IN ('user', 'assistant')
+             ORDER BY sequence DESC LIMIT 1",
+                params![
+                    run.session_id.to_string(),
+                    goal.to_string(),
+                    run.id.to_string(),
+                    run.branch_id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Find the last assistant node owned by a completed goal attempt. The
     /// terminal run event fences out unrelated appends after the attempt.
     pub fn completed_goal_message(

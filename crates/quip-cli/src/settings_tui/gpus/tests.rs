@@ -203,6 +203,83 @@ fn only_a_matching_choice_shows_a_measurement_and_a_floor_stays_provisional() {
 }
 
 #[test]
+fn a_split_warns_only_below_the_required_weights_in_cuda_order() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = settings();
+    let model = settings.execution.managed_model().unwrap().to_owned();
+    settings.capacity.gpus = GpuChoice::budgets([(FIRST.into(), 5), (SECOND.into(), 100)].into());
+    let read = devices(settings.capacity.gpus.clone(), false);
+    let saved = from_choice(&read.choice);
+    let inventory = view(paths, settings, host(), read, None);
+    let note = |first, second| {
+        let draft = GpuDraft::Budgets([(FIRST.into(), first), (SECOND.into(), second)].into());
+        (inventory.capacity)(&draft, &model).note
+    };
+
+    // Driver indices are reversed. At 5%, 1,228 MiB covers the last
+    // block and output but misses the first block and projector.
+    let first = (inventory.capacity)(&saved, &model).note;
+    assert_eq!(first, note(5, 100));
+    assert!(first.contains("At 5%, GPU-e97ced9a…"), "{first}");
+    assert!(!first.contains(FIRST));
+    let last = note(100, 4);
+    assert!(last.contains("At 4%, GPU-f3a81c52…"), "{last}");
+    assert!(last.contains("0% to skip this card"), "{last}");
+    for other in [note(100, 5), note(6, 100), note(100, 0), note(75, 75)] {
+        assert!(!other.contains("skip this card"), "{other}");
+    }
+}
+
+#[test]
+fn a_middle_card_must_fit_at_least_one_block() {
+    const THIRD: &str = "GPU-f8a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+    let (_root, paths) = crate::fake_daemon::paths();
+    let settings = settings();
+    let model = settings.execution.managed_model().unwrap().to_owned();
+    let mut host = host();
+    let PlatformFacts::Linux(linux) = &mut host.platform else {
+        unreachable!()
+    };
+    linux.gpus.push(KernelGpu {
+        model: "NVIDIA GeForce RTX 4090".into(),
+        uuid: Some(THIRD.into()),
+    });
+    let mut read = devices(GpuChoice::All, false);
+    read.devices.extend(parse_devices(&format!(
+        "{THIRD},NVIDIA GeForce RTX 4090,8.9,24564,595.91.07"
+    )));
+    read.details
+        .as_mut()
+        .unwrap()
+        .extend(parse_details(&format!(
+            "{THIRD},Default,[N/A],Disabled,2,00000000:03:00.0"
+        )));
+    read.selection = LLAMA_GPU.select_all(
+        &read.devices,
+        read.details.as_deref(),
+        EligibilityOptions::default(),
+        &read.choice,
+    );
+    let inventory = view(paths, settings, host, read, None);
+    let note = |middle| {
+        let draft = GpuDraft::Budgets(
+            [
+                (FIRST.into(), 100),
+                (SECOND.into(), middle),
+                (THIRD.into(), 100),
+            ]
+            .into(),
+        );
+        (inventory.capacity)(&draft, &model).note
+    };
+    let capped = note(1);
+    assert!(capped.contains("At 1%, GPU-f3a81c52…"), "{capped}");
+    for other in [note(0), note(3)] {
+        assert!(!other.contains("skip this card"), "{other}");
+    }
+}
+
+#[test]
 fn an_installed_q4_needs_both_cards_even_at_full_budget() {
     let (_root, paths) = crate::fake_daemon::paths();
     let settings = settings();
@@ -211,24 +288,34 @@ fn an_installed_q4_needs_both_cards_even_at_full_budget() {
         .model_storage
         .destination(&paths.config, &model)
         .unwrap();
+    let inventory = view(
+        paths.clone(),
+        settings,
+        host(),
+        devices(GpuChoice::All, false),
+        None,
+    );
+    let draft = GpuDraft::Budgets([(FIRST.into(), 100), (SECOND.into(), 5)].into());
+    let earlier = (inventory.capacity)(&draft, &model);
+    assert!(!earlier.note.contains("skip this card"), "{}", earlier.note);
     quip_runtime::engine::llama_weights::sparse_tier_fixture(
         &paths.config,
         &model,
         &directory,
         "Q4_K_M",
     );
-    let inventory = view(
-        paths,
-        settings,
-        host(),
-        devices(GpuChoice::All, false),
-        None,
-    );
     let one = (inventory.capacity)(&GpuDraft::Listed(vec![FIRST.into()]), &model);
     assert!(one.note.contains("add a GPU"), "{}", one.note);
     assert!(!one.note.contains("32,768"));
     let both = (inventory.capacity)(&GpuDraft::All, &model);
     assert!(both.note.contains("262,144"), "{}", both.note);
+    // Q4's last block and output exceed the same 5% that covered Q3.
+    let split = (inventory.capacity)(&draft, &model);
+    assert!(
+        split.note.contains("At 5%, GPU-f3a81c52…"),
+        "{}",
+        split.note
+    );
 }
 
 #[test]
