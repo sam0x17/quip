@@ -839,6 +839,35 @@ fn restored_bang_survives_idle_escape() {
 }
 
 #[test]
+fn search_then_completion_take_escape_before_immediate_steering() {
+    let (mut app, _, _) = streaming();
+    app.fullscreen = true;
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(key(KeyCode::Char('/'), KeyModifiers::NONE), &tx);
+    assert!(app.input.menu.open());
+    app.key(
+        key(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(app.search.is_some());
+    escape(&mut app, &tx);
+    assert!(app.search.is_none() && app.input.menu.open());
+    assert!(rx.try_recv().is_err());
+    // Old focus left on a finished child cannot eat the menu's Escape.
+    app.agent_panel.focus = Some(SessionId::new());
+    escape(&mut app, &tx);
+    assert!(app.agent_panel.focus.is_none());
+    assert!(!app.input.menu.active());
+    assert_eq!(app.editor.text(), "/");
+    assert!(rx.try_recv().is_err());
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::SteerTurn(_))));
+}
+
+#[test]
 fn focused_agents_take_escape_before_immediate_steering() {
     let (mut app, _, _) = streaming();
     let (tx, mut rx) = mpsc::channel(2);

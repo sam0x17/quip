@@ -87,6 +87,46 @@ fn effort_requested_before_the_model_snapshot_survives_a_pending_receipt() {
     assert!(app.pending);
 }
 
+#[test]
+fn a_delayed_model_panel_waits_for_login_to_close() {
+    let mut app = attached();
+    app.run = Some(running(&app));
+    crate::app::tests::prime_patch_subscription(&mut app);
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/effort low", &tx);
+    let change = sent_change(&mut rx);
+    app.command("/model", &tx);
+    app.command("/login", &tx);
+    assert!(app.login.dialog.is_some() && app.models.modal.is_none());
+
+    // A preference receipt used to open an invisible panel that took
+    // the keys intended for the provider selector.
+    state.preferences.revision += 1;
+    state.preferences.thinking = Some(ReasoningLevel::Low);
+    state.display.thinking = "low".into();
+    app.worker_update(
+        Update::ChatModels {
+            session_id: state.session_id,
+            state: Some(Box::new(state)),
+            change: Some(change),
+            error: None,
+        },
+        &tx,
+    );
+    assert!(app.models.modal.is_none());
+    assert!(!app.chat_model_needs_tick());
+    assert!(!app.apply_requested_chat_model(&tx));
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.login.dialog.is_none());
+    assert!(app.chat_model_needs_tick());
+    assert!(app.apply_requested_chat_model(&tx));
+    assert!(app.models.modal.is_some());
+    assert!(!app.apply_requested_chat_model(&tx));
+    assert!(rx.try_recv().is_err());
+}
+
 fn next_update(messages: &mut mpsc::Receiver<Action>) -> ChatModelUpdate {
     let Action::SetChatModels(update) = messages.try_recv().expect("a model change") else {
         panic!("expected a model change");
@@ -1009,7 +1049,7 @@ pub(in crate::app) fn managed_panel(standard: CatalogModelState) -> App {
 pub(in crate::app) fn older_service(app: &mut App) {
     app.update(Update::ModelJobs(ModelJobsUpdate::Older {
         state: crate::network::older_service_note(),
-        requested: false,
+        rejected: Vec::new(),
     }));
 }
 

@@ -161,7 +161,7 @@ impl App {
     /// A key while an item has focus. Returns whether focus took it. Any
     /// other key ends focus first, and the caller handles it as usual.
     pub(super) fn focus_key(&mut self, key: KeyEvent) -> bool {
-        if !self.focus_allowed() {
+        if !self.focus_allowed() || self.menu_shown() {
             self.focus = None;
             return false;
         }

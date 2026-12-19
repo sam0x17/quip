@@ -4,6 +4,23 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+Esc dismisses the foreground menu before it can interrupt work. In
+nested menus, press Esc once per level. This also applies to suggestions
+in the composer during compaction or a branch summary. Terminals that
+identify key repeats let Quip ignore a held Esc key. Some terminals
+report each repeat as a separate press.
+
+Esc closes the progress screen for a service-managed model install.
+A running download continues and a paused job stays paused. Reopening
+the screen follows the same request, even while the service is still
+acknowledging it. To end the job, choose **Stop** and confirm **Yes**.
+Reopening an install while Stop or Resume is pending keeps the same
+job selected and waits for the original request to finish.
+
+A late sign-in or install prompt can no longer take Enter from another
+menu or from a paste in progress. A model picker that was waiting for
+a preference change waits for the foreground menu to close.
+
 On Linux, Quip now sets the private handoff file's permissions before
 writing an unsent draft. A terminal started with a typical shell umask
 can reopen after an update without a missing handoff error.
@@ -140,6 +157,16 @@ admission to that worker before a sibling can free a slot for the next
 turn. An unsent request instead gives up its reservation. A two-slot
 test checks that the sibling finishes and the queued chat sends just
 once on the replacement worker.
+
+On two RTX 4090s, build `ccfe3ab6` ran three chats on one shared
+worker. Two 256K reservations and one 128K reservation used 655,360
+of 657,152 tokens. A fourth 128K request queued despite two free
+slots. Cancelling it kept the three assignments intact. All three
+chats finished and the reserved count returned to zero. The prompts
+used 788–790 input tokens each, so full-window recall remains untested
+in this configuration. The exact-copy check failed. Every reply
+included its own line with extra text. One included tool-like markup.
+No tool ran.
 
 A private build on two RTX 4090s ran two 262,144-token slots with a
 third chat waiting. The sibling finished in all three interruptions

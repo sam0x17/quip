@@ -11,9 +11,9 @@
  Keep in background closes this screen while the Quip service keeps installing
  it, with its progress in the footer.
 
- ▸ Yes
+   Yes
 
-   No
+ ▸ No
 
    Keep in background
 

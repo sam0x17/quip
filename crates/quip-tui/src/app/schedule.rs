@@ -149,6 +149,7 @@ impl App {
             || self.goal_commands_need_tick()
             || self.chat_model_needs_tick()
             || self.settings_pending()
+            || self.install_requests_pending()
             || self.downloading_in_terminal()
             || self.model_catalog_reading()
             || self.preference_writes.saving()

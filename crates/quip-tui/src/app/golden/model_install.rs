@@ -1,5 +1,5 @@
 //! `/model`'s install screens on a fullscreen chat: the confirmation of the
-//! half-downloaded standard model, its download, the question Esc asks, its
+//! half-downloaded standard model, its download, the Stop question, its
 //! verification and each result, the screen while the service restarts,
 //! the footer and `/model` while the job runs in the background, and the
 //! notice a service from before model installs leaves. The confirmation on
@@ -12,7 +12,7 @@ use crate::{
     app::{
         App,
         models::{
-            install::tests::{job, terminal::enable_download},
+            install::tests::{install_command, job, terminal::enable_download},
             tests::{FIXTURE_BYTES, catalog_model, curated, installed_state},
         },
         tests::chat_model_update,
@@ -51,9 +51,10 @@ fn installing(phase: ModelJobPhase, actions: &mpsc::Sender<Action>) -> (App, Mod
     let mut app = confirming(actions);
     press(&mut app, KeyCode::Enter, actions);
     let id = ModelJobId::new();
+    let command_id = install_command(&app);
     jobs(
         &mut app,
-        ModelJobsUpdate::Job(Box::new(job(id, phase))),
+        ModelJobsUpdate::InstallJob(command_id, Box::new(job(id, phase))),
         actions,
     );
     (app, id)
@@ -70,7 +71,8 @@ fn model_install_screens_match_their_goldens() {
 
         let (mut app, id) = installing(ModelJobPhase::Downloading, &actions);
         goldens.check("model-install-02-downloading", &mut app, width, height);
-        press(&mut app, KeyCode::Esc, &actions);
+        press(&mut app, KeyCode::Down, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
         goldens.check("model-install-03-stop", &mut app, width, height);
         press(&mut app, KeyCode::Esc, &actions);
         jobs(
@@ -120,8 +122,8 @@ fn model_install_screens_match_their_goldens() {
         // Keep in background: the footer shows the job, and `/model` its
         // row, with no footer segment under the panel.
         let (mut app, _) = installing(ModelJobPhase::Downloading, &actions);
-        press(&mut app, KeyCode::Esc, &actions);
         press(&mut app, KeyCode::Down, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
         press(&mut app, KeyCode::Down, &actions);
         press(&mut app, KeyCode::Enter, &actions);
         app.status.clear();
@@ -135,11 +137,12 @@ fn model_install_screens_match_their_goldens() {
         // command it copies waits for the clipboard, so `Copying…` shows.
         let mut app = confirming(&actions);
         press(&mut app, KeyCode::Enter, &actions);
+        let command_id = install_command(&app);
         jobs(
             &mut app,
             ModelJobsUpdate::Older {
                 state: crate::network::older_service_note(),
-                requested: true,
+                rejected: vec![command_id],
             },
             &actions,
         );
@@ -169,8 +172,8 @@ fn model_install_screens_match_their_goldens() {
         // the screen is kept in the background, the footer.
         let (mut app, _) = installing(ModelJobPhase::Paused, &actions);
         goldens.check("model-install-13-paused", &mut app, width, height);
-        press(&mut app, KeyCode::Esc, &actions);
         press(&mut app, KeyCode::Down, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
         press(&mut app, KeyCode::Down, &actions);
         press(&mut app, KeyCode::Enter, &actions);
         app.status.clear();

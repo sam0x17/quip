@@ -192,6 +192,7 @@ async fn wrong_config_blocks_model_changes_and_measurement_but_still_lists_jobs(
                 ModelJobsUpdate::ResumeFailed {
                     reason,
                     away: false,
+                    ..
                 },
             )
             | (
@@ -199,6 +200,7 @@ async fn wrong_config_blocks_model_changes_and_measurement_but_still_lists_jobs(
                 ModelJobsUpdate::CancelFailed {
                     reason,
                     away: false,
+                    ..
                 },
             ) => reason,
             other => panic!("expected a refusal, got {other:?}"),
@@ -306,7 +308,7 @@ async fn the_jobs_are_read_by_revision_and_followed_while_one_runs() {
 }
 
 /// A service from before model jobs refuses their requests as unread: a
-/// state for the app, naming the model an install asked for, and no more
+/// state for the app, naming the rejected command IDs, and no more
 /// reads on that connection.
 #[tokio::test]
 async fn an_older_service_is_a_state_and_is_not_read_again() {
@@ -334,7 +336,7 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
                 state: older_service_note(),
-                requested: false,
+                rejected: Vec::new(),
             }]
         );
         assert_eq!(worker.model_jobs.interval(), None);
@@ -346,7 +348,7 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
                 state: older_service_note(),
-                requested: true,
+                rejected: vec![request.command_id],
             }]
         );
         // Nothing is sent again.
@@ -361,7 +363,7 @@ async fn an_older_service_is_a_state_and_is_not_read_again() {
             model_updates(&mut rx),
             [ModelJobsUpdate::Older {
                 state: older_build_note(),
-                requested: true,
+                rejected: vec![request.command_id],
             }]
         );
         assert!(!older_service_note().contains("quip model download"));
@@ -406,8 +408,8 @@ async fn a_retry_is_never_downgraded_to_an_ordinary_install() {
         worker.poll_model_jobs().await;
         assert!(matches!(
             model_updates(&mut rx).last(),
-            Some(ModelJobsUpdate::InstallFailed { reason, .. })
-                if reason.contains("previous download location")
+            Some(ModelJobsUpdate::InstallFailed { command_id, reason })
+                if *command_id == request.command_id && reason.contains("previous download location")
         ));
         let requests = drain_requests(&mut seen);
         assert_eq!(requests.len(), 2);
@@ -468,7 +470,7 @@ async fn an_install_waits_for_a_restarting_service_with_the_same_command() {
             updates,
             [
                 ModelJobsUpdate::Away(None),
-                ModelJobsUpdate::Job(Box::new(queued.clone())),
+                ModelJobsUpdate::InstallJob(request.command_id, Box::new(queued.clone())),
             ]
         );
         // The queued job is followed, and the new connection's jobs are
@@ -534,13 +536,14 @@ async fn a_stop_goes_on_its_own_connection() {
         );
 
         worker.model_jobs(ModelJobs::Cancel(id)).await;
-        let ModelJobsUpdate::CancelFailed { reason, away } = next_model_update(&mut rx).await
+        let ModelJobsUpdate::CancelFailed { job, reason, away } = next_model_update(&mut rx).await
         else {
             panic!("expected why the stop failed");
         };
+        assert_eq!(job, id);
         assert!(
             reason.starts_with("The install did not stop: ")
-                && reason.ends_with(". Esc and Yes try again."),
+                && reason.ends_with(". Choose Stop, then Yes to try again."),
             "{reason}"
         );
         assert!(!away);
@@ -678,8 +681,8 @@ async fn an_install_waiting_for_the_service_ends_while_the_chat_cannot_refresh()
         assert!(
             matches!(
                 updates.as_slice(),
-                [ModelJobsUpdate::InstallFailed { model, reason }]
-                    if model == "qwen4-standard"
+                [ModelJobsUpdate::InstallFailed { command_id, reason }]
+                    if *command_id == request.command_id
                         && reason.starts_with("The Quip service did not come back, so nothing \
                                                installs qwen4-standard.")
             ),
@@ -745,8 +748,8 @@ async fn installs_of_two_models_wait_on_their_own() {
             model_updates(&mut rx),
             [
                 ModelJobsUpdate::Away(None),
-                ModelJobsUpdate::Job(Box::new(standard)),
-                ModelJobsUpdate::Job(Box::new(abliterated)),
+                ModelJobsUpdate::InstallJob(first.command_id, Box::new(standard)),
+                ModelJobsUpdate::InstallJob(second.command_id, Box::new(abliterated)),
             ]
         );
         assert_eq!(drain_requests(&mut seen).len(), 4);
@@ -794,7 +797,10 @@ async fn forgetting_an_answered_install_stops_its_job() {
             .await;
         assert_eq!(
             model_updates(&mut rx),
-            [ModelJobsUpdate::Job(Box::new(queued))]
+            [ModelJobsUpdate::InstallJob(
+                request.command_id,
+                Box::new(queued)
+            )]
         );
         worker
             .model_jobs(ModelJobs::Forget(request.command_id))
@@ -880,6 +886,61 @@ async fn forgetting_an_unanswered_install_stops_the_job_it_made() {
         };
         assert_eq!((job.id, job.phase), (id, ModelJobPhase::Cancelled));
         assert_eq!(drain_requests(&mut seen).len(), 3);
+    })
+    .await
+    .unwrap();
+}
+
+/// A forgotten request is identified only by model and time once
+/// unanswered. A fresh receipt for that model supersedes this guess.
+#[tokio::test]
+async fn an_unanswered_stop_cannot_cancel_a_replacement_install() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let first = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: "qwen4-standard".into(),
+        };
+        let second = ModelInstallRequest {
+            command_id: CommandId::new(),
+            model: first.model.clone(),
+        };
+        let mut queued = job(&first.model, ModelJobPhase::Queued, 0);
+        queued.created_at = u64::MAX; // Always inside the forgotten request’s window.
+        let mut seen = serve_models(
+            listener,
+            vec![
+                expect_install(
+                    &first,
+                    Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        SHUTDOWN_ADMISSION_CLOSED,
+                    )),
+                ),
+                expect_install(&second, job_reply(queued.clone())),
+            ],
+        );
+        let (mut worker, mut rx) = model_worker(paths);
+        worker
+            .model_jobs(ModelJobs::Install(first.clone(), None))
+            .await;
+        assert!(matches!(
+            model_updates(&mut rx).as_slice(),
+            [ModelJobsUpdate::Away(Some(_))]
+        ));
+        worker.model_jobs(ModelJobs::Forget(first.command_id)).await;
+        worker
+            .model_jobs(ModelJobs::Install(second.clone(), None))
+            .await;
+        assert_eq!(
+            model_updates(&mut rx),
+            [
+                ModelJobsUpdate::Away(None),
+                ModelJobsUpdate::InstallJob(second.command_id, Box::new(queued.clone())),
+            ]
+        );
+        assert!(worker.model_jobs.forgotten_jobs(&[queued]).is_empty());
+        assert_eq!(drain_requests(&mut seen).len(), 2);
     })
     .await
     .unwrap();
@@ -971,6 +1032,7 @@ async fn a_paused_job_is_read_slowly_and_a_resume_queues_it() {
         assert_eq!(
             model_updates(&mut rx),
             [ModelJobsUpdate::ResumeFailed {
+                job: id,
                 reason: older_pause_note(),
                 away: false,
             }]

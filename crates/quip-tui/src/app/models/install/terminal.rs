@@ -1,7 +1,7 @@
 //! A download explicitly requested in this terminal. Leave the failed
 //! service job alone and wait for the host to checkpoint on cancellation.
 
-use super::{App, Choice, View, hint, push_text, role};
+use super::{App, ResultFocus, View, hint, push_text, role};
 use crate::{
     app::settings::progress_rows,
     keymap::{Action::TuiSelectCancel, Keymap},
@@ -150,7 +150,7 @@ impl App {
             Err(DownloadFailure::DestinationChanged) => {
                 screen.job = None;
                 screen.note = Some(screen.review_destination());
-                screen.view = View::Result(Some(Choice::Done).into());
+                screen.view = View::Result(ResultFocus::Done.into());
             }
             Err(DownloadFailure::Failed(reason)) => {
                 screen.note = Some(if cancelled {
@@ -158,7 +158,7 @@ impl App {
                 } else {
                     reason
                 });
-                screen.view = View::Result(Some(Choice::Done).into());
+                screen.view = View::Result(ResultFocus::Done.into());
             }
         }
         self.read_model_catalog();

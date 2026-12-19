@@ -120,10 +120,10 @@ impl Summary {
         }
     }
 
-    fn progress(&self, keys: &Keymap) -> Option<Cow<'static, str>> {
-        let working = |message: &'static str| match keys.text(AppInterrupt) {
+    fn progress(&self, cancel: &str) -> Option<Cow<'static, str>> {
+        let working = |message: &'static str| match cancel {
             "" => Cow::Borrowed(message),
-            interrupt => Cow::Owned(format!("{message} ({interrupt} to cancel)")),
+            _ => Cow::Owned(format!("{message}{cancel}")),
         };
         match self {
             Self::Running {
@@ -155,8 +155,8 @@ impl Picker {
         matches!(self.summary, Some(Summary::Running { .. }))
     }
 
-    pub(in crate::app) fn summary_progress(&self, keys: &Keymap) -> Option<Cow<'static, str>> {
-        self.summary.as_ref()?.progress(keys)
+    pub(in crate::app) fn summary_progress(&self, cancel: &str) -> Option<Cow<'static, str>> {
+        self.summary.as_ref()?.progress(cancel)
     }
 
     pub(in crate::app) fn summary_editor(&self) -> Option<&Editor> {

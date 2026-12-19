@@ -651,13 +651,12 @@ impl App {
         let mut dock = vec![Line::raw("")];
         // The upstream status indicator: manual compaction, a retry's backoff, then
         // automatic compaction or plain work.
-        let hints = &self.keymap.hints;
         let progress = self
             .connection_progress()
             .or_else(|| {
                 self.compaction
                     .as_ref()
-                    .map(|state| ("accent", state.progress(hints, self.clock.since(self.started))))
+                    .map(|state| ("accent", state.progress(&self.cancel_hint(), self.clock.since(self.started))))
             })
             .or_else(|| {
                 self.retry_progress()
@@ -668,7 +667,7 @@ impl App {
                     Some(preview) if preview.phase == TurnPhase::Compacting => {
                         let elapsed = self.steps.compacting(self.clock.since(self.started));
                         let label = crate::transcript::timed_label("Auto-compacting", elapsed);
-                        ("accent", format!("{label}{}", hints.instruction(AppInterrupt, "cancel")))
+                        ("accent", format!("{label}{}", self.cancel_hint()))
                     }
                     Some(preview) if preview.phase == TurnPhase::WaitingForSettings => (
                         "accent",
@@ -918,7 +917,7 @@ impl App {
         if let Some(message) = self
             .tree
             .as_ref()
-            .and_then(|tree| tree.summary_progress(&self.keymap))
+            .and_then(|tree| tree.summary_progress(&self.cancel_hint()))
         {
             lines.push(Line::raw(""));
             lines.push(super::tree::summary::progress_row(
@@ -929,10 +928,7 @@ impl App {
         }
         self.push_queued(lines, width);
         if self.standalone_timer().is_some() && !self.pending {
-            let hint = format!(
-                "Waiting on a timer{}",
-                self.keymap.hints.instruction(AppInterrupt, "cancel")
-            );
+            let hint = format!("Waiting on a timer{}", self.cancel_hint());
             lines.push(clip_line(
                 Line::styled(hint, role("dim")),
                 usize::from(width),

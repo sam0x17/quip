@@ -27,17 +27,26 @@ impl App {
     }
 
     /// The first interrupt dismisses a focused panel, menu or selection.
-    pub(super) fn turn_interrupt_hint(&self) -> &str {
-        if self.dialog_open()
+    fn interrupt_blocked(&self) -> bool {
+        self.menu_shown()
             || self.search.is_some()
             || self.restoring_inputs
             || self.attachments.reading
             || self.agent_panel.focus.is_some()
             || self.focus.is_some()
-            || self.input.menu.active()
             || (self.fullscreen
                 && (self.editor.selection().is_some() || self.has_visible_transcript_selection()))
-        {
+    }
+
+    pub(in crate::app) fn cancel_hint(&self) -> String {
+        if self.interrupt_blocked() {
+            return String::new();
+        }
+        self.keymap.hints.instruction(AppInterrupt, "cancel")
+    }
+
+    pub(super) fn turn_interrupt_hint(&self) -> &str {
+        if self.tree.is_some() || self.interrupt_blocked() {
             return "";
         }
         match self.keymap.text(AppInterrupt) {

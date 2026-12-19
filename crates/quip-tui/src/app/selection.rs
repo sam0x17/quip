@@ -1366,9 +1366,10 @@ impl App {
             }
             return true;
         }
-        if self
-            .keymap
-            .matches(crate::keymap::Action::AppInterrupt, &key)
+        if !self.menu_shown()
+            && self
+                .keymap
+                .matches(crate::keymap::Action::AppInterrupt, &key)
         {
             if transcript {
                 self.selection.clear();

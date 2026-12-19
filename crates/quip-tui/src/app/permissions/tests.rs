@@ -980,3 +980,28 @@ async fn permissions_work_while_a_receipt_is_pending() {
     );
     assert!(app.pending);
 }
+
+#[test]
+fn late_login_cannot_capture_the_permissions_selector() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    let (actions, mut messages) = mpsc::channel(16);
+    app.command("/login", &actions);
+    assert!(matches!(messages.try_recv(), Ok(Action::ReadChatModels(_))));
+    app.command("/permissions", &actions);
+    assert!(app.permissions.selector.is_some());
+    let state = model_state(&app);
+    app.worker_update(
+        Update::ChatModels {
+            session_id: state.session_id,
+            state: Some(Box::new(state)),
+            change: None,
+            error: None,
+        },
+        &actions,
+    );
+    assert!(app.login.dialog.is_none() && app.permissions.selector.is_some());
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    assert!(!app.dialog_open());
+    assert!(host.writes.lock().unwrap().is_empty());
+}

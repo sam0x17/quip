@@ -82,6 +82,15 @@ impl App {
         {
             return false;
         }
+        // A held Escape should dismiss only the foreground menu. A
+        // remapped interrupt can also be a repeatable menu navigation key.
+        if key.kind == KeyEventKind::Repeat
+            && key.code == KeyCode::Esc
+            && (self.keymap.matches(AppInterrupt, &key)
+                || self.keymap.matches(TuiSelectCancel, &key))
+        {
+            return false;
+        }
         self.cancel_early_enter();
         let clear = self.keymap.matches(AppClear, &key);
         if !clear {
@@ -280,15 +289,17 @@ impl App {
         if self.queue_picker_key(key, actions) {
             return false;
         }
-        if interrupt && self.compaction.is_some() {
+        // Both kinds of summary leave the composer visible. Dismiss its
+        // completion menu before passing an interrupt to the summary.
+        let menu_active = self.input.menu.active();
+        if interrupt && !menu_active && self.compaction.is_some() {
             self.cancel_compaction(actions);
             return false;
         }
         if self.tree.is_some()
             && (!self.branch_summary_working()
-                || interrupt
                 || clear
-                || self.keymap.matches(TuiSelectCancel, &key))
+                || (!menu_active && (interrupt || self.keymap.matches(TuiSelectCancel, &key))))
         {
             if clear && self.clear_dialog(actions) {
                 return true;
@@ -311,7 +322,6 @@ impl App {
             // A non-printable key cancels a jump and still performs its normal action.
         }
         let menu_open = self.input.menu.open();
-        let menu_active = self.input.menu.active();
         let matched = self
             .keymap
             .first_enabled(order::CHAT, &key, |action| match action {
@@ -551,6 +561,36 @@ impl App {
     /// Escape before transcript search (env-robustness 4.5), so search does
     /// not open over it.
     pub(super) fn dialog_open(&self) -> bool {
+        self.tree.is_some() || self.modal_open()
+    }
+
+    /// A running branch summary keeps the tree state, but displays the
+    /// composer and its menus. All other tree screens replace the composer.
+    pub(super) fn menu_shown(&self) -> bool {
+        self.screen == Screen::Picker
+            || self.input.menu.active()
+            || self
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.summary_running())
+            || self.modal_open()
+    }
+
+    /// A late reply must not open a second dialog behind the current one
+    /// or take the keys meant for a newer interaction.
+    pub(super) fn can_open_delayed_dialog(&self) -> bool {
+        self.screen == Screen::Chat
+            && !self.switching
+            && !self.input.closing
+            && self.search.is_none()
+            // A paste can have Enter buffered for the composer.
+            && !self.attachments.reading
+            && self.attachments.paste.is_none()
+            && !self.dialog_open()
+            && !self.input.menu.active()
+    }
+
+    fn modal_open(&self) -> bool {
         self.trust_open()
             || self.input.queue_picker.is_some()
             || self.anonymous.prompt.is_some()
@@ -566,7 +606,6 @@ impl App {
             || self.settings.is_some()
             || self.models.shown()
             || self.permissions.selector.is_some()
-            || self.tree.is_some()
     }
 
     /// Search navigation and viewport keys take precedence over the query input.

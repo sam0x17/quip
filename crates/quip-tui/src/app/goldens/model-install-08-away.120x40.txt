@@ -22,10 +22,6 @@
 
 
 
-
-
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Installing model
@@ -33,7 +29,11 @@
  Asking the Quip service to install Qwen4 35B A3B Standard (8-bit).
  The Quip service is restarting; the install starts when it is back.
 
- esc stop
+ ▸ Done
+
+   Stop
+
+ ↑↓ navigate  enter select  esc close
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

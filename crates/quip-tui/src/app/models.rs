@@ -823,9 +823,7 @@ impl App {
             return;
         }
         if let Some(command) = row.command() {
-            self.models
-                .installs
-                .queue(Action::CopyText(command.to_owned()));
+            self.models.installs.copy_command = Some(command.to_owned());
         }
         let mut notice = row.detail();
         if let Some(state) = state {
@@ -1175,8 +1173,7 @@ impl App {
             && !self.input.closing
             && (self.models.unsent.is_some()
                 || (!self.models.saving
-                    && self.models.modal.is_none()
-                    && self.input.queue_picker.is_none()
+                    && self.can_open_delayed_dialog()
                     && self
                         .models
                         .requested
@@ -1194,6 +1191,7 @@ impl App {
         if self.models.saving {
             return self.send_chat_model(actions);
         }
+        let can_open = self.can_open_delayed_dialog();
         let Some(queue) = &mut self.models.requested else {
             return false;
         };
@@ -1207,10 +1205,7 @@ impl App {
             self.status = "Chat unavailable. Queued model commands skipped.".into();
             return true;
         }
-        if self.models.modal.is_some()
-            || self.input.queue_picker.is_some()
-            || actions.capacity() == 0
-        {
+        if !can_open || actions.capacity() == 0 {
             return false;
         }
         if self.models.state.is_none() {

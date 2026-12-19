@@ -1261,10 +1261,19 @@ mod tests {
             app.tree
                 .as_ref()
                 .unwrap()
-                .summary_progress(&app.keymap)
+                .summary_progress(&app.cancel_hint())
                 .unwrap()
                 .contains("f8 to cancel")
         );
+        for code in [KeyCode::F(5), KeyCode::F(8)] {
+            app.editor.clear();
+            press(&mut app, KeyCode::Char('/'));
+            assert!(app.input.menu.open());
+            press(&mut app, code);
+            assert!(sent.try_recv().is_err());
+            assert!(!app.input.menu.active());
+            assert_eq!(app.editor.text(), "/");
+        }
         press(&mut app, KeyCode::Esc);
         assert!(sent.try_recv().is_err());
         press(&mut app, KeyCode::F(8));

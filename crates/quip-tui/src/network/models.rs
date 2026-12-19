@@ -85,24 +85,39 @@ pub(crate) enum ModelJobs {
 pub(crate) enum ModelJobsUpdate {
     /// Every job the service keeps, newest first.
     Jobs(Vec<ModelJob>),
-    /// The job an install or a stop answered with.
+    /// The worker's answer to this specific install or retry.
+    InstallJob(CommandId, Box<ModelJob>),
+    /// The answer to a control on an already identified job.
     Job(Box<ModelJob>),
     /// The service cannot read model requests, as one older than model
-    /// installs, or than this quip, cannot: the state to show, and whether
-    /// the user's install asked.
-    Older { state: String, requested: bool },
+    /// installs, or than this quip, cannot. A rejected install also settles
+    /// the other commands already waiting at the worker.
+    Older {
+        state: String,
+        rejected: Vec<CommandId>,
+    },
     /// The service is away while an install waits for it or a job is
     /// followed: what the screen says meanwhile. `None` once it answers.
     Away(Option<String>),
-    /// The service refused the install of `model`, or did not come back for
-    /// it: why.
-    InstallFailed { model: String, reason: String },
+    /// Why this install failed or timed out.
+    InstallFailed {
+        command_id: CommandId,
+        reason: String,
+    },
     /// A stop did not reach the service: why, and whether that was because
     /// the service is away, which its next answer ends.
-    CancelFailed { reason: String, away: bool },
+    CancelFailed {
+        job: ModelJobId,
+        reason: String,
+        away: bool,
+    },
     /// A resume did not reach the service, or it cannot resume jobs: why,
     /// and whether the service is away, which its next answer ends.
-    ResumeFailed { reason: String, away: bool },
+    ResumeFailed {
+        job: ModelJobId,
+        reason: String,
+        away: bool,
+    },
 }
 
 /// The model jobs this terminal reads and follows.
@@ -195,7 +210,7 @@ impl Poll {
     /// job of a forgotten install's model made after it was first sent. An
     /// install the service had time to answer without making one is
     /// settled.
-    fn forgotten_jobs(&mut self, jobs: &[ModelJob]) -> Vec<ModelJobId> {
+    pub(super) fn forgotten_jobs(&mut self, jobs: &[ModelJob]) -> Vec<ModelJobId> {
         let mut stop = Vec::new();
         for install in std::mem::take(&mut self.forgotten) {
             let made: Vec<ModelJobId> = jobs
@@ -428,7 +443,7 @@ impl Worker {
                     self.model_jobs.follow = false;
                     self.emit(Update::ModelJobs(ModelJobsUpdate::Older {
                         state,
-                        requested: false,
+                        rejected: Vec::new(),
                     }))
                     .await;
                 } else if self.away(&error).await.is_some() {
@@ -487,7 +502,10 @@ impl Worker {
                 settle(&mut self.model_jobs);
                 self.model_jobs_back().await;
                 match *reply {
-                    ModelReply::Job(job) => {
+                    ModelReply::Job(job) if job.model == model => {
+                        // A fresh install now owns this model's job. An older
+                        // unanswered Stop must not guess that the new job is its own.
+                        self.model_jobs.forgotten.retain(|old| old.model != model);
                         self.model_jobs.follow |= active(job.phase);
                         // The list read next names this job too.
                         self.model_jobs.revision = None;
@@ -496,10 +514,10 @@ impl Worker {
                         if answered.len() > ANSWERED {
                             answered.pop_front();
                         }
-                        ModelJobsUpdate::Job(job)
+                        ModelJobsUpdate::InstallJob(command_id, job)
                     }
                     _ => ModelJobsUpdate::InstallFailed {
-                        model,
+                        command_id,
                         reason: unreadable_answer(),
                     },
                 }
@@ -507,7 +525,7 @@ impl Worker {
             Ok(_) => {
                 settle(&mut self.model_jobs);
                 ModelJobsUpdate::InstallFailed {
-                    model,
+                    command_id,
                     reason: unreadable_answer(),
                 }
             }
@@ -516,17 +534,19 @@ impl Worker {
                 if retry && older(&error).is_some() {
                     settle(&mut self.model_jobs);
                     ModelJobsUpdate::InstallFailed {
-                        model,
+                        command_id,
                         reason: "This Quip service cannot check the previous download location. Run quip restart and reopen /model.".into(),
                     }
                 } else if let Some(state) = older(&error) {
                     // No install of this service's can go through.
-                    self.model_jobs.pending.clear();
+                    let rejected = self
+                        .model_jobs
+                        .pending
+                        .drain(..)
+                        .map(|pending| pending.request.command_id)
+                        .collect();
                     self.model_jobs.older = true;
-                    ModelJobsUpdate::Older {
-                        state,
-                        requested: true,
-                    }
+                    ModelJobsUpdate::Older { state, rejected }
                 } else if self.away(&error).await.is_some() || !remote {
                     // Gone, draining, dropped or too slow: the same command
                     // ID goes again, and a service that took it answers
@@ -545,7 +565,7 @@ impl Worker {
                                  another terminal to download it there."
                             )
                         };
-                        ModelJobsUpdate::InstallFailed { reason, model }
+                        ModelJobsUpdate::InstallFailed { command_id, reason }
                     } else {
                         let state = self.away_state("the install starts");
                         self.model_jobs_away(state).await;
@@ -554,7 +574,7 @@ impl Worker {
                 } else {
                     settle(&mut self.model_jobs);
                     ModelJobsUpdate::InstallFailed {
-                        model,
+                        command_id,
                         reason: match &error {
                             TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
                             error => error.to_string(),
@@ -588,26 +608,31 @@ impl Worker {
             .await;
             let update = match answer {
                 Ok(ServerResult::Models(reply)) => match *reply {
-                    ModelReply::Job(job) => ModelJobsUpdate::Job(job),
+                    ModelReply::Job(answer) if answer.id == job => ModelJobsUpdate::Job(answer),
                     _ => ModelJobsUpdate::CancelFailed {
+                        job,
                         reason: unreadable_answer(),
                         away: false,
                     },
                 },
                 Ok(_) => ModelJobsUpdate::CancelFailed {
+                    job,
                     reason: unreadable_answer(),
                     away: false,
                 },
                 Err(error) => match away_from_tui(&paths, &error) {
                     Some(_) => ModelJobsUpdate::CancelFailed {
-                        reason: "The Quip service is away, so the install did not stop; it \
-                                 continues when the service is back. Esc and Yes stop it then."
-                            .into(),
+                        job,
+                        reason:
+                            "The Quip service is away. The install will continue when it returns. \
+                                 To stop it then, choose Stop and confirm with Yes."
+                                .into(),
                         away: true,
                     },
                     None => ModelJobsUpdate::CancelFailed {
+                        job,
                         reason: format!(
-                            "The install did not stop: {}. Esc and Yes try again.",
+                            "The install did not stop: {}. Choose Stop, then Yes to try again.",
                             match &error {
                                 TuiError::Runtime(RuntimeError::Remote(error)) => refusal(error),
                                 error => error.to_string(),
@@ -682,19 +707,21 @@ impl Worker {
             Ok(ServerResult::Models(reply)) => {
                 self.model_jobs_back().await;
                 match *reply {
-                    ModelReply::Job(job) => {
-                        self.model_jobs.follow |= active(job.phase);
+                    ModelReply::Job(answer) if answer.id == job => {
+                        self.model_jobs.follow |= active(answer.phase);
                         // The list read next names the resumed job too.
                         self.model_jobs.revision = None;
-                        ModelJobsUpdate::Job(job)
+                        ModelJobsUpdate::Job(answer)
                     }
                     _ => ModelJobsUpdate::ResumeFailed {
+                        job,
                         reason: unreadable_answer(),
                         away: false,
                     },
                 }
             }
             Ok(_) => ModelJobsUpdate::ResumeFailed {
+                job,
                 reason: unreadable_answer(),
                 away: false,
             },
@@ -706,11 +733,13 @@ impl Worker {
                 if unread {
                     // It reads the jobs, so it is older than pausing only.
                     ModelJobsUpdate::ResumeFailed {
+                        job,
                         reason: older_pause_note(),
                         away: false,
                     }
                 } else if let Some(state) = older(&error) {
                     ModelJobsUpdate::ResumeFailed {
+                        job,
                         reason: state,
                         away: false,
                     }
@@ -718,6 +747,7 @@ impl Worker {
                     || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
                 {
                     ModelJobsUpdate::ResumeFailed {
+                        job,
                         reason: "The Quip service is away, so the install did not resume; it \
                                  stays paused, and Resume tries again when the service is back."
                             .into(),
@@ -725,6 +755,7 @@ impl Worker {
                     }
                 } else {
                     ModelJobsUpdate::ResumeFailed {
+                        job,
                         reason: format!(
                             "The install did not resume: {}. Resume tries again.",
                             match &error {

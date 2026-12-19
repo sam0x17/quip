@@ -59,12 +59,44 @@ fn switch_uses_the_new_inventory_and_changes_only_this_chat() {
 }
 
 #[test]
+fn enter_for_done_cannot_activate_an_unseen_result() {
+    for (phase, switch) in [
+        (ModelJobPhase::Installed, false),
+        (ModelJobPhase::Installed, true),
+        (ModelJobPhase::Failed, false),
+    ] {
+        let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+        assert!(screen(&app, 110).contains(" ▸ Done"));
+        update(
+            &mut app,
+            ModelJobsUpdate::Jobs(vec![job(id, phase)]),
+            &actions,
+        );
+        if switch {
+            let state = installed_state(&app);
+            chat_model_update(&mut app, &state, None);
+        }
+        sent(&mut messages);
+        // Neither a stray key nor a repeat paints the result.
+        press(&mut app, KeyCode::Left, &actions);
+        let mut held = key(KeyCode::Enter, KeyModifiers::NONE);
+        held.kind = crossterm::event::KeyEventKind::Repeat;
+        app.key(held, &actions);
+        assert!(app.models.installs.screen.is_some());
+        press(&mut app, KeyCode::Enter, &actions);
+        assert!(app.models.installs.screen.is_none());
+        assert!(app.settings.is_none() && app.models.modal.is_some());
+        assert!(messages.try_recv().is_err());
+    }
+}
+
+#[test]
 fn done_stays_selected_when_the_service_adds_a_switch_option() {
     for (stopping, reading) in [(false, false), (false, true), (true, false)] {
         let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
         let (_tx, rx) = tokio::sync::oneshot::channel();
         if stopping {
-            press(&mut app, KeyCode::Esc, &actions);
+            choose_stop(&mut app, &actions);
         } else if reading {
             app.models.catalog.reading = Some(rx);
         }
@@ -74,6 +106,7 @@ fn done_stays_selected_when_the_service_adds_a_switch_option() {
             &actions,
         );
         if !stopping && !reading {
+            screen(&app, 110);
             press(&mut app, KeyCode::Down, &actions);
         }
         assert!(screen(&app, 110).contains(" ▸ Done"));
@@ -138,9 +171,13 @@ fn an_immediate_install_refreshes_the_default_even_without_a_panel() {
     sent(&mut messages);
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.models.catalog.reading = Some(rx);
+    let command_id = install_command(&app);
     update(
         &mut app,
-        ModelJobsUpdate::Job(Box::new(job(ModelJobId::new(), ModelJobPhase::Installed))),
+        ModelJobsUpdate::InstallJob(
+            command_id,
+            Box::new(job(ModelJobId::new(), ModelJobPhase::Installed)),
+        ),
         &actions,
     );
     assert!(app.models.modal.is_none() && app.model_catalog_reading());
@@ -198,4 +235,35 @@ async fn the_default_picker_can_be_cancelled_without_switching_this_chat() {
     assert!(app.settings.is_none());
     assert_eq!(app.models.state(), Some(&state));
     assert!(messages.try_recv().is_err());
+}
+
+#[test]
+fn stale_navigation_cannot_select_an_unseen_install_action() {
+    for stopping in [false, true] {
+        let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+        if stopping {
+            choose_stop(&mut app, &actions);
+            assert!(screen(&app, 110).contains(" ▸ No"));
+        } else {
+            assert!(screen(&app, 110).contains(" ▸ Done"));
+        }
+        update(
+            &mut app,
+            ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::Failed)]),
+            &actions,
+        );
+        sent(&mut messages);
+        press(
+            &mut app,
+            if stopping {
+                KeyCode::Up
+            } else {
+                KeyCode::PageUp
+            },
+            &actions,
+        );
+        press(&mut app, KeyCode::Enter, &actions);
+        assert!(app.models.installs.screen.is_none());
+        assert!(messages.try_recv().is_err());
+    }
 }

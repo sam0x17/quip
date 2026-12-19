@@ -214,6 +214,7 @@ fn changed_or_unknown_destinations_require_a_fresh_disk_review_before_retrying()
 async fn a_catalog_change_invalidates_a_highlighted_terminal_download() {
     let (mut app, actions, mut messages, _) = installing(ModelJobPhase::NeedsTerminal);
     let (mut started, _finish) = enable_download(&mut app);
+    screen(&app, 110);
     press(&mut app, KeyCode::Down, &actions);
     assert!(screen(&app, 110).contains(" ▸ Download in this terminal"));
     let ModelCatalog::Managed(mut catalog) = curated(CatalogModelState::NotDownloaded) else {
@@ -240,6 +241,7 @@ async fn a_catalog_change_invalidates_a_highlighted_terminal_download() {
 async fn a_destination_changed_under_lock_requires_a_fresh_review() {
     let (mut app, actions, mut messages, _) = installing(ModelJobPhase::NeedsTerminal);
     let (started, complete) = enable_download(&mut app);
+    screen(&app, 110);
     press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     let _control = started.await.unwrap();
@@ -285,6 +287,7 @@ fn draw(app: &mut App, actions: &mpsc::Sender<Action>, width: u16, height: u16) 
 async fn only_a_successful_frame_showing_the_full_notice_starts_the_countdown() {
     let (mut app, actions, _messages, _) = installing(ModelJobPhase::NeedsTerminal);
     let (started, _complete) = enable_download(&mut app);
+    screen(&app, 110);
     press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     let control = started.await.unwrap();
@@ -386,6 +389,7 @@ async fn escape_and_interrupt_cancel_while_waiting_for_a_larger_terminal() {
     ] {
         let (mut app, actions, _messages, _) = installing(ModelJobPhase::NeedsTerminal);
         let (started, complete) = enable_download(&mut app);
+        screen(&app, 110);
         press(&mut app, KeyCode::Down, &actions);
         press(&mut app, KeyCode::Enter, &actions);
         let control = started.await.unwrap();
@@ -411,6 +415,7 @@ async fn escape_and_interrupt_wait_for_the_terminal_transfer_to_stop() {
     ] {
         let (mut app, actions, mut messages, id) = installing(ModelJobPhase::NeedsTerminal);
         let (started, complete) = enable_download(&mut app);
+        screen(&app, 110);
         press(&mut app, KeyCode::Down, &actions);
         press(&mut app, KeyCode::Enter, &actions);
         let control = started.await.unwrap();
@@ -471,6 +476,7 @@ async fn escape_and_interrupt_wait_for_the_terminal_transfer_to_stop() {
 async fn a_verified_result_refreshes_inventory_without_rewriting_the_service_job() {
     let (mut app, actions, mut messages, id) = installing(ModelJobPhase::NeedsTerminal);
     let (started, complete) = enable_download(&mut app);
+    screen(&app, 110);
     press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     let _control = started.await.unwrap();
@@ -523,6 +529,7 @@ async fn a_verified_result_refreshes_inventory_without_rewriting_the_service_job
 async fn closing_the_app_cancels_an_unfinished_terminal_transfer() {
     let (mut app, actions, _messages, _) = installing(ModelJobPhase::NeedsTerminal);
     let (started, complete) = enable_download(&mut app);
+    screen(&app, 110);
     press(&mut app, KeyCode::Down, &actions);
     press(&mut app, KeyCode::Enter, &actions);
     let control = started.await.unwrap();
@@ -571,4 +578,27 @@ async fn a_newer_install_retires_the_open_results_retry_without_a_completion_not
                 .any(|job| matches!(job, ModelJobs::Install(..)))
         );
     }
+}
+
+#[tokio::test]
+async fn stale_progress_keys_cannot_launch_a_terminal_download() {
+    let (mut app, actions, mut messages, id) = installing(ModelJobPhase::Downloading);
+    let (mut started, _finish) = enable_download(&mut app);
+    assert!(screen(&app, 110).contains(" ▸ Done"));
+    update(
+        &mut app,
+        ModelJobsUpdate::Jobs(vec![job(id, ModelJobPhase::NeedsTerminal)]),
+        &actions,
+    );
+    sent(&mut messages);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.models.installs.screen.is_none());
+    assert!(started.try_recv().is_err());
+    assert!(
+        !sent(&mut messages)
+            .jobs
+            .iter()
+            .any(|job| matches!(job, ModelJobs::Install(..)))
+    );
 }

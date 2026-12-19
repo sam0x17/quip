@@ -158,9 +158,7 @@ impl App {
             "{wait}Retrying ({}/{}) in {seconds}s...{}",
             retry.attempt,
             retry.max_attempts,
-            self.keymap
-                .hints
-                .instruction(crate::keymap::Action::AppInterrupt, "cancel")
+            self.cancel_hint()
         ))
     }
 

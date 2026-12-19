@@ -140,6 +140,170 @@ fn rebound_exit_falls_through_to_deletion_in_a_draft() {
 }
 
 #[test]
+fn completion_takes_escape_before_manual_compaction() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(app.start_compaction("", &tx));
+    let Action::Compact(request) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    let esc = plain(KeyCode::Esc);
+    app.key(plain(KeyCode::Char('/')), &tx);
+    assert!(app.input.menu.open());
+    let menu = document(&mut app);
+    app.key(esc, &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(!app.input.menu.active());
+    assert!(!menu.contains("to cancel"));
+    assert_eq!(app.editor.text(), "/");
+    assert!(document(&mut app).contains("to cancel"));
+    app.key(esc, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CancelSummary(id)) if id == request.id));
+}
+
+#[tokio::test]
+async fn chat_menus_take_escape_before_the_turn() {
+    use crate::app::tests::{chat_model_update, model_state};
+    use quip_runtime::RuntimePaths;
+
+    for command in [
+        "/settings",
+        "/permissions",
+        "/rename",
+        "/model",
+        "/effort",
+        "/thinking",
+        "/import saved.jsonl",
+    ] {
+        let mut app = attached();
+        app.run = Some(running(&app));
+        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
+        app.settings_source = Some(crate::app::settings::test_source());
+        let state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        // Opening the model menu can also request a model job snapshot.
+        let (open, _requests) = mpsc::channel(8);
+        app.command(command, &open);
+        assert!(app.dialog_open(), "{command}");
+        let (tx, mut rx) = mpsc::channel(4);
+        let esc = plain(KeyCode::Esc);
+        assert!(!app.key(esc, &tx));
+        assert!(!app.dialog_open(), "{command}");
+        assert!(rx.try_recv().is_err(), "{command}");
+        assert!(!app.key(esc, &tx));
+        assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))), "{command}");
+    }
+}
+
+#[test]
+fn nested_model_menu_takes_one_escape_per_level_before_the_turn() {
+    use crate::app::tests::{chat_model_update, choose_model, model_state, panel_text};
+
+    let mut app = attached();
+    app.run = Some(running(&app));
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (tx, mut rx) = mpsc::channel(8);
+    app.command("/model", &tx);
+    choose_model(&mut app, &tx, "qwen-abliterated");
+    let esc = plain(KeyCode::Esc);
+    let mut held = esc;
+    held.kind = KeyEventKind::Repeat;
+    for key in [esc, held] {
+        assert!(!app.key(key, &tx));
+        assert!(app.models.modal.is_some());
+        assert!(panel_text(&app, 110).contains("enter next"));
+        assert!(rx.try_recv().is_err());
+    }
+    for key in [esc, held] {
+        assert!(!app.key(key, &tx));
+        assert!(!app.dialog_open());
+        assert!(rx.try_recv().is_err());
+    }
+    assert!(!app.key(esc, &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+}
+
+#[test]
+fn visible_menu_takes_escape_before_a_selection_or_turn() {
+    let (mut app, mut terminal) = fullscreen_chat(10, 100, 32);
+    app.run = Some(running(&app));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(plain(KeyCode::Char('/')), &tx);
+    app.editor.select(0, 1);
+    redraw(&mut app, &mut terminal);
+    assert!(app.input.menu.open());
+    let esc = plain(KeyCode::Esc);
+    app.key(esc, &tx);
+    assert!(!app.input.menu.active());
+    assert_eq!(app.editor.selected_text(), Some("/"));
+    app.key(esc, &tx);
+    assert!(app.editor.selection().is_none());
+    assert!(rx.try_recv().is_err());
+    app.key(esc, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+}
+
+#[test]
+fn queued_picker_takes_escape_before_the_turn() {
+    let mut app = attached();
+    app.run = Some(running(&app));
+    let branch = app.branch.as_ref().unwrap().id;
+    app.input_queue = Some((branch, vec![queued("one"), queued("two")]));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.event(Event::Key(key(KeyCode::Left, KeyModifiers::SHIFT)), &tx);
+    assert!(app.input.queue_picker.is_some());
+    let esc = Event::Key(plain(KeyCode::Esc));
+    app.event(esc.clone(), &tx);
+    assert!(app.input.queue_picker.is_none());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 2);
+    app.event(esc, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(_))));
+}
+
+#[test]
+fn a_repeated_navigation_key_still_moves_the_menu_when_it_interrupts_chat() {
+    let mut app = attached();
+    app.run = Some(running(&app));
+    bind(&mut app, &[(AppInterrupt, "up")]);
+    let branch = app.branch.as_ref().unwrap().id;
+    app.input_queue = Some((branch, vec![queued("one"), queued("two")]));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(key(KeyCode::Left, KeyModifiers::SHIFT), &tx);
+    let selected = |app: &App| {
+        app.input
+            .queue_picker
+            .as_ref()
+            .unwrap()
+            .list
+            .selected_index()
+    };
+    assert_eq!(selected(&app), 1);
+    let mut held = plain(KeyCode::Up);
+    held.kind = KeyEventKind::Repeat;
+    app.key(held, &tx);
+    assert_eq!(selected(&app), 0);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn manual_compaction_keeps_interrupt_priority_over_a_shared_paste_key() {
+    let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(4);
+    bind(
+        &mut app,
+        &[(AppInterrupt, "f3"), (AppClipboardPasteImage, "f3")],
+    );
+    assert!(app.start_compaction("", &tx));
+    let Action::Compact(request) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    app.key(function(3), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::CancelSummary(id)) if id == request.id));
+}
+
+#[test]
 fn compaction_shows_and_uses_only_the_new_interrupt_key() {
     let mut app = attached();
     let (tx, mut rx) = mpsc::channel(4);

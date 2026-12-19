@@ -17,17 +17,16 @@ impl State {
         (node == self.node).then(|| now.saturating_sub(self.started))
     }
 
-    pub(super) fn progress(&self, hints: &crate::keymap::Hints, now: Duration) -> String {
+    pub(super) fn progress(&self, cancel: &str, now: Duration) -> String {
         let label = crate::transcript::timed_label(
             "Compacting context",
             Some(now.saturating_sub(self.started)),
         );
-        let cancel = || hints.instruction(crate::keymap::Action::AppInterrupt, "cancel");
         match (self.reconnecting, self.cancelling) {
             (true, true) => "Reconnecting to cancel compaction...".into(),
-            (true, false) => format!("Reconnecting to compaction...{}", cancel()),
+            (true, false) => format!("Reconnecting to compaction...{cancel}"),
             (false, true) => "Cancelling compaction...".into(),
-            (false, false) => format!("{label}{}", cancel()),
+            (false, false) => format!("{label}{cancel}"),
         }
     }
 }

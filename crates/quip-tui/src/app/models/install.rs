@@ -12,11 +12,11 @@
 //! for a job, which downloads the model from Hugging Face only and verifies
 //! it. The screen then follows the job, "Downloading model" and "Verifying
 //! model", with its message, a 40-cell bar and the bytes, rate and ETA.
-//! Esc asks "Stop download?": Yes stops the job and keeps its files, No
-//! goes back, and Keep in background closes the screen while the job runs
-//! on, its progress in the footer; Ctrl+C keeps it in the background at
-//! once, so a second one quits Quip and leaves the job to the service. The
-//! job belongs to the service, so quitting the terminal leaves it running,
+//! Esc and Done close just the progress screen. Stop asks for confirmation.
+//! No and Esc return to progress. Yes stops the job and keeps its files.
+//! Keep in background closes the screen and the panel, leaving progress
+//! in the footer. Ctrl+C does the same immediately. The job belongs to
+//! the service, so quitting the terminal leaves it running,
 //! and `/model` shows it again: its row says how far it is, and Enter opens
 //! its progress.
 //!
@@ -39,8 +39,8 @@
 //! copies the download command, and says the service is older.
 //!
 //! A job paused with `quip model pause` (MIA2b) keeps its progress screen,
-//! titled "Install paused", with Resume, which puts it back in the queue,
-//! and Done; Esc still asks whether to stop it. The footer and its `/model`
+//! titled "Install paused". Resume puts it back in the queue. Done or
+//! Esc leaves it paused. Stop asks before ending it. The footer and its `/model`
 //! row say `paused 19%`.
 
 use super::{CatalogRow, ModelSwitch, wrap};
@@ -60,14 +60,14 @@ use crossterm::event::KeyEvent;
 use crossterm::event::{KeyCode, KeyModifiers};
 use quip_types::{
     ChatModelChange, CommandId, LocalReceipt, ModelFailureKind, ModelInstallRequest, ModelJob,
-    ModelJobPhase,
+    ModelJobId, ModelJobPhase,
     models::{human_bytes, human_duration},
 };
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::cell::Cell;
+use std::{cell::Cell, collections::VecDeque};
 use tokio::sync::mpsc;
 
 #[cfg(test)]
@@ -104,19 +104,26 @@ pub(in crate::app) struct Installs {
     jobs: Vec<ModelJob>,
     support: Support,
     pub(in crate::app) screen: Option<Screen>,
-    /// Actions for the worker, sent after a key or an update.
-    outbox: Vec<Action>,
+    /// Actions awaiting a worker slot, retried in order on ticks and updates.
+    outbox: VecDeque<Action>,
+    /// Commands are copied once, on the current interaction. Never retry a
+    /// clipboard write later over a newer selection.
+    pub(super) copy_command: Option<String>,
     /// What a screen waiting for the service says while it is away.
     away: Option<String>,
     /// The jobs were asked for once a chat was open.
     asked: bool,
-    /// The worker reads a running job fast: a progress screen shows.
+    /// Last Watch sent. A full channel only needs the latest desired speed.
     fast: bool,
     /// `/model install ID` waits for the host's read of the catalog.
     pub(super) pending_open: Option<String>,
-    /// Installs a screen kept in the background before the service
-    /// answered them: their models' IDs, oldest first.
-    waiting: Vec<String>,
+    /// Unanswered requests whose screens closed, oldest first. Reopening
+    /// progress must follow the same command, including for Stop.
+    waiting: Vec<ModelInstallRequest>,
+    /// A control can outlive its progress screen. Stop and Resume can
+    /// both be outstanding for one job while the worker is busy.
+    pending_stops: std::collections::HashSet<ModelJobId>,
+    pending_resumes: std::collections::HashSet<ModelJobId>,
 }
 
 /// What `/model`'s list shows of the jobs.
@@ -195,8 +202,17 @@ enum View {
     Confirm,
     Progress,
     Stop,
-    // Remember the first highlighted action even before the user moves.
-    Result(Cell<Option<Choice>>),
+    Result(Cell<ResultFocus>),
+}
+
+/// Until the first layout, navigation and confirmation still belong to
+/// the previous screen. A preferred starting row is not a visible choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ResultFocus {
+    #[default]
+    First,
+    Done,
+    Shown(Choice),
 }
 
 /// What the daemon serves and what the host's current settings allow.
@@ -233,6 +249,7 @@ enum Choice {
     Yes,
     No,
     Background,
+    Stop,
     SwitchChat,
     SetDefault,
     CopySetup,
@@ -306,7 +323,18 @@ impl Installs {
 
     /// Send `action` to the worker with the next requests.
     pub(super) fn queue(&mut self, action: Action) {
-        self.outbox.push(action);
+        // Reopening the panel while the worker is busy needs only one
+        // fresh inventory and job list. Never combine control requests.
+        match &action {
+            Action::ModelJobs(ModelJobs::Check) => self
+                .outbox
+                .retain(|item| !matches!(item, Action::ModelJobs(ModelJobs::Check))),
+            Action::ReadChatModels(id) => self
+                .outbox
+                .retain(|item| !matches!(item, Action::ReadChatModels(other) if other == id)),
+            _ => {}
+        }
+        self.outbox.push_back(action);
     }
 
     pub(super) fn panel_view(&self, remote: bool) -> PanelView {
@@ -359,8 +387,8 @@ impl Installs {
             })
             .or_else(|| self.jobs.iter().find(|job| running(job.phase)));
         let Some(job) = job else {
-            let model = self.waiting.first()?;
-            return Some(format!("models: {model} waits for the service"));
+            let request = self.waiting.first()?;
+            return Some(format!("models: {} waits for the service", request.model));
         };
         let away = self.away.is_some();
         let mut state = match job.phase {
@@ -396,10 +424,16 @@ impl Installs {
                 .find(|job| matches_job(job, &row.id, &row.install) && running(job.phase))
                 .cloned()
         });
+        let request = self
+            .waiting
+            .iter()
+            .position(|request| request.model == row.id)
+            .map(|index| self.waiting.remove(index));
         let (view, job) = match running_job {
+            _ if request.is_some() => (View::Progress, None),
             Some(job) => (View::Progress, Some(job)),
             None => match row.failed.clone().filter(|_| failed) {
-                Some(job) => (View::Result(Cell::new(None)), Some(job)),
+                Some(job) => (View::Result(Cell::default()), Some(job)),
                 None => (View::Confirm, None),
             },
         };
@@ -407,12 +441,16 @@ impl Installs {
             row,
             view,
             selected: 0,
+            stopping: job
+                .as_ref()
+                .is_some_and(|job| self.pending_stops.contains(&job.id)),
+            resuming: job
+                .as_ref()
+                .is_some_and(|job| self.pending_resumes.contains(&job.id)),
             job,
             transfer: None,
             installed_here: None,
-            request: None,
-            stopping: false,
-            resuming: false,
+            request,
             still_paused: false,
             note: None,
             note_clears: false,
@@ -427,45 +465,51 @@ impl Installs {
                 self.answered();
                 self.follow()
             }
-            ModelJobsUpdate::Job(job) => {
-                self.support = Support::Yes;
-                self.answered();
-                self.waiting.retain(|model| *model != job.model);
-                match self.jobs.iter_mut().find(|known| known.id == job.id) {
-                    Some(known) => *known = (*job).clone(),
-                    None => self.jobs.insert(0, (*job).clone()),
-                }
+            ModelJobsUpdate::InstallJob(command_id, job) => {
                 if let Some(screen) = &mut self.screen
-                    && (screen.job.as_ref().is_some_and(|known| known.id == job.id)
-                        || (screen.request.is_some() && screen.row.id == job.model))
+                    && screen
+                        .request
+                        .as_ref()
+                        .is_some_and(|r| r.command_id == command_id)
                 {
                     screen.request = None;
-                    // The answer to Resume, however the job stands: Resume
-                    // can be chosen again while it is paused.
-                    if std::mem::take(&mut screen.resuming) {
-                        screen.still_paused = job.phase == ModelJobPhase::Paused;
-                    }
-                    screen.job = Some(*job);
+                    screen.stopping = self.pending_stops.contains(&job.id);
+                    screen.resuming = self.pending_resumes.contains(&job.id);
+                    screen.job = Some((*job).clone());
+                } else {
+                    self.waiting
+                        .retain(|request| request.command_id != command_id);
                 }
-                self.follow()
+                self.record_job(*job)
             }
-            ModelJobsUpdate::Older { state, requested } => {
+            ModelJobsUpdate::Job(job) => {
+                self.pending_resumes.remove(&job.id);
+                if let Some(screen) = &mut self.screen
+                    && screen.job.as_ref().is_some_and(|known| known.id == job.id)
+                    && std::mem::take(&mut screen.resuming)
+                {
+                    screen.still_paused = job.phase == ModelJobPhase::Paused;
+                }
+                self.record_job(*job)
+            }
+            ModelJobsUpdate::Older { state, rejected } => {
                 self.support = Support::Older;
                 self.jobs.clear();
-                if !requested {
-                    return None;
-                }
+                // An install still in the UI outbox was not part of this refusal.
+                let waiting: Vec<_> = self
+                    .waiting
+                    .extract_if(.., |request| rejected.contains(&request.command_id))
+                    .map(|request| request.model)
+                    .collect();
                 if self
                     .screen
                     .as_ref()
-                    .is_some_and(|screen| screen.request.is_some())
+                    .and_then(|screen| screen.request.as_ref())
+                    .is_some_and(|request| rejected.contains(&request.command_id))
                 {
                     let screen = self.screen.take()?;
-                    self.waiting.clear();
                     return Some(Said::Older(Box::new(screen.row), state));
                 }
-                // An install kept in the background will not start.
-                let waiting = std::mem::take(&mut self.waiting);
                 (!waiting.is_empty()).then(|| {
                     Said::Notice(format!("{} did not install. {state}", waiting.join(", ")))
                 })
@@ -480,42 +524,69 @@ impl Installs {
                 self.away = state;
                 None
             }
-            ModelJobsUpdate::InstallFailed { model, reason } => {
+            ModelJobsUpdate::InstallFailed { command_id, reason } => {
                 if let Some(screen) = &mut self.screen
-                    && screen.request.is_some()
-                    && screen.row.id == model
+                    && screen
+                        .request
+                        .as_ref()
+                        .is_some_and(|r| r.command_id == command_id)
                 {
                     screen.request = None;
-                    screen.view = View::Result(Cell::new(None));
+                    screen.view = View::Result(Cell::default());
                     screen.selected = 0;
                     screen.note = Some(reason);
                     screen.note_clears = false;
                     return None;
                 }
-                // No screen asks for it any more: an install kept in the
-                // background, or one whose screen closed meanwhile.
-                self.waiting.retain(|waiting| *waiting != model);
+                // A forgotten request no longer owns a screen or a notice.
+                let index = self
+                    .waiting
+                    .iter()
+                    .position(|request| request.command_id == command_id)?;
+                self.waiting.remove(index);
                 Some(Said::Notice(reason))
             }
-            ModelJobsUpdate::CancelFailed { reason, away } => match &mut self.screen {
-                Some(screen) => {
+            ModelJobsUpdate::CancelFailed { job, reason, away } => {
+                self.pending_stops.remove(&job);
+                if let Some(screen) = &mut self.screen
+                    && screen.stopping
+                    && screen.job.as_ref().is_some_and(|known| known.id == job)
+                {
                     screen.stopping = false;
                     screen.note = Some(reason);
                     screen.note_clears = away;
                     None
+                } else {
+                    Some(Said::Status(reason))
                 }
-                None => Some(Said::Status(reason)),
-            },
-            ModelJobsUpdate::ResumeFailed { reason, away } => match &mut self.screen {
-                Some(screen) if screen.resuming => {
+            }
+            ModelJobsUpdate::ResumeFailed { job, reason, away } => {
+                self.pending_resumes.remove(&job);
+                if let Some(screen) = &mut self.screen
+                    && screen.resuming
+                    && screen.job.as_ref().is_some_and(|known| known.id == job)
+                {
                     screen.resuming = false;
                     screen.note = Some(reason);
                     screen.note_clears = away;
                     None
+                } else {
+                    Some(Said::Status(reason))
                 }
-                _ => Some(Said::Status(reason)),
-            },
+            }
         }
+    }
+
+    /// Job membership follows the service's job ID. Receipt ownership
+    /// above is independent of which model happens to be visible.
+    fn record_job(&mut self, job: ModelJob) -> Option<Said> {
+        self.support = Support::Yes;
+        self.answered();
+        match self.jobs.iter_mut().find(|known| known.id == job.id) {
+            Some(known) => *known = job,
+            None => self.jobs.insert(0, job),
+        }
+        self.follow()
     }
 
     /// The service answered: a note that said it was away goes.
@@ -529,10 +600,15 @@ impl Installs {
 
     /// Follow the screen's job in the jobs just read, and show its result
     /// once it ends. A stop the user asked for closes the screen instead,
-    /// with what is kept. A result that replaces the stop question starts
-    /// on Done, so an Enter meant for the question does nothing it did
-    /// not ask.
+    /// with what is kept. If a result replaces the Stop question or a
+    /// selected progress action, Enter must not start an unrelated action.
     fn follow(&mut self) -> Option<Said> {
+        // An inventory refresh can precede a queued control. Only a
+        // finished job settles both controls without their own replies.
+        for job in self.jobs.iter().filter(|job| job.phase.is_finished()) {
+            self.pending_stops.remove(&job.id);
+            self.pending_resumes.remove(&job.id);
+        }
         let screen = self.screen.as_mut()?;
         if let Some(job) = &screen.job
             && let Some(newer) = self.jobs.iter().find(|known| known.id == job.id)
@@ -540,9 +616,17 @@ impl Installs {
             screen.job = Some(newer.clone());
         }
         let job = screen.job.as_ref()?;
-        if job.phase != ModelJobPhase::Paused {
+        if job.phase.is_finished() {
             screen.resuming = false;
+        }
+        if job.phase != ModelJobPhase::Paused {
             screen.still_paused = false;
+        }
+        let choosing = screen.view == View::Stop || screen.selected != 0 || screen.stopping;
+        // If Resume disappeared while selected, stay on Done even if
+        // another client pauses the job again before the next key.
+        if screen.view == View::Progress && screen.selected >= screen.progress_choices().len() {
+            screen.selected = 0;
         }
         if running(job.phase) || !matches!(screen.view, View::Progress | View::Stop) {
             return None;
@@ -552,8 +636,11 @@ impl Installs {
             self.screen = None;
             return Some(Said::Status(said));
         }
-        let asked = screen.view == View::Stop;
-        screen.view = View::Result(Cell::new(asked.then_some(Choice::Done)));
+        screen.view = View::Result(Cell::new(if choosing {
+            ResultFocus::Done
+        } else {
+            ResultFocus::First
+        }));
         screen.stopping = false;
         screen.note = None;
         screen.note_clears = false;
@@ -589,13 +676,22 @@ impl Screen {
             .is_some_and(|job| job.phase == ModelJobPhase::Paused)
     }
 
+    // Done and Stop keep their positions when another client changes the
+    // job. A change to the job always requires moving away from Done.
+    fn progress_choices(&self) -> &'static [Choice] {
+        if self.stopping {
+            &[Choice::Done]
+        } else if self.paused() {
+            &[Choice::Done, Choice::Stop, Choice::Resume]
+        } else {
+            &[Choice::Done, Choice::Stop]
+        }
+    }
+
     fn choices(&self, installed: Installed) -> Vec<Choice> {
         match self.view {
             View::Confirm => vec![Choice::Install, Choice::Back],
-            View::Progress if self.paused() && !self.stopping => {
-                vec![Choice::Resume, Choice::Done]
-            }
-            View::Progress => Vec::new(),
+            View::Progress => self.progress_choices().to_vec(),
             View::Stop => vec![Choice::Yes, Choice::No, Choice::Background],
             View::Result(_) if installed.terminal == TerminalAction::Superseded => {
                 vec![Choice::Done]
@@ -657,6 +753,7 @@ impl Screen {
             Choice::Yes => "Yes",
             Choice::No => "No",
             Choice::Background => "Keep in background",
+            Choice::Stop => "Stop",
             Choice::SwitchChat => "Switch this chat",
             Choice::SetDefault => "Set as default",
             Choice::CopySetup => "Copy setup command",
@@ -679,7 +776,7 @@ impl Screen {
 
     /// Send the install, or send it again after a failure or a stop, with
     /// a new command ID.
-    fn install(&mut self, outbox: &mut Vec<Action>) {
+    fn install(&mut self, outbox: &mut VecDeque<Action>) {
         let request = ModelInstallRequest {
             command_id: CommandId::new(),
             model: self.row.id.clone(),
@@ -692,7 +789,7 @@ impl Screen {
         } else {
             None
         };
-        outbox.push(Action::ModelJobs(ModelJobs::Install(
+        outbox.push_back(Action::ModelJobs(ModelJobs::Install(
             request.clone(),
             retry,
         )));
@@ -715,20 +812,21 @@ impl Screen {
             return self.selected.min(last);
         };
         let index = match selected.get() {
-            None => 0,
-            Some(choice) => choices
+            ResultFocus::First => 0,
+            ResultFocus::Done => last,
+            ResultFocus::Shown(choice) => choices
                 .iter()
                 .position(|item| *item == choice)
                 .unwrap_or(last),
         };
-        selected.set(Some(choices[index]));
+        selected.set(ResultFocus::Shown(choices[index]));
         index
     }
 
     fn key(
         &mut self,
         key: KeyEvent,
-        outbox: &mut Vec<Action>,
+        outbox: &mut VecDeque<Action>,
         keys: &Keymap,
         installed: Installed,
     ) -> Effect {
@@ -740,21 +838,26 @@ impl Screen {
                 // Ctrl+C keeps the job, so a second one quits Quip and
                 // leaves it to the service.
                 View::Progress | View::Stop if interrupt => Effect::Hide,
-                View::Progress => {
-                    self.view = View::Stop;
-                    self.selected = 0;
-                    Effect::Stay
-                }
-                View::Stop => {
-                    self.view = View::Progress;
-                    Effect::Stay
-                }
+                View::Progress => Effect::Close,
+                View::Stop => self.choose(Choice::No, outbox),
+            };
+        }
+        if action.is_none() {
+            return Effect::Stay;
+        }
+        if action == Some(TuiSelectConfirm) && key.kind != crossterm::event::KeyEventKind::Press {
+            return Effect::Stay;
+        }
+        if let View::Result(selected) = &self.view
+            && !matches!(selected.get(), ResultFocus::Shown(_))
+        {
+            return if action == Some(TuiSelectConfirm) {
+                Effect::Close
+            } else {
+                Effect::Stay
             };
         }
         let choices = self.choices(installed);
-        if choices.is_empty() {
-            return Effect::Stay;
-        }
         let selected = self.selected_index(&choices);
         match action {
             Some(TuiSelectUp) => self.selected = (selected + choices.len() - 1) % choices.len(),
@@ -765,40 +868,58 @@ impl Screen {
             _ => return Effect::Stay,
         }
         if let View::Result(choice) = &self.view {
-            choice.set(Some(choices[self.selected]));
+            choice.set(ResultFocus::Shown(choices[self.selected]));
         }
         Effect::Stay
     }
 
-    fn choose(&mut self, choice: Choice, outbox: &mut Vec<Action>) -> Effect {
+    fn choose(&mut self, choice: Choice, outbox: &mut VecDeque<Action>) -> Effect {
         let row = &self.row;
         match choice {
             Choice::Install | Choice::TryAgain => self.install(outbox),
             Choice::Back | Choice::Done => return Effect::Close,
+            Choice::Stop => {
+                self.view = View::Stop;
+                // A second Enter answers No. Yes requires moving again.
+                self.selected = 1;
+            }
             Choice::Yes => {
                 if let Some(job) = &self.job {
-                    outbox.push(Action::ModelJobs(ModelJobs::Cancel(job.id)));
+                    outbox.push_back(Action::ModelJobs(ModelJobs::Cancel(job.id)));
                     self.stopping = true;
+                    self.selected = 0;
                     self.note = None;
                     self.view = View::Progress;
                 } else {
                     // The service has not answered it: it is not sent
                     // again, and a job it started all the same is stopped.
                     if let Some(request) = self.request.take() {
-                        outbox.push(Action::ModelJobs(ModelJobs::Forget(request.command_id)));
+                        // A request still here never reached the worker.
+                        // Withdraw it locally instead of starting it to cancel it.
+                        let id = request.command_id;
+                        if let Some(index) = outbox.iter().position(|action| {
+                            matches!(action, Action::ModelJobs(ModelJobs::Install(r, _)) if r.command_id == id)
+                        }) {
+                            let _ = outbox.remove(index);
+                        } else {
+                            outbox.push_back(Action::ModelJobs(ModelJobs::Forget(id)));
+                        }
                     }
                     return Effect::Closed(format!(
-                        "Stopped asking the Quip service to install {}.",
+                        "Requested a stop for the {} install. Check /model for progress.",
                         safe_text(&row.id)
                     ));
                 }
             }
-            Choice::No => self.view = View::Progress,
+            Choice::No => {
+                self.view = View::Progress;
+                self.selected = 0;
+            }
             Choice::Resume => {
                 if let Some(job) = &self.job
                     && !self.resuming
                 {
-                    outbox.push(Action::ModelJobs(ModelJobs::Resume(job.id)));
+                    outbox.push_back(Action::ModelJobs(ModelJobs::Resume(job.id)));
                     self.resuming = true;
                     self.still_paused = false;
                     self.note = None;
@@ -943,37 +1064,29 @@ impl Screen {
         if rows.len() + optional.len() + choice_rows + hint_rows <= height {
             rows.extend(optional);
         }
-        if !choices.is_empty() {
-            rows.push(Line::raw(""));
-            let options: Vec<String> = choices
-                .iter()
-                .map(|choice| self.label(*choice).to_owned())
-                .collect();
-            let selected = self.selected_index(&choices);
-            let available = height.saturating_sub(rows.len() + hint_rows).max(1);
-            push_choices(
-                &mut rows, &options, selected, width, available, accent, muted,
-            );
-        }
         rows.push(Line::raw(""));
-        let cancel = keys.compact_cancel("esc");
+        let options: Vec<String> = choices
+            .iter()
+            .map(|choice| self.label(*choice).to_owned())
+            .collect();
+        let selected = self.selected_index(&choices);
+        let available = height.saturating_sub(rows.len() + hint_rows).max(1);
+        push_choices(
+            &mut rows, &options, selected, width, available, accent, muted,
+        );
+        rows.push(Line::raw(""));
         let label = match self.view {
-            View::Progress => "stop",
             View::Stop => "back",
-            View::Confirm | View::Result(_) => "close",
+            View::Confirm | View::Progress | View::Result(_) => "close",
         };
-        rows.push(if choices.is_empty() {
-            hint(&[(cancel, label)], muted)
-        } else {
-            hint(
-                &[
-                    (&keys.navigation(), "navigate"),
-                    (keys.text(TuiSelectConfirm), "select"),
-                    (cancel, label),
-                ],
-                muted,
-            )
-        });
+        rows.push(hint(
+            &[
+                (&keys.navigation(), "navigate"),
+                (keys.text(TuiSelectConfirm), "select"),
+                (keys.compact_cancel("esc"), label),
+            ],
+            muted,
+        ));
         if rows.len() < height {
             rows.push(Line::raw(""));
         }
@@ -1305,7 +1418,11 @@ impl App {
     fn enter_catalog_row(&mut self, row: CatalogRow, failed: bool) {
         if self.remote_model_host() {
             self.catalog_notice(row, None);
-        } else if row.job.is_some() || row.installable() {
+        } else if row.job.is_some() || row.installable()
+            // A refusal can arrive while a different request is still
+            // in the outbox. Keep that request available to reopen or stop.
+            || self.models.installs.waiting.iter().any(|r| r.model == row.id)
+        {
             self.models.installs.open(row, failed);
             self.status.clear();
         } else if !self.models.installs.supported() && row.install_state() {
@@ -1359,6 +1476,11 @@ impl App {
         let Some(id) = self.models.installs.pending_open.take() else {
             return;
         };
+        // Like a delayed sign-in selector, a stale install confirmation
+        // must never compete with a newer dialog for the next Enter.
+        if !self.can_open_delayed_dialog() {
+            return;
+        }
         self.status.clear();
         let view = self.models.installs.panel_view(self.remote_model_host());
         let row = match self.models.catalog.latest.clone() {
@@ -1502,7 +1624,21 @@ impl App {
             transfer.key(key, &self.keymap);
             return;
         }
-        match screen.key(key, &mut installs.outbox, &self.keymap, installed) {
+        let effect = screen.key(key, &mut installs.outbox, &self.keymap, installed);
+        if let Some(job) = &screen.job {
+            if screen.stopping {
+                installs.pending_stops.insert(job.id);
+            }
+            if screen.resuming {
+                installs.pending_resumes.insert(job.id);
+            }
+        }
+        if matches!(effect, Effect::Close | Effect::Hide)
+            && let Some(request) = &screen.request
+        {
+            installs.waiting.push(request.clone());
+        }
+        match effect {
             Effect::Stay => {}
             Effect::DownloadHere => {
                 if let Some(paths) = &self.paths
@@ -1538,8 +1674,7 @@ impl App {
             Effect::Hide => {
                 // `/model` closes too, so the footer shows the progress.
                 // The status names the ID, short enough for 80 columns.
-                let id = screen.row.id.clone();
-                let model = safe_text(&id);
+                let model = safe_text(&screen.row.id);
                 let started = screen.job.is_some();
                 let request = screen.request.is_some();
                 let paused = screen.paused();
@@ -1550,8 +1685,6 @@ impl App {
                 } else if started {
                     format!("{model} keeps installing in the Quip service; the footer shows it.")
                 } else if request {
-                    installs.waiting.retain(|waiting| *waiting != id);
-                    installs.waiting.push(id);
                     format!("{model} installs once the Quip service answers; the footer shows it.")
                 } else {
                     String::new()
@@ -1582,7 +1715,7 @@ impl App {
                 // `/model` closes too, so the notice shows, as Enter's copy
                 // on a row leaves it.
                 installs.screen = None;
-                installs.outbox.push(Action::CopyText(command));
+                installs.copy_command = Some(command);
                 self.models.modal = None;
                 self.status.clear();
                 self.notice(safe_text(&notice));
@@ -1723,33 +1856,57 @@ impl App {
         }
     }
 
-    /// Ask for the jobs once a chat is open, tell the worker whether a
-    /// progress screen shows, and send what keys and updates queued. A
-    /// command to copy goes as an explicit copy of a selection does: one at
-    /// a time, with the same flashes.
-    pub(in crate::app) fn send_install_requests(&mut self, actions: &mpsc::Sender<Action>) {
-        let installs = &mut self.models.installs;
-        if !installs.asked && self.session.is_some() && self.paths.is_some() {
-            installs.asked = true;
-            installs.outbox.push(Action::ModelJobs(ModelJobs::Check));
+    /// The worker can free a slot without sending us an update. Keep the
+    /// normal work tick while anything is waiting, even after Esc.
+    pub(in crate::app) fn install_requests_pending(&self) -> bool {
+        let installs = &self.models.installs;
+        installs.copy_command.is_some()
+            || !installs.outbox.is_empty()
+            || installs.fast != installs.watching()
+    }
+
+    /// Keep each command intact until the worker can take it. A change of
+    /// polling speed follows the commands and can disappear if the progress
+    /// screen closes first. Return whether a failure needs a frame.
+    pub(in crate::app) fn send_install_requests(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if !self.models.installs.asked && self.session.is_some() {
+            self.check_model_jobs();
         }
-        let watching = installs.watching();
-        if watching != installs.fast {
-            installs.fast = watching;
-            installs
-                .outbox
-                .push(Action::ModelJobs(ModelJobs::Watch(watching)));
+        if let Some(text) = self.models.installs.copy_command.take() {
+            self.copy_text(text, Some(CopySource::Command), actions);
         }
-        for action in std::mem::take(&mut installs.outbox) {
-            match action {
-                Action::CopyText(text) => {
-                    self.copy_text(text, Some(CopySource::Command), actions);
+        while self.install_requests_pending() {
+            let slot = match actions.try_reserve() {
+                Ok(slot) => slot,
+                Err(mpsc::error::TrySendError::Full(_)) => return false,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    let installs = &mut self.models.installs;
+                    installs.outbox.clear();
+                    installs.waiting.clear();
+                    installs.pending_stops.clear();
+                    installs.pending_resumes.clear();
+                    if installs.watching() {
+                        installs.screen = None;
+                    }
+                    installs.fast = false;
+                    self.refresh_panel_installs();
+                    let message =
+                        "Quip could not send model requests. Reopen Quip and check /model.";
+                    self.status = message.into();
+                    self.install_notice(message);
+                    return true;
                 }
-                action => {
-                    let _ = actions.try_send(action);
+            };
+            match self.models.installs.outbox.pop_front() {
+                Some(action) => slot.send(action),
+                None => {
+                    let installs = &mut self.models.installs;
+                    installs.fast = installs.watching();
+                    slot.send(Action::ModelJobs(ModelJobs::Watch(installs.fast)));
                 }
             }
         }
+        false
     }
 
     /// Read the jobs again, as when `/model` opens.
@@ -1758,8 +1915,7 @@ impl App {
             self.models.installs.asked = true;
             self.models
                 .installs
-                .outbox
-                .push(Action::ModelJobs(ModelJobs::Check));
+                .queue(Action::ModelJobs(ModelJobs::Check));
         }
     }
 

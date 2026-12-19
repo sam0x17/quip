@@ -822,6 +822,7 @@ impl App {
         }
         if self.models.state().is_some()
             && let Some(argument) = self.login.requested.take()
+            && self.can_open_delayed_dialog()
         {
             self.show_login(&argument, actions);
         }

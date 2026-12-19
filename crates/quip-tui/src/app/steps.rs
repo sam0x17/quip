@@ -62,7 +62,7 @@ impl App {
         dirty |= self.poll_model_catalog();
         dirty |= self.poll_terminal_download();
         // `/model install ID` may have opened a screen on the catalog read.
-        self.send_install_requests(actions);
+        dirty |= self.send_install_requests(actions);
         // A reload finishes when the daemon's and the background read's
         // halves have both arrived.
         frames.receive(Cause::Update, dirty);

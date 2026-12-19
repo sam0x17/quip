@@ -397,7 +397,7 @@ impl App {
         let Some(id) = self.agent_panel.focus else {
             return false;
         };
-        if !self.focus_allowed() || self.dialog_open() || self.keymap.matches(AppClear, &key) {
+        if !self.focus_allowed() || self.menu_shown() || self.keymap.matches(AppClear, &key) {
             self.agent_panel.focus = None;
             return false;
         }

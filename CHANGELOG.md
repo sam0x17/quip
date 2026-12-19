@@ -193,12 +193,12 @@ journal format or the library APIs.
   already here, the free disk space after the install (or how much more it
   needs), and on Linux the one quantization offered. **Install** starts a
   job and shows **Downloading model** with the job's message, a 40-cell bar,
-  `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s` and `esc stop`, then
-  **Verifying model**. Esc asks **Stop download?**: Yes stops the job and
-  keeps its files, No goes back, and Keep in background closes the screen
-  while the job runs on; Ctrl+C keeps it in the background at once, so a
-  second Ctrl+C quits and leaves the job running. The job belongs to the
-  service, so quitting the terminal leaves it running; the footer shows
+  `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s`, then **Verifying model**.
+  Esc or **Done** closes the progress screen. A running install continues
+  and a paused install stays paused. **Stop** asks for confirmation, with
+  **No** selected. **Yes** ends the job and keeps the files. **Keep in
+  background** or Ctrl+C closes both the screen and the picker. The service
+  keeps the job running even if you quit the terminal. The footer shows
   `models: qwen4-standard 23% · 9m`, and `/model` shows the job on its row,
   where Enter opens its progress. Choose **Switch this chat** once the
   engine serves the model, or **Set as default** to open its settings.

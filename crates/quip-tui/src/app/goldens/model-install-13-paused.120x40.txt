@@ -18,8 +18,6 @@
 
 
 
-
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Install paused
@@ -29,11 +27,13 @@
  12.3 GB of 62.1 GB
  Resume puts the install back in the queue, to continue from the files already downloaded; Done leaves it paused.
 
- ▸ Resume
+ ▸ Done
 
-   Done
+   Stop
 
- ↑↓ navigate  enter select  esc stop
+   Resume
+
+ ↑↓ navigate  enter select  esc close
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)

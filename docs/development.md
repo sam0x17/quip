@@ -9839,39 +9839,44 @@ same receipts and catalog as `quip model available`, so the TUI never reads
 the catalog itself. Install sends `ModelCommand::Install` with a new command
 ID and shows **Downloading model**: the job's message, a 40-cell bar with the
 percentage, a line such as `12.3 GB of 62.1 GB · 85.2 MB/s · ETA 9m 50s`,
-and the hint `esc stop`; **Verifying model** follows, and **Installing
-model** while the job waits in the queue, checks its files or waits for the
-service. The worker checks a running job several times a second on screen
-and once a second in the background. It sends the last revision so the
+and the actions **Done** and **Stop**. **Verifying model** follows. The
+title **Installing model** covers queued jobs, file checks and waiting for
+the service. The worker checks a running job several times a second on
+screen and once a second in the background. It sends the last revision so the
 service can give a short answer if nothing changed. With no active job
 or open progress screen, it checks every 30 seconds for new jobs.
 
-Esc asks **Stop download?** (**Stop verifying?** or
-**Stop install?** for a job doing that), whose text starts with what Yes
-stops: **Yes** sends `ModelCommand::Cancel` on a connection of its own, since
-the service may take ten seconds to stop, and keeps the files downloaded so
-far; **No** and Esc go back; **Keep in background** closes the screen and the
-panel while the service keeps installing. Ctrl+C on the progress screen or the
-question keeps the job in the background at once, so a second Ctrl+C quits
-Quip as from the editor and leaves the job to the service. While a job runs,
-the footer's path line ends with `models: qwen4-standard 23% · 9m` (or
+Esc or **Done** closes just the progress screen. From the model picker
+this returns to the list. From `/model install ID` it returns to the chat.
+The job keeps its current state. Reopening the same model before the service
+answers follows the original request.
+
+To stop the job, choose **Stop**. The question is **Stop download?**,
+**Stop verifying?** or **Stop install?**, depending on the current step.
+**No** is selected initially. Enter or Esc returns to progress. Move to
+**Yes** and confirm to send `ModelCommand::Cancel` on a separate connection.
+Stopping can take up to ten seconds and keeps the files downloaded so far.
+**Keep in background** closes both the screen and the picker. Ctrl+C on
+the progress screen or the question also keeps the job in the background.
+A second Ctrl+C quits Quip as from the editor and leaves the job to the
+service.
+
+Outside a dock modal, the footer shows `models: qwen4-standard 23% · 9m`,
 `verifying 50%`, `checking`, `queued`, or `paused 19%` when only a paused
-job is left), except under a dock modal, and `/model` shows the job on its
-row, as `downloading 23%`, where Enter opens its progress again; this works
-from any terminal, since the job belongs to the service, and quitting the TUI
-leaves it running. A job paused with `quip model pause` keeps its screen,
-titled **Install paused**, with its message, bar and bytes, **Resume**, which
-sends `ModelCommand::Resume` and follows the job again once the service
-queues it, and **Done**, which leaves it paused; Esc asks **Stop install?**,
-whose **Yes** ends the paused job and keeps its files, and Keep in background
-or Ctrl+C says `qwen4-standard stays paused; the footer shows it.` A service
+job is left. In `/model`, the model's row shows its progress. Open the row
+from any local terminal to see the details.
+
+A job paused with `quip model pause` keeps its **Install paused** screen
+with its message, bar and bytes. **Resume** sends
+`ModelCommand::Resume` and follows the job again once the service queues it.
+Esc or **Done** leaves it paused. Choose **Stop** and then **Yes** to end
+the paused job and keep its files. **Keep in background** or Ctrl+C says
+`qwen4-standard stays paused; the footer shows it.` A service
 that cannot resume says so on the screen ("This Quip service is older than
 pausing model installs; …"), and one that answers with the job still paused,
 as when another terminal paused it again at once, says `The install is still
-paused; Resume tries again.` The TUI offers no pause of its own: Esc's
-**Keep in background** already hides a running download, and the service
-keeps going. A paused screen checks once a second for another client
-to resume or cancel the job. When the job ends the screen shows its
+paused; Resume tries again.` A paused screen checks once a second for another
+client to resume or cancel the job. When the job ends the screen shows its
 result. **Switch this chat** appears once the service
 lists the model as selectable. **Set as default** opens the Model row of
 `/settings` with the model selected. Save there to make it the default.
