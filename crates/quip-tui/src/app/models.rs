@@ -1,8 +1,8 @@
 //! Chat-local model controls based on the upstream 1.8.0 selectors and shortcuts.
 //! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
-//! `/model` opens one panel for the model, its reasoning effort, and the
-//! chat's context ceiling. `/effort` opens the same panel on the effort row.
+//! `/model` selects a model, then lets the user choose its reasoning effort
+//! and optional context ceiling. `/effort` goes straight to the second step.
 //! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
 //! level, as Enter does, and opens the default thinking level for new chats
 //! in `/settings` on that level. Enter on a curated model that is not
@@ -55,13 +55,14 @@ use crate::palette::role;
 use tests::role;
 
 pub(super) mod allocation;
+mod effort;
 pub(super) mod install;
 mod inventory;
 mod removal;
 
 const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
-const PANEL_CHROME_ROWS: u16 = 19;
+const PANEL_CHROME_ROWS: u16 = 15;
 
 #[derive(Default)]
 pub(super) struct Controls {
@@ -192,17 +193,18 @@ struct PanelOptions {
     allocation: bool,
 }
 
-/// Drafts for the unified panel. Nothing is saved until Enter, and a row the
+/// Drafts for both steps. Only the second Enter applies them. A row the
 /// user has not changed keeps following the chat's saved value.
 struct Panel {
     scoped: bool,
     focus: Focus,
+    /// Escape returns to model selection unless opened with /effort.
+    direct_effort: bool,
     /// The model the user moved to in the list when it differs from the
     /// chat's model. `None` follows the chat's model, including a switch
     /// saved by another client while the panel is open.
     model: Option<String>,
-    /// The effort or level the user moved to, which applies to every model
-    /// clamped to what it offers.
+    /// The chosen level, clamped to the model's current offerings.
     effort: String,
     effort_changed: bool,
     /// The ceiling the user moved to and the model it is for. Each model has
@@ -663,7 +665,7 @@ impl App {
         let Some(state) = &self.models.state else {
             return;
         };
-        let panel = Panel::new(state, focus);
+        let panel = Panel::new(state, focus, query);
         self.open_model_modal(Mode::Panel(panel), query);
         let checking = if self.models.modal.is_some()
             && self.read_model_catalog()
@@ -678,7 +680,9 @@ impl App {
             modal.catalog = self.models.catalog.latest.clone().flatten();
             modal.checking = checking;
             modal.select_current(state);
-            modal.choose_highlighted(state);
+            if focus == Focus::List {
+                modal.choose_highlighted(state);
+            }
         }
         // Residency and the set the daemon can serve may have changed
         // since attachment, including an install in another terminal.
@@ -1004,24 +1008,13 @@ impl App {
         });
         // The first state since the chat was attached, as at startup.
         let attached = self.models.state.is_none();
-        // The curated model the list highlights has no ID among the chat's
-        // models, so the refresh keeps it by its own.
-        let catalog_row = self
-            .models
-            .modal
-            .as_ref()
-            .zip(self.models.state.as_ref())
-            .and_then(|(modal, state)| modal.highlighted_catalog(state))
-            .map(|row| row.id);
-        if let Some(state) = state {
-            self.models.state = Some(state);
-        }
+        let previous = state.and_then(|state| self.models.state.replace(state));
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state) {
             modal.update(
+                previous.as_deref().unwrap_or(state),
                 state,
                 change.as_ref(),
                 (was_saving, error.is_some()),
-                catalog_row.as_deref(),
             );
         }
         // Only an acknowledgment settles the pending wording; a refresh from
@@ -1183,6 +1176,7 @@ impl App {
             && (self.models.unsent.is_some()
                 || (!self.models.saving
                     && self.models.modal.is_none()
+                    && self.input.queue_picker.is_none()
                     && self
                         .models
                         .requested
@@ -1213,7 +1207,10 @@ impl App {
             self.status = "Chat unavailable. Queued model commands skipped.".into();
             return true;
         }
-        if self.models.modal.is_some() || actions.capacity() == 0 {
+        if self.models.modal.is_some()
+            || self.input.queue_picker.is_some()
+            || actions.capacity() == 0
+        {
             return false;
         }
         if self.models.state.is_none() {
@@ -1335,8 +1332,13 @@ impl App {
         ))
     }
 
+    pub(super) fn choosing_effort(&self) -> bool {
+        matches!(self.models.modal.as_ref().map(|modal| &modal.mode),
+            Some(Mode::Panel(panel)) if panel.focus != Focus::List)
+    }
+
     pub(super) fn paste_model_search(&mut self, text: &str) {
-        if self.allocation_open() {
+        if self.allocation_open() || self.choosing_effort() {
             return;
         }
         if let (Some(modal), Some(state)) = (&mut self.models.modal, &self.models.state)
@@ -1345,9 +1347,6 @@ impl App {
         {
             modal.search_changed(state);
             modal.choose_highlighted(state);
-            if let Mode::Panel(panel) = &mut modal.mode {
-                panel.focus = Focus::List;
-            }
         }
     }
 
@@ -1357,10 +1356,15 @@ impl App {
 }
 
 impl Panel {
-    fn new(state: &ChatModelState, focus: Focus) -> Self {
+    fn new(state: &ChatModelState, focus: Focus, query: &str) -> Self {
+        // An unfiltered panel must open on the chat's model, even when
+        // the user has excluded it from their saved cycle.
+        let scope = &state.preferences.scoped_models;
         Self {
-            scoped: !state.preferences.scoped_models.is_empty(),
+            scoped: !scope.is_empty()
+                && (!query.is_empty() || scope.contains(&state.display.model)),
             focus,
+            direct_effort: focus == Focus::Effort,
             model: None,
             effort: state.display.thinking.clone(),
             effort_changed: false,
@@ -1368,8 +1372,15 @@ impl Panel {
         }
     }
 
+    fn back_to_models(&mut self) {
+        self.focus = Focus::List;
+        self.effort_changed = false;
+        self.context = None;
+    }
+
     /// Follow values saved elsewhere unless the user already edited them.
-    fn refresh(&mut self, state: &ChatModelState) {
+    fn refresh(&mut self, previous: &ChatModelState, state: &ChatModelState, saving: bool) {
+        let previous_target = self.target(previous);
         if state.preferences.scoped_models.is_empty() {
             self.scoped = false;
         }
@@ -1389,8 +1400,34 @@ impl Panel {
                 self.model = None;
             }
         }
-        if self.context.as_ref().is_some_and(|(id, _)| !available(id)) {
+        // If the target changes while choosing a level, require a new
+        // selection. Never let another terminal redirect an edit silently.
+        // Only /effort follows the active model into a visible save retry.
+        let changed =
+            previous_target.map(|model| &model.id) != self.target(state).map(|model| &model.id);
+        if changed && self.focus != Focus::List {
             self.context = None;
+            if !self.direct_effort {
+                self.back_to_models();
+                return;
+            }
+            // A passive refresh can race ahead of the conflict receipt.
+            self.effort_changed &= saving;
+        }
+        if self.focus == Focus::Context && context_view(state, self.target(state)).is_none() {
+            self.focus = Focus::Effort;
+            self.context = None;
+        }
+        // A local level must not turn into a provider effort on retry.
+        if self.effort_changed {
+            self.effort_changed =
+                previous_target
+                    .zip(self.target(state))
+                    .is_some_and(|(old, new)| {
+                        old.provider == new.provider
+                            && old.external.as_ref().map(|m| m.provider_id)
+                                == new.external.as_ref().map(|m| m.provider_id)
+                    });
         }
     }
 
@@ -1417,19 +1454,18 @@ impl Panel {
             return;
         };
         let options = effort_ids(model);
-        let Some(current) = self.effort_for(state, model) else {
+        let Some(index) = self
+            .effort_for(state, model)
+            .and_then(|current| options.iter().position(|option| *option == current))
+        else {
             return;
         };
-        let index = options
-            .iter()
-            .position(|option| *option == current)
-            .unwrap_or(0);
         let next = if forward {
             (index + 1).min(options.len() - 1)
         } else {
             index.saturating_sub(1)
         };
-        if options[next] != current {
+        if next != index {
             self.effort.clone_from(&options[next]);
             self.effort_changed = true;
         }
@@ -1698,25 +1734,39 @@ impl Modal {
         }
     }
 
-    /// Follow a refresh of the chat's models. `catalog_row` is the curated
-    /// model the list highlighted before it, which the selection keeps.
+    /// Follow a refresh of the chat's models, keeping the selected catalog
+    /// row by ID even when the daemon has just started serving it.
     fn update(
         &mut self,
+        previous: &ChatModelState,
         state: &ChatModelState,
         change: Option<&ChatModelChange>,
         (saving, failed): (bool, bool),
-        catalog_row: Option<&str>,
     ) {
+        let catalog_row = self.highlighted_catalog(previous).map(|row| row.id);
         if (failed || (!saving && change.is_none()))
             && let Mode::Scope { enabled } = &mut self.mode
         {
             *enabled = scope_selection(state);
         }
         if let Mode::Panel(panel) = &mut self.mode {
-            panel.refresh(state);
+            panel.refresh(previous, state, saving);
+            // Reveal the active model when another terminal narrows its
+            // cycle. An empty search result has no target of its own and
+            // must stay scoped until the user changes the filter.
+            if panel.scoped
+                && panel.model.is_none()
+                && (self.search.is_empty() || panel.focus != Focus::List)
+                && !state
+                    .preferences
+                    .scoped_models
+                    .contains(&state.display.model)
+            {
+                panel.scoped = false;
+            }
         }
         let items = self.items(state);
-        self.restore_selection(state, &items, catalog_row);
+        self.restore_selection(state, &items, catalog_row.as_deref());
     }
 
     /// Keep the panel's model or curated row by ID across a refresh. When
@@ -1975,6 +2025,15 @@ impl Modal {
     ) -> Effect {
         let selection = keymap.first_match(order::SELECT, &key);
         if selection == Some(TuiSelectCancel) {
+            if !saving
+                && let Mode::Panel(panel) = &mut self.mode
+                && panel.focus != Focus::List
+                && !panel.direct_effort
+            {
+                panel.back_to_models();
+                self.choose_highlighted(state);
+                return Effect::Stay;
+            }
             if matches!(self.mode, Mode::Scope { .. })
                 && keymap.matches(crate::keymap::Action::AppClear, &key)
                 && !self.search.is_empty()
@@ -2071,93 +2130,39 @@ impl Modal {
         probing: bool,
         keymap: &Keymap,
     ) -> Effect {
-        let before = self.highlighted_id(state);
-        let selected = self.selected;
-        let search = self.search.text().to_owned();
-        let effect = self.panel_action(key, state, probing, keymap);
-        if self.search.text() == search
-            && (self.selected != selected
-                || matches!(&self.mode, Mode::Panel(panel) if panel.focus != Focus::List))
-        {
-            self.navigated = true;
-        }
-        // Editing the search chooses its best match even when that row
-        // was only the fallback index of an earlier catalog refresh.
-        if self.search.text() != search || self.highlighted_id(state) != before {
-            self.choose_highlighted(state);
-        }
-        effect
-    }
-
-    fn panel_action(
-        &mut self,
-        key: KeyEvent,
-        state: &ChatModelState,
-        probing: bool,
-        keymap: &Keymap,
-    ) -> Effect {
-        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
         let action = keymap
             .first_match(order::SELECT, &key)
             .or_else(|| keymap.matches(AppModelsSave, &key).then_some(AppModelsSave));
-        let count = self.items(state).len();
-        let selected = self.selected.min(count.saturating_sub(1));
-        let target = self.panel_target(state).cloned();
-        // On a provider or older daemon Save still applies this chat's
-        // choices. Only a managed model can also open the default picker.
-        let save_default = if action == Some(AppModelsSave) {
-            self.default_target(state)
-        } else {
-            None
-        };
-        let has_context = context_view(state, target.as_ref()).is_some();
-        // A probe measures the local engine only.
-        let local_context = target.as_ref().is_none_or(|model| model.external.is_none());
-        let probe_target = self.probe_targets(target.as_ref());
-        // The effort and context rows do not apply to a curated model the
-        // daemon does not serve, so the list keeps focus on one.
-        let catalog = self.highlighted_catalog(state);
+        if matches!(&self.mode, Mode::Panel(panel) if panel.focus == Focus::List) {
+            return self.model_list_key(key, action, state, probing, keymap);
+        }
+        let plain = (key.modifiers - KeyModifiers::SHIFT).is_empty();
+        let target = self.panel_target(state);
+        let has_context = context_view(state, target).is_some();
+        let local_context = target.is_none_or(|model| model.external.is_none());
+        let probe_target = self.probe_targets(target);
         let Mode::Panel(panel) = &mut self.mode else {
             unreachable!("panel keys require the panel");
         };
-        // The panel is one vertical list: models, then effort, then context.
-        let rows = if has_context {
-            vec![Focus::Effort, Focus::Context]
-        } else {
-            vec![Focus::Effort]
-        };
-        let next_row = |focus: Focus, forward: bool| -> Option<Focus> {
-            let index = rows.iter().position(|row| *row == focus)?;
-            if forward {
-                rows.get(index + 1).copied()
-            } else {
-                index.checked_sub(1).map(|index| rows[index])
-            }
-        };
+        // Neither editing a level nor moving to Context navigates the
+        // model list hidden behind this step.
         match key.code {
-            KeyCode::Tab if plain => {
-                if panel.focus == Focus::List && !state.preferences.scoped_models.is_empty() {
-                    panel.scoped = !panel.scoped;
-                    self.select_current(state);
-                } else if catalog.is_none() {
-                    panel.focus = match panel.focus {
-                        Focus::List => rows[0],
-                        focus => next_row(focus, true).unwrap_or(Focus::List),
-                    };
-                }
-            }
-            KeyCode::BackTab if plain && catalog.is_none() => {
-                panel.focus = match panel.focus {
-                    Focus::List => *rows.last().expect("effort row"),
-                    focus => next_row(focus, false).unwrap_or(Focus::List),
+            KeyCode::Tab | KeyCode::BackTab if plain && action.is_none() && has_context => {
+                panel.focus = if panel.focus == Focus::Effort {
+                    Focus::Context
+                } else {
+                    Focus::Effort
                 };
             }
-            // Bare slider keys stay available even if a selector action
-            // uses the same key. Modified bindings still reach the keymap.
+            // Effort is a selector. A bound confirmation takes precedence
+            // over its optional arrow shortcuts, just as on the model list.
+            _ if panel.focus == Focus::Effort && action == Some(TuiSelectConfirm) => {
+                return self.apply_panel(state, probing, false);
+            }
             KeyCode::Left | KeyCode::Right
                 if key.modifiers.is_empty() && panel.focus == Focus::Effort =>
             {
-                panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
+                panel.step_effort(state, target, key.code == KeyCode::Right);
             }
             // While a probe measures, the ceiling it will set is unknown,
             // so the context row only shows that it is probing.
@@ -2169,126 +2174,190 @@ impl Modal {
             KeyCode::Left | KeyCode::Right
                 if key.modifiers.is_empty() && panel.focus == Focus::Context =>
             {
-                panel.step_context(state, target.as_ref(), key.code == KeyCode::Right);
+                panel.step_context(state, target, key.code == KeyCode::Right);
             }
             KeyCode::End
                 if key.modifiers.is_empty() && panel.focus == Focus::Context && local_context =>
             {
-                if let Some(model) = target.as_ref()
+                if let Some(model) = target
                     && context_view(state, Some(model)).is_some_and(|view| view.full_available())
                 {
                     panel.context = Some((model.id.clone(), Some(FULL_CONTEXT_TOKENS)));
                 }
             }
             KeyCode::Home if key.modifiers.is_empty() && panel.focus == Focus::Context => {
-                panel.automatic_context(state, target.as_ref());
+                panel.automatic_context(state, target);
             }
-            KeyCode::Home | KeyCode::End
-                if key.modifiers.is_empty() && panel.focus == Focus::Effort => {}
-            _ if action == Some(TuiSelectUp) => match panel.focus {
-                Focus::List if catalog.is_some() && selected == 0 => self.selected = count - 1,
-                Focus::List if selected == 0 || count == 0 => {
-                    panel.focus = *rows.last().expect("effort row");
-                }
-                Focus::List => self.selected = selected - 1,
-                focus => panel.focus = next_row(focus, false).unwrap_or(Focus::List),
-            },
-            _ if action == Some(TuiSelectDown) => match panel.focus {
-                Focus::List if catalog.is_some() && selected + 1 >= count => self.selected = 0,
-                Focus::List if count == 0 || selected + 1 >= count => panel.focus = rows[0],
-                Focus::List => self.selected = selected + 1,
-                focus => {
-                    panel.focus = next_row(focus, true).unwrap_or_else(|| {
-                        self.selected = 0;
-                        Focus::List
-                    });
-                }
-            },
-            _ if matches!(action, Some(TuiSelectPageUp | TuiSelectPageDown)) && count > 0 => {
-                panel.focus = Focus::List;
-                self.selected = page(selected, count, action == Some(TuiSelectPageUp));
+            KeyCode::End
+                if key.modifiers.is_empty() && panel.focus == Focus::Effort && has_context =>
+            {
+                panel.focus = Focus::Context;
             }
-            // `p` asks for the probe's plan, which starts nothing before
-            // Enter, and does nothing while a probe runs. With a search
-            // typed, it types.
+            _ if action == Some(TuiSelectUp) && panel.focus == Focus::Context => {
+                panel.focus = Focus::Effort
+            }
+            _ if matches!(action, Some(TuiSelectUp | TuiSelectDown))
+                && panel.focus == Focus::Effort =>
+            {
+                let forward = action == Some(TuiSelectDown);
+                if forward
+                    && has_context
+                    && target.is_none_or(|model| {
+                        panel.effort_for(state, model).as_ref() == effort_ids(model).last()
+                    })
+                {
+                    panel.focus = Focus::Context;
+                } else {
+                    panel.step_effort(state, target, forward);
+                }
+            }
+            // Probe only from the context slider. The search belongs to
+            // the previous step and cannot take keys here.
             KeyCode::Char('p')
-                if plain
-                    && action.is_none()
-                    && local_context
-                    && panel.focus == Focus::Context
-                    && self.search.is_empty() =>
+                if plain && action.is_none() && local_context && panel.focus == Focus::Context =>
             {
                 if !probing
                     && probe_target
                     && let Some(model) = target
                 {
-                    return Effect::Probe(model.id);
+                    return Effect::Probe(model.id.clone());
                 }
             }
-            _ if catalog.is_some()
-                && (action == Some(TuiSelectConfirm)
-                    || self.installs.remote && action == Some(AppModelsSave)) =>
-            {
-                return catalog.map_or(Effect::Stay, |row| Effect::Catalog(Box::new(row)));
+            _ if matches!(action, Some(TuiSelectConfirm | AppModelsSave)) => {
+                return self.apply_panel(state, probing, action == Some(AppModelsSave));
             }
-            _ if matches!(action, Some(TuiSelectConfirm | AppModelsSave)) && catalog.is_none() => {
-                // A probe sets the local ceiling, so a local ceiling chosen
-                // while it runs is dropped.
-                if probing
-                    && panel.context.as_ref().is_some_and(|(id, _)| {
-                        state
-                            .models
-                            .iter()
-                            .find(|model| model.id == *id)
-                            .is_none_or(|model| model.external.is_none())
-                    })
-                {
-                    panel.context = None;
-                }
-                let mut changes = panel.changes(state);
-                let change = match changes.len() {
-                    0 => None,
-                    1 => Some(changes.remove(0)),
-                    _ => Some(ChatModelChange::Batch(changes)),
-                };
-                return if let Some(model) = save_default {
-                    Effect::ModelDefault(model.id.clone(), change)
-                } else {
-                    change.map_or(Effect::Close, Effect::Change)
-                };
-            }
-            _ => {
-                let previous = self.search.text().to_owned();
-                self.edit_search(key, state, keymap);
-                if self.search.text() != previous
-                    && let Mode::Panel(panel) = &mut self.mode
-                {
-                    panel.focus = Focus::List;
-                }
-            }
+            _ => {}
         }
         Effect::Stay
     }
 
-    fn edit_search(&mut self, key: KeyEvent, state: &ChatModelState, keymap: &Keymap) {
-        let previous = self.search.text().to_owned();
-        dialog_key(&mut self.search, key, keymap, true);
-        if self.search.text() != previous {
-            self.search_changed(state);
+    fn model_list_key(
+        &mut self,
+        key: KeyEvent,
+        action: Option<KeyAction>,
+        state: &ChatModelState,
+        probing: bool,
+        keymap: &Keymap,
+    ) -> Effect {
+        let items = self.items(state);
+        let count = items.len();
+        let selected = self.selected.min(count.saturating_sub(1));
+        let tab = action.is_none()
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
+        let Mode::Panel(panel) = &mut self.mode else {
+            unreachable!("model list requires the panel");
+        };
+        if tab && key.code == KeyCode::Tab && !state.preferences.scoped_models.is_empty() {
+            panel.scoped = !panel.scoped;
+            self.select_current(state);
+            self.choose_highlighted(state);
+            self.navigated = true;
+            return Effect::Stay;
+        }
+        if tab || matches!(action, Some(TuiSelectConfirm | AppModelsSave)) {
+            let Some(item) = items.get(self.selected) else {
+                return Effect::Stay;
+            };
+            if let Some(row) = item.catalog() {
+                return if action == Some(TuiSelectConfirm)
+                    || self.installs.remote && action == Some(AppModelsSave)
+                {
+                    Effect::Catalog(Box::new(row.clone()))
+                } else {
+                    Effect::Stay
+                };
+            }
+            let Some(model) =
+                model_id(item).and_then(|id| state.models.iter().find(|model| model.id == *id))
+            else {
+                return Effect::Stay;
+            };
+            panel.model = (model.id != state.display.model).then(|| model.id.clone());
+            self.navigated = true;
+            if action == Some(AppModelsSave) {
+                return self.apply_panel(state, probing, true);
+            }
+            panel.focus = if tab
+                && key.code == KeyCode::BackTab
+                && context_view(state, Some(model)).is_some()
+            {
+                Focus::Context
+            } else {
+                Focus::Effort
+            };
+            return Effect::Stay;
+        }
+        self.selected = match action {
+            Some(TuiSelectUp) if count > 0 => selected.checked_sub(1).unwrap_or(count - 1),
+            Some(TuiSelectDown) if count > 0 => (selected + 1) % count,
+            Some(TuiSelectPageUp | TuiSelectPageDown) if count > 0 => {
+                page(selected, count, action == Some(TuiSelectPageUp))
+            }
+            _ => {
+                if self.edit_search(key, state, keymap) {
+                    self.choose_highlighted(state);
+                }
+                return Effect::Stay;
+            }
+        };
+        self.navigated = true;
+        panel.model = items
+            .get(self.selected)
+            .and_then(model_id)
+            .filter(|id| **id != state.display.model)
+            .cloned();
+        Effect::Stay
+    }
+
+    fn apply_panel(&mut self, state: &ChatModelState, probing: bool, save_default: bool) -> Effect {
+        // Only a managed model can also open the default picker.
+        let default = save_default.then(|| self.default_target(state)).flatten();
+        let Mode::Panel(panel) = &mut self.mode else {
+            unreachable!("applying model choices requires the panel");
+        };
+        if probing
+            && panel
+                .target(state)
+                .is_none_or(|model| model.external.is_none())
+        {
+            // A probe owns the local ceiling while it runs.
+            panel.context = None;
+        }
+        let mut changes = panel.changes(state);
+        let change = match changes.len() {
+            0 => None,
+            1 => changes.pop(),
+            _ => Some(ChatModelChange::Batch(changes)),
+        };
+        if let Some(model) = default {
+            Effect::ModelDefault(model.id.clone(), change)
+        } else {
+            change.map_or(Effect::Close, Effect::Change)
         }
     }
 
-    fn apply_hint(&self, state: &ChatModelState, keymap: &Keymap) -> String {
+    fn edit_search(&mut self, key: KeyEvent, state: &ChatModelState, keymap: &Keymap) -> bool {
+        let previous = self.search.text().to_owned();
+        dialog_key(&mut self.search, key, keymap, true);
+        if self.search.text() == previous {
+            return false;
+        }
+        self.search_changed(state);
+        true
+    }
+
+    fn apply_hint(&self, state: &ChatModelState, keymap: &Keymap, apply: &str) -> String {
         use super::dialog::compact_selector_hint;
         let binding = keymap.text(AppModelsSave);
         if binding.is_empty() || self.default_target(state).is_none() {
-            return compact_selector_hint(keymap, "", "apply");
+            return compact_selector_hint(keymap, "", apply);
         }
         let save = format!("{binding} set as default");
         if keymap.text(TuiSelectConfirm).is_empty() {
-            compact_selector_hint(keymap, &save, "apply")
+            compact_selector_hint(keymap, &save, apply)
         } else {
-            compact_selector_hint(keymap, "", &format!("apply · {save}"))
+            compact_selector_hint(keymap, "", &format!("{apply} · {save}"))
         }
     }
 
@@ -2306,10 +2375,12 @@ impl Modal {
         };
         let muted = role("muted");
         let accent = role("accent");
-        // A probe measures the local engine only.
-        let local_context = panel
-            .and_then(|panel| panel.target(state))
-            .is_none_or(|model| model.external.is_none());
+        if let Some(panel) = panel.filter(|panel| panel.focus != Focus::List) {
+            return (
+                self.effort_rows(panel, state, width, height, options, keymap),
+                (0, 0),
+            );
+        }
         let catalog = self.highlighted_catalog(state);
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => {
@@ -2325,71 +2396,9 @@ impl Modal {
                     } else if !state.preferences.scoped_models.is_empty() {
                         format!("All models · {scope_key} for scoped models")
                     } else {
-                        "Models available from this daemon".into()
+                        "Choose a model, then its reasoning effort.".into()
                     },
-                    {
-                        let hint = |prefix, confirm| {
-                            super::dialog::compact_selector_hint(keymap, prefix, confirm)
-                        };
-                        Line::styled(
-                        match panel.focus {
-                            Focus::List if self.installs.remote && catalog.is_some() => {
-                                hint("", "host instructions")
-                            }
-                            Focus::List
-                                if catalog.as_ref().is_some_and(|row| row.job.is_some()) =>
-                            {
-                                hint("", "show progress")
-                            }
-                            Focus::List
-                                if catalog.as_ref().is_some_and(|row| {
-                                    row.installable() && row.shown_failure().is_some()
-                                }) =>
-                            {
-                                hint("", "show result")
-                            }
-                            Focus::List
-                                if catalog.as_ref().is_some_and(CatalogRow::installable) =>
-                            {
-                                hint("", "install")
-                            }
-                            Focus::List
-                                if catalog.as_ref().is_some_and(|row| row.command().is_none()) =>
-                            {
-                                hint("", "how to switch")
-                            }
-                            Focus::List if catalog.is_some() => hint("", "copy command"),
-                            Focus::List => self.apply_hint(state, keymap),
-                            Focus::Context if local_context && options.probing => hint("probing…", "apply"),
-                            Focus::Context if local_context && self.installs.remote => {
-                                hint("←/→ ceiling · Home automatic", "apply")
-                            }
-                            Focus::Context
-                                if local_context
-                                    && keymap.matches(AppModelsSave, &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)) =>
-                            {
-                                self.apply_hint(state, keymap)
-                            }
-                            Focus::Context
-                                if local_context && self.probe_targets(panel.target(state)) =>
-                            {
-                                " ←/→ ceiling · Home automatic · p re-probe hardware".to_owned()
-                            }
-                            Focus::Context if local_context && self.probe_model.is_some()
-                                && self.is_saved_default(panel.target(state)) =>
-                            {
-                                " ←/→ ceiling · Home automatic · quip restart before measuring"
-                                    .to_owned()
-                            }
-                            Focus::Context if local_context => {
-                                " ←/→ ceiling · Home automatic · /probe to review the engine plan"
-                                    .to_owned()
-                            }
-                            Focus::Context | Focus::Effort => hint("←→ adjust", "apply"),
-                        },
-                        muted,
-                    )
-                    },
+                    Line::styled(self.model_list_hint(state, catalog.as_ref(), keymap), muted),
                 )
             }
             // Both lines are built from the keybindings.
@@ -2472,18 +2481,7 @@ impl Modal {
         }
         let total = items.len();
         let selected = self.selected.min(total.saturating_sub(1));
-        // The panel marks only the model its rows apply to, which may be
-        // hidden by the search, or the curated model the list highlights.
-        let marked = match panel {
-            Some(_) if catalog.is_some() => Some(selected),
-            Some(panel) => panel.target(state).and_then(|target| {
-                items
-                    .iter()
-                    .position(|item| model_id(item) == Some(&target.id))
-            }),
-            None => Some(selected),
-        };
-        let list_focused = panel.is_none_or(|panel| panel.focus == Focus::List);
+        let marked = Some(selected);
         // If the headers alone would force a scroll even now, prefer
         // showing every model. Their descriptions still identify them.
         if lines.len() > limit && items.len() <= limit {
@@ -2513,12 +2511,10 @@ impl Modal {
                 ListLine::Item(index) => *index,
             };
             let item = &items[index];
-            // While a panel row has focus, a quieter marker keeps the model
-            // that row applies to identifiable without color.
-            let select = match (marked == Some(index), list_focused) {
-                (true, true) => Span::styled("→ ", accent),
-                (true, false) => Span::styled("› ", muted),
-                _ => Span::raw("  "),
+            let select = if marked == Some(index) {
+                Span::styled("→ ", accent)
+            } else {
+                Span::raw("  ")
             };
             let mark = if item.marked { "✓ " } else { "  " };
             let mark = Span::styled(mark, accent);
@@ -2567,252 +2563,95 @@ impl Modal {
             ));
         }
         if let Some(panel) = panel {
-            if !compact {
-                rows.push(Line::raw(""));
+            let list_end = rows.len();
+            rows.push(Line::raw(""));
+            self.model_details(panel, state, catalog.as_ref(), width, &mut rows, keymap);
+            if catalog.is_none() {
+                rows.truncate(list_end.max(usize::from(height.saturating_sub(6))));
             }
-            let controls = self.panel_rows(panel, state, width, options, &mut rows, keymap);
-            // The dock clips from the top. Keep the model and both controls
-            // on screen even if local memory notes or provider advice wrap.
-            // Reserve the borders, hint and two footer rows. The blank
-            // above the top border can scroll off before we lose detail.
-            let budget = usize::from(height.saturating_sub(5));
-            if rows.len() >= budget && catalog.is_none() {
-                rows.truncate(budget.max(controls));
-                if rows.last().is_some_and(|row| row.width() == 0) {
-                    rows.pop();
-                }
-            } else {
-                rows.push(Line::raw(""));
-            }
-        } else {
+        }
+        if rows.last().is_some_and(|row| row.width() > 0) {
             rows.push(Line::raw(""));
         }
         rows.push(hint);
         (rows, cursor)
     }
 
-    fn panel_rows(
+    fn model_list_hint(
+        &self,
+        state: &ChatModelState,
+        catalog: Option<&CatalogRow>,
+        keymap: &Keymap,
+    ) -> String {
+        let Some(row) = catalog else {
+            return self.apply_hint(state, keymap, "next");
+        };
+        let confirm = if self.installs.remote {
+            "host instructions"
+        } else if row.job.is_some() {
+            "show progress"
+        } else if row.installable() && row.shown_failure().is_some() {
+            "show result"
+        } else if row.installable() {
+            "install"
+        } else if row.command().is_none() {
+            "how to switch"
+        } else {
+            "copy command"
+        };
+        super::dialog::compact_selector_hint(keymap, "", confirm)
+    }
+
+    fn model_details(
         &self,
         panel: &Panel,
         state: &ChatModelState,
+        catalog: Option<&CatalogRow>,
         width: u16,
-        PanelOptions {
-            probing,
-            memory,
-            allocation,
-        }: PanelOptions,
         rows: &mut Vec<Line<'static>>,
         keymap: &Keymap,
-    ) -> usize {
-        let muted = role("muted");
-        let accent = role("accent");
-        let selected_style = accent.add_modifier(Modifier::BOLD);
+    ) {
         let width = usize::from(width);
-        // A curated model the daemon does not serve has no effort or
-        // context of its own, so the rows dim while it is highlighted.
-        let catalog = self.highlighted_catalog(state);
-        let dimmed = |line: Line<'static>| match catalog {
-            Some(_) => Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|span| Span::styled(span.content, role("dim")))
-                    .collect::<Vec<_>>(),
-            ),
-            None => line,
-        };
-        let cursor =
-            |focus: Focus| Span::styled(if panel.focus == focus { "→ " } else { "  " }, accent);
-        let label = |text: &'static str, focus: Focus| {
-            Span::styled(
-                format!("{text:<9}"),
-                if panel.focus == focus {
-                    accent
-                } else {
-                    role("text")
-                },
-            )
-        };
-        let model = panel.target(state);
-        let mut effort = vec![cursor(Focus::Effort), label("Effort", Focus::Effort)];
-        match model.and_then(|model| panel.effort_for(state, model).map(|chosen| (model, chosen))) {
-            Some((model, chosen)) => {
-                let options = effort_ids(model);
-                let adjustable = options.len() > 1 && catalog.is_none();
-                let shortcut = if adjustable
-                    && panel.focus == Focus::List
-                    && !allocation
-                    && state.preferences.scoped_models.is_empty()
-                    && !keymap.matches(
-                        TuiSelectCancel,
-                        &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-                    ) {
-                    "  Tab then ←→"
-                } else {
-                    ""
-                };
-                for (index, option) in options.iter().enumerate() {
-                    if index > 0 {
-                        effort.push(Span::styled(" · ", muted));
-                    }
-                    effort.push(if option == &chosen {
-                        Span::styled(format!("●{}", safe_text(option)), selected_style)
-                    } else {
-                        Span::styled(safe_text(option), muted)
-                    });
-                }
-                let used: usize = effort.iter().map(Span::width).sum();
-                if used > width {
-                    // Keep the selected value visible even at the far end.
-                    effort.truncate(2);
-                    effort.push(Span::styled(
-                        format!("●{}", safe_text(&chosen)),
-                        selected_style,
-                    ));
-                }
-                let room = width.saturating_sub(effort.iter().map(Span::width).sum());
-                if !shortcut.is_empty() && room >= shortcut.width() {
-                    effort.push(Span::styled(shortcut, muted));
-                } else if !shortcut.is_empty() && room >= 5 {
-                    effort.push(Span::styled("  Tab", muted));
-                }
-            }
-            None => effort.push(Span::styled("not supported by this model", muted)),
-        }
-        rows.push(dimmed(Line::from(effort)));
-        let mut context = context_view(state, model);
-        if let Some(view) = &mut context {
-            if !view.external
-                && let Some((id, requested)) = &panel.context
-                && model.is_some_and(|model| model.id == *id)
-            {
-                view.full_requested = *requested == Some(FULL_CONTEXT_TOKENS);
-            }
-            let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
-            // While a probe measures, a local ceiling is unknown. An
-            // external model's context has no measurement.
-            if probing && !view.external {
-                slider.push(Span::styled("probing…", muted));
+        let muted = role("muted");
+        let detail = if let Some(row) = catalog {
+            Some(if self.installs.remote {
+                row.remote_detail()
+            } else if row.job.is_some() || row.installable() {
+                row.install_detail(keymap.display(TuiSelectConfirm))
             } else {
-                let tag = (!view.external)
-                    .then(|| {
-                        measurement_tag(
-                            if model.is_some_and(|model| model.id != state.display.model) {
-                                &view.reason
-                            } else {
-                                &state.context_reason
-                            },
-                        )
-                    })
-                    .flatten();
-                let tag_width = tag.as_ref().map_or(0, |tag| tag.width() + 1);
-                slider.extend(context_slider(
-                    view,
-                    view.index(panel.context_tokens(view, model)),
-                    width.saturating_sub(11 + tag_width),
-                ));
-                if let Some(tag) = tag {
-                    slider.push(Span::styled(format!(" {tag}"), muted));
-                }
-            }
-            rows.push(dimmed(Line::from(slider)));
-        }
-        let controls = rows.len();
-        rows.push(Line::raw(""));
-        let detail = match panel.focus {
-            Focus::List if catalog.is_some() => catalog.as_ref().map(|row| {
-                if self.installs.remote {
-                    row.remote_detail()
-                } else if row.job.is_some() || row.installable() {
-                    row.install_detail(keymap.display(TuiSelectConfirm))
-                } else {
-                    row.detail()
-                }
-            }),
-            Focus::List => model.map(|model| {
-                // Through the Codex pipe or the Claude-session transport the
-                // login is the CLI's own: say whose, and the plan usage it
-                // draws on once the provider reported it.
-                let login = model
-                    .external
-                    .as_ref()
-                    .and_then(|external| {
-                        state
-                            .providers
-                            .iter()
-                            .find(|status| status.provider_id == external.provider_id)
-                    })
-                    .and_then(|status| status.transport.as_ref())
-                    .map(|transport| format!(", {}", super::login::transport_login(transport)))
-                    .unwrap_or_default();
-                let via = model
-                    .external
-                    .as_ref()
-                    .filter(|external| !external.endpoint_label.is_empty())
-                    .map(|external| format!(" via {}{login}", external.endpoint_label))
-                    .unwrap_or_default();
-                let name = format!("Model Name: {}{via}.", model.name);
-                match keymap.display(TuiSelectConfirm) {
-                    "" => name,
-                    key => format!("{name} {key} applies the model, effort and context together."),
-                }
-            }),
-            Focus::Effort => model.map(|model| {
-                let effort = format!("Reasoning effort for {}.", model.label());
-                match keymap.display(AppThinkingCycle) {
-                    "" => effort,
-                    key => format!("{effort} {key} cycles it in the chat."),
-                }
-            }),
-            Focus::Context => context.as_ref().map(|view| {
-                if view.external {
-                    format!(
-                        "Home selects the default, {}. Lower ceilings compact this chat sooner.",
-                        short_tokens(view.default)
-                    )
-                } else if view.full_available() {
-                    "End pins 1M for this chat. Other requests may queue. Home restores automatic sizing.".into()
-                } else if view.full_requested {
-                    "This chat needs 1M. The current engine offers less. Home restores automatic sizing.".into()
-                } else {
-                    "Home selects max, which follows the effective ceiling. Lower ceilings compact this chat sooner."
-                        .into()
-                }
-            }),
+                row.detail()
+            })
+        } else {
+            panel
+                .target(state)
+                .filter(|model| self.highlighted_id(state).as_ref() == Some(&model.id))
+                .map(|model| {
+                    // Through the Codex pipe or the Claude-session transport the
+                    // login is the CLI's own: say whose, and the plan usage it
+                    // draws on once the provider reported it.
+                    let login = model
+                        .external
+                        .as_ref()
+                        .and_then(|external| {
+                            state
+                                .providers
+                                .iter()
+                                .find(|status| status.provider_id == external.provider_id)
+                        })
+                        .and_then(|status| status.transport.as_ref())
+                        .map(|transport| format!(", {}", super::login::transport_login(transport)))
+                        .unwrap_or_default();
+                    let via = model
+                        .external
+                        .as_ref()
+                        .filter(|external| !external.endpoint_label.is_empty())
+                        .map(|external| format!(" via {}{login}", external.endpoint_label))
+                        .unwrap_or_default();
+                    format!("Model Name: {}{via}.", model.name)
+                })
         };
-        let mut notes: Vec<String> = detail.into_iter().collect();
-        match &context {
-            // The ceiling notes are about the model the rows apply to.
-            _ if catalog.is_some() => {}
-            Some(view) if view.external => notes.push(view.reason.clone()),
-            Some(view) => {
-                // The chat-level fields describe the chat's current model.
-                let current = model.is_none_or(|model| model.id == state.display.model);
-                let (limit, reason) = if current {
-                    (state.context_limit, state.context_reason.as_str())
-                } else {
-                    (view.default, view.reason.as_str())
-                };
-                let mut note = format!("Effective ceiling {} tokens ({reason}).", grouped(limit));
-                if current
-                    && (model.is_none_or(|m| m.local.is_none()) || self.probe_targets(model))
-                    && !state.context_hint.is_empty()
-                {
-                    note.push(' ');
-                    note.push_str(&state.context_hint);
-                }
-                notes.push(note);
-                if let Some(memory) = memory {
-                    let mut note = format!("Model memory: {}.", memory.label());
-                    if !self.installs.remote {
-                        note.push_str(" Change it in /settings.");
-                    }
-                    notes.push(note);
-                }
-            }
-            None => {}
-        }
-        for note in notes {
-            for line in wrap(&safe_text(&note), width.saturating_sub(4).max(16)) {
+        if let Some(detail) = detail {
+            for line in wrap(&safe_text(&detail), width.saturating_sub(4).max(16)) {
                 rows.push(Line::styled(format!("  {line}"), muted));
             }
         }
@@ -2851,7 +2690,6 @@ impl Modal {
                 rows.push(Line::styled(format!("  {line}"), role("dim")));
             }
         }
-        controls
     }
 }
 

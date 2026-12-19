@@ -141,9 +141,7 @@ fn provider_show_list_and_check_reach_a_bearer_gateway_directly_by_labels() {
         "  billing     unknown (custom endpoint)\n  catalog     model_catalog_json\n".to_owned(),
         "  models      gpt-5.5   272K api  258K default  128K out  low medium* high  images\n"
             .to_owned(),
-        "  not yet     gpt-lite  (codex.model_not_drivable: a Codex tool format Quip doesn't \
-         support yet; [providers.codex] untested_models = true lists it)\n"
-            .to_owned(),
+        "  not yet     gpt-lite  (codex.model_not_drivable: requires the Codex pipe)\n".to_owned(),
     ] {
         assert!(text.contains(&line), "{line}\n{text}");
     }
@@ -208,7 +206,9 @@ fn provider_show_list_and_check_reach_a_bearer_gateway_directly_by_labels() {
              [ok] providers.codex.credential  experimental_bearer_token of {source} -> 127.0.0.1\n\
              [ok] providers.codex.login  codex login status reports Not logged in\n\
              [ok] providers.codex.transport  direct to the provider's endpoint\n\
-             [ok] providers.codex.reachable  GET /models 200\n"
+             [ok] providers.codex.reachable  GET /models 200\n\
+             [notice] providers.codex.config  codex.pipe_daemon_not_running. Start the Codex \
+             daemon for this home with `codex app-server daemon start`.\n"
         )
     );
     let requests = fake.requests();

@@ -4,8 +4,8 @@
 //! A chat resolves Codex as a `codex` process started with its snapshot and
 //! working directory would: `CODEX_HOME`, the configuration layers, Quip's
 //! `[providers.codex] profile`, the provider and its credential. Only
-//! providers on the direct Responses path are served (EP §4.3.4): a bearer
-//! key, a gateway or a provider without auth. The catalog comes from
+//! the models that need Codex's wire format take the companion pipe on
+//! an eligible direct gateway. The catalog comes from
 //! `model_catalog_json`, Codex's `models_cache.json` or `codex debug models
 //! --bundled`, whose answers, with `codex --version`'s, are kept per binary.
 
@@ -33,7 +33,7 @@ use quip_external_config::{
     spawn::{codex_version, find_program},
 };
 use quip_models::{
-    external::http::{HttpPlan, ResponsesEndpoint},
+    external::http::{EndpointKey, Family, HttpPlan, ResponsesEndpoint},
     wire::{
         codex_pipe::{
             CatalogFile, CodexPipe, CodexPipeProvider, CodexPipeSettings as PipeRouteSettings,
@@ -65,6 +65,9 @@ pub(crate) struct CodexModel {
     pub(crate) row: ChatModel,
     window: CodexWindow,
     knobs: CodexKnobs,
+    /// On a direct gateway, a model needing Codex's request shape has its
+    /// own route, shared with the other such models on this gateway.
+    companion: Option<Arc<CodexTransport>>,
 }
 
 impl CodexModel {
@@ -138,6 +141,7 @@ struct PipeRoute {
     kind: PipeKind,
     /// The Codex provider id EP resolved.
     provider_id: String,
+    gateway: Option<EndpointKey>,
     /// The pure catalog every thread gets (CP §4.4).
     catalog: CatalogFile,
     /// The MCP servers the user's Codex configuration defines, turned off
@@ -214,6 +218,9 @@ struct PipeFacts {
     home_label: String,
     /// The plan of the login the pipe read.
     plan: Option<String>,
+    /// A failed companion never disables ordinary Responses models.
+    omitted: Vec<String>,
+    problem: Option<String>,
 }
 
 impl CodexResolution {
@@ -329,6 +336,15 @@ impl CodexResolution {
     pub(crate) fn unavailable(&self, id: &str) -> Option<String> {
         if !id.starts_with(CODEX_PREFIX) || self.model(id).is_some() {
             return None;
+        }
+        if let Some(problem) = &self.pipe.problem
+            && self
+                .pipe
+                .omitted
+                .iter()
+                .any(|slug| id.strip_prefix(CODEX_PREFIX) == Some(slug.as_str()))
+        {
+            return Some(format!("provider_unavailable: {problem}"));
         }
         Some(match &self.state {
             CodexState::Disabled { code, .. } if *code == CODEX_OFF => {
@@ -648,9 +664,64 @@ pub(crate) fn load_catalog(
 pub(crate) enum ListingPath {
     /// The Responses API; `openai` for OpenAI's API.
     Direct { openai: bool },
+    /// A GPT gateway with a trusted daemon for Lite and code-only entries.
+    Gateway {
+        openai: bool,
+        problem: Option<&'static str>,
+    },
     /// The Codex pipe, which drives every catalog model; `chatgpt` for a
     /// ChatGPT login, which serves the models the API doesn't.
     Pipe { openai: bool, chatgpt: bool },
+}
+
+impl ListingPath {
+    /// The daemon reads the provider from its own configuration. It cannot
+    /// apply a Quip-only credential override or profile. Check the socket
+    /// only after establishing that the catalog has a reason to use it.
+    pub(crate) fn direct(
+        config: &CodexConfig,
+        entries: &[catalog::CatalogEntry],
+        settings: &CodexProviderSettings,
+        endpoint: &CodexEndpoint,
+        presence: impl FnOnce() -> quip_models::wire::codex_pipe::DaemonPresence,
+    ) -> Self {
+        let openai = endpoint.is_openai();
+        if settings.transport == crate::settings::CodexTransportSetting::Auto
+            && settings.pipe.enabled
+            && config.shared_gateway(endpoint)
+            && settings.credential_env.is_none()
+            && codex_models::gpt_gateway(&config.view, entries)
+            && quip_models::wire::codex_pipe::addressable(&endpoint.provider_id)
+            && entries.iter().any(|entry| {
+                !entry.is_drivable()
+                    && entry.is_listed()
+                    && entry.in_api()
+                    && (openai || entry.slug.starts_with("gpt-"))
+            })
+        {
+            use quip_models::wire::codex_pipe::DaemonPresence;
+            let problem = match presence() {
+                DaemonPresence::Running => None,
+                DaemonPresence::NotRunning => Some(
+                    "codex.pipe_daemon_not_running. Start the Codex daemon for this home with `codex app-server daemon start`.",
+                ),
+                DaemonPresence::Untrusted(_) => Some(
+                    "codex.pipe_socket_untrusted. Quip cannot verify the Codex daemon socket for this home.",
+                ),
+            };
+            Self::Gateway { openai, problem }
+        } else {
+            Self::Direct { openai }
+        }
+    }
+
+    pub(crate) fn needs_pipe(self, model: &ListedModel) -> bool {
+        matches!(self, Self::Gateway { problem: None, .. })
+            && model
+                .entry
+                .as_ref()
+                .is_some_and(|entry| !entry.is_drivable())
+    }
 }
 
 /// What a chat lists for a ready provider.
@@ -661,18 +732,23 @@ pub(crate) fn listing(
     settings: &CodexProviderSettings,
 ) -> CodexListing {
     let (openai, pipe, chatgpt) = match path {
-        ListingPath::Direct { openai } => (openai, false, false),
+        ListingPath::Direct { openai } | ListingPath::Gateway { openai, .. } => {
+            (openai, false, false)
+        }
         ListingPath::Pipe { openai, chatgpt } => (openai, true, chatgpt),
     };
-    codex_models::listing(&ListingInput {
-        view: &config.view,
-        entries,
-        openai,
-        untested: settings.untested_models,
-        extra: &settings.models,
-        pipe,
-        chatgpt,
-    })
+    codex_models::listing_with_gateway(
+        &ListingInput {
+            view: &config.view,
+            entries,
+            openai,
+            untested: settings.untested_models,
+            extra: &settings.models,
+            pipe,
+            chatgpt,
+        },
+        matches!(path, ListingPath::Gateway { problem: None, .. }),
+    )
 }
 
 /// The `via` label for a provider other than Codex's default: "Codex
@@ -695,6 +771,21 @@ impl RowLabels {
             billing: endpoint.billing,
             endpoint_label: endpoint.base_url.host.clone(),
             via: via(&endpoint.provider_id),
+        }
+    }
+
+    /// A companion must retain the gateway's destination and billing for
+    /// saved child routes and approval prompts. Never include a URL path.
+    pub(crate) fn gateway(&self, port: Option<u16>) -> Self {
+        let host = &self.endpoint_label;
+        let endpoint_label = match port {
+            Some(port) => format!("{PIPE_LABEL} ({host}:{port})"),
+            None => format!("{PIPE_LABEL} ({host})"),
+        };
+        Self {
+            billing: self.billing,
+            endpoint_label,
+            via: self.via.clone(),
         }
     }
 
@@ -773,7 +864,12 @@ pub(crate) fn codex_model(
         }),
         local: None,
     };
-    CodexModel { row, window, knobs }
+    CodexModel {
+        row,
+        window,
+        knobs,
+        companion: None,
+    }
 }
 
 /// The panel's hint for a Codex model's context.
@@ -1018,21 +1114,74 @@ impl ExternalProviders {
         if spawner.pending() {
             return checking_codex(settings);
         }
-        let listed = listing(
-            config,
-            &catalog.entries,
-            ListingPath::Direct {
-                openai: endpoint.is_openai(),
-            },
-            settings,
-        );
+        let path = ListingPath::direct(config, &catalog.entries, settings, &endpoint, presence);
+        let mut listed = listing(config, &catalog.entries, path, settings);
+        let slugs: Vec<_> = listed
+            .models
+            .iter()
+            .filter(|model| path.needs_pipe(model))
+            .map(|model| model.slug.as_str())
+            .collect();
+        let companion = if slugs.is_empty() {
+            if let ListingPath::Gateway {
+                problem: Some(reason),
+                ..
+            } = path
+            {
+                facts.problem = Some(reason.to_owned());
+            }
+            None
+        } else {
+            match self.gateway_route(
+                config, view, settings, &endpoint, home, home_label, &catalog, &slugs,
+            ) {
+                Ok(route) => Some(Arc::new(CodexTransport::Pipe(route))),
+                Err(reason) => {
+                    facts.problem = Some(reason);
+                    // Recompute the default as well as the remaining rows.
+                    listed = listing(
+                        config,
+                        &catalog.entries,
+                        ListingPath::Direct {
+                            openai: endpoint.is_openai(),
+                        },
+                        settings,
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(problem) = &facts.problem {
+            facts.omitted.clone_from(&listed.not_drivable);
+            if listed.models.is_empty() {
+                return CodexState::Unavailable {
+                    code: "codex.gateway_pipe",
+                    text: problem.clone(),
+                };
+            }
+        }
         let labels = RowLabels::direct(&endpoint);
+        let pipe_labels = labels.gateway(endpoint.base_url.port);
         let models: Vec<CodexModel> = listed
             .models
             .iter()
-            .map(|model| codex_model(config, model, settings, &labels))
+            .map(|model| {
+                if path.needs_pipe(model)
+                    && let Some(route) = &companion
+                {
+                    let mut row = codex_model(config, model, settings, &pipe_labels);
+                    row.companion = Some(Arc::clone(route));
+                    row
+                } else {
+                    codex_model(config, model, settings, &labels)
+                }
+            })
             .collect();
-        let Some(first) = models.first() else {
+        let Some(first) = models
+            .iter()
+            .find(|model| model.companion.is_none())
+            .or_else(|| models.first())
+        else {
             return no_models();
         };
         let wire = first.external().wire_model.clone();
@@ -1075,6 +1224,44 @@ impl ExternalProviders {
             credentials: slots,
             host,
         }))
+    }
+
+    /// Prepare only the entries which cannot use ordinary Responses.
+    #[allow(clippy::too_many_arguments)]
+    fn gateway_route(
+        &self,
+        config: &CodexConfig,
+        view: &EnvView,
+        settings: &CodexProviderSettings,
+        endpoint: &CodexEndpoint,
+        home: &Path,
+        home_label: String,
+        catalog: &catalog::CatalogLoad,
+        slugs: &[&str],
+    ) -> std::result::Result<PipeRoute, String> {
+        let unavailable = "codex.pipe_unavailable. Quip has no state directory for the Codex pipe.";
+        let state = self.pipes.state().ok_or(unavailable)?;
+        let pipe = self.pipes.pipe(home, &settings.pipe).ok_or(unavailable)?;
+        if let Some((code, text)) = pipe.standing_refusal() {
+            return Err(format!("{code}. {text}"));
+        }
+        let catalog = PureCatalog::build(catalog.bytes.as_slice(), slugs)
+            .map_err(|_| "codex.pipe_catalog. Quip could not prepare the gateway models.")?
+            .write(&state.join("catalog"))
+            .map_err(|_| "codex.pipe_catalog. Quip could not save the gateway catalog in its state directory.")?;
+        Ok(PipeRoute {
+            pipe,
+            kind: PipeKind::Forced,
+            provider_id: endpoint.provider_id.clone(),
+            gateway: Some(EndpointKey::new(
+                Family::OpenAiResponses,
+                &endpoint.base_url,
+            )),
+            catalog,
+            disabled_mcp_servers: config.view.mcp_server_names(),
+            home_label,
+            codex_path: view.get_os("PATH").map(ToOwned::to_owned),
+        })
     }
 
     /// The models a chat drives through the Codex pipe (CP §4.4): every
@@ -1144,7 +1331,10 @@ impl ExternalProviders {
             .map(|model| codex_model(config, model, settings, &labels))
             .collect();
         if models.is_empty() {
-            return no_models();
+            return CodexState::Unavailable {
+                code: "codex.pipe_catalog",
+                text: NO_PIPE_MODELS.into(),
+            };
         }
         let slugs: Vec<&str> = models
             .iter()
@@ -1174,6 +1364,7 @@ impl ExternalProviders {
                 pipe,
                 kind,
                 provider_id: provider_id.to_owned(),
+                gateway: None,
                 catalog,
                 disabled_mcp_servers: config.view.mcp_server_names(),
                 home_label: facts.home_label.clone(),
@@ -1273,7 +1464,7 @@ impl ExternalProviders {
             .filter(|_| effort.as_deref() != Some("none"));
         let wire = model.external().wire_model.clone();
         let mut notices = Vec::new();
-        let (provider, permit) = match &ready.transport {
+        let (provider, permit) = match model.companion.as_deref().unwrap_or(&ready.transport) {
             CodexTransport::Direct(provider) => {
                 let responses = ResponsesSettings {
                     effort,
@@ -1293,6 +1484,7 @@ impl ExternalProviders {
             CodexTransport::Pipe(route) => {
                 let pipe_settings = &resolution.settings.pipe;
                 let settings = PipeRouteSettings {
+                    gateway: route.gateway.clone(),
                     effort,
                     summary,
                     verbosity: model.knobs.verbosity.clone(),
@@ -1475,6 +1667,8 @@ impl CodexState {
         }
     }
 }
+
+pub(crate) const NO_PIPE_MODELS: &str = "No selected model is in the Codex pipe catalog. Check the Codex catalog and configured model names.";
 
 fn no_models() -> CodexState {
     CodexState::Unavailable {
@@ -1759,6 +1953,216 @@ mod tests {
         lite.use_responses_lite = Some(true);
         lite.tool_mode = Some(catalog::CODE_MODE_ONLY.into());
         vec![gpt("gpt-5.5", 272_000), only, lite]
+    }
+
+    fn static_gateway() -> String {
+        GATEWAY
+            .replace(
+                r#"env_key = "GATEWAY_KEY""#,
+                &format!("experimental_bearer_token = {BEARER:?}"),
+            )
+            .replace("gpt-5.5", "gpt-6.3-astra")
+    }
+
+    fn gateway_catalog() -> Vec<CatalogEntry> {
+        let mut astra = gpt("gpt-6.3-astra", 272_000);
+        astra.priority = Some(0);
+        astra.use_responses_lite = Some(true);
+        astra.tool_mode = Some(catalog::CODE_MODE_ONLY.into());
+        astra
+            .supported_reasoning_levels
+            .extend(
+                ["max", "ultra", "persistent"].map(|effort| catalog::ReasoningLevel {
+                    effort: effort.into(),
+                    description: String::new(),
+                }),
+            );
+        let mut sol = astra.clone();
+        sol.slug = "gpt-6.2-sol".into();
+        sol.context_window = Some(500_000);
+        sol.priority = Some(1);
+        sol.supported_reasoning_levels.pop();
+        let mut hidden = gpt("gpt-hidden", 272_000);
+        hidden.visibility = Some("hide".into());
+        let mut plan_only = gpt("gpt-plan", 272_000);
+        plan_only.supported_in_api = Some(false);
+        let mut direct = gpt("gpt-5.5", 272_000);
+        direct.priority = Some(2);
+        vec![direct, sol, hidden, plan_only, astra, gpt("other", 272_000)]
+    }
+
+    #[test]
+    fn a_gpt_gateway_routes_only_the_models_that_need_the_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let environment = configured(root.path(), &static_gateway(), &gateway_catalog());
+        let providers = piped(
+            &root.path().join("state"),
+            Some(DaemonPresence::Running),
+            None,
+        );
+        let mut settings = enabled(ProviderEnabled::Auto);
+        settings.codex.models = vec!["other-extra".into(), "gpt-6.2-sol".into()];
+        let resolution = providers.codex(&environment, &settings, 0);
+        assert_eq!(
+            ids(&resolution),
+            [
+                "codex/gpt-6.3-astra",
+                "codex/gpt-6.2-sol",
+                "codex/gpt-5.5",
+                "codex/other-extra"
+            ]
+        );
+        let CodexState::Ready(ready) = &resolution.state else {
+            panic!("ready")
+        };
+        assert_eq!(ready.default_model.as_deref(), Some("codex/gpt-6.3-astra"));
+        assert!(resolution.pending_login().is_none());
+        for (id, window, persistent) in [
+            ("codex/gpt-6.3-astra", 272_000, true),
+            ("codex/gpt-6.2-sol", 500_000, false),
+        ] {
+            let model = resolution.model(id).unwrap();
+            let info = model.external();
+            assert!(!info.untested);
+            assert_eq!(info.api_window, window);
+            assert!(info.offers_effort("ultra"));
+            assert_eq!(info.offers_effort("persistent"), persistent);
+            assert_eq!(info.endpoint_label, "Codex pipe (127.0.0.1:9)");
+            let Some(CodexTransport::Pipe(pipe)) = model.companion.as_deref() else {
+                panic!("missing pipe")
+            };
+            assert_eq!(pipe.provider_id, "gateway");
+            assert!(pipe.catalog.lite(&info.wire_model));
+            assert!(!pipe.catalog.lists("gpt-5.5"));
+            let step = route(&providers, &environment, &resolution, id);
+            assert!(matches!(step.provider, ModelProvider::CodexPipe(_)));
+            assert_eq!(step.notices.len(), 1);
+        }
+        for id in ["codex/gpt-5.5", "codex/other-extra"] {
+            let step = route(&providers, &environment, &resolution, id);
+            assert!(matches!(step.provider, ModelProvider::Responses(_)));
+            assert!(step.notices.is_empty());
+        }
+        assert!(
+            !serde_json::to_string(&resolution.status())
+                .unwrap()
+                .contains(BEARER)
+        );
+    }
+
+    #[test]
+    fn gateway_destination_changes_invalidate_child_routes_and_seals() {
+        let root = tempfile::tempdir().unwrap();
+        let providers = piped(
+            &root.path().join("state"),
+            Some(DaemonPresence::Running),
+            None,
+        );
+        let resolve = |address: &str| {
+            let env = configured(
+                root.path(),
+                &static_gateway().replace("127.0.0.1:9/v1", address),
+                &gateway_catalog(),
+            );
+            let resolution = providers.codex(&env, &enabled(ProviderEnabled::Auto), 0);
+            let id = "codex/gpt-6.3-astra";
+            let row = &resolution.model(id).unwrap().row;
+            let ModelProvider::CodexPipe(provider) =
+                route(&providers, &env, &resolution, id).provider
+            else {
+                panic!("expected a pipe")
+            };
+            (
+                quip_types::AgentModelRoute::from(row),
+                provider.endpoint_key().clone(),
+            )
+        };
+        let (saved, key) = resolve("127.0.0.1:9/v1");
+        for other in ["127.0.0.1:8/v1", "127.0.0.2:9/v1"] {
+            let (current, other_key) = resolve(other);
+            assert_ne!(current, saved);
+            assert_ne!(other_key, key);
+        }
+        let (same_host, moved) = resolve("127.0.0.1:9/private");
+        assert_eq!(saved, same_host);
+        assert_ne!(key, moved);
+    }
+
+    #[test]
+    fn gateway_pipe_limits_and_failures_keep_the_direct_default() {
+        use crate::settings::CodexTransportSetting;
+        let root = tempfile::tempdir().unwrap();
+        let environment = configured(root.path(), &static_gateway(), &gateway_catalog());
+        let state = root.path().join("state");
+        let check = |providers: ExternalProviders, settings: ProvidersSettings, expected: &str| {
+            let resolution = providers.codex(&environment, &settings, 0);
+            assert_eq!(ids(&resolution), ["codex/gpt-5.5"]);
+            let reason = resolution.unavailable("codex/gpt-6.3-astra").unwrap();
+            assert!(reason.contains(expected), "{reason}");
+            let CodexState::Ready(ready) = &resolution.state else {
+                panic!("ready")
+            };
+            assert_eq!(ready.default_model.as_deref(), Some("codex/gpt-5.5"));
+            assert!(matches!(
+                route(&providers, &environment, &resolution, "codex/gpt-5.5").provider,
+                ModelProvider::Responses(_)
+            ));
+        };
+        let settings = enabled(ProviderEnabled::Auto);
+        check(
+            piped(&state, Some(DaemonPresence::NotRunning), None),
+            settings.clone(),
+            "codex.pipe_daemon_not_running",
+        );
+        check(
+            piped(
+                &state,
+                Some(DaemonPresence::Untrusted("bad socket".into())),
+                None,
+            ),
+            settings.clone(),
+            "codex.pipe_socket_untrusted",
+        );
+        let running = || piped(&state, Some(DaemonPresence::Running), None);
+        let mut direct = settings.clone();
+        direct.codex.transport = CodexTransportSetting::Direct;
+        check(running(), direct, "codex.model_not_listed");
+        let mut off = settings.clone();
+        off.codex.pipe.enabled = false;
+        check(running(), off, "codex.model_not_listed");
+        let mut overridden = settings.clone();
+        overridden.codex.credential_env = Some("GATEWAY_KEY".into());
+        check(running(), overridden, "codex.model_not_listed");
+        let by_env = configured(&root.path().join("env"), GATEWAY, &gateway_catalog());
+        let env_resolution = running().codex(&by_env, &settings, 0);
+        assert_eq!(ids(&env_resolution), ["codex/gpt-5.5"]);
+        let blocked = root.path().join("unwritable");
+        std::fs::write(&blocked, "occupied").unwrap();
+        check(
+            piped(&blocked, Some(DaemonPresence::Running), None),
+            settings,
+            "codex.pipe_catalog",
+        );
+    }
+
+    #[test]
+    fn unrelated_gateway_keeps_its_configured_model_and_extras() {
+        let root = tempfile::tempdir().unwrap();
+        let environment = configured(
+            root.path(),
+            &static_gateway().replace("gpt-6.3-astra", "qwen3:32b"),
+            &gateway_catalog(),
+        );
+        let providers = piped(
+            &root.path().join("state"),
+            Some(DaemonPresence::Running),
+            None,
+        );
+        let mut settings = enabled(ProviderEnabled::Auto);
+        settings.codex.models = vec!["extra".into()];
+        let resolution = providers.codex(&environment, &settings, 0);
+        assert_eq!(ids(&resolution), ["codex/qwen3:32b", "codex/extra"]);
+        assert!(!root.path().join("state/codex-pipe/catalog").exists());
     }
 
     fn ids(resolution: &CodexResolution) -> Vec<&str> {

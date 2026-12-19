@@ -1,9 +1,56 @@
 //! Pending input lives above the composer. Keep each draft's preview short
 //! and identify the point where the executor can actually consume it.
 use super::*;
+use crate::app::{dialog::SelectList, settings::hint};
 use quip_types::QueuedInputPreview;
 
 impl App {
+    pub(super) fn push_queue_picker(
+        &self,
+        dock: &mut Vec<Line<'static>>,
+        list: &SelectList,
+        width: u16,
+        height: u16,
+    ) {
+        // Keep the selected row visible even when only one line fits.
+        let room = usize::from(height).saturating_sub(dock.len()).max(1);
+        let footer = room >= 6;
+        let title = room >= 3;
+        let keys = room >= 2;
+        let rows = room - 2 * usize::from(footer) - usize::from(title) - usize::from(keys);
+        let clip = |line| clip_line(line, usize::from(width));
+        if title {
+            dock.push(clip(Line::styled(" Edit queued message", role("accent"))));
+        }
+        dock.extend(
+            list.render_within(width, rows)
+                .0
+                .into_iter()
+                .take(rows)
+                .map(clip),
+        );
+        if keys {
+            let nav = self.keymap.navigation();
+            let cancel = match self.queue_cancel_action() {
+                TuiSelectCancel => self.keymap.compact_cancel("esc"),
+                action => self.keymap.text(action),
+            };
+            let entries = [
+                (nav.as_str(), "choose"),
+                (self.keymap.text(TuiSelectConfirm), "edit"),
+                (cancel, "cancel"),
+            ];
+            let mut keys = hint(&entries, role("muted"));
+            if keys.width() > usize::from(width) {
+                keys = hint(&entries[1..], role("muted"));
+            }
+            dock.push(clip(keys));
+        }
+        if footer {
+            dock.extend(self.footer(width));
+        }
+    }
+
     pub(super) fn push_queued(&self, lines: &mut Vec<Line<'static>>, width: u16) {
         if width >= 5 {
             for (index, (draft, wait)) in self.queued_goal_previews().enumerate() {
@@ -25,7 +72,8 @@ impl App {
         let Some((branch, items)) = &self.input_queue else {
             return;
         };
-        if self.branch.as_ref().is_none_or(|shown| shown.id != *branch)
+        if self.input.queue_picker.is_some()
+            || self.branch.as_ref().is_none_or(|shown| shown.id != *branch)
             || items.is_empty()
             || width < 5
         {
@@ -73,14 +121,23 @@ impl App {
             }
             push_preview(lines, item, width);
         }
-        if last.is_none() {
+        if last.is_none() || self.pending || self.switching || self.restoring_inputs {
             return;
         }
-        let last = self.keymap.display(AppEditQueued);
+        let edit = self.keymap.display(AppEditQueued);
         let all = self.keymap.display(AppMessageDequeue);
-        let hint = if self.last_queued_id().is_some() && self.editor.is_empty() && !last.is_empty()
-        {
-            format!("    {last} edit last queued message")
+        let hint = if self.editable_queue().is_some() && !edit.is_empty() {
+            let action = if items.len() == 1 {
+                "edit queued message"
+            } else {
+                "choose a queued message to edit"
+            };
+            let full = format!("    {edit} {action}");
+            if full.width() <= usize::from(width) {
+                full
+            } else {
+                format!(" {edit} edit queue")
+            }
         } else if !all.is_empty() {
             format!("    {all} edit all queued messages")
         } else {

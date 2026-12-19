@@ -254,7 +254,7 @@ actions! {
     // Quip's own actions. Upstream 1.8 binds none of these keys in its app and editor tables.
     AppAgentsFocus "app.agents.focus" App all(&["down"]), "Focus the agents panel";
     AppItemsInspect "app.items.inspect" App all(&["alt+o"]), "Inspect transcript items";
-    AppEditQueued "app.message.editLast" App all(&["shift+left"]), "Edit last queued message";
+    AppEditQueued "app.message.editLast" App all(&["shift+left"]), "Choose a queued message to edit";
     AppSshLogin "app.ssh.login" App all(&["f6"]), "Sign in again while reconnecting over SSH";
     AppCopyRemoteDraft "app.session.copyRemoteDraft" SessionPicker all(&["f7"]), "Copy draft text after remote deletion";
     AppAgentsApproval "app.agents.approval" App all(&["alt+a"]), "Review a waiting approval";

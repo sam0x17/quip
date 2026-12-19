@@ -342,7 +342,7 @@ async fn the_saved_choice_and_actual_engine_have_separate_status() {
 
 #[tokio::test]
 async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits() {
-    use crate::app::tests::{attached, chat_model_update, drawn_screen, model_state};
+    use crate::app::tests::{attached, chat_model_update, choose_model, drawn_screen, model_state};
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use tokio::sync::mpsc;
 
@@ -383,10 +383,28 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
             app.apply_startup_settings(host.open(&paths));
             app.settings_source = Some(Arc::new(host));
         }
-        let state = model_state(&app);
+        let mut state = model_state(&app);
+        state
+            .models
+            .push(crate::app::tests::codex_row("gpt-5.5", "GPT 5.5", false));
+        state.preferences.scoped_models = state.models.iter().map(|m| m.id.clone()).collect();
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(16);
         app.command("/model", &actions);
+        let screen = drawn_screen(&mut app, 48, 20);
+        assert!(
+            screen.contains("enter next") && screen.contains("GPU Allocation"),
+            "{screen}"
+        );
+        choose_model(&mut app, &actions, "qwen-abliterated");
+        app.key(key(KeyCode::Up), &actions);
+        let screen = drawn_screen(&mut app, 48, 20);
+        assert!(
+            screen.contains("  Model  qwen-abliterated") && screen.contains("→ ●low"),
+            "{screen}"
+        );
+        assert!(!screen.contains("gpt-5.5"), "{screen}");
+        app.key(key(KeyCode::Esc), &actions);
         app.paste_model_search("standard");
         let draw = |app: &mut crate::app::App| drawn_screen(app, 105, 38);
         let click = |app: &mut crate::app::App, text: &str, offset: u16| {
@@ -434,6 +452,29 @@ async fn model_allocation_tab_preserves_the_chat_draft_and_saves_only_gpu_limits
         click(&mut app, "Select Model", 0);
         assert!(draw(&mut app).contains("> standard"));
         assert!(session.saved.lock().unwrap().is_empty());
+
+        // The host's draft and the selected model's effort survive both
+        // directions of the tab switch. Neither operation applies them.
+        let controls = choose_model(&mut app, &actions, "qwen-standard");
+        assert!(controls.contains("→ ●high"), "{controls}");
+        app.key(key(KeyCode::Down), &actions);
+        assert!(draw(&mut app).contains("→ ●xhigh"));
+        app.key(key(KeyCode::Tab), &actions);
+        let allocation = draw(&mut app);
+        assert!(
+            allocation.contains("[GPU Allocation]") && allocation.contains("45%"),
+            "{allocation}"
+        );
+        app.key(key(KeyCode::Tab), &actions);
+        let controls = draw(&mut app);
+        assert!(
+            controls.contains("  Model  qwen-standard") && controls.contains("→ ●xhigh"),
+            "{controls}"
+        );
+        assert!(!controls.contains("> standard"), "{controls}");
+        assert!(session.saved.lock().unwrap().is_empty());
+        app.key(key(KeyCode::Esc), &actions);
+        assert!(draw(&mut app).contains("> standard"));
         app.key(key(KeyCode::Tab), &actions);
         let screen = draw(&mut app);
         assert!(screen.contains("45%"), "{screen}");

@@ -657,6 +657,7 @@ impl ModelLine<'_> {
             "id": self.row.id,
             "name": self.row.name,
             "wire_model": external.map(|external| &external.wire_model),
+            "endpoint": external.map(|external| &external.endpoint_label),
             "api_window": external.map(|external| external.api_window),
             "context_choices": context.map(|context| &context.choices),
             "context_default": context.map(|context| context.default),
@@ -1246,13 +1247,20 @@ fn show_codex(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<
         if report.verdict == CodexVerdict::Ready {
             text.push_str(&model_lines(&models));
         }
+        let missing_pipe = report
+            .notices
+            .iter()
+            .any(|notice| notice.code == "codex.gateway_pipe")
+            && !report.gateway_pipe;
         for slug in &report.not_drivable {
+            let reason = if missing_pipe {
+                "requires the Codex pipe"
+            } else {
+                "a Codex tool format Quip doesn't support yet; [providers.codex] untested_models = true lists it"
+            };
             text.push_str(&field(
                 "not yet",
-                format!(
-                    "{slug}  (codex.model_not_drivable: a Codex tool format Quip doesn't support \
-                     yet; [providers.codex] untested_models = true lists it)"
-                ),
+                format!("{slug}  (codex.model_not_drivable: {reason})"),
             ));
         }
         for notice in &report.notices {
@@ -1279,6 +1287,7 @@ fn pipe_json(report: &CodexReport) -> Value {
     let in_play = report.pipe_in_play();
     json!({
         "choice": pipe.choice,
+        "gateway_pipe": report.gateway_pipe,
         "kind": pipe.kind,
         "daemon": pipe.daemon,
         "login": pipe.login,

@@ -68,6 +68,9 @@ pub struct CodexPipeSettings {
     /// The Codex provider id EP resolved; Codex checks it against its own
     /// configuration.
     pub provider_id: String,
+    /// Destination key for a gateway also resolved by the direct client.
+    /// Used locally for seal and thread isolation, never sent to Codex.
+    pub gateway: Option<EndpointKey>,
     /// Whether the provider is one of Codex's built-in ones
     /// ([`BUILT_IN_PROVIDERS`]), whose retries can't be turned off per
     /// thread.
@@ -128,6 +131,7 @@ impl CodexPipeSettings {
             model: model.into(),
             built_in: BUILT_IN_PROVIDERS.contains(&provider_id.as_str()),
             provider_id,
+            gateway: None,
             effort: None,
             summary: None,
             verbosity: None,
@@ -180,7 +184,10 @@ struct Step {
 
 impl CodexPipeProvider {
     pub fn new(pipe: Arc<CodexPipe>, settings: CodexPipeSettings) -> Self {
-        let endpoint = EndpointKey::codex_pipe(pipe.codex_home(), &settings.provider_id);
+        let mut endpoint = EndpointKey::codex_pipe(pipe.codex_home(), &settings.provider_id);
+        if let Some(gateway) = &settings.gateway {
+            endpoint = endpoint.for_gateway(gateway);
+        }
         Self {
             pipe,
             settings,
@@ -355,6 +362,7 @@ impl CodexPipeProvider {
         let fields = json!({
             "model": settings.model,
             "provider": settings.provider_id,
+            "endpoint": self.endpoint.as_str(),
             "built_in": settings.built_in,
             "effort": settings.effort,
             "summary": settings.summary,

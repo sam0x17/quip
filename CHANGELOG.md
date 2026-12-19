@@ -10,6 +10,11 @@ journal format or the library APIs.
 
 ### Added
 
+- GPT gateways in `/model` can now list the GPTs in the Codex catalog,
+  including Astra 6.3 and Sol 6.2. With a compatible gateway, Quip uses
+  your running Codex daemon for models that need it and keeps ordinary
+  Responses models on their direct connection.
+
 - The `/model` picker shows the connected machine’s installed models,
   available downloads and job progress. An open picker refreshes after
   reconnecting. File management stays on the machine holding the models.
@@ -65,9 +70,12 @@ journal format or the library APIs.
 - Press Enter to steer active work. Pending steering follows the chat
   through pauses, restarts and goal changes. A resumed goal sees the
   conversation since it stopped. During generation, Esc sends pending
-  steering immediately. Tab queues a follow-up. Shift+Left edits the
-  last queued message from an empty editor. Steering now arrives
+  steering immediately. Tab queues a follow-up. With the editor empty,
+  Shift+Left lets you choose a queued message to edit. Steering now arrives
   together by default. Explicit delivery settings still apply.
+- In `/model`, choose a model first, then its reasoning level. Tab opens
+  GPU Allocation from either step where available. `/effort` opens on the
+  active model even when the saved scope excludes it.
 - The Working line shows elapsed time and background terminals. Use
   `/ps` and `/stop` in the current chat. Expand and collapse changes with
   `[+]` and `[-]`. File writes now include diffs when available.

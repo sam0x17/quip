@@ -1,12 +1,12 @@
 //! The model panel and the thinking selector: the level or effort a model
-//! switch carries, the effort row's preview, Ctrl+S's save through
+//! switch carries, the effort choices for the selected model, Ctrl+S's save through
 //! `/settings`, Ctrl+P's model switch with the level the chat's model scope
 //! gives the next model, the status and footer once the daemon applied it,
 //! and the panel's search ranking.
 
 use super::super::tests::{
-    attached, chat_model_update, claude_state, key, model_state, on_claude, panel_text, running,
-    sent_change,
+    attached, chat_model_update, choose_model, claude_state, codex_row, key, model_state,
+    on_claude, panel_text, running, sent_change,
 };
 use super::*;
 use crate::network::{ModelJobsUpdate, Update};
@@ -44,6 +44,8 @@ fn model_picker_and_effort_work_while_a_turn_receipt_is_pending() {
         let expected = if command == "/model" {
             assert!(app.models.modal.is_some());
             app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+            choose_model(&mut app, &actions, "qwen-standard");
+            assert!(messages.try_recv().is_err());
             app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
             state.display.model = "qwen-standard".into();
             ChatModelChange::Model(state.display.model.clone())
@@ -293,9 +295,12 @@ fn a_chosen_level_goes_with_a_model_switch_even_when_the_chat_has_it() {
     let (actions, mut messages) = mpsc::channel(4);
     app.command("/model", &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &actions);
-    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
-    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    choose_model(&mut app, &actions, "qwen-standard");
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 110).contains("→ ●low"));
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 110).contains("→ ●high"));
+    assert!(messages.try_recv().is_err());
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert_eq!(
         sent_change(&mut messages),
@@ -306,8 +311,285 @@ fn a_chosen_level_goes_with_a_model_switch_even_when_the_chat_has_it() {
     );
 }
 
+#[test]
+fn effort_never_selects_the_first_scoped_provider_over_the_active_chat() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    let gpt = codex_row("gpt-5.5", "GPT 5.5", false);
+    state.preferences.scoped_models = vec![gpt.id.clone()];
+    state.models.push(gpt);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("All models") && rows.contains("→ ✓ qwen-abliterated"),
+        "{rows}"
+    );
+    choose_model(&mut app, &actions, "qwen-abliterated");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.models.modal.is_none() && messages.try_recv().is_err());
+
+    app.command("/effort", &actions);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("  Model  qwen-abliterated") && !rows.contains("gpt-5.5"),
+        "{rows}"
+    );
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(app.models.modal.is_none() && messages.try_recv().is_err());
+    app.command("/effort", &actions);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+}
+
+#[test]
+fn a_refresh_cannot_expand_an_empty_scoped_search_to_other_providers() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models.push(codex_row("gpt-5.5", "GPT 5.5", false));
+    state.preferences.scoped_models = vec!["qwen-standard".into()];
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/model gpt", &actions);
+    for _ in 0..2 {
+        let modal = app.models.modal.as_ref().unwrap();
+        assert!(modal.items(&state).is_empty());
+        assert!(panel_text(&app, 80).contains("Scoped models"));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert!(!app.choosing_effort());
+        chat_model_update(&mut app, &state, None);
+    }
+    assert!(messages.try_recv().is_err());
+}
+
+#[test]
+fn removing_the_active_model_from_scope_keeps_both_picker_steps_on_it() {
+    for editing in [false, true] {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        state.models.truncate(1);
+        state.models.push(codex_row("gpt-5.5", "GPT 5.5", false));
+        state.preferences.scoped_models = state.models.iter().map(|m| m.id.clone()).collect();
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(8);
+        app.command("/model", &actions);
+        if editing {
+            choose_model(&mut app, &actions, "qwen-abliterated");
+            for code in [KeyCode::Up, KeyCode::End, KeyCode::Left] {
+                app.key(key(code, KeyModifiers::NONE), &actions);
+            }
+        }
+        state.preferences.revision += 1;
+        state.preferences.scoped_models.remove(0);
+        chat_model_update(&mut app, &state, None);
+        if editing {
+            let text = panel_text(&app, 110);
+            assert!(text.contains("●low") && text.contains("●524k"), "{text}");
+            app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+        }
+        let list = panel_text(&app, 110);
+        assert!(
+            list.contains("→ ✓ qwen-abliterated") && list.contains("All models"),
+            "{list}"
+        );
+        choose_model(&mut app, &actions, "qwen-abliterated");
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert!(messages.try_recv().is_err());
+    }
+}
+
+#[test]
+fn a_sole_right_confirmation_can_apply_the_highlighted_level() {
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.set_keymap(Keymap::test_bindings(&[
+        (TuiSelectConfirm, "right"),
+        (AppModelsSave, ""),
+    ]));
+    app.command("/model", &actions);
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 110).contains("right apply"));
+    app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+    assert!(messages.try_recv().is_err());
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+}
+
+#[test]
+fn choosing_effort_cannot_navigate_to_a_neighboring_provider() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models.truncate(1);
+    state.models.push(codex_row("gpt-5.5", "GPT 5.5", false));
+    state.preferences.scoped_models = state.models.iter().map(|m| m.id.clone()).collect();
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.key(key(KeyCode::Char('l'), KeyModifiers::CONTROL), &actions);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("→ ✓ qwen-abliterated") && rows.contains("enter next"),
+        "{rows}"
+    );
+    assert!(
+        !rows.contains("●high") && !rows.contains("Context  "),
+        "{rows}"
+    );
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("→   gpt-5.5") && rows.contains("  ✓ qwen-abliterated"),
+        "{rows}"
+    );
+    // Down after the last model wraps to Qwen. Enter opens only its controls.
+    app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
+    choose_model(&mut app, &actions, "qwen-abliterated");
+    assert!(messages.try_recv().is_err());
+    for (code, marker) in [
+        (KeyCode::Down, "→ ●xhigh"),
+        (KeyCode::Down, "→ Context  "),
+        (KeyCode::Up, "→ ●xhigh"),
+        (KeyCode::Up, "→ ●high"),
+        (KeyCode::Up, "→ ●low"),
+    ] {
+        app.key(key(code, KeyModifiers::NONE), &actions);
+        let rows = panel_text(&app, 40);
+        assert!(
+            rows.contains("  Model  qwen-abliterated") && rows.contains(marker),
+            "{rows}"
+        );
+        assert!(!rows.contains("gpt-5.5"), "{rows}");
+    }
+    state.models.reverse();
+    state.preferences.scoped_models.reverse();
+    chat_model_update(&mut app, &state, None);
+    assert!(panel_text(&app, 80).contains("→ ●low"));
+    assert!(messages.try_recv().is_err());
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Low)
+    );
+    assert!(messages.try_recv().is_err());
+}
+
+#[test]
+fn model_search_and_rebound_selection_only_affect_the_visible_step() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models.truncate(1);
+    state.models.push(codex_row("gpt-5.5", "GPT 5.5", false));
+    state.preferences.scoped_models = state.models.iter().map(|m| m.id.clone()).collect();
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/model", &actions);
+    app.paste_model_search("qwen");
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
+    assert_eq!(app.models.modal.as_ref().unwrap().search.cursor(), 3);
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    assert_eq!(app.models.modal.as_ref().unwrap().search.cursor(), 4);
+    // Right at the end is still an editor key. Only Enter leaves the list.
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 80).contains("→ ✓ qwen-abliterated"));
+    choose_model(&mut app, &actions, "qwen-abliterated");
+    app.paste_model_search("gpt");
+    app.key(key(KeyCode::Char('g'), KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &actions);
+    assert_eq!(app.models.modal.as_ref().unwrap().search.text(), "qwen");
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("  Model  qwen-abliterated") && rows.contains("→ ●high"),
+        "{rows}"
+    );
+    app.key(key(KeyCode::End, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 80).contains("→ Context"));
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    let change = sent_change(&mut messages);
+    assert_eq!(change, ChatModelChange::Context(Some(524_288)));
+    chat_model_update(&mut app, &state, Some(change));
+
+    app.set_keymap(Keymap::test_bindings(&[(TuiSelectDown, "right")]));
+    app.command("/model", &actions);
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("→   gpt-5.5") && !rows.contains("Reasoning effort"),
+        "{rows}"
+    );
+    choose_model(&mut app, &actions, "gpt-5.5");
+    app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("  Model  gpt-5.5") && rows.contains("→ ●high"),
+        "{rows}"
+    );
+    assert!(messages.try_recv().is_err());
+}
+
+#[test]
+fn a_passive_model_switch_cannot_redirect_an_effort_draft() {
+    for command in ["/model", "/effort"] {
+        let mut app = attached();
+        let mut state = model_state(&app);
+        chat_model_update(&mut app, &state, None);
+        let (actions, mut messages) = mpsc::channel(4);
+        app.command(command, &actions);
+        if command == "/model" {
+            choose_model(&mut app, &actions, "qwen-abliterated");
+        }
+        app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
+        assert!(panel_text(&app, 80).contains("→ ●low"));
+        state.preferences.revision += 1;
+        state.preferences.model = Some("qwen-standard".into());
+        state.display.model = "qwen-standard".into();
+        chat_model_update(&mut app, &state, None);
+        if command == "/model" {
+            assert!(panel_text(&app, 80).contains("Select Model"));
+            choose_model(&mut app, &actions, "qwen-standard");
+        }
+        assert!(panel_text(&app, 80).contains("→ ●high"));
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+        assert!(messages.try_recv().is_err());
+    }
+}
+
+#[test]
+fn an_automatic_provider_switch_cannot_carry_a_local_effort_to_gpt() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    let gpt = codex_row("gpt-5.5", "GPT 5.5", false);
+    state.models.push(gpt.clone());
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(4);
+    app.command("/effort", &actions);
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
+    assert!(panel_text(&app, 80).contains("●low"));
+    state.preferences.revision += 1;
+    state.preferences.model = Some(gpt.id.clone());
+    state.display.model = gpt.id;
+    state.display.thinking = "medium".into();
+    chat_model_update(&mut app, &state, None);
+    let rows = panel_text(&app, 80);
+    assert!(
+        rows.contains("  Model  gpt-5.5") && rows.contains("→ ●medium"),
+        "{rows}"
+    );
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert!(messages.try_recv().is_err());
+}
+
 /// A switch to a Claude or Codex model carries an effort the user chose
-/// on the effort row even when it matches the row's preview, which does not
+/// even when it matches the preview, which does not
 /// show an effort `[thinking.models]` saves for the model.
 #[test]
 fn a_chosen_effort_goes_with_a_switch_to_an_external_model() {
@@ -323,7 +605,10 @@ fn a_chosen_effort_goes_with_a_switch_to_an_external_model() {
     app.key(key(KeyCode::Right, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions);
     let text = panel_text(&app, 110);
-    assert!(text.contains("Effort   low · ●medium · high"), "{text}");
+    assert!(
+        text.contains("  Model  claude-opus-5-5") && text.contains("→ ●medium"),
+        "{text}"
+    );
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert_eq!(
         sent_change(&mut messages),
@@ -334,7 +619,7 @@ fn a_chosen_effort_goes_with_a_switch_to_an_external_model() {
     );
 }
 
-/// The effort row of a highlighted model other than the chat's shows the
+/// The effort step of a selected model other than the chat's shows the
 /// level the daemon reports a switch gives, such as a saved default that
 /// replaces the chat's own level, and Enter leaves the daemon to apply it.
 #[test]
@@ -346,9 +631,10 @@ fn the_effort_row_previews_the_level_a_switch_gives() {
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(4);
     app.command("/model", &actions);
-    assert!(panel_text(&app, 110).contains("  Effort   off · low · ●high · xhigh"));
+    assert!(choose_model(&mut app, &actions, "qwen-abliterated").contains("→ ●high"));
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-    assert!(panel_text(&app, 110).contains("  Effort   off · ●low · high · xhigh"));
+    assert!(choose_model(&mut app, &actions, "qwen-standard").contains("→ ●low"));
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert_eq!(
         sent_change(&mut messages),
@@ -367,7 +653,7 @@ fn the_effort_row_keeps_the_chat_level_for_an_older_daemon() {
     let (actions, _messages) = mpsc::channel(4);
     app.command("/model", &actions);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
-    assert!(panel_text(&app, 110).contains("  Effort   off · low · ●high · xhigh"));
+    assert!(choose_model(&mut app, &actions, "qwen-standard").contains("→ ●high"));
 }
 
 fn ctrl_s() -> KeyEvent {
@@ -760,8 +1046,9 @@ fn the_panel_lists_installed_provider_and_available_sections() {
     let mut app = managed_panel(CatalogModelState::NotDownloaded);
     let (actions, _messages) = mpsc::channel(4);
     app.command("/model", &actions);
+    let text = panel_text(&app, 110);
     assert_in_order(
-        &panel_text(&app, 110),
+        &text,
         &[
             " Select Model",
             "  Installed",
@@ -770,8 +1057,12 @@ fn the_panel_lists_installed_provider_and_available_sections() {
             "    claude-opus-5-5  Claude Opus 5.5  [Claude]",
             "  Available",
             "    qwen4-standard  Qwen4 35B A3B Standard (8-bit) · 62.1 GB · not installed",
-            "  Effort   off · low · ●high · xhigh",
         ],
+    );
+    assert!(text.contains("enter next"), "{text}");
+    assert!(
+        !text.contains("Context  ") && !text.contains("●high"),
+        "{text}"
     );
 
     for (state, shown) in [
@@ -810,12 +1101,10 @@ fn the_panel_lists_installed_provider_and_available_sections() {
     assert!(!text.contains("qwen4-standard"), "{text}");
 }
 
-/// Highlighting an Available row says Enter installs it through the
-/// service and how to switch to it, and the effort and context rows, which
-/// do not apply to it, dim and cannot take focus. An older service keeps
-/// the command that downloads it in a terminal.
+/// Available rows offer installation through the service, or a terminal
+/// command on an older service. Neither offers effort or context controls.
 #[test]
-fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
+fn an_available_row_shows_its_command_without_effort_or_context() {
     let mut app = managed_panel(CatalogModelState::Partial("12.3 GB".into()));
     let (actions, mut messages) = mpsc::channel(4);
     app.command("/model", &actions);
@@ -836,7 +1125,7 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
         ),
         "{text}"
     );
-    assert!(!text.contains("Tab then"), "{text}");
+    assert!(!text.contains("to edit"), "{text}");
     assert!(!text.contains("Effective ceiling"), "{text}");
     assert_eq!(
         rows.last().unwrap().to_string(),
@@ -862,13 +1151,10 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
         rows.last().unwrap().to_string(),
         " ↑↓ navigate · enter copy command · escape cancel"
     );
-    for row in rows.iter().filter(|row| {
-        let row = row.to_string();
-        row.starts_with("  Effort") || row.starts_with("  Context")
-    }) {
+    for screen in [&text, &older] {
         assert!(
-            row.spans.iter().all(|span| span.style == role("dim")),
-            "{row:?}"
+            !screen.contains("Context  ") && !screen.contains("●high"),
+            "{screen}"
         );
     }
     // Tab and Shift+Tab stay on the list, and Down from the last row goes
@@ -879,10 +1165,8 @@ fn an_available_row_shows_its_command_and_dims_the_effort_and_context_rows() {
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &actions);
     let text = panel_text(&app, 110);
     assert!(text.contains("→ ✓ qwen4-abliterated"), "{text}");
-    assert!(
-        text.contains("  Effort   off · low · ●high · xhigh"),
-        "{text}"
-    );
+    let text = choose_model(&mut app, &actions, "qwen4-abliterated");
+    assert!(text.contains("→ ●high"), "{text}");
     assert!(text.contains("Effective ceiling"), "{text}");
     assert!(messages.try_recv().is_err());
 }
@@ -1172,7 +1456,7 @@ fn the_search_filters_every_section() {
 }
 
 /// Sections keep their order in a search, but the selection starts on the
-/// best match, so Enter switches to it rather than to a weaker match in an
+/// best match, so Enter opens its controls even with a weaker match in an
 /// earlier section.
 #[test]
 fn a_search_selects_the_best_match_in_any_section() {
@@ -1198,11 +1482,10 @@ fn a_search_selects_the_best_match_in_any_section() {
             "→   claude-mini-5",
         ],
     );
-    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
-    assert_eq!(
-        sent_change(&mut messages),
-        ChatModelChange::Model("claude/claude-mini-5".into())
-    );
+    choose_model(&mut app, &actions, "claude-mini-5");
+    assert!(messages.try_recv().is_err());
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
 
     // Typing moves the selection to the best match too.
     app.command("/model", &actions);
@@ -1210,6 +1493,12 @@ fn a_search_selects_the_best_match_in_any_section() {
         app.key(key(KeyCode::Char(character), KeyModifiers::NONE), &actions);
     }
     assert!(panel_text(&app, 110).contains("→   claude-mini-5"));
+    choose_model(&mut app, &actions, "claude-mini-5");
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Model("claude/claude-mini-5".into())
+    );
 }
 
 /// A refresh of the chat's models, as another client's change sends,
@@ -1760,17 +2049,31 @@ fn the_model_panel_uses_select_bindings_and_literal_effort_arrows() {
     app.command("/model", &tx);
     app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::F(1), KeyModifiers::NONE), &tx);
-    app.key(key(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let list = panel_text(&app, 110);
+    assert!(list.contains("f2 next"), "{list}");
+    app.key(key(KeyCode::F(2), KeyModifiers::NONE), &tx);
     let before = panel_text(&app, 110);
-    assert!(before.contains("●high"), "{before}");
+    assert!(before.contains("  Model  qwen-standard"), "{before}");
+    assert!(before.contains("→ ●high"), "{before}");
+    assert!(rx.try_recv().is_err());
     app.key(key(KeyCode::F(3), KeyModifiers::NONE), &tx);
     assert!(panel_text(&app, 110).contains("●high"));
     app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
-    assert!(panel_text(&app, 110).contains("●low"));
+    assert!(panel_text(&app, 110).contains("→ ●low"));
+    app.key(key(KeyCode::F(1), KeyModifiers::NONE), &tx);
+    assert!(panel_text(&app, 110).contains("→ ●high"));
+    app.key(key(KeyCode::Left, KeyModifiers::NONE), &tx);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(rx.try_recv().is_err());
     app.key(key(KeyCode::F(2), KeyModifiers::NONE), &tx);
-    assert!(rx.try_recv().is_ok());
+    assert_eq!(
+        sent_change(&mut rx),
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("qwen-standard".into()),
+            ChatModelChange::Thinking(ReasoningLevel::Low),
+        ])
+    );
 }
 
 #[test]
@@ -1844,6 +2147,7 @@ fn a_late_catalog_selects_the_default_model_for_preview_and_enter() {
         );
         assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-abliterated");
         while messages.try_recv().is_ok() {}
+        choose_model(&mut app, &actions, "qwen4-abliterated");
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
         assert_eq!(
             sent_change(&mut messages),
@@ -1852,8 +2156,8 @@ fn a_late_catalog_selects_the_default_model_for_preview_and_enter() {
     }
 }
 
-/// With an empty result list, the sliders edit the active model. A catalog
-/// answer can supply a different first match while that edit is in progress.
+/// Empty search results offer no controls. Once a model matches and the
+/// user edits it, a new top search match cannot redirect those edits.
 #[test]
 fn a_late_catalog_keeps_the_model_whose_effort_and_context_were_edited() {
     let (release, released) = std::sync::mpsc::channel();
@@ -1861,14 +2165,35 @@ fn a_late_catalog_keeps_the_model_whose_effort_and_context_were_edited() {
     let mut state = installed_state(&app);
     state.display.model = "qwen4-standard".into();
     state.display.context_tokens = 65_536;
+    state.models.last_mut().unwrap().name = "Deflector".into();
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(16);
     app.command("/model default", &actions);
     assert!(app.model_catalog_reading());
     assert!(app.models.modal.as_ref().unwrap().items(&state).is_empty());
-    for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Tab, KeyCode::Left] {
+    for code in [KeyCode::Tab, KeyCode::Enter] {
+        app.key(key(code, KeyModifiers::NONE), &actions);
+        let rows = panel_text(&app, 110);
+        assert!(
+            rows.contains("Select Model") && rows.contains("No matches"),
+            "{rows}"
+        );
+        while let Ok(action) = messages.try_recv() {
+            assert!(!matches!(action, Action::SetChatModels(_)));
+        }
+    }
+    for _ in 0..4 {
+        app.key(key(KeyCode::Backspace, KeyModifiers::NONE), &actions);
+    }
+    choose_model(&mut app, &actions, "qwen4-standard");
+    for code in [KeyCode::Left, KeyCode::End, KeyCode::Left] {
         app.key(key(code, KeyModifiers::NONE), &actions);
     }
+    let before = panel_text(&app, 110);
+    assert!(
+        before.contains("  ●low") && before.contains("→ Context  "),
+        "{before}"
+    );
     release
         .send(Some(curated(CatalogModelState::Installed)))
         .unwrap();
@@ -1876,6 +2201,11 @@ fn a_late_catalog_keeps_the_model_whose_effort_and_context_were_edited() {
     let modal = app.models.modal.as_ref().unwrap();
     assert_eq!(modal.items(&state)[0].label, "qwen4-abliterated");
     assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-standard");
+    let after = panel_text(&app, 110);
+    assert!(
+        after.contains("  Model  qwen4-standard") && after.contains("  ●low"),
+        "{after}"
+    );
     while messages.try_recv().is_ok() {}
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert_eq!(
@@ -1900,7 +2230,8 @@ fn a_second_refresh_keeps_edits_on_the_model_hidden_by_search() {
     app.set_model_catalog(Some(curated(CatalogModelState::Installed)));
     let (actions, mut messages) = mpsc::channel(16);
     app.command("/model default", &actions);
-    for code in [KeyCode::Tab, KeyCode::Left, KeyCode::Tab, KeyCode::Left] {
+    choose_model(&mut app, &actions, "qwen4-abliterated");
+    for code in [KeyCode::Left, KeyCode::End, KeyCode::Left] {
         app.key(key(code, KeyModifiers::NONE), &actions);
     }
     let ModelCatalog::Managed(mut catalog) = curated(CatalogModelState::Installed) else {
@@ -1947,6 +2278,7 @@ fn a_removed_model_does_not_pass_its_effort_draft_to_the_active_model() {
     let Mode::Panel(panel) = &app.models.modal.as_ref().unwrap().mode else {
         panic!("expected model panel");
     };
+    assert_eq!(panel.focus, Focus::List);
     assert!(panel.changes(&state).is_empty());
 }
 
@@ -1975,6 +2307,7 @@ fn a_late_catalog_keeps_a_manual_search_selection() {
     assert_eq!(modal.highlighted_id(&state).as_ref(), Some(&choice));
     assert_eq!(modal.panel_target(&state).unwrap().id, choice);
     while messages.try_recv().is_ok() {}
+    choose_model(&mut app, &actions, &choice);
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert_eq!(sent_change(&mut messages), ChatModelChange::Model(choice));
 }
@@ -1992,6 +2325,7 @@ fn pasting_a_model_search_updates_the_choice_even_if_the_row_number_is_unchanged
     assert_eq!(modal.selected, 0);
     assert_eq!(modal.panel_target(&state).unwrap().id, "qwen4-standard");
     while messages.try_recv().is_ok() {}
+    choose_model(&mut app, &actions, "qwen4-standard");
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
     assert_eq!(
         sent_change(&mut messages),

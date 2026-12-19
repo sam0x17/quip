@@ -83,6 +83,8 @@ pub struct CodexListing {
     /// Catalog models hidden because Quip can't drive them yet, for
     /// `quip provider show` (`codex.model_not_drivable`).
     pub not_drivable: Vec<String>,
+    /// Explicit requests a pipe-only listing cannot put in its catalog.
+    pub missing: Vec<String>,
 }
 
 /// The inputs of a listing.
@@ -106,23 +108,35 @@ pub struct ListingInput<'a> {
 
 /// Lists a chat's models (EP §5.6.2 item 4): for OpenAI's provider, the
 /// drivable catalog entries Codex's picker shows to an API key (to a
-/// ChatGPT login with `chatgpt`), plus the configured model; for any other
-/// provider, the configured model. Both add `[providers.codex] models`,
-/// with catalog metadata when the slug matches. Non-drivable models are
-/// listed only with `untested`, except through the pipe, which drives them
-/// all.
+/// ChatGPT login with `chatgpt`), plus the configured model. Custom GPT
+/// gateways also list visible API GPTs. Other providers list the configured
+/// model. All add `[providers.codex] models`. A pipe-only route requires
+/// catalog metadata, even for explicit names.
 pub fn listing(input: &ListingInput<'_>) -> CodexListing {
+    listing_with_gateway(input, false)
+}
+
+/// A custom provider configured with a catalog GPT can also serve the
+/// API-visible GPT picker. With a companion pipe, only models requiring
+/// Codex's request shape use it. Uncatalogued extras still go direct.
+pub fn listing_with_gateway(input: &ListingInput<'_>, companion: bool) -> CodexListing {
     let mut listing = CodexListing::default();
     let find = |slug: &str| input.entries.iter().find(|entry| entry.slug == slug);
     let push = |listing: &mut CodexListing, slug: &str| {
         if listing.models.iter().any(|model| model.slug == slug)
             || listing.not_drivable.iter().any(|hidden| hidden == slug)
+            || listing.missing.iter().any(|missing| missing == slug)
             || !is_model_slug(slug)
         {
             return;
         }
         let entry = find(slug).cloned();
-        let drivable = input.pipe || entry.as_ref().is_none_or(CatalogEntry::is_drivable);
+        if input.pipe && entry.is_none() {
+            listing.missing.push(slug.to_owned());
+            return;
+        }
+        let drivable =
+            input.pipe || companion || entry.as_ref().is_none_or(CatalogEntry::is_drivable);
         if !drivable && !input.untested {
             listing.not_drivable.push(slug.to_owned());
             return;
@@ -146,12 +160,14 @@ pub fn listing(input: &ListingInput<'_>) -> CodexListing {
             replaced: None,
         }
     } else {
-        quip_default(input.entries, input.untested || input.pipe)
+        quip_default(input.entries, input.untested || input.pipe || companion)
     };
-    if input.openai {
+    let gateway = gpt_gateway(input.view, input.entries);
+    if input.openai || gateway {
         let mut sorted: Vec<&CatalogEntry> = input
             .entries
             .iter()
+            .filter(|entry| input.openai || entry.slug.starts_with("gpt-"))
             .filter(|entry| entry.is_listed() && (input.chatgpt || entry.in_api()))
             .collect();
         sorted.sort_by_key(|entry| entry.priority.unwrap_or(i64::MAX));
@@ -173,7 +189,12 @@ pub fn listing(input: &ListingInput<'_>) -> CodexListing {
             listing.default_source = source.clone();
         }
         configured => {
-            if let Some(entry) = fallback.model {
+            if let Some(entry) = fallback.model
+                && (input.openai
+                    || (!gateway && !input.pipe)
+                    || (configured.is_none() && input.extra.is_empty())
+                    || listed(&entry.slug, &listing))
+            {
                 if !listed(&entry.slug, &listing) {
                     push(&mut listing, &entry.slug);
                 }
@@ -183,6 +204,10 @@ pub fn listing(input: &ListingInput<'_>) -> CodexListing {
                     listing.default_note = fallback.note();
                 }
             }
+            if listing.default.is_none() {
+                listing.default = listing.models.first().map(|model| model.slug.clone());
+                listing.default_source = "the first listed model".into();
+            }
             if let Some((model, _)) = configured
                 && listing.not_drivable.contains(model)
                 && let Some(default) = &listing.default
@@ -191,13 +216,26 @@ pub fn listing(input: &ListingInput<'_>) -> CodexListing {
                     "{model} uses a tool format Quip doesn't support yet; using {default}"
                 ));
             }
-            if listing.default.is_none() {
-                listing.default = listing.models.first().map(|model| model.slug.clone());
-                listing.default_source = "the first listed model".into();
-            }
         }
     }
     listing
+}
+
+/// Require an actual catalog match in a non-project configuration.
+/// Local providers and arbitrary model aliases keep their own model list.
+pub fn gpt_gateway(view: &CodexConfigView, entries: &[CatalogEntry]) -> bool {
+    let Some((slug, layer)) = view.model() else {
+        return false;
+    };
+    if layer.kind == LayerKind::Project || !slug.starts_with("gpt-") {
+        return false;
+    }
+    let provider = super::provider::effective_provider(view);
+    provider.configured
+        && !super::provider::BUILTIN_PROVIDERS.contains(&provider.id.as_str())
+        && entries
+            .iter()
+            .any(|entry| entry.slug == slug && entry.in_api() && entry.is_listed())
 }
 
 /// A model id Quip lists: printable, without spaces or control

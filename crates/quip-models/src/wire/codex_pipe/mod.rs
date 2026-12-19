@@ -98,7 +98,7 @@ pub use provider::{
     GLOBAL_INSTRUCTIONS, check_started,
 };
 pub use quip_codex_pipe::{
-    AccountKind, AccountSummary, Error as PipeError, ServerInfo, ServiceTier,
+    AccountKind, AccountSummary, Error as PipeError, ServerInfo, ServiceTier, addressable,
 };
 pub use session::{
     CALIBRATION_RETRY, CALIBRATION_RETRY_MAX, CANCEL_WAIT, CONNECTION_IDLE, IDLE_TTL,

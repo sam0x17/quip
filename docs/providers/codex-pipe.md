@@ -14,7 +14,7 @@ transport then follows the login:
 
 | What Quip finds | `transport = "auto"` (the default) |
 | --- | --- |
-| A credential Quip can send itself: an `env_key`, a bearer token, `CODEX_API_KEY`, an `[auth]` command, a gateway such as codex-lb, a provider without auth | Direct to the provider's endpoint; the pipe is never used |
+| A credential Quip can send itself: an `env_key`, a bearer token, `CODEX_API_KEY`, an `[auth]` command, a gateway such as codex-lb, a provider without auth | Direct for ordinary Responses models. See GPT gateways below for models that require the pipe. |
 | Codex's own login, which only Codex can use: a ChatGPT sign-in, an API key in Codex's store, an access-token login | The Codex pipe, while the daemon runs |
 | Codex's default provider with no credential Quip can see | Codex's models are listed as a ChatGPT login lists them, without connecting; the chat's first request for one reads the login through the daemon (`account/read`, which never refreshes a token), then Quip decides as above |
 | Signed out, Amazon Bedrock or Google Cloud, a ChatGPT-hosted backend | Not used; `quip provider check codex` says why |
@@ -23,6 +23,27 @@ Every step also passes two gates: a Codex version Quip hasn't tested is calibrat
 app-server with no credentials before the pipe uses it, and before each request goes out Quip compares what
 Codex recorded with what Quip sent. A difference refuses the turn (`codex.pipe_purity`) before anything reaches
 the model.
+
+## GPT gateways
+
+If your custom provider selects a GPT from the Codex catalog, `/model` also shows the other GPTs
+that Codex lists for API use. Quip reads their names, reasoning levels and context sizes from that
+catalog. The list cannot tell you which models your gateway account can access.
+
+With `transport = "auto"`, ordinary Responses models keep their direct connection. Models such as
+GPT-6.3 Astra and GPT-6.2 Sol require a different request format. Quip can run those through your
+existing Codex daemon using the same provider ID. Your gateway must have its bearer configured in
+Codex or require no login. A profile, environment credentials, environment headers or an auth command
+can differ between the daemon and the chat, so Quip keeps those configurations on the direct path.
+A project's model setting alone cannot enable automatic routing. The daemon uses its own network
+environment. If your gateway relies on a proxy or custom certificate roots, configure them for the
+daemon too or select `transport = "direct"`. The catalog reports request formats. Actual access
+depends on the gateway and on the daemon's configuration when a request starts.
+
+If you only see the ordinary models, check `quip provider show codex` and confirm the Codex daemon
+is running for that home. The picker labels the models that use the pipe. Choosing one does not
+change the connection for other models. With a forced pipe, even manually added models must be
+present in the active Codex catalog.
 
 ## Setup
 

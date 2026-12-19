@@ -26,6 +26,7 @@ const PAGE_OVERLAP: usize = 4;
 #[derive(Default)]
 pub(super) struct Input {
     pub(super) menu: Menu,
+    pub(super) queue_picker: Option<super::queued_draft::QueuePicker>,
     pub(super) goal_commands: super::goal_commands::Queue,
     pub(super) goal_pause: Option<super::interrupt::GoalPause>,
     pub(super) edit_external: bool,
@@ -276,6 +277,9 @@ impl App {
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
         }
+        if self.queue_picker_key(key, actions) {
+            return false;
+        }
         if interrupt && self.compaction.is_some() {
             self.cancel_compaction(actions);
             return false;
@@ -321,9 +325,7 @@ impl App {
                             && matches!(action, TuiInputSubmit | TuiEditorDeleteCharBackward))
                 }
                 AppAgentsFocus => self.can_focus_agents(),
-                AppEditQueued => {
-                    !menu_active && self.editor.is_empty() && self.last_queued_id().is_some()
-                }
+                AppEditQueued => !menu_active && self.editable_queue().is_some(),
                 TuiSelectCancel => menu_active,
                 _ => match action.info().context {
                     Context::AltScreen => self.fullscreen && !menu_open,
@@ -425,11 +427,7 @@ impl App {
             }
             AppToolsExpand => self.toggle_tool_output(),
             AppMessageDequeue => self.restore_queued_inputs(actions, None),
-            AppEditQueued => {
-                if let Some(id) = self.last_queued_id() {
-                    self.restore_queued_inputs(actions, Some(id));
-                }
-            }
+            AppEditQueued => self.edit_queued(actions),
             AppSessionNew | AppSessionTree | AppSessionFork | AppSessionResume => {
                 // Share command handlers, without recording a synthetic command or taking
                 // the draft. A chat switch saves it through the normal send path.
@@ -554,6 +552,7 @@ impl App {
     /// not open over it.
     pub(super) fn dialog_open(&self) -> bool {
         self.trust_open()
+            || self.input.queue_picker.is_some()
             || self.anonymous.prompt.is_some()
             || self.directory_prompt.is_some()
             || self.import_prompt.is_some()

@@ -1,11 +1,126 @@
-//! Reopening a chat only borrows its queued message. The daemon removes
-//! it in the same transaction that accepts the edited prompt.
+//! Choosing a queued message takes that exact input into the editor on
+//! confirmation. Reopening a blocked chat only borrows its queued message.
 use super::*;
+use crossterm::event::KeyEvent;
+use dialog::{ListKey, SelectItem, SelectList};
 
 pub(super) const STALE: &str =
     "The queue or goal changed. Clear this draft to write a new message.";
 
+/// Keep the displayed order fixed while the executor or another terminal
+/// can consume any of these messages.
+pub(super) struct QueuePicker {
+    session: SessionId,
+    branch: BranchId,
+    snapshot: Vec<QueuedInputPreview>,
+    pub(super) list: SelectList,
+}
+
 impl App {
+    pub(super) fn editable_queue(&self) -> Option<(SessionId, BranchId, &[QueuedInputPreview])> {
+        let session = self.session.as_ref()?;
+        let (branch, items) = self.input_queue.as_ref()?;
+        if *branch != self.branch.as_ref()?.id
+            || *branch != session.active_branch
+            || self.pending
+            || self.switching
+            || self.restoring_inputs
+            || !self.editor.is_empty()
+            || self.editing_queued().is_some()
+            || items.is_empty()
+            || items.iter().any(|item| item.id.is_none())
+        {
+            return None;
+        }
+        Some((session.id, *branch, items))
+    }
+
+    pub(super) fn edit_queued(&mut self, actions: &mpsc::Sender<Action>) {
+        let Some((session, branch, items)) = self.editable_queue() else {
+            return;
+        };
+        if let [only] = items {
+            if let Some(id) = only.id {
+                self.restore_queued_inputs(actions, Some(id));
+            }
+            return;
+        }
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                // Keep delivery visible even when the preview is clipped.
+                let kind = match item.kind {
+                    QueuedInputKind::Steering => "Steering",
+                    QueuedInputKind::FollowUp
+                        if item.goal_id.is_some() && item.goal_id != self.displayed_goal_id() =>
+                    {
+                        "Previous goal"
+                    }
+                    QueuedInputKind::FollowUp if item.goal_id.is_some() => "Goal",
+                    QueuedInputKind::FollowUp => "Follow-up",
+                };
+                SelectItem::new(
+                    index.to_string(),
+                    format!("{}. {kind} · {}", index + 1, item.preview.trim()),
+                    "",
+                )
+            })
+            .collect();
+        let mut list = SelectList::new(rows, 6);
+        list.set_selected_index(items.len() - 1);
+        self.input.queue_picker = Some(QueuePicker {
+            session,
+            branch,
+            snapshot: items.to_vec(),
+            list,
+        });
+        self.reset_selection();
+    }
+
+    // Always offer a way out without taking an item. The shortcut that
+    // opened the chooser is available even with both cancel keys unbound.
+    pub(super) fn queue_cancel_action(&self) -> KeyAction {
+        [KeyAction::TuiSelectCancel, KeyAction::AppClear]
+            .into_iter()
+            .find(|&action| !self.keymap.keys(action).is_empty())
+            .unwrap_or(KeyAction::AppEditQueued)
+    }
+
+    pub(super) fn queue_picker_key(
+        &mut self,
+        key: KeyEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        let Some(mut picker) = self.input.queue_picker.take() else {
+            return false;
+        };
+        if self.keymap.matches(self.queue_cancel_action(), &key) {
+            return true;
+        }
+        match picker.list.key_with(key, &self.keymap) {
+            ListKey::Cancel => {}
+            ListKey::Moved | ListKey::Ignored => self.input.queue_picker = Some(picker),
+            ListKey::Confirm => {
+                let item = &picker.snapshot[picker.list.selected_index()];
+                if let Some(id) = item.id
+                    && self
+                        .editable_queue()
+                        .is_some_and(|(session, branch, items)| {
+                            session == picker.session
+                                && branch == picker.branch
+                                && items.contains(item)
+                        })
+                {
+                    self.restore_queued_inputs(actions, Some(id));
+                } else {
+                    self.status = "The queue or draft changed. No message was taken.".into();
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn editing_queued(&self) -> Option<QueuedDraftId> {
         self.editor.queued.and_then(QueuedText::id)
     }
@@ -126,7 +241,7 @@ mod tests {
         app.editor.clear();
         app.update(offer());
         assert_eq!(app.editor.text(), text);
-        assert!(app.last_queued_id().is_none());
+        assert!(app.editable_queue().is_none());
         assert!(!app.pending);
         app.editor.select(0, text.len());
         app.editor.insert("Edited once").unwrap();
@@ -284,7 +399,7 @@ mod tests {
         app.editor.kill_to_start();
         assert!(app.editor.is_empty());
         assert!(app.editing_queued().is_none());
-        assert_eq!(app.last_queued_id(), Some(draft.input_id));
+        assert_eq!(app.editable_queue().unwrap().2[0].id, Some(draft.input_id));
         app.editor.undo();
         assert_eq!(app.editing_queued(), Some(draft));
         app.editor.clear();

@@ -410,6 +410,23 @@ impl CodexConfig {
         }
     }
 
+    /// A daemon thread runs outside the chat's environment. Only a custom
+    /// provider with self-contained credentials can be shared automatically.
+    /// In particular, never move a credential command to another process.
+    pub fn shared_gateway(&self, endpoint: &CodexEndpoint) -> bool {
+        self.profile.is_none()
+            && self.tables.get(&endpoint.provider_id).is_some_and(|table| {
+                table.env_key.is_none()
+                    && table.auth.is_none()
+                    && table.env_http_headers.is_empty()
+                    && !table.gateway_oauth
+            })
+            && match &endpoint.bearer {
+                Some(bearer) => bearer.source == CredentialSource::BearerToken,
+                None => !endpoint.requires_openai_auth,
+            }
+    }
+
     /// The ids of the merged provider tables.
     pub fn provider_ids(&self) -> impl Iterator<Item = &str> {
         self.tables.keys().map(String::as_str)

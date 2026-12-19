@@ -1293,30 +1293,237 @@ fn tab_queues_a_follow_up_only_for_an_active_turn_and_enter_steers() {
     }
 }
 
-#[test]
-fn shift_left_edits_only_the_displayed_last_message_when_the_editor_is_empty() {
-    use quip_types::{NodeId, QueuedInputPreview};
-    let mut app = attached();
-    let branch = app.branch.as_ref().unwrap().id;
-    let last = NodeId::new();
-    let preview = |id| QueuedInputPreview {
-        id: Some(id),
+fn queued(text: &str) -> quip_types::QueuedInputPreview {
+    quip_types::QueuedInputPreview {
+        id: Some(quip_types::NodeId::new()),
         goal_id: None,
         kind: QueuedInputKind::FollowUp,
-        preview: "draft".into(),
-    };
-    app.input_queue = Some((branch, vec![preview(NodeId::new()), preview(last)]));
+        preview: text.into(),
+    }
+}
+
+#[test]
+fn shift_left_edits_a_single_identified_message_directly_only_in_an_empty_editor() {
+    let mut app = attached();
+    let branch = app.branch.as_ref().unwrap().id;
+    let only = queued("draft");
+    app.input_queue = Some((branch, vec![only.clone()]));
     let (tx, mut rx) = mpsc::channel(4);
     let edit = key(KeyCode::Left, KeyModifiers::SHIFT);
     app.editor.set_text("unsent").unwrap();
     app.key(edit, &tx);
     assert!(rx.try_recv().is_err());
+    assert!(!app.dialog_open());
     assert_eq!(app.editor.text(), "unsent");
     app.editor.clear();
+    assert!(document(&mut app).contains("Shift+Left edit queued message"));
     app.key(edit, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInput {
         branch_id, id, ..
-    }) if id == last && branch_id == branch));
+    }) if Some(id) == only.id && branch_id == branch));
+}
+
+#[test]
+fn queued_picker_keeps_display_order_and_edits_the_chosen_id_across_a_refresh() {
+    use crate::{editor::QueuedText, network::Update};
+    let mut app = attached();
+    app.run = Some(running(&app));
+    let branch = app.branch.as_ref().unwrap().id;
+    let mut earlier = queued("same preview");
+    earlier.kind = QueuedInputKind::Steering;
+    let chosen = queued("same preview");
+    let id = chosen.id.unwrap();
+    let last = queued("last");
+    app.input_queue = Some((branch, vec![earlier, chosen.clone(), last.clone()]));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(key(KeyCode::Left, KeyModifiers::SHIFT), &tx);
+    assert!(document(&mut app).contains("→ 3. Follow-up · last"));
+    assert!(document(&mut app).contains("1. Steering · same preview"));
+    app.key(plain(KeyCode::Up), &tx);
+    assert!(document(&mut app).contains("→ 2. Follow-up · same preview"));
+    // The earlier message was consumed, and a new one arrived.
+    let new = queued("new");
+    app.update(Update::InputQueue {
+        branch_id: branch,
+        items: vec![chosen, last.clone(), new.clone()],
+    });
+    assert!(rx.try_recv().is_err());
+    app.key(plain(KeyCode::Enter), &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::TakeQueuedInput {
+        id: taken, branch_id, ..
+    }) if taken == id && branch_id == branch));
+    assert!(app.restoring_inputs && !app.dialog_open());
+    app.update(Update::RestoredInputs(vec![quip_types::QueuedInput {
+        id,
+        kind: QueuedInputKind::FollowUp,
+        text: "/close\ncomplete text".into(),
+        expanded: None,
+        attachments: vec![],
+    }]));
+    assert_eq!(app.input_queue, Some((branch, vec![last, new])));
+    app.editor.insert(" edited").unwrap();
+    let handoff = app.snapshot_for_update().unwrap();
+    app.editor.clear();
+    app.restore_after_update(handoff);
+    assert_eq!(app.editor.text(), "/close\ncomplete text edited");
+    assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn queued_picker_cancels_locally_and_keeps_the_rebound_keys_on_a_short_screen() {
+    let (mut app, mut terminal) = fullscreen_chat(1, 24, 7);
+    app.run = Some(running(&app));
+    let branch = app.branch.as_ref().unwrap().id;
+    app.input_queue = Some((branch, (0..15).map(|_| queued("wide 絵\nnext")).collect()));
+    let original = app.input_queue.clone();
+    let (tx, mut rx) = mpsc::channel(4);
+    app.key(key(KeyCode::Left, KeyModifiers::SHIFT), &tx);
+    app.event(Event::Paste("never inserted".into()), &tx);
+    app.key(plain(KeyCode::PageUp), &tx);
+    redraw(&mut app, &mut terminal);
+    assert!(
+        screen(&terminal)
+            .join("\n")
+            .contains("→ 9. Follow-up · wide")
+    );
+    app.key(plain(KeyCode::Esc), &tx);
+    assert!(!app.dialog_open() && app.editor.is_empty());
+    assert_eq!(app.input_queue, original);
+
+    bind(
+        &mut app,
+        &[
+            (AppEditQueued, "f2"),
+            (TuiSelectUp, "f3"),
+            (TuiSelectConfirm, "f4"),
+            (TuiSelectCancel, "f6"),
+        ],
+    );
+    assert!(
+        app.keymap
+            .hotkeys(true)
+            .contains("Choose a queued message to edit")
+    );
+    assert!(document(&mut app).contains("F2 choose a queued message to edit"));
+    app.key(function(2), &tx);
+    app.key(function(3), &tx);
+    app.key(plain(KeyCode::Enter), &tx);
+    let shown = document(&mut app);
+    assert!(shown.contains("→ 14. Follow-up · wide 絵 next"));
+    assert!(shown.contains("f4 edit  f6 cancel"));
+    app.key(plain(KeyCode::Down), &tx);
+    assert!(document(&mut app).contains("→ 15. Follow-up · wide"));
+    app.key(function(6), &tx);
+    assert!(!app.dialog_open() && app.editor.is_empty());
+    bind(
+        &mut app,
+        &[
+            (AppEditQueued, "f2"),
+            (TuiSelectConfirm, "f2"),
+            (TuiSelectCancel, ""),
+        ],
+    );
+    app.key(function(2), &tx);
+    assert!(document(&mut app).contains("ctrl+c cancel"));
+    app.key(ctrl('c'), &tx);
+    assert!(!app.dialog_open() && app.editor.is_empty());
+    bind(
+        &mut app,
+        &[(AppEditQueued, "f2"), (TuiSelectCancel, ""), (AppClear, "")],
+    );
+    app.key(function(2), &tx);
+    assert!(document(&mut app).contains("f2 cancel"));
+    app.key(function(2), &tx);
+    assert!(!app.dialog_open() && app.editor.is_empty());
+    assert_eq!(app.input_queue, original);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_delayed_model_panel_waits_for_the_queue_chooser() {
+    use crate::app::tests::{chat_model_update, model_state};
+    let mut app = attached();
+    let branch = app.branch.as_ref().unwrap().id;
+    app.input_queue = Some((branch, vec![queued("first"), queued("second")]));
+    let (tx, mut rx) = mpsc::channel(4);
+    app.command("/model", &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(_))));
+    app.key(key(KeyCode::Left, KeyModifiers::SHIFT), &tx);
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    assert!(!app.chat_model_needs_tick());
+    assert!(!app.apply_requested_chat_model(&tx));
+    assert!(document(&mut app).contains("Edit queued message"));
+    app.key(plain(KeyCode::Esc), &tx);
+    assert!(app.chat_model_needs_tick());
+    assert!(app.apply_requested_chat_model(&tx));
+    assert!(document(&mut app).contains("Select Model"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn queued_picker_never_substitutes_a_neighbor_or_overwrites_a_new_draft() {
+    let (tx, mut rx) = mpsc::channel(4);
+    for change in 0..5 {
+        let mut app = attached();
+        let branch = app.branch.as_ref().unwrap().id;
+        let mut items = vec![queued("other"), queued("selected")];
+        app.input_queue = Some((branch, items.clone()));
+        app.key(key(KeyCode::Left, KeyModifiers::SHIFT), &tx);
+        match change {
+            0 => items[1] = queued("selected"),
+            1 => items[1].preview = "changed".into(),
+            2 => {
+                items.pop();
+            }
+            3 => app.editor.set_text("arrived on reconnect").unwrap(),
+            _ => app.session.as_mut().unwrap().active_branch = quip_types::BranchId::new(),
+        }
+        app.update(crate::network::Update::InputQueue {
+            branch_id: branch,
+            items,
+        });
+        app.key(plain(KeyCode::Enter), &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(!app.dialog_open());
+        assert!(app.status.contains("No message was taken"));
+        if change == 3 {
+            assert_eq!(app.editor.text(), "arrived on reconnect");
+        }
+    }
+}
+
+#[test]
+fn reattaching_discards_the_unconfirmed_choice_and_legacy_rows_cannot_be_taken_by_position() {
+    use crate::network::Update;
+    let mut app = attached();
+    let branch = app.branch.clone().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let edit = key(KeyCode::Left, KeyModifiers::SHIFT);
+    app.input_queue = Some((branch.id, vec![queued("one"), queued("two")]));
+    app.key(edit, &tx);
+    assert!(app.dialog_open());
+    app.update(Update::Attached {
+        session: Box::new(app.session.clone().unwrap()),
+        branch: branch.clone(),
+        ephemeral: false,
+        nodes: vec![],
+        run: None,
+        summaries: vec![],
+        names: Default::default(),
+    });
+    let mut legacy = queued("older daemon");
+    legacy.id = None;
+    app.update(Update::InputQueue {
+        branch_id: branch.id,
+        items: vec![legacy],
+    });
+    app.key(edit, &tx);
+    assert!(!app.dialog_open());
+    assert!(document(&mut app).contains("edit all queued messages"));
+    assert!(app.editor.is_empty());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

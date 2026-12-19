@@ -360,5 +360,5 @@ fn steering_in_a_chat_with_a_blocked_goal_is_pending_for_the_active_turn() {
     assert_eq!(shown[heading + 3].trim(), "then report");
     assert_eq!(shown[heading + 4].trim(), "…");
     assert!(row(&shown, "Queued goal follow-ups") > heading);
-    row(&shown, "Shift+Left edit last queued message");
+    row(&shown, "Shift+Left choose a queued message to edit");
 }

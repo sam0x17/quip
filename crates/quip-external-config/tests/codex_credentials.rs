@@ -939,6 +939,46 @@ fn the_drivable_filter_hides_lite_and_code_mode_models_unless_untested() {
 }
 
 #[test]
+fn a_forced_pipe_requires_catalog_entries_even_for_explicit_models() {
+    let entries = vec![
+        entry("ordinary", 0, false, None),
+        entry("available", 1, true, None),
+    ];
+    let tree = Tree::new();
+    tree.file(USER, "model = \"stale\"\n");
+    let view = view_with(&[]);
+    let config = load(&tree, &view, None);
+    let extras = vec!["missing".to_owned(), "available".to_owned()];
+    let input = ListingInput {
+        view: &config.view,
+        entries: &entries,
+        openai: false,
+        untested: true,
+        extra: &extras,
+        pipe: true,
+        chatgpt: false,
+    };
+    let filtered = listing(&input);
+    assert_eq!(filtered.missing, ["stale", "missing"]);
+    assert_eq!(filtered.models.len(), 1);
+    assert_eq!(filtered.default.as_deref(), Some("available"));
+    let absent = listing(&ListingInput {
+        extra: &[],
+        ..input
+    });
+    assert!(absent.default.is_none() && absent.models.is_empty());
+    let unset = Tree::new();
+    unset.file(USER, "");
+    let base = load(&unset, &view, None);
+    let implicit = listing(&ListingInput {
+        view: &base.view,
+        extra: &[],
+        ..input
+    });
+    assert_eq!(implicit.default.as_deref(), Some("ordinary"));
+}
+
+#[test]
 fn listing_follows_the_provider_and_the_configured_model() {
     let entries = vec![
         entry("lite-default", 0, true, Some("code_mode_only")),

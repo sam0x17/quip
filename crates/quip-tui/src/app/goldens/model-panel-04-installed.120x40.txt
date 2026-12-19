@@ -19,22 +19,22 @@
 
 
 
+
+
+
+
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
  Select Model
- Models available from this daemon
+ Choose a model, then its reasoning effort.
 > standard
 
   Installed
 →   qwen4-standard  not measured · loads on first use (about 20 s)
 
-  Effort   off · ●low · high · xhigh  Tab then ←→
-  Context  16k ─ 33k ─ ●66k (max) (not measured)
+  Model Name: Qwen4 35B A3B Standard (8-bit).
 
-  Model Name: Qwen4 35B A3B Standard (8-bit). Enter applies the model, effort and context together.
-  Effective ceiling 65,536 tokens (not measured on this host).
-
- ↑↓ navigate · enter apply · ctrl+s set as default · escape cancel
+ ↑↓ navigate · enter next · ctrl+s set as default · escape cancel
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 /work/fixture/project (main)
 ○ 0.0% (auto)                                                                     (oMLX) qwen4-abliterated • high • 256K

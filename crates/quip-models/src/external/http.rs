@@ -149,6 +149,15 @@ impl EndpointKey {
         )
     }
 
+    /// Bind an automatic gateway route to both its daemon and the
+    /// separately resolved destination. Neither key contains credentials.
+    pub(crate) fn for_gateway(&self, gateway: &Self) -> Self {
+        Self::of(
+            Family::OpenAiResponses,
+            &format!("codex-gateway://{}/{}", self.as_str(), gateway.as_str()),
+        )
+    }
+
     /// The claude-session transport's key (CT §6.2): the Anthropic family
     /// and `claude-session://<sha16 of the config dir's real path>/<profile>/
     /// <ANTHROPIC_BASE_URL host, or "default">`. Its seals never replay on

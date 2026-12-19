@@ -603,27 +603,31 @@ pub async fn codex_checks(
         Outcome::Unusable
     };
     if let Some(Err(text)) = &connected {
-        if ready {
+        if ready && !report.mixed_gateway {
             outcome = Outcome::Unreachable;
         }
         push(
             "providers.codex.daemon",
-            Level::Failed,
+            if report.mixed_gateway {
+                Level::Notice
+            } else {
+                Level::Failed
+            },
             format!("Quip couldn't use the Codex daemon: {text}"),
         );
     }
     for (name, level, detail) in pipe_lines(report, mode) {
         push(name, level, detail);
     }
-    // A daemon too old for the pipe refuses every request of the login the
-    // pipe serves (CP §12.3).
+    // The pipe refuses every request when it cannot verify the minimum
+    // daemon version (CP §12.3).
     if ready
-        && piped.is_some()
+        && (piped.is_some() || (report.gateway_pipe && !report.mixed_gateway))
         && report
             .pipe
             .as_ref()
             .and_then(|pipe| pipe.server.as_ref())
-            .is_some_and(|server| server.too_old)
+            .is_some_and(|server| server.too_old || server.version.is_none())
     {
         outcome = Outcome::Unusable;
     }
@@ -670,6 +674,15 @@ pub async fn codex_checks(
         }
     }
     for notice in &report.notices {
+        // A working direct route is enough for doctor. Keep optional
+        // model requirements in provider show and provider check.
+        if mode == Mode::Doctor
+            && ready
+            && !report.gateway_pipe
+            && notice.code == "codex.gateway_pipe"
+        {
+            continue;
+        }
         let name = match notice.code {
             "codex.project_untrusted" => "providers.codex.project",
             "codex.managed_may_apply" => "providers.codex.managed",
@@ -702,6 +715,11 @@ fn pipe_lines(report: &CodexReport, mode: Mode) -> Vec<(&'static str, Level, Str
             Level::Notice,
             "Codex pipe once Quip reads Codex's login through the daemon".into(),
         )),
+        TransportChoice::Direct if report.gateway_pipe => lines.push((
+            "providers.codex.transport",
+            Level::Ok,
+            "Codex pipe for models requiring Responses Lite or code-only tools, direct for ordinary Responses".into(),
+        )),
         TransportChoice::Direct if mode == Mode::Check => lines.push((
             "providers.codex.transport",
             Level::Ok,
@@ -725,29 +743,38 @@ fn pipe_lines(report: &CodexReport, mode: Mode) -> Vec<(&'static str, Level, Str
         TransportChoice::Guidance { .. } => {}
     }
     if let Some(server) = &pipe.server {
-        let version = server.version.as_deref().unwrap_or("of an unknown version");
-        let (level, detail) = if server.too_old {
-            (
-                Level::Failed,
+        let blocked = if report.mixed_gateway {
+            Level::Notice
+        } else {
+            Level::Failed
+        };
+        let (level, detail) = match server.version.as_deref() {
+            None => (
+                blocked,
+                format!(
+                    "The Codex pipe could not read the daemon version ({})",
+                    quip_models::wire::codex_pipe::VERSION_BLOCKED
+                ),
+            ),
+            Some(version) if server.too_old => (
+                blocked,
                 format!(
                     "Codex {version} is older than {}, the oldest the Codex pipe runs on ({})",
                     quip_models::wire::codex_pipe::MIN_CODEX_PIPE,
                     quip_models::wire::codex_pipe::VERSION_BLOCKED
                 ),
-            )
-        } else if server.tested {
-            (
+            ),
+            Some(version) if server.tested => (
                 Level::Ok,
                 format!("Codex {version} answers on the daemon socket"),
-            )
-        } else {
-            (
+            ),
+            Some(version) => (
                 Level::Notice,
                 format!(
                     "Codex {version} answers on the daemon socket but isn't tested with the \
                      Codex pipe; it is calibrated once and every request is checked"
                 ),
-            )
+            ),
         };
         lines.push(("providers.codex.daemon", level, detail));
         match server.originator.as_deref() {
@@ -988,6 +1015,9 @@ impl CodexReport {
         }
         if let Some(pipe) = pipe {
             let transport = match pipe.choice {
+                TransportChoice::Direct if self.gateway_pipe => {
+                    Some("direct and Codex pipe, by model")
+                }
                 TransportChoice::Direct => Some("direct"),
                 TransportChoice::Pipe { .. } => Some("Codex pipe"),
                 TransportChoice::Refine => Some("Codex pipe, once it reads Codex's login"),

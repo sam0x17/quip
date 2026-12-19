@@ -1,7 +1,7 @@
 //! `/model` with the host's curated catalog, on a fullscreen chat: the
 //! daemon's model under Installed, a Claude model under its provider, and
 //! the standard model, half downloaded, under Available. Highlighting it
-//! dims the effort and context rows and names what installs it. With an
+//! shows how to install it. A served model opens its own level list. With an
 //! external endpoint its model is under Inference server, and a note
 //! replaces the Available section.
 
@@ -112,6 +112,11 @@ fn model_panel_screens_match_their_goldens() {
         chat_model_update(&mut app, &state, None);
         app.command("/model standard", &actions);
         goldens.check("model-panel-04-installed", &mut app, width, height);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &actions,
+        );
+        goldens.check("model-panel-05-effort", &mut app, width, height);
     }
     goldens.finish("model-panel");
 }

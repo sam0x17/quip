@@ -148,8 +148,7 @@ fn the_context_row_pins_and_releases_a_full_window() {
             state.display.context_tokens = state.preferences.context_tokens.unwrap_or(default);
             chat_model_update(&mut app, &state, None);
             let (actions, mut messages) = mpsc::channel(8);
-            app.command("/model", &actions);
-            press(&mut app, &actions, KeyCode::Up);
+            open_chat_context(&mut app, &actions);
             let code = if pin { KeyCode::End } else { KeyCode::Home };
             let before = panel_text(&app, 120);
             for modifier in [KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
@@ -193,7 +192,18 @@ fn context_slider_keeps_bare_keys_and_accepts_modified_confirmation() {
     ]));
     let (actions, mut messages) = mpsc::channel(8);
     app.command("/model", &actions);
-    press(&mut app, &actions, KeyCode::Up);
+    // The rebound confirmation opens the next step. Bare slider keys
+    // retain their editing behavior there.
+    press(&mut app, &actions, KeyCode::Home);
+    assert!(panel_text(&app, 120).contains("→ ●high"));
+    press(&mut app, &actions, KeyCode::End);
+    let context = panel_text(&app, 120);
+    assert!(context.contains("→ Context"));
+    assert!(
+        context.contains("ctrl+end apply") && !context.contains("home/ctrl+end apply"),
+        "{context}"
+    );
+    assert!(!context.contains("1.0M (pinned)"));
     press(&mut app, &actions, KeyCode::End);
     assert!(panel_text(&app, 120).contains("1.0M (pinned)"));
     press(&mut app, &actions, KeyCode::Home);
@@ -241,7 +251,10 @@ fn model_panel_omits_unbound_actions() {
     app.command("/model", &actions);
     let rows = app.model_rows(120, 40).unwrap().0;
     assert_eq!(rows.last().unwrap().to_string(), " ↑↓ navigate");
-    assert!(!panel_text(&app, 120).contains(" applies the model"));
+    assert!(!panel_text(&app, 120).contains("enter next"));
+    press(&mut app, &actions, KeyCode::Tab);
+    let rows = app.model_rows(120, 40).unwrap().0;
+    assert_eq!(rows.last().unwrap().to_string(), " ↑↓ choose · End context");
 }
 
 #[test]
@@ -1277,7 +1290,8 @@ fn the_context_row_names_an_unmeasured_ceiling_and_offers_a_re_probe() {
     chat_model_update(&mut app, &state, None);
     let (actions, mut messages) = mpsc::channel(8);
     app.command("/model", &actions);
-    press(&mut app, &actions, KeyCode::Up);
+    choose_model(&mut app, &actions, "qwen4-abliterated");
+    press(&mut app, &actions, KeyCode::End);
     let text = panel_text(&app, 120);
     let slider = text
         .lines()
@@ -1315,12 +1329,20 @@ fn the_context_row_names_an_unmeasured_ceiling_and_offers_a_re_probe() {
     assert!(app.probe.modal.is_none());
     assert_eq!(panel_text(&app, 120), stepped);
     assert!(sent(&mut messages).is_empty());
-    // With a search typed, `p` types.
+    // On the list, `p` continues a search. A retained search must not
+    // swallow the probe key after the user returns to Context.
+    press(&mut app, &actions, KeyCode::Esc);
     press(&mut app, &actions, KeyCode::Char('q'));
-    press(&mut app, &actions, KeyCode::Up);
     press(&mut app, &actions, KeyCode::Char('p'));
+    assert!(panel_text(&app, 120).contains("> qp"));
     assert!(app.probe.modal.is_none());
     assert!(sent(&mut messages).is_empty());
+    press(&mut app, &actions, KeyCode::Backspace);
+    choose_model(&mut app, &actions, "qwen4-abliterated");
+    press(&mut app, &actions, KeyCode::End);
+    press(&mut app, &actions, KeyCode::Char('p'));
+    assert!(app.probe.modal.is_some());
+    assert_eq!(sent(&mut messages), [CapacityCommand::Status]);
 }
 
 #[test]
@@ -1338,16 +1360,18 @@ fn a_hot_default_waits_for_the_engine_probe_target_to_catch_up() {
     app.set_model_catalog(Some(ModelCatalog::Managed(catalog)));
     let (actions, mut messages) = mpsc::channel(16);
     app.command("/model", &actions);
-    press(&mut app, &actions, KeyCode::Up);
+    choose_model(&mut app, &actions, "qwen4-abliterated");
+    press(&mut app, &actions, KeyCode::End);
     let mut old = status(None);
     old.probe_model = Some("qwen4-abliterated".into());
     capacity(&mut app, old.clone());
     // The old engine target is no longer the saved default.
     press(&mut app, &actions, KeyCode::Char('p'));
     assert!(app.probe.modal.is_none());
-    for code in [KeyCode::Down, KeyCode::Down, KeyCode::Tab, KeyCode::Tab] {
-        press(&mut app, &actions, code);
-    }
+    press(&mut app, &actions, KeyCode::Esc);
+    press(&mut app, &actions, KeyCode::Down);
+    choose_model(&mut app, &actions, "qwen4-standard");
+    press(&mut app, &actions, KeyCode::End);
     assert!(panel_text(&app, 110).contains("quip restart"));
     // The new default is not the probe target. Older replies cannot
     // establish the target either.
@@ -1459,11 +1483,11 @@ fn the_context_row_is_read_only_while_probing_and_reread_after_applied() {
     sent(&mut messages);
     capacity(&mut app, status(Some(run(CapacityPhase::Measuring, 2))));
     press(&mut app, &actions, KeyCode::Esc);
-    app.command("/model", &actions);
-    press(&mut app, &actions, KeyCode::Up);
+    open_chat_context(&mut app, &actions);
     let text = panel_text(&app, 120);
     assert!(text.contains("→ Context  probing…"), "{text}");
-    assert!(text.contains(" probing… · ↑↓ navigate"), "{text}");
+    assert!(text.contains(" probing… · up levels"), "{text}");
+    assert!(!text.contains("End pins"), "{text}");
     app.set_keymap(crate::keymap::Keymap::test_bindings(&[(
         crate::keymap::Action::AppModelsSave,
         "end ctrl+end",

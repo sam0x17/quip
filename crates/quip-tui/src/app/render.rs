@@ -599,7 +599,8 @@ impl App {
                 document,
                 prompts,
                 dock,
-                cursor: (!self.allocation_open()).then_some((cursor.0, cursor.1.saturating_add(2))),
+                cursor: (!self.allocation_open() && !self.choosing_effort())
+                    .then_some((cursor.0, cursor.1.saturating_add(2))),
             };
         }
         if let Some(modal) = &mut self.settings {
@@ -706,6 +707,16 @@ impl App {
         if let Some(rows) = self.reload_rows(width) {
             dock.extend(rows);
             dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
+        if let Some(picker) = &self.input.queue_picker {
+            dock.push(upper_rule.unwrap_or_else(|| rule(width, self.border_style())));
+            self.push_queue_picker(&mut dock, &picker.list, width, height);
             return Surface {
                 document,
                 prompts,
@@ -1393,6 +1404,10 @@ impl App {
             }
         }
 
+        // Keep the running model distinct from the draft above the levels.
+        if self.choosing_effort() && !self.allocation_open() {
+            model.insert_str(0, "Active: ");
+        }
         let location = if self.input.closing {
             Line::styled(
                 truncate("Waiting for pause confirmation…", width, "..."),

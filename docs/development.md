@@ -6577,8 +6577,9 @@ max_concurrent_requests = 4
 - **In the terminal.** `/model` lists the rows with the `[Claude]` badge
   (or `[Codex]`, followed by "untested" for an untested Codex model) and
   names the endpoint host on the name line ("Model Name: Claude Opus
-  5.5 via llm-gateway.example.com"). The Effort and Context rows follow the
-  highlighted model: a Claude row lists its efforts (`low` to `max`) and its
+  5.5 via llm-gateway.example.com"). Press Enter to see that
+  model's reasoning levels and context settings. A Claude model has its
+  own efforts (`low` to `max`) and its
   own ceilings, and a 1M model reads `200K ─ ●400K (Recommended) ─ 1M`, so
   1M is one Right away. Home selects the default. Choosing the default
   saves `Context(None)`, any other choice `Context(Some(tokens))`, and an
@@ -7008,14 +7009,17 @@ max_concurrent_requests = 4
   version and models; they are listed once it answers."), hidden under
   `auto` and unavailable under `on`, until the next look has the answers.
   A request for a Codex model waits for them. A provider named `OpenAI`,
-  as Codex decides it, lists the catalog's API models by priority; any other
-  lists its `model`, the extra `models` and Codex's default. Listed models
+  as Codex decides it, lists the catalog's API models by priority. A custom
+  gateway configured outside the project with a visible API GPT also lists
+  the other visible API GPTs in that order. The configured model and
+  explicit extras remain available on supported routes. Listed models
   are `codex/<slug>` with `display_id` set to the slug, the badge `Codex`,
   the catalog's reasoning levels as efforts with Codex's default, images
   when the catalog's input modalities include them, and context choices up
   to Codex's effective window (the window at its effective percent, 95% by
-  default). Models that use Responses Lite or a code-mode tool format are
-  hidden (`codex.model_not_drivable`) unless `untested_models = true`, which
+  default). Models that require Responses Lite or code-only tools use the
+  Codex pipe when available on that route. A direct-only listing hides
+  them (`codex.model_not_drivable`) unless `untested_models = true`, which
   lists them marked "untested". `model` from the layers is the default; when
   it is not listed, Codex's default is. When either is not drivable, the next
   drivable model is, with a `codex.default_replaced` notice.
@@ -7084,7 +7088,7 @@ login, logout, resume, fork or compaction, or the daemon's shutdown path.
 No test touches a real `CODEX_HOME` or `/tmp/codex-daemon-<uid>`.
 
 `quip-models`' `wire::codex_pipe` is the transport's model provider
-(`ModelProvider::CodexPipe`), which nothing routes to yet. A `CodexPipe` owns
+(`ModelProvider::CodexPipe`). A `CodexPipe` owns
 one `CODEX_HOME`'s connection, its session threads and its leases; providers
 for that home share it. A fresh thread gets `thread/start` with Quip's system
 prompt, its tools in the `quip` namespace, the per-thread overrides, the pure
@@ -7367,7 +7371,8 @@ QUIP_TEST_REAL_CODEX="$(command -v codex)" cargo test -p quip-external-config \
 A login only Codex can use, a ChatGPT sign-in, an API key in Codex's
 credential store or an access-token login, goes through the Codex pipe
 while the user's Codex daemon runs (`codex app-server daemon start`); a
-credential Quip can send itself stays direct. `docs/providers/codex-pipe.md`
+credential Quip can send itself normally stays direct. A GPT gateway
+can use both transports in one chat. `docs/providers/codex-pipe.md`
 is the user's page; the design is `codex-pipe-transport.md` (CP).
 
 ```toml
@@ -7391,6 +7396,15 @@ service_tier = "default"      # default | inherit | fast | flex
   request reads `account/read {refreshToken: false}` through the pipe
   (`ExternalProviders::prepare_codex`, at most 5 s; a failure stands 10 s),
   then resolves again.
+- **GPT gateways.** With automatic transport and the pipe enabled, a
+  custom provider with a fixed bearer or no authentication can use the
+  matching trusted daemon for catalog entries that require Codex's wire
+  format. Quip excludes profiles, credential overrides, command or
+  environment credentials, and environment headers. Each eligible model
+  shares a pipe route using the same provider ID and only those catalog
+  entries. Ordinary Responses models keep their direct route and permits.
+  A missing or untrusted daemon leaves direct models usable. Explicit
+  pipe selection requires a catalog entry for every model.
 - **Routes.** `ReadyCodex` holds either the direct `ResponsesProvider` or a
   `PipeRoute`: the home's shared `CodexPipe`, the login kind, the provider
   id, the pure catalog written under `$QUIP_STATE/codex-pipe/catalog` for
@@ -8902,7 +8916,7 @@ change a shortcut and run `/hotkeys` to see the active shortcuts.
 | Ctrl-X | Copy the last assistant reply on the active branch. In fullscreen, ` Copied! ` flashes at the top right instead of a transcript notice. In fullscreen with `[ui] copy_on_select = false`, a transcript or editor selection is copied instead and stays selected; ` Copying… ` shows while that copy runs, and then ` Copied! ` as well, also after an OSC 52 copy |
 | Shift-Ctrl-D | Write the debug log, as `/debug` does, from anywhere in the chat |
 | Up / Down | Move through the draft or browse input history |
-| Shift-Left | Edit the last queued message when the editor is empty |
+| Shift-Left | Choose a queued message to edit when the editor is empty |
 | Alt-Up | Restore all queued messages to the editor |
 | Tab | Complete the current selection or queue a plain follow-up during active work |
 | Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. It also expands or collapses the startup header and the listing of loaded resources below it. Ctrl-T's choice is saved as the default |
@@ -9474,9 +9488,13 @@ Tab queues plain text as a follow-up while the turn runs. Completion
 menus, slash commands and shell input keep their normal Tab behavior.
 Alt+Enter also queues a follow-up.
 
-With the editor empty, Shift+Left retrieves the last message shown in
-the queue. If another client or the turn took it first, the rest stay
-in place. Alt+Up retrieves all queued messages above the draft, steering
+With the editor empty, Shift+Left brings a single queued message into
+the editor. With several queued, the chooser opens on the last one.
+Use Up and Down to choose, then Enter to move the message into the
+editor or Esc to leave the queue alone. The other messages keep their
+order, even if another client or the running turn took the selected
+message first. Sending an edit queues it as a new message if work is
+still running. Alt+Up retrieves all queued messages above the draft, steering
 first, then follow-ups. Persistent chats keep pending input across
 terminal closure and daemon restart. Ephemeral chats keep it in memory.
 
@@ -9619,26 +9637,39 @@ chats at the next permission check and leaves a running tool alone. These
 controls also work while a command receipt is pending in the current chat.
 Wait for it before using `/model install` or `/model remove`.
 
-`/model` opens one panel for the chat's model, reasoning effort and context
-ceiling. Type to search the model list. When the chat has a saved model scope,
-Tab switches between scoped and all models. Down past the last model, or Tab
-without a scope, reaches the **Effort** row and then the **Context** slider.
-The effort row lists the levels of the highlighted model and marks the level
-the chat would get on it. Left and Right change the focused row, and Home on
-the slider selects automatic sizing. A local model can have a separate
-1M choice above its automatic size. Enter saves the rows you changed together as one
-change. An effort row you did not change saves no level, so after a model
-switch the daemon picks the level as it does for Ctrl+P, which is the level
-the row showed. For a Claude or Codex model the row does not yet show an
-effort `[thinking.models]` saves for it, and shows the model's default
-instead. An effort row you changed saves its level or effort with a model
-switch, even one the chat already has or the row showed, unless the new model
-offers only one. Esc closes the panel without saving. If another client saves
-first, the panel stays open with the refreshed values. Rows you did not
-change, including the model, follow the other client's save, and Enter applies
-only your changes. `/model ID` switches directly when the ID matches one
-model. `/effort` opens the same panel on the effort row, and `/effort LEVEL`
-sets the level directly. `/thinking` opens the thinking selector, with its
+In `/model`, type to search and use Up and Down to browse the list.
+The checkmark identifies the active model. Enter on a served model opens
+**Reasoning effort** with the chosen model's name and levels. This first
+Enter leaves the chat unchanged. Up and Down select a level. Left and Right
+also work. Press End from the levels or Down past the last one to reach
+**Context**. Left and Right adjust its ceiling, Home restores automatic
+sizing, and Up returns to the levels. A local model can have a separate
+1M choice above its automatic size.
+
+Enter on the second screen applies the model, effort and context changes
+together. Esc returns to the list and discards effort and context edits.
+Esc on the list closes it. `/effort` skips the list and opens the active
+model's levels, where Esc closes the picker. `/model ID` switches directly
+when the ID matches one model. `/effort LEVEL` sets the level directly.
+
+Where **GPU Allocation** is available, Tab switches tabs from either step
+without applying the model choices. Shift+Tab on the model list switches
+between scoped and all models. Otherwise Tab on the list switches scopes
+or opens the levels if there is no saved scope. An empty search opens on
+all models if the saved scope excludes the active model. This leaves the
+saved scope intact.
+
+An untouched effort lets the daemon pick the level as it does for Ctrl+P.
+For a Claude or Codex model the preview shows its default even when
+`[thinking.models]` saves a different effort for it. A level you change
+goes with the model switch even if you return to the suggested level,
+unless the new model offers only one. If another client saves first, the
+picker stays open with refreshed values. If a refresh changes the target
+model, `/model` returns to the list so you can choose again. `/effort`
+follows the active model. A save conflict there keeps the pending level
+for review only if the provider is still the same.
+
+`/thinking` opens the thinking selector, with its
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
 the default level, the chat model state's `thinking_default`, with
 ` · default`. Enter sets the chat's level. Ctrl+S sets the chat's level too,
@@ -10649,10 +10680,11 @@ no keys. Decide a pending model request with `/agents allow CODE` or
 
 Use `tui.select.up`, `tui.select.down`, `tui.select.pageUp`,
 `tui.select.pageDown`, `tui.select.confirm` and `tui.select.cancel` for
-selectors. The chat picker uses `tui.input.tab` for scope. In the model
-panel Tab and Shift-Tab move focus. On a slider, bare Left and Right
-adjust the value. On the Context row, Home restores automatic sizing and
-End pins an available local 1M window. These keys take precedence over
+selectors. The chat picker uses `tui.input.tab` for scope. In `/model`,
+Tab switches to GPU Allocation where available. The confirmation key
+chooses the model and then applies the selected level. On the Context
+slider, bare Left and Right adjust the value, Home restores automatic
+sizing and End pins an available local 1M window. These keys take precedence over
 selector navigation and confirmation while the slider has focus. A
 modified key such as Ctrl-End can still confirm a choice if bound to
 that action. Deleting a chat requires a literal Y.

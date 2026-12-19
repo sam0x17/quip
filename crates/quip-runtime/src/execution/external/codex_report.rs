@@ -216,6 +216,10 @@ pub struct CodexReport {
     home: Option<PathBuf>,
     /// `$QUIP_STATE/codex-pipe`, for a check that connects.
     pipe_state: Option<PathBuf>,
+    /// At least one listed model takes a companion pipe on a direct gateway.
+    pub gateway_pipe: bool,
+    /// A daemon failure leaves ordinary Responses models usable.
+    pub(super) mixed_gateway: bool,
 }
 
 impl CodexReport {
@@ -266,7 +270,7 @@ impl CodexReport {
         settings: &ProvidersSettings,
         spawner: Option<&dyn Spawner>,
         commands: Option<&CredentialCache>,
-        presence: impl FnOnce(&Path) -> DaemonPresence,
+        presence: impl Fn(&Path) -> DaemonPresence,
     ) -> Self {
         let settings = &settings.codex;
         let mut report = Self {
@@ -298,8 +302,10 @@ impl CodexReport {
             pipe: None,
             home: None,
             pipe_state: None,
+            gateway_pipe: false,
+            mixed_gateway: false,
         };
-        report.resolve_into(cwd, settings, spawner, commands);
+        report.resolve_into(cwd, settings, spawner, commands, &presence);
         if let Some(home) = report.home.clone() {
             report.apply_transport_with(spawner, || presence(&home));
         }
@@ -312,6 +318,7 @@ impl CodexReport {
         settings: &CodexProviderSettings,
         spawner: Option<&dyn Spawner>,
         commands: Option<&CredentialCache>,
+        presence: impl FnOnce(&Path) -> DaemonPresence,
     ) {
         let report = self;
         let home = match codex_config::home(&report.env, &RealFs) {
@@ -380,6 +387,14 @@ impl CodexReport {
             }
         };
         report.verdict = CodexVerdict::Ready;
+        // A forced pipe chooses its own catalog below. A provisional direct
+        // listing would reject a catalog made up entirely of Lite models.
+        if report.enabled != ProviderEnabled::Off
+            && settings.transport == crate::settings::CodexTransportSetting::CodexPipe
+        {
+            report.config = Some(config);
+            return;
+        }
         report.credentials = codex_slots(&endpoint);
         report.credential = endpoint
             .bearer
@@ -405,10 +420,17 @@ impl CodexReport {
             report.config = Some(config);
             return;
         };
-        let path = ListingPath::Direct {
-            openai: endpoint.is_openai(),
-        };
-        let Some(wire) = report.list(&config, spawner, path, &RowLabels::direct(&endpoint)) else {
+        let catalog = report.catalog_for(&config, spawner);
+        let path = ListingPath::direct(&config, &catalog.entries, settings, &endpoint, || {
+            presence(&home.path)
+        });
+        let Some(wire) = report.list(
+            &config,
+            catalog,
+            path,
+            &RowLabels::direct(&endpoint),
+            endpoint.base_url.port,
+        ) else {
             report.config = Some(config);
             return;
         };
@@ -435,25 +457,36 @@ impl CodexReport {
         report.config = Some(config);
     }
 
-    /// Reads the catalog and lists the models for `path`, with `labels`
+    fn catalog_for(
+        &self,
+        config: &CodexConfig,
+        spawner: &dyn Spawner,
+    ) -> codex_config::catalog::CatalogLoad {
+        let caching = CachingSpawner::new(spawner, &self.statics);
+        load_catalog(config, &self.env, &caching).0
+    }
+
+    /// Lists the models for `path`, with `labels`
     /// on their rows. Returns the first model's slug, or `None`, with the
     /// reason, when none can be driven.
     fn list(
         &mut self,
         config: &CodexConfig,
-        spawner: &dyn Spawner,
+        catalog: codex_config::catalog::CatalogLoad,
         path: ListingPath,
         labels: &RowLabels,
+        port: Option<u16>,
     ) -> Option<String> {
-        let caching = CachingSpawner::new(spawner, &self.statics);
-        let (catalog, _) = load_catalog(config, &self.env, &caching);
         self.catalog = Some(catalog.source);
         // A forced pipe lists again after the direct listing: only the
         // last listing's notes stand.
         self.notices.retain(|notice| {
             !matches!(
                 notice.code,
-                "codex.catalog_error" | "codex.default_replaced"
+                "codex.catalog_error"
+                    | "codex.default_replaced"
+                    | "codex.pipe_catalog"
+                    | "codex.gateway_pipe"
             )
         });
         self.notices
@@ -463,10 +496,43 @@ impl CodexReport {
             }));
         let settings = &self.settings;
         let listed = listing(config, &catalog.entries, path, settings);
+        for slug in &listed.missing {
+            self.notices.push(Notice {
+                code: "codex.pipe_catalog",
+                text: format!("{slug} is missing from the Codex pipe catalog."),
+            });
+        }
+        if let ListingPath::Gateway {
+            problem: Some(reason),
+            ..
+        } = path
+            && !listed.not_drivable.is_empty()
+        {
+            self.notices.push(Notice {
+                code: "codex.gateway_pipe",
+                text: reason.into(),
+            });
+        }
+        self.gateway_pipe = listed.models.iter().any(|model| path.needs_pipe(model));
+        self.mixed_gateway =
+            self.gateway_pipe && listed.models.iter().any(|model| !path.needs_pipe(model));
+        let gateway = self.gateway_pipe.then(|| {
+            self.notices.push(Notice {
+                code: "codex.gateway_pipe",
+                text: "Models requiring Responses Lite or code-only tools use the Codex pipe through the same gateway.".into(),
+            });
+            labels.gateway(port)
+        });
         let models: Vec<_> = listed
             .models
             .iter()
-            .map(|model| codex_model(config, model, settings, labels))
+            .map(|model| {
+                let route = gateway
+                    .as_ref()
+                    .filter(|_| path.needs_pipe(model))
+                    .unwrap_or(labels);
+                codex_model(config, model, settings, route)
+            })
             .collect();
         self.default_model = listed.default.as_ref().map(|slug| {
             (
@@ -496,6 +562,20 @@ impl CodexReport {
             .collect();
         let Some(first) = models.first() else {
             self.verdict = CodexVerdict::Unsupported;
+            if let ListingPath::Gateway {
+                problem: Some(reason),
+                ..
+            } = path
+            {
+                self.code = Some("codex.gateway_pipe");
+                self.guidance = Some(reason.into());
+                return None;
+            }
+            if matches!(path, ListingPath::Pipe { .. }) {
+                self.code = Some("codex.pipe_catalog");
+                self.guidance = Some(super::codex::NO_PIPE_MODELS.into());
+                return None;
+            }
             self.code = Some("codex.no_models");
             self.guidance = Some(
                 "Quip found no Codex model it can drive: set model in Codex's config.toml, or \
@@ -530,7 +610,11 @@ impl CodexReport {
             return;
         };
         let verdict = self.as_verdict(&provider);
-        let selection = Selection::of_kind(verdict, self.login_kind(), &self.settings, presence);
+        let mut selection =
+            Selection::of_kind(verdict, self.login_kind(), &self.settings, presence);
+        if self.gateway_pipe {
+            selection.presence = Some(DaemonPresence::Running);
+        }
         self.select(selection, spawner);
     }
 
@@ -602,7 +686,14 @@ impl CodexReport {
                         openai: config.is_openai_provider(&provider_id),
                         chatgpt: kind == PipeKind::Chatgpt,
                     };
-                    self.list(&config, spawner, path, &RowLabels::pipe(kind, &provider_id));
+                    let catalog = self.catalog_for(&config, spawner);
+                    self.list(
+                        &config,
+                        catalog,
+                        path,
+                        &RowLabels::pipe(kind, &provider_id),
+                        None,
+                    );
                     self.config = Some(config);
                 }
             }
@@ -654,6 +745,8 @@ impl CodexReport {
         self.query.clear();
         self.billing = None;
         self.models.clear();
+        self.gateway_pipe = false;
+        self.mixed_gateway = false;
         self.default_model = None;
         self.not_drivable.clear();
     }
@@ -667,14 +760,15 @@ impl CodexReport {
     /// Whether the pipe is in play: its route, a login to read through it,
     /// or a reason it gave.
     pub fn pipe_in_play(&self) -> bool {
-        self.pipe.as_ref().is_some_and(|pipe| {
-            matches!(
-                pipe.choice,
-                TransportChoice::Pipe { .. }
-                    | TransportChoice::Refine
-                    | TransportChoice::Blocked { .. }
-            )
-        })
+        self.gateway_pipe
+            || self.pipe.as_ref().is_some_and(|pipe| {
+                matches!(
+                    pipe.choice,
+                    TransportChoice::Pipe { .. }
+                        | TransportChoice::Refine
+                        | TransportChoice::Blocked { .. }
+                )
+            })
     }
 
     /// A pipe for this report's `CODEX_HOME`, when the daemon socket is
@@ -715,6 +809,11 @@ impl CodexReport {
         };
         if let Some(report) = &mut self.pipe {
             report.server = Some(server);
+        }
+        // The gateway supplies its own authentication. Checking the
+        // user's separate Codex login cannot tell us anything about it.
+        if self.gateway_pipe {
+            return Some(Ok(()));
         }
         let account = match tokio::time::timeout(wait, pipe.account()).await {
             Ok(Ok(account)) => account,
@@ -1116,8 +1215,8 @@ mod tests {
         std::fs::create_dir_all(&codex).unwrap();
         std::fs::write(
             codex.join("config.toml"),
-            "model = \"gpt-lite\"\nmodel_provider = \"gw\"\n[model_providers.gw]\n\
-             name = \"Gateway\"\nbase_url = \"http://127.0.0.1:9/v1\"\nenv_key = \"GW_KEY\"\n",
+            format!("model = \"gpt-lite\"\nmodel_provider = \"gw\"\n[model_providers.gw]\n\
+             name = \"Gateway\"\nbase_url = \"http://127.0.0.1:9/v1\"\nexperimental_bearer_token = {KEY:?}\n"),
         )
         .unwrap();
         let report = |transport| {
@@ -1140,7 +1239,28 @@ mod tests {
                 .count()
         };
 
-        let direct = report(CodexTransportSetting::Auto);
+        let mixed = report(CodexTransportSetting::Auto);
+        assert_eq!(mixed.verdict, CodexVerdict::Ready);
+        assert!(mixed.gateway_pipe && mixed.pipe_in_play() && mixed.mixed_gateway);
+        assert_eq!(
+            mixed.pipe.as_ref().unwrap().daemon.as_deref(),
+            Some("running")
+        );
+        assert_eq!(mixed.default_model.as_ref().unwrap().0, "codex/gpt-lite");
+        assert_eq!(replaced(&mixed), 0);
+        assert!(mixed.not_drivable.is_empty());
+        let rows = mixed.listed_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].external.as_ref().unwrap().endpoint_label,
+            "Codex pipe (127.0.0.1:9)"
+        );
+        assert_eq!(
+            rows[1].external.as_ref().unwrap().endpoint_label,
+            "127.0.0.1"
+        );
+        assert!(!labels(&mixed).contains(KEY));
+        let direct = report(CodexTransportSetting::Direct);
         assert_eq!(
             direct
                 .default_model
@@ -1187,7 +1307,7 @@ mod tests {
                 ("GW_KEY", KEY),
             ]);
             CodexReport::resolve_with(env, home.path(), &settings, Some(&NoCodex), None, |_| {
-                presence
+                presence.clone()
             })
         };
 
@@ -1219,6 +1339,26 @@ mod tests {
             "{fields:?}"
         );
 
+        // A missing catalog cannot be used even with a running daemon.
+        let missing = report(CodexTransportSetting::CodexPipe, DaemonPresence::Running);
+        assert_eq!(missing.code, Some("codex.pipe_catalog"));
+        assert!(missing.models.is_empty() && missing.default_model.is_none());
+        std::fs::write(
+            codex.join("models.json"),
+            r#"{"models":[{"slug":"gpt-5.5","visibility":"list"}]}"#,
+        )
+        .unwrap();
+        let file = codex.join("config.toml");
+        let prior = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "model_catalog_json = {:?}\n{prior}",
+                codex.join("models.json")
+            ),
+        )
+        .unwrap();
+
         // Forced, with the daemon: the pipe, with Codex's own login.
         let piped = report(CodexTransportSetting::CodexPipe, DaemonPresence::Running);
         assert_eq!(piped.verdict, CodexVerdict::Ready, "{:?}", piped.guidance);
@@ -1243,19 +1383,36 @@ mod tests {
             assert!(!labels(&report).contains(KEY));
         }
 
+        // With no ordinary Responses models, transport selection must
+        // still happen before checking the catalog for usable models.
+        std::fs::write(
+            codex.join("models.json"),
+            r#"{"models":[{"slug":"gpt-5.5","visibility":"list","use_responses_lite":true}]}"#,
+        )
+        .unwrap();
+        let direct = report(CodexTransportSetting::Direct, DaemonPresence::Running);
+        assert_eq!(direct.code, Some("codex.no_models"));
+        let absent = report(CodexTransportSetting::CodexPipe, DaemonPresence::NotRunning);
+        assert_eq!(absent.code, Some("codex.pipe_daemon_not_running"));
+        let lite = report(CodexTransportSetting::CodexPipe, DaemonPresence::Running);
+        assert_eq!(lite.verdict, CodexVerdict::Ready, "{:?}", lite.guidance);
+        assert_eq!(lite.models.len(), 1);
+        assert_eq!(lite.pipe.unwrap().kind, Some(PipeKind::Forced));
+        assert!(lite.endpoint.is_none() && lite.client.is_none());
+
         // A daemon the pipe can't run on fails the check of the login it
         // serves (CP §12.3), as the pipe refuses every request.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let check = |too_old: bool| {
+        let check = |version: Option<&str>| {
             let mut piped = report(CodexTransportSetting::CodexPipe, DaemonPresence::Running);
             let pipe = piped.pipe.as_mut().unwrap();
             pipe.login = Some("Codex's own login".into());
             pipe.server = Some(DaemonReport {
-                version: Some(if too_old { "0.174.0" } else { "0.175.0" }.into()),
-                tested: !too_old,
-                too_old,
+                version: version.map(str::to_owned),
+                tested: version == Some("0.175.0"),
+                too_old: version == Some("0.174.0"),
                 originator: None,
             });
             runtime.block_on(super::super::checks::codex_checks(
@@ -1264,7 +1421,7 @@ mod tests {
                 super::super::checks::Mode::Check,
             ))
         };
-        let (lines, outcome) = check(true);
+        let (lines, outcome) = check(Some("0.174.0"));
         assert_eq!(outcome, super::super::checks::Outcome::Unusable);
         assert!(
             lines
@@ -1275,7 +1432,15 @@ mod tests {
                         .ends_with("the oldest the Codex pipe runs on (codex.pipe_version)")),
             "{lines:?}"
         );
-        let (_, outcome) = check(false);
+        let (lines, outcome) = check(None);
+        assert_eq!(outcome, super::super::checks::Outcome::Unusable);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.name == "providers.codex.daemon"
+                    && line.detail.contains("could not read the daemon version"))
+        );
+        let (_, outcome) = check(Some("0.175.0"));
         assert_eq!(outcome, super::super::checks::Outcome::Ok);
     }
 
