@@ -18,6 +18,7 @@ fn mac(n: usize) -> MacCopy {
     MacCopy {
         weights: 1_000,
         sequences: n,
+        staged_sequences: n,
         bytes_per_token: 10,
         attention_bytes_per_token: 4,
         bytes_per_row: 100,
@@ -277,6 +278,20 @@ async fn draining_and_orphaned_slots_are_charged_but_do_not_prevent_restart() {
         ledger.acquire(request(10)).await,
         Err(Refusal::Draining)
     ));
+}
+
+#[test]
+fn mac_grants_must_fit_the_staged_row_cap() {
+    for staged_sequences in [0, 1, MAX_SEQUENCES + 1] {
+        let plan = Plan::Mac {
+            bytes: 700_000,
+            copies: vec![MacCopy {
+                staged_sequences,
+                ..mac(2)
+            }],
+        };
+        assert!(matches!(Ledger::new(plan), Err(Refusal::InvalidPlan)));
+    }
 }
 
 #[tokio::test]

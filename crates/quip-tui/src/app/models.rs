@@ -11,7 +11,7 @@
 //! On hosts with GPU controls, Tab opens GPU Allocation and Shift+Tab
 //! switches the model list between the full catalog and the chat's scope.
 
-use super::{App, input::dialog_key, probe::compaction_trigger, render::format_tokens};
+use super::{App, input::dialog_key, probe::compaction_trigger, render::context_window};
 use crate::keymap::{
     Action as KeyAction,
     Action::{
@@ -1607,7 +1607,7 @@ impl ContextView {
                 (true, false) => " (default)",
                 (false, _) => "",
             };
-            format!("{}{suffix}", short_tokens(tokens))
+            format!("{}{suffix}", context_window(tokens))
         } else {
             let max = if self.full_requested && tokens == FULL_CONTEXT_TOKENS {
                 " (pinned)"
@@ -1618,7 +1618,7 @@ impl ContextView {
             } else {
                 ""
             };
-            format!("{}{max}", format_tokens(tokens))
+            format!("{}{max}", context_window(tokens))
         }
     }
 }
@@ -1677,17 +1677,6 @@ fn context_view(state: &ChatModelState, model: Option<&ChatModel>) -> Option<Con
 
 /// 1,000,000 tokens, the window that earns a `(Recommended)` default.
 const ONE_MILLION: u64 = 1_000_000;
-
-/// `200K`, `400K` and `1M`, as Claude Code labels windows.
-fn short_tokens(tokens: u64) -> String {
-    if tokens >= ONE_MILLION && tokens.is_multiple_of(ONE_MILLION) {
-        format!("{}M", tokens / ONE_MILLION)
-    } else if tokens >= 1_000 {
-        format!("{}K", tokens / 1_000)
-    } else {
-        tokens.to_string()
-    }
-}
 
 impl Modal {
     fn scope_draft(&self) -> Option<&[String]> {
@@ -2850,18 +2839,16 @@ fn compacts_next_turn(state: &ChatModelState, used: u64) -> bool {
     used > trigger
 }
 
-/// "66k" or "max (1.0M)" for status lines, in the footer's token format;
-/// "1M" or "default (400K)" for an external model.
+/// Use the same window label as the slider and the footer.
 fn context_summary(state: &ChatModelState) -> String {
+    let tokens = context_window(state.display.context_tokens);
     if let Some(model) = current_model(state).filter(|model| model.external.is_some()) {
-        let tokens = short_tokens(state.display.context_tokens);
         return if state.preferences.context_by_model.contains_key(&model.id) {
             tokens
         } else {
             format!("default ({tokens})")
         };
     }
-    let tokens = format_tokens(state.display.context_tokens);
     if state.preferences.context_tokens.is_none() {
         format!("max ({tokens})")
     } else {

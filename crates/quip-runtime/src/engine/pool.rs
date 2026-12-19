@@ -44,7 +44,12 @@ pub enum Layout {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MacCopy {
+    /// Concurrent grants permitted by Quip.
     pub sequences: usize,
+    /// Staged rows for this copy. All aliases share the largest cap.
+    // The measured copy and plan already bind this cap in the validation digest.
+    #[serde(skip)]
+    pub staged_sequences: usize,
     pub weights: u64,
     pub bytes_per_token: u64,
     pub attention_bytes_per_token: u64,
@@ -275,6 +280,16 @@ impl Plan {
         })
     }
 
+    /// oMLX uses a single scheduler across aliases. Lowering a live
+    /// grant limit cannot make the backend wait for an earlier request
+    /// or cache write, even on an alias with a single grant.
+    fn backend_serializes(&self) -> bool {
+        match self {
+            Self::Mac { copies, .. } => copies.iter().all(|copy| copy.staged_sequences == 1),
+            Self::Llama { sequences, .. } => *sequences == 1,
+        }
+    }
+
     fn validate(&self) -> Result<Vec<CopyState>, Refusal> {
         let copy = |n| {
             if !(1..=MAX_SEQUENCES).contains(&n) {
@@ -306,7 +321,8 @@ impl Plan {
             Self::Mac { bytes, copies } if !copies.is_empty() => copies
                 .iter()
                 .map(|model| {
-                    if model.window == 0
+                    if !(model.sequences..=MAX_SEQUENCES).contains(&model.staged_sequences)
+                        || model.window == 0
                         || model.window > u64::from(u32::MAX)
                         || model.bytes_per_token == 0
                         || model.attention_bytes_per_token > model.bytes_per_token
@@ -1350,7 +1366,7 @@ impl Reservation {
         let ticket = self.order.ticket;
         let now = Instant::now();
         let store = match &state.plan {
-            Plan::Mac { copies, .. } if copies[copy].sequences > 1 => {
+            Plan::Mac { copies, .. } if !state.plan.backend_serializes() => {
                 Some(copies[copy].store_time(request.tokens))
             }
             _ => None,
@@ -1398,7 +1414,7 @@ impl Drop for Reservation {
         let ticket = self.order.ticket;
         state.waiting.remove(&ticket);
         let copy = self.order.request.copy;
-        let single = state.copies[copy].slots.len() == 1 && state.group.is_none();
+        let single = state.plan.backend_serializes() && state.group.is_none();
         let now = Instant::now();
         if let Some(row) = state.rows.get_mut(&ticket) {
             match row.phase {

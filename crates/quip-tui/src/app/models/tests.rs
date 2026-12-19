@@ -389,7 +389,7 @@ fn removing_the_active_model_from_scope_keeps_both_picker_steps_on_it() {
         chat_model_update(&mut app, &state, None);
         if editing {
             let text = panel_text(&app, 110);
-            assert!(text.contains("●low") && text.contains("●524k"), "{text}");
+            assert!(text.contains("●low") && text.contains("●512K"), "{text}");
             app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
         }
         let list = panel_text(&app, 110);

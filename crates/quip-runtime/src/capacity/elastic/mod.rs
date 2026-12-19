@@ -350,6 +350,8 @@ pub struct GpuMemory {
 pub struct MacMemory {
     pub budget: u64,
     /// The measured model and memory mode for each copy in plan order.
+    /// Both counts describe the measured backend. Evaluation only
+    /// lowers the grant limit, leaving the staged row cap intact.
     pub copies: Vec<(Memory, MacCopy)>,
 }
 
@@ -476,7 +478,8 @@ fn mac(plan: &CapacityPlan, memory: &MacMemory) -> Result<Evaluation, String> {
             || copy.kv_cache != KvCache::F16
             || copy.layout != Layout::Shared
             || copy.devices.is_some()
-            || model.sequences != usize::from(copy.staged_sequences)
+            || model.sequences != model.staged_sequences
+            || model.staged_sequences != usize::from(copy.staged_sequences)
             || model.bytes_per_token == 0
             || model.attention_bytes_per_token > model.bytes_per_token
         {

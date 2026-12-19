@@ -426,7 +426,9 @@ impl<'a> ModelDirectory<'a> {
                 if hex(&hash.finalize()) != artifact.sha256()
                     || FileStamp::checked(&file.metadata()?, artifact.size())? != identity
                 {
-                    return Err(invalid_weights("an file differs from its pinned content"));
+                    return Err(invalid_weights(
+                        "a model file differs from its pinned content",
+                    ));
                 }
                 sample.verified_files += 1;
                 sample.verified_bytes += artifact.size();

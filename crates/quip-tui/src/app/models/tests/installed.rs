@@ -48,7 +48,7 @@ fn switching_back_to_a_model_with_a_dedicated_window_preserves_only_an_explicit_
         let slider = text.lines().find(|line| line.contains("Context ")).unwrap();
         assert!(!slider.contains("not measured"), "{slider}");
         assert!(
-            slider.contains(&format!("●{}", format_tokens(expected))),
+            slider.contains(&format!("●{}", context_window(expected))),
             "{slider}"
         );
         assert_eq!(slider.contains("(pinned)"), expected == FULL_CONTEXT_TOKENS);
@@ -118,7 +118,7 @@ fn a_served_model_replaces_the_download_and_uses_its_own_measurement_and_effort(
         "{text}"
     );
     assert!(
-        !text.contains("Available") && !text.contains("1.0M"),
+        !text.contains("Available") && !text.contains("1M"),
         "{text}"
     );
     assert!(text.contains("ctrl+s set as default"), "{text}");
@@ -141,7 +141,7 @@ fn a_served_model_replaces_the_download_and_uses_its_own_measurement_and_effort(
             "  Effective ceiling 65,536 tokens (not measured on this host)",
         ],
     );
-    assert!(!controls.contains("1.0M"), "{controls}");
+    assert!(!controls.contains("1M"), "{controls}");
     assert!(rx.try_recv().is_err());
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert_eq!(
@@ -295,13 +295,22 @@ async fn a_rebound_model_save_beats_the_probe_letter_on_the_context_row() {
     assert!(!panel_text(&app, 110).contains("set as default"));
     app.key(ctrl_s(), &tx);
     assert!(app.models.modal.is_some() && app.settings.is_none());
-    app.set_keymap(Keymap::test_bindings(&[(AppModelsSave, "p")]));
+    app.set_keymap(Keymap::test_bindings(&[
+        (AppModelsSave, "p"),
+        (TuiSelectConfirm, "home ctrl+end"),
+    ]));
     app.key(key(KeyCode::BackTab, KeyModifiers::NONE), &tx);
     let panel = panel_text(&app, 110);
     assert!(
         panel.contains("p set as default") && !panel.contains("p re-probe"),
         "{panel}"
     );
+    for width in [48, 80, 110] {
+        let text = panel_text(&app, width);
+        let hint = text.lines().last().unwrap();
+        assert!(hint.contains("ctrl+end apply · esc back"), "{hint}");
+        assert!(!hint.contains("home/ctrl+end apply"), "{hint}");
+    }
     app.key(key(KeyCode::Char('p'), KeyModifiers::NONE), &tx);
     assert!(app.settings.is_some() && app.probe.modal.is_none());
     assert!(rx.try_recv().is_err());

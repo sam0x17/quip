@@ -1160,6 +1160,15 @@ journal format or the library APIs.
 
 ### Fixed
 
+- The context slider, confirmation and footer now show the same
+  window size. On narrow terminals, `/model` keeps the apply and
+  back shortcuts visible by shortening less important hints.
+- Mac capacity accounting now keeps memory reserved for a pending
+  cache write or cancellation when a multi-row backend admits only
+  one request. Rust callers constructing `engine::pool::MacCopy`
+  must set `staged_sequences` to the row count configured for that
+  copy, even when `sequences` limits it to fewer active requests.
+
 - On Macs with a fixed plan for simultaneous requests, `quip probe`
   checks that visible replies overlap. Reasoning and delayed stream
   endings can no longer make sequential replies look concurrent. Plans

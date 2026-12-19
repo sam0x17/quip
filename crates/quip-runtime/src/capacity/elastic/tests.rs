@@ -51,6 +51,7 @@ fn mac_memory(n: u8, mode: Memory, pool: u64) -> MemoryBudget {
     let model = MacCopy {
         weights: 58 * 1024 * MIB,
         sequences: usize::from(n),
+        staged_sequences: usize::from(n),
         bytes_per_token: 47_207,
         attention_bytes_per_token: 20_480,
         bytes_per_row: 66_165_146,

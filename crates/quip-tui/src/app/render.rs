@@ -2308,7 +2308,7 @@ fn context_wheel_tracks_usage_even_at_large_or_overfull_windows() {
 
 /// Managed windows use powers of two. Providers also advertise decimal
 /// windows. Keep irregular sizes exact instead of rounding up capacity.
-fn context_window(tokens: u64) -> String {
+pub(super) fn context_window(tokens: u64) -> String {
     if tokens == 0 {
         return String::new();
     }

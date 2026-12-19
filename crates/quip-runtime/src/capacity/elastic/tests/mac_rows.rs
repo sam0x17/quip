@@ -59,6 +59,7 @@ fn rows_need_a_matching_budget_launch_and_long_window_check() {
             _ => {
                 spec.copies[0].staged_sequences = 7;
                 mac.copies[0].1.sequences = 7;
+                mac.copies[0].1.staged_sequences = 7;
             }
         }
         assert!(!selected(&host, &spec, &memory, &data), "fault {fault}");
@@ -154,4 +155,136 @@ async fn waiting_children_and_a_later_root_stay_queued_through_the_long_rows_sto
     assert_eq!(ledger.activity().in_flight, 6);
     drop(active);
     assert!(ledger.activity().drained());
+}
+
+#[test]
+fn a_live_limit_cannot_misrepresent_the_measured_backend_cap() {
+    let (mut spec, mut memory) = layout();
+    spec.copies[0].sequences = 1;
+    let MemoryBudget::Mac(mac) = &mut memory else {
+        unreachable!()
+    };
+    mac.copies[0].1.staged_sequences = 1;
+    assert!(evaluate(&spec, &memory).is_err());
+}
+
+fn throttled_ledger() -> (Ledger, Request) {
+    let (mut spec, memory) = layout();
+    spec.copies[0].sequences = 1;
+    let limits = evaluate(&spec, &memory).unwrap();
+    assert_eq!(limits.agent_sequences, 1);
+    let session = SessionId::new();
+    (
+        Ledger::new(limits.admission).unwrap(),
+        Request {
+            root: session,
+            session,
+            copy: 0,
+            tokens: ROOT_WINDOW,
+            exclusive: false,
+        },
+    )
+}
+
+#[tokio::test]
+async fn lowering_the_live_limit_to_one_still_waits_for_the_writer() {
+    let (ledger, request) = throttled_ledger();
+    let mut first = ledger.acquire(request).await.unwrap();
+    first.dispatched();
+    first.finish(ROOT_WINDOW);
+    assert_eq!(ledger.activity().storing, 1);
+    let mut next = Box::pin(ledger.acquire(request));
+    assert!(
+        next.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(!ledger.unloaded(0));
+}
+
+#[tokio::test]
+async fn lowering_the_live_limit_to_one_still_drains_a_cancelled_request() {
+    let (ledger, request) = throttled_ledger();
+    let mut first = ledger.acquire(request).await.unwrap();
+    first.dispatched();
+    drop(first);
+    assert_eq!(ledger.activity().draining, 1);
+    let mut next = Box::pin(ledger.acquire(request));
+    assert!(
+        next.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(!ledger.unloaded(0));
+    let drains = ledger.drains();
+    assert_eq!(drains.len(), 1);
+    ledger.drain_writing(drains[0]);
+    assert_eq!(ledger.activity().storing, 1);
+    ledger.confirm_idle(drains[0]);
+    assert!(matches!(
+        next.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Ok(_))
+    ));
+    assert!(ledger.activity().drained());
+}
+
+fn mixed_aliases() -> (CapacityPlan, MemoryBudget) {
+    let (mut spec, mut memory) = layout();
+    let MemoryBudget::Mac(mac) = &mut memory else {
+        unreachable!()
+    };
+    let MemoryBudget::Mac(second) = mac_memory(1, Memory::Resident, 729_088) else {
+        unreachable!()
+    };
+    mac.budget += second.budget;
+    mac.copies.extend(second.copies);
+    spec.copies.extend(plan(1, Memory::Resident).copies);
+    spec.copies[1].pool_tokens = Some(ROOT_WINDOW);
+    (spec, memory)
+}
+
+#[test]
+fn a_shared_scheduler_requires_a_checked_writer_even_on_the_smaller_alias() {
+    let host = profile("omlx");
+    let (spec, mut memory) = mixed_aliases();
+    assert_eq!(
+        evaluate(&spec, &memory).unwrap().largest_routable,
+        ROOT_WINDOW
+    );
+    let data = mac_measurements(&host, &spec, &memory);
+    assert!(selected(&host, &spec, &memory, &data));
+    let MemoryBudget::Mac(mac) = &mut memory else {
+        unreachable!()
+    };
+    mac.copies[1].1.store_fixed = Duration::ZERO;
+    let data = mac_measurements(&host, &spec, &memory);
+    assert!(!selected(&host, &spec, &memory, &data));
+}
+
+#[tokio::test]
+async fn a_shared_scheduler_protects_a_one_row_alias_through_storage_and_cancellation() {
+    let (spec, memory) = mixed_aliases();
+    let session = SessionId::new();
+    for completed in [true, false] {
+        let ledger = Ledger::new(evaluate(&spec, &memory).unwrap().admission).unwrap();
+        let mut held = ledger
+            .acquire(Request {
+                root: session,
+                session,
+                copy: 1,
+                tokens: ROOT_WINDOW,
+                exclusive: false,
+            })
+            .await
+            .unwrap();
+        held.dispatched();
+        if completed {
+            held.finish(ROOT_WINDOW);
+            assert_eq!(ledger.activity().storing, 1);
+        } else {
+            drop(held);
+            assert_eq!(ledger.activity().draining, 1);
+        }
+        assert!(!ledger.unloaded(1));
+    }
 }

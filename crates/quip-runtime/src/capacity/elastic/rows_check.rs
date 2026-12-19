@@ -57,6 +57,7 @@ impl Rows {
         // using the same conservative oQ8e costs as the evaluator.
         MacCopy {
             sequences: self.count.into(),
+            staged_sequences: self.count.into(),
             window: self.window,
             weights: 0,
             bytes_per_token: 47_207,

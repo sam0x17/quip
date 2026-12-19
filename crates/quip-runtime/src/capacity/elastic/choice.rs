@@ -120,10 +120,10 @@ impl Candidate {
                 data.basis == Basis::Measured
                     && plan.copies.iter().zip(copies).all(|(spec, copy)| {
                         let staged = spec.staged_sequences;
-                        staged == 1
-                            || (rows_check::bounded_store(copy)
-                                && aggregate(staged).is_some()
-                                && aggregate(staged / 2).is_some())
+                        // All aliases share the largest backend row cap.
+                        rows_check::bounded_store(copy)
+                            && (staged == 1
+                                || (aggregate(staged).is_some() && aggregate(staged / 2).is_some()))
                     })
             }
             _ => {

@@ -136,7 +136,7 @@ impl Modal {
                 if view.external {
                     format!(
                         "Home selects the default, {}. Lower ceilings compact this chat sooner.",
-                        short_tokens(view.default)
+                        context_window(view.default)
                     )
                 } else if view.full_available() {
                     "End pins 1M for this chat. Other requests may queue. Home restores automatic sizing.".into()
@@ -190,7 +190,7 @@ impl Modal {
             rows.push(Line::raw(""));
         }
         rows.push(Line::styled(
-            self.effort_hint(panel, state, context.as_ref(), probing, keymap),
+            self.effort_hint(panel, state, context.as_ref(), probing, keymap, width),
             muted,
         ));
         rows
@@ -203,6 +203,7 @@ impl Modal {
         context: Option<&ContextView>,
         probing: bool,
         keymap: &Keymap,
+        width: usize,
     ) -> String {
         let model = panel.target(state);
         let local = context.is_some_and(|view| !view.external);
@@ -226,7 +227,11 @@ impl Modal {
         {
             "←/→ ceiling · Home automatic"
         } else if keymap.matches(AppModelsSave, &probe_key) {
-            return self.apply_hint(state, keymap, "apply");
+            if self.default_target(state).is_some() {
+                "←/→ ceiling · Home automatic · p set as default"
+            } else {
+                "←/→ ceiling · Home automatic"
+            }
         } else if self.probe_targets(model) {
             "←/→ ceiling · Home automatic · p re-probe hardware"
         } else if self.probe_model.is_some() && self.is_saved_default(model) {
@@ -234,7 +239,6 @@ impl Modal {
         } else {
             "←/→ ceiling · Home automatic · /probe to review the engine plan"
         };
-        let mut parts = Vec::new();
         // The context slider consumes unmodified editing keys. Only
         // advertise bindings that still apply from the focused row.
         let (navigation, label, confirm) = if panel.focus == Focus::Context {
@@ -262,22 +266,42 @@ impl Modal {
         } else {
             "back"
         };
-        for (key, label) in [
-            (navigation.as_str(), label),
-            (confirm.as_str(), "apply"),
-            (keymap.compact_cancel("esc"), cancel),
+        let binding = |key: &str, label: &str| (!key.is_empty()).then(|| format!("{key} {label}"));
+        let up = binding(&navigation, label);
+        let apply = binding(&confirm, "apply");
+        let back = binding(keymap.compact_cancel("esc"), cancel);
+        // Keep whole key bindings. Drop probe guidance first, then shorten
+        // the navigation hints before sacrificing confirmation or cancel.
+        let context = panel.focus == Focus::Context;
+        let (slider, arrows) = if context && !(local && probing) {
+            ("←/→ ceiling · Home automatic", "←/→")
+        } else {
+            ("", "")
+        };
+        for (detail, navigate) in [
+            (adjust, true),
+            (slider, true),
+            (arrows, true),
+            (arrows, false),
+            ("", false),
         ] {
-            if !key.is_empty() {
-                parts.push(format!("{key} {label}"));
+            let mut parts = vec![apply.as_deref(), back.as_deref()];
+            if navigate {
+                parts.insert(0, up.as_deref());
+            }
+            if !detail.is_empty() {
+                parts.insert(if context { 0 } else { parts.len() }, Some(detail));
+            }
+            let line = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            if line.width() < width {
+                return format!(" {line}");
             }
         }
-        if !adjust.is_empty() {
-            if panel.focus == Focus::Context {
-                parts.insert(0, adjust.to_owned());
-            } else {
-                parts.push(adjust.to_owned());
+        for binding in [apply, back].into_iter().flatten() {
+            if binding.width() < width {
+                return format!(" {binding}");
             }
         }
-        format!(" {}", parts.join(" · "))
+        String::new()
     }
 }

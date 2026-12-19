@@ -14,7 +14,7 @@
    high   Deep reasoning
    xhigh  Extra-high reasoning
 
-  Context  16k ─ 33k ─ ●66k (max) (not measured)
+  Context  16K ─ 32K ─ ●64K (max) (not measured)
 
   Effective ceiling 65,536 tokens (not measured on this host).
 

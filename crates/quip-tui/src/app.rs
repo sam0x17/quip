@@ -3978,7 +3978,7 @@ mod tests {
             "   low",
             "→ ●high",
             "   xhigh",
-            "  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)",
+            "  Context  16K ─ 32K ─ 64K ─ 128K ─ 256K ─ 512K ─ ●1M (max)",
             "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger \
              context_tokens",
             "in the backend settings.",
@@ -3994,7 +3994,7 @@ mod tests {
         press(&mut app, KeyCode::Left);
         let text = panel_text(&app, 110);
         assert!(
-            text.contains("→ Context  16k ─ 33k ─ 66k ─ 131k ─ ●262k"),
+            text.contains("→ Context  16K ─ 32K ─ 64K ─ 128K ─ ●256K"),
             "{text}"
         );
         assert!(text.contains("●low"), "{text}");
@@ -4023,7 +4023,7 @@ mod tests {
         assert!(app.models.modal.is_none());
         assert_eq!(
             app.status,
-            "Model: qwen-standard · effort low · context 262k"
+            "Model: qwen-standard · effort low · context 256K"
         );
         let footer = app.inline_document(120, 32).last().unwrap().to_string();
         assert!(footer.contains("% (auto)"), "{footer}");
@@ -4058,12 +4058,12 @@ mod tests {
             app.key(key(code, KeyModifiers::NONE), &actions);
         }
         let text = panel_text(&app, 110);
-        assert!(text.contains("●xhigh") && text.contains("●524k"), "{text}");
+        assert!(text.contains("●xhigh") && text.contains("●512K"), "{text}");
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
         assert!(panel_text(&app, 110).contains("→   qwen-standard"));
         let text = choose_model(&mut app, &actions, "qwen-standard");
         assert!(
-            text.contains("→ ●high") && text.contains("●1.0M (max)"),
+            text.contains("→ ●high") && text.contains("●1M (max)"),
             "{text}"
         );
         app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions);
@@ -4444,7 +4444,7 @@ mod tests {
             "   low",
             "→ ●medium",
             "   high",
-            "  Context  65K ─ 131K ─ ●258K (default)",
+            "  Context  64K ─ 128K ─ ●258400 (default)",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in\n{text}");
         }
@@ -4678,9 +4678,9 @@ mod tests {
         let (actions, mut messages) = mpsc::channel(4);
         open_chat_context(&mut app, &actions);
         assert!(panel_text(&app, 120).contains("End pins 1M"));
-        assert!(panel_text(&app, 120).contains("●1.0M (max)"));
+        assert!(panel_text(&app, 120).contains("●1M (max)"));
         app.key(key(KeyCode::End, KeyModifiers::NONE), &actions);
-        assert!(panel_text(&app, 120).contains("●1.0M (pinned)"));
+        assert!(panel_text(&app, 120).contains("●1M (pinned)"));
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
         let change = sent_change(&mut messages);
         assert_eq!(change, ChatModelChange::Context(Some(1_048_576)));
@@ -4689,7 +4689,7 @@ mod tests {
         chat_model_update(&mut app, &state, Some(change));
         open_chat_context(&mut app, &actions);
         app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
-        assert!(panel_text(&app, 120).contains("●1.0M (max)"));
+        assert!(panel_text(&app, 120).contains("●1M (max)"));
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
         let Action::SetChatModels(reset) = messages.try_recv().unwrap() else {
             panic!("expected a context reset");
@@ -4712,10 +4712,10 @@ mod tests {
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(4);
         open_chat_context(&mut app, &actions);
-        assert!(panel_text(&app, 120).contains("●1.0M (pinned)"));
+        assert!(panel_text(&app, 120).contains("●1M (pinned)"));
         app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
         let text = panel_text(&app, 120);
-        assert!(text.contains("●131k (auto)"), "{text}");
+        assert!(text.contains("●128K (auto)"), "{text}");
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
         assert_eq!(sent_change(&mut messages), ChatModelChange::Context(None));
     }
@@ -4731,11 +4731,11 @@ mod tests {
         open_chat_context(&mut app, &actions);
         let text = panel_text(&app, 110);
         assert!(
-            text.contains("→ Context  16k ─ 33k ─ ●66k ─ 131k"),
+            text.contains("→ Context  16K ─ 32K ─ ●64K ─ 128K"),
             "{text}"
         );
         app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
-        assert!(panel_text(&app, 110).contains("●1.0M (max)"));
+        assert!(panel_text(&app, 110).contains("●1M (max)"));
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
         let change = sent_change(&mut messages);
         assert_eq!(change, ChatModelChange::Context(None));
@@ -4759,7 +4759,7 @@ mod tests {
         );
         let text = panel_text(&app, 110);
         assert!(
-            text.contains("●1.0M (max)"),
+            text.contains("●1M (max)"),
             "the context draft survives: {text}"
         );
         assert!(
@@ -4788,7 +4788,7 @@ mod tests {
         open_chat_context(&mut app, &actions);
         let text = panel_text(&app, 110);
         assert!(
-            text.contains("→ Context  16k ─ 33k ─ 66k ─ ●100k (max)"),
+            text.contains("→ Context  16K ─ 32K ─ 64K ─ ●100K (max)"),
             "{text}"
         );
         app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
@@ -4800,7 +4800,7 @@ mod tests {
         state.preferences.context_tokens = None;
         state.preferences.revision += 1;
         chat_model_update(&mut app, &state, Some(change));
-        assert_eq!(app.status, "Context ceiling: max (100k)");
+        assert_eq!(app.status, "Context ceiling: max (100K)");
         open_chat_context(&mut app, &actions);
         app.key(key(KeyCode::Home, KeyModifiers::NONE), &actions);
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &actions);
@@ -4962,7 +4962,7 @@ mod tests {
             .lines()
             .find(|line| line.contains("Context  "))
             .unwrap();
-        assert!(slider.contains("●33k"), "{slider}");
+        assert!(slider.contains("●32K"), "{slider}");
         assert!(slider.ends_with(" ─ …"), "{slider}");
         assert!(
             unicode_width::UnicodeWidthStr::width(slider) <= 48,

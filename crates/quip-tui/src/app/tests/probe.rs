@@ -157,7 +157,7 @@ fn the_context_row_pins_and_releases_a_full_window() {
             }
             press(&mut app, &actions, code);
             let draft = panel_text(&app, 120);
-            assert_eq!(draft.contains("1.0M (pinned)"), pin, "{draft}");
+            assert_eq!(draft.contains("1M (pinned)"), pin, "{draft}");
             press(&mut app, &actions, KeyCode::Enter);
             let updates: Vec<_> = std::iter::from_fn(|| messages.try_recv().ok())
                 .filter_map(|action| match action {
@@ -169,6 +169,30 @@ fn the_context_row_pins_and_releases_a_full_window() {
                 updates,
                 [ChatModelChange::Context(pin.then_some(FULL_CONTEXT_TOKENS))]
             );
+        }
+    }
+}
+
+#[test]
+fn the_context_hint_keeps_whole_bindings_on_narrow_terminals() {
+    use unicode_width::UnicodeWidthStr;
+    let mut app = attached();
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, _) = mpsc::channel(8);
+    app.command("/model", &actions);
+    press(&mut app, &actions, KeyCode::Enter);
+    press(&mut app, &actions, KeyCode::End);
+    for width in [24, 40, 48, 64, 80, 100, 120] {
+        let text = panel_text(&app, width);
+        let hint = text.lines().last().unwrap();
+        assert!(hint.width() <= usize::from(width), "{width} {hint}");
+        assert!(hint.contains("enter apply · esc back"), "{width} {hint}");
+        if width >= 48 {
+            assert!(hint.contains("←/→"), "{width} {hint}");
+        }
+        if width >= 80 {
+            assert!(hint.contains("Home automatic"), "{width} {hint}");
         }
     }
 }
@@ -203,11 +227,17 @@ fn context_slider_keeps_bare_keys_and_accepts_modified_confirmation() {
         context.contains("ctrl+end apply") && !context.contains("home/ctrl+end apply"),
         "{context}"
     );
-    assert!(!context.contains("1.0M (pinned)"));
+    for width in [48, 80, 100] {
+        let text = panel_text(&app, width);
+        let hint = text.lines().last().unwrap();
+        assert!(hint.contains("ctrl+end apply · esc back"), "{hint}");
+        assert!(!hint.contains("home/ctrl+end apply"), "{hint}");
+    }
+    assert!(!context.contains("1M (pinned)"));
     press(&mut app, &actions, KeyCode::End);
-    assert!(panel_text(&app, 120).contains("1.0M (pinned)"));
+    assert!(panel_text(&app, 120).contains("1M (pinned)"));
     press(&mut app, &actions, KeyCode::Home);
-    assert!(!panel_text(&app, 120).contains("1.0M (pinned)"));
+    assert!(!panel_text(&app, 120).contains("1M (pinned)"));
     press(&mut app, &actions, KeyCode::End);
     app.key(key(KeyCode::End, KeyModifiers::CONTROL), &actions);
     assert_eq!(
