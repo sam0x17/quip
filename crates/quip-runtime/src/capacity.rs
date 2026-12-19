@@ -542,9 +542,16 @@ impl CapacityTarget {
         // as the launcher. Live memory admission still runs before loading.
         let mut estimated = static_ceiling;
         let mut insufficient_budget = false;
+        // With a pin, a smaller fallback cannot stand in for the window the
+        // loader will actually request. A matching measurement still wins.
+        let required = managed
+            .context_tokens
+            .map_or(plan::MINIMUM_CONTEXT, u64::from)
+            .min(model_limit);
         if let Some(set) = gpus.known() {
             if set.used.len() > 1 {
-                insufficient_budget = !allow_partial_offload && estimated.is_none();
+                insufficient_budget =
+                    !allow_partial_offload && estimated.is_none_or(|limit| limit < required);
             } else if let Some(devices) = set.split_devices()
                 && let [device] = devices.as_slice()
                 && let Some(overhead) = plan::OverheadEstimate::find(
@@ -559,8 +566,7 @@ impl CapacityTarget {
                 };
                 let available = device.usable_bytes();
                 estimated = model.ceiling_with_margin(available, model_limit);
-                insufficient_budget =
-                    !allow_partial_offload && model.predict(plan::MINIMUM_CONTEXT) > available;
+                insufficient_budget = !allow_partial_offload && model.predict(required) > available;
             }
         }
         let fallback = if managed.context_tokens.is_some() {

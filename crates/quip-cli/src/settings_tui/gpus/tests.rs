@@ -392,6 +392,39 @@ fn unqualified_cards_do_not_advertise_shared_windows() {
 }
 
 #[test]
+fn a_configured_window_is_not_evidence_that_it_fits_the_new_limits() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = settings();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.context_tokens = Some(262_144);
+    let model = managed.model.clone();
+    let inventory = view(
+        paths,
+        settings,
+        host(),
+        devices(GpuChoice::All, false),
+        None,
+    );
+    // These budgets cover the minimum window but cannot fit the full pin.
+    for limits in [
+        GpuDraft::Budgets([(FIRST.into(), 85)].into()),
+        GpuDraft::Budgets([(FIRST.into(), 50), (SECOND.into(), 50)].into()),
+    ] {
+        let note = (inventory.capacity)(&limits, &model).note;
+        assert!(
+            note.contains("pinned 262,144-token context may not fit"),
+            "{note}"
+        );
+        assert!(!note.contains("Estimated fit"), "{note}");
+    }
+    let full = (inventory.capacity)(&GpuDraft::All, &model).note;
+    assert!(full.contains("2 × 256K + 1 × 128K"), "{full}");
+    assert!(full.contains("pinned at 262,144"), "{full}");
+}
+
+#[test]
 fn preview_reprices_each_slider_and_obeys_the_per_chat_ceiling() {
     let (_root, paths) = crate::fake_daemon::paths();
     let mut settings = settings();

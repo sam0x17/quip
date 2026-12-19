@@ -13,11 +13,19 @@ async fn pending<T>(future: &mut (impl Future<Output = T> + Unpin)) {
 // Mirror the executor's pre-send waits. A ticket survives until routing
 // the same session again, with no inference lease held across the swap.
 async fn admitted(routes: &EngineRoutes, window: u64) -> InferenceRoute {
+    admit_request(routes, Some(window), window).await
+}
+
+async fn admit_request(
+    routes: &EngineRoutes,
+    requested: Option<u64>,
+    window: u64,
+) -> InferenceRoute {
     let session = SessionId::new();
     let mut priority = None;
     loop {
         let route = routes
-            .route_model(session, None, false, PRIMARY, Some(window))
+            .route_model(session, None, false, PRIMARY, requested)
             .await
             .unwrap();
         drop(priority.take());
@@ -45,6 +53,43 @@ async fn admitted(routes: &EngineRoutes, window: u64) -> InferenceRoute {
     }
 }
 
+pub(super) async fn default_small(controller: &mut EngineController, paths: &RuntimePaths) {
+    let routes = controller.routes().unwrap();
+    assert_eq!(routes.choices_of(PRIMARY).effective(None), SMALL);
+    let mut watch = controller.gpu_watch().unwrap();
+    let mut next = Box::pin(admit_request(&routes, None, SMALL));
+    let active = loop {
+        controller.observe_gpu_wait();
+        tokio::select! {
+            ready = &mut next => break ready,
+            () = watch.changed() => {}
+            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+        if routes.swap_check() == SwapCheck::Due {
+            assert!(matches!(
+                swap(controller, paths).await,
+                SwapEnd::WindowChanged
+            ));
+        }
+    };
+    assert_eq!(active.context_limit, Some(SMALL));
+    drop(active);
+    // An explicitly larger request keeps its rank and waits for the split.
+    let mut large =
+        Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, Some(LARGE)));
+    pending(&mut large).await;
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    drop(large);
+    drop(admit_request(&routes, None, SMALL).await);
+}
+
+#[tokio::test]
+async fn the_default_128k_window_can_leave_a_blocked_split_and_reuse_the_free_gpu() {
+    timeout(Duration::from_secs(25), switches(Demand::DefaultSmall))
+        .await
+        .unwrap();
+}
+
 pub(super) async fn exercise(
     controller: &mut EngineController,
     paths: &RuntimePaths,
@@ -54,7 +99,7 @@ pub(super) async fn exercise(
     let routes = controller.routes().unwrap();
     let mut watcher = controller.gpu_watch().unwrap();
     let mut large = Box::pin(admitted(&routes, LARGE));
-    if case == Demand::LargeFirst {
+    if matches!(case, Demand::LargeFirst | Demand::EarlyRecovery) {
         // Require a real wait in the fixture loader before the first
         // small chat arrives. Granting context alone is insufficient.
         while controller.process().unwrap().gpu_wait().is_none() {
@@ -79,6 +124,37 @@ pub(super) async fn exercise(
         assert_eq!(routes.swap_check(), SwapCheck::None);
         assert!(!first.revoked.is_cancelled());
         drop(held);
+    }
+
+    if case == Demand::EarlyRecovery {
+        let next = |window| {
+            Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, Some(window)))
+        };
+        // A small assignment lets the watcher recall the blocked split.
+        let marker = next(SMALL).await.unwrap();
+        controller.observe_gpu_wait();
+        watcher.changed().await;
+        watcher.changed().await;
+        drop(marker);
+        pending(&mut large).await;
+        let mut older = next(LARGE);
+        pending(&mut older).await;
+        let mut later = next(SMALL);
+        pending(&mut later).await;
+
+        // Leave both older tickets parked until the placement check
+        // discovers that the other GPU is free.
+        pressure.foreign.store(false, Ordering::SeqCst);
+        assert!(matches!(swap(controller, paths).await, SwapEnd::Unchanged));
+        assert_eq!(routes.swap_check(), SwapCheck::Waiting);
+        pending(&mut later).await;
+        pending(&mut older).await;
+        drop(large);
+        assert_eq!(older.await.unwrap().context_tokens, Some(LARGE));
+        assert!(matches!(swap(controller, paths).await, SwapEnd::Unchanged));
+        assert_eq!(later.await.unwrap().context_tokens, Some(SMALL));
+        assert_eq!(routes.swap_check(), SwapCheck::None);
+        return;
     }
 
     // Drive admission and the inventory watcher together as the server
@@ -145,6 +221,13 @@ pub(super) async fn exercise(
     assert_eq!(full.context_limit, Some(LARGE));
     drop(full);
     assert_eq!(later.await.unwrap().context_tokens, Some(LARGE));
+}
+
+#[tokio::test]
+async fn split_recovery_during_selection_preserves_priority_across_cancellation() {
+    timeout(Duration::from_secs(25), switches(Demand::EarlyRecovery))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

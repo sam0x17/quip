@@ -33,7 +33,14 @@ impl EngineRoutes {
         model: &str,
         requested: Option<u64>,
     ) -> bool {
-        requested.is_some_and(|n| (1..=SMALL).contains(&n)) && self.single_model(model)
+        // The picker stores the ordinary default as None. Resolve that
+        // against the catalog even while a temporary worker is serving.
+        // Never clamp a larger explicit request to the smaller device.
+        let fits = match requested {
+            Some(tokens) => (1..=SMALL).contains(&tokens),
+            None => self.capacity().of(model).1.effective(None) == SMALL,
+        };
+        fits && self.single_model(model)
     }
 
     pub(in crate::engine::controller) fn single_model(&self, model: &str) -> bool {
@@ -74,9 +81,11 @@ impl EngineRoutes {
         &self,
         model: &str,
         requested: Option<u64>,
-    ) -> Option<u64> {
-        let requested = requested?;
-        if requested > SMALL
+    ) -> bool {
+        // Keep the ordinary layout for an unpinned chat unless the loader
+        // is waiting and a fresh reading confirms another card is blocked.
+        if (requested.is_none() && !self.gpus.sharing())
+            || !self.accepts_single(model, requested)
             || self.small_worker()
             || self.temporary_window()
             || self.gpus.pending()
@@ -88,16 +97,22 @@ impl EngineRoutes {
             || self.has_orphaned_rows()
             || self.retiring_fixed()
             || (self.resident().is_some() && !self.gpus.sharing())
-            || !self.accepts_single(model, Some(requested))
         {
-            return None;
+            return false;
         }
-        let launch = self.gpus.ordinary()?;
-        (launch.used.len() > 1 && launch.limit? >= SMALL).then_some(requested)
+        self.gpus.ordinary().is_some_and(|launch| {
+            launch.used.len() > 1 && launch.limit.is_some_and(|limit| limit >= SMALL)
+        })
     }
 
     fn deliver(&self, request: Request) {
         if request.reply.is_closed() {
+            return;
+        }
+        // Releasing the split or restoring its worker can unpark an older
+        // ticket after selection. Keep the same request behind it.
+        if self.gpus.ahead((request.session, request.run)) {
+            self.windows.put_back(Some(request));
             return;
         }
         let route = self.route_current(
@@ -105,7 +120,7 @@ impl EngineRoutes {
             request.run,
             request.private,
             &request.model,
-            request.small,
+            request.requested,
             request.claim,
         );
         let _ = request.reply.send(route.into());
@@ -144,9 +159,7 @@ impl Managed {
         let eligible = || {
             !request.reply.is_closed()
                 && !routes.swap_stop_requested()
-                && routes
-                    .small_request(&request.model, request.small)
-                    .is_some()
+                && routes.small_request(&request.model, request.requested)
                 && routes.gpus.window_allowed(&self.plan)
         };
         let EnginePlan::Llama(plan) = self.plan.as_ref() else {
@@ -157,10 +170,7 @@ impl Managed {
             return Ok(SwapEnd::Unchanged);
         };
         if !eligible() {
-            if routes.swap_stop_requested()
-                || !routes.gpus.window_allowed(&self.plan)
-                || routes.gpus.ahead((request.session, request.run))
-            {
+            if routes.swap_stop_requested() || !routes.gpus.window_allowed(&self.plan) {
                 routes.windows.put_back(Some(request));
             } else {
                 routes.deliver(request);
@@ -262,7 +272,7 @@ impl Managed {
                     && !request.reply.is_closed()
                     && routes.gpus.window_allowed(&self.plan)
                     && (routes.windows.waiters() == 1 || card.pressure.is_some())
-                    && routes.accepts_single(&request.model, request.small)
+                    && routes.accepts_single(&request.model, request.requested)
                     && capacity.of(&request.model).1.effective(None) == SMALL
                 {
                     *routes.current.lock().expect("engine routes mutex") = Some(Generation {

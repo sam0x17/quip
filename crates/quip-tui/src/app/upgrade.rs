@@ -27,6 +27,8 @@ pub struct Drafts {
     active: Option<SessionId>,
     blank: Option<String>,
     rejected: Option<(String, Option<QueuedText>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_draft: Option<(String, usize, Option<QueuedText>)>,
     cursor: usize,
     anchor: usize,
     text: HashMap<SessionId, String>,
@@ -251,11 +253,13 @@ impl App {
             .as_ref()
             .filter(|(id, _, _)| Some(*id) == active)
             .map(|(_, text, source)| (text.clone(), *source));
+        let mut history_draft = None;
         // The picker reuses the editor for queries and renames. The chat
         // draft was already cached by the switch.
         if self.screen == Screen::Chat
             && let Some(id) = active
         {
+            history_draft = self.editor.history_draft().cloned();
             text.insert(id, self.editor.text().to_owned());
             sources.remove(&id);
             if let Some(source) = self.editor.queued {
@@ -265,16 +269,12 @@ impl App {
         let files = text
             .iter()
             .filter_map(|(&id, draft)| {
-                let mut selected = self.attachments.selected(id, draft);
-                if Some(id) == active
-                    && let Some((text, _)) = &rejected
-                {
-                    for file in self.attachments.selected(id, text) {
-                        if !selected.contains(&file) {
-                            selected.push(file);
-                        }
-                    }
+                let mut texts = [Some(draft.as_str()), None, None];
+                if Some(id) == active {
+                    texts[1] = rejected.as_ref().map(|(text, _)| text.as_str());
+                    texts[2] = history_draft.as_ref().map(|(text, ..)| text.as_str());
                 }
+                let selected = self.attachments.selected_by_any(id, &texts);
                 (!selected.is_empty()).then(|| {
                     (
                         id,
@@ -309,6 +309,7 @@ impl App {
             active,
             blank: self.blank_for_update().cloned(),
             rejected,
+            history_draft,
             cursor,
             anchor,
             text,
@@ -353,8 +354,18 @@ impl App {
             self.saved_queue_sources.extend(drafts.sources);
             return;
         };
-        let text = drafts.text.remove(&previous).unwrap_or_default();
-        let source = drafts.sources.remove(&previous);
+        let mut text = drafts.text.remove(&previous).unwrap_or_default();
+        let mut source = drafts.sources.remove(&previous);
+        // Fresh typing takes precedence. Keep the recalled entry behind
+        // both unsent drafts in the bounded history.
+        if !self.editor.is_empty()
+            && let Some((draft, _, queued)) = drafts.history_draft.take()
+            && !draft.trim().is_empty()
+        {
+            self.editor.record_prompt(&text, source);
+            text = draft;
+            source = queued;
+        }
         if let Some((earlier, source)) = drafts.rejected {
             self.editor.record_prompt(&earlier, source);
             self.status = "Quip updated. Press Up to recover the previous prompt.".into();
@@ -362,9 +373,17 @@ impl App {
         self.drafts.extend(drafts.text);
         self.saved_queue_sources.extend(drafts.sources);
         if self.editor.is_empty() {
-            if self.editor.set_draft(&text, source).is_ok() {
-                self.editor.select(drafts.anchor, drafts.cursor);
+            if let Some((draft, cursor, queued)) = drafts.history_draft
+                && self.editor.set_draft(&draft, queued).is_ok()
+            {
+                // Recreate one Up so Down returns to the unfinished draft.
+                self.editor.select(cursor, cursor);
+                self.editor.record_prompt(&text, source);
+                self.editor.history_previous();
+            } else if self.editor.set_draft(&text, source).is_err() {
+                return;
             }
+            self.editor.select(drafts.anchor, drafts.cursor);
         } else if !text.is_empty() {
             self.editor.record_prompt(&text, source);
             self.status = "Quip updated. Press Up to recover your earlier draft.".into();
@@ -566,6 +585,99 @@ mod tests {
         assert!(!app.can_send_draft(app.branch.as_ref().unwrap().id, borrow));
         assert_eq!(app.drafts[&cached], "in another chat");
         assert_eq!(app.saved_queue_sources[&cached], QueuedText::Literal);
+        assert!(!app.pending);
+    }
+
+    #[test]
+    fn down_recovers_the_edited_queue_entry_after_reopening_in_history() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let borrow = QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        };
+        let file = Attachment::text("[test]".into(), "contents".into());
+        app.attachments.restore(id, vec![file.clone()]);
+        app.editor.record_history("older");
+        app.editor
+            .set_draft("original", Some(QueuedText::Borrowed(borrow)))
+            .unwrap();
+        app.editor.insert(" [test]").unwrap();
+        app.editor.select(4, 4);
+        app.editor.history_previous();
+        app.editor.select(4, 1);
+        assert!(app.ready_to_refresh());
+        let drafts = transfer(&app);
+        app.attachments.forget(id);
+        app.editor = Editor::new();
+        app.restore_after_update(drafts);
+        assert_eq!(app.editor.text(), "older");
+        assert_eq!(app.editor.selected_text(), Some("lde"));
+        assert_eq!(app.editing_queued(), None);
+        app.editor.navigate_down(80);
+        assert_eq!(app.editor.text(), "original [test]");
+        assert_eq!(app.editor.cursor(), 4);
+        assert_eq!(app.editing_queued(), Some(borrow));
+        assert!(app.attachments.selected(id, app.editor.text()) == vec![file]);
+        assert!(!app.pending);
+    }
+
+    #[test]
+    fn accepting_a_prompt_keeps_attachments_in_the_edit_behind_history() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let file = Attachment::text("[note]".into(), "keep".into());
+        let unused = Attachment::text("[unused]".into(), "remove".into());
+        app.editor.record_history("submitted");
+        app.editor.insert("next [note]").unwrap();
+        app.attachments.restore(id, vec![file.clone(), unused]);
+        app.editor.history_previous();
+        app.update(Update::Accepted);
+        app.editor.history_next();
+        assert!(app.attachments.selected(id, "next [note] [unused]") == vec![file]);
+    }
+
+    #[test]
+    fn overlapping_attachment_labels_keep_their_order_after_reopening() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let files = vec![
+            Attachment::text("[first]".into(), "one".into()),
+            Attachment::text("[second]".into(), "two".into()),
+        ];
+        app.attachments.restore(id, files.clone());
+        app.editor.record_history("previous [second]");
+        app.editor.insert("next [first] [second]").unwrap();
+        app.editor.history_previous();
+        let drafts = transfer(&app);
+        app.attachments.forget(id);
+        app.editor = Editor::new();
+        app.restore_after_update(drafts);
+        app.editor.history_next();
+        assert!(app.attachments.selected(id, app.editor.text()) == files);
+    }
+
+    #[test]
+    fn typing_during_reopen_keeps_the_history_draft_and_refused_prompt() {
+        let mut app = attached();
+        app.editor.set_text("unfinished").unwrap();
+        app.submitted_queue_source = Some(QueuedText::Literal);
+        app.update(Update::Upgrade {
+            draft: Some("/refused".into()),
+        });
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "/refused");
+        let drafts = transfer(&app);
+        app.editor = Editor::new();
+        app.editor.insert("fresh typing").unwrap();
+        app.restore_after_update(drafts);
+        assert_eq!(app.editor.text(), "fresh typing");
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "unfinished");
+        assert_eq!(app.editor.queued, None);
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "/refused");
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
         assert!(!app.pending);
     }
 

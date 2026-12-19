@@ -184,8 +184,10 @@ enum Demand {
     Cancel,
     Simultaneous,
     Sharing,
+    DefaultSmall,
     SmallFirst,
     LargeFirst,
+    EarlyRecovery,
     Sustained,
     Unreadable,
     StopParked,
@@ -203,10 +205,10 @@ enum Demand {
 async fn switches(case: Demand) {
     let mixed = matches!(
         case,
-        Demand::SmallFirst | Demand::LargeFirst | Demand::Sustained
+        Demand::SmallFirst | Demand::LargeFirst | Demand::EarlyRecovery | Demand::Sustained
     );
     let parked = matches!(case, Demand::Unreadable | Demand::StopParked);
-    let competing = mixed || parked || case == Demand::Sharing;
+    let competing = mixed || parked || matches!(case, Demand::Sharing | Demand::DefaultSmall);
     let preferred = if competing
         || matches!(
             case,
@@ -233,7 +235,10 @@ async fn switches(case: Demand) {
             free_mib: Some(24_564),
         },
     ];
-    if case == Demand::Capped {
+    if case == Demand::DefaultSmall {
+        plan.managed.context_tokens = Some(SMALL as u32);
+    }
+    if matches!(case, Demand::Capped | Demand::DefaultSmall) {
         plan = plan.with_gpu_choice(GpuChoiceReader::new(
             None,
             GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 60)].into()),
@@ -287,7 +292,12 @@ async fn switches(case: Demand) {
                 assert!(others.is_empty());
             } else {
                 assert_eq!(cards.len(), 2);
-                assert_eq!(u64::from(primary.context_tokens), LARGE);
+                let limit = if case == Demand::DefaultSmall {
+                    SMALL
+                } else {
+                    LARGE
+                };
+                assert_eq!(u64::from(primary.context_tokens), limit);
             }
             let busy =
                 (competing && index == 0).then(|| primary.working_directory.join("foreign-job"));
@@ -313,6 +323,11 @@ async fn switches(case: Demand) {
             .unwrap();
     let routes = controller.routes().unwrap();
     let capacity = crate::capacity::read_applied(&paths.state).unwrap();
+    if case == Demand::DefaultSmall {
+        mixed::default_small(&mut controller, &paths).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+        return finish(controller, &paths, capacity.unwrap(), case).await;
+    }
     if parked {
         mixed::parked(&mut controller, &paths, &pressure, case).await;
         return;
@@ -323,7 +338,8 @@ async fn switches(case: Demand) {
         } else {
             mixed::exercise(&mut controller, &paths, &pressure, case).await;
         }
-        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        let expected = if case == Demand::EarlyRecovery { 1 } else { 3 };
+        assert_eq!(launches.load(Ordering::SeqCst), expected);
         return finish(controller, &paths, capacity.unwrap(), case).await;
     }
     let first = request(&routes, Some(SMALL));

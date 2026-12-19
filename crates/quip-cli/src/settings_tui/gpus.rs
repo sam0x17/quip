@@ -343,8 +343,14 @@ fn estimate(limit: Option<(ContextCapacity, bool, Option<GpuPacking>)>) -> GpuCa
     }
     if insufficient {
         return GpuCapacity {
-            note: "The model is unlikely to fit. Increase the VRAM budget or add a GPU.".into(),
+            note: insufficient_note(&limit),
         };
+    }
+    if !limit.automatic {
+        return with_packing(format!(
+            "The context is pinned at {} tokens.",
+            grouped(limit.limit)
+        ));
     }
     let mut provisional = format!("{} tokens", grouped(limit.limit));
     if let Some(floor) = limit.floor.filter(|floor| floor.tokens == limit.limit) {
@@ -355,6 +361,17 @@ fn estimate(limit: Option<(ContextCapacity, bool, Option<GpuPacking>)>) -> GpuCa
         ));
     }
     with_packing(format!("Quip estimates {provisional} for this choice."))
+}
+
+pub(crate) fn insufficient_note(limit: &ContextCapacity) -> String {
+    if limit.automatic {
+        "The model is unlikely to fit. Increase the VRAM budget or add a GPU.".into()
+    } else {
+        format!(
+            "The pinned {}-token context may not fit. Increase the VRAM budget, add a GPU or lower the pin.",
+            grouped(limit.limit)
+        )
+    }
 }
 
 fn packing_note(plan: GpuPacking) -> String {

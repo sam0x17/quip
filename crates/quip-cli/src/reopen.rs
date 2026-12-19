@@ -6,9 +6,12 @@ use quip_tui::{ClientOptions, Drafts, TerminalMode, TuiError};
 use quip_types::LaunchResources;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions, Permissions},
     io::{self, BufWriter, IsTerminal, Seek, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, OnceLock},
@@ -132,6 +135,22 @@ pub(super) fn finish(
     replace(paths, remote, change.terminal, offline, &change.drafts)
 }
 
+// Linux can create an unnamed temporary file with the shell's normal
+// file permissions. The replacement client requires an owner-only file.
+// Check unlinking and set the mode before writing any draft bytes.
+fn prepare_handoff(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(io::Error::other(
+            "could not create a private terminal handoff",
+        ));
+    }
+    file.set_permissions(Permissions::from_mode(0o600))
+}
+
 pub(super) fn replace(
     paths: &RuntimePaths,
     mut remote: Option<connect_cli::Options>,
@@ -158,6 +177,7 @@ pub(super) fn replace(
     // An unlinked file has no reusable pathname. Large pasted files cannot
     // overflow the environment or deadlock a pipe during exec.
     let mut file = tempfile::tempfile()?;
+    prepare_handoff(&file)?;
     {
         let mut writer = BufWriter::new(&mut file);
         serde_json::to_writer(&mut writer, &transfer)?;
@@ -284,6 +304,27 @@ pub(super) fn resume() -> Result<()> {
 mod tests {
     use super::*;
     use quip_types::{ClientAction, LaunchExtensions, ServerResult};
+
+    #[test]
+    fn terminal_handoff_is_private_even_with_ordinary_shell_permissions() {
+        // Exercise the Linux unnamed-file modes without changing the
+        // process-wide umask underneath other tests.
+        for mode in [0o666, 0o664, 0o644, 0o600] {
+            let file = tempfile::tempfile().unwrap();
+            file.set_permissions(Permissions::from_mode(mode)).unwrap();
+            prepare_handoff(&file).unwrap();
+            let metadata = file.metadata().unwrap();
+            assert_eq!(metadata.mode() & 0o777, 0o600);
+            assert_eq!(metadata.nlink(), 0);
+        }
+    }
+
+    #[test]
+    fn terminal_handoff_refuses_a_file_that_still_has_a_name() {
+        let named = tempfile::NamedTempFile::new().unwrap();
+        assert!(prepare_handoff(named.as_file()).is_err());
+        assert_eq!(named.as_file().metadata().unwrap().len(), 0);
+    }
 
     #[test]
     fn regular_launcher_must_be_the_same_official_git_executable() {

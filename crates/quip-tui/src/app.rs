@@ -2339,7 +2339,10 @@ impl App {
                 self.attachments.submitted = None;
                 self.submitted_queue_source = None;
                 if let Some(session) = &self.session {
-                    let keep = self.attachments.selected(session.id, self.editor.text());
+                    let hidden = self.editor.history_draft().map(|(text, ..)| text.as_str());
+                    let keep = self
+                        .attachments
+                        .selected_by_any(session.id, &[Some(self.editor.text()), hidden]);
                     self.attachments.forget(session.id);
                     if !keep.is_empty() {
                         self.attachments.restore(session.id, keep);
@@ -2546,7 +2549,11 @@ impl App {
                     let queued = self.submitted_queue_source.take();
                     if self.editor.is_empty() {
                         let _ = self.editor.set_draft(&text, queued);
-                    } else {
+                    } else if self.editor.history_draft().is_none()
+                        || self.rejected_for_update.is_none()
+                    {
+                        // Reopening restores a refused prompt separately. Recording
+                        // it now would end history browsing and drop the hidden edit.
                         self.editor.record_prompt(&text, queued);
                         self.status
                             .push_str(" Previous prompt kept in input history.");
@@ -2806,7 +2813,13 @@ impl App {
             return true;
         }
         if let Some(session) = &self.session {
-            let text = self.editor.text();
+            // Up temporarily hides an unfinished draft. Keep that edit
+            // when the picker takes over the editor. A recalled prompt
+            // without a draft behind it keeps the previous behavior.
+            let (text, source) = match self.editor.history_draft() {
+                Some((draft, _, queued)) if !draft.is_empty() => (draft.as_str(), *queued),
+                _ => (self.editor.text(), self.editor.queued),
+            };
             if text.is_empty() {
                 self.saved_queue_sources.remove(&session.id);
                 self.drafts.remove(&session.id);
@@ -2826,7 +2839,7 @@ impl App {
                 return false;
             }
             self.drafts.insert(session.id, text.to_owned());
-            if let Some(draft) = self.editor.queued {
+            if let Some(draft) = source {
                 self.saved_queue_sources.insert(session.id, draft);
             } else {
                 self.saved_queue_sources.remove(&session.id);

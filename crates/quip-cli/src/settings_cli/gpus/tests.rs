@@ -343,6 +343,33 @@ fn fake_gpus(_: &RuntimePaths, _: &Settings, _: &HostFacts) -> HostGpus {
     two()
 }
 
+#[test]
+fn the_gpu_note_distinguishes_a_large_pin_from_a_measured_limit() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let host = fake_host();
+    let mut settings = llama();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.context_tokens = Some(262_144);
+    let engine = prepared("1:85%", two).unwrap().engine.unwrap();
+    let note = engine_note(&paths, &settings, &engine, &host);
+    assert!(
+        note.contains("pinned 262,144-token context may not fit"),
+        "{note}"
+    );
+    let target =
+        CapacityTarget::for_installation_on(&settings, &paths.config, &host, &engine.gpus).unwrap();
+    write_receipt(
+        &paths.state,
+        &CapacityReceipt::new(target.profile, 131_072, 1, "fixture probe"),
+    )
+    .unwrap();
+    let measured = engine_note(&paths, &settings, &engine, &host);
+    assert!(!measured.contains("may not fit"), "{measured}");
+    assert!(measured.contains("when it is next idle"), "{measured}");
+}
+
 /// `quip settings set capacity.gpus 1` saves the GPU's UUID and `all`
 /// removes the key again, so the file reads as it did. The receipt's note
 /// gives the context the choice runs at until a probe measures it.
@@ -488,4 +515,20 @@ fn tiny_limits_do_not_advertise_the_minimum_context() {
         assert!(note.contains("Increase the VRAM budget"), "{note}");
         assert!(!note.contains("32,768"));
     }
+}
+
+#[test]
+fn a_partial_budget_must_cover_the_pin_even_when_the_minimum_fits() {
+    let (_root, paths) = crate::fake_daemon::paths();
+    let mut settings = llama();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.context_tokens = Some(131_072);
+    let note = |limits| {
+        let engine = prepared(limits, two).unwrap().engine.unwrap();
+        engine_note(&paths, &settings, &engine, &fake_host())
+    };
+    assert!(note("0:85%").contains("pinned 131,072-token context may not fit"));
+    assert!(note("0:95%").contains("uses a context of 131,072 tokens"));
 }

@@ -100,11 +100,22 @@ impl Attachments {
     }
 
     pub(super) fn selected(&self, id: SessionId, text: &str) -> Vec<Attachment> {
+        self.selected_by_any(id, &[Some(text)])
+    }
+
+    // Filter the staged list once so overlapping drafts keep the same
+    // attachment order when the editor switches back from history.
+    pub(super) fn selected_by_any(&self, id: SessionId, texts: &[Option<&str>]) -> Vec<Attachment> {
         self.drafts
             .get(&id)
             .into_iter()
             .flatten()
-            .filter(|file| file.item.selected_by(text))
+            .filter(|file| {
+                texts
+                    .iter()
+                    .flatten()
+                    .any(|text| file.item.selected_by(text))
+            })
             .cloned()
             .collect()
     }

@@ -14,7 +14,8 @@ struct Request {
     model: String,
     claim: removal::Claim,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    small: Option<u64>,
+    // Keep a default request unpinned across retries and catalog changes.
+    requested: Option<u64>,
     reply: oneshot::Sender<Routing>,
 }
 
@@ -110,7 +111,7 @@ impl Windows {
             model,
             claim,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            None,
+            Some(FULL_CONTEXT_TOKENS),
         )
     }
 
@@ -121,7 +122,7 @@ impl Windows {
         private: bool,
         model: &str,
         claim: removal::Claim,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] small: Option<u64>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] requested: Option<u64>,
     ) -> oneshot::Receiver<Routing> {
         let (reply, receive) = oneshot::channel();
         let mut pending = self.pending.lock().expect("window queue");
@@ -133,7 +134,7 @@ impl Windows {
             model: model.into(),
             claim,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            small,
+            requested,
             reply,
         });
         receive
@@ -356,7 +357,10 @@ impl Managed {
             queue.pop()
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if pending.as_ref().is_some_and(|r| r.small.is_some()) {
+        if pending
+            .as_ref()
+            .is_some_and(|r| r.requested != Some(FULL_CONTEXT_TOKENS))
+        {
             return self.try_small(paths, pending.expect("small request")).await;
         }
         // The ordinary generation may still be draining an abandoned

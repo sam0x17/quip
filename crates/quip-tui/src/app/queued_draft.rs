@@ -245,6 +245,30 @@ mod tests {
     }
 
     #[test]
+    fn switching_from_history_keeps_the_unfinished_queue_edit() {
+        let (mut app, draft) = offered("original");
+        let session = app.session.as_ref().unwrap().id;
+        app.editor.insert(" edited").unwrap();
+        app.editor.record_history("/settings");
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "/settings");
+        assert!(app.save_draft());
+        app.editor.set_text("picker").unwrap();
+        app.restore_chat_draft(session);
+        assert_eq!(app.editor.text(), "original edited");
+        assert_eq!(app.editing_queued(), Some(draft));
+
+        // There is no hidden edit when Up started in an empty editor.
+        app.editor.clear();
+        app.editor.history_previous();
+        assert!(app.save_draft());
+        app.editor.set_text("picker").unwrap();
+        app.restore_chat_draft(session);
+        assert_eq!(app.editor.text(), "/settings");
+        assert_eq!(app.editing_queued(), None);
+    }
+
+    #[test]
     fn queued_binding_follows_the_edited_draft_through_history_and_switching() {
         let (mut app, draft) = offered("original");
         let session = app.session.as_ref().unwrap().id;
@@ -300,6 +324,47 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_upgrade_refusal_after_up_keeps_both_queue_identities_and_the_hidden_edit() {
+        let (mut app, draft) = offered("/settings");
+        let session = app.session.as_ref().unwrap().id;
+        let (tx, mut rx) = mpsc::channel(2);
+        app.submit(&tx, QueuedInputKind::Steering);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::Submit {
+                from_queue: Some(QueuedText::Borrowed(id)),
+                ..
+            }) if id == draft
+        ));
+        let file = quip_runtime::prompt::Attachment::text("[note]".into(), "keep".into());
+        app.attachments.restore(session, vec![file.clone()]);
+        app.editor.insert("next [note]").unwrap();
+        app.editor.select(2, 2);
+        app.editor.history_previous();
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+
+        app.update(Update::Upgrade {
+            draft: Some("/settings".into()),
+        });
+        let bytes = serde_json::to_vec(&app.snapshot_for_update().unwrap()).unwrap();
+        app.attachments.forget(session);
+        app.editor = Editor::new();
+        app.restore_after_update(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(app.editor.text(), "/settings");
+        assert_eq!(app.editor.queued, Some(QueuedText::Literal));
+        app.editor.history_next();
+        assert_eq!(app.editor.text(), "next [note]");
+        assert_eq!(app.editor.cursor(), 2);
+        assert!(app.attachments.selected(session, app.editor.text()) == vec![file]);
+        app.editor.history_previous();
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "/settings");
+        assert_eq!(app.editing_queued(), Some(draft));
+        assert!(!app.pending);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -1637,10 +1637,10 @@ impl EngineRoutes {
             return Routing::Blocked(format!("{model} was removed. Choose an installed model."));
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(tokens) = self.small_request(model, requested) {
+        if self.small_request(model, requested) {
             let answer = self
                 .windows
-                .enqueue(session, run, private, model, claim, Some(tokens));
+                .enqueue(session, run, private, model, claim, requested);
             drop(transition);
             name_route_wait(TurnWait::Model);
             self.wanted.notify_one();

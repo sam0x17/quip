@@ -4,6 +4,20 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+On Linux, Quip now sets the private handoff file's permissions before
+writing an unsent draft. A terminal started with a typical shell umask
+can reopen after an update without a missing handoff error.
+
+An update while browsing input history keeps the draft behind the
+recalled prompt. Press Down at the end of the recalled prompt to
+return to the draft, including attachments and queued edits.
+Switching chats from history also preserves the unfinished edit.
+
+On Linux, a default 128K chat can use a free GPU while another
+application occupies a card needed for the split. The GPU settings
+preview warns when a pinned window appears too large for the selected
+limits. The routing tests use a simulated two-card host.
+
 `quip status` shows occupied slots, queued reservations and the shared
 context budget on a running worker. Slot assignments and counts come
 from the same observation. The terminal drops stale tool previews when

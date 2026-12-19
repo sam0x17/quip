@@ -228,9 +228,8 @@ pub(crate) fn engine_note(
             .target
             .resolve_earlier(&paths.state, &host.fingerprint_facts());
         if preview.insufficient_budget && capacity.measured.is_none() {
-            return format!(
-                "{KEY}: {engine}. The model is unlikely to fit. Increase the VRAM budget or add a GPU."
-            );
+            let warning = crate::settings_tui::gpus::insufficient_note(&capacity);
+            return format!("{KEY}: {engine}. {warning}");
         }
         if !matches!(lookup, ReceiptLookup::Matched(_)) {
             let limit = capacity.limit;

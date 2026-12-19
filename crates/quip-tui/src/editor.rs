@@ -748,6 +748,11 @@ impl Editor {
         }
     }
 
+    /// The unsent draft restored by Down after browsing input history.
+    pub(crate) fn history_draft(&self) -> Option<&(String, usize, Option<QueuedText>)> {
+        self.draft.as_ref()
+    }
+
     pub fn history_previous(&mut self) {
         self.anchor = None;
         if self.history.is_empty() || self.history_index == Some(0) {

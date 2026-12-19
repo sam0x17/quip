@@ -1445,6 +1445,9 @@ The preview estimates the largest mix of concurrent 256K and 128K
 windows at those limits. It fills 256K windows first, then adds 128K
 windows where they fit. The second estimate uses only 128K windows.
 For a per-chat ceiling below 256K, only the smaller windows count.
+If you pinned the context size, the preview labels it as a pin.
+When the unmeasured GPU budget appears too small for that window,
+Quip warns you before you save. A matching measurement takes precedence.
 The preview changes as you adjust a slider. Save to apply the limits.
 With `quip connect`, the remote host calculates the estimate and saves
 the limits. The client uses the same authenticated SSH connection. If the
@@ -1487,7 +1490,8 @@ choices for other chats stay the same.
 
 Compatible requests can reuse the same worker. When another program
 occupies a GPU the split needs, several small chats can take turns on
-one free card. For example, if a 256K request is waiting for both GPUs,
+one free card. This also applies when 128K is the default window
+and the chat has no override. For example, if a 256K request is waiting for both GPUs,
 a later 128K request can use the free GPU. The 256K request keeps its
 full window and queue position. This works in either arrival order.
 
