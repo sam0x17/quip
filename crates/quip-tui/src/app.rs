@@ -207,6 +207,7 @@ async fn run_client(
     let (actions, action_rx) = mpsc::channel(16);
     let (updates, mut update_rx) = mpsc::channel(8);
     let rebind = options.drafts.as_ref().and_then(crate::Drafts::session);
+    let opening_resume = upgrade::opening_resume(&launch, rebind);
     let mut preview_update = upgrade::Preview::new(
         &launch.setup,
         options.registered_client && options.updated_client.is_some() && !paths.is_remote(),
@@ -222,6 +223,7 @@ async fn run_client(
     let mut worker = Worker(worker);
     let mut app = App {
         ephemeral,
+        opening_resume,
         fresh: fresh::State::launch(opening),
         profile,
         probe: probe::Probe::new(Some(&paths.state)),
@@ -488,8 +490,8 @@ async fn run_client(
             executable = upgrade.resolved(), if !app.attachments.reading && app.attachments.paste.is_none() => {
                 if let Some(executable) = executable
                     && upgrade.may_reopen(&app)
-                    && let Some(drafts) = app.snapshot_for_update()
                     && (upgrade.required() || !schedule::input_ready())
+                    && let Some(drafts) = app.handoff(&mut options.drafts)
                 {
                     app.hide_terminal_notice();
                     app.release_images();
@@ -820,6 +822,8 @@ struct App {
     transcript: Transcript,
     /// The history page the transcript was built from, oldest first. `/debug` writes it.
     nodes: Vec<ConversationNode>,
+    /// An exact launch target, only until the worker shows its first chat or picker.
+    opening_resume: Option<SessionId>,
     session: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
@@ -1040,6 +1044,7 @@ impl Default for App {
                 transcript
             },
             nodes: Vec::new(),
+            opening_resume: None,
             session: None,
             branch: None,
             run: None,
@@ -1806,6 +1811,7 @@ impl App {
                 summaries,
                 names,
             } => {
+                self.opening_resume = None;
                 // The new goal's receipt and notice follow this attach.
                 // Keep a pending Ctrl+C until its exact ID is known.
                 let awaiting_goal = !ephemeral && self.fresh.attaching_goal(session.id);
@@ -2257,6 +2263,7 @@ impl App {
                 }
             }
             Update::Picker(rows) => {
+                self.opening_resume = None;
                 self.input.menu.close();
                 // A standalone resume searches every project. The picker
                 // opened from a chat starts in the current folder.

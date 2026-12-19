@@ -11,8 +11,8 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HISTORY_ENTRIES: usize = 100;
-const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HISTORY_ENTRIES: usize = 100;
+pub(crate) const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
 const TAB_STOP: usize = 4;
 const MAX_RENDER_GRAPHEME_BYTES: usize = 1024;
 const CHECKPOINT_STRIDE: usize = 4096;

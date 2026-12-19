@@ -29,6 +29,10 @@ pub struct Drafts {
     rejected: Option<(String, Option<QueuedText>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history_draft: Option<(String, usize, Option<QueuedText>)>,
+    /// Typing in intermediate clients that were replaced before they
+    /// could attach. No attachment or queue edits are available then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opening_input: Vec<(String, usize, usize)>,
     cursor: usize,
     anchor: usize,
     text: HashMap<SessionId, String>,
@@ -59,6 +63,42 @@ impl FileDraft {
 }
 
 impl Drafts {
+    /// Reserve history space for the original edit and any refused prompt.
+    /// The newest intermediate input can occupy the editor itself.
+    fn bound_opening_input(&mut self, keep_latest: bool) {
+        use crate::editor::{MAX_HISTORY_BYTES, MAX_HISTORY_ENTRIES};
+        let mut bytes = MAX_HISTORY_BYTES;
+        let mut slots = MAX_HISTORY_ENTRIES;
+        for text in [
+            self.active.and_then(|id| self.text.get(&id)),
+            self.rejected.as_ref().map(|(text, _)| text),
+            self.history_draft.as_ref().map(|(text, ..)| text),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes = bytes.saturating_sub(text.len());
+            slots -= 1;
+        }
+        let history = self
+            .opening_input
+            .len()
+            .saturating_sub(usize::from(keep_latest));
+        let count = self.opening_input[..history]
+            .iter()
+            .rev()
+            .take(slots)
+            .take_while(|(text, ..)| {
+                if text.len() > bytes {
+                    return false;
+                }
+                bytes -= text.len();
+                true
+            })
+            .count();
+        self.opening_input.drain(..history - count);
+    }
+
     // Only the local invocation can supply these. Never copy the displayed
     // chat's settings, a positive trust grant or its creation arguments.
     pub(super) fn keep_limits(&mut self, setup: &PreparedSetup, remote: bool) {
@@ -185,6 +225,23 @@ impl Preview {
     }
 }
 
+/// Before binding we cannot replay a launch prompt or assume the daemon
+/// already applied the invocation flags. A previous handoff has already
+/// applied its restrictions and carries them for subsequent chats.
+pub(super) fn opening_resume(launch: &Launch, rebind: Option<SessionId>) -> Option<SessionId> {
+    match launch.mode {
+        LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        } if rebind == Some(id)
+            || (rebind.is_none() && launch.setup == PreparedSetup::default()) =>
+        {
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
 impl App {
     // A never-sent preview has a temporary ID. An intentionally
     // ephemeral chat has no corresponding Fresh update.
@@ -202,7 +259,9 @@ impl App {
             && !self.anonymous.lost
             && (!self.ephemeral || self.blank_for_update().is_some())
             && self.orphaned_draft.is_none()
-            && (self.session.is_some() || self.screen == Screen::Picker)
+            && (self.session.is_some()
+                || self.screen == Screen::Picker
+                || self.opening_resume.is_some())
     }
 
     // A compatible daemon still serves the current client. Switch only
@@ -210,6 +269,7 @@ impl App {
     // Check again after verifying the executable, as work can arrive then.
     fn ready_to_refresh(&self) -> bool {
         self.can_reopen()
+            && self.session.is_some()
             // A newer local client may not speak the remote daemon's
             // protocol. Keep the working connection until it requires
             // an upgrade, including the timers on both sides.
@@ -241,11 +301,54 @@ impl App {
             && self.input.close_hint_until.is_none()
     }
 
+    fn editor_selection(&self) -> (usize, usize) {
+        let cursor = self.editor.cursor();
+        let anchor = self.editor.selection().map_or(cursor, |range| {
+            if range.start == cursor {
+                range.end
+            } else {
+                range.start
+            }
+        });
+        (cursor, anchor)
+    }
+
+    pub(super) fn handoff(&self, incoming: &mut Option<Drafts>) -> Option<Drafts> {
+        // Another activation can overtake a replacement between its
+        // display-profile read and its first binding. The old draft is
+        // still sealed until the matching chat actually opens.
+        if self.session.is_none()
+            && let Some(drafts) = incoming
+        {
+            if !self.can_reopen()
+                || drafts.blank.is_some()
+                || drafts.session() != self.opening_resume
+            {
+                return None;
+            }
+            if self.screen == Screen::Chat {
+                if let Some((text, cursor, _)) = self.editor.history_draft()
+                    && !text.is_empty()
+                {
+                    drafts.opening_input.push((text.clone(), *cursor, *cursor));
+                } else if !self.editor.is_empty() {
+                    let (cursor, anchor) = self.editor_selection();
+                    drafts
+                        .opening_input
+                        .push((self.editor.text().to_owned(), cursor, anchor));
+                }
+                drafts.bound_opening_input(true);
+            }
+            return incoming.take();
+        }
+        self.snapshot_for_update()
+    }
+
     pub(super) fn snapshot_for_update(&self) -> Option<Drafts> {
         if !self.can_reopen() {
             return None;
         }
-        let active = self.session.as_ref().map(|s| s.id);
+        let active = self.session.as_ref().map(|s| s.id).or(self.opening_resume);
         let mut text = self.drafts.clone();
         let mut sources = self.saved_queue_sources.clone();
         let rejected = self
@@ -289,19 +392,11 @@ impl App {
                 })
             })
             .collect();
-        let cursor = self.editor.cursor();
-        let anchor = self.editor.selection().map_or(cursor, |range| {
-            if range.start == cursor {
-                range.end
-            } else {
-                range.start
-            }
-        });
         let (cursor, anchor) = if self.screen == Screen::Picker {
             let end = active.and_then(|id| text.get(&id)).map_or(0, String::len);
             (end, end)
         } else {
-            (cursor, anchor)
+            self.editor_selection()
         };
         Some(Drafts {
             tools: None,
@@ -310,6 +405,7 @@ impl App {
             blank: self.blank_for_update().cloned(),
             rejected,
             history_draft,
+            opening_input: Vec::new(),
             cursor,
             anchor,
             text,
@@ -330,7 +426,7 @@ impl App {
             return;
         }
         let mut restored = Vec::new();
-        for (target, files) in drafts.files {
+        for (target, files) in std::mem::take(&mut drafts.files) {
             let Some(files) = files
                 .into_iter()
                 .map(FileDraft::staged)
@@ -354,6 +450,21 @@ impl App {
             self.saved_queue_sources.extend(drafts.sources);
             return;
         };
+        // Inserting into history leaves browsing mode. Recover the edit
+        // behind Up before adding any entries from earlier clients.
+        if let Some((draft, cursor, queued)) = self.editor.history_draft().cloned()
+            && !draft.is_empty()
+            && self.editor.set_draft(&draft, queued).is_ok()
+        {
+            self.editor.select(cursor, cursor);
+        }
+        if self.editor.is_empty()
+            && let Some((typed, cursor, anchor)) = drafts.opening_input.pop()
+            && self.editor.set_text(&typed).is_ok()
+        {
+            self.editor.select(anchor, cursor);
+        }
+        drafts.bound_opening_input(false);
         let mut text = drafts.text.remove(&previous).unwrap_or_default();
         let mut source = drafts.sources.remove(&previous);
         // Fresh typing takes precedence. Keep the recalled entry behind
@@ -386,6 +497,10 @@ impl App {
             self.editor.select(drafts.anchor, drafts.cursor);
         } else if !text.is_empty() {
             self.editor.record_prompt(&text, source);
+            self.status = "Quip updated. Press Up to recover your earlier draft.".into();
+        }
+        for (typed, ..) in drafts.opening_input {
+            self.editor.record_history(&typed);
             self.status = "Quip updated. Press Up to recover your earlier draft.".into();
         }
     }
@@ -864,6 +979,172 @@ mod tests {
         app.ephemeral = false;
         app.anonymous_opened(SessionId::new());
         assert!(app.snapshot_for_update().is_none());
+    }
+
+    #[tokio::test]
+    async fn refusal_before_binding_keeps_the_exact_target_and_latest_typing() {
+        let mut destination = attached();
+        let id = destination.session.as_ref().unwrap().id;
+        let launch = Launch::from(LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        });
+        let mut app = App {
+            opening_resume: opening_resume(&launch, None),
+            ..Default::default()
+        };
+        let mut pending = Pending::default();
+        let verify: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> =
+            Arc::new(|| Some("/verified/quip".into()));
+        pending.observe(Some(&verify), &app);
+        assert!(pending.task.is_none());
+        pending.check(Some(&verify), &mut app);
+        assert!(pending.task.is_some());
+        app.editor.insert("🌙 draft").unwrap();
+        assert!(pending.resolved().await.is_some());
+        let drafts = app.handoff(&mut None).unwrap();
+        assert!(matches!(drafts.launch(),
+            LaunchMode::Resume { session: Some(target), initial_prompt: None } if target == id));
+        destination.restore_after_update(drafts);
+        assert_eq!(destination.editor.text(), "🌙 draft");
+        assert!(!destination.pending);
+        app.update(Update::Picker(Vec::new()));
+        assert_eq!(app.opening_resume, None);
+        assert!(transfer(&app).session().is_none());
+    }
+
+    #[test]
+    fn repeated_replacements_before_binding_preserve_queue_edits_and_early_typing() {
+        let mut app = attached();
+        let id = app.session.as_ref().unwrap().id;
+        let borrow = QueuedDraftId {
+            goal_id: GoalId::new(),
+            input_id: NodeId::new(),
+        };
+        app.editor
+            .set_draft("editing", Some(QueuedText::Borrowed(borrow)))
+            .unwrap();
+        let mut incoming = Some(transfer(&app));
+        for typed in ["", "first", "second", ""] {
+            let mut opening = App {
+                opening_resume: Some(id),
+                ..Default::default()
+            };
+            opening.editor.set_text(typed).unwrap();
+            if !typed.is_empty() {
+                opening.editor.select(4, 2);
+            }
+            let drafts = opening.handoff(&mut incoming).unwrap();
+            assert!(incoming.is_none());
+            assert_eq!(drafts.session(), Some(id));
+            incoming = Some(serde_json::from_slice(&serde_json::to_vec(&drafts).unwrap()).unwrap());
+        }
+        app.editor = Editor::new();
+        app.restore_after_update(incoming.unwrap());
+        assert_eq!(app.editor.text(), "second");
+        assert_eq!(app.editor.cursor(), 2);
+        assert_eq!(app.editor.selection(), Some(2..4));
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "first");
+        app.editor.history_previous();
+        assert_eq!(app.editor.text(), "editing");
+        assert_eq!(app.editing_queued(), Some(borrow));
+        assert!(!app.pending);
+    }
+
+    #[test]
+    fn browsing_before_attach_never_discards_the_edit_behind_up() {
+        for replace_again in [true, false] {
+            let mut app = attached();
+            let id = app.session.as_ref().unwrap().id;
+            let borrow = QueuedDraftId {
+                goal_id: GoalId::new(),
+                input_id: NodeId::new(),
+            };
+            app.editor
+                .set_draft("/literal", Some(QueuedText::Borrowed(borrow)))
+                .unwrap();
+            let mut incoming = Some(transfer(&app));
+            let mut opening = App {
+                opening_resume: Some(id),
+                ..Default::default()
+            };
+            opening.editor.record_history("/help");
+            opening.editor.set_text("new typing").unwrap();
+            opening.editor.select(3, 3);
+            opening.editor.history_previous();
+            assert_eq!(opening.editor.text(), "/help");
+            if replace_again {
+                incoming = opening.handoff(&mut incoming);
+                app.editor = Editor::new();
+            } else {
+                app.editor = opening.editor;
+            }
+            app.restore_after_update(incoming.unwrap());
+            assert_eq!(app.editor.text(), "new typing");
+            assert_eq!(app.editor.cursor(), 3);
+            app.editor.history_previous();
+            assert_eq!(app.editor.text(), "/literal");
+            assert_eq!(app.editing_queued(), Some(borrow));
+        }
+    }
+
+    #[test]
+    fn repeated_replacements_reserve_room_for_the_original_edit() {
+        use crate::editor::{MAX_HISTORY_ENTRIES, MAX_INPUT_BYTES};
+        let mut app = attached();
+        app.editor.set_text("original").unwrap();
+        let mut drafts = transfer(&app);
+        for i in 0..MAX_HISTORY_ENTRIES + 4 {
+            drafts.opening_input.push((i.to_string(), 0, 0));
+        }
+        drafts.bound_opening_input(true);
+        assert_eq!(drafts.opening_input.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(drafts.opening_input[0].0, "4");
+        drafts.rejected = Some(("r".repeat(MAX_INPUT_BYTES), None));
+        drafts
+            .opening_input
+            .push(("x".repeat(MAX_INPUT_BYTES), 0, 0));
+        drafts.opening_input.push(("latest".into(), 0, 0));
+        drafts.bound_opening_input(true);
+        assert_eq!(drafts.opening_input, [("latest".into(), 0, 0)]);
+    }
+
+    #[test]
+    fn an_unbound_client_cannot_replay_prompts_or_skip_launch_restrictions() {
+        let id = SessionId::new();
+        let mut launch = Launch::from(LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        });
+        assert_eq!(opening_resume(&launch, Some(SessionId::new())), None);
+        for approve in [true, false] {
+            launch.setup.approve = Some(approve);
+            assert_eq!(opening_resume(&launch, None), None);
+        }
+        assert_eq!(opening_resume(&launch, Some(id)), Some(id));
+        launch.setup = PreparedSetup::default();
+        launch.mode = LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: Some(quip_runtime::prompt::UserPrompt::new(
+                "do something".into(),
+                Vec::new(),
+            )),
+        };
+        assert_eq!(opening_resume(&launch, None), None);
+        assert_eq!(opening_resume(&launch, Some(id)), None);
+        let mut incoming = Some(transfer(&attached()));
+        let app = App {
+            opening_resume: Some(id),
+            ..Default::default()
+        };
+        assert!(app.handoff(&mut incoming).is_none());
+        assert!(incoming.is_some());
+        let private = App {
+            ephemeral: true,
+            ..app
+        };
+        assert!(!private.can_reopen());
     }
 
     #[tokio::test]
