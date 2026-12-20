@@ -1184,6 +1184,18 @@ journal format or the library APIs.
 - If you hide a model installation before the service replies, Quip
   reports the outcome even when the first reply is the final result.
 
+- After another program frees GPU memory, an idle llama.cpp worker can
+  regain a larger context window even when its slot count stays the same.
+- In `/settings` under **Context policy**, set how much history to bring
+  back after compaction. The default target is one eighth of the window.
+  The last three tool calls share a separate limit of 5,000 tokens within
+  that target. Older results remain available through `read_history`.
+- When earlier messages compete for space in a checkpoint, Quip favors
+  a concise opening request and short corrections over large pastes.
+- Quip can summarize several saved reasoning blocks together when
+  they fit, reducing the number of model requests during compaction.
+- Automatic compaction shows how much history Quip has summarized.
+  Its timer keeps counting when a summary waits for a model slot.
 - A retry can compact the prompt again if a new queued message or agent
   update pushes it over the context limit. Retry limits still apply.
 - The Context policy header follows the **Automatic compaction** checkbox,

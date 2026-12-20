@@ -1315,6 +1315,8 @@ fn startup_with_a_chat_past_its_compaction_point_says_it_compacts() {
                 configured: None,
                 clamp: None,
             },
+            reconstruction: None,
+            recent_tools: None,
             fixed_tokens: None,
             fixed_counted: false,
         });

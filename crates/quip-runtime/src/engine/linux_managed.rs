@@ -1047,8 +1047,8 @@ impl ManagedLlamaPlan {
             }
             let solo = retry.is_some() || candidate.layout.sequences() == 1;
             let recovery = Recovery::choose(previous, solo, tokio::time::Instant::now());
-            if candidate.constrained {
-                recovery.constrained()
+            if let Some(reason) = &candidate.retry {
+                recovery.constrained(reason.clone())
             } else {
                 recovery
             }
@@ -1656,7 +1656,9 @@ impl LaunchedGpus {
     #[cfg(test)]
     pub(super) fn constrain_for_test(&mut self) {
         let recovery = self.recovery.take().unwrap();
-        self.recovery = Some(Box::new((*recovery).constrained()));
+        self.recovery = Some(Box::new(
+            (*recovery).constrained(recovery::Retry::MoreSlots),
+        ));
     }
 
     #[cfg(test)]

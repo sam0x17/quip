@@ -20,12 +20,15 @@ mod mixed;
 struct Pressure {
     inventory: FakeGpus,
     short: AtomicBool,
+    all_free: AtomicBool,
+    free_reads: AtomicUsize,
     duplicate: bool,
     unreadable: AtomicBool,
     fail_inventory: AtomicBool,
+    mismatched_driver: AtomicBool,
     foreign: AtomicBool,
+    on_devices: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     after_apps: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    preempt: Mutex<Option<Arc<EngineRoutes>>>,
 }
 
 fn foreign_job() -> GpuComputeApp {
@@ -40,13 +43,18 @@ impl GpuInventory for Pressure {
     fn devices(&self) -> std::io::Result<Vec<GpuDevice>> {
         // Run on the inventory thread, after the controller claimed the
         // pending request and before it can start stopping the old router.
-        if let Some(routes) = self.preempt.lock().unwrap().take() {
-            assert!(routes.stop_swap());
+        let hook = self.on_devices.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
         if self.fail_inventory.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::other("inventory unavailable"));
         }
-        self.inventory.devices()
+        let mut devices = self.inventory.devices()?;
+        if self.mismatched_driver.swap(false, Ordering::SeqCst) {
+            devices[1].driver = Some("595.91.08".into());
+        }
+        Ok(devices)
     }
     fn details(&self) -> std::io::Result<Vec<GpuDetails>> {
         self.inventory.details()
@@ -69,10 +77,16 @@ impl GpuInventory for Pressure {
         self.inventory.available_ram_kib()
     }
     fn free_memory(&self) -> std::io::Result<Vec<GpuFreeMemory>> {
+        self.free_reads.fetch_add(1, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("driver unavailable"));
         }
         let mut free = self.inventory.free_memory()?;
+        if self.all_free.load(Ordering::SeqCst) {
+            for row in &mut free {
+                row.free_mib = Some(24_564);
+            }
+        }
         if self.short.load(Ordering::SeqCst) {
             free[0].free_mib = Some(512);
         }
@@ -184,6 +198,7 @@ fn request(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Demand {
+    Growth,
     Larger,
     Concurrent,
     Busy,
@@ -271,7 +286,7 @@ async fn switches(case: Demand) {
             GpuChoice::budgets([(FIRST.into(), 100), (SECOND.into(), 60)].into()),
         ));
     }
-    if case == Demand::AfterIdle {
+    if matches!(case, Demand::AfterIdle | Demand::Growth) {
         plan.managed.idle_timeout_seconds = 1;
     }
     let budget_store = (case == Demand::SkippedBudget).then(|| {
@@ -302,7 +317,15 @@ async fn switches(case: Demand) {
                 assert_eq!(primary.context_tokens, SMALL as u32);
                 assert_eq!(primary.output_tokens, 32_768);
             }
-            if index == 1 {
+            if case == Demand::Growth {
+                assert_eq!(cards.len(), 2);
+                if index == 0 {
+                    *secondary.lock().unwrap() = Some(primary.working_directory.clone());
+                }
+                assert_eq!(layout.sequences(), 5);
+                assert!(layout.shared_pool().is_some());
+                assert_eq!(u64::from(primary.context_tokens), LARGE);
+            } else if index == 1 {
                 assert_eq!(cards.len(), 1);
                 assert_eq!(cards[0].device.uuid, preferred);
                 assert_eq!(u64::from(primary.context_tokens), SMALL);
@@ -364,6 +387,12 @@ async fn switches(case: Demand) {
             .unwrap();
     let routes = controller.routes().unwrap();
     let capacity = crate::capacity::read_applied(&paths.state).unwrap();
+    if case == Demand::Growth {
+        let work = secondary.lock().unwrap().take().unwrap();
+        grow_cache(&mut controller, &paths, &pressure, &work).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+        return finish(controller, &paths, capacity.unwrap(), case).await;
+    }
     if case == Demand::DefaultSmall {
         mixed::default_small(&mut controller, &paths).await;
         assert_eq!(launches.load(Ordering::SeqCst), 2);
@@ -393,12 +422,13 @@ async fn switches(case: Demand) {
     assert!(!first.is_finished());
     if case == Demand::Preempted {
         let original = controller.monitor().process_id.unwrap();
-        *pressure.preempt.lock().unwrap() = Some(routes.clone());
+        let pending = routes.clone();
+        *pressure.on_devices.lock().unwrap() = Some(Box::new(move || assert!(pending.stop_swap())));
         assert!(matches!(
             swap(&mut controller, &paths).await,
             SwapEnd::Unchanged
         ));
-        assert!(pressure.preempt.lock().unwrap().is_none());
+        assert!(pressure.on_devices.lock().unwrap().is_none());
         assert_eq!(controller.monitor().process_id, Some(original));
         assert_eq!(launches.load(Ordering::SeqCst), 1);
         assert_eq!(routes.swap_check(), SwapCheck::Due);
@@ -588,6 +618,127 @@ async fn switches(case: Demand) {
         }
     }
     finish(controller, &paths, capacity.unwrap(), case).await;
+}
+
+async fn grow_cache(
+    controller: &mut EngineController,
+    paths: &RuntimePaths,
+    pressure: &Pressure,
+    work: &Path,
+) {
+    let routes = controller.routes().unwrap();
+    let mut watch = controller.gpu_watch().unwrap();
+    let reads = || pressure.free_reads.load(Ordering::SeqCst);
+    let maximum = || routes.choices_of(PRIMARY).effective(Some(u64::MAX));
+    let initial = maximum();
+    assert_eq!(initial, 722_688);
+    assert_eq!(routes.choices_of(PRIMARY).effective(None), LARGE);
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+
+    // A fresh snapshot must actually show more room. Neither an unchanged
+    // reading nor missing telemetry justifies retiring the existing worker.
+    let before = reads();
+    watch.check_growth_now().await;
+    assert!(reads() > before);
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    pressure.all_free.store(true, Ordering::SeqCst);
+    pressure.unreadable.store(true, Ordering::SeqCst);
+    let before = reads();
+    watch.check_growth_now().await;
+    assert!(reads() > before);
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+
+    // The answer to an earlier observation must not evict a new assignment.
+    pressure.unreadable.store(false, Ordering::SeqCst);
+    watch.start_growth_check().await;
+    let held = request(&routes, None).await.unwrap();
+    assert_eq!(held.context_tokens, Some(LARGE));
+    assert_eq!(held.context_limit, Some(initial));
+    assert_eq!(routes.requested_activity().0, (0, 1));
+    watch.changed().await;
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    let before = reads();
+    watch.check_growth_now().await;
+    assert_eq!(reads(), before);
+    assert!(!held.revoked.is_cancelled());
+
+    // Use the fixture listener and wait for the idle unload. A warm
+    // model should retain its cache even once the route goes away.
+    dispatch(&held, &routes).await;
+    drop(held);
+    assert_eq!(routes.resident().as_deref(), Some(PRIMARY));
+    watch.check_growth_now().await;
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    while !work.join("unloads").exists() || routes.resident().is_some() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let before = reads();
+    watch.check_growth_now().await;
+    assert!(reads() > before);
+    assert_eq!(maximum(), initial);
+    // Space can disappear after a successful observation, before the
+    // controller reaches the drain. Keep the healthy worker in place.
+    pressure.all_free.store(false, Ordering::SeqCst);
+    assert!(matches!(swap(controller, paths).await, SwapEnd::Unchanged));
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    assert_eq!(maximum(), initial);
+    pressure.all_free.store(true, Ordering::SeqCst);
+    watch.check_growth_now().await;
+    pressure.fail_inventory.store(true, Ordering::SeqCst);
+    assert!(matches!(swap(controller, paths).await, SwapEnd::Unchanged));
+    assert!(!pressure.fail_inventory.load(Ordering::SeqCst));
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    watch.check_growth_now().await;
+    pressure.mismatched_driver.store(true, Ordering::SeqCst);
+    assert!(matches!(swap(controller, paths).await, SwapEnd::Unchanged));
+    assert!(!pressure.mismatched_driver.load(Ordering::SeqCst));
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+
+    // A new chat can arrive while the final driver read is in flight.
+    // Serve it on the existing generation instead of making it reload.
+    watch.check_growth_now().await;
+    let (started, read) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *pressure.on_devices.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        resume.blocking_recv().unwrap();
+    }));
+    let mut transition = Box::pin(swap(controller, paths));
+    tokio::select! {
+        biased;
+        Ok(()) = read => {}
+        _ = &mut transition => panic!("did not recheck devices"),
+    }
+    let mut chat = Box::pin(routes.route_model(SessionId::new(), None, false, PRIMARY, None));
+    mixed::pending(&mut chat).await;
+    assert_eq!(routes.requested_activity().0, (0, 1));
+    release.send(()).unwrap();
+    assert!(matches!(transition.await, SwapEnd::Unchanged));
+    let admitted = chat.await.unwrap();
+    assert_eq!(admitted.context_limit, Some(initial));
+    drop(admitted);
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+    watch.check_growth_now().await;
+    assert!(matches!(swap(controller, paths).await, SwapEnd::Swapped));
+    let expanded = maximum();
+    assert!(expanded > initial);
+    assert_eq!(routes.choices_of(PRIMARY).effective(None), LARGE);
+    let route = request(&routes, Some(expanded)).await.unwrap();
+    assert_eq!(route.context_tokens, Some(expanded));
+    drop(route);
+
+    // With the largest pool already published, polling must stop.
+    let before = reads();
+    watch.check_growth_now().await;
+    assert_eq!(reads(), before);
+    assert_eq!(routes.swap_check(), SwapCheck::None);
+}
+
+#[tokio::test]
+async fn a_cold_worker_regains_a_larger_cache_without_adding_slots() {
+    timeout(Duration::from_secs(25), switches(Demand::Growth))
+        .await
+        .unwrap();
 }
 
 async fn finish(

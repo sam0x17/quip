@@ -345,7 +345,12 @@ async fn an_all_delivery_fits_the_recent_tail_of_the_last_request() {
     let mut fixture = Fixture::new(server.endpoint.clone());
     std::fs::write(fixture.root.path().join("note.txt"), "note\n").unwrap();
     // Nine tokens of recent tail hold eight bytes of text.
-    fixture.executor.policy.keep_recent_tokens = 9;
+    fixture.executor.policy = fixture.executor.policy.with_overrides(ContextOverrides {
+        keep_recent: Some(100),
+        reconstruction: Some(18),
+        ..Default::default()
+    });
+    assert_eq!(fixture.executor.policy.view().keep_recent.tokens, 9);
     assert_eq!(fixture.executor.policy.recent_tail_bytes(), 8);
     fixture.executor.queue_modes = Some(Arc::new(|| ALL_STEERING));
     for text in ["aaaa", "bbbb", "cccc"] {

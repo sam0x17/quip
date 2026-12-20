@@ -666,8 +666,18 @@ impl App {
                 working.then(|| match self.preview.as_ref() {
                     Some(preview) if preview.phase == TurnPhase::Compacting => {
                         let elapsed = self.steps.compacting(self.clock.since(self.started));
-                        let label = crate::transcript::timed_label("Auto-compacting", elapsed);
-                        ("accent", format!("{label}{}", self.cancel_hint()))
+                        let mut label = crate::transcript::timed_label("Auto-compacting", elapsed);
+                        let hint = self.cancel_hint();
+                        if let Some(bytes) = preview.summarized_bytes.filter(|&n| n > 0) {
+                            let size = quip_types::models::human_bytes(bytes);
+                            let detail = format!(" {size} summarized");
+                            // Keep room for the spinner, editor rule and cancel key.
+                            let used = label.width() + detail.width() + hint.width() + 8;
+                            if used <= usize::from(width) {
+                                label.push_str(&detail);
+                            }
+                        }
+                        ("accent", format!("{label}{hint}"))
                     }
                     Some(preview) if preview.phase == TurnPhase::WaitingForSettings => (
                         "accent",

@@ -7,7 +7,7 @@ use crate::{
     executor::Journal,
     untrusted::{MessageOrigin, Provenance},
 };
-use quip_types::{ContentBlock, Role, SessionId, ToolState, ToolSummary};
+use quip_types::{CheckpointTool, ContentBlock, NodeId, Role, SessionId, ToolState, ToolSummary};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_CALLS: usize = 32;
@@ -17,28 +17,39 @@ pub(super) async fn observe(
     session: SessionId,
     projection: &NativeProjection,
     cwd: &Path,
-) -> (String, Option<PathBuf>) {
+    covered: &[CheckpointTool],
+) -> (String, String, Option<PathBuf>) {
     let recent = calls(projection);
-    if recent.is_empty() {
+    if recent.is_empty() && covered.is_empty() {
         return Default::default();
     }
-    let ids = recent.iter().map(|call| call.id.to_owned()).collect();
+    let ids = covered
+        .iter()
+        .map(|call| call.call_id.clone())
+        .chain(recent.iter().map(|call| call.id.to_owned()))
+        .collect();
     let receipts = journal
         .checkpoint_tools(session, ids)
         .await
         .unwrap_or_default();
-    describe(&recent, &receipts, cwd)
+    let (ledger, project) = describe(&recent, &receipts, cwd);
+    (outcomes(covered, &receipts), ledger, project)
 }
 
 struct Call<'a> {
     id: &'a str,
     name: &'a str,
     argument: &'a str,
+    result: usize,
 }
 
 /// Newest first. Require both halves of a complete, original tool group.
 /// In particular, imported assistant calls can have native-looking names.
 fn calls(projection: &NativeProjection) -> Vec<Call<'_>> {
+    native_calls(projection, MAX_CALLS, true)
+}
+
+fn native_calls(projection: &NativeProjection, limit: usize, actions_only: bool) -> Vec<Call<'_>> {
     let mut recent = Vec::new();
     if projection.messages.len() != projection.provenance.len() {
         return recent;
@@ -70,30 +81,138 @@ fn calls(projection: &NativeProjection) -> Vec<Call<'_>> {
             let key = match name.as_str() {
                 "edit" | "write" => "path",
                 "bash" => "command",
-                _ => continue,
+                _ if actions_only => continue,
+                _ => "",
             };
-            let Some(argument) = arguments.get(key).and_then(|value| value.as_str()) else {
+            let argument = arguments.get(key).and_then(|value| value.as_str());
+            if actions_only && argument.is_none() {
                 continue;
-            };
-            if !results.iter().enumerate().any(|(offset, result)| {
+            }
+            let Some((offset, _)) = results.iter().enumerate().find(|(offset, result)| {
                 result.role == Role::Tool
                     && result.tool_call_id.as_ref() == Some(call_id)
                     && projection.provenance[group.start + 1 + offset]
                         == Provenance::new(MessageOrigin::ToolResult)
-            }) {
+            }) else {
                 continue;
-            }
+            };
             recent.push(Call {
                 id: call_id,
                 name,
-                argument,
+                argument: argument.unwrap_or_default(),
+                result: group.start + 1 + offset,
             });
-            if recent.len() == MAX_CALLS {
+            if recent.len() == limit {
                 return recent;
             }
         }
     }
     recent
+}
+
+/// A checkpoint omits any of the last three calls still present as
+/// complete groups in the live tail. Carry only pointers to older
+/// results, never a model's claims about which tools it executed.
+pub(super) fn covered(
+    projection: &NativeProjection,
+    first_kept: Option<NodeId>,
+) -> Vec<CheckpointTool> {
+    use super::RECENT_TOOLS as KEEP;
+    let nodes: Vec<_> = projection.message_source_ids().collect();
+    if nodes.len() != projection.messages.len() {
+        return Vec::new();
+    }
+    let end = first_kept.map_or(nodes.len(), |first| {
+        nodes.iter().position(|id| *id == first).unwrap_or(0)
+    });
+    let mut saved = Vec::new();
+    let calls = native_calls(projection, KEEP, false);
+    for call in &calls {
+        if call.result < end && call.id.len() <= 256 && call.name.len() <= 128 {
+            saved.push(CheckpointTool {
+                call_id: call.id.into(),
+                name: call.name.into(),
+                result: nodes[call.result],
+            });
+        }
+    }
+    saved.extend(
+        projection
+            .checkpoint_tools
+            .iter()
+            .take(KEEP - calls.len())
+            .cloned(),
+    );
+    saved
+}
+
+/// Keep the visible statement immediately before a final, summarized
+/// operation. Never quote hidden reasoning, tool arguments or a partial
+/// update. Older plans can have been superseded by later messages.
+pub(super) fn last_update<'a>(
+    projection: &'a NativeProjection,
+    covered: &[CheckpointTool],
+) -> Option<&'a str> {
+    let group = projection.tool_groups.last()?;
+    let newest = covered.first()?;
+    if !group.complete
+        || !group.tool_call_ids.contains(&newest.call_id)
+        || projection.provenance.get(group.start)
+            != Some(&Provenance::new(MessageOrigin::Assistant))
+    {
+        return None;
+    }
+    let mut update = None;
+    for part in &projection.messages.get(group.start)?.content {
+        match part {
+            ContentBlock::Text { text, .. } if !text.trim().is_empty() => {
+                if text.len() > 768 || update.is_some() {
+                    return None;
+                }
+                update = Some(text.as_str());
+            }
+            ContentBlock::TextBlob {
+                kind: quip_types::TextBlobKind::Text,
+                ..
+            } => return None,
+            _ => {}
+        }
+    }
+    update
+}
+
+/// This text goes through the same redaction and untrusted-data wrapper
+/// as the rest of the ledger. Never infer outcomes from tool output.
+fn outcomes(covered: &[CheckpointTool], receipts: &[ToolSummary]) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for call in covered.iter().rev() {
+        let Some(row) = receipts
+            .iter()
+            .find(|r| r.call_id == call.call_id && r.name == call.name)
+        else {
+            continue;
+        };
+        if text.is_empty() {
+            text.push_str("Recent calls before the retained messages, oldest first. Use read_history with id for visible results.\n");
+        }
+        let status = if row.uncertain || row.state != ToolState::Settled {
+            "unconfirmed".into()
+        } else if let Some(job) = row.job {
+            format!("background job {job}")
+        } else if let Some(exit) = row.exit_code.filter(|_| row.name == "bash") {
+            format!("exit {exit}")
+        } else {
+            match row.is_error {
+                Some(true) => "error".into(),
+                Some(false) if row.name != "bash" => "completed".into(),
+                _ => "unconfirmed".into(),
+            }
+        };
+        let name = serde_json::to_string(&row.name).expect("tool names serialize");
+        writeln!(text, "{name} {status}, result id {}", call.result).unwrap();
+    }
+    text
 }
 
 /// A hint for the caller's permission and filesystem checks. Stay within
@@ -378,6 +497,64 @@ mod tests {
             describe(&calls(&projection), &receipts, cwd).1,
             Some(cwd.join("repo/src"))
         );
+    }
+
+    #[test]
+    fn the_last_three_calls_span_the_checkpoint_and_the_live_tail() {
+        let (projection, mut receipts) = sample(&[
+            ("edit", "private.rs"),
+            ("read", "private.rs"),
+            ("bash", "private command"),
+            ("grep", "private pattern"),
+        ]);
+        receipts[1].is_error = Some(true);
+        receipts[2].uncertain = true;
+        let ids = projection.message_source_ids().collect::<Vec<_>>();
+        let saved = covered(&projection, Some(ids[6]));
+        assert_eq!(saved.len(), 2);
+        assert_eq!((saved[0].result, saved[1].result), (ids[5], ids[3]));
+        let text = outcomes(&saved, &receipts);
+        assert!(text.contains(&format!("\"read\" error, result id {}", ids[3])));
+        assert!(text.contains(&format!("\"bash\" unconfirmed, result id {}", ids[5])));
+        assert!(!text.contains("private") && !text.contains("grep"));
+        assert!(outcomes(&saved, &[]).is_empty());
+        assert!(covered(&projection, Some(ids[2])).is_empty());
+
+        let mut next = NativeProjection {
+            checkpoint_tools: saved.clone(),
+            ..Default::default()
+        };
+        assert_eq!(covered(&next, None), saved);
+        next = projection.clone();
+        next.checkpoint_tools = saved;
+        let latest = covered(&next, None);
+        assert_eq!(latest.len(), 3);
+        assert_eq!(latest[0].result, ids[7]);
+        assert_eq!(latest[2].result, ids[3]);
+        receipts[2].uncertain = false;
+        receipts[2].job = Some(JobId::new());
+        let text = outcomes(&latest, &receipts);
+        assert!(text.contains("background job"));
+        assert!(text.contains("\"grep\" completed"));
+        assert!(!text.contains("exit 0"));
+    }
+
+    #[test]
+    fn only_the_last_summarized_operation_can_carry_a_short_visible_update() {
+        let (mut projection, _) = sample(&[("edit", "private.rs"), ("read", "private.txt")]);
+        let calls = covered(&projection, None);
+        projection.messages[2]
+            .content
+            .insert(0, ContentBlock::thinking("private reasoning"));
+        assert_eq!(last_update(&projection, &calls), Some("Unverified claims"));
+        assert_eq!(last_update(&projection, &calls[1..]), None);
+        projection.messages[2]
+            .content
+            .push(ContentBlock::text("second part"));
+        assert_eq!(last_update(&projection, &calls), None);
+        projection.messages[2].content.pop();
+        projection.messages[2].content[1] = ContentBlock::text("x".repeat(769));
+        assert_eq!(last_update(&projection, &calls), None);
     }
 
     #[test]

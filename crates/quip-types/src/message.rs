@@ -578,6 +578,23 @@ pub enum ImportedMetadata {
     EmptyBranchSummary,
 }
 
+/// A pointer to a recent tool result on the same branch. Receipts must
+/// still be looked up in the session journal. No arguments or output.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTool {
+    pub call_id: String,
+    pub name: String,
+    pub result: NodeId,
+}
+
+/// Session-local pointers and the bounded, redacted note shown to the model.
+/// Drop both when copying a conversation to a different session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTools {
+    pub calls: Vec<CheckpointTool>,
+    pub text: String,
+}
+
 /// What Quip adds to a compaction checkpoint beside the model's summary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointNotes {
@@ -586,6 +603,9 @@ pub struct CheckpointNotes {
     /// them. Older checkpoints have no such record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_turns: Vec<String>,
+    /// Newest first. The retained tail already carries the other calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_tools: Option<CheckpointTools>,
     /// Facts the controller restates after the summary, such as the
     /// questions the session owes and awaits. They are written anew at each
     /// checkpoint and never summarized.

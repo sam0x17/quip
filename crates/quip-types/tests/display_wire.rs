@@ -36,6 +36,8 @@ fn a_context_policy_has_a_stable_wire_form() {
                 configured: None,
                 clamp: None,
             },
+            reconstruction: None,
+            recent_tools: None,
             fixed_tokens: None,
             fixed_counted: false,
         }),
@@ -71,6 +73,38 @@ fn a_context_policy_has_a_stable_wire_form() {
     }))
     .unwrap();
     assert_eq!(newer.trigger_tokens, 983_040);
+}
+
+#[test]
+fn the_reconstruction_budget_is_optional_on_the_wire() {
+    let mut wire = json!({
+        "automatic": true,
+        "trigger_tokens": 196_608,
+        "reserve": {"tokens": 65_536},
+        "keep_recent": {"tokens": 16_384},
+    });
+    let mut view: ContextPolicyView = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(view.reconstruction, None);
+    assert_eq!(view.recent_tools, None);
+    assert_eq!(serde_json::to_value(view).unwrap(), wire);
+
+    view.reconstruction = Some(ContextBudget {
+        tokens: 65_536,
+        configured: Some(100_000),
+        clamp: Some(ContextClamp::Backend),
+    });
+    wire["reconstruction"] = json!({"tokens": 65_536, "configured": 100_000, "clamp": "backend"});
+    view.recent_tools = Some(ContextBudget {
+        tokens: 5_000,
+        configured: None,
+        clamp: None,
+    });
+    wire["recent_tools"] = json!({"tokens": 5_000});
+    assert_eq!(serde_json::to_value(view).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<ContextPolicyView>(wire).unwrap(),
+        view
+    );
 }
 
 /// The fixed system prompt and tool cost rides the view as two optional

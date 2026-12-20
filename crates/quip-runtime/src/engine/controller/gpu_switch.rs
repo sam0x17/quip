@@ -9,6 +9,8 @@ use crate::{
 use tokio::time::{Interval, MissedTickBehavior};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod growth;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod pressure;
 
 const CHECK: Duration = Duration::from_secs(2);
@@ -499,6 +501,8 @@ pub(crate) struct GpuWatch {
     reading: Option<tokio::task::JoinHandle<LaunchGpus>>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pressure: Option<tokio::task::JoinHandle<pressure::Observation>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    growth: Option<tokio::task::JoinHandle<(Arc<GenerationActivity>, bool)>>,
     choice: GpuChoice,
     revision: u64,
 }
@@ -520,6 +524,8 @@ impl EngineController {
             reading: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             pressure: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            growth: None,
             choice: GpuChoice::All,
             revision: 0,
         })
@@ -576,6 +582,13 @@ impl GpuWatch {
             }
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(task) = &mut self.growth {
+            let result = task.await;
+            self.growth = None;
+            self.finish_growth(result.ok());
+            return;
+        }
         self.tick.tick().await;
         let mut state = switch.state();
         self.choice = plan.saved_choice();
@@ -606,12 +619,19 @@ impl GpuWatch {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.reading.is_none() {
             self.pressure = self.routes.check_pressure(self.plan.clone());
+            if self.pressure.is_none() {
+                self.check_growth();
+            }
         }
     }
 }
 
 impl Drop for GpuWatch {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(task) = &self.growth {
+            task.abort();
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(task) = &self.pressure {
             task.abort();

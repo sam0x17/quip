@@ -87,6 +87,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
     ("context", ApplyClass::NextTurn),
+    ("context.reconstruction_tokens", ApplyClass::NextTurn),
+    ("context.recent_tool_tokens", ApplyClass::NextTurn),
     ("thinking", ApplyClass::NextTurn),
     ("reasoning", ApplyClass::NextUse),
     // Goal recovery reads it when the daemon starts. That is a use, not a
@@ -195,7 +197,14 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         mcp: _,
         extensions: _,
         tools: _,
-        context: _,
+        context:
+            quip_types::ContextPreferences {
+                auto_compaction: _,
+                reserve_tokens: _,
+                keep_recent_tokens: _,
+                reconstruction_tokens: _,
+                recent_tool_tokens: _,
+            },
         thinking: _,
         reasoning: _,
         goals: _,
@@ -563,6 +572,8 @@ untrusted_content = "prompt"
         settings.capacity.plan = Some(crate::capacity::elastic::CapacityPlanSettings::rows(
             4, 131_072,
         ));
+        settings.context.reconstruction_tokens = Some(24_576);
+        settings.context.recent_tool_tokens = Some(4_096);
         settings
     }
 
@@ -638,6 +649,8 @@ untrusted_content = "prompt"
         ("agents.permissions", ApplyClass::Immediate),
         ("capacity.gpus", ApplyClass::NextUse),
         ("capacity.plan", ApplyClass::NextUse),
+        ("context.reconstruction_tokens", ApplyClass::NextTurn),
+        ("context.recent_tool_tokens", ApplyClass::NextTurn),
         ("images.auto_resize", ApplyClass::Unused),
     ];
 

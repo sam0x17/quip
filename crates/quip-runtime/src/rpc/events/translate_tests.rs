@@ -238,6 +238,7 @@ impl Chat {
             text_offset: preview.text_offset,
             thinking_offset: 0,
             settings_keys: None,
+            summarized_bytes: None,
             prefill: None,
             wait: preview.wait,
         };

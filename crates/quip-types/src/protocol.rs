@@ -96,6 +96,12 @@ pub struct ContextPolicyView {
     pub reserve: ContextBudget,
     /// Recent tokens kept verbatim when compacting.
     pub keep_recent: ContextBudget,
+    /// Target for reconstructed history. Older daemons omit this budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstruction: Option<ContextBudget>,
+    /// Recent tool calls and results share this part of the reconstruction target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_tools: Option<ContextBudget>,
     /// The tokens of the system prompt and tool schemas every request
     /// carries, which compaction cannot remove. Daemons from before the
     /// measured system cost send none.
@@ -127,9 +133,11 @@ pub struct ContextBudget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextClamp {
-    /// The context window bounds it: a reserve stays between the output
-    /// limit and a quarter of the window, a recent tail between one token
-    /// and a sixteenth of the window.
+    /// The reserve and reconstruction target cannot exceed a quarter of
+    /// the window. The recent tail is limited to a sixteenth and at most
+    /// half the reconstruction target. The reserve
+    /// also has to cover the output limit. Recent tools fit within the
+    /// reconstruction target.
     Backend,
     /// The configured reserve leaves no room for the system prompt and tool
     /// schemas, so the request uses the automatic reserve.

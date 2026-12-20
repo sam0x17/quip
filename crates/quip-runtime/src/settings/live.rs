@@ -435,9 +435,23 @@ mod tests {
         let mut settings = first.settings.clone();
         settings.context.auto_compaction = false;
         settings.context.reserve_tokens = Some(4_096);
-        store.update(&first.stamp, settings.clone()).unwrap();
+        let second = store.update(&first.stamp, settings.clone()).unwrap();
         let hot = live.current();
         assert_eq!(hot.generation, 1);
+        assert_eq!(hot.context, settings.context);
+        assert!(live.status().restart_pending.is_empty());
+
+        settings.context.reconstruction_tokens = Some(32_768);
+        let third = store.update(&second.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 2);
+        assert_eq!(hot.context, settings.context);
+        assert!(live.status().restart_pending.is_empty());
+
+        settings.context.recent_tool_tokens = Some(4_096);
+        store.update(&third.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 3);
         assert_eq!(hot.context, settings.context);
         assert!(live.status().restart_pending.is_empty());
     }

@@ -53,6 +53,8 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert!(!settings.context.auto_compaction);
     assert_eq!(settings.context.reserve_tokens, Some(32_768));
     assert_eq!(settings.context.keep_recent_tokens, None);
+    assert_eq!(settings.context.reconstruction_tokens, None);
+    assert_eq!(settings.context.recent_tool_tokens, None);
     assert_eq!(settings.thinking.default, Some(ThinkingLevel::Xhigh));
     assert_eq!(
         settings.thinking.models.get("qwen3.5").map(String::as_str),
@@ -164,6 +166,10 @@ fn invalid_preference_values_are_refused_without_quoting_them() {
         "[ui.terminal]\ntrue_color = 1\n",
         "[context]\nreserve_tokens = 0\n",
         "[context]\nkeep_recent_tokens = 16777217\n",
+        "[context]\nreconstruction_tokens = 0\n",
+        "[context]\nreconstruction_tokens = 16777217\n",
+        "[context]\nrecent_tool_tokens = 0\n",
+        "[context]\nrecent_tool_tokens = 16777217\n",
         "[thinking]\ndefault = \"private-level\"\n",
         "[thinking.models]\n\"private model\" = \"Private Level\"\n",
     ] {
@@ -182,6 +188,8 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     settings.ui.tui_mode = TuiMode::Regular;
     settings.ui.skill_commands = false;
     settings.context.keep_recent_tokens = Some(4_096);
+    settings.context.reconstruction_tokens = Some(24_576);
+    settings.context.recent_tool_tokens = Some(4_096);
     let changed = store.update(&saved.stamp, settings).unwrap();
     for comment in [
         "# Quip settings for this machine",
@@ -202,6 +210,8 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
             .toml
             .contains("[context]\nkeep_recent_tokens = 4096\n")
     );
+    assert!(changed.toml.contains("reconstruction_tokens = 24576\n"));
+    assert!(changed.toml.contains("recent_tool_tokens = 4096\n"));
     for default in ["auto_compaction", "double_escape_action", "[thinking]"] {
         assert!(!changed.toml.contains(default), "{default}");
     }
@@ -215,6 +225,8 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     let mut settings = commented.settings.clone();
     settings.ui.tui_mode = TuiMode::Fullscreen;
     settings.ui.skill_commands = true;
+    settings.context.reconstruction_tokens = None;
+    settings.context.recent_tool_tokens = None;
     let restored = store.update(&commented.stamp, settings).unwrap();
     assert!(!restored.toml.contains("tui_mode"));
     assert!(!restored.toml.contains("skill_commands"));
@@ -225,6 +237,8 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     );
     assert!(restored.toml.contains("# Upstream name"));
     assert!(restored.toml.contains("keep_recent_tokens = 4096"));
+    assert!(!restored.toml.contains("reconstruction_tokens"));
+    assert!(!restored.toml.contains("recent_tool_tokens"));
     assert!(restored.settings.ui.is_default());
 }
 

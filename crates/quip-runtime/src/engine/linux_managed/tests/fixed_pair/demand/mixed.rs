@@ -2,7 +2,7 @@
 //! while smaller requests use the card that can actually load.
 use super::*;
 
-async fn pending<T>(future: &mut (impl Future<Output = T> + Unpin)) {
+pub(super) async fn pending<T>(future: &mut (impl Future<Output = T> + Unpin)) {
     tokio::select! {
         biased;
         _ = future => panic!("request unexpectedly ready"),

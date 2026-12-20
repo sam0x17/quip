@@ -729,6 +729,8 @@ async fn context_settings_apply_to_a_claude_models_policy() {
         automatic: false,
         reserve: Some(50_000),
         keep_recent: Some(20_000),
+        reconstruction: None,
+        recent_tools: None,
     });
     let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let session = fixture

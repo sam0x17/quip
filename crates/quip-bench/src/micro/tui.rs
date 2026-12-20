@@ -341,6 +341,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                     text_offset: 0,
                     thinking_offset: 0,
                     settings_keys: None,
+                    summarized_bytes: None,
                     prefill: None,
                     wait: None,
                 });

@@ -28,9 +28,23 @@ fn preview(text_offset: u64, thinking_offset: u64, arguments_offset: u64) -> Tur
         text_offset,
         thinking_offset,
         settings_keys: None,
+        summarized_bytes: None,
         prefill: None,
         wait: None,
     }
+}
+
+#[test]
+fn compaction_progress_is_optional_and_independent_of_usage() {
+    let mut value = preview(0, 0, 0);
+    value.phase = TurnPhase::Compacting;
+    let old = serde_json::to_value(&value).unwrap();
+    assert!(old.get("summarized_bytes").is_none());
+    assert_eq!(serde_json::from_value::<TurnPreview>(old).unwrap(), value);
+    value.summarized_bytes = Some(192_000);
+    let wire = serde_json::to_value(&value).unwrap();
+    assert_eq!(wire["summarized_bytes"], 192_000);
+    assert_eq!(serde_json::from_value::<TurnPreview>(wire).unwrap(), value);
 }
 
 #[test]

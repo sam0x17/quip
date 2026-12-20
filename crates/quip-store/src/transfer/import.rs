@@ -216,6 +216,7 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
             // or establish pending replies in a different chat.
             controller_notes: controller_notes.map(|mut notes| {
                 notes.user_turns.clear();
+                notes.recent_tools = None;
                 notes.pending_replies.clear();
                 notes
             }),

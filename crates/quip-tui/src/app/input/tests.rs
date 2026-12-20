@@ -1170,6 +1170,7 @@ fn goal_clear_during_thinking_only_cancels_the_displayed_goal() {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            summarized_bytes: None,
             prefill: None,
             wait: None,
         }));

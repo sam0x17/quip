@@ -30,6 +30,9 @@ pub struct NativeProjection {
     /// Original user turns carried alongside the latest checkpoint.
     #[serde(skip)]
     pub checkpoint_user_turns: Vec<String>,
+    /// Tool results already folded into the last checkpoint on this branch.
+    #[serde(skip)]
+    pub checkpoint_tools: Vec<CheckpointTool>,
     pub system: SystemState,
     pub tool_groups: Vec<MessageGroup>,
     /// An empty list means this context's semantics are supported, not that a run
@@ -223,6 +226,9 @@ impl ProjectionBuilder {
             }
             result.excerpted_mail = notes.excerpted_mail;
             result.checkpoint_user_turns.clone_from(&notes.user_turns);
+            if let Some(recent) = &notes.recent_tools {
+                result.checkpoint_tools.clone_from(&recent.calls);
+            }
         }
         let excerpted = result.excerpted_mail;
         let mut unread = None;
@@ -303,6 +309,11 @@ impl ProjectionBuilder {
                             Some(node.id.to_string()),
                             "compaction requires nonempty summary text",
                         ));
+                    }
+                    if let Some(notes) = controller_notes
+                        && let Some(recent) = &notes.recent_tools
+                    {
+                        notes.text.push_str(&recent.text);
                     }
                     Some(checkpoint_message(
                         summary,

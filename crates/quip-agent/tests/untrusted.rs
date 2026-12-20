@@ -861,6 +861,7 @@ fn a_checkpoint_after_external_mail_carries_none_of_its_body_unwrapped() {
             system_checkpoint: checkpoint,
             controller_notes: Some(CheckpointNotes {
                 user_turns: Vec::new(),
+                recent_tools: None,
                 pending_replies: String::new(),
                 text: notes,
                 excerpted_mail: None,
@@ -915,6 +916,7 @@ impl quip_agent::compaction::SummaryProvider for Forgetful {
         assert!(request.system_prompt.ends_with(SUMMARY_DATA_CLAUSE));
         assert!(request.system_prompt.contains("Later user corrections"));
         assert!(request.system_prompt.contains("commits, test results"));
+        assert!(request.system_prompt.contains("Omit routine calls"));
         Ok(SummaryResponse::text("Made progress."))
     }
 }

@@ -92,6 +92,7 @@ impl Progress {
                     text_offset: 0,
                     thinking_offset: 0,
                     settings_keys: None,
+                    summarized_bytes: None,
                     prefill: None,
                     wait: None,
                 },
@@ -138,6 +139,7 @@ impl Progress {
         state.preview.usage = TokenUsage::default();
         state.preview.cache_apart = None;
         state.preview.truncated = false;
+        state.preview.summarized_bytes = None;
         state.preview.prefill = None;
         state.prompt_timer = Default::default();
         // Offsets count from the start of each stream.
@@ -170,6 +172,13 @@ impl Progress {
         }
     }
 
+    pub(super) fn summarized(&mut self, bytes: u64) {
+        if let Some(state) = &mut self.state {
+            state.preview.summarized_bytes = Some(bytes);
+            self.publish(true);
+        }
+    }
+
     pub(super) fn phase(&mut self, phase: TurnPhase) {
         let Some(state) = &mut self.state else {
             return;
@@ -182,6 +191,9 @@ impl Progress {
         state.preview.wait = None;
         state.preview.prefill = None;
         state.prompt_timer = Default::default();
+        if !matches!(phase, TurnPhase::Compacting | TurnPhase::WaitingForModel) {
+            state.preview.summarized_bytes = None;
+        }
         state.preview.phase = phase;
         self.publish(true);
     }

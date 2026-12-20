@@ -1013,6 +1013,12 @@ impl<'a> LiveSummarizer<'a> {
 }
 
 impl SummaryProvider for LiveSummarizer<'_> {
+    fn summary_progress(&mut self, accepted: crate::compaction::CompactionProgress) {
+        if let Some(wait) = &mut self.wait {
+            wait.summarized(accepted.summarized_bytes);
+        }
+    }
+
     fn summary_retry(&self) -> Option<crate::compaction::SummaryRetry> {
         self.source.summary_retry()
     }

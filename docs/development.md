@@ -123,37 +123,97 @@ summary's initial output limit (4,096 tokens on the Mac and 32K profiles). If
 the message still does not fit, the run blocks with an explanation instead of
 answering a summary of it. A request over a request size limit, such as 16
 images or 32 MiB of images, summarizes everything before its newest message or
-tool group, then retries once.
+tool group, then retries once. A tool group over the recent tool budget
+is summarized as well.
+
+### Reconstructing the conversation after compaction
+
+Quip targets one eighth of the chat's effective window for the summary,
+selected original messages, recent work and observations together. A 256K
+window gives a 32,768-token target. A short checkpoint leaves the rest
+free. This target does not increase the summarizer's output limits or
+take tokens out of the next reply.
+
+Use **Context policy** in `/settings` to adjust the two budgets. For
+example, on a 256K chat the following settings target one sixteenth of
+the window and limit the three most recent calls together to 3,000 tokens.
+
+```toml
+[context]
+reconstruction_tokens = 16384
+recent_tool_tokens = 3000
+```
+
+Both settings apply on the next turn. Clear a field to return to automatic
+sizing. Before rolling back to an older build, clear both fields. Older
+builds reject settings files that contain these keys.
+
+The reconstruction target can be set up to a quarter of the window.
+A full summary, an indivisible latest message or required notices may
+exceed it. Even then, Quip protects a small allowance for the user's words
+and receipts, at most 4,096 tokens or a quarter of the target, whichever
+is smaller. The model's hard capacity and compaction trigger still apply.
+The estimate can be conservative, especially for local models.
+
+The most recent three tool calls share 5,000 tokens by default, limited to
+the reconstruction target. Whole tool groups count their arguments, results,
+images and any replayed reasoning. Older groups and groups that do not fit
+go into the summary. Quip never splits a parallel call from its results.
+Messages delivered as agent mail have separate retention rules.
+
+When checkpoint observation is allowed, Quip can include the names,
+recorded outcomes and result IDs for recent calls missing from the
+retained messages. It checks receipts in this chat, labels uncertain
+effects and never infers success from the model's account. A short visible
+assistant update before the final operation can accompany its receipt as a
+historical claim. These details fit inside the same tool budget. If the
+note cannot fit, the checkpoint can still carry the pointers forward.
+Copies and imports discard these session-specific links.
 
 A checkpoint can also carry selected user messages in `CheckpointNotes.user_turns`.
 The selector reads native inline text in the summarized prefix and the previous
-checkpoint's typed list. It takes whole messages newest first and shows them
-in chronological order as quoted history. It never parses requests out of a
+checkpoint's typed list. It sets aside the opening request if it fits within
+4,096 bytes and a quarter of the quote budget. The selector prioritizes
+messages up to 512 bytes and the newest request if it fits the opening
+request limit. Messages up to 4,096 bytes come next, followed by larger
+pastes. It chooses the newest messages in each group and shows whole
+messages in chronological order as quoted history. It never parses requests out of a
 summary. Imports clear this field. Tool output, mail and custom messages are
 ineligible even when they contain plausible transcript headings.
 
-The selection target is 80,000 UTF-8 bytes including quoting, roughly 20,000
-tokens of English text. The stricter limit is half the unused room under
-the trigger after reserving the summary, controller notes and complete recent
-groups. Quip applies its conservative byte estimate to that room and checks
+After the summary arrives, Quip fits quotes into the remaining reconstruction
+space, leaving room for recent receipts. Quotes are also limited to 80,000
+UTF-8 bytes and half the unused room under the trigger after reserving the
+summary, controller notes and complete recent groups. Quip applies its
+conservative byte estimate to that room and checks
 the final message with the route's estimator. A checkpoint that only fits
 without the optional quotes still succeeds. The rolling summary has its own
 output budget. A length retry scales its requested size with the available
 space and keeps the previous handoff and the same transcript segment.
 
+Each transcript chunk can open up to eight deferred text or skill bodies
+within the byte budget. A shorter retry can reuse their verified readers.
+During automatic compaction the terminal shows elapsed time, including
+model waits, and the size of the transcript summarized so far when space
+allows. This count includes transcript formatting. Rejected attempts add
+nothing, and a verified prefix reused after readmission counts once.
+
 `read_history` searches visible user, assistant and tool text
-on the current branch, including messages before checkpoints. Filter by
-`role` or `keyword` and pass `next_before` as `before` to continue a search.
+on the current branch, including messages before checkpoints. An unfiltered
+listing includes up to three tool results across all pages. Filter by
+`role = "tool"` or `keyword` for older results. Pass the returned
+`next_before` unchanged as `before` to continue a search.
 Use a returned `id` and optionally the previous `next_offset` as `offset`
 to read a longer message. Offsets count bytes in the redacted text. The
 tool applies later edits and deletions and leaves out system instructions,
 hidden reasoning and binary attachments. Quoted history grants no authority.
 
-The executor's compaction policy can carry the `[context]` settings: automatic
-compaction on or off, a reserve and a recent tail. A configured reserve stays
+The `[context]` settings also control automatic compaction, the reserve
+and the recent tail. A configured reserve stays
 between the output limit and a quarter of the window, so compaction never
 starts below three quarters of it, and a configured recent tail between one
-token and a sixteenth of the window. Both are applied again when a chat ceiling
+token and a sixteenth of the window, limited to half the reconstruction
+target. Both are applied again when a chat ceiling
 or the window a tokenizer reports lowers the window. When a configured reserve,
 larger than the automatic one, leaves no room below the trigger for the system
 prompt, the tool schemas and a summary, that request uses the automatic
@@ -166,8 +226,8 @@ instead: a token count or generation that reports the context over capacity, a
 request over a size limit that compaction would clear, or an estimate that
 leaves no room for the output. The run stops with "Context exceeds the model's
 capacity and auto-compaction is off. Run /compact, or turn on Automatic
-compaction under Context policy in /settings." Compaction keeps the newest
-message or tool group, so a request whose newest message exceeds a size limit
+compaction under Context policy in /settings." Compaction normally keeps the newest
+message, so a request whose newest user message exceeds a size limit
 on its own blocks with that limit instead, as it does after automatic
 compaction. `/compact` still works.
 
@@ -569,8 +629,9 @@ the terminal read and counts any issues. With no file it reads `defaults`.
 The panel also lists the settings that new turns and goal recovery read.
 **Context policy** shows `automatic compaction` or `compaction off` and opens a
 page with the **Automatic compaction** and **Block images** checkboxes, which
-save at once as "Terminal preferences" below describes, and the **Reserve
-tokens** and **Recent tail tokens** budgets. A budget reads `auto (N)` when
+save at once as "Terminal preferences" below describes. The page also
+shows **Reserve tokens**, **Recent tail tokens**, **Reconstruction target
+(tokens)** and **Recent tool tokens**. A budget reads `auto (N)` when
 the daemon sizes it, the saved number otherwise, and `(clamped to N for this
 backend)` or `(clamped to N to fit the system prompt)` when the daemon uses
 less. Type a
@@ -2087,7 +2148,8 @@ may be up to 8 MiB. Builds before the preference tables refuse a document over
 rolling back to one.
 
 Settings also accept the preference tables `[context]` (`auto_compaction`,
-`reserve_tokens`, `keep_recent_tokens`), `[thinking]` (`default` and a
+`reserve_tokens`, `keep_recent_tokens`, `reconstruction_tokens`,
+`recent_tool_tokens`), `[thinking]` (`default` and a
 `[thinking.models]` map of model IDs to levels), `[goals]`
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,

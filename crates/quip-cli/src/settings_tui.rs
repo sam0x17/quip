@@ -693,7 +693,7 @@ impl EditSession {
         let (mut client, status) = connect(&self.paths).await?;
         if !edited && self.is_applied(&status, &current.stamp)? {
             return Ok((
-                Rest::Applied(display_profile(&mut client).await, None),
+                Rest::Applied(display_profile(&mut client).await.map(Box::new), None),
                 Some(current.stamp),
             ));
         }
@@ -760,7 +760,7 @@ impl EditSession {
             }
             _ => None,
         };
-        Ok((Rest::Applied(profile, note), stamp))
+        Ok((Rest::Applied(profile.map(Box::new), note), stamp))
     }
 
     fn activated_stamp(&self, daemon: &quip_types::DaemonIdentity) -> Option<SettingsStamp> {
@@ -903,7 +903,9 @@ impl EditSession {
                 return Err("The active daemon has a different settings revision.".into());
             }
         }
-        Ok(Activation::Applied(display_profile(&mut client).await))
+        Ok(Activation::Applied(
+            display_profile(&mut client).await.map(Box::new),
+        ))
     }
 
     fn service(&self, executable: PathBuf) -> Result<ServiceManager, String> {
@@ -1614,7 +1616,7 @@ async fn display_profile(client: &mut Client) -> Option<DisplayProfile> {
 
 enum Activation {
     ForegroundRestartRequired,
-    Applied(Option<DisplayProfile>),
+    Applied(Option<Box<DisplayProfile>>),
 }
 
 async fn connect(paths: &RuntimePaths) -> Result<(Client, LifecycleStatus), String> {
@@ -3129,6 +3131,8 @@ enabled = true
         // draft, so the draft's copy is not written.
         draft.context.auto_compaction = false;
         draft.context.reserve_tokens = Some(32_768);
+        draft.context.reconstruction_tokens = Some(24_000);
+        draft.context.recent_tool_tokens = Some(2_500);
         draft.thinking_default = Some(ThinkingLevel::Xhigh);
         assert_eq!(
             panel.session.save(Some(draft)).await.unwrap().message,
@@ -3143,9 +3147,25 @@ enabled = true
         assert!(saved.settings.context.auto_compaction);
         assert_eq!(saved.settings.context.reserve_tokens, Some(32_768));
         assert_eq!(saved.settings.context.keep_recent_tokens, None);
+        assert_eq!(saved.settings.context.reconstruction_tokens, Some(24_000));
+        assert_eq!(saved.settings.context.recent_tool_tokens, Some(2_500));
         assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::Xhigh));
         assert_eq!(saved.settings.thinking.models["qwen4-standard"], "low");
         assert_eq!(saved.settings.mcp.servers.len(), 2);
+
+        // Restoring automatic sizing removes the overrides on disk.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        assert_eq!(draft.context, saved.settings.context);
+        draft.context.reconstruction_tokens = None;
+        draft.context.recent_tool_tokens = None;
+        assert_eq!(
+            panel.session.save(Some(draft)).await.unwrap().message,
+            "Settings saved. New turns use them."
+        );
+        let reset = store.load().unwrap();
+        assert!(!reset.toml.contains("reconstruction_tokens"));
+        assert!(!reset.toml.contains("recent_tool_tokens"));
 
         // Goal recovery reads its setting only when a daemon starts.
         let panel = SettingsSource.open(&paths).unwrap();

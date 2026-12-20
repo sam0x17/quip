@@ -926,7 +926,7 @@ async fn context_header_follows_the_toggle_through_a_late_profile_and_refusal() 
     let (profile, read) = oneshot::channel();
     app.settings.as_mut().unwrap().live.refresh = Some(read);
     open(&mut app, MainRow::Context, &actions);
-    choose(&mut app, 5, &actions); // Keep an unsaved loop guard edit.
+    choose(&mut app, super::super::context::LOOP_GUARD, &actions); // Keep an unsaved loop guard edit.
     choose(&mut app, 0, &actions);
 
     // The opening profile arrives after the change but before its save finishes.

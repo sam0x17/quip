@@ -333,6 +333,7 @@ fn overrides(reserve: Option<u64>, keep_recent: Option<u64>) -> ContextOverrides
         automatic: true,
         reserve,
         keep_recent,
+        ..ContextOverrides::default()
     }
 }
 
@@ -424,6 +425,7 @@ fn overrides_survive_a_lower_ceiling_or_backend_window() {
         automatic: false,
         reserve: Some(65_536),
         keep_recent: Some(16_384),
+        ..ContextOverrides::default()
     };
     let mut maximum = CompactionPolicy::for_capacity_with(1_048_576, 32_768, configured).unwrap();
     maximum.replay_thinking = false;
@@ -571,6 +573,8 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
         auto_compaction: false,
         reserve_tokens: Some(1 << 24),
         keep_recent_tokens: Some(8_000),
+        reconstruction_tokens: Some(24_000),
+        recent_tool_tokens: Some(3_000),
     };
     let configured = ContextOverrides::from(saved);
     assert_eq!(
@@ -579,6 +583,8 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
             automatic: false,
             reserve: Some(1 << 24),
             keep_recent: Some(8_000),
+            reconstruction: Some(24_000),
+            recent_tools: Some(3_000),
         }
     );
     assert_eq!(
@@ -619,6 +625,16 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
                 configured: Some(8_000),
                 clamp: None,
             },
+            reconstruction: Some(ContextBudget {
+                tokens: 24_000,
+                configured: Some(24_000),
+                clamp: None
+            }),
+            recent_tools: Some(ContextBudget {
+                tokens: 3_000,
+                configured: Some(3_000),
+                clamp: None
+            }),
             fixed_tokens: None,
             fixed_counted: false,
         }
@@ -638,6 +654,14 @@ fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
                 tokens: 16_384,
                 ..automatic
             },
+            reconstruction: Some(ContextBudget {
+                tokens: 131_072,
+                ..automatic
+            }),
+            recent_tools: Some(ContextBudget {
+                tokens: 5_000,
+                ..automatic
+            }),
             fixed_tokens: None,
             fixed_counted: false,
         }
@@ -2545,6 +2569,7 @@ fn context_settings_apply_to_external_policies_only_lowering_the_trigger() {
         automatic: false,
         reserve,
         keep_recent,
+        ..ContextOverrides::default()
     };
     let external = |settings| CompactionPolicy::for_external(400_000, 128_000, 367_000, settings);
     let earlier = external(overrides(Some(50_000), Some(20_000))).unwrap();
@@ -3550,8 +3575,16 @@ async fn preserved_user_text_is_bounded_and_never_prevents_a_checkpoint() {
         Message::text(Role::User, "new ".repeat(14_000)),
         Message::text(Role::User, recent),
     ]);
-    for window in [262_144, 16_384] {
-        let policy = CompactionPolicy::for_capacity(window, 32_768).unwrap();
+    for (window, reconstruction) in [(262_144, None), (262_144, Some(65_536)), (16_384, None)] {
+        let policy = CompactionPolicy::for_capacity_with(
+            window,
+            32_768,
+            ContextOverrides {
+                reconstruction,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let fixed = FixedContextCosts::default();
         let plan = plan_compaction(
             &history,
@@ -3568,7 +3601,7 @@ async fn preserved_user_text_is_bounded_and_never_prevents_a_checkpoint() {
             .await
             .unwrap();
         assert_eq!(saved.user_turns.last().map(String::as_str), Some(recent));
-        if window == 262_144 {
+        if reconstruction == Some(65_536) {
             assert_eq!(saved.user_turns, ["new ".repeat(14_000), recent.into()]);
         } else {
             assert_eq!(saved.user_turns, [recent]);
@@ -3678,4 +3711,361 @@ async fn a_complete_summary_that_does_not_fit_retries_the_same_source() {
     assert_eq!(provider.requests[0].0, provider.requests[1].0);
     assert_eq!(provider.requests[0].1, "prior");
     assert_eq!(provider.requests[1].1, "prior");
+}
+
+#[tokio::test]
+async fn repeated_compaction_preserves_the_request_and_corrections_before_large_pastes() {
+    let goal = format!(
+        "Ship the reader with offline support. {}",
+        "spec ".repeat(160)
+    );
+    let goal = goal.as_str();
+    let constraint = "Keep the importer read-only.";
+    let correction = "Use the local cache first.";
+    let policy = CompactionPolicy::mac_qwen();
+    let mut payloads = vec![
+        NodePayload::Message(Message::text(Role::User, goal)),
+        NodePayload::Message(Message::text(Role::User, constraint)),
+    ];
+    for round in 0..3 {
+        if round > 0 {
+            // Each paste could otherwise fill the entire quote budget.
+            payloads.push(NodePayload::Message(Message::text(
+                Role::User,
+                "x".repeat(79_000),
+            )));
+        }
+        if round == 1 {
+            payloads.push(NodePayload::Message(Message::text(Role::User, correction)));
+        }
+        let history = project_native(&nodes(payloads)).unwrap();
+        let plan = plan_compaction(
+            &history,
+            41,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        // Even a summary that omits the directions cannot erase these quotes.
+        let saved = checkpoint(plan).await;
+        payloads = vec![saved];
+        let rebuilt = project_native(&nodes(payloads.clone())).unwrap();
+        let expected = if round == 0 {
+            vec![goal, constraint]
+        } else {
+            vec![goal, constraint, correction]
+        };
+        assert_eq!(rebuilt.checkpoint_user_turns, expected);
+        assert!(estimate_messages(&rebuilt.messages).tokens < 2_000);
+    }
+}
+
+#[tokio::test]
+async fn the_original_request_survives_a_full_budget_of_short_followups() {
+    let request = format!("Build an offline reader. {}", "spec ".repeat(200));
+    let mut messages = vec![Message::text(Role::User, request.clone())];
+    for index in 0..120 {
+        messages.push(Message::text(
+            Role::User,
+            format!("{index} {}", "a".repeat(800)),
+        ));
+    }
+    messages.push(Message::text(Role::User, "Keep the new name."));
+    let history = projection(messages);
+    let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    let plan = plan_compaction(
+        &history,
+        42,
+        policy,
+        FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::CapacityRecovery,
+    )
+    .unwrap()
+    .unwrap();
+    let saved = checkpoint(plan).await;
+    let rebuilt = project_native(&nodes(vec![saved])).unwrap();
+    let turns = &rebuilt.checkpoint_user_turns;
+    assert_eq!(turns.first().unwrap(), &request);
+    assert_eq!(turns.last().unwrap(), "Keep the new name.");
+    assert!(turns[turns.len() - 2].starts_with("119 "));
+    assert!(turns.iter().map(String::len).sum::<usize>() < 80_000);
+}
+
+#[test]
+fn the_newest_three_calls_share_one_budget_including_reasoning_and_images() {
+    let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    let mut messages = vec![Message::text(Role::User, "Keep the API stable.")];
+    let add = |messages: &mut Vec<Message>, id: &str, size| {
+        let mut call = Message::text(Role::Assistant, "Inspect the latest result.");
+        call.content.push(ContentBlock::tool_call(
+            id,
+            "read",
+            serde_json::json!({"path":"fixture"}),
+        ));
+        let mut reply = Message::text(Role::Tool, "a".repeat(size));
+        reply.tool_call_id = Some(id.to_string());
+        messages.extend([call, reply]);
+    };
+    for id in ["old", "a", "b", "c"] {
+        add(&mut messages, id, 1_000);
+    }
+    let history = projection(messages.clone());
+    let ids = history.message_source_ids().collect::<Vec<_>>();
+    let plan = manual(&history, policy);
+    assert_eq!(plan.first_kept, Some(ids[3]));
+    let total = estimate_messages(&history.messages[3..]).tokens;
+    assert_eq!(plan.estimated_retained_tokens.tokens, total);
+    assert!((3_500..5_000).contains(&total));
+    let smaller = policy.with_overrides(ContextOverrides {
+        recent_tools: Some(total - 1),
+        ..Default::default()
+    });
+    let shortened = manual(&history, smaller);
+    assert_ne!(shortened.first_kept, Some(ids[3]));
+    assert!(shortened.estimated_retained_tokens.tokens + 1_500 < total);
+
+    let mut costs = ContextCosts {
+        message_images: vec![0; messages.len()],
+        ..Default::default()
+    };
+    *costs.message_images.last_mut().unwrap() = 5_001;
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        costs,
+        &LocalEstimator::REPLAY,
+        CompactionReason::RequestLimit,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, None);
+    messages[7]
+        .content
+        .insert(0, ContentBlock::thinking("x".repeat(24_700)));
+    let history = projection(messages);
+    let plan = manual(&history, policy);
+    assert_eq!(plan.first_kept, None);
+    assert_eq!(plan.estimated_retained_tokens.tokens, 0);
+    let mut no_thinking = policy;
+    no_thinking.replay_thinking = false;
+    assert_eq!(
+        manual(&history, no_thinking)
+            .estimated_retained_tokens
+            .tokens,
+        total
+    );
+}
+
+#[test]
+fn a_parallel_group_larger_than_the_recent_call_count_is_summarized_whole() {
+    let mut request = Message::text(Role::Assistant, "Inspect");
+    let mut results = Vec::new();
+    for id in ["a", "b", "c", "d"] {
+        request
+            .content
+            .push(ContentBlock::tool_call(id, "read", serde_json::json!({})));
+        let mut tool = Message::text(Role::Tool, "tiny");
+        tool.tool_call_id = Some(id.into());
+        results.push(tool);
+    }
+    let mut messages = vec![Message::text(Role::User, "goal"), request];
+    messages.extend(results);
+    messages.push(Message::text(Role::User, "Use the latest file."));
+    let history = projection(messages);
+    let plan = manual(&history, CompactionPolicy::mac_qwen());
+    assert_eq!(plan.first_kept, history.message_source_ids().last());
+    assert_eq!(plan.messages_to_summarize().len(), 6);
+}
+
+#[tokio::test]
+async fn reconstruction_sizes_follow_the_window_without_forcing_summary_growth() {
+    let mut messages = vec![Message::text(Role::User, "Build a Rust reader.")];
+    for index in 0..60 {
+        messages.push(Message::text(
+            Role::User,
+            format!("Reference {index}. {}", "v".repeat(1200)),
+        ));
+    }
+    messages.push(Message::text(Role::User, "Keep it offline."));
+    let history = projection(messages);
+    let base = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    let mut sizes = Vec::new();
+    for (setting, target) in [
+        (Some(16_384), 16_384),
+        (None, 32_768),
+        (Some(65_536), 65_536),
+    ] {
+        let policy = base.with_overrides(ContextOverrides {
+            reconstruction: setting,
+            ..Default::default()
+        });
+        assert_eq!(policy.view().reconstruction.unwrap().tokens, target);
+        assert_eq!(policy.view().recent_tools.unwrap().tokens, 5_000);
+        assert_eq!(policy.reserve_tokens, base.reserve_tokens);
+        let plan = plan_compaction(
+            &history,
+            41,
+            policy,
+            FixedContextCosts::default(),
+            &LocalEstimator::REPLAY,
+            CompactionReason::CapacityRecovery,
+        )
+        .unwrap()
+        .unwrap();
+        let mut provider = Scripted::new([Ok(SummaryResponse::text(
+            "A decision and a blocker.".repeat(200),
+        ))]);
+        let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(provider.requests.len(), 1);
+        assert_eq!(saved.user_turns.first().unwrap(), "Build a Rust reader.");
+        assert_eq!(saved.user_turns.last().unwrap(), "Keep it offline.");
+        let rebuilt = project_native(&nodes(vec![saved.into_payload()])).unwrap();
+        let used = estimate_messages(&rebuilt.messages).tokens;
+        assert!(used <= target);
+        sizes.push(used);
+    }
+    assert!(sizes[0] < sizes[1] && sizes[1] < sizes[2]);
+}
+
+#[tokio::test]
+async fn a_full_handoff_cannot_erase_short_user_directions_from_the_next_checkpoint() {
+    let opening = "Build a local archive browser.";
+    let correction = "Keep the source read-only. No external services.";
+    for target in [16_384, 32_768, 65_536] {
+        let policy = CompactionPolicy::for_capacity_with(
+            262_144,
+            32_768,
+            ContextOverrides {
+                reconstruction: Some(target),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut records = nodes(
+            [
+                Message::text(Role::User, opening),
+                Message::text(Role::Assistant, "work".repeat(5_000)),
+                Message::text(Role::User, correction),
+                Message::text(Role::Assistant, "work".repeat(5_000)),
+                Message::text(Role::Assistant, "x".repeat(7_000)),
+            ]
+            .into_iter()
+            .map(NodePayload::Message)
+            .collect::<Vec<_>>(),
+        );
+        for size in [22_664, 300] {
+            let projected = project_native(&records).unwrap();
+            let plan = manual(&projected, policy);
+            let mut provider = Scripted::new([Ok(SummaryResponse::text("s".repeat(size)))]);
+            let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                saved.user_turns,
+                [opening, correction],
+                "target {target}, summary {size}"
+            );
+            append(&mut records, saved.into_payload());
+            append(
+                &mut records,
+                NodePayload::Message(Message::text(Role::Assistant, "continued")),
+            );
+        }
+    }
+}
+
+#[test]
+fn unread_steering_is_not_a_tool_result_for_the_five_thousand_token_limit() {
+    let policy = CompactionPolicy::for_capacity(262_144, 32_768).unwrap();
+    let (mail, _) = mail_batch(&["m".repeat(6_000)]);
+    let records = nodes(vec![
+        NodePayload::Message(Message::text(Role::Assistant, "a".repeat(192_000))),
+        mail,
+    ]);
+    let history = project_native(&records).unwrap();
+    let plan = plan_compaction(
+        &history,
+        41,
+        policy,
+        FixedContextCosts::default(),
+        &LocalEstimator::REPLAY,
+        CompactionReason::Threshold,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.first_kept, Some(records[1].id));
+    assert!(plan.estimated_retained_tokens.tokens > 5_000);
+}
+
+#[tokio::test]
+async fn more_quote_space_cannot_let_pastes_displace_brief_corrections() {
+    let directions = [
+        "Build an offline reader.",
+        "Keep the source read-only.",
+        "Use a local index.",
+        "Add the restore test.",
+    ]
+    .map(|s| format!("{s} {}", "detail ".repeat(60)));
+    for target in [16_384, 32_768, 65_536] {
+        let policy = CompactionPolicy::for_capacity_with(
+            262_144,
+            32_768,
+            ContextOverrides {
+                reconstruction: Some(target),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut records = nodes(vec![NodePayload::Message(Message::text(
+            Role::User,
+            directions[0].as_str(),
+        ))]);
+        for (round, direction) in directions.iter().enumerate().skip(1) {
+            let mut turn = |role, text| {
+                append(
+                    &mut records,
+                    NodePayload::Message(Message::text(role, text)),
+                )
+            };
+            turn(Role::User, direction.clone());
+            for i in 0..60 {
+                turn(
+                    Role::User,
+                    format!("Reference {round}/{i}. {}", "q".repeat(1_200)),
+                );
+            }
+            // Exceed the ordinary trigger and leave a retained tail.
+            turn(Role::Assistant, "x".repeat(155_000));
+            turn(Role::Assistant, "y".repeat(15_000));
+            let history = project_native(&records).unwrap();
+            let plan = plan_compaction(
+                &history,
+                records.len() as u64,
+                policy,
+                FixedContextCosts::default(),
+                &LocalEstimator::REPLAY,
+                CompactionReason::Threshold,
+            )
+            .unwrap()
+            .unwrap();
+            let mut provider =
+                Scripted::new((0..8).map(|_| Ok(SummaryResponse::text("s".repeat(22_664)))));
+            let saved = prepare_checkpoint(plan, &mut provider, &Cancellation::default())
+                .await
+                .unwrap();
+            let kept = saved.user_turns.iter().filter(|s| directions.contains(s));
+            assert!(
+                kept.eq(&directions[..=round]),
+                "target {target}, round {round}"
+            );
+            append(&mut records, saved.into_payload());
+        }
+    }
 }

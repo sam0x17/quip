@@ -51,6 +51,10 @@ pub struct TurnPreview {
     /// omit it, and older clients ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<TurnWait>,
+    /// UTF-8 transcript bytes covered by accepted summary chunks during
+    /// automatic compaction. Excludes rejected attempts. No total is implied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarized_bytes: Option<u64>,
     /// Live only, while the managed engine reads this stream's input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<PreviewPrefill>,

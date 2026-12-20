@@ -2409,11 +2409,13 @@ async fn pooled_compaction_resumes_the_failed_chunk_across_executor_readmission(
     ])
     .await;
     let mut fixture = Fixture::new(server.endpoint.clone());
+    let observer = Arc::new(RecordingTurnObserver::new(fixture.journal.clone()));
+    fixture.executor.observer = Some(observer.clone());
     fixture.executor.policy.chunk_bytes = 4096;
     fixture.executor.policy.minimum_chunk_bytes = 512;
     fixture.append(NodePayload::Message(Message::text(
         Role::Assistant,
-        "x".repeat(9_000),
+        "雪".repeat(3_000),
     )));
     fixture.append(NodePayload::Message(Message::text(
         Role::User,
@@ -2440,6 +2442,36 @@ async fn pooled_compaction_resumes_the_failed_chunk_across_executor_readmission(
             .to_string()
             .contains("all three parts")
     );
+
+    // Only accepted UTF-8 bytes advance progress. Request 3 was refused
+    // and request 4 repeats it on a fresh admission.
+    let mut total = 0;
+    let expected = [1_usize, 2, 4].map(|index| {
+        let segment = requests[index]["messages"][2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Transcript segment:\n")
+            .unwrap();
+        total += segment.len() as u64;
+        total
+    });
+    let previews = observer.previews.lock().unwrap();
+    let mut progress = Vec::new();
+    let mut resumed = false;
+    for item in previews.iter() {
+        let preview = &item.snapshot;
+        match (preview.phase, preview.summarized_bytes) {
+            (TurnPhase::Compacting, Some(bytes)) => progress.push(bytes),
+            (TurnPhase::Generating, bytes) => {
+                assert_eq!(bytes, None);
+                resumed |= progress.last() == Some(&total);
+            }
+            _ => {}
+        }
+    }
+    progress.dedup();
+    assert_eq!(progress, expected);
+    assert!(resumed);
 }
 
 #[tokio::test]

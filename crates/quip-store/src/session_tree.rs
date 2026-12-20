@@ -570,11 +570,12 @@ fn remap_payload(
             controller_notes,
             ..
         } => {
-            if let Some(mail) = controller_notes
-                .as_mut()
-                .and_then(|notes| notes.excerpted_mail.as_mut())
-            {
-                *mail = *mapping.get(mail).ok_or_else(missing)?;
+            if let Some(notes) = controller_notes {
+                // A copy has new node IDs and no receipts of its own.
+                notes.recent_tools = None;
+                if let Some(mail) = &mut notes.excerpted_mail {
+                    *mail = *mapping.get(mail).ok_or_else(missing)?;
+                }
             }
             if let Some(target) = first_kept {
                 if let Some(mapped) = mapping.get(target) {

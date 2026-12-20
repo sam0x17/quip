@@ -101,6 +101,8 @@ fn non_default_values_round_trip_with_their_spellings() {
         auto_compaction: false,
         reserve_tokens: Some(32_768),
         keep_recent_tokens: Some(8_192),
+        reconstruction_tokens: None,
+        recent_tool_tokens: None,
     };
     let value = serde_json::to_value(context).unwrap();
     assert_eq!(
@@ -108,6 +110,15 @@ fn non_default_values_round_trip_with_their_spellings() {
         json!({"auto_compaction": false, "reserve_tokens": 32768, "keep_recent_tokens": 8192})
     );
     assert_eq!(decode::<ContextPreferences>(value).unwrap(), context);
+    let configured = ContextPreferences {
+        reconstruction_tokens: Some(16_384),
+        recent_tool_tokens: Some(5_000),
+        ..context
+    };
+    let value = serde_json::to_value(configured).unwrap();
+    assert_eq!(value["reconstruction_tokens"], 16_384);
+    assert_eq!(value["recent_tool_tokens"], 5_000);
+    assert_eq!(decode::<ContextPreferences>(value).unwrap(), configured);
 
     let thinking = ThinkingPreferences {
         default: Some(ThinkingLevel::Xhigh),
@@ -294,8 +305,18 @@ fn validation_bounds_each_value_without_quoting_it() {
             keep_recent_tokens: Some(tokens),
             ..ContextPreferences::default()
         };
+        let reconstruction = ContextPreferences {
+            reconstruction_tokens: Some(tokens),
+            ..ContextPreferences::default()
+        };
+        let recent_tools = ContextPreferences {
+            recent_tool_tokens: Some(tokens),
+            ..ContextPreferences::default()
+        };
         assert_eq!(reserve.validate().is_ok(), valid, "{tokens}");
         assert_eq!(recent.validate().is_ok(), valid, "{tokens}");
+        assert_eq!(reconstruction.validate().is_ok(), valid, "{tokens}");
+        assert_eq!(recent_tools.validate().is_ok(), valid, "{tokens}");
     }
 
     let thinking = |model: &str, level: &str| ThinkingPreferences {

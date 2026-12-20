@@ -446,7 +446,7 @@ fn retrying_first_blob_chunk_reuses_the_verified_reader() {
 }
 
 #[test]
-fn initial_preview_stops_before_a_second_body_can_evict_its_retry_reader() {
+fn a_shorter_retry_reuses_all_verified_readers_in_a_batch() {
     let fixture = Fixture::new();
     let first_body = "First complete body 🦊";
     let second_body = "Second body α".repeat(2_000);
@@ -454,18 +454,99 @@ fn initial_preview_stops_before_a_second_body_can_evict_its_retry_reader() {
     let second = fixture.put(second_body.as_bytes(), "text/plain");
     let history = projection(vec![vec![
         text_blob(first.clone(), TextBlobKind::Text),
-        text_blob(second, TextBlobKind::Text),
+        text_blob(second.clone(), TextBlobKind::Text),
     ]]);
     let cursor = TranscriptCursor::with_blobs(&history.messages, &fixture.blobs);
     let (initial, _) = cursor.preview(MAX_CHUNK_BYTES).unwrap().unwrap();
-    assert!(initial.contains(first_body));
-    assert!(!initial.contains("Second body α"));
+    let inline = projection(vec![vec![
+        ContentBlock::text(first_body),
+        ContentBlock::text(second_body),
+    ]]);
+    let expected = collect(TranscriptCursor::new(&inline.messages), MAX_CHUNK_BYTES).unwrap();
+    assert_eq!(initial, expected);
     fs::remove_file(fixture.path(&first)).unwrap();
+    fs::remove_file(fixture.path(&second)).unwrap();
     let (retry, next) = cursor.preview(128).unwrap().unwrap();
-    assert!(retry.contains(first_body));
+    assert!(retry.contains("Second body α"));
     let whole = format!("{retry}{}", collect(next, 4_096).unwrap());
-    assert!(whole.contains(&second_body));
-    assert_eq!(whole.matches(first_body).count(), 1);
+    assert_eq!(whole, expected);
+}
+
+#[test]
+fn cached_bodies_keep_the_same_chunk_boundaries_on_retry() {
+    let fixture = Fixture::new();
+    let source = fixture.put(b"repeated reasoning", "text/plain");
+    let history = projection(vec![vec![
+        text_blob(source.clone(), TextBlobKind::Thinking);
+        9
+    ]]);
+    let cursor = TranscriptCursor::with_blobs(&history.messages, &fixture.blobs);
+    let (first, _) = cursor.preview(MAX_CHUNK_BYTES).unwrap().unwrap();
+    assert_eq!(first.matches("repeated reasoning").count(), 8);
+    fs::remove_file(fixture.path(&source)).unwrap();
+    let (retry, next) = cursor.preview(MAX_CHUNK_BYTES).unwrap().unwrap();
+    assert_eq!(retry, first);
+    assert_eq!(
+        collect(next, MAX_CHUNK_BYTES)
+            .unwrap()
+            .matches("repeated reasoning")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_batch_deferred_reasoning_in_order_and_open_later_batches_lazily() {
+    let fixture = Fixture::new();
+    // The last case hits the byte limit before the reader limit.
+    for (count, length, calls) in [
+        (5, 36_000, 1),
+        (8, 18_000, 1),
+        (15, 18_000, 2),
+        (15, 64_000, 5),
+    ] {
+        let mut deferred = Vec::new();
+        let mut inline = Vec::new();
+        let mut ninth = None;
+        for index in 0..count {
+            let body = format!("Reasoning step {index} 🦊{}", "x".repeat(length));
+            let source = fixture.put(body.as_bytes(), "text/plain");
+            if index == 8 && calls == 2 {
+                ninth = Some(fixture.path(&source));
+            }
+            deferred.push(vec![text_blob(source, TextBlobKind::Thinking)]);
+            inline.push(vec![ContentBlock::thinking(body)]);
+        }
+        let history = projection(deferred);
+        let inline = projection(inline);
+        let expected = collect(TranscriptCursor::new(&inline.messages), MAX_CHUNK_BYTES).unwrap();
+        let mut provider = Recording::default();
+        let prepared = prepare_checkpoint(
+            plan(
+                &history,
+                CompactionPolicy::for_capacity(262_144, 32_768).unwrap(),
+            )
+            .with_blob_store(&fixture.blobs),
+            &mut provider,
+            &Cancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider.calls, calls);
+        assert_eq!(prepared.chunks, calls);
+        assert_eq!(provider.accepted, expected);
+
+        if let Some(path) = ninth {
+            fs::remove_file(path).unwrap();
+            let cursor = TranscriptCursor::with_blobs(&history.messages, &fixture.blobs);
+            let (first, next) = cursor.preview(MAX_CHUNK_BYTES).unwrap().unwrap();
+            assert!(first.contains("Reasoning step 7 🦊"));
+            assert!(matches!(
+                next.preview(MAX_CHUNK_BYTES),
+                Err(CompactionError::Blob(_))
+            ));
+        }
+    }
 }
 
 #[tokio::test]

@@ -1,17 +1,55 @@
 //! Size a single shared cache across the selected cards. A chat's
 //! automatic window can be smaller than the usable cache.
+use super::recovery::Retry;
 use super::*;
 use crate::capacity::{host::gpu::GpuFreeMemory, plan::fit_shared};
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Candidate {
     pub layout: LinuxLayout,
-    /// Additional slots fit the configured limits once other work releases memory.
-    pub constrained: bool,
+    pub retry: Option<Retry>,
     pub primary_digest: String,
     pub ordinary_digest: String,
     #[cfg(test)]
     pub review: Option<crate::capacity::elastic::pair_check::Reviewed>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Growth {
+    free_mib: Vec<u64>,
+    host_kib: u64,
+}
+
+impl Growth {
+    fn next(config: &LlamaConfig, current: LinuxLayout, ceiling: LinuxLayout) -> Option<Self> {
+        if current.sequences() != ceiling.sequences()
+            || current.usable_pool()? >= ceiling.usable_pool()?
+        {
+            return None;
+        }
+        let size = u64::from(current.shared_pool()?) + crate::capacity::plan::GRANULARITY;
+        let next =
+            LinuxLayout::shared(current.sequences(), current.kv_cache, size.try_into().ok()?)
+                .ok()?;
+        let (_, free_mib, extra) = config.shared_fit(next).ok()?;
+        Some(Self {
+            free_mib,
+            host_kib: llama::MINIMUM_POOL_RAM_KIB + extra.div_ceil(1024),
+        })
+    }
+
+    fn fits(&self, reading: &DetectedGpus, inventory: &dyn GpuInventory) -> Option<bool> {
+        let free = available(reading, &inventory.free_memory().ok()?)?;
+        Some(
+            self.free_mib.len() == free.len()
+                && self
+                    .free_mib
+                    .iter()
+                    .zip(free)
+                    .all(|(need, have)| *need <= have)
+                && inventory.available_ram_kib()? >= self.host_kib,
+        )
+    }
 }
 
 // Match by stable UUID, never by row number. Free memory is a snapshot.
@@ -75,7 +113,7 @@ impl ManagedLlamaPlan {
                 limits,
             )?;
             return Some(Candidate {
-                constrained: false,
+                retry: None,
                 layout: review.layout,
                 primary_digest: review.primary_digest.clone(),
                 ordinary_digest: review.ordinary_digest.clone(),
@@ -125,10 +163,11 @@ impl ManagedLlamaPlan {
             };
             // Revalidate the exact staged layout. Freeing memory during
             // startup must not replace it with a different, larger plan.
-            if let Some(shape) = staged {
-                return Some(price(shape).map(|key| (shape, key)));
-            }
-            Some(fit_shared(window, maximum, grow, price))
+            let fitted = match staged {
+                Some(shape) => price(shape).map(|key| (shape, key)),
+                None => fit_shared(window, maximum, grow, price),
+            };
+            Some(fitted.map(|(shape, key)| (shape, key, Growth::next(&config, shape, ceiling))))
         })
         .await
         .ok()?;
@@ -143,15 +182,101 @@ impl ManagedLlamaPlan {
         let live = observed.flatten();
         // A temporary shortage must not permanently disable parallelism.
         // Keep the same inventory and window while serving one at a time.
-        let (layout, primary_digest) =
-            live.unwrap_or_else(|| (LinuxLayout::default(), ordinary_digest.clone()));
+        let (layout, primary_digest, growth) =
+            live.unwrap_or_else(|| (LinuxLayout::default(), ordinary_digest.clone(), None));
         Some(Candidate {
             layout,
-            constrained: layout.sequences() < ceiling.sequences(),
+            retry: if layout.sequences() < ceiling.sequences() {
+                Some(Retry::MoreSlots)
+            } else {
+                growth.map(|target| Retry::MoreCache {
+                    target,
+                    ready: false,
+                })
+            },
             primary_digest,
             ordinary_digest,
             #[cfg(test)]
             review: None,
         })
+    }
+}
+
+impl LaunchedGpus {
+    pub(in crate::engine) fn cache_check_due(&self, now: tokio::time::Instant) -> bool {
+        matches!(self.recovery.as_deref(), Some(Recovery::Parallel {
+            retry: Some(Retry::MoreCache { ready: false, .. }), since, backoff, ..
+        }) if now >= *since + *backoff)
+    }
+
+    pub(in crate::engine) fn expanding_cache(&self) -> bool {
+        matches!(
+            self.recovery.as_deref(),
+            Some(Recovery::Parallel {
+                retry: Some(Retry::MoreCache { ready: true, .. }),
+                ..
+            })
+        )
+    }
+
+    /// This check runs on a blocking thread. Keep the current router if
+    /// the devices or their measured capacity no longer match its launch.
+    pub(in crate::engine) fn can_expand_cache(&self, plan: &ManagedLlamaPlan) -> bool {
+        let Some(Recovery::Parallel {
+            retry: Some(Retry::MoreCache { target, .. }),
+            ..
+        }) = self.recovery.as_deref()
+        else {
+            return false;
+        };
+        let fresh = read_launch_gpus(
+            &plan.state_dir,
+            &plan.host,
+            plan.inventory.as_ref(),
+            plan.gpu_options(),
+            &self.launch_choice(),
+        );
+        let Some(reading) = fresh.reading.as_deref() else {
+            return false;
+        };
+        if reading.selection.shared_driver().is_none()
+            || self.used != reading.facts().used
+            || self.skipped_budget != reading.selection.skipped_budget(&reading.choice)
+            || target.fits(reading, plan.inventory.as_ref()) != Some(true)
+        {
+            return false;
+        }
+        let (capacity, applied, resolution) =
+            plan.resolve_launch(&plan.state_dir, plan.tier, &fresh);
+        self.limit == Some(capacity.limit)
+            && self.profile == resolution.map(|(target, _)| target.profile.digest())
+            && self.check_measurement(applied.as_ref()).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn expire_cache_check(&mut self) {
+        if let Some(Recovery::Parallel {
+            since,
+            backoff,
+            retry: Some(Retry::MoreCache { .. }),
+            ..
+        }) = self.recovery.as_deref_mut()
+        {
+            *since = tokio::time::Instant::now() - *backoff;
+        }
+    }
+
+    pub(in crate::engine) fn cache_checked(&mut self, fits: bool) {
+        if let Some(Recovery::Parallel {
+            retry: Some(Retry::MoreCache { ready, .. }),
+            since,
+            ..
+        }) = self.recovery.as_deref_mut()
+        {
+            *ready = fits;
+            if !fits {
+                *since = tokio::time::Instant::now();
+            }
+        }
     }
 }

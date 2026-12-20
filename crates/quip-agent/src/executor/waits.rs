@@ -72,6 +72,10 @@ impl<'a> SummaryWait<'a> {
         Self { progress, stop }
     }
 
+    pub(crate) fn summarized(&mut self, bytes: u64) {
+        self.progress.summarized(bytes);
+    }
+
     pub(crate) async fn settle(&mut self, wait: PoolSettlement<'_>) -> Result<(), ModelError> {
         // A boundary pause must also drop a queued summary. Compaction
         // already watches the run cancellation and engine revocation.

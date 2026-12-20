@@ -577,6 +577,7 @@ async fn after_attach(
                     text_offset: streamed.text_offset,
                     thinking_offset: streamed.thinking_offset,
                     settings_keys: None,
+                    summarized_bytes: None,
                     prefill: None,
                     wait: None,
                 });

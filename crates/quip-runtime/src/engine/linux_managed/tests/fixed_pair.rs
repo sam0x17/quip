@@ -1015,8 +1015,10 @@ async fn automatic_placement_uses_the_actual_free_memory_of_each_card() {
     };
     let root = tempfile::tempdir().unwrap();
     let (plan, paths) = fixture(root.path());
+    let mut full = None;
     for (generation, (first_free, second_free, expected)) in [
         (24_564, 24_564, 5),
+        (24_000, 24_000, 5),
         (21_500, 21_500, 4),
         (24_564, 2_000, 1),
         (1_000, 24_564, 1),
@@ -1063,6 +1065,22 @@ async fn automatic_placement_uses_the_actual_free_memory_of_each_card() {
         let choices = GenerationCapacity::new(&config).choices;
         let maximum = choices.effective(Some(u64::MAX));
         assert_eq!(choices.effective(None), 262_144);
+        if expected == 5 {
+            let live = engine.launched_on.as_ref().unwrap();
+            let now = tokio::time::Instant::now();
+            // A partial cache gets a memory check, never an unconditional restart.
+            assert!(live.retry_at().is_none());
+            assert!(!live.cache_check_due(now));
+            let later = now + std::time::Duration::from_secs(60);
+            if let Some(ceiling) = full {
+                assert!(maximum < ceiling);
+                assert!(live.cache_check_due(later));
+                assert!(!live.can_expand_cache(&plan));
+            } else {
+                full = Some(maximum);
+                assert!(!live.cache_check_due(later));
+            }
+        }
         if expected > 1 {
             let physical = maximum + 1024 + 256 * u64::from(expected);
             assert!(physical.is_multiple_of(crate::capacity::plan::GRANULARITY));

@@ -235,6 +235,7 @@ fn preview(lease: RunLease, stream_id: &str, revision: u64) -> TurnPreview {
         text_offset: 0,
         thinking_offset: 0,
         settings_keys: None,
+        summarized_bytes: None,
         prefill: None,
         wait: None,
     }

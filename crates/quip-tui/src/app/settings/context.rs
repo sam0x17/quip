@@ -11,9 +11,11 @@ use quip_types::{
     MAX_CONTEXT_OVERRIDE_TOKENS, ReasoningSettings,
 };
 
-/// Two immediate settings, two compaction budgets, three Qwen controls and Back.
-pub(super) const ROWS: usize = 8;
-pub(super) const LOOP_GUARD: usize = 5;
+/// Two immediate settings, four compaction budgets, three Qwen controls and Back.
+pub(super) const ROWS: usize = 10;
+const RECONSTRUCTION: usize = 4;
+const RECENT_TOOLS: usize = 5;
+pub(super) const LOOP_GUARD: usize = 7;
 
 #[derive(Clone, Copy)]
 pub(super) enum ReasoningLimit {
@@ -78,6 +80,8 @@ const BUDGET_ERROR: &str = "Enter a whole number from 1 to 16,777,216, or leave 
 pub(super) enum Budget {
     Reserve,
     KeepRecent,
+    Reconstruction,
+    RecentTools,
 }
 
 impl Budget {
@@ -85,6 +89,8 @@ impl Budget {
         match self {
             Self::Reserve => "Tokens kept free for the reply and compaction (empty restores auto)",
             Self::KeepRecent => "Recent tokens kept verbatim when compacting (empty restores auto)",
+            Self::Reconstruction => "Target tokens after compaction (empty uses 1/8 of the window)",
+            Self::RecentTools => "Total tokens for the last three tool calls (empty uses 5,000)",
         }
     }
 
@@ -92,6 +98,8 @@ impl Budget {
         match self {
             Self::Reserve => "Reserve tokens",
             Self::KeepRecent => "Recent tail tokens",
+            Self::Reconstruction => "Reconstruction target (tokens)",
+            Self::RecentTools => "Recent tool tokens",
         }
     }
 
@@ -99,6 +107,8 @@ impl Budget {
         match self {
             Self::Reserve => context.reserve_tokens,
             Self::KeepRecent => context.keep_recent_tokens,
+            Self::Reconstruction => context.reconstruction_tokens,
+            Self::RecentTools => context.recent_tool_tokens,
         }
     }
 
@@ -125,21 +135,25 @@ impl Budget {
         match self {
             Self::Reserve => context.reserve_tokens = tokens,
             Self::KeepRecent => context.keep_recent_tokens = tokens,
+            Self::Reconstruction => context.reconstruction_tokens = tokens,
+            Self::RecentTools => context.recent_tool_tokens = tokens,
         }
         Ok(())
     }
 
-    fn view(self, policy: &ContextPolicyView) -> ContextBudget {
+    fn view(self, policy: &ContextPolicyView) -> Option<ContextBudget> {
         match self {
-            Self::Reserve => policy.reserve,
-            Self::KeepRecent => policy.keep_recent,
+            Self::Reserve => Some(policy.reserve),
+            Self::KeepRecent => Some(policy.keep_recent),
+            Self::Reconstruction => policy.reconstruction,
+            Self::RecentTools => policy.recent_tools,
         }
     }
 
     /// The row: the configured value, or `auto`, and the tokens the daemon
     /// uses when they are known for that value.
     fn row(self, context: &ContextPreferences, policy: Option<&ContextPolicyView>) -> String {
-        let view = policy.map(|policy| self.view(policy));
+        let view = policy.and_then(|policy| self.view(policy));
         let value = match (self.get(context), view) {
             (None, Some(view)) if view.configured.is_none() => {
                 format!("auto ({})", grouped(view.tokens))
@@ -227,6 +241,8 @@ impl Modal {
                 flag(Setting::BlockImages),
                 Budget::Reserve.row(draft, policy),
                 Budget::KeepRecent.row(draft, policy),
+                Budget::Reconstruction.row(draft, policy),
+                Budget::RecentTools.row(draft, policy),
                 format!("Local Qwen thinking budget: {budget}"),
                 checkbox("llama.cpp loop guard", reasoning.loop_guard),
                 format!(
@@ -235,7 +251,15 @@ impl Modal {
                 ),
                 "Back to settings".into(),
             ],
-            note: self.preference_note(),
+            note: match self.selected {
+                RECONSTRUCTION => Some(
+                    "The summary, quoted requests and recent messages share this target. Required history can exceed it.".into(),
+                ),
+                RECENT_TOOLS => Some(
+                    "The last three calls share this limit. Larger results stay available in saved history.".into(),
+                ),
+                _ => self.preference_note(),
+            },
         }
     }
 
@@ -244,8 +268,10 @@ impl Modal {
         match self.selected {
             2 => self.edit(Field::Budget(Budget::Reserve)),
             3 => self.edit(Field::Budget(Budget::KeepRecent)),
-            4 => self.edit(Field::Reasoning(ReasoningLimit::Budget)),
-            6 => self.edit(Field::Reasoning(ReasoningLimit::Window)),
+            RECONSTRUCTION => self.edit(Field::Budget(Budget::Reconstruction)),
+            RECENT_TOOLS => self.edit(Field::Budget(Budget::RecentTools)),
+            6 => self.edit(Field::Reasoning(ReasoningLimit::Budget)),
+            8 => self.edit(Field::Reasoning(ReasoningLimit::Window)),
             _ => self.show(Mode::Main),
         }
     }

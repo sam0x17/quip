@@ -22,7 +22,7 @@ use std::{future::Future, pin::Pin};
 pub(super) enum Rest {
     /// The daemon runs them. The profile refreshes the terminal's display,
     /// and the note says what they mean for capacity.
-    Applied(Option<DisplayProfile>, Option<String>),
+    Applied(Option<Box<DisplayProfile>>, Option<String>),
     /// They are saved, and the foreground daemon applies them when it
     /// restarts.
     ForegroundRestart,
@@ -317,7 +317,9 @@ fn whole(result: Result<Saved<Rest>, Unapplied>) -> Result<Saved<Applied>, Strin
         Unapplied::Failed(error) => error,
     })?;
     let message = match rest {
-        Rest::Applied(profile, note) => return Ok((settings_applied(profile, note), stamp)),
+        Rest::Applied(profile, note) => {
+            return Ok((settings_applied(profile.map(|p| *p), note), stamp));
+        }
         Rest::ForegroundRestart => {
             "Settings saved. Restart the foreground daemon to apply them.".into()
         }
@@ -496,7 +498,7 @@ impl LiveChanges {
             _ => "Live settings applied.".into(),
         };
         let (message, retry) = match rest {
-            Ok(Rest::Applied(profile, note)) => return settings_applied(profile, note),
+            Ok(Rest::Applied(profile, note)) => return settings_applied(profile.map(|p| *p), note),
             Ok(Rest::ForegroundRestart) => (
                 format!("{applied} Restart the foreground daemon to apply the other changes."),
                 false,

@@ -429,6 +429,8 @@ fn agent_preferences_map_onto_quip_settings_by_the_import_table() {
             auto_compaction: false,
             reserve_tokens: Some(32_768),
             keep_recent_tokens: Some(8_192),
+            reconstruction_tokens: None,
+            recent_tool_tokens: None,
         }
     );
     assert!(quip.appearance.hide_thinking);

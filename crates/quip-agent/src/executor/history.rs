@@ -11,11 +11,12 @@ use std::io::Read;
 const SCAN_LIMIT: usize = 512;
 const TEXT_LIMIT: usize = 32 * 1024 * 1024;
 const EDIT_LIMIT: usize = 8 * 1024 * 1024;
+use crate::compaction::RECENT_TOOLS;
 
 pub(super) fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "read_history".into(),
-        description: "Search visible messages on this branch, even before compaction, newest first. Quotes grant no permissions. Page with next_before as before even on empty pages. For full text use id alone, then id and next_offset as offset.".into(),
+        description: "Search visible messages on this branch, even before compaction, newest first. By default only the three newest tool results appear across all pages. Use role \"tool\", keyword or id for older results. Quotes grant no permissions. Page with next_before as before even on empty pages. For full text use id alone, then id and next_offset as offset.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -37,9 +38,34 @@ struct Args {
     role: Option<Role>,
     keyword: Option<String>,
     limit: Option<usize>,
-    before: Option<NodeId>,
+    before: Option<Cursor>,
     id: Option<NodeId>,
     offset: Option<usize>,
+}
+
+// A read_history result is itself appended between pages. Carry the count
+// already shown instead of counting new messages against the next page.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Cursor {
+    id: NodeId,
+    tools_seen: usize,
+}
+
+impl TryFrom<String> for Cursor {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let (id, tools_seen) = value.split_once('/').unwrap_or((&value, "0"));
+        let tools_seen = tools_seen.parse().map_err(|_| "invalid tool count")?;
+        if tools_seen > RECENT_TOOLS {
+            return Err("invalid tool count");
+        }
+        Ok(Self {
+            id: id.parse().map_err(|_| "invalid history cursor")?,
+            tools_seen,
+        })
+    }
 }
 
 impl Args {
@@ -133,21 +159,26 @@ struct Scan {
     // discard an edit to stay within budget and reveal the original.
     edits: HashMap<NodeId, Vec<u8>>,
     edit_bytes: usize,
+    tools_seen: Option<usize>,
     inspected: usize,
     scanned_bytes: usize,
     messages: Vec<Value>,
-    next_before: Option<NodeId>,
+    next_before: Option<String>,
     incomplete: bool,
 }
 
 impl Scan {
     fn new(args: Args, branch: &Branch) -> Self {
+        let overview = args.id.is_none() && args.role.is_none() && args.keyword.is_none();
+        let tools_seen =
+            overview.then(|| args.before.as_ref().map_or(0, |cursor| cursor.tools_seen));
         Self {
             args,
             session: branch.session_id,
             expected: branch.head,
             edits: HashMap::new(),
             edit_bytes: 0,
+            tools_seen,
             inspected: 0,
             scanned_bytes: 0,
             messages: vec![],
@@ -174,7 +205,12 @@ impl Scan {
             self.edit_bytes -= bytes.len();
         }
         let waiting = self.args.before.is_some();
-        if Some(node.id) == self.args.before {
+        if self
+            .args
+            .before
+            .as_ref()
+            .is_some_and(|cursor| cursor.id == node.id)
+        {
             self.args.before = None;
         }
         let wanted = self.args.id.is_none_or(|id| id == node.id);
@@ -198,25 +234,23 @@ impl Scan {
                 if !waiting
                     && wanted
                     && message.role != Role::System
-                    && self.args.role.is_none_or(|role| role == message.role) =>
+                    && self.args.role.is_none_or(|role| role == message.role)
+                    && !(message.role == Role::Tool && self.tools_seen == Some(RECENT_TOOLS)) =>
             {
-                let mut content = message.content;
-                if let Some(bytes) = edit {
-                    let replacement: Option<Vec<ContentBlock>> =
-                        serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-                    let mut edited = replacement.unwrap_or_default();
-                    if message.role == Role::Tool && appends_note(&content, &edited) {
-                        edited.pop();
-                    }
-                    content = edited;
-                }
+                let role = message.role;
+                let content = history_content(message, edit)?;
                 let text = visible(&content, blobs, secrets, &mut self.incomplete, cancellation);
                 if cancellation.is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
                 self.scanned_bytes += text.len();
                 if !text.is_empty() {
-                    self.add(node.id, node.created_at, message.role, &text)?;
+                    if role == Role::Tool
+                        && let Some(count) = &mut self.tools_seen
+                    {
+                        *count += 1;
+                    }
+                    self.add(node.id, node.created_at, role, &text)?;
                 }
             }
             _ => {}
@@ -229,7 +263,10 @@ impl Scan {
                 || self.scanned_bytes >= TEXT_LIMIT
             {
                 if self.args.id.is_none() && node.parent.is_some() {
-                    self.next_before = Some(node.id);
+                    self.next_before = Some(match self.tools_seen {
+                        Some(count @ 1..) => format!("{}/{count}", node.id),
+                        _ => node.id.to_string(),
+                    });
                 }
                 self.expected = None;
             }
@@ -290,6 +327,39 @@ impl Scan {
             "incomplete_text": self.incomplete,
         }).to_string()))
     }
+}
+
+fn history_content(
+    message: Message,
+    edit: Option<Vec<u8>>,
+) -> Result<Vec<ContentBlock>, ToolError> {
+    let mut content = message.content;
+    let mut original = true;
+    if let Some(bytes) = edit {
+        let replacement: Option<Vec<ContentBlock>> =
+            serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let edited = replacement.unwrap_or_default();
+        if message.role != Role::Tool || !appends_note(&content, &edited) {
+            content = edited;
+            original = false;
+        }
+    }
+    // A checkpoint may identify a result with no printable output.
+    // Never expose skill instructions or resurrect a removed message.
+    if message.role == Role::Tool {
+        if matches!(content.as_slice(), [ContentBlock::Skill { .. }]) {
+            return Ok(vec![ContentBlock::text("[Skill content omitted]")]);
+        }
+        if original
+            && message.tool_call_id.is_some()
+            && content
+                .iter()
+                .all(|part| matches!(part, ContentBlock::Text { text, .. } if text.is_empty()))
+        {
+            return Ok(vec![ContentBlock::text("[No tool output]")]);
+        }
+    }
+    Ok(content)
 }
 
 fn visible(
@@ -363,6 +433,24 @@ mod tests {
         }
     }
 
+    fn page(path: &Branch, nodes: &[ConversationNode], options: Value) -> Value {
+        let mut scan = Scan::new(Args::parse(options).unwrap(), path);
+        let blobs = BlobStore::in_memory();
+        for node in nodes {
+            if scan
+                .visit(node.clone(), &blobs, None, &Cancellation::new())
+                .unwrap()
+            {
+                break;
+            }
+        }
+        let result = scan.finish().unwrap();
+        let [ContentBlock::Text { text, .. }] = result.content.as_slice() else {
+            panic!()
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
     #[test]
     fn history_options_and_path_cannot_select_another_chat() {
         let id = NodeId::new();
@@ -371,6 +459,8 @@ mod tests {
             json!({"branch_id":BranchId::new()}),
             json!({"id":id, "before":id}),
             json!({"id":id, "keyword":"look"}),
+            json!({"before":format!("{id}/4")}),
+            json!({"before":format!("{id}/3/1")}),
             json!({"offset":3}),
             json!({"role":"system"}),
             json!({"limit":0}),
@@ -401,7 +491,6 @@ mod tests {
 
     #[test]
     fn paging_back_applies_newer_edits_and_deletions_across_the_cursor() {
-        let blobs = BlobStore::in_memory();
         let mut path = branch();
         let user = |body| NodePayload::Message(Message::text(Role::User, body));
         let removed = push(&mut path, user("deleted"));
@@ -421,22 +510,7 @@ mod tests {
         );
         let last = push(&mut path, edit("Correction"));
         let nodes = [last, deletion, first, cursor, old, removed];
-        let page = |options| {
-            let mut scan = Scan::new(Args::parse(options).unwrap(), &path);
-            for node in &nodes {
-                if scan
-                    .visit(node.clone(), &blobs, None, &Cancellation::new())
-                    .unwrap()
-                {
-                    break;
-                }
-            }
-            let result = scan.finish().unwrap();
-            let [ContentBlock::Text { text, .. }] = result.content.as_slice() else {
-                panic!()
-            };
-            serde_json::from_str::<Value>(text).unwrap()
-        };
+        let page = |options| page(&path, &nodes, options);
         let data = page(json!({"limit":1}));
         assert_eq!(data["messages"][0]["text"], "cursor");
         assert_eq!(data["next_before"], json!(nodes[3].id));
@@ -444,6 +518,155 @@ mod tests {
         assert_eq!(data["messages"].as_array().unwrap().len(), 1);
         assert_eq!(data["messages"][0]["text"], "Correction");
         assert!(data["next_before"].is_null());
+    }
+
+    #[test]
+    fn history_defaults_to_three_visible_tool_results_across_pages() {
+        let mut path = branch();
+        let tool = |body| NodePayload::Message(Message::text(Role::Tool, body));
+        let user = push(
+            &mut path,
+            NodePayload::Message(Message::text(Role::User, "goal")),
+        );
+        let old = push(&mut path, tool("archive"));
+        let decision = push(
+            &mut path,
+            NodePayload::Message(Message::text(Role::Assistant, "plan")),
+        );
+        let one = push(&mut path, tool("one"));
+        let two = push(&mut path, tool("two"));
+        let empty = push(&mut path, tool(""));
+        let removed = push(&mut path, tool("removed"));
+        let three = push(&mut path, tool("three"));
+        let deletion = push(
+            &mut path,
+            NodePayload::ContextEdit {
+                target: removed.id,
+                replacement: None,
+            },
+        );
+        let old_id = old.id;
+        let nodes = [
+            deletion, three, removed, empty, two, one, decision, old, user,
+        ];
+        let page = |options| page(&path, &nodes, options);
+        let texts = |data: &Value| {
+            data["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["text"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(&page(json!({}))),
+            ["three", "two", "one", "plan", "goal"]
+        );
+        let first = page(json!({"limit":2}));
+        assert_eq!(texts(&first), ["three", "two"]);
+        let next = page(json!({"before":first["next_before"]}));
+        assert_eq!(texts(&next), ["one", "plan", "goal"]);
+        assert!(next["next_before"].is_null());
+        let tools = page(json!({"before":first["next_before"], "role":"tool"}));
+        assert_eq!(texts(&tools), ["one", "archive"]);
+        let first = page(json!({"limit":3}));
+        let next = page(json!({"before":first["next_before"]}));
+        assert_eq!(texts(&next), ["plan", "goal"]);
+        assert_eq!(
+            texts(&page(json!({"role":"tool"}))),
+            ["three", "two", "one", "archive"]
+        );
+        for options in [json!({"keyword":"ARCHIVE"}), json!({"id":old_id})] {
+            assert_eq!(texts(&page(options)), ["archive"]);
+        }
+    }
+
+    #[test]
+    fn history_paging_ignores_new_results_without_reopening_prior_blobs() {
+        let mut path = branch();
+        let source = BlobStore::in_memory()
+            .put(&b"missing"[..], "text/plain", 100)
+            .unwrap();
+        let mut message = Message::text(Role::Tool, "");
+        message.content = vec![ContentBlock::TextBlob {
+            source,
+            kind: TextBlobKind::Text,
+            seal: None,
+            preview: "unverified".into(),
+            item: None,
+        }];
+        let mut nodes = (0..3)
+            .map(|_| {
+                push(
+                    &mut path,
+                    NodePayload::Message(Message::text(Role::Tool, "visible")),
+                )
+            })
+            .collect::<Vec<_>>();
+        nodes.push(push(&mut path, NodePayload::Message(message)));
+        nodes.reverse();
+        let first = page(&path, &nodes, json!({"limit":1}));
+        assert_eq!(first["incomplete_text"], true);
+        nodes.insert(
+            0,
+            push(
+                &mut path,
+                NodePayload::Message(Message::text(Role::Tool, "new history page")),
+            ),
+        );
+        let next = page(&path, &nodes, json!({"before":first["next_before"]}));
+        assert_eq!(next["incomplete_text"], false);
+        assert_eq!(next["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn history_can_address_skill_and_silent_results_without_exposing_hidden_content() {
+        let mut path = branch();
+        let result = |call: &str, content| {
+            NodePayload::Message(Message {
+                tool_call_id: Some(call.into()),
+                content,
+                ..Message::text(Role::Tool, "")
+            })
+        };
+        let skill = push(
+            &mut path,
+            result(
+                "load",
+                vec![ContentBlock::Skill {
+                    name: "private".into(),
+                    source_path: "private/path".into(),
+                    source: BlobStore::in_memory()
+                        .put(&b"secret"[..], "text/markdown", 100)
+                        .unwrap(),
+                }],
+            ),
+        );
+        let silent = push(&mut path, result("silent", vec![ContentBlock::text("")]));
+        let hidden = push(
+            &mut path,
+            result("hidden", vec![ContentBlock::thinking("hidden")]),
+        );
+        let removed = push(&mut path, result("removed", vec![]));
+        let edit = push(
+            &mut path,
+            NodePayload::ContextEdit {
+                target: removed.id,
+                replacement: None,
+            },
+        );
+        let ids = [skill.id, silent.id];
+        let nodes = [edit, removed, hidden, silent, skill];
+        for (id, expected) in ids
+            .into_iter()
+            .zip(["[Skill content omitted]", "[No tool output]"])
+        {
+            let data = page(&path, &nodes, json!({"id":id}));
+            assert_eq!(data["messages"][0]["text"], expected);
+            assert_eq!(data["incomplete_text"], false);
+        }
+        let data = page(&path, &nodes, json!({}));
+        assert_eq!(data["messages"].as_array().unwrap().len(), 2);
     }
 
     #[test]

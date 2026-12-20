@@ -31,6 +31,7 @@ impl Steps {
         if previous.is_none_or(|prev| prev.lease != next.lease || prev.stream_id != next.stream_id)
         {
             self.thinking = None;
+            self.compacting = None;
         }
         if next.phase == TurnPhase::Generating && next.text.is_empty() && next.tools.is_empty() {
             if !next.thinking.is_empty() {
@@ -56,10 +57,14 @@ impl Steps {
         } else {
             self.tool = None;
         }
-        if next.phase == TurnPhase::Compacting {
-            self.compacting.get_or_insert(now);
-        } else {
-            self.compacting = None;
+        // Each summary chunk can queue for a model slot. Time spent
+        // waiting is part of the same compaction.
+        match next.phase {
+            TurnPhase::Compacting => {
+                self.compacting.get_or_insert(now);
+            }
+            TurnPhase::WaitingForModel => {}
+            _ => self.compacting = None,
         }
     }
 
@@ -186,6 +191,7 @@ mod tests {
             text_offset: 0,
             thinking_offset: 0,
             settings_keys: None,
+            summarized_bytes: None,
             prefill: None,
             wait: None,
         };
@@ -512,15 +518,57 @@ mod tests {
     }
 
     #[test]
+    fn compaction_elapsed_time_belongs_to_just_one_stream_and_lease() {
+        let (_, mut preview) = start();
+        let mut steps = Steps::default();
+        preview.phase = TurnPhase::Compacting;
+        steps.observe(None, &preview, Duration::ZERO);
+        let mut next = preview.clone();
+        next.stream_id = "next".into();
+        steps.observe(Some(&preview), &next, Duration::from_secs(10));
+        assert_eq!(
+            steps.compacting(Duration::from_secs(11)),
+            Some(Duration::from_secs(1))
+        );
+        preview = next.clone();
+        next.lease.epoch += 1;
+        next.phase = TurnPhase::WaitingForModel;
+        steps.observe(Some(&preview), &next, Duration::from_secs(12));
+        assert_eq!(steps.compacting(Duration::from_secs(13)), None);
+    }
+
+    #[test]
     fn compaction_clock_tracks_the_operation_and_its_own_card() {
         let (mut app, mut preview) = start();
         at(&mut app, 60);
         preview.phase = TurnPhase::Compacting;
         app.update(Update::Preview(preview.clone()));
+        at(&mut app, 65);
+        preview.revision += 1;
+        preview.phase = TurnPhase::WaitingForModel;
+        app.update(Update::Preview(preview.clone()));
+        preview.revision += 1;
+        preview.wait = Some(quip_types::TurnWait::Queued { ahead: 2 });
+        app.update(Update::Preview(preview.clone()));
         at(&mut app, 80);
         preview.revision += 1;
+        preview.wait = None;
+        preview.phase = TurnPhase::Compacting;
+        app.update(Update::Preview(preview.clone()));
+        let plain = "Auto-compacting (20s)... (escape to cancel)";
+        assert!(screen(&mut app).contains(plain));
+        preview.revision += 1;
+        preview.summarized_bytes = Some(192_000);
         app.update(Update::Preview(preview));
-        assert!(screen(&mut app).contains("Auto-compacting (20s)... (escape to cancel)"));
+        assert!(
+            screen(&mut app)
+                .contains("Auto-compacting (20s)... 192.0 kB summarized (escape to cancel)")
+        );
+        assert!(
+            app.inline_document(55, 40)
+                .iter()
+                .any(|row| row.to_string().contains(plain))
+        );
         append(&mut app, NodeId::new(), checkpoint(), Some(23_456));
         app.update(Update::Run(None));
         assert!(screen(&mut app).contains("[compaction] (23s)"));

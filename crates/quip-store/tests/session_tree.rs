@@ -564,7 +564,17 @@ fn tree_copy_uses_resolved_labels_and_preserves_checkpoints() {
             first_kept: Some(old_label),
             source_revision: old_revision,
             system_checkpoint: SystemPatch::default(),
-            controller_notes: None,
+            controller_notes: Some(CheckpointNotes {
+                recent_tools: Some(CheckpointTools {
+                    calls: vec![CheckpointTool {
+                        call_id: "call_old".into(),
+                        name: "read".into(),
+                        result: first,
+                    }],
+                    text: format!("read_history id {first}"),
+                }),
+                ..Default::default()
+            }),
         },
     );
     let CommandResult::Branch(sibling) = execute(
@@ -636,6 +646,23 @@ fn tree_copy_uses_resolved_labels_and_preserves_checkpoints() {
         NodePayload::Compaction { first_kept, source_revision, .. }
             if *first_kept == Some(nodes[2].id) && *source_revision == 2
     ));
+    let original = store
+        .get_session_node(source.id, checkpoint)
+        .unwrap()
+        .payload;
+    for copied in [
+        nodes[1].payload.clone(),
+        quip_store::without_system_prompt(original),
+    ] {
+        let NodePayload::Compaction {
+            controller_notes: Some(notes),
+            ..
+        } = copied
+        else {
+            panic!("missing checkpoint");
+        };
+        assert_eq!(notes, CheckpointNotes::default());
+    }
     assert_eq!(nodes[2].payload, message(Role::Assistant, "answer"));
     assert_eq!(nodes[3].payload, message(Role::User, "question"));
     assert_eq!(

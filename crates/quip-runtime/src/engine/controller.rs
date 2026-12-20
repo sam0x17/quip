@@ -2351,6 +2351,14 @@ impl EngineController {
                 return Err(error);
             }
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if added.is_empty()
+            && !routes.retiring_fixed()
+            && let Some(live) = &devices
+            && !routes.confirm_growth(managed.plan.clone(), live).await
+        {
+            return Ok(SwapEnd::Unchanged);
+        }
         // The last stop check can span a settings edit. Leave this
         // generation and its queue intact for the GPU transition.
         if routes.swap_stop_requested() || !routes.gpus.window_allowed(&managed.plan) {

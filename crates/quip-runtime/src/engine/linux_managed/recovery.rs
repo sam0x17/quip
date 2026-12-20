@@ -9,13 +9,21 @@ use std::{
 };
 use tokio::time::Instant;
 
+use super::parallel::Growth;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Retry {
+    MoreSlots,
+    MoreCache { target: Growth, ready: bool },
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Recovery {
     Parallel {
         failed: Arc<AtomicBool>,
         backoff: Duration,
         since: Instant,
-        constrained: bool,
+        retry: Option<Retry>,
     },
     Single {
         // A newly chosen worker has no deadline until publication.
@@ -36,9 +44,9 @@ impl Recovery {
             Some(Self::Parallel {
                 backoff,
                 since,
-                constrained,
+                retry,
                 ..
-            }) if *constrained
+            }) if retry.is_some()
                 || now.saturating_duration_since(*since) < Duration::from_secs(300) =>
             {
                 *backoff
@@ -58,7 +66,7 @@ impl Recovery {
                 failed: Arc::default(),
                 backoff,
                 since: now,
-                constrained: false,
+                retry: None,
             }
         }
     }
@@ -66,7 +74,7 @@ impl Recovery {
         match self {
             Self::Single { retry_at, .. } => *retry_at,
             Self::Parallel {
-                constrained: true,
+                retry: Some(Retry::MoreSlots | Retry::MoreCache { ready: true, .. }),
                 since,
                 backoff,
                 ..
@@ -76,14 +84,9 @@ impl Recovery {
     }
 
     /// Retry smaller pools too. No active answer is interrupted to grow one.
-    pub(super) fn constrained(mut self) -> Self {
-        if let Self::Parallel {
-            constrained,
-            backoff,
-            ..
-        } = &mut self
-        {
-            *constrained = true;
+    pub(super) fn constrained(mut self, reason: Retry) -> Self {
+        if let Self::Parallel { retry, backoff, .. } = &mut self {
+            *retry = Some(reason);
             *backoff = (*backoff * 2).clamp(Duration::from_secs(30), Duration::from_secs(300));
         }
         self
@@ -148,7 +151,7 @@ fn transient_memory_pressure_does_not_pin_a_smaller_pool() {
     let mut one = Recovery::choose(None, true, now);
     one.published(now);
     let next = one.retry_at().unwrap();
-    let mut reduced = Recovery::choose(Some(&one), false, next).constrained();
+    let mut reduced = Recovery::choose(Some(&one), false, next).constrained(Retry::MoreSlots);
     assert!(reduced.signal().is_some());
     reduced.published(next);
     let retry = reduced.retry_at().unwrap();

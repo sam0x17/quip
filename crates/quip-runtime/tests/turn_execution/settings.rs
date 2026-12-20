@@ -499,6 +499,16 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
             configured: None,
             clamp: None,
         },
+        reconstruction: Some(ContextBudget {
+            tokens: 8_192,
+            configured: None,
+            clamp: None,
+        }),
+        recent_tools: Some(ContextBudget {
+            tokens: 5_000,
+            configured: None,
+            clamp: None,
+        }),
         fixed_tokens,
         fixed_counted: false,
     };
@@ -524,12 +534,30 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
         &store,
         ContextPreferences {
             reserve_tokens: Some(65_536),
+            reconstruction_tokens: Some(12_288),
+            recent_tool_tokens: Some(10_000),
             ..ContextPreferences::default()
         },
     );
     let clamped = state(&mut client, session.id).await;
     let view = clamped.display.context_policy.unwrap();
     assert_eq!(view.trigger_tokens, 49_152);
+    assert_eq!(
+        view.reconstruction,
+        Some(ContextBudget {
+            tokens: 12_288,
+            configured: Some(12_288),
+            clamp: None,
+        })
+    );
+    assert_eq!(
+        view.recent_tools,
+        Some(ContextBudget {
+            tokens: 10_000,
+            configured: Some(10_000),
+            clamp: None,
+        })
+    );
     assert_eq!(
         view.reserve,
         ContextBudget {
@@ -552,7 +580,7 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
         RunState::Completed
     );
 
-    // A chat ceiling clamps the reserve again, to a quarter of the ceiling.
+    // Both budgets stop at a quarter of the smaller chat ceiling.
     let small = change(
         &mut client,
         &clamped,
@@ -575,6 +603,16 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
                 configured: None,
                 clamp: None,
             },
+            reconstruction: Some(ContextBudget {
+                tokens: 8_192,
+                configured: Some(12_288),
+                clamp: Some(ContextClamp::Backend),
+            }),
+            recent_tools: Some(ContextBudget {
+                tokens: 8_192,
+                configured: Some(10_000),
+                clamp: Some(ContextClamp::Backend),
+            }),
             fixed_tokens,
             fixed_counted: false,
         })
@@ -584,6 +622,17 @@ async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
         display_profile(&mut client).await.context_policy,
         Some(view)
     );
+    // Clearing both settings restores automatic sizing for this chat.
+    save_context(&store, ContextPreferences::default());
+    let small = state(&mut client, session.id).await;
+    let automatic = small.display.context_policy.unwrap();
+    let eighth = Some(ContextBudget {
+        tokens: 4_096,
+        configured: None,
+        clamp: None,
+    });
+    assert_eq!(automatic.reconstruction, eighth);
+    assert_eq!(automatic.recent_tools, eighth);
     drop(client);
     daemon.stop().await;
 }
@@ -1381,6 +1430,10 @@ async fn goals_continue_after_a_restart_by_default() {
 /// where the chat started. The model's summary knows nothing about it.
 #[tokio::test]
 async fn compact_restates_own_receipts_and_observed_git_separately() {
+    Box::pin(check_compaction_modes()).await;
+}
+
+async fn check_compaction_modes() {
     use super::chat_models::{compact, finish_turn_with};
     for mode in [
         "automatic",
@@ -1475,10 +1528,15 @@ async fn compact_restates_own_receipts_and_observed_git_separately() {
             );
             body
         } else {
-            compact(&mut client, &listener, &session, true)
+            Box::pin(compact(&mut client, &listener, &session, true))
                 .await
                 .unwrap();
-            finish_turn_with(&mut client, &listener, &session, "done").await
+            let response = if mode == "manual" {
+                long_answer()
+            } else {
+                "done".into()
+            };
+            finish_turn_with(&mut client, &listener, &session, &response).await
         };
         let messages = payload["messages"].to_string();
         assert!(messages.contains("Quip checkpoint observed"), "{mode}");
@@ -1487,13 +1545,71 @@ async fn compact_restates_own_receipts_and_observed_git_separately() {
         for marker in [
             "session-receipts",
             "successful writes 1",
+            "recent-tools",
+            "completed, result id",
             "git-checkout",
             "?? work.txt",
             "redacted:PRIVATE_TOKEN",
         ] {
             assert_eq!(messages.contains(marker), allowed, "{mode} {marker}");
         }
+        if mode == "manual" {
+            Box::pin(check_repeated_receipt(
+                &mut client,
+                &listener,
+                &session,
+                &messages,
+            ))
+            .await;
+        }
         drop(client);
         daemon.stop().await;
     }
+}
+
+async fn check_repeated_receipt(
+    client: &mut Client,
+    listener: &TcpListener,
+    session: &Session,
+    messages: &str,
+) {
+    use super::chat_models::compact;
+    // Neither generated summary mentions the write. Its original
+    // result must still be addressable after the second checkpoint.
+    let id = history(client, session.active_branch)
+        .await
+        .iter()
+        .find_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Tool => Some(node.id),
+            _ => None,
+        })
+        .unwrap();
+    let pointer = format!("completed, result id {id}");
+    let output = "Wrote 5 bytes to nested project/work.txt.";
+    assert!(messages.contains(&pointer));
+    assert!(!messages.contains(output));
+    Box::pin(compact(client, listener, session, true))
+        .await
+        .unwrap();
+    let next = turn(client, session, "verify").await;
+    let (mut stream, body) = request(listener).await;
+    let rebuilt = body["messages"].to_string();
+    assert_eq!(rebuilt.matches(&pointer).count(), 1);
+    assert!(!rebuilt.contains(output));
+    assert!(!rebuilt.contains("checkpoint-example-secret"));
+    reply(&mut stream, &tool("b", "read_history", json!({"id": id}))).await;
+    let (mut stream, body) = request(listener).await;
+    let result = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    let content = result["content"].to_string();
+    assert!(content.contains(&id.to_string()) && content.contains(output));
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(client, next.id).await.state,
+        RunState::Completed
+    );
 }

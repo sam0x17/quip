@@ -2371,6 +2371,8 @@ impl Draft {
             project_skills,
             additional_skill_dirs,
             context.keep_recent_tokens,
+            context.reconstruction_tokens,
+            context.recent_tool_tokens,
             context.reserve_tokens,
             thinking_default,
             reasoning.budget_percent,
@@ -4366,6 +4368,8 @@ mod tests {
         saved.auto_update = !saved.auto_update;
         saved.agents.permissions = quip_types::AgentPermissions::RESEARCH;
         saved.system_prompt = "Updated from another terminal".into();
+        saved.context.reconstruction_tokens = Some(10_000);
+        saved.context.recent_tool_tokens = Some(2_000);
         let host = Arc::new(Partial {
             saved,
             requests: Mutex::new(Vec::new()),
@@ -4373,6 +4377,7 @@ mod tests {
         modal.session = host.clone();
         modal.draft.auto_update = host.saved.auto_update;
         modal.draft.model_alias = Some("qwen4-standard".into());
+        modal.draft.context.recent_tool_tokens = Some(3_000);
         for finished in [false, false, true] {
             select_row(&mut modal, MainRow::Save);
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -4398,6 +4403,8 @@ mod tests {
             quip_types::AgentPermissions::RESEARCH
         );
         assert_eq!(requests[1].system_prompt, host.saved.system_prompt);
+        assert_eq!(requests[1].context.reconstruction_tokens, Some(10_000));
+        assert_eq!(requests[1].context.recent_tool_tokens, Some(3_000));
         assert_eq!(requests[1].auto_update, host.saved.auto_update);
         assert_eq!(requests[1].model_alias.as_deref(), Some("qwen4-standard"));
         assert!(modal.draft == requests[1] && requests[1] == requests[2]);
@@ -4750,6 +4757,16 @@ mod tests {
                     configured: None,
                     clamp: None,
                 },
+                reconstruction: Some(ContextBudget {
+                    tokens: 4_096,
+                    configured: None,
+                    clamp: None,
+                }),
+                recent_tools: Some(ContextBudget {
+                    tokens: 4_096,
+                    configured: None,
+                    clamp: None,
+                }),
                 fixed_tokens: Some(9_000),
                 fixed_counted: true,
             }),
@@ -4832,20 +4849,20 @@ mod tests {
             modal.paste(value);
             modal.key(key(KeyCode::Enter));
         };
-        select(&mut modal, 4);
+        select(&mut modal, 6);
         edit(&mut modal, "100");
         assert!(modal.error.as_deref().unwrap().contains("budget_percent"));
         assert_eq!(modal.draft.reasoning.budget_percent, 75);
         edit(&mut modal, "0");
         assert!(matches!(modal.mode, Mode::Context));
         assert_eq!(
-            modal.context_page().options[4],
+            modal.context_page().options[6],
             "Local Qwen thinking budget: unlimited"
         );
         modal.key(key(KeyCode::Down));
         modal.key(key(KeyCode::Char(' ')));
         assert!(!modal.draft.reasoning.loop_guard);
-        select(&mut modal, 6);
+        select(&mut modal, 8);
         edit(&mut modal, "4095");
         assert!(
             modal
@@ -4856,7 +4873,7 @@ mod tests {
         );
         edit(&mut modal, "4096");
         assert_eq!(modal.draft.reasoning.loop_window_bytes, 4096);
-        select(&mut modal, 6);
+        select(&mut modal, 8);
         edit(&mut modal, "");
         assert_eq!(modal.draft.reasoning.loop_window_bytes, 8192);
         assert!(modal.original.reasoning.is_default());
@@ -4880,6 +4897,8 @@ mod tests {
                 "[ ]  Block images",
                 "Reserve tokens: 65,536 (clamped to 8,192 for this backend)",
                 "Recent tail tokens: auto (2,048)",
+                "Reconstruction target (tokens): auto (4,096)",
+                "Recent tool tokens: auto (4,096)",
                 "Local Qwen thinking budget: 75% of output",
                 "[✔]  llama.cpp loop guard",
                 "llama.cpp loop window: 8,192 bytes",
@@ -4966,6 +4985,43 @@ mod tests {
     }
 
     #[test]
+    fn reconstruction_and_recent_tool_budgets_edit_and_reset_independently() {
+        let mut modal = with_profile(small_window());
+        select_row(&mut modal, MainRow::Context);
+        for (row, hint, input) in [
+            (4, "1/8 of the window", "10000"),
+            (5, "last three tool calls", "2500"),
+        ] {
+            select(&mut modal, row);
+            assert!(screen(&mut modal, 100, 40)[1].contains(hint));
+            modal.paste("0");
+            modal.key(key(KeyCode::Enter));
+            assert!(modal.error.as_deref().unwrap().contains("16,777,216"));
+            modal.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            modal.paste(input);
+            modal.key(key(KeyCode::Enter));
+            assert!(matches!(modal.mode, Mode::Context));
+            assert_eq!(modal.selected, row);
+        }
+        assert_eq!(modal.draft.context.reconstruction_tokens, Some(10_000));
+        assert_eq!(modal.draft.context.recent_tool_tokens, Some(2_500));
+        assert_eq!(
+            modal.context_page().options[4..6],
+            [
+                "Reconstruction target (tokens): 10,000",
+                "Recent tool tokens: 2,500"
+            ]
+        );
+        for row in [4, 5] {
+            select(&mut modal, row);
+            modal.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            modal.key(key(KeyCode::Enter));
+            assert!(modal.context_page().options[row].contains("auto"));
+        }
+        assert_eq!(modal.draft.context, modal.original.context);
+    }
+
+    #[test]
     fn the_context_page_names_each_clamp_and_a_daemon_without_one() {
         let mut profile = small_window();
         let policy = profile.context_policy.as_mut().unwrap();
@@ -4995,6 +5051,18 @@ mod tests {
         assert_eq!(
             with_profile(profile.clone()).context_page().options[2],
             "Reserve tokens: 65,536 (clamped to 4,096)"
+        );
+
+        // Older daemons report the reserve and tail only.
+        let policy = profile.context_policy.as_mut().unwrap();
+        policy.reconstruction = None;
+        policy.recent_tools = None;
+        assert_eq!(
+            with_profile(profile.clone()).context_page().options[4..6],
+            [
+                "Reconstruction target (tokens): auto",
+                "Recent tool tokens: auto"
+            ]
         );
 
         // A daemon from before the context policy reports only its limit.

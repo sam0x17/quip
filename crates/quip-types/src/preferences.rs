@@ -103,6 +103,12 @@ pub struct ContextPreferences {
     pub reserve_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_recent_tokens: Option<u64>,
+    /// Target for reconstructed history after compaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconstruction_tokens: Option<u64>,
+    /// Share of the reconstruction target for recent tool calls and results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_tool_tokens: Option<u64>,
 }
 
 impl Default for ContextPreferences {
@@ -111,6 +117,8 @@ impl Default for ContextPreferences {
             auto_compaction: true,
             reserve_tokens: None,
             keep_recent_tokens: None,
+            reconstruction_tokens: None,
+            recent_tool_tokens: None,
         }
     }
 }
@@ -124,7 +132,11 @@ impl ContextPreferences {
         let in_range = |tokens: Option<u64>| {
             tokens.is_none_or(|tokens| (1..=MAX_CONTEXT_OVERRIDE_TOKENS).contains(&tokens))
         };
-        if !in_range(self.reserve_tokens) || !in_range(self.keep_recent_tokens) {
+        if !in_range(self.reserve_tokens)
+            || !in_range(self.keep_recent_tokens)
+            || !in_range(self.reconstruction_tokens)
+            || !in_range(self.recent_tool_tokens)
+        {
             return Err("context token overrides must be between 1 and 16,777,216");
         }
         Ok(())
