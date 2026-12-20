@@ -61,9 +61,16 @@ async fn first_occupancy_and_concurrent_observations_without_a_candidate() {
     }
 }
 
-async fn paused(directory: &Path, survey: impl Future, count: usize) -> Vec<PathBuf> {
+async fn paused<T>(
+    directory: &Path,
+    survey: impl Future<Output = crate::Result<T>>,
+    count: usize,
+) -> Vec<PathBuf> {
     tokio::select! {
-        _ = survey => panic!("survey ended early"),
+        result = survey => match result {
+            Ok(_) => panic!("survey completed before all pauses (expected {count})"),
+            Err(error) => panic!("survey failed before all pauses (expected {count}): {error}"),
+        },
         _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("no live survey"),
         ready = async {
             loop {
@@ -76,6 +83,15 @@ async fn paused(directory: &Path, survey: impl Future, count: usize) -> Vec<Path
             }
         } => ready,
     }
+}
+
+#[tokio::test]
+#[should_panic(expected = "survey failed before all pauses (expected 2): injected launch error")]
+async fn early_survey_failure_preserves_the_cause() {
+    let root = tempfile::tempdir().unwrap();
+    let error = crate::RuntimeError::State("injected launch error".into());
+    let failed = std::future::ready(Err::<(), _>(error));
+    let _ = paused(root.path(), failed, 2).await;
 }
 
 fn requests(directory: &Path, file: &str) -> usize {
@@ -229,6 +245,7 @@ async fn a_stalled_count_or_stream_can_be_cancelled_without_releasing_the_reply(
         } else {
             RouterKind::SurveyFixture { pause_at: Some(2) }
         };
+        eprintln!("Survey fixture case (counting={counting}, abandon={abandon})");
         let mut pending = Box::pin(study.survey(kind, stop.clone()));
         let stalls = paused(&directory, &mut pending, if counting { 1 } else { 2 }).await;
         let sent = requests(&directory, "sends");

@@ -47,8 +47,7 @@ fn a_measurement_without_a_daemon_explains_how_to_start_it() {
     assert_eq!(root.path().read_dir().unwrap().count(), 0);
 }
 
-/// Managed llama.cpp runs one instance with one slot, so `--instances-only`
-/// reports the bound and measures nothing, without a daemon.
+/// Report model copies separately from chat concurrency without starting a daemon.
 #[test]
 fn instances_only_reports_the_linux_bound_and_exits_0() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -62,12 +61,20 @@ fn instances_only_reports_the_linux_bound_and_exits_0() {
     let output = quip(root.path(), &["probe", "--instances-only"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.starts_with("Instances: 1. "), "{text}");
+    assert!(
+        text.starts_with(
+            "Instances: 1. On qualified GPUs with full offload, chats can share this model copy."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("GPU Allocation"), "{text}");
+    assert!(!text.contains("one inference slot"), "{text}");
     let output = quip(root.path(), &["probe", "--instances-only", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["instances"], 1);
     assert_eq!(report["recommended_instances"], 1);
+    assert_eq!(report["detail"], text.trim());
     assert!(!root.path().join("state").exists());
 }
 

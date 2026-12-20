@@ -267,6 +267,22 @@ pub struct GpuPacking {
     pub small_only: u8,
 }
 
+impl GpuPacking {
+    /// The same estimate in the GPU editor and in an offline capacity plan.
+    pub fn estimate_note(self) -> String {
+        let mix = match (self.large, self.small) {
+            (0, n) => format!("{n} × 128K"),
+            (n, 0) => format!("{n} × 256K"),
+            (a, b) => format!("{a} × 256K + {b} × 128K"),
+        };
+        if self.large > 0 && self.small_only > 1 {
+            format!("Estimated fit: {mix} or {} × 128K.", self.small_only)
+        } else {
+            format!("Estimated fit: {mix}.")
+        }
+    }
+}
+
 /// Mandatory tensors in a full-offload split. Each GPU receives a
 /// contiguous run with at least one allocated block. Prediction blocks
 /// come after the allocated prefix and contribute nothing.

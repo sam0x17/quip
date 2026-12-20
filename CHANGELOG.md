@@ -1160,6 +1160,11 @@ journal format or the library APIs.
 
 ### Fixed
 
+- When no tools are available, the built-in prompt asks for a direct
+  answer and tells the model to avoid simulating tool calls.
+- On supported Linux GPUs, `quip probe --plan` shows how many 256K and
+  128K chats can share one model copy under the current VRAM limits.
+  The estimate uses the same calculation as GPU Allocation in `/model`.
 - When an answer or a child report arrives before the current turn
   ends, the agent can read it and set another wait in the same turn.
   Previously, Quip could reject the new wait even after the first

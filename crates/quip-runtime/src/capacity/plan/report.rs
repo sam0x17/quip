@@ -10,8 +10,8 @@ use super::{
 };
 use crate::{
     capacity::{
-        CapacityProbeReport, CapacityTarget, HostFact, ProbeAlternative, QuantizationCandidate,
-        ReceiptLookup, VramFit, fingerprint, grouped,
+        CapacityProbeReport, CapacityTarget, ContextCapacity, HostFact, ProbeAlternative,
+        QuantizationCandidate, ReceiptLookup, VramFit, fingerprint, grouped,
         host::{
             DetectedGpus, Eligibility, EligibilityOptions, Exclusion, GpuChoice, GpuFacts,
             GpuInventory, HostFacts, SelectedGpu, gpu::GpuComputeApp,
@@ -609,12 +609,19 @@ impl ProbePlan {
                     .map_or(String::new(), |limit| format!(", limited by {limit}"))
             ));
         }
-        line(format!(
-            "  Instances: {} with {} inference slot{} each",
-            prediction.instances,
-            prediction.parallel,
-            if prediction.parallel == 1 { "" } else { "s" }
-        ));
+        if self.backend.as_deref() == Some("llama.cpp")
+            && prediction.instances == 1
+            && prediction.parallel == 1
+        {
+            line("  Probe setup: 1 model copy, 1 request at a time".into());
+        } else {
+            line(format!(
+                "  Instances: {} with {} inference slot{} each",
+                prediction.instances,
+                prediction.parallel,
+                if prediction.parallel == 1 { "" } else { "s" }
+            ));
+        }
         if let Some(tokens) = prediction.output_tokens {
             line(format!("  Output: {} tokens", grouped(u64::from(tokens))));
         }
@@ -832,7 +839,7 @@ fn receipt_section(
     report: Option<&CapacityProbeReport>,
     facts: &[HostFact],
     earlier: Option<Earlier>,
-) -> (PlanReceipt, CeilingSource) {
+) -> (PlanReceipt, CeilingSource, ContextCapacity) {
     // What an earlier measurement gives in place of a missing or stale
     // receipt, and the sentence that says so.
     let substitute = earlier.as_ref().and_then(|earlier| {
@@ -963,7 +970,7 @@ fn receipt_section(
     };
     section.effective_context_tokens = Some(capacity.limit);
     section.effective_cause = Some(capacity.cause());
-    (section, source)
+    (section, source, capacity)
 }
 
 fn empty_prediction() -> PlanPrediction {
@@ -1006,7 +1013,7 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
-    let (receipt, set_by) = receipt_section(
+    let (receipt, set_by, _) = receipt_section(
         &target,
         target.lookup(context.state_dir),
         report.as_ref(),
@@ -1156,7 +1163,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let pinned_gpus = (context.facts.os == "linux")
         .then(|| PlanGpus::of(&context.settings.capacity.gpus, detected.as_ref()));
     let for_profile = |profile: &ManagedLlamaSettings| {
-        CapacityTarget::llama(
+        CapacityTarget::llama_preview(
             profile,
             tier,
             context.facts,
@@ -1164,7 +1171,8 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             &gpus,
         )
     };
-    let target = for_profile(managed)?;
+    let preview = for_profile(managed)?;
+    let target = &preview.target;
     let report = read_report(context.state_dir, &target.profile.backend, entry.id)
         .ok()
         .flatten();
@@ -1172,9 +1180,9 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let lookup = target.lookup(context.state_dir);
     // A launch restores, carries over or floors from earlier measurements,
     // so the plan's effective ceiling does too, without writing.
-    let earlier = validations::resolve(context.state_dir, &target, &host_facts, lookup.clone());
-    let (receipt, set_by) =
-        receipt_section(&target, lookup, report.as_ref(), &host_facts, Some(earlier));
+    let earlier = validations::resolve(context.state_dir, target, &host_facts, lookup.clone());
+    let (receipt, set_by, capacity) =
+        receipt_section(target, lookup, report.as_ref(), &host_facts, Some(earlier));
     let used: Vec<&SelectedGpu> = eligibility
         .gpus
         .as_ref()
@@ -1464,6 +1472,24 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         );
     }
 
+    // Estimate ordinary chats at the effective launch window. The probe
+    // tests a single request, often at a much larger context.
+    if eligibility.is_eligible()
+        && eligibility
+            .gpus
+            .as_ref()
+            .and_then(|set| set.shared_driver())
+            .is_some()
+        && prediction.error.is_none()
+        && prediction.quantization.as_deref() == Some(tier.id)
+        && let Some(fit) = preview.packing(&capacity)
+    {
+        notes.push(format!(
+            "{} Other GPU use or limited system RAM can reduce the number of concurrent chats.",
+            fit.estimate_note()
+        ));
+    }
+
     let mut eligibility_view = eligibility_section(&eligibility, free_mib);
     if let Some(selection) = eligibility
         .gpus
@@ -1507,7 +1533,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             } else {
                 let mut automatic = managed.clone();
                 automatic.context_tokens = None;
-                for_profile(&automatic)?.fallback
+                for_profile(&automatic)?.target.fallback
             },
             applies: target.automatic && set_by == CeilingSource::Unmeasured,
             set_by,
@@ -1581,7 +1607,7 @@ fn listed_gpus(
 
 fn external_plan(context: &PlanContext<'_>, external: &ExternalQwenSettings) -> Option<ProbePlan> {
     let target = CapacityTarget::external(external, context.facts);
-    let (receipt, set_by) = receipt_section(
+    let (receipt, set_by, _) = receipt_section(
         &target,
         target.lookup(context.state_dir),
         None,

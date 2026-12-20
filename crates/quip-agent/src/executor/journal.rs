@@ -235,7 +235,13 @@ async fn load_projected(
         after,
     };
     match journal.read_context_pages(request).await? {
-        ContextRead::Complete(pages) => project_pages(pages, previous),
+        ContextRead::Complete(pages) => {
+            let mut loaded = project_pages(pages, previous)?;
+            // Do this after both a fresh projection and each incremental
+            // update. Replay and import comparisons need the literal text.
+            loaded.projection.system.use_request_defaults();
+            Ok(loaded)
+        }
         ContextRead::TextLimit => Err(ExecutorError::Invariant(
             "active context exceeds the projection memory bound".into(),
         )),

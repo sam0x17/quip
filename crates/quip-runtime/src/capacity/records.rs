@@ -426,8 +426,8 @@ pub struct ProbeDecision {
     pub ple_ssd_offload: bool,
     /// For example `guard admission at probe-time memory`.
     pub limited_by: String,
-    /// Why the instance count and slots are what they are, such as Linux's
-    /// bound of one instance with one slot.
+    /// Why the probe chose its instance and slot counts. Ordinary chats
+    /// can use a different layout.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
 }

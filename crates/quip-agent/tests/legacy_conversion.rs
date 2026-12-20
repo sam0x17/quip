@@ -421,3 +421,30 @@ fn normalize_native(message: &Message, blobs: &BlobStore) -> Value {
     }).collect();
     json!({"role":role,"content":blocks,"toolCallId":message.tool_call_id,"model":message.model,"usage":message.usage})
 }
+
+#[test]
+fn imported_system_text_equal_to_the_native_default_stays_literal() {
+    let (_temp, blobs) = fixture_store();
+    let text = quip_agent::context::DEFAULT_SYSTEM_PROMPT;
+    let system = json!({"role":"system", "timestamp":0, "content":text});
+    let first = json!({"type":"message", "id":"first", "parentId":null,
+                       "timestamp":TIME, "message":system});
+    let checkpoint = json!({"type":"compaction", "id":"checkpoint",
+                            "parentId":"kept", "timestamp":TIME,
+                            "firstKeptEntryId":"kept", "tokensBefore":400,
+                            "summary":"Old work", "systemMessage":system});
+    let kept = user("kept", Some("first"));
+    let input = format!("{HEADER}\n{first}\n{kept}\n{checkpoint}\n");
+    let prepared = prepare("source", &input, &blobs);
+    assert_original_source(&prepared, &input, &blobs);
+    for entry in &prepared.entries {
+        let native = project_native(&native_path(&prepared, Some(entry.id))).unwrap();
+        assert_eq!(
+            native.system.prompt_text().as_deref(),
+            Some(text),
+            "{}",
+            entry.source_id
+        );
+    }
+    assert!(!prepared.read_only(), "{:?}", prepared.issue_counts);
+}

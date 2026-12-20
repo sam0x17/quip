@@ -1633,11 +1633,16 @@ The prediction does not change any limit.
   measured cost per token the plan's context is therefore an upper bound: the
   text says `at most`, and the JSON sets `prediction.upper_bound`.
 - On Linux, the plan predicts the worker's GPU memory with every layer on the
-  GPU and picks the best quantization tier that has download pins and fits
-  ([capacity planning](linux-feasibility.md#capacity-planning)). Memory held
+  GPU. It uses the installed tier or the tier setup would install, and lists
+  [other tiers](linux-feasibility.md#capacity-planning) for comparison. Memory held
   by Quip's own loaded worker counts as free, because a probe stops it first;
-  other compute processes' memory does not. It always plans one instance with
-  one inference slot and says why.
+  other compute processes' memory does not. The ordinary probe tests one
+  request on one model copy. On qualified GPUs with full offload, multiple
+  chats can share that copy. For supported configurations the plan shows
+  the same estimate as GPU Allocation in `/model`. It uses the configured
+  VRAM limits and the effective chat window. The estimate fills 256K
+  windows first, then uses remaining space for 128K windows. Current GPU
+  use and available system memory can reduce concurrency.
 - The fallback follows the selected hardware and model. A pin or applicable
   measurement takes precedence. The plan reports which ceiling applies.
   External endpoints retain their configured value.
@@ -1862,8 +1867,8 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   and 2,248 MiB free`; the report adds `devices`, `tensor_split`, `pipeline`
   and, for each load, `device_memory`, `host_compute` and
   `pipeline_fell_back`. One GPU's report leaves them out, and its method and
-  texts are unchanged. The instance reasons start `One copy is split by layers
-  across 2 GPUs; a copy per GPU is not supported yet.`, and
+  texts are unchanged. The instance reasons start with
+  `One model copy is split by layers across 2 GPUs.`, and
   `probe_duration_on` says `about 5 minutes, 80 seconds more if the weights
   are read from disk, at most 40 minutes`. The [managed split
   probes](linux-feasibility.md#managed-split-probes) took 277.706 and
@@ -1900,10 +1905,9 @@ action (below), as `quip probe` and `quip setup --reprobe` do.
   quip <version> (<commit>); run <id>`, with `omlx offload` for a pinned
   offload, or `calibrated <C> after failed validations`,
   cut to 1,024 bytes without control characters. Output tokens are 32,768
-  on a Mac and `min(32,768, C / 8)` on Linux. The report records the instance count, one slot, the reasons for
-  both, which on Linux name the one-router and one-slot bounds, every
-  alternative count, the memory model or the measured VRAM points, and each
-  step. A pinned context or instance count that differs from the
+  on a Mac and `min(32,768, C / 8)` on Linux. The report records the probe’s
+  instance count and slot count, the reasons for both, each alternative,
+  the memory model or measured VRAM points, and each step. A pinned context or instance count that differs from the
   measurement is returned as a proposal; the probe never changes settings.
 - Crash recovery decisions. From `probe-run.json` and `applied.json`, an
   unfinished run is marked `Interrupted`, and its recorded probe engine is

@@ -4,6 +4,25 @@ The [approved plan](implementation-plan.md) remains the release contract. This r
 
 ## Current build
 
+When the effective tool list is empty, Quip’s built-in prompt asks for a
+direct answer and warns against inventing tool results. The prompt follows
+the tools available on each request, including changes in a resumed chat.
+Explicit system prompt overrides and appended instructions stay intact.
+Import checks and historical replay preserve the original prompt even
+when the text matches Quip’s built-in prompt.
+
+On Linux, `quip probe --instances-only` and `/probe instances` count model
+copies. The ordinary probe measures one request at a time. On qualified
+GPUs with full offload, `quip probe --plan` also estimates how many normal
+chats fit at 256K and 128K. It honors the per-card limits and the effective
+chat window. Free memory at launch can reduce the number of active chats.
+
+In an isolated two-card run a shared worker reserved two 256K windows and one 128K
+window. A fourth request queued and could be cancelled without disturbing
+the other three. The prompts were short. All three replies included extra
+text and failed the exact-output check. Full-window performance and
+the effect of the prompt change on those replies remain unverified.
+
 Esc dismisses the foreground menu before it can interrupt work. In
 nested menus, press Esc once per level. This also applies to suggestions
 in the composer during compaction or a branch summary. Terminals that

@@ -43,9 +43,7 @@ impl ManagedLlamaPlan {
     ) -> Option<Candidate> {
         let reading = gpus.reading.as_deref()?;
         let cards = reading.selection.launched();
-        if cards.is_empty() || cards.iter().any(|g| g.unqualified) {
-            return None;
-        }
+        let driver = reading.selection.shared_driver()?;
         let limits = (config.context_tokens, config.output_tokens);
         #[cfg(test)]
         if let Some(expected) = self.reviewed_pair.as_deref() {
@@ -72,13 +70,6 @@ impl ManagedLlamaPlan {
             &gpus.facts().known()?.split_devices()?,
         )
         .ok()?;
-        let driver = cards.first()?.device.driver.as_deref()?;
-        if cards
-            .iter()
-            .any(|g| g.device.driver.as_deref() != Some(driver))
-        {
-            return None;
-        }
         let ids = cards
             .iter()
             .map(|g| g.device.uuid.clone())

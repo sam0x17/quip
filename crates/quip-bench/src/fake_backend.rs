@@ -745,10 +745,18 @@ mod tests {
                 context_tokens: Some(MODEL_CONTEXT_TOKENS),
             }
         );
+        // Keep the same 5 ms cadence over half a second. On a busy runner
+        // the first wake alone can be over 100 ms late. A short stream
+        // then looks like a backend that buffered every token to the end.
+        const TOKENS: usize = 101;
+        let expected = (0..=100)
+            .map(|index| Duration::from_millis(80 + 5 * index))
+            .collect::<Vec<_>>();
+        assert_eq!(config.delta_offsets(TOKENS), expected);
+        let last_due = *expected.last().unwrap();
         let backend = FakeBackend::start(config).await;
-        // Twenty tokens of four bytes.
-        let text = "abcd".repeat(20);
-        backend.push(Response::text(&text).with_usage(9, 20));
+        let text = "abcd".repeat(TOKENS);
+        backend.push(Response::text(&text).with_usage(9, TOKENS.try_into().unwrap()));
         let started = Instant::now();
         let (answer, arrivals) = complete(&client(&backend), "pace me").await;
         assert_eq!(answer.text, text);
@@ -760,27 +768,22 @@ mod tests {
         assert!(record.request_started <= record.received);
         let headers = record.headers_sent.unwrap();
         assert!(record.received <= headers);
-        assert_eq!(record.deltas.len(), 20);
+        assert_eq!(record.deltas.len(), TOKENS);
         let first = record.first_delta().unwrap();
         assert!(first >= headers + Duration::from_millis(80), "{record:?}");
         // Each delta is due one 5 ms interval after the one before, so none
         // is written early. A busy machine can only make them late.
-        for (index, written) in record.deltas.iter().enumerate() {
-            let due = Duration::from_millis(80 + 5 * u64::try_from(index).unwrap());
+        for (index, (written, due)) in record.deltas.iter().zip(expected).enumerate() {
             assert!(*written >= headers + due, "delta {index}: {record:?}");
         }
         assert!(record.deltas.windows(2).all(|pair| pair[0] <= pair[1]));
-        // Nor were they held back and written together: the first went out
-        // before the last was due. Only a stall of 95 ms, the whole spread
-        // of the schedule, at the first write could fail this.
-        assert!(
-            record.deltas[0] < headers + Duration::from_millis(175),
-            "{record:?}"
-        );
+        // A writer that holds all deltas until the last deadline must fail
+        // even if it yields to the client after every write.
+        assert!(first < headers + last_due, "{record:?}");
         let last = record.last_byte.unwrap();
-        assert!(last >= record.deltas[19]);
+        assert!(last >= record.deltas[TOKENS - 1]);
         assert!(record.time_to_first_delta().unwrap() >= Duration::from_millis(80));
-        assert!(record.backend_time().unwrap() >= Duration::from_millis(175));
+        assert!(record.backend_time().unwrap() >= last_due);
         assert_eq!(record.backend_time(), Some(last - record.received));
         // The client saw the tokens as the backend wrote them, not all at
         // once at the end: each after it was written, and the first before
@@ -789,11 +792,14 @@ mod tests {
         // its arrival, which a loaded machine does for 10 ms or more; the
         // order holds however long such a pause, because the client and the
         // backend share one thread that runs the client between writes.
-        assert_eq!(arrivals.len(), 20);
+        assert_eq!(arrivals.len(), TOKENS);
         for (index, (arrived, written)) in arrivals.iter().zip(&record.deltas).enumerate() {
             assert!(arrived >= written, "delta {index}: {arrivals:?} {record:?}");
         }
-        assert!(arrivals[0] < record.deltas[19], "{arrivals:?} {record:?}");
+        assert!(
+            arrivals[0] < record.deltas[TOKENS - 1],
+            "{arrivals:?} {record:?}"
+        );
         backend.finish().await.unwrap();
     }
 

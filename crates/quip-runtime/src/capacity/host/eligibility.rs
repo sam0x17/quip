@@ -368,6 +368,17 @@ impl GpuSelection {
         &self.used
     }
 
+    /// Driver shared by all selected, qualified cards. The parallel
+    /// launcher requires this match before checking live memory.
+    pub fn shared_driver(&self) -> Option<&str> {
+        let cards = self.launched();
+        let driver = cards.first()?.device.driver.as_deref()?;
+        cards
+            .iter()
+            .all(|gpu| !gpu.unqualified && gpu.device.driver.as_deref() == Some(driver))
+            .then_some(driver)
+    }
+
     // The selector deliberately omits a positive budget only after
     // proving that the peer cannot hold even its mandatory tensors.
     pub(crate) fn skipped_budget(&self, choice: &GpuChoice) -> bool {

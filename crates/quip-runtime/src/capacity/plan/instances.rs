@@ -240,7 +240,7 @@ pub fn plan_mac_instances(inputs: &MacInstanceInputs) -> InstancePlan {
     }
 }
 
-/// Linux runs one instance with one inference slot on every host. `model`
+/// The ordinary Linux probe tests one request on one model copy. `model`
 /// and `free_bytes` name the second copy's shortfall when they are known;
 /// `context_tokens` is the one instance's predicted ceiling, and `gpus` the
 /// GPUs its one copy is split across by layers.
@@ -284,18 +284,14 @@ pub fn plan_linux_instances_for(
         _ => "A second resident copy would need the GPU memory of a whole second model.".into(),
     };
     let shape = if gpus > 1 {
-        format!(
-            "One copy is split by layers across {gpus} GPUs; a copy per GPU is not supported yet."
-        )
+        format!("One model copy is split by layers across {gpus} GPUs.")
     } else {
-        "One llama.cpp router drives one GPU; instances on several GPUs are not supported yet."
-            .to_owned()
+        "One model copy uses one GPU.".to_owned()
     };
     let parallel = u32::from(worker.sequences());
     let slots = if parallel == 1 {
-        "Each instance keeps one inference slot (--parallel 1): several slots would share one \
-         KV cache, which breaks the one-request context window that compaction and capacity \
-         receipts assume."
+        "The ordinary probe measures one request at a time (--parallel 1). On qualified GPUs with full offload, \
+         chats can share a model copy when the model and their context windows fit in VRAM."
             .to_owned()
     } else {
         match worker.layout {

@@ -282,9 +282,9 @@ fn view(
                 &host,
                 GpuSetFacts::for_choice(&selection, &desired.capacity.gpus),
             );
-            // GPU facts retain memory limits but drop the qualification
-            // flag. The managed launcher serves unqualified devices serially.
-            if selection.launched().iter().any(|gpu| gpu.unqualified)
+            // The memory estimate alone does not establish that the
+            // selected cards support a shared worker.
+            if selection.shared_driver().is_none()
                 && let Some((_, _, packing)) = &mut limit
             {
                 *packing = None;
@@ -331,7 +331,7 @@ fn estimate(limit: Option<Estimate>) -> GpuCapacity {
     };
     let with_packing = |detail: String| GpuCapacity {
         note: match packing {
-            Some(plan) => format!("{}  {detail}", packing_note(plan)),
+            Some(plan) => format!("{}  {detail}", plan.estimate_note()),
             None => detail,
         },
     };
@@ -398,19 +398,6 @@ pub(crate) fn insufficient_note(limit: &ContextCapacity, preview: &GpuPreview) -
             "The pinned {}-token context may not fit. Increase the VRAM budget, add a GPU or lower the pin.",
             grouped(limit.limit)
         )
-    }
-}
-
-fn packing_note(plan: GpuPacking) -> String {
-    let mix = match (plan.large, plan.small) {
-        (0, n) => format!("{n} × 128K"),
-        (n, 0) => format!("{n} × 256K"),
-        (a, b) => format!("{a} × 256K + {b} × 128K"),
-    };
-    if plan.large > 0 && plan.small_only > 1 {
-        format!("Estimated fit: {mix} or {} × 128K.", plan.small_only)
-    } else {
-        format!("Estimated fit: {mix}.")
     }
 }
 

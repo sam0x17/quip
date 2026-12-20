@@ -543,14 +543,15 @@ fn linux_runs_one_instance_with_one_slot_and_says_why() {
         (1, 1, 1, 1)
     );
     assert_eq!(plan.reasons.len(), 3);
-    assert!(plan.reasons[0].contains("One llama.cpp router drives one GPU"));
+    assert!(plan.reasons[0].contains("One model copy uses one GPU"));
     // linux-engine measured the worker at 19,024 MiB with 5,042 MiB free.
     assert_eq!(
         plan.reasons[1],
         "A second resident copy needs 17,220 MiB of GPU memory for its weights and projector \
          alone; 5,041 MiB would remain after one copy at 32,768 tokens."
     );
-    assert!(plan.reasons[2].contains("--parallel 1"));
+    assert!(plan.reasons[2].contains("probe measures one request at a time (--parallel 1)"));
+    assert!(plan.reasons[2].contains("chats can share a model copy"));
     assert_eq!(plan.alternatives[0].context_tokens, Some(184_320));
     assert!(!plan.alternatives[1].available);
     assert_eq!(
@@ -572,10 +573,11 @@ fn linux_names_one_copy_split_across_several_gpus() {
     assert_eq!((plan.instances, plan.parallel), (1, 1));
     assert_eq!(
         plan.reasons[0],
-        "One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet."
+        "One model copy is split by layers across 2 GPUs."
     );
     assert_eq!(plan.alternatives[0].context_tokens, Some(765_952));
-    assert!(plan.reasons[2].contains("--parallel 1"));
+    assert!(plan.reasons[2].contains("probe measures one request at a time (--parallel 1)"));
+    assert!(plan.reasons[2].contains("chats can share a model copy"));
 }
 
 /// A probe of one copy split across several GPUs takes longer, as its
@@ -843,6 +845,7 @@ fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
         directory.path(),
     );
     assert_eq!(plan.prediction.context_tokens, Some(184_320));
+    assert!(!plan.render().contains("Estimated fit:"));
     assert!(
         plan.notes
             .iter()
@@ -918,7 +921,9 @@ fn quips_own_loaded_worker_counts_as_free_gpu_memory() {
         plan.notes,
         [
             "Quip's own llama.cpp worker uses 19,025 MiB of GPU memory. A probe stops it before \
-          measuring, so the prediction counts that memory as free."
+          measuring, so the prediction counts that memory as free.",
+            "Estimated fit: 1 × 128K. Other GPU use or limited system RAM can \
+             reduce the number of concurrent chats."
         ]
     );
     let text = plan.render();
@@ -1929,6 +1934,109 @@ fn assert_lines(text: &str, expected: &[&str]) {
     }
 }
 
+#[test]
+fn ordinary_chat_estimates_follow_gpu_caps_and_the_effective_window() {
+    use crate::capacity::host::{GpuChoice, gpu::tests::SECOND};
+
+    let directory = tempfile::tempdir().unwrap();
+    let cards = listed_4090s(false);
+    for (percent, pin, mix) in [
+        (100, None, "2 × 256K + 1 × 128K or 5 × 128K"),
+        (75, None, "1 × 256K + 1 × 128K or 3 × 128K"),
+        (100, Some(131_072), "5 × 128K"),
+    ] {
+        let mut settings = llama_settings();
+        settings.capacity.gpus =
+            GpuChoice::budgets([(FIRST.into(), percent), (SECOND.into(), percent)].into());
+        let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+            unreachable!()
+        };
+        managed.context_tokens = pin;
+        let plan = build(&settings, &linux_facts(), &cards, directory.path());
+        assert_eq!(
+            (plan.prediction.instances, plan.prediction.parallel),
+            (1, 1)
+        );
+        let note = format!(
+            "Estimated fit: {mix}. Other GPU use or limited system RAM can reduce the number of concurrent chats."
+        );
+        let text = plan.render();
+        assert_eq!(text.matches("Estimated fit:").count(), 1, "{text}");
+        assert!(text.contains(&note), "{text}");
+        let json = serde_json::to_value(&plan).unwrap();
+        assert!(json["notes"].as_array().unwrap().iter().any(|n| n == &note));
+    }
+    // A plan may cache GPU inventory but must not manufacture a measurement.
+    let files = std::fs::read_dir(directory.path().join("capacity"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["gpus.json"]);
+}
+
+#[test]
+fn the_packing_estimate_uses_the_measured_limit_below_a_context_pin() {
+    use crate::capacity::{host::gpu::tests::SECOND, receipt_path};
+
+    let directory = tempfile::tempdir().unwrap();
+    let facts = facts_listing(&[FIRST, SECOND]);
+    let cards = listed_4090s(false);
+    let mut settings = llama_settings();
+    let ExecutionSettings::ManagedLlamaCpp(managed) = &mut settings.execution else {
+        unreachable!()
+    };
+    managed.context_tokens = Some(262_144);
+    let receipt = receipt_on(&settings, &facts, &cards, 131_072);
+    write_receipt(directory.path(), &receipt).unwrap();
+    let path = receipt_path(directory.path(), &receipt.profile);
+    let before = std::fs::read(&path).unwrap();
+
+    let plan = build(&settings, &facts, &cards, directory.path());
+    assert_eq!(plan.receipt.state, "matched");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(131_072));
+    assert_eq!(plan.prediction.context_tokens, Some(262_144));
+    let text = plan.render();
+    assert_eq!(text.matches("Estimated fit:").count(), 1, "{text}");
+    assert!(text.contains("Estimated fit: 5 × 128K."), "{text}");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn unqualified_and_partially_offloaded_plans_omit_chat_estimates() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = llama_settings();
+    settings.capacity.allow_partial_offload = true;
+    let partial = build(
+        &settings,
+        &linux_facts(),
+        &listed_4090s(false),
+        directory.path(),
+    );
+    assert!(partial.eligibility.eligible);
+    assert!(!partial.render().contains("Estimated fit:"));
+
+    let mut mixed = listed_4090s(false);
+    mixed.devices[1].driver = Some("600.12.01".into());
+    let mismatch = build(&llama_settings(), &linux_facts(), &mixed, directory.path());
+    assert!(!mismatch.render().contains("Estimated fit:"));
+
+    let mut cards = qualified_gpu(24_066);
+    cards.devices[0].name = "NVIDIA GeForce RTX 4090 Custom".into();
+    let plan = ProbePlan::build(&PlanContext {
+        settings: &llama_settings(),
+        state_dir: directory.path(),
+        config_dir: directory.path(),
+        facts: &linux_facts(),
+        gpus: &cards,
+        options: EligibilityOptions {
+            allow_unqualified_gpu: true,
+        },
+        quip_process: &|_| false,
+    });
+    assert!(plan.eligibility.gpu.as_ref().unwrap().unqualified);
+    assert!(!plan.render().contains("Estimated fit:"));
+}
+
 /// Two RTX 4090s split the model by layers: the plan names each GPU's
 /// layers, the GPU whose memory binds, each GPU's memory, the tensor split
 /// and the longer probe, and its JSON carries the same per GPU.
@@ -1962,6 +2070,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
              (GPU-00000002…).",
             "  GPUs: all",
             "  Context: 933,888 tokens, limited by GPU 0's memory",
+            "  Probe setup: 1 model copy, 1 request at a time",
             "  GPU memory per GPU, at 933,888 tokens:",
             "  - GPU 0: 24,066 MiB free, 23,010 MiB available to the worker, 22,964 MiB \
              predicted",
@@ -1969,7 +2078,7 @@ fn a_plan_on_two_rtx_4090s_names_each_gpus_share() {
              predicted",
             "  Tensor split: 20, 22 of 42 llama.cpp layer slots; pipeline parallelism off",
             "  - Q3_K_M (rank 1): chosen, 933,888 tokens",
-            "  One copy is split by layers across 2 GPUs; a copy per GPU is not supported yet.",
+            "  One model copy is split by layers across 2 GPUs.",
             "  Coefficients: planning estimate from the RTX 4090 qualification of 2026-12-09, \
              with per-GPU shares from the GGUF layer sizes and the two-GPU qualification of \
              2026-12-12; a probe measures them.",
@@ -2243,7 +2352,9 @@ fn a_split_plan_frees_quips_worker_on_each_gpu_and_names_a_busy_one() {
         plan.notes,
         [
             "Quip's own llama.cpp worker uses 40,000 MiB of GPU memory. A probe stops it before \
-          measuring, so the prediction counts that memory as free."
+          measuring, so the prediction counts that memory as free.",
+            "Estimated fit: 2 × 256K + 1 × 128K or 5 × 128K. Other GPU use or limited system RAM can \
+             reduce the number of concurrent chats."
         ]
     );
     assert_lines(

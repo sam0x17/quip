@@ -3813,6 +3813,25 @@ enabled = true
         assert!(SettingsSource.instances_only(&paths).unwrap().is_err());
     }
 
+    #[test]
+    fn linux_instances_explains_sharing_without_starting_a_probe() {
+        let (_root, session, _) = saved_session(Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        });
+        let check = SettingsSource
+            .instances_only(&session.paths)
+            .unwrap()
+            .unwrap();
+        assert!(!check.probe);
+        assert!(
+            check
+                .message
+                .contains("On qualified GPUs with full offload, chats can share this model copy.")
+        );
+        assert!(check.message.contains("GPU Allocation"));
+    }
+
     /// Managed llama.cpp's row is read-only: it always maps the embeddings
     /// from the GGUF file. The draft's mode maps to the oMLX setting.
     #[test]
